@@ -62,6 +62,7 @@ function setting(key: string, fields: Partial<RuntimeSettingItem> = {}): Runtime
     value_type: 'bool',
     default_value: false,
     description: `${key} description`,
+    security_relevant: false,
     ...fields,
   };
 }

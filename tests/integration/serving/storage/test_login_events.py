@@ -189,7 +189,6 @@ async def test_hard_delete_user_sweeps_login_events(store: PostgresOperationalSt
     counts = await store.hard_delete_user(
         "doomed",
         claim_token=claim_token,
-        admin_ip="127.0.0.1",
         admin_id="admin1",
         reason="test",
         email="d@x.com",

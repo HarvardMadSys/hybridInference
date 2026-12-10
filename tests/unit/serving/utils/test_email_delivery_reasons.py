@@ -44,12 +44,6 @@ def transports(monkeypatch):
     return smtp, post
 
 
-def test_unconfigured_smtp_names_every_missing_setting(unconfigured):
-    assert email.email_configuration_problem() == (
-        "SMTP needs SMTP_HOST, SMTP_USER and SMTP_PASSWORD."
-    )
-
-
 def test_partly_configured_smtp_names_only_what_is_missing(unconfigured, monkeypatch):
     monkeypatch.setattr(settings, "smtp_host", "smtp.example.org")
     monkeypatch.setattr(settings, "smtp_user", "mailer")

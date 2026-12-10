@@ -15,7 +15,6 @@ import {
   listMyBatches,
   type BatchCapabilities,
   BATCH_CATEGORIES,
-  BatchCategoryFilterUnavailable,
   type BatchCategory,
   type ConsoleBatch,
   type ResultKind,
@@ -369,19 +368,7 @@ function BatchesManager({
   }, [query]);
   const { batches, hasMore, loading, loadingMore, error, reload, loadMore, replace, remove } =
     usePagedBatches(
-      (after) =>
-        listMyBatches(after, 20, { category, q: appliedQuery }).catch((err: unknown) => {
-          // A gateway not yet upgraded answered: its page is not filtered.
-          if (err instanceof BatchCategoryFilterUnavailable) {
-            throw new Error(
-              t(
-                'batches.filter.unavailable',
-                'Filtering by status is not available right now while the service is being updated. Try again in a moment, or show all batches.',
-              ),
-            );
-          }
-          throw err;
-        }),
+      (after) => listMyBatches(after, 20, { category, q: appliedQuery }),
       `mine:${category}:${appliedQuery}`,
     );
   // Only a known "no": without an answer the gateway decides each action.
@@ -455,7 +442,7 @@ function BatchesManager({
           {!cannotSubmit && (
             <Link
               href="/dashboard/batches/new"
-              className="inline-flex items-center rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white shadow-sm hover:bg-blue-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2"
+              className="inline-flex items-center rounded-lg bg-black px-4 py-2 text-sm font-medium text-white shadow-sm hover:bg-gray-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-black focus-visible:ring-offset-2"
             >
               {t('batches.create.button', 'Create batch')}
             </Link>
@@ -503,6 +490,7 @@ function BatchesManager({
             aria-label={t('batches.filter.status', 'Status')}
             value={category}
             onValueChange={setCategory}
+            size="lg"
             options={[
               { value: '', label: t('batches.filter.all', 'All') },
               ...BATCH_CATEGORIES.map((value) => ({ value, label: categoryLabel(value, t) })),

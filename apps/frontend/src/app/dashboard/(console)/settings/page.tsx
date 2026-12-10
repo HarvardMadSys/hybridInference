@@ -379,7 +379,7 @@ function SettingsSections({ ssoReturn }: { ssoReturn: SsoReturn }) {
           )}
 
           <div className="flex flex-wrap items-center justify-between gap-4 border-b border-gray-100 pb-5">
-            <div className="flex items-center gap-4">
+            <div className="flex min-w-0 flex-1 items-center gap-4">
               <UserAvatar
                 user={{
                   ...state.user,
@@ -388,7 +388,7 @@ function SettingsSections({ ssoReturn }: { ssoReturn: SsoReturn }) {
                 avatarUrl={avatarDraft}
                 size="lg"
               />
-              <div>
+              <div className="min-w-0">
                 <div className="text-sm font-medium text-gray-900">
                   {t('settings.portrait.label', 'Portrait')}
                 </div>
@@ -415,7 +415,7 @@ function SettingsSections({ ssoReturn }: { ssoReturn: SsoReturn }) {
                 disabled={avatarSaving}
                 onClick={() => fileInputRef.current?.click()}
               >
-                {t('settings.portrait.upload', 'Upload Photo')}
+                {t('settings.portrait.upload', 'Upload photo')}
               </Button>
               {avatarDraft && (
                 <Button
@@ -442,7 +442,7 @@ function SettingsSections({ ssoReturn }: { ssoReturn: SsoReturn }) {
 
           <div className="flex justify-end">
             <Button type="submit" isLoading={profileLoading}>
-              {t('settings.username.submit', 'Update Nickname')}
+              {t('settings.username.submit', 'Update nickname')}
             </Button>
           </div>
         </form>
@@ -457,15 +457,20 @@ function SettingsSections({ ssoReturn }: { ssoReturn: SsoReturn }) {
                 'settings.email.description_member',
                 'Managed by your organization. It cannot be changed.',
               )
-            : state.user?.email
+            : state.user?.email && state.user.email_verified
               ? t(
                   'settings.email.description_bound',
                   'Your verified email address for signing in and receiving account notifications.',
                 )
-              : t(
-                  'settings.email.description_unbound',
-                  'Bind an email address to receive notifications and sign in with email.',
-                )
+              : state.user?.email
+                ? t(
+                    'settings.email.description_unverified',
+                    'The email address you sign in with. Verify it to receive account notifications.',
+                  )
+                : t(
+                    'settings.email.description_unbound',
+                    'Bind an email address to receive notifications and sign in with email.',
+                  )
         }
       >
         {/* The address of a member is in the domains of its organization, and
@@ -477,6 +482,7 @@ function SettingsSections({ ssoReturn }: { ssoReturn: SsoReturn }) {
         ) : (
           <EmailBindForm
             currentEmail={state.user?.email}
+            currentEmailVerified={state.user?.email_verified ?? false}
             hasPassword={hasPassword}
             phone={state.user?.phone_verified ? state.user.phone : null}
             onSuccess={reloadProfile}
@@ -584,7 +590,7 @@ function SettingsSections({ ssoReturn }: { ssoReturn: SsoReturn }) {
 
             {hasPassword ? (
               <InputField
-                label={t('settings.password.current', 'Current Password')}
+                label={t('settings.password.current', 'Current password')}
                 type="password"
                 autoComplete="current-password"
                 error={passwordForm.formState.errors.oldPassword?.message}
@@ -604,7 +610,7 @@ function SettingsSections({ ssoReturn }: { ssoReturn: SsoReturn }) {
 
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <InputField
-                label={t('settings.password.new', 'New Password')}
+                label={t('settings.password.new', 'New password')}
                 type="password"
                 hint={t(
                   'auth.reset.new_password_hint',
@@ -616,7 +622,7 @@ function SettingsSections({ ssoReturn }: { ssoReturn: SsoReturn }) {
               />
 
               <InputField
-                label={t('settings.password.confirm', 'Confirm New Password')}
+                label={t('settings.password.confirm', 'Confirm new password')}
                 type="password"
                 autoComplete="new-password"
                 error={passwordForm.formState.errors.confirmPassword?.message}
@@ -627,7 +633,7 @@ function SettingsSections({ ssoReturn }: { ssoReturn: SsoReturn }) {
             <div className="flex justify-end">
               <Button type="submit" isLoading={passwordLoading}>
                 {hasPassword
-                  ? t('settings.password.update_submit', 'Update Password')
+                  ? t('settings.password.update_submit', 'Update password')
                   : t('settings.password.set_title', 'Set Password')}
               </Button>
             </div>

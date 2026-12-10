@@ -13,11 +13,14 @@ kill switch, and the switch that turns auto on is the runtime setting itself.
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import Any
 
 import pytest
+from httpx import ASGITransport, AsyncClient
 
 from serving.servers.auth import verify_api_key
+from serving.spend_ledger import SPEND_CHECK_KEY, SpendCheck, SpendLedger
 from tests.fixtures.auto_mode_gateway import (
     FRONTIER,
     MID,
@@ -567,3 +570,188 @@ async def test_the_anthropic_model_list_offers_the_tiers_too(gateway):
 
     ids = [item["id"] for item in response.json()["data"]]
     assert ids[-4:] == ["auto", "auto-intelligence", "auto-balance", "auto-fast"]
+
+
+# -- What admission reserves ------------------------------------------------------
+
+
+async def _reserve(
+    mock_db_logger, mock_log_store, monkeypatch, path: str, body: dict[str, Any]
+) -> tuple[Any, list[tuple[str, float, Any]], bytes, SpendLedger]:
+    """Send *body* to *path*; return the response and, per upstream call, what it saw.
+
+    Each call records ``(model, reserved, max_tokens)``: the model that
+    served, what the caller had reserved while it ran, and the output limit
+    the model was sent (None for none). The frontier model costs $15/$75 per
+    million tokens, the mid one $1/$2 and the small one $0.10/$0.20.
+    """
+    ledger = SpendLedger(object())
+    check = SpendCheck(
+        ledger=ledger,
+        user_id=USER["user_id"],
+        key_id=None,
+        read_at=0.0,
+        account_quota_usd=100.0,
+        account_spent_usd=0.0,
+    )
+    gateway = _Gateway(mock_db_logger, mock_log_store, user={**USER, SPEND_CHECK_KEY: check})
+    _capture_interactive_load(gateway, monkeypatch)
+    seen: list[tuple[str, float, Any]] = []
+    for model_id, prices in ((FRONTIER, ("15", "75")), (MID, ("1", "2")), (SMALL, ("0.1", "0.2"))):
+        adapter = gateway.adapters[model_id]
+        adapter.config.pricing = dict(zip(("prompt", "completion"), prices, strict=True))
+
+        async def answer(messages, _original=adapter.chat_completion, _model=model_id, **params):
+            reserved = float(ledger._reserved_users[USER["user_id"]][0])
+            seen.append((_model, reserved, params.get("max_tokens")))
+            return await _original(messages, **params)
+
+        monkeypatch.setattr(adapter, "chat_completion", answer)
+    raw = json.dumps(body).encode()
+
+    transport = ASGITransport(app=gateway.app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post(
+            path, content=raw, headers={"Content-Type": "application/json"}
+        )
+    return response, seen, raw, ledger
+
+
+def _frontier_cost(raw: bytes, output_tokens: int) -> float:
+    """What *raw* may cost on the frontier model, writing *output_tokens*."""
+    return (len(raw) // 4 * 15 + output_tokens * 75) / 1_000_000
+
+
+_RESERVED_SURFACES = (
+    pytest.param(
+        "/v1/chat/completions",
+        _chat("auto-intelligence", max_tokens=1_500),
+        1_500,
+        id="chat-completions",
+    ),
+    pytest.param("/v1/messages", _anthropic("auto-intelligence"), 1_024, id="anthropic-messages"),
+    pytest.param(
+        "/v1/responses",
+        {"model": "auto-intelligence", "input": "hi", "max_output_tokens": 2_000},
+        2_000,
+        id="responses",
+    ),
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("path", "body", "output_tokens"), _RESERVED_SURFACES)
+async def test_an_auto_request_is_reserved_at_the_dearest_model_its_tier_may_serve(
+    mock_db_logger, mock_log_store, monkeypatch, path, body, output_tokens
+):
+    """Admission reserves before the tier chooses, so at the price of any model it may choose.
+
+    ``auto-intelligence`` may be served by the frontier model, at $15/$75 per
+    million tokens, or by the mid one, at $1/$2. Reserved at the flat
+    minimum instead, a caller near its limit had every request admitted,
+    and any of them may be served by the frontier model.
+    """
+    response, seen, raw, ledger = await _reserve(
+        mock_db_logger, mock_log_store, monkeypatch, path, body
+    )
+
+    assert response.status_code == 200
+    assert [reserved for _model, reserved, _limit in seen] == [
+        pytest.approx(_frontier_cost(raw, output_tokens))
+    ]
+    assert ledger._reserved_users == {}
+
+
+#: Requests that also carry an output-limit field their API ignores, set to 1.
+#: Each: its path, its body, the output it may write and the limit the model is sent.
+_IGNORED_FIELDS = (
+    pytest.param(
+        "/v1/chat/completions",
+        _chat("auto-intelligence", max_completion_tokens=1, max_tokens=20_000),
+        20_000,
+        20_000,
+        id="chat-max_completion_tokens",
+    ),
+    pytest.param(
+        "/v1/chat/completions",
+        _chat("auto-intelligence", max_completion_tokens=1),
+        32_000,
+        None,
+        id="chat-max_completion_tokens-alone",
+    ),
+    pytest.param(
+        "/v1/chat/completions",
+        _chat("auto-intelligence", max_output_tokens=1),
+        32_000,
+        None,
+        id="chat-max_output_tokens-alone",
+    ),
+    pytest.param(
+        "/v1/completions",
+        {
+            "model": "auto-intelligence",
+            "prompt": "hi",
+            "max_completion_tokens": 1,
+            "max_tokens": 20_000,
+        },
+        20_000,
+        20_000,
+        id="legacy-completions-max_completion_tokens",
+    ),
+    pytest.param(
+        "/v1/responses",
+        {
+            "model": "auto-intelligence",
+            "input": "hi",
+            "max_tokens": 1,
+            "max_output_tokens": 20_000,
+        },
+        20_000,
+        20_000,
+        id="responses-max_tokens",
+    ),
+    pytest.param(
+        "/v1/responses",
+        {"model": "auto-intelligence", "input": "hi", "max_tokens": 1, "max_completion_tokens": 1},
+        32_000,
+        None,
+        id="responses-max_tokens-alone",
+    ),
+    pytest.param(
+        "/v1/messages",
+        _anthropic("auto-intelligence", max_tokens=20_000, max_completion_tokens=1),
+        20_000,
+        20_000,
+        id="messages-max_completion_tokens",
+    ),
+    pytest.param(
+        "/v1/chat/completions",
+        _chat(FRONTIER, max_completion_tokens=1, max_tokens=20_000),
+        20_000,
+        20_000,
+        id="named-model-chat",
+    ),
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("path", "body", "output_tokens", "sent"), _IGNORED_FIELDS)
+async def test_admission_reads_only_the_output_limit_the_api_forwards(
+    mock_db_logger, mock_log_store, monkeypatch, path, body, output_tokens, sent
+):
+    """A field the API ignores, set to 1, no longer shrinks the reservation to $0.01.
+
+    Chat Completions forwards ``max_tokens`` alone, Messages ``max_tokens`` and
+    Responses ``max_output_tokens`` alone. Admission read the first of the
+    three a body carried, so a request reserved $0.01 while the model was sent
+    20,000 tokens, or no limit at all, which may cost $1.50 to $2.40 on the
+    frontier model. Without the field its API reads, the request may write
+    the model's whole output limit (the frontier model's 32,000).
+    """
+    response, seen, raw, ledger = await _reserve(
+        mock_db_logger, mock_log_store, monkeypatch, path, body
+    )
+
+    assert response.status_code == 200
+    assert seen == [(FRONTIER, pytest.approx(_frontier_cost(raw, output_tokens)), sent)]
+    assert ledger._reserved_users == {}

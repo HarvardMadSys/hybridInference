@@ -90,6 +90,55 @@ describe('jsonOrThrow', () => {
     expect(plain.details?.refusal).toBeUndefined();
   });
 
+  describe('a 409', () => {
+    const conflict = (body: unknown) =>
+      jsonOrThrow(
+        new Response(JSON.stringify(body), {
+          status: 409,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      ).catch((error: unknown) => error);
+
+    it.each([
+      // As the gateway sends it, from email and phone sign-up alike.
+      [
+        {
+          error: { type: 'unknown', message: 'Registration failed. Please try again.', code: 409 },
+        },
+      ],
+      // The gateway's handler for its UserAlreadyExistsError names it by its code.
+      [{ error_code: 'USER_ALREADY_EXISTS', message: 'Registration failed. Please try again.' }],
+    ])('reads sign-up’s conflict as an address already registered: %j', async (body) => {
+      const error = await conflict(body);
+      expect(error).toMatchObject({ code: 'USER_ALREADY_EXISTS', statusCode: 409 });
+      expect(getErrorMessage(error)).toBe('This email is already registered');
+    });
+
+    it.each([
+      "This account's API keys have expired, so it cannot be given a new one until an " +
+        'administrator extends them.',
+      "This account's API keys are suspended, so it cannot be given a new one until an " +
+        'administrator resumes or revokes them.',
+      'You already have 100 active API keys, the most an account may hold. Revoke one, or ' +
+        'contact the operator of this deployment if you need more.',
+      'This account changed while it was being deleted, so it was not deleted.',
+      // Says "already registered", but of a provider, not an address.
+      'provider is reserved or already registered',
+    ])('of any other rule shows the gateway’s sentence: %s', async (message) => {
+      const error = await conflict({ error: { type: 'unknown', message, code: 409 } });
+      expect(error).toMatchObject({ code: 'UNKNOWN_ERROR', message, statusCode: 409 });
+      expect(getErrorMessage(error)).toBe(message);
+    });
+
+    it('without a sentence says that it conflicts, not that the address is taken', async () => {
+      const error = await conflict({ error: { type: 'unknown', code: 409 } });
+      expect(error).toMatchObject({ code: 'CONFLICT', statusCode: 409 });
+      expect(getErrorMessage(error)).toBe(
+        'This conflicts with the current state. Please reload and try again',
+      );
+    });
+  });
+
   it('classifies a non-JSON 504 (edge timeout HTML page) as TIMEOUT_ERROR, not NETWORK_ERROR', async () => {
     const resp = new Response('<html>gateway timeout</html>', {
       status: 504,

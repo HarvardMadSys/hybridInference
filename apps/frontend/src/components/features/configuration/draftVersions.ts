@@ -32,7 +32,7 @@ export function noteEdit(
   return { ...versions, [groupId]: shown };
 }
 
-/** The version a save of `groupId` is conditional on; `null` for an older backend. */
+/** The version a save of `groupId` is conditional on; `null` when the gateway reports none. */
 export function saveBase(
   versions: DraftVersions,
   groupId: string,

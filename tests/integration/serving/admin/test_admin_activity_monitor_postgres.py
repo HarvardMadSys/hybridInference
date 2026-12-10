@@ -5,7 +5,10 @@ and runs :func:`serving.admin.admin_activity_monitor.run_monitor` with the
 channel's post patched: what each card says, the ``admin_activity.alerted``
 audit rows that record what was reported, and that each finding is reported
 once, again after an undelivered card, and after its type's mute ends rather
-than never.
+than never. ``ADMIN_EMAILS`` giving an account the admin role is written by
+the store itself (``PostgresOperationalStore.promote_listed_account``), so the
+card reads the row that write leaves, and counts it when a backlog is longer
+than the card lists.
 """
 
 from __future__ import annotations
@@ -21,6 +24,8 @@ import pytest_asyncio
 from serving.admin import admin_activity_monitor as monitor
 from serving.observability.alert_config import AdminActivity
 from serving.observability.alerts import reset_dedupe_state, reset_transition_state
+from serving.storage.base import ADMIN_EMAILS_PROMOTION
+from serving.storage.postgres_operational import PostgresOperationalStore
 from tests.fixtures import postgres
 
 pytestmark = [pytest.mark.integration, pytest.mark.dbtest]
@@ -110,6 +115,11 @@ async def _seed(db) -> None:
         (ago(minutes=4), "anonymous", None, "192.0.2.99", "create_user", "u1", True, None),
         (ago(minutes=3), "system", None, None, "hard_delete_user", "u1", True, None),
     ]
+    await _insert_audit(db, audit)
+
+
+async def _insert_audit(db, rows) -> None:
+    """Write audit *rows*: (at, actor type, actor id, address, action, target, success, details)."""
     await db.executemany(
         "INSERT INTO admin_audit_log "
         "(timestamp, admin_ip, actor_type, actor_id, source_ip, action, target_user_id, "
@@ -118,7 +128,7 @@ async def _seed(db) -> None:
         " CASE WHEN $6::text IS NULL THEN NULL ELSE 'user' END, $6, $7, $8::jsonb)",
         [
             (at, actor_type, actor_id, ip, action, target, success, json.dumps(details))
-            for at, actor_type, actor_id, ip, action, target, success, details in audit
+            for at, actor_type, actor_id, ip, action, target, success, details in rows
         ],
     )
 
@@ -137,7 +147,7 @@ async def pool(monkeypatch):
     )
     try:
         async with pool.acquire() as db:
-            for table in ("users", "login_events", "admin_audit_log"):
+            for table in ("users", "login_events", "admin_audit_log", "user_two_factor"):
                 await db.execute(f"CREATE TABLE {table} (LIKE public.{table} INCLUDING ALL)")
             await _seed(db)
         yield pool
@@ -147,6 +157,15 @@ async def pool(monkeypatch):
         await conn.close()
         reset_dedupe_state()
         reset_transition_state()
+
+
+@pytest_asyncio.fixture
+async def quiet(pool):
+    """The same administrators, with no sign-in or audited action yet."""
+    async with pool.acquire() as db:
+        await db.execute("DELETE FROM login_events")
+        await db.execute("DELETE FROM admin_audit_log")
+    return pool
 
 
 def _posted(post: AsyncMock) -> dict[str, str]:
@@ -354,3 +373,119 @@ async def test_a_delivered_card_that_is_not_recorded_is_sent_again(pool, monkeyp
     assert again == {"admin_new_address": 5, "admin_dangerous_action": 6}
     assert sorted(_posted(post)) == sorted(monitor.ALERT_TITLES.values())
     assert len(await _alerted_rows(pool)) == 2
+
+
+async def test_admin_emails_giving_an_account_the_admin_role_is_reported(pool):
+    # A listed account the gateway raised at its sign-in, two minutes ago: the
+    # store's own write, then moved into the window this run reads.
+    async with pool.acquire() as db:
+        await db.execute(
+            "INSERT INTO users (id, email, password_hash, role, status, email_verified) "
+            "VALUES ('owner', 'owner@example.org', 'fixture', 'free', 'active', TRUE)"
+        )
+    store = PostgresOperationalStore(pool)
+    assert await store.promote_listed_account(
+        "owner", email="owner@example.org", require_authenticator=False, trigger="sign_in"
+    )
+    async with pool.acquire() as db:
+        await db.execute(
+            "UPDATE admin_audit_log SET timestamp = $1 WHERE action = $2",
+            ago(minutes=2),
+            ADMIN_EMAILS_PROMOTION,
+        )
+
+    with patch(
+        "serving.observability.alerts._post_to_slack", new=AsyncMock(return_value=True)
+    ) as post:
+        reported = await monitor.run_monitor(pool, AdminActivity(), now=NOW)
+
+    assert reported == {"admin_new_address": 5, "admin_dangerous_action": 7}
+    actions = _posted(post)["Dangerous administrator actions"]
+    moment = ago(minutes=2).strftime("%Y-%m-%d %H:%M UTC")
+    # By the system, which acted for no client: no address is named.
+    assert f"ADMIN_EMAILS gave an account the admin role (owner@example.org) at {moment}" in actions
+    # The system's other rows are still not reported.
+    assert actions.count("permanently deleted") == 1
+
+
+@pytest.mark.parametrize(
+    ("grants", "counted"),
+    [
+        (["admin_emails"], "1 grant of the admin role by ADMIN_EMAILS"),
+        (["an_administrator"], "1 administrator action"),
+        (
+            ["admin_emails", "an_administrator"],
+            "1 administrator action and 1 grant of the admin role by ADMIN_EMAILS",
+        ),
+    ],
+    ids=["admin-emails", "an-administrator", "both"],
+)
+async def test_a_backlog_counts_a_grant_of_the_admin_role_it_does_not_list(quiet, grants, counted):
+    """No card delivered for 20 days: a grant ten days ago is counted, not dropped.
+
+    The cards list the last ``MAX_ITEMIZED`` of their window, here a hard
+    delete an hour ago, and count what came before on their first line.
+    ``ADMIN_EMAILS`` giving an account the admin role is counted on the
+    dangerous-action card, apart from the administrators' actions, as no
+    administrator did it; never on the new-address card, which could not have
+    listed it (it came from no address). An administrator's grant is an
+    administrator's action on both.
+    """
+    pool = quiet
+    last_card = ago(days=20)
+    async with pool.acquire() as db:
+        for alert_type in monitor.ALERT_TITLES:
+            await monitor._record(db, alert_type, since=ago(days=21), until=last_card, findings=1)
+    if "admin_emails" in grants:
+        # The store's own write, moved ten days back.
+        async with pool.acquire() as db:
+            await db.execute(
+                "INSERT INTO users (id, email, password_hash, role, status, email_verified) "
+                "VALUES ('owner', 'owner@example.org', 'fixture', 'free', 'active', TRUE)"
+            )
+        store = PostgresOperationalStore(pool)
+        assert await store.promote_listed_account(
+            "owner", email="owner@example.org", require_authenticator=False, trigger="sign_in"
+        )
+        async with pool.acquire() as db:
+            await db.execute(
+                "UPDATE admin_audit_log SET timestamp = $1 WHERE action = $2",
+                ago(days=10),
+                ADMIN_EMAILS_PROMOTION,
+            )
+    if "an_administrator" in grants:
+        grant = {"updated_fields": ["role"], "values": {"role": "admin"}, "previous_role": "free"}
+        async with pool.acquire() as db:
+            await _insert_audit(
+                db, [(ago(days=10), "admin", "root", HOME, "update_user", "u1", True, grant)]
+            )
+    async with pool.acquire() as db:
+        await _insert_audit(
+            db, [(ago(hours=1), "admin", "root", NEW, "hard_delete_user", "u1", True, None)]
+        )
+
+    with patch(
+        "serving.observability.alerts._post_to_slack", new=AsyncMock(return_value=True)
+    ) as post:
+        reported = await monitor.run_monitor(pool, AdminActivity(), now=NOW)
+
+    cut = NOW - monitor.SETTLE - monitor.MAX_ITEMIZED
+    stretch = f"from {last_card:%Y-%m-%d %H:%M} UTC to {cut:%Y-%m-%d %H:%M} UTC"
+    messages = _posted(post)
+    dangerous = messages["Dangerous administrator actions"]
+    access = messages["Administrator access from a new address"]
+    assert (
+        f"Not itemized: {counted} {stretch}, before the last 7 days, which this card lists; "
+        "see the admin audit log"
+    ) in dangerous
+    assert "gave an account the admin role" not in dangerous  # counted, not listed
+    assert (
+        f"root@example.org permanently deleted an account (u1@example.org) from {NEW}" in dangerous
+    )
+    assert f"root@example.org from {NEW}: 1 action (hard_delete_user)" in access
+    if "an_administrator" in grants:
+        assert f"Not itemized: 1 administrator action {stretch}, before" in access
+        assert reported == {"admin_new_address": 2, "admin_dangerous_action": 2}
+    else:
+        assert "Not itemized" not in access
+        assert reported == {"admin_new_address": 1, "admin_dangerous_action": 2}

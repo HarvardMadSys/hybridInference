@@ -19,10 +19,14 @@
 - ``GET /public-openinfra/requests?engine=``: every request event kept for
   one engine (:func:`serving.openinfra.dashboard.build_requests`), of which
   the dashboard lists only the newest; 404 for an engine that has not
-  reported, or a retired one.
+  reported, or a retired one. ``engine`` is the id the dashboard gives it:
+  for an engine named by an address, its alias, never the address
+  (:func:`serving.openinfra.dashboard.public_engine_ids`).
 
 The reads are unauthenticated and serve only what the page shows, but answer
-404 unless the distribution publishes OpenInfra (``features.openinfra``).
+404 unless the distribution publishes OpenInfra (``features.openinfra``). None
+of them names an engine by an address: one whose id, name or model looks like
+one is named by its alias (:class:`serving.openinfra.dashboard.PublicNames`).
 Each document is computed at most once per :data:`DASHBOARD_TTL_SEC`, or for a
 history window the spacing of its points up to :data:`HISTORY_TTL_SEC`
 (:func:`history_ttl`), per distinct request, whoever asks and however often,
@@ -35,10 +39,13 @@ the request lists, so no caller can make every request miss.
 :data:`FREE_HISTORY_POINTS` points a series (five-second points over more
 than ten hours, one-minute ones over more than five days) is served only to a
 reader who presents ``OPENINFRA_HISTORY_PASSWORD`` in ``X-OpenInfra-Password``: 401
-without it or with another, 403 while the deployment has set none. It is
-reused for :data:`HISTORY_TTL_SEC` and marked ``private``, so no shared cache
-hands it to a reader without the password. More than
-:data:`MAX_HISTORY_POINTS` points a series are never served (400).
+without it or with another, 403 while the deployment has set none. A wrong one
+counts against the reader's source as a wrong API key does, and a blocked
+source is answered 429 before the password is compared
+(:mod:`serving.utils.shared_secrets`). It is reused for
+:data:`HISTORY_TTL_SEC` and marked ``private``, so no shared cache hands it to a
+reader without the password. More than :data:`MAX_HISTORY_POINTS` points a
+series are never served (400).
 """
 
 from __future__ import annotations
@@ -47,7 +54,7 @@ import asyncio
 import hmac
 import json
 import math
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
 from fastapi.responses import JSONResponse
@@ -65,6 +72,9 @@ from serving.servers.routers.internal_auth import error, refuse_blocked_source
 from serving.utils import shared_secrets
 from serving.utils.logging import get_logger
 from serving.utils.single_flight import SingleFlightCache
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 logger = get_logger(__name__)
 
@@ -133,11 +143,12 @@ _HISTORIES: dict[tuple[float, int | None], SingleFlightCache[bytes]] = {
     for grain in (None, *HISTORY_GRAIN_CHOICES)
     if grain is None or history_points(window, grain) <= MAX_HISTORY_POINTS
 }
-#: One engine's request list, by engine id. Only engines that reported get
+#: One engine's request list, by its stored id. Only engines that reported get
 #: here (:data:`_KNOWN_ENGINES`), so no caller can make every request miss.
 _REQUESTS: SingleFlightCache[bytes | None] = SingleFlightCache(REQUESTS_TTL_SEC, max_entries=64)
-#: The ids of the engines that have reported, for checking a requests ``engine``.
-_KNOWN_ENGINES: SingleFlightCache[frozenset[str]] = SingleFlightCache(
+#: The stored ids of the engines that have reported, by the id the page knows
+#: each by, for resolving a requests ``engine``.
+_KNOWN_ENGINES: SingleFlightCache[Mapping[str, str]] = SingleFlightCache(
     REQUESTS_TTL_SEC, max_entries=4
 )
 #: The ids of the hosts that have reported, for checking a history ``node``.
@@ -259,14 +270,23 @@ def require_servable(window: float, grain: int | None) -> None:
         )
 
 
-def require_history_access(window: float, grain: int | None, presented: str | None) -> None:
+async def require_history_access(
+    request: Request, window: float, grain: int | None, presented: str | None
+) -> None:
     """Admit a public history of *window* hours at *grain* ms, by the password when it is a fine one.
+
+    The password is a shared secret (:mod:`serving.utils.shared_secrets`): a
+    wrong one counts against the caller's source, as a wrong API key does, and
+    a source blocked for too many is refused before it is compared. A missing
+    one is not counted: the page asks once without it when a shared link opens
+    a fine history, and that request guessed nothing.
 
     Raises:
         HTTPException: 400 past :data:`MAX_HISTORY_POINTS`; 403 for a spacing
             only an administrator reads (:data:`ADMIN_HISTORY_GRAINS`); for a
-            fine history, 403 while no password is configured and 401 when the
-            one presented is absent or wrong.
+            fine history, 403 while no password is configured, 429 while the
+            source is blocked, and 401 when the one presented is absent or
+            wrong.
     """
     if grain is None:
         return
@@ -286,8 +306,11 @@ def require_history_access(window: float, grain: int | None, presented: str | No
             "openinfra_fine_history_off",
             "This deployment does not serve a history this fine.",
         )
+    await refuse_blocked_source(request)
     # As bytes: compare_digest refuses two str with non-ASCII characters.
     if not presented or not hmac.compare_digest(presented.encode(), expected.encode()):
+        if presented:
+            await shared_secrets.record_wrong_secret(request, config.HISTORY_PASSWORD)
         raise error(
             status.HTTP_401_UNAUTHORIZED,
             "openinfra_password_required",
@@ -303,6 +326,7 @@ async def _load_known_nodes(pool: Any) -> frozenset[str]:
 
 @router.get("/public-openinfra/history")
 async def get_history(
+    request: Request,
     hours: str | None = Query(None),
     grain: str | None = Query(None),
     node: str = Query(""),
@@ -318,7 +342,7 @@ async def get_history(
         raise HTTPException(status_code=400, detail="node is too long")
     window = history_hours(hours)
     grain_ms = history_grain_ms(grain)
-    require_history_access(window, grain_ms, password)
+    await require_history_access(request, window, grain_ms, password)
     body = await history_document(pool, window, grain_ms, node)
     return _json_response(
         body, history_ttl(window, grain_ms), shared=not needs_password(window, grain_ms)
@@ -361,15 +385,20 @@ async def history_document(pool: Any, window: float, grain_ms: int | None, node:
         raise HTTPException(status_code=503, detail=_UNAVAILABLE) from None
 
 
-async def _load_known_engines(pool: Any) -> frozenset[str]:
+async def _load_known_engines(pool: Any) -> Mapping[str, str]:
     async with pool.acquire() as conn:
         rows = await conn.fetch("SELECT id FROM openinfra_engines")
-    return frozenset(row["id"] for row in rows)
+    return dashboard.public_engine_ids(row["id"] for row in rows)
 
 
 @router.get("/public-openinfra/requests")
 async def get_requests(engine: str = Query(...), db=Depends(get_db_logger)) -> Response:
-    """Every request event kept for one *engine*, newest first: shape and latency, no content."""
+    """Every request event kept for one *engine*, newest first: shape and latency, no content.
+
+    *engine* is the id the dashboard lists the engine under: its alias, when
+    its stored id looks like an address, which is resolved here and never
+    accepted in its place.
+    """
     pool = _published_pool(db)
     if len(engine) > MAX_NODE_ID_LENGTH:
         raise HTTPException(status_code=400, detail="engine is too long")
@@ -379,7 +408,8 @@ async def get_requests(engine: str = Query(...), db=Depends(get_db_logger)) -> R
     except Exception:
         logger.warning("openinfra engine list read failed", exc_info=True)
         raise HTTPException(status_code=503, detail=_UNAVAILABLE) from None
-    if engine not in known or engine in retired:
+    engine_id = known.get(engine)
+    if engine_id is None or engine_id in retired:
         raise HTTPException(status_code=404, detail="No such engine has reported.")
 
     async def compute() -> bytes | None:
@@ -387,11 +417,11 @@ async def get_requests(engine: str = Query(...), db=Depends(get_db_logger)) -> R
             pool.acquire() as conn,
             conn.transaction(isolation="repeatable_read", readonly=True),
         ):
-            document = await dashboard.build_requests(conn, engine, retired=retired)
+            document = await dashboard.build_requests(conn, engine_id, retired=retired)
         return None if document is None else _render(document)
 
     try:
-        body = await _REQUESTS.get((pool, engine, retired), compute)
+        body = await _REQUESTS.get((pool, engine_id, retired), compute)
     except Exception:
         logger.warning("openinfra requests read failed", exc_info=True)
         raise HTTPException(status_code=503, detail=_UNAVAILABLE) from None

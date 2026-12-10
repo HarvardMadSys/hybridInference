@@ -115,7 +115,7 @@ function JobLine({ job, now }: { job: ModelQueueJob; now: number }) {
 
 function BatchRequests({ model }: { model: ModelQueueModel }) {
   if (model.batch_queued === null || model.batch_queued === undefined) {
-    return <span className="text-gray-400">—</span>;
+    return <span className="text-gray-500">—</span>;
   }
   return (
     <>
@@ -145,7 +145,7 @@ function ModelRow({ model, now }: { model: ModelQueueModel; now: number }) {
       </td>
       <td className={TABLE_CELL}>
         {model.jobs.length === 0 ? (
-          <span className="text-gray-400">—</span>
+          <span className="text-gray-500">—</span>
         ) : (
           <div className="space-y-1">
             {model.jobs.map((job, index) => (
@@ -169,7 +169,7 @@ function ModelRow({ model, now }: { model: ModelQueueModel; now: number }) {
         {model.last_request_at ? (
           <span title={when(model.last_request_at)}>{relative(model.last_request_at, now)}</span>
         ) : (
-          <span className="text-gray-400">—</span>
+          <span className="text-gray-500">—</span>
         )}
       </td>
     </tr>
@@ -255,19 +255,28 @@ export function ModelQueueTab() {
 
   if (!queue.configured) {
     return (
-      <AdminSection title="Model queue" actions={refresh}>
+      <AdminSection
+        title="Model queue"
+        description="The on-demand model host this gateway is pointed at."
+        actions={refresh}
+      >
         <AdminEmptyState title="No model queue is configured">
-          Set <code>MODEL_QUEUE_STATUS_URL</code> under{' '}
-          {/* The link lands on the setting, opening the Advanced it sits under. */}
-          <Link
-            href="/dashboard/admin/settings?tab=providers#MODEL_QUEUE_STATUS_URL"
-            prefetch={false}
-            className="underline"
-          >
-            Settings → Providers → Advanced settings
-          </Link>{' '}
-          to the queue status address of an on-demand model host, such as an HPC cluster’s on-demand
-          proxy, and this page shows its jobs and the batch requests waiting for them.
+          <div className="mx-auto max-w-2xl">
+            Set{' '}
+            <code className="rounded bg-gray-100 px-1.5 py-0.5 font-mono text-[11px] text-gray-700">
+              MODEL_QUEUE_STATUS_URL
+            </code>{' '}
+            under {/* The link lands on the setting, opening the Advanced it sits under. */}
+            <Link
+              href="/dashboard/admin/settings?tab=providers#MODEL_QUEUE_STATUS_URL"
+              prefetch={false}
+              className="underline"
+            >
+              Settings → Providers → Advanced settings
+            </Link>{' '}
+            to the queue status address of an on-demand model host, such as an HPC cluster’s
+            on-demand proxy, and this page shows its jobs and the batch requests waiting for them.
+          </div>
         </AdminEmptyState>
       </AdminSection>
     );

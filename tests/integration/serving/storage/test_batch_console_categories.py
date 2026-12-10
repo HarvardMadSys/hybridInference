@@ -350,7 +350,7 @@ async def test_every_page_says_which_category_it_applied(store, console):
     empty = (
         await console.get("/user/batches", params={"category": "issues"}, headers=headers)
     ).json()
-    assert empty["data"] == [] and empty["category_filter"] is True
+    assert empty["data"] == []
     assert empty["category"] == "issues"
     for round_ in range(3):
         await _batch(store, owner, f"ok-{round_}", **INLINE, status="completed", **COUNTS_OK)
@@ -367,8 +367,8 @@ async def test_every_page_says_which_category_it_applied(store, console):
             headers=headers,
         )
     ).json()
-    assert second["category"] == "completed" and second["category_filter"] is True
+    assert second["category"] == "completed"
     # Unfiltered, and filtered by exact status as before: no category applied.
     for params in ({}, {"status": "completed"}):
         page = (await console.get("/user/batches", params=params, headers=headers)).json()
-        assert page["category_filter"] is True and page["category"] is None
+        assert page["category"] is None

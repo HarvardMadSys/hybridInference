@@ -28,14 +28,16 @@ openEval acts only on **research experiments**, whose ids start `oe-`. With
 its credential it:
 
 - creates a research experiment, always stopped, and replaces one while it is
-  stopped;
+  stopped. Its shadows get the user's prompt as written, or with the
+  researcher's text added, such as "Be concise." after the user's message (a
+  [prompt variant](experiments.md#prompt-variants));
 - stops and deletes research experiments;
 - reads whether the gateway takes research experiments, the account that signs
   in to openEval, the models and routes an experiment could use, and the
   measurements of research experiments.
 
-It never starts an experiment or makes one run more, and never reads a prompt,
-an answer or anything that names a user, a request or an endpoint. Only an
+It never starts an experiment or makes one run more, and never reads a user's
+prompt, an answer or anything that names a user, a request or an endpoint. Only an
 administrator starts a research experiment, in **Admin → Experiments**, and
 only an administrator registers a researcher's endpoint.
 
@@ -138,6 +140,10 @@ field.
 | `variant.target` | `mode: route`, with a `route_id` | Shadows go to one named route |
 | `caps.daily_requests` | set | Each experiment has a daily request cap |
 
+The policy is the same for both kinds of variant. The text a prompt variant
+adds is the researcher's own; no rule reads it, so you read it before you
+start the experiment ([Starting a research experiment](#starting-a-research-experiment)).
+
 A deployment holds at most 20 research experiments, a limit that creates made
 at the same moment cannot pass together. Admin creates none: saving
 a new experiment whose id starts `oe-` answers `400`. An administrator can
@@ -166,7 +172,7 @@ terms allow it.
 
 1. In openEval, reveal the endpoint's key. openEval shows it once; the
    researcher's server must accept that key and no other.
-2. In **Admin → Providers**, add the endpoint as an OpenAI-compatible
+2. In **Admin → Routing → Providers**, add the endpoint as an OpenAI-compatible
    provider, with its Base URL and that key.
 3. In **Admin → Routing → Create model**, create a model for the endpoint,
    such as `research-<name>`, with required role `admin` and one route on that
@@ -176,7 +182,8 @@ terms allow it.
 For each request an experiment copies, the endpoint receives what the gateway
 sends any OpenAI-compatible route: the messages, images included, the
 route's upstream model name, the sampling parameters, tools and response
-format, and the endpoint's key as a bearer token. The client's `user` and
+format, and the endpoint's key as a bearer token. For a prompt variant, the
+messages carry the experiment's text where it says. The client's `user` and
 `metadata` fields, its API key and its headers are not sent. The endpoint's
 answer is thrown away after it is measured, and users never see it.
 
@@ -190,6 +197,16 @@ experiment is marked **Research (openEval)**. Check its source model, target,
 rate and caps, then start it as any other experiment: the start asks you to
 confirm ([Starting and stopping](experiments.md#starting-and-stopping)). As for
 every experiment, nothing runs while experiments are switched off.
+
+A prompt variant also adds the researcher's text to each shadow's prompt. The
+table shows the text, and the start confirmation shows it in full. Read it as
+you would a query against your users' data. An instruction can make what the
+target measures depend on what a prompt says: "Answer in one word if the
+message is about health" would make answer length tell the topic of each
+prompt, which openEval reads in the samples. Start only an instruction that
+asks the same of every prompt, such as "Be concise.". The text cannot change
+while the experiment runs: openEval cannot replace a running experiment, and
+your own change asks you to confirm it.
 
 While an experiment runs, openEval can stop or delete it but not replace it
 (`409`, `experiment_running`); a proposal that would start or widen an
@@ -210,22 +227,44 @@ counts, outcomes, success rates, metrics with their confidence intervals,
 identical answers, cost, declines, shadow statuses, breakdowns by API and
 stream mode, and time series; and, for each sample, both arms' measurements.
 
-Never included: prompts or answers, user and credential owner ids, request
-ids, roles, the role, user, project and organization filters, error text,
-request metadata, administrators' account ids, endpoint ids and the breakdown
-by endpoint, and the sampling salt. No endpoint returns one sample's text.
+Each experiment includes its `variant_kind` (`engine` or `prompt`) and, for
+a prompt variant, the text it adds (`prompt`): the experiment's own text, not
+a user's.
+
+Never included: users' prompts or answers, user and credential owner ids,
+request ids, roles, the role, user, project and organization filters, error
+text, request metadata, administrators' account ids, endpoint ids and the
+breakdown by endpoint, and the sampling salt. No endpoint returns one sample's
+text.
 
 Times are to the minute. Each sample's `created_at` is cut to the minute the
 request was sampled in, and so are a summary's `first_at` and `last_at`, the
 first and newest sample of each version: with a request's size, API and stream
 mode, an exact time could single out who sent it. Admin shows the exact times.
 
+Nothing else in a page of samples tells a finer time. A sample's `id` is
+opaque: a string the gateway derives from the experiment and the sample under
+a key of its own. It names the same sample on every page, but two ids tell
+neither which sample was taken first nor how many results the gateway wrote
+between them, as the row ids Admin shows would. Pages run newest minute first
+and, within a minute, from the highest id to the lowest, not by time. Without
+`JWT_SECRET_KEY` the gateway reads no samples and answers `503`
+(`unavailable`).
+
+A page orders each minute it needs whole, so a minute may hold at most 5,000
+samples that match the page's filters: a page that needs a fuller one answers
+`422` (`minute_sample_limit`); narrow it with `outcome` or `version`. One pass
+through the pages returns every sample recorded before its first page exactly
+once. A sample recorded during the pass, as the newest minute's are, may come
+on a later page or not at all.
+
 The cursor that pages through samples is sealed: the gateway encrypts and
-authenticates it under a key it derives from `JWT_SECRET_KEY`, so it reveals
-nothing, a sample's time included, and openEval passes it back unchanged. A
-cursor that was changed, or issued for another experiment, answers `400`
-(`invalid_request`), as does one issued before `JWT_SECRET_KEY` changed; start
-again from the first page.
+authenticates it under another key it derives from `JWT_SECRET_KEY`, so it
+reveals nothing, a sample's time included, and openEval passes it back
+unchanged. A cursor that was changed, or issued for another experiment,
+answers `400` (`invalid_request`), as does one issued before `JWT_SECRET_KEY`
+changed or by a gateway that ordered samples otherwise; start again from the
+first page. Changing `JWT_SECRET_KEY` also gives every sample a new id.
 
 ## Research API
 
@@ -243,14 +282,17 @@ credential. Errors answer as `{"error": {"type": ..., "message": ...}}`.
 | `POST /experiments/{experiment_id}/stop` | Stop one |
 | `DELETE /experiments/{experiment_id}` | Delete one and its results |
 | `GET /experiments/{experiment_id}/summary` | The comparison of its two arms: `hours` (`1`, `6`, `24`, `168` or `720`) and `version` |
-| `GET /experiments/{experiment_id}/pairs` | Samples, newest first, each dated to the minute: `outcome`, `hours`, `version` and `limit` as in the [Admin API](experiments.md#admin-api), and a sealed `cursor` |
+| `GET /experiments/{experiment_id}/pairs` | Samples, newest minute first, each dated to the minute and named by an opaque `id`: `outcome`, `hours`, `version` and `limit` as in the [Admin API](experiments.md#admin-api), and a sealed `cursor` |
 
 A `PUT` body holds `expected_version` (`null` to create), `name`, `notes`,
 `source_model`, `target` (`model` and `route_id`), `rate`, `sample_by`,
 `filters` (`stream`, `source`, `max_prompt_chars` and `surfaces`), `caps`
 (`max_in_flight`, `daily_budget_usd`, `daily_requests` and `timeout_s`) and
-`expires_at`, at most 30 days ahead. The gateway sets the rest as the research
-policy requires.
+`expires_at`, at most 30 days ahead. An optional `prompt` makes the experiment
+a prompt variant: `system`, `user` or both, each `{"at": "start" | "end",
+"text": ...}`, as in [Prompt variants](experiments.md#prompt-variants). A
+replacement without `prompt` sends the shadows the user's prompt again. The
+gateway sets the rest as the research policy requires.
 
 | Error type | Status | Meaning |
 |---|---|---|
@@ -261,3 +303,4 @@ policy requires.
 | `research_cannot_start` | `403` | The save would start or widen an experiment |
 | `research_policy` | `422` | The save breaks the research policy |
 | `research_experiment_limit` | `422` | The deployment already holds 20 research experiments |
+| `minute_sample_limit` | `422` | A page of samples needs a minute holding more than 5,000 that match; narrow it with `outcome` or `version` |

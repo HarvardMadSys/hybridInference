@@ -11,6 +11,7 @@ import {
   FIELD_INVALID,
   TEXT_FIELD,
 } from '@/components/features/admin/adminStyles';
+import { Select } from '@/components/ui/Select';
 import type { ConfigEntry } from '@/lib/api/config';
 
 import { currentInput, type ConfigDraft } from './configDrafts';
@@ -27,6 +28,7 @@ import {
   DEPLOYMENT_TYPES,
   MODEL_TYPES,
   ROUTERS,
+  adapterLabel,
   advancedKeys,
   catalogText,
   catalogWithModels,
@@ -54,6 +56,7 @@ import {
   withRouter,
 } from './modelCatalog';
 import { NOT_A_LOGIN_FIELD } from './notALoginField';
+import { POLICY_DEFAULTS } from './routingPolicy';
 
 type View = 'models' | 'json';
 
@@ -98,6 +101,7 @@ export function ModelCatalogEditor({
   describedBy,
   serverError,
   disabled = false,
+  defaultRouter = POLICY_DEFAULTS.default_router,
 }: {
   entry: ConfigEntry;
   draft: ConfigDraft | undefined;
@@ -108,6 +112,8 @@ export function ModelCatalogEditor({
   describedBy?: string;
   serverError?: string;
   disabled?: boolean;
+  /** Resolved gateway `default_router` from `ROUTING_POLICY`, used for models that omit `router`. */
+  defaultRouter?: string;
 }) {
   const text = String(currentInput(entry, draft));
   const catalog = useMemo(() => parseCatalog(text), [text]);
@@ -124,7 +130,7 @@ export function ModelCatalogEditor({
   }
 
   return (
-    <div className="max-w-5xl">
+    <div>
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
         <p className="text-[11px] text-gray-500">{note}</p>
         <div
@@ -139,7 +145,7 @@ export function ModelCatalogEditor({
               aria-pressed={shown === option}
               disabled={option === 'models' && catalog === null}
               onClick={() => setView(option)}
-              className={`rounded px-2.5 py-0.5 font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
+              className={`inline-flex min-h-[32px] items-center rounded px-3 font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
                 shown === option
                   ? 'bg-white text-gray-900 shadow-sm'
                   : 'text-gray-500 hover:text-gray-900'
@@ -159,6 +165,7 @@ export function ModelCatalogEditor({
           describedBy={describedBy}
           serverError={serverError}
           disabled={disabled}
+          defaultRouter={defaultRouter}
         />
       ) : (
         json
@@ -175,6 +182,7 @@ function CatalogForm({
   describedBy,
   serverError,
   disabled,
+  defaultRouter,
 }: {
   entry: ConfigEntry;
   draft: ConfigDraft | undefined;
@@ -183,6 +191,7 @@ function CatalogForm({
   describedBy?: string;
   serverError?: string;
   disabled: boolean;
+  defaultRouter: string;
 }) {
   const listId = useId();
   const savedText = String(currentInput(entry, undefined));
@@ -227,13 +236,13 @@ function CatalogForm({
   const [search, setSearch] = useState('');
   const [confirmRemove, setConfirmRemove] = useState<string | null>(null);
 
-  const problems = useMemo(() => modelProblems(models), [models]);
+  const problems = useMemo(() => modelProblems(models, defaultRouter), [models, defaultRouter]);
   const saved = useMemo(() => parseDocument(savedText), [savedText]);
 
   /** Report the catalog these models make, with every complaint the form has. */
   const commit = (next: JsonObject[], uids: string[], errors: Record<string, string>) => {
     const document = catalogWithModels(catalog, next);
-    const formProblems = Object.values(modelProblems(next)).flat();
+    const formProblems = Object.values(modelProblems(next, defaultRouter)).flat();
     const fieldProblems = Object.values(errors);
     const all = [...formProblems, ...fieldProblems];
     let nextDraft: ConfigDraft | undefined;
@@ -349,7 +358,7 @@ function CatalogForm({
     >
       <datalist id={`${listId}-kinds`}>
         {ADAPTER_KINDS.map((kind) => (
-          <option key={kind} value={kind} />
+          <option key={kind} value={kind} label={adapterLabel(kind)} />
         ))}
       </datalist>
       <div className="flex flex-wrap items-center gap-2">
@@ -415,6 +424,7 @@ function CatalogForm({
                 .map(([, message]) => message)}
               refused={namedInRefusal(serverError, id)}
               kindsListId={`${listId}-kinds`}
+              defaultRouter={defaultRouter}
               confirmingRemove={confirmRemove === uid}
               onToggle={() => toggle(uid)}
               onChange={(next, dropErrorPrefixes) => setModel(index, next, dropErrorPrefixes)}
@@ -452,6 +462,7 @@ function ModelCard({
   fieldErrors,
   refused,
   kindsListId,
+  defaultRouter,
   confirmingRemove,
   onToggle,
   onChange,
@@ -472,6 +483,7 @@ function ModelCard({
   fieldErrors: string[];
   refused: boolean;
   kindsListId: string;
+  defaultRouter: string;
   confirmingRemove: boolean;
   onToggle: () => void;
   onChange: (model: JsonObject, dropErrorPrefixes?: readonly string[]) => void;
@@ -488,7 +500,8 @@ function ModelCard({
   const provider = stringAt(model, 'provider');
   const routes = routesOf(model);
   const context = shortTokens(model.context_length);
-  const router = effectiveRouter(model);
+  const explicitRouter = stringAt(model, 'router');
+  const router = effectiveRouter(model, defaultRouter);
   const cloudTtft = nimbusCloudTtft(model);
   const cloudMaxInputTokens = nimbusCloudMaxInputTokens(model);
   const issues = [...problems, ...fieldErrors];
@@ -510,15 +523,18 @@ function ModelCard({
           onClick={onToggle}
           aria-expanded={open}
           aria-controls={`${baseId}-body`}
-          className="flex min-w-0 flex-1 items-center gap-2 text-left"
+          className="flex min-h-8 min-w-0 flex-1 basis-full items-center gap-2 text-left sm:basis-0"
         >
           <span
             aria-hidden
-            className={`inline-block text-[10px] text-gray-400 transition-transform ${open ? 'rotate-90' : ''}`}
+            className={`inline-block text-[10px] text-gray-500 transition-transform ${open ? 'rotate-90' : ''}`}
           >
             ▶
           </span>
-          <span className="min-w-0 truncate font-mono text-[13px] font-semibold text-gray-900">
+          <span
+            className="min-w-0 truncate font-mono text-[13px] font-semibold text-gray-900"
+            title={id || undefined}
+          >
             {id || <span className="italic text-red-600">no id</span>}
           </span>
           {name && name !== id ? (
@@ -528,7 +544,7 @@ function ModelCard({
           ) : null}
         </button>
         <div className="flex flex-wrap items-center gap-1.5">
-          {provider ? <span className={CHIP}>{provider}</span> : null}
+          {provider ? <span className={CHIP}>{adapterLabel(provider)}</span> : null}
           <span className={CHIP}>
             {routes ? `${routes.length} ${routes.length === 1 ? 'route' : 'routes'}` : '1 endpoint'}
           </span>
@@ -579,11 +595,11 @@ function ModelCard({
               />
               <TextInput
                 id={fid('provider')}
-                label="Provider"
+                label="Default adapter"
                 mono
                 value={provider}
                 list={kindsListId}
-                hint="Adapter for routes that name no kind."
+                hint="Adapter for routes that name no kind; stored as its ID."
                 onChange={(value) => setText('provider', value)}
               />
               <TextInput
@@ -706,16 +722,21 @@ function ModelCard({
               <SelectInput
                 id={fid('router')}
                 label="Router"
-                value={router}
+                value={explicitRouter}
                 options={ROUTERS}
+                defaultLabel={`Gateway default (${defaultRouter})`}
                 hint={
                   router === 'nimbus'
                     ? 'RouteWise sub-parameters (router_params.routewise) stay under Advanced.'
                     : 'Extra router parameters (router_params), if any, are under Advanced.'
                 }
-                onChange={(value) =>
-                  onChange(withRouter(model, value), value === 'nimbus' ? undefined : ['nimbus-'])
-                }
+                onChange={(value) => {
+                  const nextEffective = value || defaultRouter;
+                  onChange(
+                    withRouter(model, value, defaultRouter),
+                    nextEffective === 'nimbus' ? undefined : ['nimbus-'],
+                  );
+                }}
               />
               {router === 'nimbus' ? (
                 <>
@@ -1081,7 +1102,7 @@ function AdvancedSection({
       >
         <span
           aria-hidden
-          className={`inline-block text-[10px] text-gray-400 transition-transform ${open ? 'rotate-90' : ''}`}
+          className={`inline-block text-[10px] text-gray-500 transition-transform ${open ? 'rotate-90' : ''}`}
         >
           ▶
         </span>
@@ -1308,20 +1329,19 @@ function SelectInput({
       <label htmlFor={id} className={LABEL}>
         {label}
       </label>
-      <select
+      <Select
         id={id}
         value={value}
+        options={[
+          ...(defaultLabel !== undefined ? [{ value: '', label: defaultLabel }] : []),
+          ...all.map((option) => ({ value: option, label: option })),
+        ]}
+        onValueChange={onChange}
         aria-describedby={hint ? `${id}-hint` : undefined}
-        onChange={(event) => onChange(event.target.value)}
-        className={`${TEXT_FIELD}`}
-      >
-        {defaultLabel !== undefined ? <option value="">{defaultLabel}</option> : null}
-        {all.map((option) => (
-          <option key={option} value={option}>
-            {option}
-          </option>
-        ))}
-      </select>
+        searchable={false}
+        size="lg"
+        className="w-full"
+      />
       {hint ? (
         <p id={`${id}-hint`} className={HINT}>
           {hint}

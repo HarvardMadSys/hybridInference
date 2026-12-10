@@ -733,18 +733,27 @@ async def test_cny_dispatch_charges_native_once_and_reports_the_usd_equivalent(
 
 
 @pytest.mark.parametrize("target", TARGETS)
-async def test_cny_zero_price_is_a_known_zero_and_never_charges(
-    target, cny_policy, observed_charges
+@pytest.mark.parametrize(
+    ("pricing", "charge", "cost"),
+    [
+        # A resolvable price of zero is a known zero, never the unknown marker.
+        pytest.param(ZERO_PRICING, 0.0, ("billed", 0.0), id="zero-price-is-a-known-zero"),
+        # Unknown pricing is reported as unknown, not coerced to a zero charge.
+        pytest.param(None, None, ("unknown", None), id="unknown-pricing-is-reported-unknown"),
+    ],
+)
+async def test_cny_zero_or_unknown_pricing_never_charges(
+    target, pricing, charge, cost, cny_policy, observed_charges
 ):
     app, services, upstream, embedder = _setup()
-    _set_pricing(upstream=upstream, embedder=embedder, pricing=ZERO_PRICING)
+    _set_pricing(upstream=upstream, embedder=embedder, pricing=pricing)
 
     result = await dispatch_item(
         app=app,
         services=services,
         user_ctx=_owner(),
         body=_BODIES[target],
-        batch_id="batch-cny-zero",
+        batch_id="batch-cny-free",
         target=target,
         protocol_profile="2023-06-01" if target == "messages" else None,
     )
@@ -752,34 +761,8 @@ async def test_cny_zero_price_is_a_known_zero_and_never_charges(
     assert result.error is None, result
     assert await _native_increments(services) == []
     services.operational_store.increment_user_cost.assert_not_awaited()
-    # A resolvable price of zero is a known zero, never the unknown marker.
-    assert observed_charges == [0.0]
-    assert (result.cost_status, result.cost_usd) == ("billed", 0.0)
-
-
-@pytest.mark.parametrize("target", TARGETS)
-async def test_cny_unknown_pricing_is_reported_unknown_and_never_charges(
-    target, cny_policy, observed_charges
-):
-    app, services, upstream, embedder = _setup()
-    _set_pricing(upstream=upstream, embedder=embedder, pricing=None)
-
-    result = await dispatch_item(
-        app=app,
-        services=services,
-        user_ctx=_owner(),
-        body=_BODIES[target],
-        batch_id="batch-cny-unknown",
-        target=target,
-        protocol_profile="2023-06-01" if target == "messages" else None,
-    )
-
-    assert result.error is None, result
-    assert await _native_increments(services) == []
-    services.operational_store.increment_user_cost.assert_not_awaited()
-    # Unknown pricing is reported as unknown, not coerced to a zero charge.
-    assert observed_charges == [None]
-    assert (result.cost_status, result.cost_usd) == ("unknown", None)
+    assert observed_charges == [charge]
+    assert (result.cost_status, result.cost_usd) == cost
 
 
 async def test_cny_message_error_answer_is_not_billed(monkeypatch, cny_policy, observed_charges):

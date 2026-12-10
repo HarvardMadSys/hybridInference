@@ -9,7 +9,12 @@ from fastapi import FastAPI, Request
 from httpx import ASGITransport, AsyncClient
 
 from serving.audit import AuditActor
-from serving.exceptions import AmbiguousAPIKeyError, LoginNameTakenError
+from serving.exceptions import (
+    AccountKeysExpiredError,
+    AccountKeysSuspendedError,
+    AmbiguousAPIKeyError,
+    LoginNameTakenError,
+)
 from serving.servers.deps import AppServices, verify_admin_access
 from serving.servers.routers import admin as admin_router
 from serving.servers.routers.admin.users import derive_service_login_name
@@ -153,6 +158,36 @@ async def test_create_service_account_refuses_an_invalid_login_name(client, logi
     op_store.create_service_account.assert_not_awaited()
     # Refused before the administrator was asked to confirm anything.
     op_store.get_user_by_id.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "name", ["Nightly\nbot", "Nightly\tbot", "Nightly\x00bot", "Nightly\u2028bot", "Bot\u202e"]
+)
+@pytest.mark.asyncio
+async def test_create_service_account_refuses_a_name_with_a_control_character(client, name):
+    """The name is a display name like any other, and holds the same characters."""
+    http, op_store, _log_action = client
+    response = await http.post(
+        "/admin/service-accounts",
+        headers={"Authorization": "Bearer [REDACTED]"},
+        json={"name": name, "login_name": "nightly-bot", "password": ADMIN_PASSWORD},
+    )
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"][0]["loc"] == ["body", "name"]
+    op_store.create_service_account.assert_not_awaited()
+    op_store.get_user_by_id.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_create_service_account_trims_a_line_break_from_the_ends(client):
+    http, op_store, _log_action = client
+    response = await http.post(
+        "/admin/service-accounts",
+        headers={"Authorization": "Bearer [REDACTED]"},
+        json={"name": " Nightly bot\r\n", "password": ADMIN_PASSWORD},
+    )
+    assert response.status_code == 201, response.text
+    assert op_store.create_service_account.await_args.kwargs["user_name"] == "Nightly bot"
 
 
 @pytest.mark.asyncio
@@ -308,6 +343,40 @@ async def test_rotate_service_account_key_with_several_keys_needs_a_prefix(rotat
     )
     assert response.status_code == 409
     assert "several active API keys" in response.json()["detail"]
+    log_action.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_rotate_service_account_key_is_refused_while_its_keys_are_suspended(
+    rotating_client,
+):
+    """The store gives no key of an account whose keys are suspended a new secret."""
+    http, op_store, log_action, _accounts = rotating_client
+    op_store.rotate_key.side_effect = AccountKeysSuspendedError()
+    response = await http.post(
+        ROTATE_PATH,
+        headers={"Authorization": "Bearer [REDACTED]"},
+        json={"password": ADMIN_PASSWORD},
+    )
+    assert response.status_code == 409
+    assert response.json()["detail"] == AccountKeysSuspendedError.MESSAGE
+    log_action.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_rotate_service_account_key_refused_once_its_key_expiry_has_passed(
+    rotating_client,
+):
+    """The new secret would be expired from the start, so the store gives none."""
+    http, op_store, log_action, _accounts = rotating_client
+    op_store.rotate_key.side_effect = AccountKeysExpiredError()
+    response = await http.post(
+        ROTATE_PATH,
+        headers={"Authorization": "Bearer [REDACTED]"},
+        json={"password": ADMIN_PASSWORD},
+    )
+    assert response.status_code == 409
+    assert response.json()["detail"] == AccountKeysExpiredError.MESSAGE
     log_action.assert_not_awaited()
 
 

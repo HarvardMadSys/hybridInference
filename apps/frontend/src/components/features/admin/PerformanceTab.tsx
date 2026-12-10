@@ -48,11 +48,13 @@ function PerformanceMetricsCard({ metric }: { metric: AdminPerformanceMetricsWin
     <div className="rounded-xl border border-gray-200 bg-white px-3 py-2.5 shadow-sm">
       <div className="flex items-center justify-between">
         <div className="text-[12px] font-semibold text-gray-900">{metric.label}</div>
-        <div className="text-[10px] text-gray-400">{metric.window_minutes}m window</div>
+        <div className="text-[10px] text-gray-500">
+          {formatWindowMinutes(metric.window_minutes)} window
+        </div>
       </div>
       <table className="mt-2 w-full">
         <thead>
-          <tr className="text-[10px] uppercase tracking-wider text-gray-400 font-medium">
+          <tr className="text-[10px] uppercase tracking-wider text-gray-500 font-medium">
             <th className="py-1 text-left">Metric</th>
             <th className="py-1 text-right">n</th>
             <th className="py-1 text-right">p50</th>
@@ -60,7 +62,7 @@ function PerformanceMetricsCard({ metric }: { metric: AdminPerformanceMetricsWin
             <th className="py-1 text-right">p99</th>
           </tr>
         </thead>
-        <tbody className="[&>tr+tr>td]:border-t [&>tr+tr>td]:border-gray-100">
+        <tbody className="divide-y divide-gray-100">
           {rows.map((row) => (
             <tr key={row.title}>
               <td className="py-1.5 text-[11px] text-gray-600">{row.title}</td>
@@ -82,6 +84,13 @@ function PerformanceMetricsCard({ metric }: { metric: AdminPerformanceMetricsWin
       </table>
     </div>
   );
+}
+
+/** 60 -> 1h, 1440 -> 1d, 10080 -> 7d; anything not a whole hour stays in minutes. */
+export function formatWindowMinutes(minutes: number): string {
+  if (minutes >= 1440 && minutes % 1440 === 0) return `${minutes / 1440}d`;
+  if (minutes >= 60 && minutes % 60 === 0) return `${minutes / 60}h`;
+  return `${minutes}m`;
 }
 
 export function PerformanceTab() {
@@ -106,17 +115,17 @@ export function PerformanceTab() {
     <div className="mt-5 space-y-6">
       <ProviderPerformanceTab />
       <div>
-        <div className="mb-2 flex items-center justify-between">
+        <div className="mb-2 flex flex-wrap items-start justify-between gap-x-4 gap-y-2">
           <div>
             <h2 className="text-[14px] font-semibold text-gray-900">Performance metrics</h2>
-            <p className="text-[11px] text-gray-400">
+            <p className="text-[11px] text-gray-500">
               Prompt/response length, time-to-first-token, and inter-token latency distributions.
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex shrink-0 items-center gap-2">
             <ComputedAt at={data?.generated_at} refreshing={data?.refreshing} />
             {perfMetricsLoading && (
-              <span className="h-4 w-4 animate-spin rounded-full border-2 border-gray-200 border-t-gray-900" />
+              <span className="h-4 w-4 shrink-0 animate-spin rounded-full border-2 border-gray-200 border-t-gray-900" />
             )}
             <button
               type="button"
@@ -129,14 +138,14 @@ export function PerformanceTab() {
           </div>
         </div>
         {perfMetrics.length > 0 ? (
-          <div className="grid gap-3 lg:grid-cols-2 xl:grid-cols-2">
+          <div className="grid gap-3 md:grid-cols-2">
             {perfMetrics.map((metric) => (
               <PerformanceMetricsCard key={metric.key} metric={metric} />
             ))}
           </div>
         ) : !perfMetricsLoading ? (
           <div className="rounded-xl border border-dashed border-gray-200 py-8 text-center">
-            <p className="text-[13px] text-gray-400">No performance metrics available.</p>
+            <p className="text-[13px] text-gray-500">No performance metrics available.</p>
           </div>
         ) : null}
       </div>

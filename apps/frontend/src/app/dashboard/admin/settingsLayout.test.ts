@@ -257,8 +257,6 @@ describe('settingsLayout', () => {
           ['ALERT_RULES', 'application'],
           ['SITE_CONFIGURATION', 'application'],
           ['SITE_BRANDING', 'application'],
-          // An older backend keeps the catalog with the other documents.
-          ['MODEL_CATALOG', 'application'],
         ].map(([key, category]) => [key, sectionOfKey(key, category)]),
       ),
     ).toEqual({
@@ -291,7 +289,6 @@ describe('settingsLayout', () => {
       ALERT_RULES: 'application:alert-rules',
       SITE_CONFIGURATION: 'application:site-configuration',
       SITE_BRANDING: 'application:branding',
-      MODEL_CATALOG: 'application',
     });
     // The alert channel edits its three webhooks together, and Email is one
     // card: neither is ever split.

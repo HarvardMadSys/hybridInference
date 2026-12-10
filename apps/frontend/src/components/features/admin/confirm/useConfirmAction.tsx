@@ -22,12 +22,15 @@ export interface ConfirmRequest {
   tone?: 'default' | 'danger';
   /** A typed confirmation for the most destructive actions: Confirm waits for this exact text. */
   requireText?: string;
+  /** A reason field Confirm waits for; `run` receives it trimmed. */
+  requireReason?: { label: string; placeholder?: string };
   /**
    * What the write saves, when several in-place editors share this
    * confirmation: `savingKey` then tells each one whether the save is its own.
    */
   key?: string;
-  run: () => Promise<void>;
+  /** Receives the trimmed reason when `requireReason` is set, otherwise ''. */
+  run: (reason: string) => Promise<void>;
 }
 
 /**
@@ -75,6 +78,8 @@ export function useConfirmAction(): ConfirmAction {
   const [savingKey, setSavingKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [typed, setTyped] = useState('');
+  const [reason, setReason] = useState('');
+  const reasonRef = useRef<HTMLTextAreaElement>(null);
   const inFlight = useRef(false);
   // The open confirmation, set the moment it opens. A request that resolves
   // after a read (a count, a preview) can arrive while another confirmation is
@@ -88,6 +93,7 @@ export function useConfirmAction(): ConfirmAction {
     openRef.current = next;
     setError(null);
     setTyped('');
+    setReason('');
     setPending(next);
     return true;
   }, []);
@@ -98,6 +104,7 @@ export function useConfirmAction(): ConfirmAction {
     setPending(null);
     setError(null);
     setTyped('');
+    setReason('');
   }, []);
 
   /** Run one write as the busy one; the caller has checked that none runs. */
@@ -130,18 +137,19 @@ export function useConfirmAction(): ConfirmAction {
   const confirm = useCallback(async () => {
     const current = openRef.current;
     if (!current || inFlight.current) return;
-    if (current.requireText !== undefined && typed !== current.requireText) return;
+    if (!confirmable(current, typed, reason)) return;
     setError(null);
     try {
-      await runWrite(current.key, current.run);
+      await runWrite(current.key, () => current.run(reason.trim()));
       openRef.current = null;
       setPending(null);
       setTyped('');
+      setReason('');
     } catch (e) {
       // Still open, with the error: it stays the confirmation until retried or cancelled.
       setError(getErrorMessage(e));
     }
-  }, [typed, runWrite]);
+  }, [typed, reason, runWrite]);
 
   const dialog = pending ? (
     <ConfirmDialog
@@ -152,11 +160,27 @@ export function useConfirmAction(): ConfirmAction {
       tone={pending.tone}
       busy={busy}
       error={error}
-      confirmDisabled={pending.requireText !== undefined && typed !== pending.requireText}
+      confirmDisabled={!confirmable(pending, typed, reason)}
+      initialFocusRef={pending.requireReason ? reasonRef : undefined}
       onConfirm={() => void confirm()}
       onCancel={close}
     >
       {pending.body}
+      {pending.requireReason ? (
+        <label className="block text-[12px] font-medium text-gray-700">
+          {pending.requireReason.label}
+          <textarea
+            ref={reasonRef}
+            value={reason}
+            onChange={(event) => setReason(event.target.value)}
+            disabled={busy}
+            required
+            rows={3}
+            placeholder={pending.requireReason.placeholder}
+            className="mt-1 w-full rounded-md border border-gray-300 bg-white px-2.5 py-1.5 text-[13px] font-normal text-gray-900 placeholder:text-gray-500 focus:border-gray-500 focus:outline-none disabled:opacity-60"
+          />
+        </label>
+      ) : null}
       {pending.requireText !== undefined ? (
         <label className="block text-[12px] text-gray-700">
           Type <span className="font-mono font-semibold">{pending.requireText}</span> to confirm.
@@ -182,4 +206,9 @@ export function useConfirmAction(): ConfirmAction {
     savingKey,
     open: pending !== null,
   };
+}
+
+function confirmable(request: ConfirmRequest, typed: string, reason: string): boolean {
+  if (request.requireText !== undefined && typed !== request.requireText) return false;
+  return !request.requireReason || reason.trim() !== '';
 }

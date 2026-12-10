@@ -138,8 +138,8 @@ export function OffloadRoutePanel({
       : [
           draftRouteId !== offload.route_id,
           !validatedWait.ok || validatedWait.value !== offload.wait_seconds,
-          !validatedLimit.ok || validatedLimit.value !== (offload.engine_queue_limit ?? null),
-          !validatedMaxInput.ok || validatedMaxInput.value !== (offload.max_input_tokens ?? null),
+          !validatedLimit.ok || validatedLimit.value !== offload.engine_queue_limit,
+          !validatedMaxInput.ok || validatedMaxInput.value !== offload.max_input_tokens,
         ].filter(Boolean).length;
   // A new offload route is one change, whatever its prefilled settings. Its
   // other fields can be filled in first, but it can be saved only with a route.
@@ -379,7 +379,7 @@ export function OffloadRoutePanel({
       )}
 
       {editable && (
-        <p className="mt-2 text-[11px] leading-5 text-gray-400">
+        <p className="mt-2 text-[11px] leading-5 text-gray-500">
           {maxWaitSeconds !== null
             ? `The outbound queue for a remote route gives up at ${maxWaitSeconds}s, its acquire timeout, and offloads the request then; a longer wait gives a local engine longer to start answering. `
             : ''}
@@ -393,7 +393,7 @@ export function OffloadRoutePanel({
       )}
 
       {editable && (
-        <p className="mt-2 text-[11px] leading-5 text-gray-400">
+        <p className="mt-2 text-[11px] leading-5 text-gray-500">
           A request whose prompt is estimated at more than the max offload input is never sent to
           the offload route, not even as the last resort: it waits for the model&apos;s other routes
           however long they take, and fails if none of them can take it. The estimate counts

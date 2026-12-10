@@ -1,10 +1,10 @@
 """The length rule for the gateway's shared tokens, and where it applies.
 
-``ADMIN_TOKEN``, ``GATEWAY_GRANT_DISPATCH_TOKEN`` and ``OPENINFRA_INGEST_TOKEN``
-are each one string with no account behind it (``serving.utils.shared_secrets``).
-A short one is refused where it would be stored, passed over when a stored
-value wins, and stops the gateway from starting when it comes from the
-environment alone.
+``ADMIN_TOKEN``, ``GATEWAY_GRANT_DISPATCH_TOKEN``, ``OPENINFRA_INGEST_TOKEN`` and
+``OPENINFRA_HISTORY_PASSWORD`` are each one string with no account behind it
+(``serving.utils.shared_secrets``). A short one is refused where it would be
+stored, passed over when a stored value wins, and stops the gateway from
+starting when it comes from the environment alone.
 """
 
 from __future__ import annotations
@@ -21,7 +21,12 @@ from serving.utils.shared_secrets import (
 )
 from tests.fixtures.app_config_store import FakeAppConfigStore, row
 
-SHARED_TOKENS = ("ADMIN_TOKEN", "GATEWAY_GRANT_DISPATCH_TOKEN", "OPENINFRA_INGEST_TOKEN")
+SHARED_TOKENS = (
+    "ADMIN_TOKEN",
+    "GATEWAY_GRANT_DISPATCH_TOKEN",
+    "OPENINFRA_INGEST_TOKEN",
+    "OPENINFRA_HISTORY_PASSWORD",
+)
 GOOD = "g0Od-shared-token-" + "x" * (MIN_SHARED_SECRET_LENGTH - 18)
 SHORT = "short-shared-token"
 

@@ -18,32 +18,64 @@ mtime-based invalidation).
 
 Frontend access is gated by ``get_current_user`` (JWT — the same dependency the
 dashboard uses); the upstream model calls are billed to the ``RAG_API_KEY``
-account.
+account, or, for a signed-in user, made on that user's behalf
+(``X-On-Behalf-Of``, with the assertion :mod:`serving.auth.on_behalf` signs for each
+call's user, route and model) and billed to them.
+
+``/v1/rag/mcp`` serves the same index to MCP clients, authenticated by the
+caller's API key: the retrieval step alone, since the client is a model already.
+
+Both routes read their body under the caller's intake slot
+(:func:`serving.servers.concurrency._take_intake_slot`), as the inference
+routes do, within the request body limit of ``/v1/rag/``
+(:data:`serving.servers.middleware.body_limit.RAG_MAX_BODY_BYTES`). A chat
+request carries at most :data:`MAX_CHAT_MESSAGES` turns of at most
+:data:`MAX_MESSAGE_CHARS` characters each. Every turn is decoded and validated,
+and the prompt keeps only the last
+:data:`~serving.rag.pipeline.MAX_HISTORY_MESSAGES` before the question.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
-from typing import Any
+from contextlib import asynccontextmanager, suppress
+from functools import cached_property
+from typing import TYPE_CHECKING, Any
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
+from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, Field, ValidationError
 from starlette.background import BackgroundTask
 
+from serving.auth import on_behalf
 from serving.config.distribution import DistributionConfigError, get_active_distribution_config
+from serving.rag import docs_mcp
 from serving.rag.config import RagSettings, load_rag_settings
 from serving.rag.embedder import HashEmbedder
-from serving.rag.pipeline import build_messages, sources_payload
-from serving.rag.store import VectorStore
+from serving.rag.pipeline import MAX_HISTORY_MESSAGES, build_messages, sources_payload
+from serving.rag.store import Record, VectorStore
+from serving.servers.auth import verify_api_key
+from serving.servers.concurrency import _take_intake_slot
 from serving.servers.deps import get_current_user
 from serving.servers.streaming_response import ClosingStreamingResponse
 from serving.utils.logging import get_logger
 
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+
+    from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+    from starlette.types import Message, Receive, Scope, Send
+
+    from serving.servers.concurrency import UserConcurrencyLimiter
+
 logger = get_logger(__name__)
 router = APIRouter(prefix="/v1/rag", tags=["RAG"])
+
+# Where an application keeps its running docs MCP transport (docs_mcp_transport).
+MCP_STATE = "docs_mcp"
 
 # Streaming/embedding timeout: each streamed chunk resets the read clock, so the
 # read timeout only bounds stalls, not total duration; embeddings are fast.
@@ -92,17 +124,34 @@ async def _load_store() -> VectorStore | None:
     return _store
 
 
+#: The most turns a chat request may carry. Each is decoded and validated, but
+#: the prompt keeps only the last
+#: :data:`~serving.rag.pipeline.MAX_HISTORY_MESSAGES` before the question, and
+#: the console sends no more than those; a client that sends a whole
+#: conversation has room for 25 questions and their answers.
+MAX_CHAT_MESSAGES = 50
+
+#: The longest role a turn may name. The prompt keeps ``user`` and
+#: ``assistant`` turns and passes over any other; no role is longer than this.
+MAX_ROLE_CHARS = 32
+
+#: The longest a turn may be, in characters: about 8,000 tokens, far past a
+#: typed question and an answer at ``RAG_MAX_TOKENS`` (1,024 tokens unless
+#: set). The question is embedded and sent to the model on the caller's account.
+MAX_MESSAGE_CHARS = 32_000
+
+
 class RagMessage(BaseModel):
     """One chat turn."""
 
-    role: str
-    content: str
+    role: str = Field(max_length=MAX_ROLE_CHARS)
+    content: str = Field(max_length=MAX_MESSAGE_CHARS)
 
 
 class RagChatRequest(BaseModel):
     """Request body for the RAG chat endpoint."""
 
-    messages: list[RagMessage] = Field(..., min_length=1)
+    messages: list[RagMessage] = Field(..., min_length=1, max_length=MAX_CHAT_MESSAGES)
     top_k: int | None = Field(default=None, ge=1, le=20)
     stream: bool = True
 
@@ -116,19 +165,32 @@ class RagChatRequest(BaseModel):
 # users of the RAG_API_KEY account.
 _USER_AGENT = "doc_assistant"
 
+# The routes the self-calls are asserted for (serving.auth.on_behalf.ROUTES).
+_EMBEDDINGS_ROUTE = on_behalf.ROUTES["/v1/embeddings"]
+_CHAT_ROUTE = on_behalf.ROUTES["/v1/chat/completions"]
 
-def _auth_headers(settings: RagSettings, on_behalf_of: str | None = None) -> dict[str, str]:
+
+def _auth_headers(
+    settings: RagSettings, on_behalf_of: str | None, *, route: str, model: str
+) -> dict[str, str]:
+    """Headers of a self-call to *route* (a name in :data:`serving.auth.on_behalf.ROUTES`) for *model*."""
     headers = {
         "Authorization": f"Bearer {settings.api_key}",
         "Content-Type": "application/json",
         "User-Agent": _USER_AGENT,
     }
     # Attribute the self-call to the real end user (verified by JWT at
-    # /v1/rag/chat) rather than to the shared RAG_API_KEY account. The gateway
-    # honors this header only for the trusted RAG service key, so a stray value
-    # on any other key is ignored.
+    # /v1/rag/chat, by API key at /v1/rag/mcp) rather than to the shared
+    # RAG_API_KEY account. The gateway honors this header only from the RAG
+    # service key, with the assertion signed here for this user, route and
+    # model: the key alone names nobody.
     if on_behalf_of:
         headers["X-On-Behalf-Of"] = on_behalf_of
+        # Without API_KEY_SECRET no key is hashed either: the header is ignored.
+        with suppress(ValueError):
+            headers[on_behalf.ASSERTION_HEADER] = on_behalf.mint_assertion(
+                on_behalf_of, route, model
+            )
     return headers
 
 
@@ -136,7 +198,10 @@ def _require_api_key(settings: RagSettings) -> None:
     if not settings.api_key:
         raise HTTPException(
             status_code=503,
-            detail="RAG is not configured: set RAG_API_KEY to a valid user API key.",
+            detail=(
+                "RAG is not configured: set RAG_API_KEY to the API key of an account "
+                "kept for the assistant."
+            ),
         )
 
 
@@ -144,14 +209,20 @@ def _map_upstream_error(status: int, where: str) -> HTTPException:
     """Translate an upstream status into a client-facing error.
 
     429 (rate/quota) passes through so the caller sees it; an auth failure means
-    our ``RAG_API_KEY`` is bad (a server misconfig, not the client's fault) and
-    maps to 502; anything else maps to 502.
+    our ``RAG_API_KEY`` is bad, or ``RAG_API_BASE_URL`` reaches a gateway that
+    cannot check the assertion each call carries (another ``API_KEY_SECRET``,
+    or a clock more than 30 s apart): a server misconfig, not the client's
+    fault, so it maps to 502; anything else maps to 502.
     """
     if status == 429:
         return HTTPException(status_code=429, detail=f"RAG {where}: rate/quota exceeded.")
     if status in (401, 403):
         return HTTPException(
-            status_code=502, detail=f"RAG {where}: auth failed (check RAG_API_KEY)."
+            status_code=502,
+            detail=(
+                f"RAG {where}: auth failed (check RAG_API_KEY, and that RAG_API_BASE_URL "
+                "reaches this gateway)."
+            ),
         )
     return HTTPException(status_code=502, detail=f"RAG {where}: upstream error ({status}).")
 
@@ -166,7 +237,7 @@ async def _gateway_embed(
         async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT) as client:
             resp = await client.post(
                 url,
-                headers=_auth_headers(settings, on_behalf_of),
+                headers=_auth_headers(settings, on_behalf_of, route=_EMBEDDINGS_ROUTE, model=model),
                 json={"model": model, "input": text},
             )
     except httpx.HTTPError as exc:
@@ -204,7 +275,9 @@ async def _gateway_chat_json(
     try:
         async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT_JSON) as client:
             resp = await client.post(
-                url, headers=_auth_headers(settings, on_behalf_of), json=payload
+                url,
+                headers=_auth_headers(settings, on_behalf_of, route=_CHAT_ROUTE, model=model),
+                json=payload,
             )
     except httpx.HTTPError as exc:
         logger.warning(f"rag chat call failed: {exc}")
@@ -244,7 +317,10 @@ async def _open_chat_stream(
     }
     client = httpx.AsyncClient(timeout=_HTTP_TIMEOUT)
     request = client.build_request(
-        "POST", url, headers=_auth_headers(settings, on_behalf_of), json=payload
+        "POST",
+        url,
+        headers=_auth_headers(settings, on_behalf_of, route=_CHAT_ROUTE, model=model),
+        json=payload,
     )
     try:
         resp = await client.send(request, stream=True)
@@ -324,9 +400,45 @@ def _is_json_content_type(content_type: str) -> bool:
     )
 
 
+def _concurrency_limiter(request: Request) -> UserConcurrencyLimiter | None:
+    """The application's per-user limiter, or None in an application without one."""
+    services = getattr(request.app.state, "services", None)
+    return getattr(services, "user_concurrency_limiter", None)
+
+
+@asynccontextmanager
+async def _intake_slot(
+    request: Request, user: dict[str, Any], limiter: UserConcurrencyLimiter | None
+) -> AsyncIterator[None]:
+    """Hold one of the caller's intake slots while its body is read.
+
+    The budget the inference routes read their bodies under
+    (:data:`~serving.servers.concurrency.INTAKE_USER_CONCURRENCY_LIMIT`), taken
+    before anything of the body is read, so a caller has only a few bodies
+    arriving and being decoded at once; past that the request is refused with
+    the concurrency 429, its body unread. It is given back before the request
+    embeds or generates anything: those calls take the caller's slots of
+    their own, and must not wait on this one.
+    """
+    key = None if limiter is None else await _take_intake_slot(request, user, limiter)
+    try:
+        yield
+    finally:
+        if limiter is not None and key is not None:
+            limiter.release(key)
+
+
+async def _read_body(request: Request) -> bytes:
+    try:
+        return await request.body()
+    except Exception:
+        raise HTTPException(status_code=400, detail="There was an error parsing the body") from None
+
+
 async def _authenticated_chat_body(
     request: Request,
-    _user: dict[str, Any] = Depends(_require_rag_enabled),
+    user: dict[str, Any] = Depends(_require_rag_enabled),
+    limiter: UserConcurrencyLimiter | None = Depends(_concurrency_limiter),
 ) -> RagChatRequest:
     """Read and validate the chat body once the caller is authenticated.
 
@@ -335,18 +447,22 @@ async def _authenticated_chat_body(
     request could make the server parse whatever it sent before refusing it.
     This dependency depends on authentication, so the body is not read until
     the caller is known; it answers an invalid body the way FastAPI would, with
-    a 422 that names the fields.
+    a 422 that names the fields. The body is read, decoded and validated under
+    the caller's intake slot (:func:`_intake_slot`).
     """
-    try:
-        raw = await request.body()
-    except Exception:
-        raise HTTPException(status_code=400, detail="There was an error parsing the body") from None
+    async with _intake_slot(request, user, limiter):
+        return _validated_chat_body(request, await _read_body(request))
+
+
+def _validated_chat_body(request: Request, raw: bytes) -> RagChatRequest:
     payload: Any = None
     if raw:
         if _is_json_content_type(request.headers.get("content-type", "")):
             try:
                 payload = json.loads(raw)
-            except ValueError as exc:
+            # A body nested deeper than the decoder goes, ten thousand brackets,
+            # raises RecursionError: not valid JSON to this route either.
+            except (ValueError, RecursionError) as exc:
                 position = exc.pos if isinstance(exc, json.JSONDecodeError) else 0
                 raise RequestValidationError(
                     [
@@ -360,6 +476,14 @@ async def _authenticated_chat_body(
                 ) from None
         else:
             payload = raw
+    # Counted before any turn is validated, as the inference routes count
+    # theirs (serving.protocols.request_limits).
+    messages = payload.get("messages") if isinstance(payload, dict) else None
+    if isinstance(messages, list) and len(messages) > MAX_CHAT_MESSAGES:
+        message = f"List should have at most {MAX_CHAT_MESSAGES} items, not {len(messages)}"
+        raise RequestValidationError(
+            [{"type": "too_long", "loc": ("body", "messages"), "msg": message}]
+        )
     try:
         return RagChatRequest.model_validate(payload)
     except ValidationError as exc:
@@ -404,9 +528,10 @@ async def rag_chat(
             detail="RAG index not built. Run `python -m serving.rag.ingest` first.",
         )
 
-    # The query is the most recent user turn; history is every turn strictly
+    # The query is the most recent user turn; history is the turns strictly
     # before it, so the query is never duplicated into history when the request
-    # ends with a non-user (assistant/system) turn.
+    # ends with a non-user (assistant/system) turn. The prompt keeps only the
+    # last MAX_HISTORY_MESSAGES of them, so no earlier turn is read.
     query_idx = next(
         (i for i in range(len(body.messages) - 1, -1, -1) if body.messages[i].role == "user"),
         None,
@@ -416,7 +541,8 @@ async def rag_chat(
     query = body.messages[query_idx].content.strip()
     if not query:
         raise HTTPException(status_code=400, detail="Empty user message.")
-    history = [m.model_dump() for m in body.messages[:query_idx]]
+    recent = body.messages[max(0, query_idx - MAX_HISTORY_MESSAGES) : query_idx]
+    history = [m.model_dump() for m in recent]
 
     query_vec = await _embed_query(store, query, settings, on_behalf_of)
     if store.dim and len(query_vec) != store.dim:
@@ -467,3 +593,109 @@ async def rag_chat(
         # at async-gen finalization). aclose is idempotent, so a double call is safe.
         background=BackgroundTask(aclose),
     )
+
+
+# --------------------------------------------------------------------------- #
+# MCP server over the same index.                                              #
+# --------------------------------------------------------------------------- #
+
+
+class _IndexedDocs:
+    """The loaded index as the MCP tools read it, searching on the caller's behalf."""
+
+    def __init__(self, store: VectorStore, settings: RagSettings, on_behalf_of: str | None):
+        self._store = store
+        self._settings = settings
+        self._on_behalf_of = on_behalf_of
+        self.default_limit = settings.top_k
+
+    @cached_property
+    def _pages(self) -> dict[str, str]:
+        # Built on first use: initialize and tools/list never read it.
+        pages: dict[str, str] = {}
+        for record in self._store.records:
+            pages.setdefault(record.source, record.title.split(" > ")[0])
+        return pages
+
+    def pages(self) -> dict[str, str]:
+        return self._pages
+
+    async def search(self, query: str, limit: int) -> list[tuple[Record, float]]:
+        try:
+            query_vec = await _embed_query(self._store, query, self._settings, self._on_behalf_of)
+        except HTTPException as exc:
+            raise ToolError(str(exc.detail)) from None
+        if self._store.dim and len(query_vec) != self._store.dim:
+            raise ToolError("The query embedding does not match the index; rebuild the index.")
+        return self._store.search(query_vec, limit)
+
+    async def read(self, name: str) -> str:
+        # Only a page the index names is read, so the name never walks the disk.
+        source = name if name in self._pages else f"{name}.md"
+        if source not in self._pages:
+            raise ToolError("No such page. Call list_docs for the page names.")
+        path = self._settings.corpus_dir / source
+        try:
+            return await asyncio.to_thread(path.read_text, encoding="utf-8")
+        except OSError:
+            raise ToolError("This page's Markdown is not available on this server.") from None
+
+
+class _TransportResponse(Response):
+    """Hand the request to the MCP transport, which writes the response itself.
+
+    The route has read the body already, under the caller's intake slot; the
+    transport is handed it as the request's one message.
+    """
+
+    def __init__(self, manager: StreamableHTTPSessionManager, message: bytes) -> None:
+        super().__init__()
+        self._manager = manager
+        self._message = message
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        replayed = False
+
+        async def replay() -> Message:
+            nonlocal replayed
+            if replayed:
+                return await receive()
+            replayed = True
+            return {"type": "http.request", "body": self._message, "more_body": False}
+
+        await self._manager.handle_request(scope, replay, send)
+
+
+@router.post("/mcp", include_in_schema=False)
+async def rag_mcp(
+    request: Request,
+    user: dict[str, Any] = Depends(verify_api_key),
+    limiter: UserConcurrencyLimiter | None = Depends(_concurrency_limiter),
+) -> Response:
+    """Serve the docs index over MCP's streamable HTTP transport."""
+    _require_rag_enabled(user)
+    manager: StreamableHTTPSessionManager | None = getattr(request.app.state, MCP_STATE, None)
+    if manager is None:
+        raise HTTPException(status_code=503, detail="The docs MCP server is not running.")
+    settings = load_rag_settings()
+    store = await _load_store()
+    if store is None:
+        raise HTTPException(status_code=503, detail="RAG index not built.")
+    # Searches embed through the gateway on the caller's account, as chat does
+    # for the signed-in user; with user auth off there is no account to name.
+    on_behalf_of = user.get("user_id") if user.get("authenticated") else None
+    request.state.docs_index = _IndexedDocs(store, settings, on_behalf_of)
+    async with _intake_slot(request, user, limiter):
+        message = await _read_body(request)
+    return _TransportResponse(manager, message)
+
+
+@asynccontextmanager
+async def docs_mcp_transport(app: Any) -> AsyncIterator[None]:
+    """Run the docs MCP transport for the life of ``app``."""
+    async with docs_mcp.transport() as manager:
+        setattr(app.state, MCP_STATE, manager)
+        try:
+            yield
+        finally:
+            setattr(app.state, MCP_STATE, None)

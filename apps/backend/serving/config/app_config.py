@@ -309,6 +309,26 @@ def _document_entry(key: str) -> ConfigEntry | None:
     return entry if entry is not None and entry.validator is not None else None
 
 
+def _inline_cookies(key: str, raw: str | None) -> tuple[str, ...]:
+    """Where the document *raw*, set as *key*, holds a cookie inline; empty for any other value.
+
+    A document saved before cookies counted as credentials. It stays in force
+    (its validator lets the cookie through), but no write stores one
+    (:func:`_cookie_problem`), and the Settings tab, backups and the audit log
+    never show it.
+    """
+    from serving.config.documents import inline_cookies
+
+    return inline_cookies(key, raw)
+
+
+def _cookie_problem(key: str, raw: str | None) -> str | None:
+    """Why a write cannot store *raw* as *key*: a document holding a cookie inline."""
+    from serving.config.documents import inline_cookie_problem
+
+    return inline_cookie_problem(key, raw)
+
+
 # LOG_LEVEL and LOG_FORMAT are database-backed too. Logging cannot import this
 # module (everything imports logging), so hand it the resolver instead.
 logging_utils.use_setting_resolver(config_value)
@@ -1216,6 +1236,16 @@ def _apply(
         logger.exception("Applying stored settings failed; keeping the previous values")
     for key, problem in refused.items():
         logger.warning("Ignoring stored %s: %s", key, problem)
+    for key, row in rows.items():
+        cookies = () if key in refused else _inline_cookies(key, row.value)
+        if cookies:
+            logger.warning(
+                "Stored %s holds a cookie inline at %s: it is served, but kept off the Settings "
+                "tab, backups and the audit log, and no save stores it again. Move each cookie "
+                "to a secret setting and write ${NAME} in its place.",
+                key,
+                ", ".join(cookies),
+            )
     logging_utils.setup_logging()
     _notify()
     refresh_health()
@@ -1332,6 +1362,17 @@ async def _import_environment(
             problem = _value_problem(entry, value)
             if problem is not None:
                 logger.warning("Not importing invalid %s from the environment: %s", key, problem)
+                continue
+            # Nor one that holds a cookie inline, which still applies from the
+            # environment, as a stored one does.
+            problem = _cookie_problem(key, value)
+            if problem is not None:
+                logger.warning(
+                    "Not importing %s from the environment: %s. It applies from the environment "
+                    "until the cookie moves to a secret setting.",
+                    key,
+                    problem,
+                )
                 continue
         rule = in_force.overridden.get(key)
         if rule is not None:
@@ -1817,7 +1858,7 @@ def _stored_form(entry: ConfigEntry, value: Any) -> str:
         raw = value
     else:
         raise ConfigUpdateError(400, f"{key}: must be a string.")
-    problem = _value_problem(entry, raw)
+    problem = _value_problem(entry, raw) or _cookie_problem(key, raw)
     if problem:
         raise ConfigUpdateError(400, f"{key}: {problem}.")
     return raw
@@ -2208,7 +2249,7 @@ def describe(*, offered_only: bool = False) -> dict[str, Any]:
     (:func:`~serving.config.app_config_registry.is_offered`), except one that
     needs the administrator: missing, refused, or waiting for a restart.
     """
-    from serving.config.documents import KEY_KINDS
+    from serving.config.documents import KEY_KINDS, withhold_inline_cookies
 
     state = _STATE
     health = refresh_health()
@@ -2232,6 +2273,8 @@ def describe(*, offered_only: bool = False) -> dict[str, Any]:
         # wins over reports its default.
         raw, source = _in_force_raw(key, entry)
         secret = entry.secret or (row is not None and row.secret)
+        # A cookie a document holds inline is a credential the page never gets.
+        shown = withhold_inline_cookies(key, raw) if raw and key in KEY_KINDS else raw
         entries.append(
             {
                 "key": key,
@@ -2242,7 +2285,7 @@ def describe(*, offered_only: bool = False) -> dict[str, Any]:
                 "required": entry.is_required(context),
                 "missing": key in missing,
                 "is_set": bool(raw and raw.strip()),
-                "value": None if secret else _typed(entry, raw),
+                "value": None if secret else _typed(entry, shown),
                 "default": None if secret else _typed(entry, entry.default),
                 "source": source,
                 "restart_required": entry.restart_required,
@@ -2306,17 +2349,18 @@ def entry(key: str) -> ConfigEntry | None:
 #: Categories every setting of which is security-relevant (:func:`security_relevant`).
 #: The two that hold the application documents are among them: the model catalog
 #: and the routing policy say where requests go, the single sign-on providers who
-#: may sign in.
+#: may sign in. So is sign-up: who hears about new accounts, and the per-address
+#: limits and captcha that hold back mass registration.
 SECURITY_CATEGORIES: frozenset[str] = frozenset(
-    {"security", "network", "phone", "privacy", "models", "application"}
+    {"security", "network", "phone", "privacy", "models", "application", "signup"}
 )
 
-#: Security-relevant settings outside :data:`SECURITY_CATEGORIES`: where mail goes,
-#: who hears about new accounts and where users are told to write, the identity
-#: issuer's keys and redirects, which applications may be handed an API key on
-#: a user's account and which models are reserved for them, private batch
-#: webhook targets and who may submit batches, request content storage, whether
-#: alerts are sent at all, and the request body limit.
+#: Security-relevant settings outside :data:`SECURITY_CATEGORIES`: where mail goes
+#: and where users are told to write, the identity issuer's keys and redirects,
+#: which applications may be handed an API key on a user's account and which
+#: models are reserved for them, private batch webhook targets and who may
+#: submit batches, request content storage, whether alerts are sent at all, and
+#: the request body limit.
 SECURITY_SETTING_KEYS: frozenset[str] = frozenset(
     {
         "EMAIL_PROVIDER",
@@ -2325,7 +2369,6 @@ SECURITY_SETTING_KEYS: frozenset[str] = frozenset(
         "SMTP_USER",
         "CLOUDFLARE_ACCOUNT_ID",
         "SMTP_FROM_EMAIL",
-        "SIGNUP_NOTIFY_EMAILS",
         "SITE_SUPPORT_EMAIL",
         "IDENTITY_ISSUER",
         "IDENTITY_ALLOWED_REDIRECTS",
@@ -2333,6 +2376,8 @@ SECURITY_SETTING_KEYS: frozenset[str] = frozenset(
         "API_KEY_AUTHORIZATION_CALLBACKS",
         "API_KEY_AUTHORIZATION_RESERVED_MODELS",
         "API_KEY_AUTHORIZATION_APPLICATION_SECRETS",
+        "API_KEY_AUTHORIZATION_ACCOUNT_APPLICATIONS",
+        "API_KEY_AUTHORIZATION_ACCOUNTS_PER_HOUR",
         "IDENTITY_JWT_RETIRING_PUBLIC_KEYS",
         "BATCH_WEBHOOK_ALLOW_PRIVATE_TARGETS",
         "BATCH_MIN_ROLE",
@@ -2346,10 +2391,11 @@ SECURITY_SETTING_KEYS: frozenset[str] = frozenset(
 def security_relevant(key: str) -> bool:
     """Whether changing *key* needs the signed-in administrator's confirmation and password.
 
-    What signs and encrypts, who administers and who may sign in, which networks
-    are trusted, where the gateway sends requests, credentials, mail and users,
-    what it stores and whether it reports trouble: every secret, every setting
-    of :data:`SECURITY_CATEGORIES`, every variable a configuration file
+    What signs and encrypts, who administers and who may sign in, how fast
+    accounts may be registered, which networks are trusted, where the gateway
+    sends requests, credentials, mail and users, what it stores and whether it
+    reports trouble: every secret, every setting of
+    :data:`SECURITY_CATEGORIES`, every variable a configuration file
     references or an administrator adds, every ``*_URL`` setting and the keys in
     :data:`SECURITY_SETTING_KEYS`. A name with no entry is a variable a change
     would add, which a configuration file reads. A configuration restore lists
@@ -2394,8 +2440,13 @@ def _is_secret_row(key: str, row: ConfigRow, entries: Mapping[str, ConfigEntry])
 
 
 def _invalid_document(entry: ConfigEntry, raw: str | None) -> bool:
-    """Whether *raw* is a document its validator refuses, which may carry a credential inline."""
-    return entry.validator is not None and _value_problem(entry, raw) is not None
+    """Whether *raw* is a document no write would store, which may carry a credential inline.
+
+    One its validator refuses, or one that holds a cookie inline (:func:`_inline_cookies`).
+    """
+    return entry.validator is not None and (
+        _value_problem(entry, raw) is not None or bool(_inline_cookies(entry.key, raw))
+    )
 
 
 async def export_rows(*, include_secret_values: bool = False) -> list[dict[str, Any]]:
@@ -2497,6 +2548,8 @@ def _plan_restore(
             leave the configuration in force worse; 403 for an
             environment-only name.
     """
+    from serving.config.documents import KEY_KINDS
+
     preserved_immutable: set[str] = set()
     not_restored: set[str] = set()
     seen_keys: set[str] = set()
@@ -2534,6 +2587,14 @@ def _plan_restore(
                 not_restored.add(key)
             continue
         raw = "" if raw_val is None else str(raw_val)
+        if key in KEY_KINDS:
+            # A backup marks a document secret only to withhold a credential
+            # it held inline (_is_secret_row): no document is a secret setting.
+            # The value restored here holds none, or the check below refuses
+            # it, and a row's flag is one-way: carried over, the mark would keep
+            # the document off the Settings tab and every later ordinary backup
+            # for good. A row already marked here stays marked.
+            secret_flag = False
         prior_secret = (key in current_rows and current_rows[key].secret) or (
             key in current_resets and current_resets[key].secret
         )
@@ -2566,7 +2627,7 @@ def _plan_restore(
             parsed = parse_text_value(key, raw)
             raw = _stored_form(entry, parsed)
         else:
-            problem = _value_problem(entry, raw)
+            problem = _value_problem(entry, raw) or _cookie_problem(key, raw)
             if problem:
                 raise ConfigUpdateError(400, f"{key}: {problem}.")
 
@@ -2750,8 +2811,7 @@ async def restore_rows(
             await check_plan(transaction, plan.summary)
         for key in sorted(plan.to_delete):
             await transaction.delete(key)
-        # A row the restore keeps is not rewritten: rewriting the catalog would
-        # replace the previous release's copy of it (0014's mirror) as well.
+        # A row the restore keeps is not rewritten.
         written = [row for key, row in plan.target_rows.items() if key not in plan.untouched]
         if written:
             await transaction.write(written)

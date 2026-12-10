@@ -496,9 +496,9 @@ export function SettingsTab({
   };
 
   // A tab with nothing to show on this gateway is not listed: Other until a
-  // later backend brings something for it, a configuration tab while an older
-  // backend has no configuration to read. The tab the address names stays
-  // listed while the runtime settings it may hold are on their way.
+  // later backend brings something for it, a configuration tab while the
+  // configuration cannot be read. The tab the address names stays listed while
+  // the runtime settings it may hold are on their way.
   const tabs = SETTINGS_TABS.filter(
     (tab) => blocksOf(tab).some(hasContent) || (runtimeLoading && tab.key === activeTab),
   );
@@ -584,10 +584,10 @@ export function SettingsTab({
         // It applies the saved quota, not the one being typed.
         disabled={unsaved || quotaLoadingRole !== null || confirmation.busy}
         title={unsaved ? 'Save or discard the new quota first' : undefined}
-        className={BUTTON_SECONDARY}
+        className={`${BUTTON_SECONDARY} min-w-[10.5rem] justify-center`}
       >
         {quotaLoadingRole === setting.key.slice(QUOTA_KEY_PREFIX.length)
-          ? 'Loading...'
+          ? 'Loading…'
           : 'Apply to existing users'}
       </button>
     ) : null;
@@ -805,11 +805,11 @@ export function SettingsTab({
                 aria-expanded={open}
                 aria-controls={advancedId(tab.key)}
                 onClick={() => toggleAdvanced(tab.key)}
-                className="inline-flex items-center gap-2 rounded-md text-left hover:text-gray-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-gray-400"
+                className="inline-flex min-h-8 items-center gap-2 rounded-md text-left hover:text-gray-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-gray-400"
               >
                 <span
                   aria-hidden
-                  className={`inline-block text-[10px] text-gray-400 transition-transform ${open ? 'rotate-90' : ''}`}
+                  className={`inline-block text-[10px] text-gray-500 transition-transform ${open ? 'rotate-90' : ''}`}
                 >
                   ▶
                 </span>
@@ -889,7 +889,12 @@ export function SettingsTab({
         </span>
       </div>
 
-      {filtering ? (
+      {filtering &&
+      !(
+        editor.missingOnly &&
+        (editor.config?.missing.length ?? 0) === 0 &&
+        !editor.query.trim()
+      ) ? (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-gray-50 px-3 py-2 text-[12px] text-gray-600">
           <span aria-live="polite">
             {matching === 1 ? '1 setting matches' : `${matching} settings match`}, from every tab
@@ -923,6 +928,7 @@ export function SettingsTab({
       </div>
 
       {filtering &&
+      !(editor.missingOnly && (editor.config?.missing.length ?? 0) === 0 && !editor.query.trim()) &&
       editor.visibleGroups.length === 0 &&
       matchingRuntime.length === 0 &&
       matchingPanels === 0 ? (

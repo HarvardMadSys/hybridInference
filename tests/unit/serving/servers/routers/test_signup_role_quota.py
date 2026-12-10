@@ -2,8 +2,8 @@
 
 The quota is the account's: ``create_api_key`` (POST /user/api-keys) offers the
 role default, which the store applies only to a first key, while a further key
-inherits the account's. ``regenerate_api_key`` rotates a key in place and keeps
-the account's quota rather than re-seeding the role default.
+inherits the account's. ``regenerate_api_key_by_prefix`` rotates a key in place
+and keeps the account's quota rather than re-seeding the role default.
 """
 
 from contextlib import contextmanager
@@ -14,8 +14,12 @@ import pytest
 from fastapi import HTTPException
 
 import serving.servers.routers.user_routes as user_routes
-from serving.exceptions import APIKeyLimitReachedError, DuplicateAPIKeyError
-from serving.servers.routers.user_routes import create_api_key, regenerate_api_key
+from serving.exceptions import (
+    AccountKeysExpiredError,
+    APIKeyLimitReachedError,
+    DuplicateAPIKeyError,
+)
+from serving.servers.routers.user_routes import create_api_key, regenerate_api_key_by_prefix
 
 _FAKE_API_KEY = "hyi-" + "a" * 44
 _FAKE_KEY_HASH = "fakehash123"
@@ -25,7 +29,7 @@ _FAKE_KEY_HASH = "fakehash123"
 def _api_key_secret(monkeypatch):
     """Make these tests self-contained w.r.t. ``API_KEY_SECRET``.
 
-    ``create_api_key`` / ``regenerate_api_key`` reach the real
+    ``create_api_key`` / ``regenerate_api_key_by_prefix`` reach the real
     ``_api_key_cipher`` (only ``generate_api_key`` and ``hash_api_key`` are
     patched), which reads ``API_KEY_SECRET`` through the ``lru_cache``-d
     ``get_settings``. Set the secret and clear the settings cache so it is
@@ -95,11 +99,15 @@ def _make_db_logger() -> AsyncMock:
 
 
 @pytest.mark.asyncio
-async def test_create_api_key_uses_role_specific_quota():
+@pytest.mark.parametrize(
+    ("role", "quota"),
+    [pytest.param("pro", 250.0, id="pro"), pytest.param("free", 75.0, id="free")],
+)
+async def test_create_api_key_uses_role_specific_quota(role, quota):
     """create_api_key must seed the key with the role-specific quota."""
-    rt = _make_rt(250.0)
+    rt = _make_rt(quota)
     op_store = _make_op_store()
-    current_user = _make_current_user(role="pro")
+    current_user = _make_current_user(role=role)
     request = _make_request()
     db_logger = _make_db_logger()
 
@@ -111,32 +119,10 @@ async def test_create_api_key_uses_role_specific_quota():
             db_logger=db_logger,
         )
 
-    rt.get_float.assert_awaited_with("user_daily_quota_pro")
+    rt.get_float.assert_awaited_with(f"user_daily_quota_{role}")
     op_store.create_key.assert_awaited_once()
     call_kwargs = op_store.create_key.call_args.kwargs
-    assert call_kwargs["quota_daily_cost_usd"] == Decimal("250.0")
-
-
-@pytest.mark.asyncio
-async def test_create_api_key_free_role_uses_role_specific_quota():
-    """create_api_key respects the 'free' role key."""
-    rt = _make_rt(75.0)
-    op_store = _make_op_store()
-    current_user = _make_current_user(role="free")
-    request = _make_request()
-    db_logger = _make_db_logger()
-
-    with _patch_auth(), patch.object(user_routes, "get_runtime_settings_instance", return_value=rt):
-        await create_api_key(
-            request=request,
-            current_user=current_user,
-            op_store=op_store,
-            db_logger=db_logger,
-        )
-
-    rt.get_float.assert_awaited_with("user_daily_quota_free")
-    call_kwargs = op_store.create_key.call_args.kwargs
-    assert call_kwargs["quota_daily_cost_usd"] == Decimal("75.0")
+    assert call_kwargs["quota_daily_cost_usd"] == Decimal(str(quota))
 
 
 @pytest.mark.asyncio
@@ -181,6 +167,29 @@ async def test_create_api_key_at_the_cap_returns_409():
 
 
 @pytest.mark.asyncio
+async def test_create_api_key_once_the_accounts_key_expiry_has_passed_returns_409():
+    """The key would be expired from the start, listed as active while it answers 401."""
+    rt = _make_rt(250.0)
+    op_store = _make_op_store()
+    op_store.create_key = AsyncMock(side_effect=AccountKeysExpiredError())
+
+    with (
+        _patch_auth(),
+        patch.object(user_routes, "get_runtime_settings_instance", return_value=rt),
+        pytest.raises(HTTPException) as exc_info,
+    ):
+        await create_api_key(
+            request=_make_request(),
+            current_user=_make_current_user(role="pro"),
+            op_store=op_store,
+            db_logger=_make_db_logger(),
+        )
+
+    assert exc_info.value.status_code == 409
+    assert exc_info.value.detail == AccountKeysExpiredError.MESSAGE
+
+
+@pytest.mark.asyncio
 async def test_create_api_key_propagates_duplicate_on_insert_race():
     """A unique-violation surfaced by create_key must bubble as
     DuplicateAPIKeyError (→ global 409 handler), not be swallowed or become 500.
@@ -208,7 +217,7 @@ async def test_create_api_key_propagates_duplicate_on_insert_race():
 
 
 # ---------------------------------------------------------------------------
-# regenerate_api_key
+# regenerate_api_key_by_prefix
 # ---------------------------------------------------------------------------
 
 
@@ -224,16 +233,16 @@ async def test_regenerate_api_key_rotates_without_reseeding_the_role_quota():
     }
 
     with _patch_auth(), patch.object(user_routes, "get_runtime_settings_instance", return_value=rt):
-        response = await regenerate_api_key(
+        response = await regenerate_api_key_by_prefix(
             request=_make_request(),
+            key_prefix="abc123456789",
             current_user=_make_current_user(role="internal"),
             op_store=op_store,
             db_logger=_make_db_logger(),
         )
 
-    # The route names no key: the store picks the only one under the account lock.
     op_store.rotate_key.assert_awaited_once()
-    assert op_store.rotate_key.call_args.args == ("user-123", None)
+    assert op_store.rotate_key.call_args.args == ("user-123", "abc123456789")
     op_store.create_key.assert_not_awaited()
     op_store.revoke_key.assert_not_awaited()
     rt.get_float.assert_not_awaited()
@@ -241,21 +250,22 @@ async def test_regenerate_api_key_rotates_without_reseeding_the_role_quota():
 
 
 @pytest.mark.asyncio
-async def test_regenerate_api_key_with_several_keys_returns_409():
-    from serving.exceptions import AmbiguousAPIKeyError
-
+async def test_regenerate_api_key_once_the_accounts_key_expiry_has_passed_returns_409():
+    """The new secret would be expired from the start, so the store gives none."""
     op_store = _make_op_store()
-    op_store.rotate_key.side_effect = AmbiguousAPIKeyError()
+    op_store.rotate_key.side_effect = AccountKeysExpiredError()
 
     with _patch_auth(), pytest.raises(HTTPException) as exc_info:
-        await regenerate_api_key(
+        await regenerate_api_key_by_prefix(
             request=_make_request(),
+            key_prefix="abc123456789",
             current_user=_make_current_user(role="pro"),
             op_store=op_store,
             db_logger=_make_db_logger(),
         )
 
     assert exc_info.value.status_code == 409
+    assert exc_info.value.detail == AccountKeysExpiredError.MESSAGE
     op_store.create_key.assert_not_awaited()
 
 

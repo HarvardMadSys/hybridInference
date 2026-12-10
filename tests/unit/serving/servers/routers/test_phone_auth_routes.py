@@ -7,8 +7,10 @@ import pytest
 from fastapi import BackgroundTasks, HTTPException, Request, Response
 from pydantic import ValidationError
 
+from serving.auth.mail_links import hash_link_token
 from serving.schemas_auth import (
     BindEmailRequest,
+    ConfirmEmailBindRequest,
     PhoneBindRequest,
     PhoneCodeRequest,
     PhoneSignupRequest,
@@ -112,7 +114,7 @@ class Store:
         self.invalidate_phone_code = AsyncMock()
         self.consume_phone_code = AsyncMock(return_value="ok")
         self.create_phone_user = AsyncMock(return_value=True)
-        self.create_session = AsyncMock()
+        self.create_session = AsyncMock(return_value=True)
         self.create_phone_session = AsyncMock(return_value=True)
         self.update_user_last_login = AsyncMock()
         self.bind_user_phone = AsyncMock(return_value=True)
@@ -125,15 +127,6 @@ class Store:
         self.mark_verification_used = AsyncMock()
         self.delete_user_reset_tokens = AsyncMock()
         self.record_phone_login_event = AsyncMock()
-        self.get_session_by_token_hash = AsyncMock(
-            return_value={
-                "id": "session",
-                "user_id": "existing-user",
-                "sid": "sid",
-                "revoked": False,
-                "expires_at": datetime.now(UTC) + timedelta(days=1),
-            }
-        )
         self.rotate_session = AsyncMock()
         self.browser_sessions = browser_sessions.install(self)
 
@@ -693,7 +686,9 @@ async def test_deleted_after_code_consumption_cannot_create_session_or_cookie(en
 
 
 @pytest.mark.asyncio
-async def test_bind_email_issues_pending_verification_and_completes_on_verify(enabled, monkeypatch):
+async def test_bind_email_issues_pending_verification_and_completes_on_confirm(
+    enabled, monkeypatch
+):
     monkeypatch.setattr(auth_routes, "is_email_enabled", lambda: True)
     monkeypatch.setattr(reauth, "is_sms_enabled", lambda: True)
     store = Store(user())
@@ -713,16 +708,86 @@ async def test_bind_email_issues_pending_verification_and_completes_on_verify(en
     assert token_kwargs["user_id"] == "existing-user"
     assert token_kwargs["pending_email"] == "newuser@tencent.com"
     store.bind_user_email.assert_not_called()
+    # The new address is mailed the token; the store keeps only its hash.
+    [mail] = tasks.tasks
+    assert mail.func is auth_routes.send_bind_email_verification
+    assert mail.args[0] == "newuser@tencent.com"
+    token = mail.args[1]
+    assert token_kwargs["token_hash"] == hash_link_token(token) != token
+    assert "token" not in token_kwargs
 
     store.get_verification_token.return_value = {
-        "token": token_kwargs["token"],
         "user_id": "existing-user",
         "created_at": datetime.now(UTC),
         "expires_at": datetime.now(UTC) + timedelta(hours=24),
         "used_at": None,
         "pending_email": "newuser@tencent.com",
     }
-    verified = await auth_routes.verify_email(token_kwargs["token"], BackgroundTasks(), store)
-    assert verified.email_verified is True
+    # Opening the link adds nothing; the account confirms it, signed in.
+    opened = await auth_routes.verify_email(token, store)
+    assert opened.email_verified is False
+    assert opened.bind.email == "newuser@tencent.com"
+    store.bind_user_email.assert_not_called()
+    confirmed = await auth_routes.confirm_email_bind(
+        request(),
+        ConfirmEmailBindRequest(token=token),
+        BackgroundTasks(),
+        {"user_id": "existing-user"},
+        store,
+        None,
+    )
+    assert confirmed.email_verified is True
+    # Both find the link by the hash of its token: the store keeps no token.
+    assert [c.args for c in store.get_verification_token.await_args_list] == [
+        (hash_link_token(token),),
+        (hash_link_token(token),),
+    ]
     store.bind_user_email.assert_awaited_once_with("existing-user", "newuser@tencent.com")
-    store.mark_verification_used.assert_awaited_once_with(token_kwargs["token"])
+    store.mark_verification_used.assert_awaited_once_with(hash_link_token(token))
+
+
+@pytest.mark.asyncio
+async def test_phone_login_hands_nothing_to_whoever_rotated_the_cookie_meanwhile(
+    enabled, monkeypatch
+):
+    """The browser holds a value someone else holds too, and they refresh it first.
+
+    Only they hold the value that names that browser session now, so the
+    account is added nowhere and the session made for it is revoked.
+    """
+    store = Store(user())
+    fake = store.browser_sessions
+    held, rotated = "held-value", "rotated-value"
+    await fake.create_browser_session(
+        browser_session_id="their-browser",
+        secret_hash=auth_routes.hash_refresh_token(held),
+        expires_at=datetime.now(UTC) + timedelta(days=1),
+    )
+    fake.members[("their-browser", "their-account")] = "their-session"
+    original = routes.complete_sign_in
+
+    async def rotated_first(op_store, response, browser, **kwargs):
+        assert await op_store.rotate_browser_session(
+            browser.id,
+            current_secret_hash=auth_routes.hash_refresh_token(held),
+            new_secret_hash=auth_routes.hash_refresh_token(rotated),
+        )
+        return await original(op_store, response, browser, **kwargs)
+
+    monkeypatch.setattr(routes, "complete_sign_in", rotated_first)
+    response = Response()
+    with pytest.raises(HTTPException) as refused:
+        await routes.phone_login(
+            request(cookie=f"refresh_token={held}"),
+            response,
+            PhoneVerifyRequest(phone=PHONE, code="123456"),
+            store,
+        )
+
+    assert refused.value.status_code == 401
+    assert "set-cookie" not in response.headers
+    assert [key for key in fake.members if key[0] == "their-browser"] == [
+        ("their-browser", "their-account")
+    ]
+    [created] = store.create_phone_session.await_args_list
+    assert fake.sessions[created.kwargs["session_id"]]["revoked"] is True

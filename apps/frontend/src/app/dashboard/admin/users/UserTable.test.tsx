@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { SiteConfigProvider } from '@/components/providers/SiteConfigProvider';
 import { buildTimeSiteConfig } from '@/config/site-config';
+import { APIError } from '@/lib/utils/errors';
 import { UserTable } from './UserTable';
 import type { UserRow } from './types';
 
@@ -57,6 +58,8 @@ function confirmedSso() {
   };
   return settle;
 }
+// Tag editing needs its own client and has its own tests.
+vi.mock('./UserTagsSection', () => ({ UserTagsSection: () => null }));
 vi.mock('@/lib/api/admin', () => ({
   getUserDetail: vi.fn(),
   // The projects panel loads on its own; these tests are about the rest.
@@ -104,6 +107,12 @@ const baseUser: UserRow = {
   usage_alltime_usd: '0',
   usage_alltime_requests: 0,
   usage_alltime_tokens: 0,
+  is_service_account: false,
+  usage_alltime_prompt_tokens: 0,
+  usage_alltime_completion_tokens: 0,
+  usage_alltime_cache_read_tokens: 0,
+  organization: null,
+  tags: [],
 };
 
 function tableProps(
@@ -204,6 +213,17 @@ describe('UserTable disabled models editing', () => {
         avg_turns: null,
         avg_user_turns: null,
         ask_question_fraction: null,
+        organization: null,
+        two_factor_enabled: false,
+        sso_identities: [],
+        tag_memberships: [],
+        tag_limits: {
+          quota_daily_cost: null,
+          quota_monthly_cost: null,
+          max_concurrent_requests: null,
+          allowed_models: null,
+          currency: 'USD',
+        },
       })
       .mockResolvedValueOnce({
         id: 'user-1',
@@ -231,6 +251,17 @@ describe('UserTable disabled models editing', () => {
         avg_turns: null,
         avg_user_turns: null,
         ask_question_fraction: null,
+        organization: null,
+        two_factor_enabled: false,
+        sso_identities: [],
+        tag_memberships: [],
+        tag_limits: {
+          quota_daily_cost: null,
+          quota_monthly_cost: null,
+          max_concurrent_requests: null,
+          allowed_models: null,
+          currency: 'USD',
+        },
       });
     vi.mocked(listModelVisibility).mockResolvedValue({
       models: [
@@ -239,14 +270,17 @@ describe('UserTable disabled models editing', () => {
           baseline_required_role: 'free',
           override_required_role: null,
           effective_required_role: 'free',
+          reserved_for: [],
         },
         {
           model_id: 'gpt-4o-mini',
           baseline_required_role: 'free',
           override_required_role: null,
           effective_required_role: 'free',
+          reserved_for: [],
         },
       ],
+      applications: [],
     });
     vi.mocked(apiUpdateUser).mockResolvedValue({
       user_id: 'user-1',
@@ -318,6 +352,17 @@ describe('UserTable disabled models editing', () => {
       avg_turns: null,
       avg_user_turns: null,
       ask_question_fraction: null,
+      organization: null,
+      two_factor_enabled: false,
+      sso_identities: [],
+      tag_memberships: [],
+      tag_limits: {
+        quota_daily_cost: null,
+        quota_monthly_cost: null,
+        max_concurrent_requests: null,
+        allowed_models: null,
+        currency: 'USD',
+      },
     });
     vi.mocked(listModelVisibility).mockResolvedValue({
       models: [
@@ -326,14 +371,17 @@ describe('UserTable disabled models editing', () => {
           baseline_required_role: 'internal',
           override_required_role: null,
           effective_required_role: 'internal',
+          reserved_for: [],
         },
         {
           model_id: 'gpt-4o-mini',
           baseline_required_role: 'free',
           override_required_role: null,
           effective_required_role: 'free',
+          reserved_for: [],
         },
       ],
+      applications: [],
     });
 
     const onUpdate = vi.fn(async () => undefined);
@@ -409,8 +457,19 @@ describe('UserTable disabled models editing', () => {
       avg_turns: null,
       avg_user_turns: null,
       ask_question_fraction: null,
+      organization: null,
+      two_factor_enabled: false,
+      sso_identities: [],
+      tag_memberships: [],
+      tag_limits: {
+        quota_daily_cost: null,
+        quota_monthly_cost: null,
+        max_concurrent_requests: null,
+        allowed_models: null,
+        currency: 'USD',
+      },
     });
-    vi.mocked(listModelVisibility).mockResolvedValue({ models: [] });
+    vi.mocked(listModelVisibility).mockResolvedValue({ models: [], applications: [] });
 
     renderTable(pendingUser);
 
@@ -448,6 +507,17 @@ function detailFixture(overrides: Partial<UserDetail> = {}): UserDetail {
     avg_turns: null,
     avg_user_turns: null,
     ask_question_fraction: null,
+    organization: null,
+    two_factor_enabled: false,
+    sso_identities: [],
+    tag_memberships: [],
+    tag_limits: {
+      quota_daily_cost: null,
+      quota_monthly_cost: null,
+      max_concurrent_requests: null,
+      allowed_models: null,
+      currency: 'USD',
+    },
     ...overrides,
   };
 }
@@ -528,7 +598,7 @@ describe('UserTable phone-only identity', () => {
       vi.mocked(getUserDetail).mockResolvedValueOnce(
         detailFixture({ email: null, phone, status: 'deleted' }),
       );
-      vi.mocked(listModelVisibility).mockResolvedValueOnce({ models: [] });
+      vi.mocked(listModelVisibility).mockResolvedValueOnce({ models: [], applications: [] });
       renderTable({ ...baseUser, email: null, phone, status: 'deleted' }, { onHardDelete });
       fireEvent.click(screen.getByText(identifier));
       fireEvent.click(await screen.findByRole('button', { name: 'Permanently Delete' }));
@@ -550,7 +620,7 @@ describe('UserTable phone-only identity', () => {
 describe('UserTable admin note', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(listModelVisibility).mockResolvedValue({ models: [] });
+    vi.mocked(listModelVisibility).mockResolvedValue({ models: [], applications: [] });
     vi.mocked(apiUpdateUser).mockResolvedValue({
       user_id: 'user-1',
       updated_fields: ['admin_note'],
@@ -823,7 +893,7 @@ describe('UserTable input, output and cache hit columns', () => {
 describe('UserDetailPanel activity stats gating', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(listModelVisibility).mockResolvedValue({ models: [] });
+    vi.mocked(listModelVisibility).mockResolvedValue({ models: [], applications: [] });
   });
 
   afterEach(() => {
@@ -867,7 +937,7 @@ describe('UserDetailPanel activity stats gating', () => {
 describe('UserDetailPanel two-factor authentication', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(listModelVisibility).mockResolvedValue({ models: [] });
+    vi.mocked(listModelVisibility).mockResolvedValue({ models: [], applications: [] });
   });
 
   afterEach(() => {
@@ -917,7 +987,7 @@ describe('UserDetailPanel two-factor authentication', () => {
 describe('UserDetailPanel mobile number', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(listModelVisibility).mockResolvedValue({ models: [] });
+    vi.mocked(listModelVisibility).mockResolvedValue({ models: [], applications: [] });
   });
 
   afterEach(() => {
@@ -983,7 +1053,7 @@ describe('UserDetailPanel service account key', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(listModelVisibility).mockResolvedValue({ models: [] });
+    vi.mocked(listModelVisibility).mockResolvedValue({ models: [], applications: [] });
   });
 
   afterEach(() => {
@@ -1046,7 +1116,7 @@ describe('UserDetailPanel service account key', () => {
 describe('removing an authenticator, confirmed through single sign-on', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(listModelVisibility).mockResolvedValue({ models: [] });
+    vi.mocked(listModelVisibility).mockResolvedValue({ models: [], applications: [] });
     vi.mocked(getUserDetail).mockResolvedValue(detailFixture({ two_factor_enabled: true }));
   });
   afterEach(() => {
@@ -1097,7 +1167,7 @@ describe('UserTable for an account without an email', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(listModelVisibility).mockResolvedValue({ models: [] });
+    vi.mocked(listModelVisibility).mockResolvedValue({ models: [], applications: [] });
     vi.mocked(getUserDetail).mockResolvedValue(
       detailFixture({
         id: 'admin-1',
@@ -1134,8 +1204,289 @@ describe('UserTable for an account without an email', () => {
     fireEvent.change(confirm, { target: { value: 'admin' } });
     expect(dialogSubmit).toBeEnabled();
 
+    // An administrator: the signed-in administrator confirms with a password.
+    fireEvent.change(within(dialog()).getByLabelText('Your password'), {
+      target: { value: 'my-password' },
+    });
     fireEvent.click(dialogSubmit);
-    await waitFor(() => expect(onHardDelete).toHaveBeenCalledWith('admin-1', ''));
+    await waitFor(() => expect(onHardDelete).toHaveBeenCalledWith('admin-1', '', 'my-password'));
+  });
+});
+
+describe('UserTable actions on an administrator', () => {
+  const administrator: UserRow = { ...baseUser, role: 'admin' };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(listModelVisibility).mockResolvedValue({ models: [], applications: [] });
+  });
+
+  afterEach(() => {
+    adminSso.current = null;
+    cleanup();
+  });
+
+  function typePassword(value: string) {
+    fireEvent.change(within(dialog()).getByLabelText('Your password'), { target: { value } });
+  }
+
+  it('asks before approving an administrator, and sends the password', async () => {
+    const onApprove = vi.fn(async () => undefined);
+    renderTable({ ...administrator, status: 'pending_approval' }, { onApprove });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+    expect(dialog()).toHaveAccessibleName('Approve the administrator user@example.com?');
+    clickInDialog('Approve');
+    expect(await within(dialog()).findByRole('alert')).toHaveTextContent(
+      'Enter your password to confirm.',
+    );
+    expect(onApprove).not.toHaveBeenCalled();
+
+    typePassword('my-password');
+    clickInDialog('Approve');
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(onApprove).toHaveBeenCalledTimes(1);
+    expect(onApprove).toHaveBeenCalledWith('user-1', 'my-password');
+  });
+
+  it('asks before reactivating or resuming an administrator', async () => {
+    vi.mocked(getUserDetail).mockResolvedValue(
+      detailFixture({ role: 'admin', status: 'suspended' }),
+    );
+    const onUpdate = vi.fn(async () => undefined);
+    renderTable({ ...administrator, status: 'suspended' }, { onUpdate });
+    await expand();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Reactivate' }));
+    expect(dialog()).toHaveAccessibleName('Reactivate the administrator user@example.com?');
+    expect(onUpdate).not.toHaveBeenCalled();
+    typePassword('my-password');
+    clickInDialog('Reactivate');
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(onUpdate).toHaveBeenCalledWith('user-1', { status: 'active', password: 'my-password' });
+    cleanup();
+
+    vi.mocked(getUserDetail).mockResolvedValue(detailFixture({ role: 'admin', status: 'deleted' }));
+    const onResume = vi.fn(async () => undefined);
+    renderTable({ ...administrator, status: 'deleted' }, { onResume });
+    await expand();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Resume' }));
+    expect(dialog()).toHaveAccessibleName('Resume the administrator user@example.com?');
+    typePassword('my-password');
+    clickInDialog('Resume');
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(onResume).toHaveBeenCalledWith('user-1', 'my-password');
+  });
+
+  it('suspends or deletes an administrator only with the password', async () => {
+    vi.mocked(getUserDetail).mockResolvedValue(detailFixture({ role: 'admin' }));
+    const onSuspend = vi.fn(async () => undefined);
+    const onDelete = vi.fn(async () => undefined);
+    renderTable(administrator, { onSuspend, onDelete });
+    await expand();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Suspend' }));
+    expect(dialog()).toHaveTextContent('suspending it takes that access away');
+    clickInDialog('Suspend');
+    expect(await within(dialog()).findByRole('alert')).toHaveTextContent(
+      'Enter your password to confirm.',
+    );
+    expect(onSuspend).not.toHaveBeenCalled();
+    typePassword('my-password');
+    clickInDialog('Suspend');
+    await waitFor(() => expect(onSuspend).toHaveBeenCalledWith('user-1', null, 'my-password'));
+
+    await expand();
+    fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+    fireEvent.change(screen.getByLabelText('Reason for deletion (required)'), {
+      target: { value: 'left' },
+    });
+    typePassword('my-password');
+    clickInDialog('Delete');
+    await waitFor(() => expect(onDelete).toHaveBeenCalledWith('user-1', 'left', 'my-password'));
+  });
+
+  it('sends an empty password when single sign-on confirms, and spends it', async () => {
+    const settle = confirmedSso();
+    const onApprove = vi.fn(async () => undefined);
+    renderTable({ ...administrator, status: 'pending_approval' }, { onApprove });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+    expect(within(dialog()).queryByLabelText('Your password')).not.toBeInTheDocument();
+    clickInDialog('Approve');
+
+    await waitFor(() => expect(onApprove).toHaveBeenCalledWith('user-1', ''));
+    await waitFor(() => expect(settle).toHaveBeenCalledWith());
+  });
+
+  it('rejects a pending administrator only with the password', async () => {
+    const onReject = vi.fn(async () => undefined);
+    renderTable({ ...administrator, status: 'pending_approval' }, { onReject });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Reject' }));
+    expect(dialog()).toHaveTextContent('a rejected account is never approved');
+    fireEvent.change(screen.getByLabelText('Reason for rejection (required)'), {
+      target: { value: 'not on the team' },
+    });
+    clickInDialog('Reject');
+    expect(await within(dialog()).findByRole('alert')).toHaveTextContent(
+      'Enter your password to confirm.',
+    );
+    expect(onReject).not.toHaveBeenCalled();
+
+    typePassword('my-password');
+    clickInDialog('Reject');
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(onReject).toHaveBeenCalledExactlyOnceWith('user-1', 'not on the team', 'my-password');
+  });
+});
+
+describe('UserTable giving an account its role back', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(listModelVisibility).mockResolvedValue({ models: [], applications: [] });
+  });
+
+  afterEach(() => {
+    adminSso.current = null;
+    cleanup();
+  });
+
+  function typePassword(value: string) {
+    fireEvent.change(within(dialog()).getByLabelText('Your password'), { target: { value } });
+  }
+
+  /** The gateway's answer to a write it asks the administrator to confirm. */
+  const askedFor = (action: string) =>
+    new APIError(
+      'ADMIN_CONFIRMATION_REQUIRED',
+      `${action} needs your confirmation: your password, or the code or single sign-on your account confirms with.`,
+      403,
+    );
+
+  it.each(['pro', 'internal'] as const)(
+    'asks before approving, reactivating or resuming an account with the %s role',
+    async (role) => {
+      const withRole: UserRow = { ...baseUser, role };
+      const onApprove = vi.fn(async () => undefined);
+      renderTable({ ...withRole, status: 'pending_approval' }, { onApprove });
+
+      fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+      expect(dialog()).toHaveAccessibleName(`Approve user@example.com with the ${role} role?`);
+      expect(dialog()).toHaveTextContent(`The account has the ${role} role`);
+      clickInDialog('Approve');
+      expect(await within(dialog()).findByRole('alert')).toHaveTextContent(
+        'Enter your password to confirm.',
+      );
+      expect(onApprove).not.toHaveBeenCalled();
+      typePassword('my-password');
+      clickInDialog('Approve');
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+      expect(onApprove).toHaveBeenCalledExactlyOnceWith('user-1', 'my-password');
+      cleanup();
+
+      vi.mocked(getUserDetail).mockResolvedValue(detailFixture({ role, status: 'suspended' }));
+      const onUpdate = vi.fn(async () => undefined);
+      renderTable({ ...withRole, status: 'suspended' }, { onUpdate });
+      await expand();
+      fireEvent.click(screen.getByRole('button', { name: 'Reactivate' }));
+      expect(dialog()).toHaveAccessibleName(`Reactivate user@example.com with the ${role} role?`);
+      expect(onUpdate).not.toHaveBeenCalled();
+      typePassword('my-password');
+      clickInDialog('Reactivate');
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+      expect(onUpdate).toHaveBeenCalledExactlyOnceWith('user-1', {
+        status: 'active',
+        password: 'my-password',
+      });
+      cleanup();
+
+      vi.mocked(getUserDetail).mockResolvedValue(detailFixture({ role, status: 'deleted' }));
+      const onResume = vi.fn(async () => undefined);
+      renderTable({ ...withRole, status: 'deleted' }, { onResume });
+      await expand();
+      fireEvent.click(screen.getByRole('button', { name: 'Resume' }));
+      expect(dialog()).toHaveAccessibleName(`Resume user@example.com with the ${role} role?`);
+      expect(onResume).not.toHaveBeenCalled();
+      typePassword('my-password');
+      clickInDialog('Resume');
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+      expect(onResume).toHaveBeenCalledExactlyOnceWith('user-1', 'my-password');
+    },
+  );
+
+  it('asks when the gateway asks to confirm an approval, and approves with the password', async () => {
+    const asked = askedFor('Approving user@example.com as an administrator (ADMIN_EMAILS)');
+    const onApprove = vi
+      .fn<(userId: string, password?: string) => Promise<void>>()
+      .mockRejectedValueOnce(asked)
+      .mockResolvedValueOnce(undefined);
+    renderTable({ ...baseUser, status: 'pending_approval' }, { onApprove });
+
+    // Free in the list: written on the click, until the gateway asks.
+    fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+    expect(await screen.findByRole('dialog')).toHaveAccessibleName('Approve user@example.com?');
+    expect(dialog()).toHaveTextContent(asked.message);
+    expect(toast.error).not.toHaveBeenCalled();
+    expect(onApprove).toHaveBeenCalledExactlyOnceWith('user-1');
+
+    typePassword('my-password');
+    clickInDialog('Approve');
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(onApprove.mock.calls).toEqual([['user-1'], ['user-1', 'my-password']]);
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it('asks when the gateway asks to confirm a reactivation or a resume', async () => {
+    vi.mocked(getUserDetail).mockResolvedValue(detailFixture({ status: 'suspended' }));
+    const onUpdate = vi
+      .fn<(userId: string, patch: UpdateUserData) => Promise<void>>()
+      .mockRejectedValueOnce(askedFor('Reactivating user@example.com with the internal role'))
+      .mockResolvedValueOnce(undefined);
+    renderTable({ ...baseUser, status: 'suspended' }, { onUpdate });
+    await expand();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Reactivate' }));
+    expect(await screen.findByRole('dialog')).toHaveAccessibleName('Reactivate user@example.com?');
+    typePassword('my-password');
+    clickInDialog('Reactivate');
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(onUpdate.mock.calls).toEqual([
+      ['user-1', { status: 'active' }],
+      ['user-1', { status: 'active', password: 'my-password' }],
+    ]);
+    cleanup();
+
+    vi.mocked(getUserDetail).mockResolvedValue(detailFixture({ status: 'deleted' }));
+    const onResume = vi
+      .fn<(userId: string, password?: string) => Promise<void>>()
+      .mockRejectedValueOnce(askedFor('Resuming user@example.com with the pro role'))
+      .mockResolvedValueOnce(undefined);
+    renderTable({ ...baseUser, status: 'deleted' }, { onResume });
+    await expand();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Resume' }));
+    expect(await screen.findByRole('dialog')).toHaveAccessibleName('Resume user@example.com?');
+    typePassword('my-password');
+    clickInDialog('Resume');
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(onResume.mock.calls).toEqual([['user-1'], ['user-1', 'my-password']]);
+    // Asked in a dialog, never toasted. (The open panel's own reads may toast.)
+    expect(toast.error).not.toHaveBeenCalledWith(
+      expect.stringContaining('needs your confirmation'),
+    );
+  });
+
+  it('toasts any other refusal of a direct write, and asks nothing', async () => {
+    const onApprove = vi
+      .fn<(userId: string, password?: string) => Promise<void>>()
+      .mockRejectedValueOnce(new APIError('HTTP_409', 'User is not pending approval', 409));
+    renderTable({ ...baseUser, status: 'pending_approval' }, { onApprove });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith('User is not pending approval'));
+    expect(screen.queryByRole('dialog')).toBeNull();
   });
 });
 
@@ -1161,7 +1512,7 @@ describe('UserTable column visibility', () => {
 describe('UserTable account settings: in place, written by Save', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(listModelVisibility).mockResolvedValue({ models: [] });
+    vi.mocked(listModelVisibility).mockResolvedValue({ models: [], applications: [] });
     vi.mocked(getUserDetail).mockResolvedValue(
       detailFixture({ role: 'free', quota_daily_usd: 100, max_concurrent_requests: null }),
     );
@@ -1190,18 +1541,17 @@ describe('UserTable account settings: in place, written by Save', () => {
     const quota = screen.getByRole('spinbutton', { name: 'Daily quota (USD)' });
     fireEvent.change(quota, { target: { value: '' } });
 
-    // The change is visible and explained, but Save sends nothing.
+    // The change is visible and explained, and Save waits until it is fixed.
     expect(screen.getByText('Enter a daily quota in USD. Use 0 to allow no spend.')).toBeVisible();
     expect(quota).toHaveAttribute('aria-invalid', 'true');
-    expect(screen.getByText('1 unsaved change')).toBeVisible();
-    saveAccount();
-    expect(screen.getByRole('alert')).toHaveTextContent('Correct the daily quota before saving');
+    expect(screen.getByText('Fix the daily quota before saving.')).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Save changes to account settings' })).toBeDisabled();
     expect(quota).toHaveValue(null);
     expect(onUpdate).not.toHaveBeenCalled();
 
     // Fixing it clears the error, and Save sends the real value.
     fireEvent.change(quota, { target: { value: '25' } });
-    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.queryByText('Fix the daily quota before saving.')).toBeNull();
     saveAccount();
     await waitFor(() =>
       expect(onUpdate).toHaveBeenCalledExactlyOnceWith('user-1', {
@@ -1217,8 +1567,7 @@ describe('UserTable account settings: in place, written by Save', () => {
       target: { value: '-5' },
     });
     expect(screen.getByText('Enter a daily quota of 0 or more.')).toBeVisible();
-    saveAccount();
-    expect(screen.getByRole('alert')).toHaveTextContent('Correct the daily quota before saving');
+    expect(screen.getByRole('button', { name: 'Save changes to account settings' })).toBeDisabled();
     expect(onUpdate).not.toHaveBeenCalled();
   });
 
@@ -1240,7 +1589,7 @@ describe('UserTable account settings: in place, written by Save', () => {
       detailFixture({ role: 'internal', quota_daily_usd: null, max_concurrent_requests: null }),
     );
     const onUpdate = await renderAccountSettings();
-    chooseOption('Role', 'pro');
+    chooseOption('Role', 'Pro');
     expect(screen.getByText('1 unsaved change')).toBeVisible();
     saveAccount();
     await waitFor(() =>
@@ -1253,14 +1602,14 @@ describe('UserTable account settings: in place, written by Save', () => {
 
     // No Edit step, and no save bar until something changes.
     expect(screen.queryByRole('button', { name: /^Edit / })).toBeNull();
-    expect(screen.getByRole('combobox', { name: 'Role' })).toHaveTextContent('free');
+    expect(screen.getByRole('combobox', { name: 'Role' })).toHaveTextContent('Free');
     expect(screen.getByRole('spinbutton', { name: 'Daily quota (USD)' })).toHaveValue(100);
     const maxConcurrent = screen.getByRole('spinbutton', { name: 'Max concurrent' });
     expect(maxConcurrent).toHaveValue(null);
     expect(maxConcurrent).toHaveAttribute('placeholder', 'Role default');
     expect(screen.queryByRole('button', { name: /^Save changes/ })).toBeNull();
 
-    chooseOption('Role', 'pro');
+    chooseOption('Role', 'Pro');
     expect(screen.getByText('1 unsaved change')).toBeVisible();
     expect(screen.getByRole('button', { name: 'Save changes to account settings' })).toBeEnabled();
     expect(onUpdate).not.toHaveBeenCalled();
@@ -1268,11 +1617,11 @@ describe('UserTable account settings: in place, written by Save', () => {
 
   it('Discard drops the drafts and writes nothing', async () => {
     const onUpdate = await renderAccountSettings();
-    chooseOption('Role', 'pro');
+    chooseOption('Role', 'Pro');
     expect(screen.getByText('1 unsaved change')).toBeVisible();
 
     fireEvent.click(screen.getByRole('button', { name: 'Discard changes to account settings' }));
-    expect(screen.getByRole('combobox', { name: 'Role' })).toHaveTextContent('free');
+    expect(screen.getByRole('combobox', { name: 'Role' })).toHaveTextContent('Free');
     expect(screen.queryByRole('button', { name: /^Save changes/ })).toBeNull();
     expect(onUpdate).not.toHaveBeenCalled();
   });
@@ -1297,7 +1646,7 @@ describe('UserTable account settings: in place, written by Save', () => {
     fireEvent.change(note, { target: { value: '' } });
     expect(screen.queryByRole('button', { name: 'Save changes to admin note' })).toBeNull();
 
-    chooseOption('Role', 'pro');
+    chooseOption('Role', 'Pro');
     saveAccount();
     await waitFor(() => expect(getUserDetail).toHaveBeenCalledTimes(2));
 
@@ -1310,7 +1659,7 @@ describe('UserTable account settings: in place, written by Save', () => {
       detailFixture({ role: 'internal', quota_daily_usd: 100, max_concurrent_requests: null }),
     );
     const onUpdate = await renderAccountSettings();
-    chooseOption('Role', 'pro');
+    chooseOption('Role', 'Pro');
     fireEvent.change(screen.getByRole('spinbutton', { name: 'Max concurrent' }), {
       target: { value: '4' },
     });
@@ -1325,7 +1674,7 @@ describe('UserTable account settings: in place, written by Save', () => {
     await waitFor(() => expect(screen.queryByRole('button', { name: /^Save changes/ })).toBeNull());
     expect(onUpdate).toHaveBeenCalledTimes(1);
     expect(onUpdate).toHaveBeenCalledWith('user-1', { role: 'pro', max_concurrent_requests: 4 });
-    expect(screen.getByRole('combobox', { name: 'Role' })).toHaveTextContent('pro');
+    expect(screen.getByRole('combobox', { name: 'Role' })).toHaveTextContent('Pro');
     expect(screen.getByRole('spinbutton', { name: 'Max concurrent' })).toHaveValue(4);
   });
 
@@ -1350,7 +1699,7 @@ describe('UserTable account settings: in place, written by Save', () => {
     );
     renderTable(baseUser, { onUpdate, users: [baseUser, other] });
     await expand();
-    chooseOption('Role', 'pro');
+    chooseOption('Role', 'Pro');
     saveAccount();
     expect(onUpdate).toHaveBeenCalledWith('user-1', { role: 'pro' });
 
@@ -1383,7 +1732,7 @@ describe('UserTable account settings: in place, written by Save', () => {
         }),
     );
     await renderAccountSettings(onUpdate);
-    chooseOption('Role', 'pro');
+    chooseOption('Role', 'Pro');
     saveAccount();
 
     const saving = screen.getByRole('button', { name: 'Save changes to account settings' });
@@ -1455,7 +1804,7 @@ describe('UserTable account settings in a CNY runtime', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(listModelVisibility).mockResolvedValue({ models: [] });
+    vi.mocked(listModelVisibility).mockResolvedValue({ models: [], applications: [] });
     vi.mocked(getUserDetail).mockResolvedValue(cnyDetail());
   });
 
@@ -1549,7 +1898,7 @@ describe('UserTable account settings in a CNY runtime', () => {
     fireEvent.change(quota, { target: { value: '' } });
     expect(screen.queryByRole('button', { name: 'Save changes to account settings' })).toBeNull();
 
-    chooseOption('Role', 'pro');
+    chooseOption('Role', 'Pro');
     fireEvent.click(screen.getByRole('button', { name: 'Save changes to account settings' }));
     await waitFor(() => expect(onUpdate).toHaveBeenCalledWith('user-1', { role: 'pro' }));
   });
@@ -1567,7 +1916,7 @@ describe('UserTable account settings in a CNY runtime', () => {
 describe('UserTable suspension message', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(listModelVisibility).mockResolvedValue({ models: [] });
+    vi.mocked(listModelVisibility).mockResolvedValue({ models: [], applications: [] });
   });
 
   afterEach(() => {
@@ -1649,7 +1998,7 @@ describe('UserTable suspension message', () => {
 describe('UserTable opening the account a link names', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(listModelVisibility).mockResolvedValue({ models: [] });
+    vi.mocked(listModelVisibility).mockResolvedValue({ models: [], applications: [] });
     vi.mocked(getUserDetail).mockResolvedValue(detailFixture());
   });
 
@@ -1804,7 +2153,7 @@ describe('UserTable opening the account a link names', () => {
 describe('UserTable account actions', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(listModelVisibility).mockResolvedValue({ models: [] });
+    vi.mocked(listModelVisibility).mockResolvedValue({ models: [], applications: [] });
   });
 
   afterEach(() => {
@@ -1973,15 +2322,14 @@ describe('UserTable account actions', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
     expect(dialog()).toHaveAccessibleName('Delete user@example.com?');
     expect(dialog()).toHaveTextContent('revoke API keys, purge sessions');
-    clickInDialog('Delete');
-    expect(await within(dialog()).findByRole('alert')).toHaveTextContent(
-      'Enter a reason for the deletion.',
-    );
+    const confirm = within(dialog()).getByRole('button', { name: 'Delete' });
+    expect(confirm).toBeDisabled();
     expect(onDelete).not.toHaveBeenCalled();
 
-    fireEvent.change(screen.getByLabelText('Reason for deletion (required)'), {
-      target: { value: 'spam' },
-    });
+    const reason = screen.getByLabelText('Reason for deletion (required)');
+    expect(reason).toBeRequired();
+    fireEvent.change(reason, { target: { value: 'spam' } });
+    expect(confirm).toBeEnabled();
     clickInDialog('Delete');
     expect(await within(dialog()).findByText('backend unavailable')).toBeInTheDocument();
     expect(onDelete).toHaveBeenCalledTimes(1);
@@ -2050,7 +2398,7 @@ describe('UserTable reverted drafts', () => {
     vi.clearAllMocks();
   });
   it('follows a refreshed quota after the edit was reverted by hand', async () => {
-    vi.mocked(listModelVisibility).mockResolvedValue({ models: [] });
+    vi.mocked(listModelVisibility).mockResolvedValue({ models: [], applications: [] });
     vi.mocked(getUserDetail)
       .mockResolvedValueOnce(detailFixture())
       .mockResolvedValueOnce(detailFixture({ quota_daily_usd: 250, admin_note: 'saved note' }));
@@ -2078,7 +2426,7 @@ describe('UserTable reverted text drafts', () => {
   ])(
     'refreshes %s after its trimmed draft is reverted',
     async (label, target, otherLabel, otherTarget) => {
-      vi.mocked(listModelVisibility).mockResolvedValue({ models: [] });
+      vi.mocked(listModelVisibility).mockResolvedValue({ models: [], applications: [] });
       vi.mocked(getUserDetail)
         .mockResolvedValueOnce(
           detailFixture({ status: 'suspended', admin_note: 'old', suspension_message: 'old' }),
@@ -2111,7 +2459,7 @@ describe('UserTable independent account drafts', () => {
     vi.clearAllMocks();
   });
   it('keeps other unsaved fields when a quota edit is reverted', async () => {
-    vi.mocked(listModelVisibility).mockResolvedValue({ models: [] });
+    vi.mocked(listModelVisibility).mockResolvedValue({ models: [], applications: [] });
     vi.mocked(getUserDetail).mockResolvedValue(detailFixture());
     const onUpdate = vi.fn(async () => undefined);
     renderTable(baseUser, { onUpdate });

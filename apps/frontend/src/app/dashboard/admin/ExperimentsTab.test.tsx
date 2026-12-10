@@ -87,7 +87,7 @@ describe('ExperimentsTab', () => {
       provider_options: [],
       routes: [makeRoute(SOURCE_MODEL, CANDIDATE_ROUTE)],
     });
-    vi.mocked(listModelVisibility).mockResolvedValue({ models: [] });
+    vi.mocked(listModelVisibility).mockResolvedValue({ models: [], applications: [] });
   });
 
   afterEach(() => {
@@ -166,6 +166,56 @@ describe('ExperimentsTab', () => {
       'title',
       expect.stringContaining('consented to research use'),
     );
+  });
+
+  it('shows what a prompt experiment adds to its shadows, the whole text on hover', async () => {
+    const long = `Answer in plain words. ${'Keep it short. '.repeat(10)}`;
+    vi.mocked(listExperiments).mockResolvedValue(
+      makeExperimentList({
+        experiments: [
+          makeExperiment({
+            variant: {
+              kind: 'prompt',
+              target: { mode: 'route', model: SOURCE_MODEL, route_id: CANDIDATE_ROUTE },
+              system: { at: 'start', text: long },
+              user: { at: 'end', text: 'Be concise.' },
+            },
+          }),
+        ],
+      }),
+    );
+    const [row] = rows(await renderTab());
+
+    expect(within(row).getByText('Prompt')).toBeInTheDocument();
+    expect(within(row).getByText(CANDIDATE_ROUTE)).toBeInTheDocument();
+    expect(within(row).getByText(/^User message, at the end:/)).toHaveTextContent(
+      'User message, at the end: Be concise.',
+    );
+    const system = within(row).getByText(/^System prompt, at the start:/);
+    expect(system).toHaveAttribute('title', long);
+    expect(system.textContent).toContain('…');
+  });
+
+  it('shows the text a research prompt experiment adds before it is started', async () => {
+    const experiment = makeExperiment({
+      experiment_id: 'oe-concise',
+      variant: {
+        kind: 'prompt',
+        target: { mode: 'route', model: 'lab', route_id: 'lab:one' },
+        system: null,
+        user: { at: 'end', text: 'Be concise.\nUse lists.' },
+      },
+    });
+    vi.mocked(listExperiments).mockResolvedValue(makeExperimentList({ experiments: [experiment] }));
+    vi.mocked(saveExperiment).mockRejectedValueOnce(asked());
+    await renderTab();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Start experiment oe-concise?' });
+
+    expect(dialog).toHaveTextContent("Each shadow's prompt is changed first");
+    expect(within(dialog).getByText(/Be concise\./)).toHaveTextContent('Be concise. Use lists.');
+    expect(dialog).toHaveTextContent('The researcher wrote this text. Read it before starting');
   });
 
   it('links each experiment to its results in the Results section', async () => {

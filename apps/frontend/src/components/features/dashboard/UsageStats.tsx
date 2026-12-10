@@ -78,7 +78,7 @@ function HelpTip({ label, children }: { label: string; children: React.ReactNode
         aria-controls={open ? id : undefined}
         aria-describedby={open ? id : undefined}
         onClick={() => setOpen((current) => !current)}
-        className="-m-1 rounded-full p-1 text-gray-400 transition-colors hover:text-gray-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+        className="-m-2 inline-flex h-8 w-8 items-center justify-center rounded-full text-gray-500 transition-colors hover:text-gray-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
       >
         <svg className="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
           <path
@@ -96,7 +96,7 @@ function HelpTip({ label, children }: { label: string; children: React.ReactNode
               id={id}
               role="tooltip"
               style={position}
-              className="z-50 overflow-y-auto rounded-md bg-gray-900 px-3 py-2 text-xs leading-relaxed text-white shadow-lg"
+              className="z-50 overflow-y-auto rounded-md bg-gray-900 px-3 py-2 text-xs leading-relaxed text-gray-100 shadow-lg"
             >
               {children}
             </div>,
@@ -167,7 +167,14 @@ export function UsageStats(): JSX.Element {
   const [period, setPeriod] = useState<'today' | 'month' | 'all'>('today');
   const { data: stats, isLoading, error } = useUsageStats(period);
   const quota = stats?.quota;
-  const contactEmail = quota?.contact_email ?? branding.contactEmail;
+  // The API sends "" when the deployment publishes no address, so `||` lets
+  // the branding's address stand in, as it does before the quota loads.
+  const contactEmail = quota?.contact_email || branding.contactEmail;
+  // The deployment's own words (SITE_QUOTA_NOTE), shown as written: an
+  // operator's sentence has no catalog entry to translate it. Without them,
+  // the console's translated invitation to email the support address, or to
+  // ask the operator when there is none, as the 429 says.
+  const quotaNote = quota?.quota_note?.trim();
   const t = useT();
   const fmt = useFormatter();
   const helpLabel = (label: string) =>
@@ -180,11 +187,9 @@ export function UsageStats(): JSX.Element {
   // Null when no request in the period reported a reasoning count (a native
   // Anthropic upstream never does), which is not the same as a reported 0.
   const reasoningTokens = stats?.usage.reasoning_tokens;
-  const reasoningKnown = stats?.usage.reasoning_tokens_known_requests;
+  const reasoningKnown = stats?.usage.reasoning_tokens_known_requests ?? 0;
   const reasoningUnreported = reasoningTokens == null && requests > 0;
-  // An older backend sends no count of reporting requests; read its sum as complete.
-  const reasoningPartial =
-    reasoningTokens != null && reasoningKnown != null && reasoningKnown < requests;
+  const reasoningPartial = reasoningTokens != null && reasoningKnown < requests;
   // Cache reads are a subset of input tokens; clamp in case a provider
   // reports them outside the prompt count.
   const cacheReadShare = share(cacheReadTokens, promptTokens);
@@ -192,6 +197,10 @@ export function UsageStats(): JSX.Element {
   const quotaCurrency = money.sourceCurrency(quota);
   const remainingToday = money.amount(quota, 'remaining_today') ?? 0;
   const dailyLimit = money.amount(quota, 'daily_limit');
+  // Sent where the gateway holds the account to a monthly limit (a user tag's),
+  // which refuses requests as the daily one does.
+  const monthlyLimit = money.amount(quota, 'monthly_limit');
+  const spentMonth = money.amount(quota, 'spent_month') ?? 0;
 
   const values = {
     cost: stats ? money.value(stats.usage, 'cost') : money.format(0),
@@ -204,8 +213,8 @@ export function UsageStats(): JSX.Element {
 
   const costLabel = t('dashboard.usage.cost', 'Estimated cost');
   const requestsLabel = t('dashboard.usage.requests', 'Requests');
-  const inputLabel = t('dashboard.usage.input_tokens', 'Input Tokens');
-  const outputLabel = t('dashboard.usage.output_tokens', 'Output Tokens');
+  const inputLabel = t('dashboard.usage.input_tokens', 'Input tokens');
+  const outputLabel = t('dashboard.usage.output_tokens', 'Output tokens');
 
   return (
     <div className="rounded-xl bg-white p-4 shadow-sm ring-1 ring-gray-200 sm:p-6">
@@ -286,6 +295,14 @@ export function UsageStats(): JSX.Element {
                     <ShareBar value={share(remainingToday, dailyLimit)} />
                   </div>
                 )}
+                {monthlyLimit != null && (
+                  <div className="mt-2 text-xs text-gray-500">
+                    {fill(t('dashboard.usage.month_used', 'This month: {spent} of {limit} used'), {
+                      spent: money.format(spentMonth, undefined, quotaCurrency),
+                      limit: money.format(monthlyLimit, undefined, quotaCurrency),
+                    })}
+                  </div>
+                )}
               </div>
               <div className="space-y-1 text-xs text-gray-500 sm:max-w-xs sm:text-right">
                 <div>
@@ -308,7 +325,9 @@ export function UsageStats(): JSX.Element {
                     )}
                   </div>
                 )}
-                {contactEmail && (
+                {quotaNote ? (
+                  <div>{quotaNote}</div>
+                ) : contactEmail ? (
                   <div>
                     {t('dashboard.usage.more_quota_lead', 'Need more quota? Email')}{' '}
                     <a
@@ -318,6 +337,13 @@ export function UsageStats(): JSX.Element {
                       {contactEmail}
                     </a>{' '}
                     {t('dashboard.usage.more_quota_tail', 'and explain your use case.')}
+                  </div>
+                ) : (
+                  <div>
+                    {t(
+                      'dashboard.usage.more_quota_operator',
+                      'Need more quota? Contact the operator of this deployment and explain your use case.',
+                    )}
                   </div>
                 )}
               </div>

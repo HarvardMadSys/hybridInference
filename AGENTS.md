@@ -162,7 +162,7 @@ picking example models or a provider.
 | Configuration | Owner |
 |---|---|
 | Model catalog, optional routing policy, alert rules, site identity and branding, single sign-on providers | `app_config`: `MODEL_CATALOG`, `ROUTING_POLICY`, `ALERT_RULES`, `SITE_CONFIGURATION`, `SITE_BRANDING`, `SSO_PROVIDERS`, as validated JSON |
-| Provider keys, live routes, weights and model overrides | Admin Providers/Routing and the operational store |
+| Provider keys, live routes, weights and model overrides | Admin → Routing and the operational store |
 | Database connection and infrastructure wiring | `.env` and Docker Compose; persistent lifecycle choices in `.ops.env` |
 
 Documents refer to credentials as `${NAME}`, stored as separate secret
@@ -170,8 +170,8 @@ settings. A setting resolves from its database row, then the environment seed,
 then the registered default. Catalog, routing-policy and alert-rule changes
 need a restart; Admin route edits synchronize across processes, and each
 process reports whether it applied them. Preserve request ownership and
-feedback across those updates. Nothing reads or imports the old YAML files;
-keep the `route_catalog` rows through the rollback window. See
+feedback across those updates. Nothing reads or imports the old YAML files.
+See
 [the accepted design](docs/agents/specs/2026-11-08-database-only-configuration.md)
 and [configuration.md](docs/developer/configuration.md).
 
@@ -229,7 +229,13 @@ gateway's side of its contracts (backend paths relative to
   account. `API_KEY_AUTHORIZATION_RESERVED_MODELS` reserves models for the
   requests of one application: a key it created, sent with its secret from
   `API_KEY_AUTHORIZATION_APPLICATION_SECRETS` (`reserved_models.py`, a reason
-  of the shared access check in `model_access.py`). See
+  of the shared access check in `model_access.py`). An application listed in
+  `API_KEY_AUTHORIZATION_ACCOUNT_APPLICATIONS` may also have accounts made for
+  its own users (`servers/routers/application_accounts.py`,
+  `/v1/auth/application-accounts`, rules in `utils/application_accounts.py`):
+  with its secret and a random handle per user it gets a key on the account
+  that handle is bound to (`application_accounts`), made the first time and
+  never matched by email. See
   [docs/developer/api-key-authorization.md](docs/developer/api-key-authorization.md).
 - Inference grants: `grants.py`, `grant_auth.py`,
   `servers/routers/agent_grants.py` (`/internal/agent-grants*`), the

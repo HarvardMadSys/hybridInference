@@ -30,21 +30,21 @@ interface User {
    */
   sso_reauth_provider?: SsoProviderRef | null;
   /**
-   * The organization the account is a member of, with its role there; absent
-   * or `null` for an account in none, and from a gateway older than organizations.
+   * The organization the account is a member of, with its role there; `null`
+   * for an account in none, and while the deployment has organizations off.
    */
-  organization?: OrganizationRef | null;
+  organization: OrganizationRef | null;
   /**
    * The account signs in through single sign-on only: a member of an
    * organization that is not a platform administrator. It has no password and
-   * the gateway refuses to set one. Absent from an older gateway.
+   * the gateway refuses to set one.
    */
-  sso_only?: boolean;
+  sso_only: boolean;
   /**
    * The deployment asks for research consent and the account has not given
-   * it, so the console asks before its pages. Absent from an older gateway.
+   * it, so the console asks before its pages.
    */
-  research_consent_required?: boolean;
+  research_consent_required: boolean;
 }
 
 interface ApiKeyResponse {
@@ -57,12 +57,8 @@ interface ApiKeyResponse {
   created_at: string;
 }
 
+/** One key of the listing, which never carries a full key: `revealApiKey` shows a saved one. */
 export interface ApiKeyListItem {
-  /**
-   * The listing never carries a full key any more (older gateways did); a
-   * saved key is shown through `revealApiKey`.
-   */
-  api_key?: string | null;
   key_prefix: string;
   key_masked: string;
   /** Whether the key's full value is saved, so that its owner can reveal it. */
@@ -157,6 +153,8 @@ interface UsageStats {
     reset_at?: string | null;
     reset_timezone?: string;
     contact_email?: string;
+    /** The deployment's SITE_QUOTA_NOTE, empty when it has none. */
+    quota_note?: string;
     increase_request_message?: string;
   };
   usage: {
@@ -165,16 +163,16 @@ interface UsageStats {
     prompt_tokens: number;
     completion_tokens: number;
     /** Input tokens served from the prompt cache; part of `prompt_tokens`. */
-    cache_read_tokens?: number;
+    cache_read_tokens: number;
     /** Input tokens written to the prompt cache; part of `prompt_tokens`. */
-    cache_write_tokens?: number;
+    cache_write_tokens: number;
     /**
      * Reasoning tokens; some providers already count them in `completion_tokens`.
      * Summed over the requests whose upstream reported a count; null when none did.
      */
-    reasoning_tokens?: number | null;
+    reasoning_tokens: number | null;
     /** How many of `requests` reported a reasoning count; fewer means a partial sum. */
-    reasoning_tokens_known_requests?: number;
+    reasoning_tokens_known_requests: number;
     cost?: number;
     cost_usd: number;
   };
@@ -310,6 +308,136 @@ export async function getUsage(period: 'today' | 'month' | 'all' = 'today'): Pro
   return jsonOrThrow<UsageStats>(resp);
 }
 
+/** The last 7 or 30 UTC days, today the last. */
+export type UsageActivityPeriod = '7d' | '30d';
+
+/** One UTC day of the account's usage, with the figures `/user/usage` reports. */
+export interface UsageActivityDay {
+  currency?: 'USD' | 'CNY';
+  /** The UTC midnight that starts the day. */
+  bucket: string;
+  requests: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  cache_read_tokens?: number;
+  cache_write_tokens?: number;
+  reasoning_tokens?: number | null;
+  reasoning_tokens_known_requests?: number;
+  cost?: number | null;
+  cost_usd: number;
+}
+
+/** The totals of a span of days: the figures `/user/usage` reports. */
+export interface UsageActivityTotals {
+  currency?: 'USD' | 'CNY';
+  requests: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  cache_read_tokens?: number;
+  cache_write_tokens?: number;
+  reasoning_tokens?: number | null;
+  reasoning_tokens_known_requests?: number;
+  cost?: number | null;
+  cost_usd: number;
+}
+
+/** A group of the breakdown's requests: how they ended, and their tokens and cost. */
+export interface UsageActivityUsage {
+  currency?: 'USD' | 'CNY';
+  requests: number;
+  /** Ended below status 400. */
+  ok: number;
+  /** Ended at status 400 or above, model-queued answers excepted. */
+  failed: number;
+  /** The model was waiting for capacity and nothing ran ("model queued"). */
+  queued: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  /** Input tokens served from the prompt cache; part of `prompt_tokens`. */
+  cached_tokens: number;
+  cost?: number | null;
+  cost_usd: number;
+}
+
+/** One model of the breakdown: the requests that asked for it, and how they ended. */
+export interface UsageActivityModel extends UsageActivityUsage {
+  model_id: string;
+  /** Mean latency of the OK requests; null when none recorded one. */
+  avg_latency_ms?: number | null;
+  /** Mean time to first token of the OK requests that streamed; null for none. */
+  avg_ttft_ms?: number | null;
+  /** Median latency of the OK requests; null when none recorded one. */
+  p50_latency_ms?: number | null;
+  /**
+   * Median output speed of the OK streams, in tokens a second after the first;
+   * null when none decoded long enough to measure one.
+   */
+  output_tokens_per_sec?: number | null;
+}
+
+/** The requests made with one API key, without any, or with keys the account no longer has. */
+export interface UsageActivityKey extends UsageActivityUsage {
+  source: 'key' | 'no_key' | 'other';
+  /** For `source` key: the key's prefix. */
+  key_prefix?: string | null;
+  name?: string | null;
+  /** For `source` key: whether the key is still active. */
+  active?: boolean | null;
+}
+
+/** How many of the breakdown's failed requests ended with one status. */
+export interface UsageActivityFailure {
+  status_code: number;
+  requests: number;
+}
+
+/** How the period's newest requests ended, their speed, and the models and API keys they used. */
+export interface UsageActivityBreakdown {
+  /** The requests covered: `ok`, `failed` and `queued` add up to it. */
+  requests: number;
+  ok: number;
+  failed: number;
+  queued: number;
+  /** The most requests a breakdown covers: the period's newest. */
+  window: number;
+  /** The period had more requests than `window`: the breakdown covers its newest. */
+  capped: boolean;
+  avg_latency_ms?: number | null;
+  avg_ttft_ms?: number | null;
+  /** The OK requests' median and 95th percentile latency. */
+  p50_latency_ms?: number | null;
+  p95_latency_ms?: number | null;
+  /** The OK streams' median and 95th percentile time to first token. */
+  p50_ttft_ms?: number | null;
+  p95_ttft_ms?: number | null;
+  /** The highest cost first, then the most requests. */
+  models: UsageActivityModel[];
+  /** The highest cost first, then the most requests. */
+  keys?: UsageActivityKey[];
+  /** The failed requests' statuses, the commonest first; model-queued answers are not failures. */
+  failures?: UsageActivityFailure[];
+}
+
+export interface UsageActivity {
+  period: UsageActivityPeriod;
+  /** Every UTC day of the period, oldest first, quiet days included. */
+  days: UsageActivityDay[];
+  /**
+   * The totals of as many UTC days before the period, to compare with. Null
+   * when the gateway could not read them in time.
+   */
+  previous?: UsageActivityTotals | null;
+  /** Null when the gateway could not read it in time; the days are there all the same. */
+  breakdown: UsageActivityBreakdown | null;
+}
+
+/** The account's usage day by day over a period, and a breakdown of its requests. */
+export async function getUsageActivity(period: UsageActivityPeriod = '7d'): Promise<UsageActivity> {
+  const params = new URLSearchParams({ period });
+  const resp = await fetchWithAuth(API_BASE, `/user/usage/activity?${params.toString()}`);
+  return jsonOrThrow<UsageActivity>(resp);
+}
+
 export async function updateProfile(data: {
   user_name?: string;
   avatar_url?: string | null;
@@ -388,15 +516,16 @@ export interface RecentRequestItem {
   key_prefix?: string | null;
 }
 
+/**
+ * What a user's request log shows of the RouteWise decision that served a
+ * request: the kind of provider it chose and whether a hedge's backup won. The
+ * rest of the decision (endpoint ids, candidates, failed attempts, the provider
+ * accounts' state) says how the deployment is built, and only operators see it
+ * (`AdminRouteWiseDecision`).
+ */
 export interface RouteWiseDecision {
-  selected_provider_type?: string | null;
-  selected_provider?: string | null;
-  selected_endpoint_id?: string | null;
-  hedging_triggered?: boolean | null;
-  hedge_backup_provider?: string | null;
-  hedge_backup_endpoint_id?: string | null;
+  selected_provider_type?: 'on_demand' | 'quota' | 'concurrency' | null;
   backup_won?: boolean | null;
-  lp_status?: string | null;
 }
 
 interface RecentRequestsResponse {

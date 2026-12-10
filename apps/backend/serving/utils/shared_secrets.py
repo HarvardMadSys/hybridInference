@@ -1,8 +1,9 @@
 """Rules for the gateway's shared secrets: fixed strings with no account behind them.
 
-``ADMIN_TOKEN``, ``GATEWAY_GRANT_DISPATCH_TOKEN`` and ``OPENINFRA_INGEST_TOKEN``
-are each one string that any caller may present, and nothing locks an account
-out after wrong guesses at one. These rules stand in for that lockout:
+``ADMIN_TOKEN``, ``GATEWAY_GRANT_DISPATCH_TOKEN``, ``OPENINFRA_INGEST_TOKEN`` and
+``OPENINFRA_HISTORY_PASSWORD`` are each one string that any caller may present,
+and nothing locks an account out after wrong guesses at one. These rules stand
+in for that lockout:
 
 - :func:`validate_shared_secret` is their registry validator: at least
   :data:`MIN_SHARED_SECRET_LENGTH` printable ASCII characters without spaces.

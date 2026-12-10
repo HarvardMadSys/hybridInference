@@ -10,11 +10,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from serving.storage.cache import (
-    _AUTH_CONTEXT_TTL,
-    CachedOperationalStore,
-    InMemoryCache,
-)
+from serving.storage.base import PasswordChangedError
+from serving.storage.cache import _AUTH_CONTEXT_TTL, CachedOperationalStore
+from serving.storage.cache_backend import InMemoryCache
 
 
 @pytest.fixture
@@ -59,6 +57,19 @@ def cached(inner_store, cache) -> CachedOperationalStore:
     return CachedOperationalStore(inner_store, cache)
 
 
+def _record_ttls(cache: InMemoryCache) -> list[int]:
+    """Record the TTL of every entry *cache* stores through ``set_if_generation``."""
+    recorded: list[int] = []
+    original_set_if = cache.set_if_generation
+
+    async def _record_ttl(key, value: Any, ttl: int, *, generation: int, **kw: Any) -> bool:
+        recorded.append(ttl)
+        return await original_set_if(key, value, ttl, generation=generation, **kw)
+
+    cache.set_if_generation = _record_ttl
+    return recorded
+
+
 # ------------------------------------------------------------------
 # InMemoryCache
 # ------------------------------------------------------------------
@@ -66,13 +77,6 @@ def cached(inner_store, cache) -> CachedOperationalStore:
 
 class TestInMemoryCache:
     """Tests for the InMemoryCache backend."""
-
-    async def test_get_miss(self, cache):
-        assert await cache.get("nonexistent") is None
-
-    async def test_set_and_get(self, cache):
-        await cache.set("key", "value", ttl=60)
-        assert await cache.get("key") == "value"
 
     async def test_ttl_expiry(self, cache):
         with patch("serving.storage.cache_backend.time.monotonic") as mock_time:
@@ -113,61 +117,56 @@ class TestInMemoryCache:
 class TestCacheHits:
     """Verify that repeated reads hit the cache, not the inner store."""
 
-    async def test_get_user_by_id_caches(self, cached, inner_store):
-        await cached.get_user_by_id("u1")
-        await cached.get_user_by_id("u1")
-
-        inner_store.get_user_by_id.assert_awaited_once_with("u1")
-
-    async def test_get_auth_context_caches(self, cached, inner_store):
-        await cached.get_auth_context_by_key_hash("h1")
-        await cached.get_auth_context_by_key_hash("h1")
-
-        inner_store.get_auth_context_by_key_hash.assert_awaited_once_with("h1")
-
-    async def test_get_auth_context_lightweight_caches(self, cached, inner_store):
-        await cached.get_auth_context_lightweight("h1")
-        await cached.get_auth_context_lightweight("h1")
-
-        inner_store.get_auth_context_lightweight.assert_awaited_once_with("h1")
-
-    async def test_get_key_owner_for_audit_caches(self, cached, inner_store):
-        await cached.get_key_owner_for_audit("h1")
-        await cached.get_key_owner_for_audit("h1")
-
-        inner_store.get_key_owner_for_audit.assert_awaited_once_with("h1")
-
-    async def test_audit_entry_is_not_cached_past_the_key_deadline(
-        self, cached, inner_store, cache
+    @pytest.mark.parametrize(
+        ("method", "args"),
+        [
+            pytest.param("get_user_by_id", ("u1",), id="user"),
+            pytest.param("get_auth_context_by_key_hash", ("h1",), id="auth-context"),
+            pytest.param("get_auth_context_lightweight", ("h1",), id="auth-context-lightweight"),
+            pytest.param("get_key_owner_for_audit", ("h1",), id="key-owner-for-audit"),
+            pytest.param("health_check", (), id="health-check"),
+        ],
+    )
+    async def test_a_repeated_read_is_served_from_the_cache(
+        self, cached, inner_store, method, args
     ):
-        """A key expiring inside the TTL shortens the entry to that window.
+        await getattr(cached, method)(*args)
+        await getattr(cached, method)(*args)
 
-        Expiry is the one state here that changes without a write, so nothing
-        invalidates on it. Cached for the full TTL, a row resolved seconds
-        before the deadline would go on reporting a live credential after it
-        had lapsed — and, being reported live, would put its owner back into
-        ``api_logs.user_id``.
-        """
+        getattr(inner_store, method).assert_awaited_once_with(*args)
+
+    @pytest.mark.parametrize(
+        ("key_expired", "expires_in_sec", "ttl"),
+        [
+            # A key expiring inside the TTL shortens the entry to that window.
+            # Expiry is the one state here that changes without a write, so
+            # nothing invalidates on it. Cached for the full TTL, a row resolved
+            # seconds before the deadline would go on reporting a live
+            # credential after it had lapsed — and, being reported live, would
+            # put its owner back into ``api_logs.user_id``.
+            pytest.param(False, 4.0, 4, id="deadline-inside-the-ttl"),
+            # An expired row is a stable answer, so it keeps the normal TTL.
+            pytest.param(True, -86400.0, _AUTH_CONTEXT_TTL, id="row-says-expired"),
+            # The cap only ever shortens: a far-off expiry changes nothing.
+            pytest.param(False, 2592000.0, _AUTH_CONTEXT_TTL, id="distant-deadline"),
+        ],
+    )
+    async def test_audit_entry_ttl_is_capped_at_the_key_deadline(
+        self, cached, inner_store, cache, key_expired, expires_in_sec, ttl
+    ):
         inner_store.get_key_owner_for_audit.return_value = {
             "user_id": "u1",
             "role": "admin",
             "key_status": "active",
-            "key_expired": False,
-            "expires_in_sec": 4.0,
+            "key_expired": key_expired,
+            "expires_in_sec": expires_in_sec,
             "user_status": "active",
         }
-        recorded: list[int] = []
-        original_set_if = cache.set_if_generation
-
-        async def _record_ttl(key, value: Any, ttl: int, *, generation: int, **kw: Any) -> bool:
-            recorded.append(ttl)
-            return await original_set_if(key, value, ttl, generation=generation, **kw)
-
-        cache.set_if_generation = _record_ttl
+        recorded = _record_ttls(cache)
 
         await cached.get_key_owner_for_audit("h1")
 
-        assert recorded == [4]
+        assert recorded == [ttl]
 
     @pytest.mark.parametrize("remaining", [0.4, -2.0])
     async def test_audit_entry_is_not_cached_inside_the_last_second(
@@ -194,14 +193,7 @@ class TestCacheHits:
             "expires_in_sec": remaining,
             "user_status": "active",
         }
-        recorded: list[int] = []
-        original_set_if = cache.set_if_generation
-
-        async def _record_ttl(key, value: Any, ttl: int, *, generation: int, **kw: Any) -> bool:
-            recorded.append(ttl)
-            return await original_set_if(key, value, ttl, generation=generation, **kw)
-
-        cache.set_if_generation = _record_ttl
+        recorded = _record_ttls(cache)
 
         await cached.get_key_owner_for_audit("h1")
         await cached.get_key_owner_for_audit("h1")
@@ -209,56 +201,6 @@ class TestCacheHits:
         assert recorded == []
         # Nothing cached, so the second read went back to the store.
         assert inner_store.get_key_owner_for_audit.await_count == 2
-
-    async def test_audit_entry_keeps_the_normal_ttl_once_the_row_says_expired(
-        self, cached, inner_store, cache
-    ):
-        """An expired row is a stable answer, so it keeps the normal TTL."""
-        inner_store.get_key_owner_for_audit.return_value = {
-            "user_id": "u1",
-            "role": "admin",
-            "key_status": "active",
-            "key_expired": True,
-            "expires_in_sec": -86400.0,
-            "user_status": "active",
-        }
-        recorded: list[int] = []
-        original_set_if = cache.set_if_generation
-
-        async def _record_ttl(key, value: Any, ttl: int, *, generation: int, **kw: Any) -> bool:
-            recorded.append(ttl)
-            return await original_set_if(key, value, ttl, generation=generation, **kw)
-
-        cache.set_if_generation = _record_ttl
-
-        await cached.get_key_owner_for_audit("h1")
-
-        assert recorded == [_AUTH_CONTEXT_TTL]
-
-    async def test_audit_entry_keeps_the_normal_ttl_for_a_distant_deadline(
-        self, cached, inner_store, cache
-    ):
-        """The cap only ever shortens: a far-off expiry changes nothing."""
-        inner_store.get_key_owner_for_audit.return_value = {
-            "user_id": "u1",
-            "role": "admin",
-            "key_status": "active",
-            "key_expired": False,
-            "expires_in_sec": 2592000.0,
-            "user_status": "active",
-        }
-        recorded: list[int] = []
-        original_set_if = cache.set_if_generation
-
-        async def _record_ttl(key, value: Any, ttl: int, *, generation: int, **kw: Any) -> bool:
-            recorded.append(ttl)
-            return await original_set_if(key, value, ttl, generation=generation, **kw)
-
-        cache.set_if_generation = _record_ttl
-
-        await cached.get_key_owner_for_audit("h1")
-
-        assert recorded == [_AUTH_CONTEXT_TTL]
 
     async def test_get_key_owner_for_audit_is_cleared_by_a_key_write(
         self, cached, inner_store, cache
@@ -304,12 +246,6 @@ class TestCacheHits:
 
             assert inner_store.get_key_owner_for_audit.await_count == 1
 
-    async def test_health_check_caches(self, cached, inner_store):
-        await cached.health_check()
-        await cached.health_check()
-
-        inner_store.health_check.assert_awaited_once()
-
     async def test_query_users_at_daily_quota_passes_through(self, cached, inner_store):
         # Deliberately uncached: the alert exists to catch the moment a user
         # crosses their cap, so every sweep must reach the database.
@@ -327,21 +263,20 @@ class TestCacheHits:
 class TestCacheMisses:
     """Verify that None results are not cached."""
 
-    async def test_user_not_found_not_cached(self, cached, inner_store):
-        inner_store.get_user_by_id.return_value = None
+    @pytest.mark.parametrize(
+        ("method", "arg"),
+        [
+            pytest.param("get_user_by_id", "missing", id="user"),
+            pytest.param("get_auth_context_by_key_hash", "bad-hash", id="auth-context"),
+        ],
+    )
+    async def test_a_missing_row_is_not_cached(self, cached, inner_store, method, arg):
+        getattr(inner_store, method).return_value = None
 
-        await cached.get_user_by_id("missing")
-        await cached.get_user_by_id("missing")
+        await getattr(cached, method)(arg)
+        await getattr(cached, method)(arg)
 
-        assert inner_store.get_user_by_id.await_count == 2
-
-    async def test_auth_context_not_found_not_cached(self, cached, inner_store):
-        inner_store.get_auth_context_by_key_hash.return_value = None
-
-        await cached.get_auth_context_by_key_hash("bad-hash")
-        await cached.get_auth_context_by_key_hash("bad-hash")
-
-        assert inner_store.get_auth_context_by_key_hash.await_count == 2
+        assert getattr(inner_store, method).await_count == 2
 
 
 # ------------------------------------------------------------------
@@ -352,17 +287,41 @@ class TestCacheMisses:
 class TestWriteInvalidation:
     """Verify that writes invalidate related cache entries."""
 
-    async def test_update_user_fields_invalidates_user(self, cached, inner_store):
+    @pytest.mark.parametrize(
+        "write",
+        [
+            pytest.param(lambda s: s.update_user_fields("u1", role="admin"), id="update-fields"),
+            pytest.param(lambda s: s.update_user_last_login("u1"), id="update-last-login"),
+            pytest.param(lambda s: s.approve_user("u1", admin_id="a1"), id="approve"),
+            pytest.param(lambda s: s.reject_user("u1", admin_id="a1", reason="spam"), id="reject"),
+        ],
+    )
+    async def test_a_user_write_invalidates_the_user(self, cached, inner_store, write):
         await cached.get_user_by_id("u1")  # populate cache
-        await cached.update_user_fields("u1", role="admin")
+        await write(cached)
 
         # Next read should hit inner store again
         await cached.get_user_by_id("u1")
         assert inner_store.get_user_by_id.await_count == 2
 
-    async def test_update_user_last_login_invalidates(self, cached, inner_store):
+    @pytest.mark.parametrize("refused", [False, True])
+    async def test_set_user_password_invalidates_even_when_refused(
+        self, cached, inner_store, refused
+    ):
+        # Refused because the password is no longer the one checked: the cached
+        # row then holds a password the account does not have any more.
+        inner_store.set_user_password = AsyncMock(
+            side_effect=PasswordChangedError if refused else None, return_value=True
+        )
         await cached.get_user_by_id("u1")
-        await cached.update_user_last_login("u1")
+        if refused:
+            with pytest.raises(PasswordChangedError):
+                await cached.set_user_password("u1", "new-hash", replacing="checked-hash")
+        else:
+            assert await cached.set_user_password("u1", "new-hash", replacing="checked-hash")
+        inner_store.set_user_password.assert_awaited_once_with(
+            "u1", "new-hash", replacing="checked-hash"
+        )
         await cached.get_user_by_id("u1")
         assert inner_store.get_user_by_id.await_count == 2
 
@@ -370,19 +329,13 @@ class TestWriteInvalidation:
         await cached.get_user_by_id("u1")
         await cached.get_auth_context_by_key_hash("h1")
 
-        await cached.delete_user("u1", admin_ip="1.2.3.4", admin_id="a1")
+        await cached.delete_user("u1", admin_id="a1")
 
         # Both caches should be cleared
         await cached.get_user_by_id("u1")
         await cached.get_auth_context_by_key_hash("h1")
         assert inner_store.get_user_by_id.await_count == 2
         assert inner_store.get_auth_context_by_key_hash.await_count == 2
-
-    async def test_approve_user_invalidates(self, cached, inner_store):
-        await cached.get_user_by_id("u1")
-        await cached.approve_user("u1", admin_id="a1")
-        await cached.get_user_by_id("u1")
-        assert inner_store.get_user_by_id.await_count == 2
 
     async def test_approve_users_invalidates_only_the_users_approved(self, cached, inner_store):
         await cached.get_user_by_id("u1")
@@ -404,12 +357,6 @@ class TestWriteInvalidation:
             ("u1",),
         ]
 
-    async def test_reject_user_invalidates(self, cached, inner_store):
-        await cached.get_user_by_id("u1")
-        await cached.reject_user("u1", admin_id="a1", reason="spam")
-        await cached.get_user_by_id("u1")
-        assert inner_store.get_user_by_id.await_count == 2
-
     async def test_mark_email_verified_invalidates_user_and_auth(self, cached, inner_store):
         # Populate user and auth caches with the pre-verification (stale) rows.
         await cached.get_user_by_id("u1")
@@ -426,9 +373,16 @@ class TestWriteInvalidation:
         assert inner_store.get_auth_context_by_key_hash.await_count == 2
         assert inner_store.get_auth_context_lightweight.await_count == 2
 
-    async def test_update_key_invalidates_auth(self, cached, inner_store):
+    @pytest.mark.parametrize(
+        "write",
+        [
+            pytest.param(lambda s: s.update_key("u1", quota_daily_cost_usd=200.0), id="update"),
+            pytest.param(lambda s: s.revoke_key("u1"), id="revoke"),
+        ],
+    )
+    async def test_a_key_write_invalidates_auth(self, cached, inner_store, write):
         await cached.get_auth_context_by_key_hash("h1")
-        await cached.update_key("u1", quota_daily_cost_usd=200.0)
+        await write(cached)
         await cached.get_auth_context_by_key_hash("h1")
         assert inner_store.get_auth_context_by_key_hash.await_count == 2
 
@@ -459,12 +413,6 @@ class TestWriteInvalidation:
 
         await cached.get_auth_context_by_key_hash("h1")
         assert inner_store.get_auth_context_by_key_hash.await_count == 1
-
-    async def test_revoke_key_invalidates_auth(self, cached, inner_store):
-        await cached.get_auth_context_by_key_hash("h1")
-        await cached.revoke_key("u1")
-        await cached.get_auth_context_by_key_hash("h1")
-        assert inner_store.get_auth_context_by_key_hash.await_count == 2
 
 
 # ------------------------------------------------------------------

@@ -3,12 +3,14 @@
 The window is the account's newest ``RECENT_REQUESTS_WINDOW`` rows, made small
 here so a test can fill it: a page lies within it, the total counts no further,
 and a filter -- a model nobody used, a key used only long ago -- matches among
-those rows only, instead of reading the account's whole history.
+those rows only, instead of reading the account's whole history. Of a row's
+RouteWise decision, a page reads only the fields it shows.
 """
 
 from __future__ import annotations
 
 import json
+import time
 import uuid
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -18,7 +20,9 @@ import pytest
 import pytest_asyncio
 from fastapi import HTTPException
 
+from serving.schemas_auth import RecentRequestRouteWise
 from serving.servers.routers import user_routes
+from serving.storage.bounded_log import LOGGED_ERROR_MAX_CHARS
 from tests.fixtures import postgres
 
 pytestmark = [pytest.mark.dbtest, pytest.mark.asyncio]
@@ -172,3 +176,106 @@ async def test_its_statements_read_no_further_than_the_window(pool):
     (scan,) = scans(json.loads(plan)[0]["Plan"])
     assert scan.get("Index Name") == "idx_api_logs_user_cost"
     assert scan["Actual Rows"] <= WINDOW
+
+
+async def test_a_page_of_long_errors_does_not_hold_the_loop(pool, monkeypatch):
+    """A full page of rows whose stored errors are long runs is scrubbed in a fraction of a second.
+
+    Each row's error is scrubbed in a worker thread as the page is built. The
+    patterns that took time quadratic in a run of spaces or of dotted labels
+    spent about a quarter of a second on one 4096-character row, so a page of
+    200 held the gateway's only event loop for most of a minute. A run of
+    bracketed numbers costs the linear ones most, as each has the shape of an
+    IP literal that ``ipaddress`` refuses by raising. The time is counted for
+    the whole process, as the page is built off the event loop.
+    """
+    pool, users = pool
+    monkeypatch.setattr(user_routes, "RECENT_REQUESTS_WINDOW", 1000)
+    user = f"u-recent-{uuid.uuid4().hex[:10]}"
+    users.append(user)
+    now = datetime.now(UTC)
+    runs = [" ", "a.", "a-", "1.", "a.b-", "\t\n", "[1]"]
+    width = LOGGED_ERROR_MAX_CHARS - len("Model 'ab' not found")
+    async with pool.acquire() as conn:
+        await conn.executemany(
+            "INSERT INTO api_logs (request_id, model_id, provider, user_id, timestamp, metadata, "
+            "status_code, error) VALUES ($1, 'm-a', 'p', $2, $3, '{}'::jsonb, 404, $4)",
+            [
+                (
+                    f"{user}-{i:04d}",
+                    user,
+                    now - timedelta(seconds=i),
+                    f"Model 'a{(run * width)[:width]}b' not found",
+                )
+                for i, run in enumerate((runs * 34)[:200])
+            ],
+        )
+
+    started = time.process_time()
+    page = await _page(pool, user, limit=200)
+    elapsed = time.process_time() - started
+
+    assert len(page.requests) == 200
+    assert all(row.error and len(row.error) <= 500 for row in page.requests)
+    assert elapsed < 2.0
+
+
+async def test_a_page_reads_only_the_routewise_fields_it_shows(pool):
+    """The rest of a stored decision -- attempts, candidates, pools -- stays in the database."""
+    pool, users = pool
+    user = f"u-recent-{uuid.uuid4().hex[:10]}"
+    users.append(user)
+    decision = {
+        "selected_provider_type": "concurrency",
+        "backup_won": True,
+        "primary_provider": "m-a:local-12003",
+        "failed_attempts": [
+            {
+                "endpoint_id": "m-a:sglang-30000",
+                "error_type": "ClientConnectorError",
+                "error": "Cannot connect to host gpu-node-7.cluster.internal:30000",
+            }
+        ],
+        "candidate_costs_usd": {"m-a:local-12003": 0.0, "m-a:zai-api": 0.0042},
+        "lp_weights": {"m-a:local-12003": 1.0},
+        "quota_source": {"provider": "zhipu", "usage_label": "5-hour prompts"},
+        "sc_limit": 4,
+    }
+    stored = {
+        f"{user}-0": {"routewise": decision},
+        f"{user}-1": {"routewise": {"selected_provider_type": "quota"}},
+        f"{user}-2": {"routewise": "not a decision"},
+        f"{user}-3": {},
+    }
+    now = datetime.now(UTC)
+    async with pool.acquire() as conn:
+        await conn.executemany(
+            "INSERT INTO api_logs (request_id, model_id, provider, user_id, timestamp, metadata, "
+            "status_code) VALUES ($1, 'm-a', 'p', $2, $3, $4::jsonb, 200)",
+            [
+                (request_id, user, now - timedelta(seconds=i), json.dumps(metadata))
+                for i, (request_id, metadata) in enumerate(stored.items())
+            ],
+        )
+        read = await conn.fetch(
+            f"SELECT request_id, {user_routes._SHOWN_ROUTEWISE_SQL} AS routewise "
+            "FROM api_logs WHERE user_id = $1 ORDER BY request_id",
+            user,
+        )
+
+    def decoded(value):
+        return json.loads(value) if isinstance(value, str) else value
+
+    assert {row["request_id"]: decoded(row["routewise"]) for row in read} == {
+        f"{user}-0": {"selected_provider_type": "concurrency", "backup_won": True},
+        f"{user}-1": {"selected_provider_type": "quota", "backup_won": None},
+        f"{user}-2": None,
+        f"{user}-3": None,
+    }
+    page = await _page(pool, user)
+    assert {row.request_id: row.routewise for row in page.requests} == {
+        f"{user}-0": RecentRequestRouteWise(selected_provider_type="concurrency", backup_won=True),
+        f"{user}-1": RecentRequestRouteWise(selected_provider_type="quota"),
+        f"{user}-2": None,
+        f"{user}-3": None,
+    }

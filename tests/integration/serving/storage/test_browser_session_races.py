@@ -1,4 +1,4 @@
-"""Signing the last account out of a browser races a sign-in into it."""
+"""Signing the last account out of a browser, or refreshing its cookie, races a sign-in into it."""
 
 from __future__ import annotations
 
@@ -119,3 +119,88 @@ async def test_racing_sign_in_is_never_left_inside_a_retired_browser(store, sign
         assert remaining == 0
         assert attached is False
         assert (revoked, members) == (True, [])
+
+
+async def secret_of(store, browser_id: str) -> str:
+    async with store._pool.acquire() as conn:
+        return await conn.fetchval(
+            "SELECT secret_hash FROM browser_sessions WHERE id = $1", browser_id
+        )
+
+
+async def sign_in_with(store, browser_id: str, current: str, new: str) -> str:
+    return await store.sign_in_to_browser_session(
+        browser_id,
+        user_id="user-b",
+        auth_session_id="user-b-session",
+        current_secret_hash=current,
+        new_secret_hash=new,
+        expires_at=datetime.now(UTC) + timedelta(days=30),
+    )
+
+
+async def test_a_sign_in_lands_only_while_the_cookie_is_the_one_it_read(store):
+    browser_id = await browser_with(store, "user-a")
+    read = await secret_of(store, browser_id)
+
+    assert await sign_in_with(store, browser_id, "another-value", "new-value") == "changed"
+    assert await state(store, browser_id) == (False, ["user-a"])
+    assert await secret_of(store, browser_id) == read
+
+    assert await sign_in_with(store, browser_id, read, "new-value") == "signed_in"
+    assert await state(store, browser_id) == (False, ["user-a", "user-b"])
+    assert await secret_of(store, browser_id) == "new-value"
+    row = await store.get_browser_session("new-value")
+    assert row["active_user_id"] == "user-b"
+
+
+async def test_a_sign_in_to_a_retired_browser_changes_nothing(store):
+    browser_id = await browser_with(store, "user-a")
+    read = await secret_of(store, browser_id)
+    assert await store.detach_browser_session_account(browser_id, "user-a") == 0
+
+    assert await sign_in_with(store, browser_id, read, "new-value") == "retired"
+    assert await state(store, browser_id) == (True, [])
+    assert await secret_of(store, browser_id) == read
+
+
+@pytest.mark.parametrize("sign_in_first", [False, True])
+async def test_a_rotation_and_a_sign_in_never_both_take_the_value_they_read(store, sign_in_first):
+    """A refresh by whoever else holds the cookie value races the sign-in.
+
+    Whichever comes first wins; the other finds the value changed. The account
+    is never added to a browser session whose cookie someone else rotated.
+    """
+    browser_id = await browser_with(store, "user-a")
+    read = await secret_of(store, browser_id)
+    async with store._pool.acquire() as holder:
+        tx = holder.transaction()
+        await tx.start()
+        await holder.execute("SELECT 1 FROM browser_sessions WHERE id = $1 FOR UPDATE", browser_id)
+
+        async def refresh():
+            return await store.rotate_browser_session(
+                browser_id, current_secret_hash=read, new_secret_hash="refreshed"
+            )
+
+        async def sign_in():
+            return await sign_in_with(store, browser_id, read, "signed-in")
+
+        first, second = (sign_in, refresh) if sign_in_first else (refresh, sign_in)
+        first_task = asyncio.create_task(first())
+        await asyncio.sleep(0.2)
+        second_task = asyncio.create_task(second())
+        await asyncio.sleep(0.2)
+        await tx.commit()
+        results = await asyncio.gather(first_task, second_task)
+
+    revoked, members = await state(store, browser_id)
+    assert revoked is False
+    if sign_in_first:
+        assert results == ["signed_in", False]
+        assert members == ["user-a", "user-b"]
+        assert await secret_of(store, browser_id) == "signed-in"
+    else:
+        assert results == [True, "changed"]
+        assert members == ["user-a"]
+        assert await secret_of(store, browser_id) == "refreshed"

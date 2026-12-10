@@ -20,15 +20,12 @@ from __future__ import annotations
 import inspect
 from typing import TYPE_CHECKING, Any
 
-from routing.strategies.weight import FixedRatioStrategy
-
 if TYPE_CHECKING:
     from routing.dependencies import RouterBuildDependencies
     from routing.protocols import RouterProtocol
 
 
 __all__ = [
-    "FixedRatioStrategy",
     "build_router",
     "register_missing_strategy",
     "register_strategy",

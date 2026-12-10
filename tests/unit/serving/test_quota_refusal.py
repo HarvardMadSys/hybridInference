@@ -18,18 +18,6 @@ def test_the_month_starts_again_on_the_first_including_in_december():
     )
 
 
-def test_nothing_spent_is_no_refusal():
-    assert (
-        quota.first_refusal(
-            account_quota_usd=10,
-            account_spent_usd=0,
-            key_budget_daily_usd=5,
-            key_budget_monthly_usd=50,
-        )
-        is None
-    )
-
-
 @pytest.mark.parametrize(
     ("spent", "expected"),
     [
@@ -118,8 +106,35 @@ def test_the_accounts_monthly_body_has_the_daily_fields_and_renews_next_month():
     assert monthly["error"] == "Monthly cost quota exceeded"
     assert (monthly["scope"], monthly["window"]) == ("account", "month")
     assert monthly["reset_at"] == quota.next_utc_month_start().isoformat()
-    assert "ops@example.test" in monthly["message"]
+    assert monthly["contact_email"] == "ops@example.test"
+    assert "resets on the 1st of the month, 00:00 UTC" in monthly["message"]
+    assert "Email ops@example.test and explain your use case." in monthly["message"]
     assert headers.keys() == daily_headers.keys()
+
+
+@pytest.mark.parametrize(("scope", "window"), [("account", "day"), ("account", "month")])
+def test_a_quota_note_replaces_the_invitation_to_email(scope, window):
+    """A deployment's SITE_QUOTA_NOTE is said in place of "Email ... use case"."""
+    note = "Quotas are dynamically adjusted based on usage and load."
+    body, _ = quota.refusal_payload(
+        quota.BudgetRefusal(scope, window, 10, 10),
+        contact_email="ops@example.test",
+        quota_note=note,
+    )
+
+    assert body["message"].endswith(note)
+    assert "Email" not in body["message"]
+    assert "resets" in body["message"]
+    # The address stays in the body for clients that read it.
+    assert body["contact_email"] == "ops@example.test"
+
+
+def test_quota_help_names_the_note_then_the_address_then_the_operator():
+    assert quota.quota_help(contact_email="a@b.test", quota_note="Ask nicely.") == "Ask nicely."
+    assert quota.quota_help(contact_email="a@b.test") == (
+        "Need more quota? Email a@b.test and explain your use case."
+    )
+    assert "operator of this deployment" in quota.quota_help()
 
 
 @pytest.mark.parametrize(

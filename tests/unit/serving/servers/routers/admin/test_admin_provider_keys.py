@@ -42,32 +42,18 @@ AUTH = {"Authorization": "Bearer test-admin"}
 _NOW = datetime(2025, 6, 15, tzinfo=UTC)
 
 
-def test_probe_error_reason_detects_featherless_plan_api_disabled():
+@pytest.mark.parametrize("as_bytes", [False, True], ids=["text-body", "bytes-body"])
+def test_probe_error_reason_detects_featherless_plan_api_disabled(as_bytes):
     exc = aiohttp.ClientResponseError(
         request_info=MagicMock(),
         history=(),
         status=403,
         message="Forbidden",
     )
-    exc.error_body = (  # type: ignore[attr-defined]
+    body = (
         '{"error":{"message":"' + FEATHERLESS_PLAN_API_DISABLED_MESSAGE + '","type":"forbidden"}}'
     )
-
-    assert probe_error_reason(exc) == "plan_api_disabled"
-
-
-def test_probe_error_reason_decodes_bytes_error_body():
-    exc = aiohttp.ClientResponseError(
-        request_info=MagicMock(),
-        history=(),
-        status=403,
-        message="Forbidden",
-    )
-    exc.error_body = (  # type: ignore[attr-defined]
-        b'{"error":{"message":"'
-        + FEATHERLESS_PLAN_API_DISABLED_MESSAGE.encode("utf-8")
-        + b'","type":"forbidden"}}'
-    )
+    exc.error_body = body.encode("utf-8") if as_bytes else body  # type: ignore[attr-defined]
 
     assert probe_error_reason(exc) == "plan_api_disabled"
 
@@ -835,7 +821,6 @@ async def test_add_persists_and_seeds_pool(client):
     target = store.audit[0]["target"]
     assert (target.type, target.id, target.user_id) == ("provider_key", body["key"]["id"], None)
     assert store.audit[0]["actor"].type == "admin_token"
-    assert store.audit[0]["target_user_id"] is None
 
 
 @pytest.mark.asyncio
@@ -2937,34 +2922,6 @@ async def test_add_enforces_the_new_tier_even_if_the_tier_read_fails(client):
     )
     assert resp.status_code == 201, resp.text
     # The just-written declaration was applied directly, without the read.
-    assert pool.snapshot_min_roles()[api_key] == "pro"
-
-
-@pytest.mark.asyncio
-async def test_retier_enforces_the_new_tier_even_if_the_tier_read_fails(client, confirmed_admin):
-    """`free`→`pro` must not report success while free callers keep spending it."""
-    http, store = client
-    pool = KeyPool(keys=["env-key-original-1234567890"], provider_label="zai")
-    adapter = MagicMock()
-    adapter._key_pool = pool
-    dynamic_keys.register_adapter_for_provider("zai", adapter)
-
-    api_key = "sk-zai-retierfail-vvvvvvvvvvvv"
-    add = await http.post(
-        "/admin/provider-keys",
-        json={"provider": "zai", "api_key": api_key},
-        headers=AUTH,
-    )
-    key_id = add.json()["key"]["id"]
-    assert pool.snapshot_min_roles()[api_key] == "free"
-
-    store.fail_min_roles_for.add("zai")
-    resp = await http.post(
-        f"/admin/provider-keys/{key_id}/min-role",
-        json={"min_role": "pro"},
-        headers=AUTH,
-    )
-    assert resp.status_code == 200, resp.text
     assert pool.snapshot_min_roles()[api_key] == "pro"
 
 

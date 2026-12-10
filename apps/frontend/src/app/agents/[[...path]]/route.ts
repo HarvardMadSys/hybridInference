@@ -1,5 +1,11 @@
 import { NextResponse, type NextRequest } from 'next/server';
 import { scopeProxiedSetCookie, withoutConsoleSession } from '@/lib/utils/consoleSessionCookie';
+import {
+  guardProxiedAppHeaders,
+  onThisOrigin,
+  pointsAtHost,
+  staysUnderPrefix,
+} from '@/lib/utils/proxiedAppResponse';
 
 const WEB_PREFIX = '/agents';
 const API_PREFIX = '/agents/api';
@@ -193,7 +199,7 @@ function foldInternalRedirect(
   }
 
   // Either service may redirect to the other, and a service may name itself on
-  // a different internal port. None of those Docker addresses may reach a
+  // a different internal port. None of those Docker addresses resolve in a
   // browser, so fold every known target back through its public prefix.
   const target = redirectTarget(redirect, selected, targets);
   if (!target) return null;
@@ -203,11 +209,21 @@ function foldInternalRedirect(
     target.publicPrefix === API_PREFIX
       ? `${API_PREFIX}${upstreamPath === '/' ? '/' : upstreamPath}`
       : upstreamPath;
-  return `${publicPath || '/'}${redirect.search}${redirect.hash}`;
+  const rest = `${redirect.search}${redirect.hash}`;
+  // A path under that prefix replaces the Location as it is. Resolved, a
+  // Location such as `/agents/..//evil.example/` would fold to
+  // `//evil.example/`, which a browser reads as another site: see
+  // staysUnderPrefix. Outside the prefix, a relative Location is left alone,
+  // and resolves on the console's origin; one that names an internal host
+  // becomes a path on that origin, its leading slashes made one, so the
+  // browser is shown neither that name nor another site.
+  if (staysUnderPrefix(publicPath, target.publicPrefix)) return `${publicPath}${rest}`;
+  return pointsAtHost(location, redirect.hostname) ? `${onThisOrigin(publicPath)}${rest}` : null;
 }
 
 function responseHeaders(
   upstream: Response,
+  publicPath: string,
   upstreamRequestUrl: URL,
   target: RouteTarget,
   targets: RuntimeTargets,
@@ -242,6 +258,9 @@ function responseHeaders(
     if (folded) headers.set('location', folded);
   }
 
+  // What the agent serves runs with the console session's authority. A service
+  // worker it serves stays under the prefix of the service that served it.
+  guardProxiedAppHeaders(headers, publicPath, target.publicPrefix);
   return headers;
 }
 
@@ -280,7 +299,7 @@ async function handle(request: NextRequest): Promise<Response> {
 
   return new NextResponse(upstream.body, {
     status: upstream.status,
-    headers: responseHeaders(upstream, url, target, targets),
+    headers: responseHeaders(upstream, request.nextUrl.pathname, url, target, targets),
   });
 }
 

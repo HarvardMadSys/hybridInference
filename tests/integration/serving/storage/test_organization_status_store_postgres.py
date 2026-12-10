@@ -18,7 +18,8 @@ from serving import organizations as account_rules
 from serving.config import settings as config
 from serving.exceptions import KeyOwnerSuspendedError
 from serving.storage import organizations as orgs
-from serving.storage.cache import CachedOperationalStore, InMemoryCache
+from serving.storage.cache import CachedOperationalStore
+from serving.storage.cache_backend import InMemoryCache
 from tests.fixtures import organizations_store as shared
 from tests.fixtures.organizations_store import (
     PLATFORM,

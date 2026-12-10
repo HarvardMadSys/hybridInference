@@ -1,5 +1,8 @@
-import { ProvidersOverviewPage } from '@/components/features/admin/ProvidersTab';
+import { permanentRedirect } from 'next/navigation';
 
+import { ROUTING_PROVIDERS_PATH } from '@/components/features/admin/routingRoutes';
+
+/** Providers became a section of Routing. An old link or bookmark lands there. */
 export default function Page() {
-  return <ProvidersOverviewPage />;
+  permanentRedirect(ROUTING_PROVIDERS_PATH);
 }

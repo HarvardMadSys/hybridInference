@@ -1,5 +1,7 @@
 'use client';
 
+import type { ReactNode } from 'react';
+
 import { BUTTON_GHOST, BUTTON_PRIMARY } from '../adminStyles';
 
 /**
@@ -33,6 +35,7 @@ export function EditBar({
   sticky = false,
   submit = false,
   inPlace = false,
+  leading,
 }: {
   /** What is edited, for the buttons' accessible names: "Save changes to <target>". */
   target: string;
@@ -51,6 +54,8 @@ export function EditBar({
   sticky?: boolean;
   submit?: boolean;
   inPlace?: boolean;
+  /** An extra action shown left of the cancel/save pair, e.g. Verify. */
+  leading?: ReactNode;
 }) {
   if (inPlace && changeCount === 0 && !error) return null;
   return (
@@ -59,7 +64,7 @@ export function EditBar({
         sticky
           ? 'sticky bottom-0 z-10 mt-2 border-t border-gray-200 bg-white/95 py-3 backdrop-blur'
           : 'mt-3 border-t border-gray-100 pt-3'
-      }${inPlace ? ' animate-admin-reveal' : ''}`}
+      }${inPlace ? ' animate-admin-reveal px-4' : ''}`}
     >
       {error ? (
         <p
@@ -86,6 +91,7 @@ export function EditBar({
               ? `${changeCount} unsaved ${changeCount === 1 ? 'change' : 'changes'}`
               : 'No changes yet'}
         </span>
+        {leading}
         <button
           type="button"
           onClick={onCancel}

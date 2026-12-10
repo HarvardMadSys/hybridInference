@@ -35,12 +35,14 @@ export function ThresholdInput({
   onChange,
   min = 0,
   step,
+  className = '',
 }: {
   label: string;
   value: number | null;
   onChange: (value: number | null) => void;
   min?: number;
   step?: string;
+  className?: string;
 }) {
   const t = useT();
   const [input, setInput] = useState(toInputString(value));
@@ -60,9 +62,9 @@ export function ThresholdInput({
   const invalid = belowMin(input, min);
   return (
     <label
-      className={`flex h-8 items-center gap-1.5 rounded-md border bg-white pl-2.5 pr-1 ${
+      className={`flex h-8 min-w-0 items-center gap-1.5 rounded-md border bg-white pl-2.5 pr-1 ${
         invalid ? 'border-red-300' : 'border-gray-200 focus-within:border-gray-400'
-      }`}
+      } ${className}`}
     >
       <span className="whitespace-nowrap text-[12px] text-gray-500">{label}</span>
       <input
@@ -72,7 +74,7 @@ export function ThresholdInput({
         value={input}
         aria-invalid={invalid || undefined}
         onChange={(event) => handleChange(event.target.value)}
-        className="w-16 bg-transparent px-1 text-[13px] tabular-nums text-gray-900 placeholder:text-gray-300 focus:outline-none"
+        className="w-full min-w-0 bg-transparent px-1 text-[13px] tabular-nums text-gray-900 placeholder:text-gray-300 focus:outline-none sm:w-16"
         placeholder={t('console.filter.any', 'any')}
       />
     </label>

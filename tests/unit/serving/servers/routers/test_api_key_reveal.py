@@ -104,7 +104,7 @@ async def test_the_listing_never_carries_a_full_key(app, monkeypatch):
     assert resp.status_code == 200
     keys = {item["key_prefix"]: item for item in resp.json()["keys"]}
     assert FULL_KEY not in resp.text
-    assert all(item["api_key"] is None for item in keys.values())
+    assert all("api_key" not in item for item in keys.values())
     assert {prefix: item["revealable"] for prefix, item in keys.items()} == {
         PREFIX: True,
         "hyi-revoked001": True,

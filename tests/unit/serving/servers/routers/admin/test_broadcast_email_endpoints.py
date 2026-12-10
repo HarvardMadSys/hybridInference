@@ -100,28 +100,30 @@ def _auth_header() -> dict[str, str]:
 
 
 @pytest.mark.asyncio
-async def test_preview_requires_admin_token(admin_client):
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        pytest.param(
+            "/admin/broadcast-email/preview",
+            {"target_roles": ["free"], "target_statuses": ["active"]},
+            id="preview",
+        ),
+        pytest.param(
+            "/admin/broadcast-email",
+            {
+                "subject": "x",
+                "body_html": "<p>x</p>",
+                "body_text": "x",
+                "target_roles": ["free"],
+                "target_statuses": ["active"],
+            },
+            id="create",
+        ),
+    ],
+)
+async def test_broadcast_routes_require_admin_token(admin_client, path, body):
     client, _conn, _log = admin_client
-    resp = await client.post(
-        "/admin/broadcast-email/preview",
-        json={"target_roles": ["free"], "target_statuses": ["active"]},
-    )
-    assert resp.status_code == 401
-
-
-@pytest.mark.asyncio
-async def test_create_requires_admin_token(admin_client):
-    client, _conn, _log = admin_client
-    resp = await client.post(
-        "/admin/broadcast-email",
-        json={
-            "subject": "x",
-            "body_html": "<p>x</p>",
-            "body_text": "x",
-            "target_roles": ["free"],
-            "target_statuses": ["active"],
-        },
-    )
+    resp = await client.post(path, json=body)
     assert resp.status_code == 401
 
 
@@ -129,39 +131,39 @@ async def test_create_requires_admin_token(admin_client):
 
 
 @pytest.mark.asyncio
-async def test_preview_rejects_empty_target_filters(admin_client):
-    """Empty target_roles or target_statuses must be 422 (would match nothing)."""
+@pytest.mark.parametrize(
+    "body",
+    [
+        # Empty target_roles or target_statuses would match nothing.
+        pytest.param({"target_roles": [], "target_statuses": ["active"]}, id="no-target-roles"),
+        pytest.param({"target_roles": ["free"], "target_statuses": []}, id="no-target-statuses"),
+        # The ValueError from render_broadcast_template maps to 422.
+        pytest.param(
+            {
+                "template_key": "does-not-exist",
+                "target_roles": ["free"],
+                "target_statuses": ["active"],
+            },
+            id="unknown-template",
+        ),
+        # The schema's ge=0.
+        pytest.param(
+            {
+                "subject": "Hi",
+                "body_html": "<p>Hi</p>",
+                "body_text": "Hi",
+                "target_roles": ["free"],
+                "target_statuses": ["active"],
+                "min_spend_today_usd": -1,
+            },
+            id="negative-spend-filter",
+        ),
+    ],
+)
+async def test_preview_rejects_an_invalid_request(admin_client, body):
     client, _conn, _log = admin_client
 
-    resp = await client.post(
-        "/admin/broadcast-email/preview",
-        headers=_auth_header(),
-        json={"target_roles": [], "target_statuses": ["active"]},
-    )
-    assert resp.status_code == 422
-
-    resp = await client.post(
-        "/admin/broadcast-email/preview",
-        headers=_auth_header(),
-        json={"target_roles": ["free"], "target_statuses": []},
-    )
-    assert resp.status_code == 422
-
-
-@pytest.mark.asyncio
-async def test_preview_unknown_template_returns_422(admin_client):
-    """ValueError from render_broadcast_template should map to 422."""
-    client, _conn, _log = admin_client
-
-    resp = await client.post(
-        "/admin/broadcast-email/preview",
-        headers=_auth_header(),
-        json={
-            "template_key": "does-not-exist",
-            "target_roles": ["free"],
-            "target_statuses": ["active"],
-        },
-    )
+    resp = await client.post("/admin/broadcast-email/preview", headers=_auth_header(), json=body)
     assert resp.status_code == 422
 
 
@@ -235,26 +237,6 @@ async def test_preview_applies_spend_filter(admin_client):
     assert "user_daily_cost" in sql
     # roles ($1), statuses ($2), threshold ($3) passed positionally.
     assert params == [["free"], ["active"], Decimal("5")]
-
-
-@pytest.mark.asyncio
-async def test_preview_rejects_negative_spend_filter(admin_client):
-    """A negative spend threshold must be a 422 (schema ge=0)."""
-    client, _conn, _log = admin_client
-
-    resp = await client.post(
-        "/admin/broadcast-email/preview",
-        headers=_auth_header(),
-        json={
-            "subject": "Hi",
-            "body_html": "<p>Hi</p>",
-            "body_text": "Hi",
-            "target_roles": ["free"],
-            "target_statuses": ["active"],
-            "min_spend_today_usd": -1,
-        },
-    )
-    assert resp.status_code == 422
 
 
 @pytest.mark.asyncio

@@ -112,7 +112,7 @@ export function UserTagsSection({
     <section aria-label="User tags" className={`${SECTION} space-y-2`}>
       <div className={FIELD_LABEL}>Tags</div>
       <div className="flex flex-wrap items-center gap-1.5">
-        {memberships.length === 0 && <span className="text-[12px] text-gray-400">No tags.</span>}
+        {memberships.length === 0 && <span className="text-[12px] text-gray-500">No tags.</span>}
         {memberships.map((membership) => (
           <TagChip key={membership.tag} name={membership.tag} source={membership.source}>
             <button

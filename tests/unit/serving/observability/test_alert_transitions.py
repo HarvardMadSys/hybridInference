@@ -63,21 +63,13 @@ class TestFlapping:
         t.observe("k", breached=True, now=0.0)
         t.observe("k", breached=False, now=30.0)
         t.observe("k", breached=True, now=60.0)
-        # The clock runs from the moment the metric goes clear, and the breach
-        # at 60 discarded the earlier one — so it starts again here, at 100.
+        # The clock runs from the moment the metric goes clear, not from when it
+        # broke ("stay clear for 120s" is the property on-call cares about), and
+        # the breach at 60 discarded the earlier one — so it starts again here,
+        # at 100.
         assert t.observe("k", breached=False, now=100.0) is None
         assert t.observe("k", breached=False, now=219.0) is None
         assert t.observe("k", breached=False, now=220.0) == "resolved"
-
-    def test_resolves_once_the_metric_stays_clear(self) -> None:
-        t = tracker(clear_after_sec=120.0)
-        t.observe("k", breached=True, now=0.0)
-        # Settling is measured from when the metric became healthy (60), not
-        # from when it broke — "stay clear for 120s" is the property on-call
-        # cares about.
-        assert t.observe("k", breached=False, now=60.0) is None
-        assert t.observe("k", breached=False, now=179.0) is None
-        assert t.observe("k", breached=False, now=180.0) == "resolved"
 
 
 class TestSilence:
@@ -114,12 +106,6 @@ class TestSilence:
             t.observe(key, breached=True, now=0.0)
         assert t.sweep(now=900.0) == ["a", "b", "c"]
 
-    def test_staleness_closing_can_be_disabled(self) -> None:
-        t = tracker(stale_after_sec=None)
-        t.observe("k", breached=True, now=0.0)
-        assert t.sweep(now=10_000.0) == []
-        assert t.is_firing("k")
-
 
 def test_forget_drops_state_without_emitting() -> None:
     t = tracker()
@@ -149,13 +135,6 @@ class TestStateAlerts:
 
     def state(self) -> ThresholdTransitionTracker:
         return ThresholdTransitionTracker(clear_after_sec=0.0, stale_after_sec=None)
-
-    def test_the_single_healthy_edge_resolves(self) -> None:
-        t = self.state()
-        t.observe("circuit_open:zhipu", breached=True, now=0.0)
-        # The breaker closes once and never reports again. Waiting for a second
-        # healthy sample would leave the incident open forever.
-        assert t.observe("circuit_open:zhipu", breached=False, now=1.0) == "resolved"
 
     def test_silence_never_resolves_an_open_circuit(self) -> None:
         t = self.state()

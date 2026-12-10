@@ -48,6 +48,7 @@ from tests.fixtures.experiments import (
     experiment,
     fake_adapter,
     frames,
+    prompt_variant,
 )
 
 _EMPTY = Inventory(routes={}, serves_users=frozenset(), user_upstreams={})
@@ -241,6 +242,24 @@ def test_a_sample_checks_the_source_and_the_target_against_the_inventory():
     assert (
         check(variant=engine_variant(route_id="prod"), allow_shared_capacity=True).problem is None
     )
+
+
+def test_a_prompt_variant_on_the_sources_own_routes_shares_the_users_capacity():
+    prod, candidate = _upstream("chat-a:prod"), _upstream("chat-a:candidate", api_key="sk-cand")
+    table = FakeRouteTable({"chat-a": [(prod, 1.0), (candidate, 0.0)]})
+    inventory = build_inventory(table, {})
+    own = prompt_variant(user="Be concise.", route_id=None)
+
+    refused = check_variant(table, experiment(variant=own), inventory, text_storage=False)
+    shared = experiment(variant=own, allow_shared_capacity=True)
+    allowed = check_variant(table, shared, inventory, text_storage=False)
+
+    # The prompt differs, so the users' own routes are a comparison, but they serve users.
+    assert "already serves users" in refused.problem
+    assert allowed.problem is None
+    assert allowed.endpoints == ("chat-a:prod",)
+    plan = plan_engine(shared, allowed, "unit", RequestNeeds(), router=None, registry=None)
+    assert (plan.route.endpoint_id, plan.decline) == ("chat-a:prod", None)
 
 
 def test_the_messages_a_request_is_served_with_are_read_per_surface():

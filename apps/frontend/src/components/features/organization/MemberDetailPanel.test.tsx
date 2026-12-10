@@ -55,6 +55,8 @@ const LEI: OrganizationMember = {
   spent_alltime_usd: 310.05,
   monthly_limit_usd: 130,
   monthly_limit_source: 'member',
+  protected: false,
+  spend_days: [],
 };
 
 const DETAIL: MemberDetail = {
@@ -128,6 +130,8 @@ const DETAIL: MemberDetail = {
       prompt_tokens: 1,
       completion_tokens: 1,
       cost_usd: 14.2,
+      cached_tokens: 0,
+      total_tokens: 2,
     },
     {
       model_id: 'deepseek-v3.2',
@@ -136,6 +140,8 @@ const DETAIL: MemberDetail = {
       prompt_tokens: 1,
       completion_tokens: 1,
       cost_usd: 10.26,
+      cached_tokens: 0,
+      total_tokens: 2,
     },
   ],
   requests: [
@@ -229,7 +235,7 @@ describe('what an organization administrator may do to a member', () => {
   });
 
   it('does nothing to an organization administrator', () => {
-    expect(memberActions({ ...LEI, role: 'admin' })).toEqual({
+    expect(memberActions({ ...LEI, role: 'admin', protected: true })).toEqual({
       limit: false,
       access: false,
       remove: false,
@@ -540,23 +546,12 @@ describe('one member, opened in place', () => {
     ).toEqual(['glm-4.6disabled by the platform administrator']);
   });
 
-  it('says so when no model is off, and reads a gateway that sends none of the new lists', () => {
-    const older = { ...DETAIL };
-    delete older.account;
-    delete older.projects;
-    delete older.keys;
-    delete older.disabled_models;
-    delete older.platform_disabled_models;
-    answer(older);
+  it('says so when no model is off', () => {
+    answer({ ...DETAIL, disabled_models: [], platform_disabled_models: [] });
 
     render(<MemberDetailPanel member={LEI} period="30d" onAction={vi.fn()} />);
 
     expect(screen.getByText('No model is disabled for this member.')).toBeInTheDocument();
-    expect(screen.getByText('Projects and keys')).toBeInTheDocument();
-    // A gateway that says nothing of the account: a dash, never a "None" or an "Off".
-    expect(fact('API key')).toHaveTextContent('—');
-    expect(fact('Two-factor')).toHaveTextContent('—');
-    expect(fact('Email')).toHaveTextContent('—');
   });
 
   it('offers to restore a member that the organization removed', () => {
@@ -606,7 +601,7 @@ describe('one member, opened in place', () => {
   });
 
   it('gives no action on an organization administrator, and says who has them', () => {
-    const administrator = { ...LEI, role: 'admin' as const };
+    const administrator = { ...LEI, role: 'admin' as const, protected: true };
     answer({ ...DETAIL, member: administrator });
 
     render(<MemberDetailPanel member={administrator} period="7d" onAction={vi.fn()} />);

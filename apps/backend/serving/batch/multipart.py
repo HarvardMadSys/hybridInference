@@ -1,11 +1,13 @@
 """A streaming ``multipart/form-data`` reader for batch file uploads.
 
-The Files upload is the only multipart endpoint the gateway serves, and its
-file part can be tens of MiB: it must reach the database chunk by chunk, never
-whole in memory and never spooled to local disk (another process serves the
-download). So the body is read as it arrives and each part is handed on as it
-is found: small fields whole (:data:`MAX_FIELD_BYTES`), the file part as a
-sequence of byte runs.
+The batch file uploads, ``/v1/files`` and the console's ``/user/batch-files``
+(both through ``serving.servers.routers.files.store_upload``), are the only
+multipart endpoints the gateway serves, and their file part can be tens of
+MiB: it must reach the database chunk by chunk, never whole in memory and
+never spooled to local disk (another process serves the download). So the
+body is read as it arrives and each part is handed on as it is found: small
+fields whole (:data:`MAX_FIELD_BYTES`), the file part as a sequence of byte
+runs.
 """
 
 from __future__ import annotations

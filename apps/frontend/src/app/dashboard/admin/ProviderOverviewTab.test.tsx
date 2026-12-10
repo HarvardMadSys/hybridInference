@@ -29,6 +29,7 @@ import {
   updateProviderDefinition,
 } from '@/lib/api/admin';
 import type { ProviderDefinitionItem } from '@/lib/api/admin';
+import { APIError } from '@/lib/utils/errors';
 
 const SECRET = 'typed-provider-key-value';
 
@@ -281,9 +282,19 @@ describe('ProviderOverviewTab', () => {
     fireEvent.change(screen.getByLabelText('Type kimi to confirm'), {
       target: { value: 'kimi' },
     });
+    // Its routes leave the model catalog: the administrator's password confirms it.
+    clickInDialog('Delete provider');
+    expect(await within(confirmDialog()).findByRole('alert')).toHaveTextContent(
+      'Enter your password to delete this provider.',
+    );
+    expect(deleteProviderDefinition).not.toHaveBeenCalled();
+
+    fireEvent.change(screen.getByLabelText('Your password'), {
+      target: { value: 'admin-password' },
+    });
     clickInDialog('Delete provider');
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
-    expect(vi.mocked(deleteProviderDefinition).mock.calls).toEqual([['kimi']]);
+    expect(vi.mocked(deleteProviderDefinition).mock.calls).toEqual([['kimi', 'admin-password']]);
     // The keys below list the registry's providers: they read it again.
     await waitFor(() => expect(onRegistryChange).toHaveBeenCalledTimes(1));
   });
@@ -326,6 +337,8 @@ describe('ProviderOverviewTab', () => {
       fireEvent.change(screen.getByLabelText('Type acme to confirm'), {
         target: { value: 'acme' },
       });
+      // A custom provider takes nothing from the model catalog: no password.
+      expect(screen.queryByLabelText('Your password')).toBeNull();
       clickInDialog('Delete provider');
       await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
       expect(vi.mocked(deleteProviderDefinition).mock.calls).toEqual([['acme']]);
@@ -354,7 +367,7 @@ describe('ProviderOverviewTab', () => {
     async function fillAddForm() {
       render(<ProviderOverviewTab onManageKeys={vi.fn()} />);
       await screen.findByText('Acme');
-      fireEvent.click(screen.getByRole('button', { name: 'Add Provider' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Add provider' }));
       fireEvent.change(screen.getByLabelText('Display name'), { target: { value: 'New Co' } });
       fireEvent.change(screen.getByLabelText('Probe model ID'), { target: { value: 'm-1' } });
       fireEvent.change(screen.getByLabelText('Base URL'), {
@@ -363,12 +376,18 @@ describe('ProviderOverviewTab', () => {
       fireEvent.change(screen.getByLabelText('API key'), { target: { value: SECRET } });
     }
 
-    it('probes directly, then adds the provider on Add provider, with no confirmation', async () => {
+    function confirmWithPassword() {
+      fireEvent.change(screen.getByLabelText('Your password'), {
+        target: { value: 'admin-password' },
+      });
+    }
+
+    it('probes directly, then adds the provider on Add provider, confirmed with the password', async () => {
       vi.mocked(probeProviderDefinition).mockResolvedValue(PROBE_OK);
       vi.mocked(createProviderDefinition).mockResolvedValue({ ...ACME, provider: 'new_co' });
       await fillAddForm();
       // Nothing is added before the probe has checked the form.
-      expect(screen.getByRole('button', { name: 'Add provider' })).toBeDisabled();
+      expect(screen.getByRole('button', { name: 'Add' })).toBeDisabled();
       // Every added provider is OpenAI-compatible: said once, not offered as a choice.
       expect(screen.queryByLabelText('Adapter')).toBeNull();
       expect(screen.getByLabelText('Base URL')).toHaveAccessibleDescription(
@@ -387,7 +406,15 @@ describe('ProviderOverviewTab', () => {
 
       expect(createProviderDefinition).not.toHaveBeenCalled();
 
-      fireEvent.click(screen.getByRole('button', { name: 'Add provider' }));
+      // Its Base URL receives requests and the key: the administrator's password confirms it.
+      fireEvent.click(screen.getByRole('button', { name: 'Add' }));
+      expect(await screen.findByRole('alert')).toHaveTextContent(
+        'Enter your password to add this provider.',
+      );
+      expect(createProviderDefinition).not.toHaveBeenCalled();
+
+      confirmWithPassword();
+      fireEvent.click(screen.getByRole('button', { name: 'Add' }));
       expect(screen.queryByRole('dialog')).toBeNull();
       await waitFor(() => expect(screen.queryByLabelText('Display name')).toBeNull());
       expect(vi.mocked(createProviderDefinition).mock.calls).toEqual([
@@ -400,6 +427,7 @@ describe('ProviderOverviewTab', () => {
             api_key: SECRET,
             api_key_label: null,
             probe_model_id: 'm-1',
+            password: 'admin-password',
           },
         ],
       ]);
@@ -418,7 +446,8 @@ describe('ProviderOverviewTab', () => {
       await fillAddForm();
       fireEvent.click(screen.getByRole('button', { name: 'Probe' }));
       await screen.findByText('Probe successful');
-      fireEvent.click(screen.getByRole('button', { name: 'Add provider' }));
+      confirmWithPassword();
+      fireEvent.click(screen.getByRole('button', { name: 'Add' }));
 
       const adding = screen.getByRole('button', { name: 'Adding…' });
       expect(adding).toBeDisabled();
@@ -433,6 +462,26 @@ describe('ProviderOverviewTab', () => {
       expect(createProviderDefinition).toHaveBeenCalledTimes(1);
     });
 
+    it("says why a name was refused in the gateway's words, not as a sign-up conflict", async () => {
+      const reason =
+        "The name deepseek is reserved for the gateway's built-in providers: a built-in " +
+        "adapter or the deployment's environment keys use it. Choose another name.";
+      vi.mocked(probeProviderDefinition).mockResolvedValue(PROBE_OK);
+      vi.mocked(createProviderDefinition).mockRejectedValueOnce(
+        new APIError('USER_ALREADY_EXISTS', reason, 409),
+      );
+      await fillAddForm();
+      fireEvent.click(screen.getByRole('button', { name: 'Probe' }));
+      await screen.findByText('Probe successful');
+      confirmWithPassword();
+      fireEvent.click(screen.getByRole('button', { name: 'Add' }));
+
+      const alert = await screen.findByRole('alert');
+      expect(alert).toHaveTextContent(reason);
+      expect(alert).not.toHaveTextContent('This email is already registered');
+      expect(screen.getByLabelText('Display name')).toHaveValue('New Co');
+    });
+
     it('keeps the form with a masked error when creating fails, and adds it on a retry', async () => {
       vi.mocked(probeProviderDefinition).mockResolvedValue(PROBE_OK);
       vi.mocked(createProviderDefinition)
@@ -441,7 +490,8 @@ describe('ProviderOverviewTab', () => {
       await fillAddForm();
       fireEvent.click(screen.getByRole('button', { name: 'Probe' }));
       await screen.findByText('Probe successful');
-      fireEvent.click(screen.getByRole('button', { name: 'Add provider' }));
+      confirmWithPassword();
+      fireEvent.click(screen.getByRole('button', { name: 'Add' }));
 
       const alert = await screen.findByRole('alert');
       expect(alert).toHaveTextContent('upstream refused ••••');
@@ -450,7 +500,7 @@ describe('ProviderOverviewTab', () => {
       expect(screen.getByLabelText('Display name')).toHaveValue('New Co');
       expect(createProviderDefinition).toHaveBeenCalledTimes(1);
 
-      fireEvent.click(screen.getByRole('button', { name: 'Add provider' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Add' }));
       await waitFor(() => expect(screen.queryByLabelText('Display name')).toBeNull());
       expect(createProviderDefinition).toHaveBeenCalledTimes(2);
       expect(toast.success).toHaveBeenCalledWith('Provider added');

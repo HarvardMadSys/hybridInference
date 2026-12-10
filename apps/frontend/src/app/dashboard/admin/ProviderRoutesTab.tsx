@@ -3,7 +3,15 @@
 import { useRouter } from 'next/navigation';
 
 import { useMoney } from '@/lib/hooks/useMoney';
-import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  FormEvent,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
 import { useAccountToast } from '@/lib/hooks/useAccountToast';
 import {
   OffloadRoute,
@@ -161,11 +169,21 @@ const OPENROUTER_CUSTOM_OPTION: OpenRouterProviderOption = {
   provider: OPENROUTER_PROVIDER_CUSTOM,
   label: 'Custom...',
 };
-const ROUTE_TYPE_OPTIONS: Array<{ value: ProviderRouteType; label: string }> = [
-  { value: 'on_demand', label: 'on_demand' },
-  { value: 'quota', label: 'quota' },
-  { value: 'concurrency', label: 'concurrency' },
-];
+const ROUTE_TYPE_LABELS: Record<ProviderRouteType, string> = {
+  on_demand: 'On-demand',
+  quota: 'Quota',
+  concurrency: 'Concurrency',
+};
+const ROUTE_TYPE_OPTIONS: Array<{ value: ProviderRouteType; label: string }> = (
+  Object.keys(ROUTE_TYPE_LABELS) as ProviderRouteType[]
+).map((value) => ({ value, label: ROUTE_TYPE_LABELS[value] }));
+
+const routeTypeLabel = (value: string) => ROUTE_TYPE_LABELS[value as ProviderRouteType] ?? value;
+
+const STRATEGY_LABELS: Record<ProviderRouteStrategy, string> = {
+  fixed: 'Fixed',
+  routewise: 'RouteWise',
+};
 const OPENROUTER_PROVIDER_SLUG_RE = /^[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*$/;
 const OPENROUTER_SORT_ROUTING_OPTIONS: Array<{
   value: `${typeof OPENROUTER_ROUTING_SORT_PREFIX}${OpenRouterSortPolicy}`;
@@ -183,20 +201,35 @@ const MODEL_ROLE_OPTIONS: Array<{ value: Role; label: string }> = [
   { value: 'free', label: 'All users' },
 ];
 
-// The gateway's own reason. The shared mapping reads any 409 as a signup
-// conflict ("This email is already registered"), which would hide why a route
-// edit, disable or delete was refused.
+// The gateway's own reason. The shared mapping puts the sign-in pages' text in
+// place of some sentences (one that names an invalid token reads "Invalid or
+// expired token"), which would hide why a route edit, disable or delete was
+// refused.
 function routeErrorMessage(err: unknown) {
   return err instanceof APIError && err.message ? err.message : getErrorMessage(err);
 }
 
 /**
- * Whether the gateway asks the administrator to confirm a route save: it would
- * send the provider's stored keys to a host, port or scheme none of the
- * provider's routes uses.
+ * Whether the gateway asks the administrator to confirm a route write: a save
+ * would send the provider's stored keys to a host, port or scheme none of the
+ * provider's routes uses, a new model would be open to accounts other than
+ * administrators, or a deletion would take a model out of the model catalog.
  */
 function asksForConfirmation(err: unknown) {
   return err instanceof APIError && err.code === 'ADMIN_CONFIRMATION_REQUIRED';
+}
+
+/**
+ * What a route save's confirmation says when the save changes more than where
+ * the provider's keys go. Without one, it asks about the keys' new address.
+ */
+interface RouteSavePrompt {
+  title: string;
+  /** What the save does, in a sentence or two the password request follows. */
+  body: ReactNode;
+  confirmLabel: string;
+  /** Why Confirm did nothing: no password was entered. */
+  missingPassword: string;
 }
 
 function routeKey(route: Pick<ProviderRoute, 'model_id' | 'route_id'>) {
@@ -277,7 +310,7 @@ function overrideNotApplied(route: ProviderRoute) {
 
 /** Why batch work may or may not use a route, for its badge and button. */
 function batchTitle(route: ProviderRoute): string {
-  const local = route.batch_allowed_default === true;
+  const local = route.batch_allowed_default;
   const where = local ? "one of the gateway's own servers" : "not one of the gateway's own servers";
   if (route.batch_allowed_choice == null) {
     return route.batch_allowed
@@ -365,7 +398,7 @@ function RouteQuotaCell({ route }: { route: ProviderRoute }) {
     return (
       <div>
         <div>{routeLimitLabel(route)}</div>
-        <div className="mt-1 text-[11px] leading-4 text-gray-400">Snapshot pending</div>
+        <div className="mt-1 text-[11px] leading-4 text-gray-500">Snapshot pending</div>
       </div>
     );
   }
@@ -375,7 +408,7 @@ function RouteQuotaCell({ route }: { route: ProviderRoute }) {
       <div className="tabular-nums text-gray-900">
         {formatRouteQuotaValue(route.quota_remaining)} left
       </div>
-      <div className="text-[11px] leading-4 text-gray-400">
+      <div className="text-[11px] leading-4 text-gray-500">
         of {formatRouteQuotaValue(limit)} today
       </div>
       {usedPct != null && (
@@ -392,7 +425,7 @@ function RouteQuotaCell({ route }: { route: ProviderRoute }) {
           />
         </div>
       )}
-      {resetLabel && <div className="text-[11px] leading-4 text-gray-400">Resets {resetLabel}</div>}
+      {resetLabel && <div className="text-[11px] leading-4 text-gray-500">Resets {resetLabel}</div>}
     </div>
   );
 }
@@ -773,6 +806,12 @@ export function ProviderRoutesTab() {
   // A save that sends a provider's keys to a new host is confirmed in a
   // dialog; the password typed there, if any.
   const savePassword = useRef('');
+  // Deleting a catalog model's last route takes the model out of the model
+  // catalog, which is confirmed in the delete dialog: the password typed there.
+  const deletePassword = useRef('');
+  // Models whose route the gateway asked to confirm deleting although the
+  // console did not take it for a catalog model's last: asked for next time.
+  const catalogRemovalAsked = useRef(new Set<string>());
   const confirmsWithoutPassword = useConfirmsWithoutPassword();
   const spendSso = useSpendAdminSso();
   // Fixed weights, the routing policy and a concurrency limit are edited in
@@ -974,7 +1013,7 @@ export function ProviderRoutesTab() {
     [isNimbus, nimbusLocalRoutes, routeWeightByKey],
   );
   const gridColumns =
-    'lg:grid-cols-[minmax(0,1.1fr)_minmax(0,1.6fr)_minmax(0,.95fr)_minmax(176px,.9fr)_minmax(86px,.6fr)_minmax(96px,.6fr)]';
+    'lg:grid-cols-[minmax(0,1.3fr)_minmax(0,1.4fr)_minmax(0,.9fr)_minmax(120px,.6fr)_minmax(80px,.5fr)_264px]';
   const nimbusLocalGridColumns = nimbusShowLocalWeights
     ? 'lg:grid-cols-[minmax(0,1.6fr)_minmax(0,.95fr)_minmax(176px,.9fr)_minmax(86px,.6fr)_minmax(120px,.7fr)]'
     : 'lg:grid-cols-[minmax(0,1.9fr)_minmax(0,1fr)_minmax(96px,.6fr)_minmax(120px,.7fr)]';
@@ -1827,17 +1866,38 @@ export function ProviderRoutesTab() {
     setEditingRoute(null);
   };
 
+  const closeCreateForm = () => {
+    if (confirmation.busy) return;
+    setAddingRoute(false);
+    setCreatingModel(false);
+  };
+
+  // Both route dialogs stay open on a backdrop click, but Escape dismisses them
+  // like the confirmation dialog that can sit on top.
+  useEffect(() => {
+    if (!createFormOpen && !editingRoute) return undefined;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || confirmation.busy || confirmation.open) return;
+      if (createFormOpen) closeCreateForm();
+      else closeRouteEdit();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  });
+
   /**
    * Save a route, with `save(password)` making the write. When the gateway asks
    * the administrator to confirm -- the route would send the provider's stored
-   * keys to a host, port or scheme none of its routes uses -- the dialog asks
-   * for the password, or the code or single sign-on the account confirms with,
-   * and saves again with the answer; its failures stay in the dialog. Resolves
-   * to why the first save failed otherwise, as `confirmation.perform` does.
+   * keys to a host, port or scheme none of its routes uses, or `prompt` says
+   * what else the save changes -- the dialog asks for the password, or the
+   * code or single sign-on the account confirms with, and saves again with the
+   * answer; its failures stay in the dialog. Resolves to why the first save
+   * failed otherwise, as `confirmation.perform` does.
    */
   const performRouteSave = async (
     save: (password?: string) => Promise<void>,
     baseUrl: string,
+    prompt?: RouteSavePrompt,
   ): Promise<string | null> => {
     let asked = false;
     const failure = await confirmation.perform({
@@ -1853,15 +1913,21 @@ export function ProviderRoutesTab() {
     if (!asked) return failure;
     savePassword.current = '';
     confirmation.request({
-      title: "Send the provider's keys to a new address?",
-      confirmLabel: 'Save route',
+      title: prompt?.title ?? "Send the provider's keys to a new address?",
+      confirmLabel: prompt?.confirmLabel ?? 'Save route',
       busyLabel: 'Saving…',
       body: (
         <div className="space-y-2">
           <p>
-            Saving checks the route at <code className="text-[12px]">{baseUrl}</code>, which sends
-            the provider&apos;s stored API keys to a host, port or scheme none of its routes uses
-            yet.
+            {prompt ? (
+              prompt.body
+            ) : (
+              <>
+                Saving checks the route at <code className="text-[12px]">{baseUrl}</code>, which
+                sends the provider&apos;s stored API keys to a host, port or scheme none of its
+                routes uses yet.
+              </>
+            )}
             {confirmsWithoutPassword ? null : ' Confirm with your password.'}
           </p>
           <ReauthPassword valueRef={savePassword} label="Your password" />
@@ -1870,7 +1936,7 @@ export function ProviderRoutesTab() {
       run: async () => {
         const given = savePassword.current;
         if (!given && !confirmsWithoutPassword) {
-          throw new Error('Enter your password to save this route.');
+          throw new Error(prompt?.missingPassword ?? 'Enter your password to save this route.');
         }
         try {
           // An empty password: a code or a fresh single sign-on confirms instead.
@@ -1999,7 +2065,49 @@ export function ProviderRoutesTab() {
       setVerifiedCreateSignature(null);
       toast.success(model ? 'Model created' : 'Provider route added');
     };
-    const failure = await performRouteSave(save, routePayload.base_url);
+    // A model accounts other than administrators may use is confirmed whether
+    // or not its route sends the provider's keys somewhere new. An admin-only
+    // model is confirmed too when an application has its id reserved, whose
+    // users reach it whatever its role, as well as when its route sends the
+    // keys somewhere new. Both come back with the same error code, and the
+    // console goes by the code, not by the words of the gateway's message, so
+    // its prompt names both.
+    const visibleTo = MODEL_ROLE_OPTIONS.find((option) => option.value === newModelRequiredRole);
+    const prompt: RouteSavePrompt | undefined =
+      modelPayload && newModelRequiredRole !== 'admin'
+        ? {
+            title: 'Create a model other accounts may use?',
+            body: (
+              <>
+                Once it is created, <code className="text-[12px]">{modelPayload.model_id}</code> is
+                visible to {(visibleTo?.label ?? newModelRequiredRole).toLowerCase()}: accounts
+                other than administrators may use it at once. Saving also checks its route at{' '}
+                <code className="text-[12px]">{routePayload.base_url}</code> with the
+                provider&apos;s stored API keys.
+              </>
+            ),
+            confirmLabel: 'Create model',
+            missingPassword: 'Enter your password to create this model.',
+          }
+        : modelPayload
+          ? {
+              title: 'Confirm creating this model?',
+              body: (
+                <>
+                  Saving checks the route at{' '}
+                  <code className="text-[12px]">{routePayload.base_url}</code> with the
+                  provider&apos;s stored API keys. Creating the model needs your confirmation when
+                  that sends the keys to a host, port or scheme none of the provider&apos;s routes
+                  uses yet, or when an application has{' '}
+                  <code className="text-[12px]">{modelPayload.model_id}</code> reserved: a reserved
+                  model serves every user of that application, whatever role it requires.
+                </>
+              ),
+              confirmLabel: 'Create model',
+              missingPassword: 'Enter your password to create this model.',
+            }
+          : undefined;
+    const failure = await performRouteSave(save, routePayload.base_url, prompt);
     if (failure) setCreateError(failure);
   };
 
@@ -2179,48 +2287,78 @@ export function ProviderRoutesTab() {
     }
     const runtime = route.source === 'runtime';
     const lastRoute = selectedRoutes.filter((item) => !item.removed).length === 1;
-    const removesModel = !runtime && lastRoute;
+    // A catalog model lists its catalog routes, deleted ones too; a model
+    // created in the console lists runtime routes only. Deleting a catalog
+    // model's last route takes the model out of the model catalog, with who
+    // may use it, so the administrator confirms it.
+    const removesModel =
+      (lastRoute && selectedRoutes.some((item) => item.source !== 'runtime')) ||
+      catalogRemovalAsked.current.has(route.model_id);
     const restoredSettings =
       isNimbus && !(usesNimbusAdmission(route) && nimbusShowLocalWeights)
         ? 'saved settings'
         : 'edits and weight';
+    deletePassword.current = '';
     confirmation.request({
       title: `Delete ${runtime ? 'runtime' : 'config'} route ${route.route_id}?`,
       body: (
-        <p>
-          {runtime
-            ? lastRoute
-              ? `It is the last route of ${route.model_id}, so the model is deleted too. This cannot be undone.`
-              : 'It stops serving now and its saved configuration is deleted from the database. This cannot be undone: add the route again to bring it back.'
-            : lastRoute
+        <div className="space-y-2">
+          <p>
+            {removesModel
               ? `It is the last route of ${route.model_id}, so the model is removed from the configuration. It stops serving now, stays gone after restarts, and cannot be undone.`
-              : `It stops serving now and stays deleted after restarts. You can bring it back with Restore, together with its ${restoredSettings}. Reset config is different: it only discards edits.`}
-        </p>
+              : runtime
+                ? lastRoute
+                  ? `It is the last route of ${route.model_id}, so the model is deleted too. This cannot be undone.`
+                  : 'It stops serving now and its saved configuration is deleted from the database. This cannot be undone: add the route again to bring it back.'
+                : `It stops serving now and stays deleted after restarts. You can bring it back with Restore, together with its ${restoredSettings}. Reset config is different: it only discards edits.`}
+            {removesModel && !confirmsWithoutPassword ? ' Confirm with your password.' : null}
+          </p>
+          {removesModel ? <ReauthPassword valueRef={deletePassword} label="Your password" /> : null}
+        </div>
       ),
       confirmLabel: 'Delete',
       busyLabel: 'Deleting…',
       tone: 'danger',
       run: async () => {
+        const given = deletePassword.current;
+        if (removesModel && !given && !confirmsWithoutPassword) {
+          throw new Error('Enter your password to remove this model.');
+        }
+        // An empty password: a code or a fresh single sign-on confirms instead.
+        const password = removesModel ? given : undefined;
+        const remove = () =>
+          runtime
+            ? deleteProviderRouteCandidate(route.model_id, route.route_id, password)
+            : removeProviderRoute(route.model_id, route.route_id, password);
         const key = routeKey(route);
         setDeletingKey(key);
         try {
-          const updated = runtime
-            ? await deleteProviderRouteCandidate(route.model_id, route.route_id)
-            : await removeProviderRoute(route.model_id, route.route_id);
+          const updated = removesModel ? await spendSso(remove) : await remove();
+          deletePassword.current = '';
+          catalogRemovalAsked.current.delete(route.model_id);
           replaceModelRoutes(updated.model_id ?? route.model_id, updated.routes);
           setEditingRoute((current) => (current && routeKey(current) === key ? null : current));
           // A deleted route has no weight or limit to edit; Restore starts it afresh.
           dropWeightDraft(weightKeyFor(route));
           dropConcurrencyDraft(key);
           toast.success(
-            runtime
-              ? 'Provider route deleted'
-              : removesModel
-                ? 'Model removed from the configuration'
+            // The gateway's answer, not the console's view, says whether the model went.
+            removesModel && updated.routes.length === 0
+              ? 'Model removed from the configuration'
+              : runtime
+                ? 'Provider route deleted'
                 : 'Config route deleted; Restore brings it back',
           );
           refreshAfterRouteChange();
         } catch (err) {
+          if (!removesModel && asksForConfirmation(err)) {
+            // The route was the catalog model's last after all, which the
+            // console's view did not show: the next delete asks.
+            catalogRemovalAsked.current.add(route.model_id);
+            throw new Error(
+              'Removing this model from the model catalog needs your password. Cancel, then delete the route again to confirm it.',
+            );
+          }
           throw new Error(routeErrorMessage(err));
         } finally {
           setDeletingKey(null);
@@ -2256,7 +2394,7 @@ export function ProviderRoutesTab() {
   // (null). Acts on the click, as Disable does, unless it would leave the model
   // with no route batch work may use: its queued batch requests would then fail.
   const setRouteBatch = (route: ProviderRoute, allowed: boolean | null) => {
-    const willAllow = allowed ?? route.batch_allowed_default === true;
+    const willAllow = allowed ?? route.batch_allowed_default;
     const write = async () => {
       setBatchKey(routeKey(route));
       try {
@@ -2278,9 +2416,9 @@ export function ProviderRoutesTab() {
       }
     };
     const anotherBatchRoute = selectedRoutes.some(
-      (item) => routeKey(item) !== routeKey(route) && !item.removed && item.batch_allowed === true,
+      (item) => routeKey(item) !== routeKey(route) && !item.removed && item.batch_allowed,
     );
-    if (!willAllow && route.batch_allowed === true && !anotherBatchRoute) {
+    if (!willAllow && route.batch_allowed && !anotherBatchRoute) {
       confirmation.request({
         title: `Stop batch work on ${route.model_id}?`,
         body: (
@@ -2491,23 +2629,23 @@ export function ProviderRoutesTab() {
     return (
       <div
         key={key}
-        className={`grid gap-3 px-4 py-4 ${options.columns} ${
+        className={`grid gap-3 px-4 py-4 md:grid-cols-2 ${options.columns} ${
           isEditing ? 'bg-gray-50' : 'bg-white'
         }`}
       >
         {options.showCandidate && (
           <div className="min-w-0">
-            <div className="text-[11px] font-semibold uppercase tracking-wide text-gray-400 lg:hidden">
+            <div className="text-[11px] font-semibold uppercase tracking-wide text-gray-500 lg:hidden">
               Candidate
             </div>
-            <div className="font-medium text-gray-900">{route.route_type}</div>
-            <div className="mt-1 break-all font-mono text-[11px] leading-5 text-gray-400">
+            <div className="font-medium text-gray-900">{routeTypeLabel(route.route_type)}</div>
+            <div className="mt-1 break-all font-mono text-[11px] leading-5 text-gray-500">
               {route.endpoint_id}
             </div>
           </div>
         )}
         <div className="min-w-0">
-          <div className="text-[11px] font-semibold uppercase tracking-wide text-gray-400 lg:hidden">
+          <div className="text-[11px] font-semibold uppercase tracking-wide text-gray-500 lg:hidden">
             Target
           </div>
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1 font-medium text-gray-800">
@@ -2520,7 +2658,7 @@ export function ProviderRoutesTab() {
             )}
           </div>
           {!options.showCandidate && (
-            <div className="mt-0.5 break-all font-mono text-[11px] leading-5 text-gray-400">
+            <div className="mt-0.5 break-all font-mono text-[11px] leading-5 text-gray-500">
               {route.endpoint_id}
             </div>
           )}
@@ -2536,20 +2674,20 @@ export function ProviderRoutesTab() {
               {route.openrouter_sort ? `Sort by ${route.openrouter_sort}` : 'Auto'}
             </div>
           )}
-          <div className="mt-1 break-all text-[11px] leading-5 text-gray-400">{route.base_url}</div>
+          <div className="mt-1 break-all text-[11px] leading-5 text-gray-500">{route.base_url}</div>
           <div className="mt-1 break-all font-mono text-[12px] leading-5 text-gray-600">
             {route.provider_model_id ?? '—'}
           </div>
         </div>
         <div className="min-w-0 text-gray-600">
-          <div className="text-[11px] font-semibold uppercase tracking-wide text-gray-400 lg:hidden">
+          <div className="text-[11px] font-semibold uppercase tracking-wide text-gray-500 lg:hidden">
             API key
           </div>
           <div className="break-words leading-5">{keyLabel(route)}</div>
         </div>
         {options.metricColumn !== 'none' && (
           <div className="text-gray-600">
-            <div className="text-[11px] font-semibold uppercase tracking-wide text-gray-400 lg:hidden">
+            <div className="text-[11px] font-semibold uppercase tracking-wide text-gray-500 lg:hidden">
               {options.metricColumn === 'limit' ? 'Limit' : 'Weight'}
             </div>
             {routeRemoved ? (
@@ -2559,7 +2697,7 @@ export function ProviderRoutesTab() {
                 <div>
                   <input
                     aria-label={`Concurrency limit for ${route.endpoint_id}`}
-                    className={`h-8 w-20 rounded-md border px-2 text-right text-[13px] text-gray-900 ${
+                    className={`h-8 w-20 rounded-md border bg-white px-2 text-right text-[13px] tabular-nums text-gray-900 focus:border-gray-400 focus:outline-none ${
                       concurrencyLimitChanged ? 'border-amber-400' : 'border-gray-300'
                     }`}
                     disabled={confirmation.busy}
@@ -2598,7 +2736,7 @@ export function ProviderRoutesTab() {
               )
             ) : (
               <div className="space-y-2">
-                <div className="text-[11px] leading-4 text-gray-400">
+                <div className="text-[11px] leading-4 text-gray-500">
                   Catalog {formatWeight(yamlWeight)} · Effective {formatWeight(effectiveWeight)}
                 </div>
                 <div>
@@ -2606,7 +2744,7 @@ export function ProviderRoutesTab() {
                     <input
                       aria-label={`Runtime weight for ${route.endpoint_id}`}
                       aria-invalid={draftWeightInvalid || undefined}
-                      className={`h-8 w-20 rounded-md border px-2 text-right text-[13px] text-gray-900 ${
+                      className={`h-8 w-20 rounded-md border bg-white px-2 text-right text-[13px] tabular-nums text-gray-900 focus:border-gray-400 focus:outline-none ${
                         draftWeightInvalid
                           ? 'border-red-400'
                           : weightChanged
@@ -2663,7 +2801,7 @@ export function ProviderRoutesTab() {
           </div>
         )}
         <div>
-          <div className="text-[11px] font-semibold uppercase tracking-wide text-gray-400 lg:hidden">
+          <div className="text-[11px] font-semibold uppercase tracking-wide text-gray-500 lg:hidden">
             Status
           </div>
           <div className="flex flex-wrap gap-1">
@@ -2714,20 +2852,19 @@ export function ProviderRoutesTab() {
                 Offload
               </span>
             )}
-            {route.batch_allowed !== undefined &&
-              (route.batch_allowed || route.batch_allowed_choice === false) && (
-                <span
-                  className={
-                    route.batch_allowed
-                      ? 'inline-flex rounded bg-emerald-50 px-1.5 py-0.5 text-[11px] font-medium text-emerald-700'
-                      : 'inline-flex rounded bg-gray-100 px-1.5 py-0.5 text-[11px] font-medium text-gray-600'
-                  }
-                  title={batchTitle(route)}
-                  data-testid={`batch-badge-${route.route_id}`}
-                >
-                  {route.batch_allowed ? 'Batch' : 'No batch'}
-                </span>
-              )}
+            {(route.batch_allowed || route.batch_allowed_choice === false) && (
+              <span
+                className={
+                  route.batch_allowed
+                    ? 'inline-flex rounded bg-emerald-50 px-1.5 py-0.5 text-[11px] font-medium text-emerald-700'
+                    : 'inline-flex rounded bg-gray-100 px-1.5 py-0.5 text-[11px] font-medium text-gray-600'
+                }
+                title={batchTitle(route)}
+                data-testid={`batch-badge-${route.route_id}`}
+              >
+                {route.batch_allowed ? 'Batch' : 'No batch'}
+              </span>
+            )}
             {route.capabilities_overridden && route.capabilities_baseline && (
               <span
                 className="inline-flex rounded bg-amber-50 px-1.5 py-0.5 text-[11px] font-medium text-amber-700"
@@ -2738,13 +2875,13 @@ export function ProviderRoutesTab() {
             )}
           </div>
         </div>
-        <div className="flex flex-wrap items-start justify-end gap-1 justify-self-end">
+        <div className="flex flex-wrap items-center justify-end gap-x-1 gap-y-1 justify-self-end lg:justify-self-stretch">
           {routeRemoved ? (
             <button
               type="button"
               onClick={() => void restoreRoute(route)}
               disabled={confirmation.busy}
-              className="rounded-md px-2 py-1 text-[12px] font-medium text-gray-900 hover:bg-gray-100 disabled:opacity-50"
+              className="inline-flex min-h-8 items-center rounded-md px-2 text-[12px] font-medium text-gray-900 hover:bg-gray-100 disabled:opacity-50"
             >
               {deletingKey === key ? 'Restoring…' : 'Restore'}
             </button>
@@ -2755,7 +2892,7 @@ export function ProviderRoutesTab() {
                   type="button"
                   onClick={() => confirmResetYaml(route)}
                   disabled={confirmation.busy}
-                  className="rounded-md px-2 py-1 text-[12px] font-medium text-amber-700 hover:bg-amber-50 disabled:opacity-50"
+                  className="inline-flex min-h-8 items-center rounded-md px-2 text-[12px] font-medium text-amber-700 hover:bg-amber-50 disabled:opacity-50"
                 >
                   {resettingKey === key ? 'Resetting...' : 'Reset config'}
                 </button>
@@ -2769,26 +2906,20 @@ export function ProviderRoutesTab() {
                   setCreatingModel(false);
                 }}
                 disabled={confirmation.busy}
-                className="rounded-md px-2 py-1 text-[12px] font-medium text-gray-900 hover:bg-gray-100 disabled:opacity-50"
+                className="inline-flex min-h-8 items-center rounded-md px-2 text-[12px] font-medium text-gray-900 hover:bg-gray-100 disabled:opacity-50"
               >
                 Edit
               </button>
-              {route.batch_allowed !== undefined && (
-                <button
-                  type="button"
-                  onClick={() => setRouteBatch(route, !route.batch_allowed)}
-                  disabled={confirmation.busy}
-                  title={batchTitle(route)}
-                  aria-label={`${route.batch_allowed ? 'Stop' : 'Allow'} batch work on ${route.route_id}`}
-                  className="rounded-md px-2 py-1 text-[12px] font-medium text-gray-900 hover:bg-gray-100 disabled:opacity-50"
-                >
-                  {batchKey === key
-                    ? 'Saving…'
-                    : route.batch_allowed
-                      ? 'Stop batch'
-                      : 'Allow batch'}
-                </button>
-              )}
+              <button
+                type="button"
+                onClick={() => setRouteBatch(route, !route.batch_allowed)}
+                disabled={confirmation.busy}
+                title={batchTitle(route)}
+                aria-label={`${route.batch_allowed ? 'Stop' : 'Allow'} batch work on ${route.route_id}`}
+                className="inline-flex min-h-8 items-center rounded-md px-2 text-[12px] font-medium text-gray-900 hover:bg-gray-100 disabled:opacity-50"
+              >
+                {batchKey === key ? 'Saving…' : route.batch_allowed ? 'Stop batch' : 'Allow batch'}
+              </button>
               {route.batch_allowed_choice != null && (
                 <button
                   type="button"
@@ -2800,7 +2931,7 @@ export function ProviderRoutesTab() {
                       : "it is not one of the gateway's own servers, so batch work may not use it"
                   }.`}
                   aria-label={`Batch default for ${route.route_id}`}
-                  className="rounded-md px-2 py-1 text-[12px] font-medium text-gray-500 hover:bg-gray-100 disabled:opacity-50"
+                  className="inline-flex min-h-8 items-center rounded-md px-2 text-[12px] font-medium text-gray-500 hover:bg-gray-100 disabled:opacity-50"
                 >
                   Batch default
                 </button>
@@ -2810,7 +2941,7 @@ export function ProviderRoutesTab() {
                   type="button"
                   onClick={() => void setRouteDisabled(route, true)}
                   disabled={confirmation.busy}
-                  className="rounded-md px-2 py-1 text-[12px] font-medium text-red-700 hover:bg-red-50 disabled:opacity-50"
+                  className="inline-flex min-h-8 items-center rounded-md px-2 text-[12px] font-medium text-red-700 hover:bg-red-50 disabled:opacity-50"
                 >
                   {isToggling ? 'Disabling...' : 'Disable'}
                 </button>
@@ -2820,7 +2951,7 @@ export function ProviderRoutesTab() {
                   type="button"
                   onClick={() => void setRouteDisabled(route, false)}
                   disabled={confirmation.busy}
-                  className="rounded-md px-2 py-1 text-[12px] font-medium text-gray-900 hover:bg-gray-100 disabled:opacity-50"
+                  className="inline-flex min-h-8 items-center rounded-md px-2 text-[12px] font-medium text-gray-900 hover:bg-gray-100 disabled:opacity-50"
                 >
                   {isToggling ? 'Enabling...' : 'Enable'}
                 </button>
@@ -2829,7 +2960,7 @@ export function ProviderRoutesTab() {
                 type="button"
                 onClick={() => confirmDeleteRoute(route)}
                 disabled={confirmation.busy}
-                className="rounded-md px-2 py-1 text-[12px] font-medium text-red-700 hover:bg-red-50 disabled:opacity-50"
+                className="inline-flex min-h-8 items-center rounded-md px-2 text-[12px] font-medium text-red-700 hover:bg-red-50 disabled:opacity-50"
               >
                 {deletingKey === key ? 'Deleting…' : 'Delete'}
               </button>
@@ -2870,53 +3001,58 @@ export function ProviderRoutesTab() {
             className="mt-1 w-full min-w-[240px] max-w-sm"
           />
         </div>
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-end gap-2">
           {loading && (
             <span className="h-4 w-4 animate-spin rounded-full border-2 border-gray-200 border-t-gray-900" />
           )}
-          <label className="text-[13px] text-gray-500" htmlFor="provider-route-strategy">
-            Routing policy
-          </label>
-          <Select
-            id="provider-route-strategy"
-            value={draftStrategy ?? strategy}
-            // A draft only; Save changes writes it.
-            onValueChange={(next) => {
-              if (catalogRouter || !isSwitchableRouteStrategy(next, canSelectNimbus)) return;
-              setDraftStrategy(next === strategy ? null : next);
-              setStrategyError(null);
-            }}
-            // Held while another routing draft is unsaved, since a switch would
-            // drop it. A policy chosen first stays changeable; its Save waits.
-            // An unknown catalog-set router is never switched from here.
-            disabled={
-              !selectedModel ||
-              loading ||
-              confirmation.busy ||
-              catalogRouter !== null ||
-              (!strategyChanged && policyHeld)
-            }
-            title={
-              catalogRouter
-                ? catalogRouterHeld(catalogRouter)
-                : !strategyChanged && policyHeld
-                  ? HELD_FOR_DRAFTS
-                  : undefined
-            }
-            options={
-              catalogRouter
-                ? [{ value: catalogRouter, label: `${catalogRouter} (catalog)` }]
-                : [
-                    ...(canSelectNimbus ? [{ value: 'nimbus', label: 'nimbus' }] : []),
-                    { value: 'routewise', label: 'routewise' },
-                    { value: 'fixed', label: 'fixed' },
-                  ]
-            }
-            size="md"
-            className={`${catalogRouter ? 'w-44' : 'w-32'} font-medium ${
-              strategyChanged ? '!border-amber-400' : ''
-            }`}
-          />
+          <div>
+            <label
+              className="text-[12px] font-medium text-gray-500"
+              htmlFor="provider-route-strategy"
+            >
+              Routing policy
+            </label>
+            <Select
+              id="provider-route-strategy"
+              value={draftStrategy ?? strategy}
+              // A draft only; Save changes writes it.
+              onValueChange={(next) => {
+                if (catalogRouter || !isSwitchableRouteStrategy(next, canSelectNimbus)) return;
+                setDraftStrategy(next === strategy ? null : next);
+                setStrategyError(null);
+              }}
+              // Held while another routing draft is unsaved, since a switch would
+              // drop it. A policy chosen first stays changeable; its Save waits.
+              // An unknown catalog-set router is never switched from here.
+              disabled={
+                !selectedModel ||
+                loading ||
+                confirmation.busy ||
+                catalogRouter !== null ||
+                (!strategyChanged && policyHeld)
+              }
+              title={
+                catalogRouter
+                  ? catalogRouterHeld(catalogRouter)
+                  : !strategyChanged && policyHeld
+                    ? HELD_FOR_DRAFTS
+                    : undefined
+              }
+              options={
+                catalogRouter
+                  ? [{ value: catalogRouter, label: `${catalogRouter} (catalog)` }]
+                  : [
+                      ...(canSelectNimbus ? [{ value: 'nimbus', label: 'Nimbus' }] : []),
+                      { value: 'routewise', label: STRATEGY_LABELS.routewise },
+                      { value: 'fixed', label: STRATEGY_LABELS.fixed },
+                    ]
+              }
+              size="lg"
+              className={`mt-1 ${catalogRouter ? 'w-44' : 'w-32'} font-medium ${
+                strategyChanged ? '!border-amber-400' : ''
+              }`}
+            />
+          </div>
           {!isNimbus && (
             <button
               type="button"
@@ -2924,7 +3060,7 @@ export function ProviderRoutesTab() {
               disabled={
                 !selectedModel || loading || providerOptions.length === 0 || confirmation.busy
               }
-              className="rounded-lg border border-gray-900 bg-gray-900 px-3 py-2 text-[13px] font-medium text-white hover:bg-gray-700 disabled:cursor-not-allowed disabled:opacity-40"
+              className="inline-flex h-9 items-center rounded-lg border border-gray-900 bg-gray-900 px-3 text-[13px] font-medium text-white hover:bg-gray-700 disabled:cursor-not-allowed disabled:opacity-40"
             >
               Add provider
             </button>
@@ -2934,7 +3070,7 @@ export function ProviderRoutesTab() {
             onClick={openCreateModelForm}
             disabled={loading || providerOptions.length === 0 || modelLocked}
             title={modelLocked ? HELD_FOR_DRAFTS : undefined}
-            className="rounded-lg border border-gray-200 bg-white px-3 py-2 text-[13px] font-medium text-gray-700 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-40"
+            className="inline-flex h-9 items-center rounded-lg border border-gray-200 bg-white px-3 text-[13px] font-medium text-gray-700 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-40"
           >
             Create model
           </button>
@@ -2999,7 +3135,7 @@ export function ProviderRoutesTab() {
         </div>
       ) : selectedRoutes.length === 0 ? (
         <div className="py-24 text-center">
-          <p className="text-[13px] text-gray-400">No provider routes available.</p>
+          <p className="text-[13px] text-gray-500">No provider routes available.</p>
         </div>
       ) : isNimbus ? (
         <div className="space-y-4">
@@ -3180,7 +3316,7 @@ export function ProviderRoutesTab() {
       )}
 
       {createFormOpen && (
-        <div className="fixed inset-0 !m-0 z-50 overflow-y-auto bg-gray-900/30 px-4 py-8">
+        <div className="fixed inset-0 !m-0 z-50 overflow-y-auto bg-black/50 px-4 py-8">
           <div
             role="dialog"
             aria-modal="true"
@@ -3196,18 +3332,17 @@ export function ProviderRoutesTab() {
                   >
                     {creatingModel ? 'Create model' : 'Add provider route'}
                   </h3>
-                  <p className="mt-1 font-mono text-[12px] text-gray-400">
-                    {creatingModel ? 'New runtime model' : selectedModel}
-                  </p>
+                  {creatingModel ? (
+                    <p className="mt-1 text-[12px] text-gray-500">New runtime model</p>
+                  ) : (
+                    <p className="mt-1 font-mono text-[12px] text-gray-500">{selectedModel}</p>
+                  )}
                 </div>
                 <button
                   type="button"
-                  onClick={() => {
-                    setAddingRoute(false);
-                    setCreatingModel(false);
-                  }}
+                  onClick={closeCreateForm}
                   disabled={confirmation.busy}
-                  className="rounded-md px-2 py-1 text-[12px] text-gray-500 hover:bg-gray-100 disabled:opacity-40"
+                  className="inline-flex min-h-8 items-center rounded-md px-2 text-[12px] text-gray-500 hover:bg-gray-100 disabled:opacity-40"
                 >
                   Close
                 </button>
@@ -3253,8 +3388,8 @@ export function ProviderRoutesTab() {
                         setVerifiedCreateSignature(null);
                       }}
                       options={[
-                        { value: 'fixed', label: 'fixed' },
-                        { value: 'routewise', label: 'routewise' },
+                        { value: 'fixed', label: STRATEGY_LABELS.fixed },
+                        { value: 'routewise', label: STRATEGY_LABELS.routewise },
                       ]}
                       size="lg"
                       className="mt-1 w-full"
@@ -3438,11 +3573,11 @@ export function ProviderRoutesTab() {
                       <output
                         id="new-route-type"
                         aria-describedby="new-route-type-help"
-                        className="mt-1 flex h-9 items-center text-[13px] text-gray-900"
+                        className="mt-1 flex h-9 items-center rounded-lg border border-gray-200 bg-gray-50 px-3 text-[13px] text-gray-900"
                       >
-                        {createForm.routeType}
+                        {ROUTE_TYPE_LABELS[createForm.routeType]}
                       </output>
-                      <p id="new-route-type-help" className="text-[11px] leading-5 text-gray-400">
+                      <p id="new-route-type-help" className="text-[11px] leading-5 text-gray-500">
                         Quota and concurrency routes require the routewise routing policy.
                       </p>
                     </>
@@ -3475,7 +3610,7 @@ export function ProviderRoutesTab() {
                     disabled={confirmation.busy}
                   />
                   {createProviderOptions.length === 0 && (
-                    <p className="mt-1 text-[11px] leading-5 text-gray-400">
+                    <p className="mt-1 text-[11px] leading-5 text-gray-500">
                       {noProviderHelpText(createForm.routeType)}
                     </p>
                   )}
@@ -3723,7 +3858,15 @@ export function ProviderRoutesTab() {
                   {createError}
                 </p>
               ) : null}
-              <div className="mt-4 flex justify-end gap-2">
+              <div className="mt-4 flex flex-wrap justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={closeCreateForm}
+                  disabled={confirmation.busy}
+                  className="rounded-md border border-gray-200 bg-white px-4 py-2 text-[13px] font-medium text-gray-700 transition hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  Cancel
+                </button>
                 <button
                   type="button"
                   onClick={onCreateVerify}
@@ -3760,7 +3903,7 @@ export function ProviderRoutesTab() {
       )}
 
       {editingRoute && (
-        <div className="fixed inset-0 !m-0 z-50 overflow-y-auto bg-gray-900/30 px-4 py-8">
+        <div className="fixed inset-0 !m-0 z-50 overflow-y-auto bg-black/50 px-4 py-8">
           <div
             role="dialog"
             aria-modal="true"
@@ -3776,15 +3919,16 @@ export function ProviderRoutesTab() {
                   >
                     Edit provider route
                   </h3>
-                  <p className="mt-1 font-mono text-[12px] text-gray-400">
-                    {editingRoute.model_id} / {editingRoute.provider} / {editingRoute.route_type}
+                  <p className="mt-1 font-mono text-[12px] text-gray-500">
+                    {editingRoute.model_id} / {editingRoute.provider} /{' '}
+                    {routeTypeLabel(editingRoute.route_type)}
                   </p>
                 </div>
                 <button
                   type="button"
                   onClick={closeRouteEdit}
                   disabled={confirmation.busy}
-                  className="rounded-md px-2 py-1 text-[12px] text-gray-500 hover:bg-gray-100 disabled:opacity-40"
+                  className="inline-flex min-h-8 items-center rounded-md px-2 text-[12px] text-gray-500 hover:bg-gray-100 disabled:opacity-40"
                 >
                   Close
                 </button>
@@ -4067,30 +4211,30 @@ export function ProviderRoutesTab() {
                 </div>
               )}
 
-              <div className="mt-4 flex justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={onVerify}
-                  disabled={
-                    verifyingKey === routeKey(editingRoute) || confirmation.busy || !editFormValid
-                  }
-                  className={
-                    editRouteVerified
-                      ? 'rounded-md border border-emerald-600 bg-emerald-600 px-4 py-2 text-[13px] font-medium text-white transition hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-40'
-                      : 'rounded-md border border-gray-200 bg-white px-4 py-2 text-[13px] font-medium text-gray-700 transition hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-40'
-                  }
-                >
-                  {verifyingKey === routeKey(editingRoute)
-                    ? 'Verifying…'
-                    : editRouteVerified
-                      ? 'Verified'
-                      : 'Verify'}
-                </button>
-              </div>
               <EditBar
                 target={`${editingRoute.model_id} / ${editingRoute.provider}`}
                 changeCount={editChangeCount}
                 onCancel={closeRouteEdit}
+                leading={
+                  <button
+                    type="button"
+                    onClick={onVerify}
+                    disabled={
+                      verifyingKey === routeKey(editingRoute) || confirmation.busy || !editFormValid
+                    }
+                    className={
+                      editRouteVerified
+                        ? 'rounded-md border border-emerald-600 bg-emerald-600 px-4 py-2 text-[13px] font-medium text-white transition hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-40'
+                        : 'rounded-md border border-gray-200 bg-white px-4 py-2 text-[13px] font-medium text-gray-700 transition hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-40'
+                    }
+                  >
+                    {verifyingKey === routeKey(editingRoute)
+                      ? 'Verifying…'
+                      : editRouteVerified
+                        ? 'Verified'
+                        : 'Verify'}
+                  </button>
+                }
                 busy={confirmation.busy}
                 error={routeEditError}
                 blocked={editCapabilitiesInvalid ? CAPABILITY_FIELDS_INVALID : null}

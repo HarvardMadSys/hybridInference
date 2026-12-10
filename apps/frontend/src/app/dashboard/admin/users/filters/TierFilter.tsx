@@ -12,19 +12,27 @@ export const SERVICE_ACCOUNT_TIER = 'service_account';
 
 export type TierValue = UserRole | typeof SERVICE_ACCOUNT_TIER;
 
+/** Title-case labels for the tiers; the account Role control reuses them. */
+export const TIER_LABELS: Record<UserRole, string> = {
+  free: 'Free',
+  pro: 'Pro',
+  internal: 'Internal',
+  admin: 'Admin',
+};
+
 const TIERS: ReadonlyArray<{ role: TierValue; label: string }> = [
-  { role: 'free', label: 'Free' },
-  { role: 'pro', label: 'Pro' },
+  { role: 'free', label: TIER_LABELS.free },
+  { role: 'pro', label: TIER_LABELS.pro },
   { role: SERVICE_ACCOUNT_TIER, label: 'Service' },
-  { role: 'internal', label: 'Internal' },
-  { role: 'admin', label: 'Admin' },
+  { role: 'internal', label: TIER_LABELS.internal },
+  { role: 'admin', label: TIER_LABELS.admin },
 ];
 
 interface TierFilterProps {
   value: TierValue | null;
   /** Unfiltered account counts. Absent while the list is still loading. */
   counts?: UserRoleCounts;
-  /** Unfiltered service-account count. Absent while loading or from an older gateway. */
+  /** Unfiltered service-account count. Absent while the list is still loading. */
   serviceAccountCount?: number;
   onChange: (tier: TierValue | null) => void;
 }

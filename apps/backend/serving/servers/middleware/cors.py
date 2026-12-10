@@ -6,6 +6,11 @@ later edit until a restart. This wrapper consults ``settings.cors_allowed_origin
 on every request and rebuilds the Starlette middleware when the list changes.
 Every other option — credentials, methods, headers — is fixed at construction,
 so the CORS semantics are exactly Starlette's.
+
+While credentials are allowed, an entry that admits every site (``*`` or
+``null``, :func:`serving.config.settings.cors_origin_problem`) never reaches
+Starlette. ``Settings`` refuses one; should one reach the live settings all the
+same, it is dropped here with a warning, and the other origins keep working.
 """
 
 from __future__ import annotations
@@ -14,10 +19,13 @@ from typing import TYPE_CHECKING, Any
 
 from starlette.middleware.cors import CORSMiddleware
 
-from serving.config.settings import get_settings
+from serving.config.settings import cors_origin_problem, get_settings
+from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
     from starlette.types import ASGIApp, Receive, Scope, Send
+
+logger = get_logger(__name__)
 
 
 class SettingsCORSMiddleware:
@@ -30,13 +38,28 @@ class SettingsCORSMiddleware:
         self._origins: list[str] | None = None
         self._cors: CORSMiddleware | None = None
 
+    def _allowed(self, origins: list[str]) -> list[str]:
+        """Return *origins*, less any that admits every site while credentials are allowed."""
+        if not self._options.get("allow_credentials"):
+            return list(origins)
+        allowed = []
+        for origin in origins:
+            problem = cors_origin_problem(origin)
+            if problem is None:
+                allowed.append(origin)
+            else:
+                logger.warning("Ignoring CORS_ALLOWED_ORIGINS entry %r: %s", origin, problem)
+        return allowed
+
     def _current(self) -> CORSMiddleware:
         origins = get_settings().cors_allowed_origins
         # The overlay replaces the list object when the setting changes, so the
         # identity check is the common, cheap case; equality covers a settings
         # object rebuilt with the same origins.
         if self._cors is None or (origins is not self._origins and origins != self._origins):
-            self._cors = CORSMiddleware(self.app, allow_origins=list(origins), **self._options)
+            self._cors = CORSMiddleware(
+                self.app, allow_origins=self._allowed(origins), **self._options
+            )
         self._origins = origins
         return self._cors
 

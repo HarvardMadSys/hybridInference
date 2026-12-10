@@ -7,12 +7,16 @@ columns on the *same row* — ``messages`` to ``prompt`` and ``tools`` to ``tool
 twice. That duplication is why ``request_payload`` grew to roughly half of a
 517 GB table.
 
-The strip belongs to the storage layer, immediately before the INSERT, and not to
-the routers that build the body: while a request is in flight, callers read
-``request_payload["tools"]`` (to populate the ``tools`` column) and
-``request_payload["messages"]``/``["tools"]`` (to estimate input tokens when a
-client disconnects mid-stream). Removing the keys any earlier would NULL the
-tools column and under-bill that traffic.
+Where a route keeps the body for its row while it serves the request, the strip
+belongs to the storage layer, immediately before the INSERT: the Messages surface
+reads ``request_payload["messages"]``/``["tools"]`` while the request is in
+flight, to estimate input tokens when a client disconnects mid-stream, and
+removing the keys any earlier would under-bill that traffic. The chat surfaces
+instead build their row's body before they serve the request
+(:func:`serving.storage.bounded_log.served_chat_body`), which leaves the keys out
+from the start; they estimate from the validated request (``params["tools"]`` and
+the messages sent upstream). The ``tools`` column is written from
+``params["tools"]`` on every surface.
 
 Dedup is *verified*, never assumed
 ----------------------------------

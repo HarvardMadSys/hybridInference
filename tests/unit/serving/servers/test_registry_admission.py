@@ -15,7 +15,8 @@ from typing import TYPE_CHECKING
 import pytest
 
 from routing.routers import FixedRouter
-from serving.servers.registry import RegistryConfigError, register_from_models_yaml
+from serving.servers.registry import RegistryConfigError
+from tests.fixtures.model_catalog import register_models_file
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -48,7 +49,7 @@ def _load(tmp_path: Path, monkeypatch, body: str) -> list:
     path = tmp_path / "models.yaml"
     path.write_text(textwrap.dedent(body))
     router = FixedRouter()
-    register_from_models_yaml(router, path)
+    register_models_file(router, path)
     return [adapter.config for adapter, _weight in router.routes["ds-test"].adapters]
 
 
@@ -81,4 +82,69 @@ def test_a_value_other_than_nimbus_is_refused(tmp_path, monkeypatch, value):
     body = _LOCAL_PLUS_REMOTE.replace("admission: nimbus", f"admission: {value}")
 
     with pytest.raises(RegistryConfigError, match="admission"):
+        _load(tmp_path, monkeypatch, body)
+
+
+# ``admission_json_formats``: what the process at an admission route passes on.
+
+_MODEL_FORMATS = "    supports_structured_output: true\n    route:"
+_FORMATS_BESIDE_ADMISSION = "        admission: nimbus\n        admission_json_formats: true\n"
+
+
+def _with_formats(*, model: bool = True, declared: str = _FORMATS_BESIDE_ADMISSION) -> str:
+    body = _LOCAL_PLUS_REMOTE.replace("        admission: nimbus\n", declared)
+    return body.replace("    route:", _MODEL_FORMATS) if model else body
+
+
+def test_json_formats_are_declared_for_the_admission_route_only(tmp_path, monkeypatch):
+    local, remote = _load(tmp_path, monkeypatch, _with_formats())
+
+    assert (local.admission_json_formats, local.supports_structured_output) == (True, True)
+    assert (remote.admission_json_formats, remote.supports_structured_output) == (False, True)
+
+
+def test_json_formats_are_off_unless_declared(tmp_path, monkeypatch):
+    body = _LOCAL_PLUS_REMOTE.replace("    route:", _MODEL_FORMATS)
+
+    for cfg in _load(tmp_path, monkeypatch, body):
+        assert cfg.admission_json_formats is False
+
+
+@pytest.mark.parametrize(
+    ("body", "reason"),
+    [
+        # On a route the engine answers itself, there is no process to pass it on.
+        (
+            _with_formats(declared="        admission_json_formats: true\n"),
+            "only on a route that declares admission",
+        ),
+        # Nor on one whose admission names no process.
+        (
+            _with_formats(
+                declared="        admission: null\n        admission_json_formats: true\n"
+            ),
+            "only on a route that declares admission",
+        ),
+        # A quoted "false" would read as on.
+        (
+            _with_formats(
+                declared="        admission: nimbus\n        admission_json_formats: 'false'\n"
+            ),
+            "must be a boolean",
+        ),
+        # Without it the adapter sends the route no format to pass on.
+        (_with_formats(model=False), "supports_structured_output"),
+        # A model's value would reach its cloud routes.
+        (
+            _LOCAL_PLUS_REMOTE.replace(
+                "    route:", "    admission_json_formats: true\n" + _MODEL_FORMATS
+            ),
+            "must be declared on a route",
+        ),
+    ],
+)
+def test_json_formats_that_could_not_mean_what_they_say_are_refused(
+    tmp_path, monkeypatch, body, reason
+):
+    with pytest.raises(RegistryConfigError, match=reason):
         _load(tmp_path, monkeypatch, body)

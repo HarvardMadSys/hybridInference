@@ -20,6 +20,8 @@ vi.mock('next/navigation', () => ({
   useRouter: () => address.router,
   usePathname: () => '/dashboard/admin/users',
 }));
+// Tag editing needs its own client and has its own tests.
+vi.mock('./UserTagsSection', () => ({ UserTagsSection: () => null }));
 vi.mock('@/lib/api/admin', () => ({
   listUsers: vi.fn(),
   getBulkUsageTotals: vi.fn(),
@@ -86,6 +88,17 @@ const detail: UserDetail = {
   avg_turns: null,
   avg_user_turns: null,
   ask_question_fraction: null,
+  organization: null,
+  two_factor_enabled: false,
+  sso_identities: [],
+  tag_memberships: [],
+  tag_limits: {
+    quota_daily_cost: null,
+    quota_monthly_cost: null,
+    max_concurrent_requests: null,
+    allowed_models: null,
+    currency: 'USD',
+  },
 };
 
 beforeEach(() => {
@@ -102,9 +115,11 @@ beforeEach(() => {
       rejected: 0,
       deleted: 0,
     },
+    role_counts: { free: 0, pro: 0, internal: 0, admin: 0 },
+    service_account_count: 0,
   });
   vi.mocked(getUserDetail).mockResolvedValue(detail);
-  vi.mocked(listModelVisibility).mockResolvedValue({ models: [] });
+  vi.mocked(listModelVisibility).mockResolvedValue({ models: [], applications: [] });
   // As the real router does, a rewrite changes the address the tab reads next.
   address.router.replace.mockImplementation((url: string) => {
     address.search = new URL(url, 'https://console.test').searchParams;
@@ -134,6 +149,8 @@ const noUsers = {
   total: 0,
   users: [],
   status_counts: { all: 0, active: 0, pending_approval: 0, suspended: 0, rejected: 0, deleted: 0 },
+  role_counts: { free: 0, pro: 0, internal: 0, admin: 0 },
+  service_account_count: 0,
 };
 
 it('lists the account a request links to and opens its details', async () => {
@@ -210,6 +227,8 @@ it('waits for the list a link names before calling its account missing', async (
       rejected: 0,
       deleted: 0,
     },
+    role_counts: { free: 0, pro: 0, internal: 0, admin: 0 },
+    service_account_count: 0,
   }));
   vi.mocked(getUserDetail).mockResolvedValue({
     ...detail,

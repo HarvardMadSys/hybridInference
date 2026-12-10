@@ -26,7 +26,7 @@ interface ProviderSelection {
   show: (provider: string) => void;
 }
 
-// Outside the Providers layout (a section rendered on its own) nothing is kept.
+// Outside the Routing layout (a section rendered on its own) nothing is kept.
 const Selection = createContext<ProviderSelection>({
   provider: '',
   requested: false,
@@ -43,7 +43,7 @@ interface Kept {
 
 /**
  * Keeps the provider Keys shows. The registry's "Manage keys" asks Keys, on
- * the same page, for a provider; and the Providers layout renders this, and a
+ * the same page, for a provider; and the Routing layout renders this, and a
  * layout stays mounted from one of its pages to the next, so Keys opens again
  * on the provider it showed last after a visit to Performance.
  */

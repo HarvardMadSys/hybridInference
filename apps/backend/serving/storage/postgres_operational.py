@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import secrets
+import time
 from datetime import UTC
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Literal
@@ -20,15 +22,19 @@ from serving.adapters.upstream_limiter import (
     infer_deployment_type,
     resolve_deployment_classification,
 )
-from serving.audit import AuditTarget, audit_columns
+from serving.audit import AuditActor, AuditTarget, audit_columns
 from serving.config.settings import (
     ROLE_RANK,
     VALID_ROLES,
+    admin_email_addresses,
     get_settings,
 )
 from serving.exceptions import (
+    AccountKeysExpiredError,
+    AccountKeysSuspendedError,
     AmbiguousAPIKeyError,
     APIKeyLimitReachedError,
+    ApplicationAccountLimitReachedError,
     HardDeleteStateChanged,
     KeyOwnerSuspendedError,
     LoginNameTakenError,
@@ -42,10 +48,13 @@ from serving.storage.audit_schema import (
     insert_audit_row,
 )
 from serving.storage.base import (
+    ADMIN_EMAILS_PROMOTION,
     USER_PREFERENCES_MAX_BYTES,
+    BrowserSignIn,
     CostIncrement,
     CostWriteOutcomeUnknown,
     OperationalStore,
+    PasswordChangedError,
     ProviderDefinitionRow,
     ProviderKeyRow,
     ResetRedemption,
@@ -75,7 +84,7 @@ if TYPE_CHECKING:
 
     import asyncpg
 
-    from serving.audit import AuditActor
+    from serving.storage.base import PromotionTrigger
 
 logger = get_logger(__name__)
 
@@ -311,6 +320,23 @@ def _preferences_subset(column: str, *keys: str) -> str:
     return f"jsonb_strip_nulls(jsonb_build_object({pairs}))"
 
 
+#: An ``update_user`` audit row that gave its account the admin role or took it
+#: away. A row written before ``previous_role`` was recorded and that set the
+#: admin role counts as a grant. Never NULL, so ``NOT`` it is safe in a WHERE.
+_ADMIN_ROLE_CHANGE_SQL = """
+    COALESCE(
+        action = 'update_user'
+        AND 'admin' IN (details #>> '{values,role}', details ->> 'previous_role')
+        AND (details #>> '{values,role}') IS DISTINCT FROM (details ->> 'previous_role'),
+        FALSE
+    )
+"""
+
+#: An audit row of ``ADMIN_EMAILS`` giving its account the admin role, which the
+#: system writes (:func:`_audit_promotion`). ``action`` is NOT NULL, so ``NOT``
+#: it is safe in a WHERE too.
+_ADMIN_EMAILS_PROMOTION_SQL = f"action = '{ADMIN_EMAILS_PROMOTION}'"
+
 # The preferences entries a request acts on: the models an administrator has
 # disabled for the account (serving.model_access.DISABLED_MODELS_PREFERENCE_KEY)
 # and, for the console, its interface language. The lookups every request makes
@@ -402,6 +428,51 @@ _FIRST_RUN_SETUP_LOCK_SQL = (
     "SELECT pg_advisory_xact_lock(hashtext('hybridinference:first-run-setup'))"
 )
 
+# Finds the reset or verification link whose token hashes to $1, on the
+# table's primary key. Links are stored, and looked up, by that hash
+# (serving.auth.mail_links), so the token a link carries never reaches the
+# database.
+_LINK_TOKEN_IS = "token = $1"
+
+# The same, while the table still holds a row written by a release that stored
+# the token itself: such a row is found by hashing it here, so a link mailed
+# before the upgrade works until it expires. Only a row not in digest form is
+# hashed: hashing a digest as well would make the digest, read from the
+# table, a working link. Length alone tells the two apart, as a digest has 64
+# characters and every token had 43 (secrets.token_urlsafe(32)); a row of 64
+# characters is never hashed, so an odd one fails closed. The test costs
+# little more than reading the row, where a pattern match on every row the
+# lookup scans costs some forty times as much. The hashing keeps the lookup
+# off the token's index, so it is used only while such rows remain
+# (PostgresOperationalStore._link_match): issuing a link sweeps the rows dead
+# for a week, so about eight days after the last process of such a release
+# stopped every lookup is on the index again. A later release can drop this
+# and _LEGACY_LINK_ROWS.
+_LINK_TOKEN_MATCHES = (
+    "(token = $1 OR (octet_length(token) <> 64 "
+    "AND encode(sha256(convert_to(token, 'UTF8')), 'hex') = $1))"
+)
+
+# Whether a link table still holds a row not in digest form, and how long a
+# process trusts the answer. Asked at most once per interval and table, so a
+# flood of unknown tokens costs index lookups and this one scan, not a scan
+# each.
+_LEGACY_LINK_ROWS = "SELECT EXISTS (SELECT 1 FROM {table} WHERE octet_length(token) <> 64)"
+_LEGACY_LINK_RECHECK_SECONDS = 300.0
+
+# The stored form of a link's token: its SHA-256 in lowercase hex.
+_LINK_TOKEN_HASH = re.compile(r"[0-9a-f]{64}")
+
+
+def _require_link_token_hash(token_hash: str) -> None:
+    """Refuse to store a link by anything but the hash of its token.
+
+    A token passed here by mistake would sit in the table as it is mailed, a
+    working link for anyone who reads it.
+    """
+    if not isinstance(token_hash, str) or not _LINK_TOKEN_HASH.fullmatch(token_hash):
+        raise ValueError("a link is stored by the SHA-256 of its token, in lowercase hex")
+
 
 def _parse_command_tag_count(command_tag: str) -> int:
     """Extract the affected row count from an asyncpg command tag."""
@@ -417,6 +488,33 @@ def _parse_command_tag_count(command_tag: str) -> int:
 def _parse_admin_emails(raw: str) -> list[str]:
     """Return normalized admin email addresses from a comma-separated env var."""
     return [email.strip().lower() for email in raw.split(",") if email.strip()]
+
+
+def _promotable(require_authenticator: str) -> str:
+    """The rows ``ADMIN_EMAILS`` raises (``serving.auth.admin_emails``), as SQL.
+
+    Still at the default role, the address verified and, while the boolean
+    parameter *require_authenticator* holds, with a confirmed authenticator.
+    """
+    return (
+        "role = 'free' AND email_verified "
+        f"AND (NOT {require_authenticator}::boolean OR EXISTS ("
+        "SELECT 1 FROM user_two_factor t "
+        "WHERE t.user_id = users.id AND t.confirmed_at IS NOT NULL))"
+    )
+
+
+async def _audit_promotion(
+    conn: asyncpg.Connection, user_id: str, email: str, trigger: PromotionTrigger
+) -> None:
+    """Record, on *conn*, that ``ADMIN_EMAILS`` raised *user_id*: the system acted."""
+    await insert_audit_row(
+        conn,
+        columns=audit_columns(actor=AuditActor.system(), target=AuditTarget.user(user_id)),
+        action=ADMIN_EMAILS_PROMOTION,
+        details={"email": email, "trigger": trigger},
+        success=True,
+    )
 
 
 def _decode_grant(row: Any) -> Row:
@@ -448,11 +546,11 @@ _KEY_INSERT_COLUMNS = (
 )
 _KEY_INSERT_VALUES = "$1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11, $12, $13"
 
-#: The columns of a project row the store returns, by name. ``SELECT *`` would
-#: return ``projects.org_id`` too, which a later revision drops while this
-#: release serves: a statement a pooled connection prepared before then would
-#: change its result columns, and PostgreSQL refuses it inside a transaction
-#: (asyncpg's ``InvalidCachedStatementError``).
+#: The columns of a project row the store returns, by name. With ``SELECT *`` a
+#: revision that drops a column while this release serves would change the
+#: result columns of a statement a pooled connection prepared before it, and
+#: PostgreSQL refuses that inside a transaction (asyncpg's
+#: ``InvalidCachedStatementError``).
 PROJECT_COLUMNS = (
     "id, user_id, name, description, is_default, status, budget_daily_usd, "
     "budget_monthly_usd, budget_daily_amount, budget_monthly_amount, accounting_currency, "
@@ -752,6 +850,55 @@ async def _lock_account_keys(conn: asyncpg.Connection, account_id: str) -> None:
     )
 
 
+#: What an administrator's writes to an account's keys (``update_key``) leave
+#: for the next key the account gets, from its unrevoked keys: whether one is
+#: suspended, whether the soonest of their expiries has passed, and the earlier
+#: of ``$2`` and that expiry (``LEAST`` and ``MIN`` skip NULL, so a key without
+#: an expiry lifts nothing). ``clock_timestamp()``, not ``NOW()``: the
+#: transaction may have started long before it got the account lock.
+_ACCOUNT_KEY_TERMS_SQL = (
+    "SELECT COALESCE(bool_or(status = 'suspended'), FALSE) AS suspended, "
+    "COALESCE(MIN(expires_at) <= clock_timestamp(), FALSE) AS expired, "
+    "LEAST($2::timestamptz, MIN(expires_at)) AS expires_at "
+    "FROM api_keys WHERE user_id = $1 AND status <> 'revoked'"
+)
+
+
+async def _account_key_expiry(
+    conn: asyncpg.Connection, account_id: str, expires_at: datetime | None
+) -> datetime | None:
+    """The expiry of a key *account_id* gets now, or why it gets none.
+
+    ``update_key`` writes ``status`` and ``expires_at`` to every unrevoked key
+    of the account, as the account's. A key added afterwards, or given a new
+    secret, keeps to them: none while one of those keys is suspended, none
+    that outlives the soonest of their expiries, and none at all once that
+    expiry has passed, as it would be expired from the start. Revoked keys
+    hold nothing. Read under the account lock (:func:`_lock_account_keys`),
+    so an update that held it has committed.
+
+    Args:
+        conn: The caller's connection, in the transaction that holds the lock.
+        account_id: The account getting the key.
+        expires_at: The expiry the key was asked with, if any.
+
+    Returns:
+        The earlier of *expires_at* and the account's expiry; None when neither
+        has one.
+
+    Raises:
+        AccountKeysSuspendedError: One of the account's unrevoked keys is suspended.
+        AccountKeysExpiredError: The soonest expiry of the account's unrevoked
+            keys has passed.
+    """
+    terms = await conn.fetchrow(_ACCOUNT_KEY_TERMS_SQL, account_id, expires_at)
+    if terms["suspended"]:
+        raise AccountKeysSuspendedError
+    if terms["expired"]:
+        raise AccountKeysExpiredError
+    return terms["expires_at"]
+
+
 async def _lock_all_account_keys(conn: asyncpg.Connection) -> None:
     """Hold off every account's key writes until this transaction ends.
 
@@ -1010,6 +1157,12 @@ async def _insert_key(
     # for, is not refused.
     if await conn.fetchval("SELECT status FROM users WHERE id = $1", user_id) == "suspended":
         raise KeyOwnerSuspendedError
+    # The status and expiry an administrator set on the account's keys are the
+    # account's (``update_key``). Suspended keys are not active ones, so the
+    # ceiling below would not stop a key that undoes their suspension, and a
+    # key its owner makes asks for no expiry: refused here, or held to theirs,
+    # and refused once theirs has passed.
+    expires_at = await _account_key_expiry(conn, user_id, expires_at)
     if max_active_keys is not None:
         active = await conn.fetchval(
             "SELECT COUNT(*) FROM api_keys WHERE user_id = $1 AND status = 'active'",
@@ -1048,7 +1201,7 @@ async def _insert_key(
     row = await conn.fetchrow(
         f"INSERT INTO api_keys ({_KEY_INSERT_COLUMNS}, {_KEY_INSERT_NATIVE_COLUMNS}) "
         f"VALUES ({_KEY_INSERT_VALUES}, {_KEY_INSERT_NATIVE_VALUES}) "
-        "RETURNING id, created_at",
+        "RETURNING id, created_at, expires_at",
         key_hash,
         key_prefix,
         user_id,
@@ -1084,26 +1237,6 @@ async def _insert_key(
         quota_monthly_cost_amount=monthly_amount,
     )
     return dict(row)
-
-
-async def _delete_legacy_organization(conn: asyncpg.Connection, user_id: str) -> None:
-    """Delete the account's personal organization of ``0015_projects``, where it still exists.
-
-    Nothing writes or reads it any more, but the first projects release named
-    it after the account (``user_name``), so an erasure deletes it too. A
-    database the revision that drops ``organizations`` has reached has no such
-    table; one that revision reaches between the check and the delete loses only
-    this statement, in a savepoint of its own.
-    """
-    import asyncpg
-
-    if await conn.fetchval("SELECT to_regclass('organizations')") is None:
-        return
-    try:
-        async with conn.transaction():
-            await conn.execute("DELETE FROM organizations WHERE id = $1", f"org_p_{user_id}")
-    except asyncpg.UndefinedTableError:
-        pass
 
 
 def _coerce_user_row(row: Any) -> Row | None:
@@ -1152,6 +1285,7 @@ REQUEST_PATH_READS = (
     "get_key_spend",
     "session_is_live",
     "get_quota_context_for_user",
+    "get_account_quota",
     "get_agent_grant",
     "get_setting",
     "get_model_visibility_override",
@@ -1202,6 +1336,9 @@ class PostgresOperationalStore(
         self._pool = pool
         self._request_pool = request_pool if request_pool is not None else pool
         self._fence_secret = fence_secret
+        # Per link table: when this process last asked whether it holds a row
+        # not in digest form, and the answer (_link_match).
+        self._legacy_link_rows: dict[str, tuple[float, bool]] = {}
 
     def _request_connection(self) -> AbstractAsyncContextManager[Any]:
         """A connection for a request-path lookup: the request pool, a bounded wait."""
@@ -1238,21 +1375,29 @@ class PostgresOperationalStore(
         The tables come from the schema migrations. This is configuration, so
         it runs at every start: an address added to the setting promotes its
         account the next time the gateway starts, as long as the account still
-        has the default role. An account without an email never matches.
+        has the default role and its address is verified. An account without
+        an email never matches. While ``ADMIN_TWO_FACTOR_REQUIRED`` is on, only
+        an account with a confirmed authenticator is promoted: the rule sign-in
+        and every token apply (``serving.auth.admin_emails``), here in one
+        statement. Each account it raises gets an ``ADMIN_EMAILS_PROMOTION``
+        audit row in the same transaction.
         """
-        admin_emails = _parse_admin_emails(get_settings().admin_emails or "")
+        settings = get_settings()
+        admin_emails = _parse_admin_emails(settings.admin_emails or "")
         if not admin_emails:
             return
-        async with self._pool.acquire() as conn:
-            tag = await conn.execute(
+        async with self._pool.acquire() as conn, conn.transaction():
+            raised = await conn.fetch(
                 "UPDATE users SET role = 'admin' "
-                "WHERE lower(trim(email)) = ANY($1::text[]) "
-                "AND role IN ('free')",
+                f"WHERE lower(trim(email)) = ANY($1::text[]) AND {_promotable('$2')} "
+                "RETURNING id, email",
                 admin_emails,
+                bool(settings.admin_two_factor_required),
             )
-        seeded = _parse_command_tag_count(tag)
-        if seeded:
-            logger.info("Seeded %d admin role assignments from ADMIN_EMAILS.", seeded)
+            for row in raised:
+                await _audit_promotion(conn, row["id"], row["email"], "startup")
+        if raised:
+            logger.info("Seeded %d admin role assignments from ADMIN_EMAILS.", len(raised))
 
     async def cleanup(self) -> None:
         """No-op — pool lifecycle is managed externally."""
@@ -1404,7 +1549,6 @@ class PostgresOperationalStore(
         marker_key: str,
         marker_value: str,
         code_key: str,
-        admin_ip: str | None = None,
         actor: AuditActor | None = None,
     ) -> bool:
         """Create the first administrator unless setup has already completed.
@@ -1417,9 +1561,7 @@ class PostgresOperationalStore(
         """
         from serving.storage.project_backfill import ensure_default_project
 
-        audit = audit_columns(
-            admin_ip=admin_ip, target_user_id=None, actor=actor, target=AuditTarget.user(user_id)
-        )
+        audit = audit_columns(actor=actor, target=AuditTarget.user(user_id))
         async with self._pool.acquire() as conn, conn.transaction():
             await conn.execute(_FIRST_RUN_SETUP_LOCK_SQL)
             if await conn.fetchval("SELECT 1 FROM site_settings WHERE key = $1", marker_key):
@@ -1544,6 +1686,32 @@ class PostgresOperationalStore(
         async with self._pool.acquire() as conn:
             await conn.execute(sql, *params)
 
+    async def promote_listed_account(
+        self,
+        user_id: str,
+        *,
+        email: str,
+        require_authenticator: bool,
+        trigger: PromotionTrigger,
+        password_hash: str | None = None,
+    ) -> bool:
+        """Raise *user_id* for ``ADMIN_EMAILS`` in one conditional write, audited with it."""
+        async with self._pool.acquire() as conn, conn.transaction():
+            row = await conn.fetchrow(
+                "UPDATE users SET role = 'admin' "
+                "WHERE id = $1 AND lower(trim(email)) = lower(trim($2)) "
+                f"AND {_promotable('$3')} "
+                "AND ($4::text IS NULL OR password_hash = $4::text) RETURNING id, email",
+                user_id,
+                email,
+                require_authenticator,
+                password_hash,
+            )
+            if row is None:
+                return False
+            await _audit_promotion(conn, row["id"], row["email"], trigger)
+        return True
+
     async def suspend_user(self, user_id: str, **fields: Any) -> None:
         """Suspend *user_id* and revoke its keys and sessions atomically.
 
@@ -1624,7 +1792,6 @@ class PostgresOperationalStore(
         self,
         user_id: str,
         *,
-        admin_ip: str | None = None,
         admin_id: str | None = None,
         reason: str | None = None,
         email: str | None = None,
@@ -1637,10 +1804,10 @@ class PostgresOperationalStore(
         *self_service* marks the audit entry as the owner's own deletion, and
         requires the account to still be active and not an administrator
         under the row lock; otherwise ``SelfDeleteRefused`` rolls it all back.
+        The audit row records the role the account had (``role``), so the
+        deletion of an administrator can be told from another.
         """
-        audit = audit_columns(
-            admin_ip=admin_ip, target_user_id=None, actor=actor, target=AuditTarget.user(user_id)
-        )
+        audit = audit_columns(actor=actor, target=AuditTarget.user(user_id))
         details: dict[str, Any] = {"email": email, "reason": reason}
         if admin_id is not None:
             details["admin_id"] = admin_id
@@ -1656,7 +1823,11 @@ class PostgresOperationalStore(
                 )
                 if owner is None or owner["status"] != "active" or owner["role"] == "admin":
                     raise SelfDeleteRefused(user_id)
-            await conn.execute("UPDATE users SET status = 'deleted' WHERE id = $1", user_id)
+            role = await conn.fetchval(
+                "UPDATE users SET status = 'deleted' WHERE id = $1 RETURNING role", user_id
+            )
+            if role is not None:
+                details["role"] = role
             await conn.execute(
                 "UPDATE api_keys SET status = 'revoked' "
                 "WHERE (account_id = $1 OR user_id = $1) AND status = 'active'",
@@ -1748,7 +1919,6 @@ class PostgresOperationalStore(
         self,
         user_id: str,
         *,
-        admin_ip: str | None = None,
         admin_id: str | None = None,
         reason: str | None = None,
         email: str | None = None,
@@ -1763,23 +1933,27 @@ class PostgresOperationalStore(
         LogStore fence, while this transaction refuses a durable pending
         hard-delete claim. The row lock makes resume and the operational
         hard-delete claim mutually exclusive.
+
+        The audit row records the role the account comes back with (``role``),
+        so the return of an administrator can be told from another.
         """
-        audit = audit_columns(
-            admin_ip=admin_ip, target_user_id=None, actor=actor, target=AuditTarget.user(user_id)
-        )
+        audit = audit_columns(actor=actor, target=AuditTarget.user(user_id))
+        details: dict[str, Any] = {"admin_id": admin_id, "email": email, "reason": reason}
         async with self._pool.acquire() as conn, conn.transaction():
             row = await conn.fetchrow(
-                "SELECT status, hard_delete_pending FROM users WHERE id = $1 FOR UPDATE",
+                "SELECT status, hard_delete_pending, role FROM users WHERE id = $1 FOR UPDATE",
                 user_id,
             )
             if row is not None and row["hard_delete_pending"]:
                 raise HardDeleteStateChanged(f"Account {user_id} has a hard-delete in progress.")
+            if row is not None and row.get("role") is not None:
+                details["role"] = row["role"]
             await conn.execute("UPDATE users SET status = 'active' WHERE id = $1", user_id)
             await insert_audit_row(
                 conn,
                 columns=audit,
                 action="resume_user",
-                details={"admin_id": admin_id, "email": email, "reason": reason},
+                details=details,
                 success=True,
             )
 
@@ -1788,7 +1962,6 @@ class PostgresOperationalStore(
         user_id: str,
         *,
         claim_token: str,
-        admin_ip: str | None = None,
         admin_id: str | None = None,
         reason: str | None = None,
         email: str | None = None,
@@ -1802,11 +1975,13 @@ class PostgresOperationalStore(
         for audit details.
 
         The erased audit rows are those whose user target is this account;
-        rows it wrote as an actor about something else keep its id.
+        rows it wrote as an actor about something else keep its id. So do the
+        rows that gave it the admin role or took it away, reduced to that
+        change: they record what administrators did, and what ``ADMIN_EMAILS``
+        did (an :data:`ADMIN_EMAILS_PROMOTION` row keeps its trigger, not the
+        address).
         """
-        audit = audit_columns(
-            admin_ip=admin_ip, target_user_id=None, actor=actor, target=AuditTarget.user(user_id)
-        )
+        audit = audit_columns(actor=actor, target=AuditTarget.user(user_id))
 
         def _row_count(status: str) -> int:
             # asyncpg execute() returns "DELETE <n>" / "UPDATE <n>" — parse n
@@ -1837,7 +2012,6 @@ class PostgresOperationalStore(
             )
             await conn.execute("DELETE FROM projects WHERE user_id = $1", user_id)
             await conn.execute("DELETE FROM account_quotas WHERE user_id = $1", user_id)
-            await _delete_legacy_organization(conn, user_id)
 
             keys_status = await conn.execute(
                 "DELETE FROM api_keys WHERE account_id = $1 OR user_id = $1",
@@ -1868,8 +2042,34 @@ class PostgresOperationalStore(
             reservations_status = await conn.execute(
                 "DELETE FROM spend_reservations WHERE user_id = $1", user_id
             )
+            # Who gave this account the admin role, or took it away, is a
+            # record of what administrators did, and of what ADMIN_EMAILS did
+            # when the list gave it: erasing the account must not take it
+            # along (an account made an administrator, used and erased within
+            # the hour would otherwise leave the administrator-activity alerts
+            # no grant to report, and nothing would say how it got the role).
+            # Each such row is kept with the change alone, so nothing else it
+            # said about the account (a note, a message, its address) stays:
+            # an administrator's with the role it set and the one before,
+            # ADMIN_EMAILS's with what raised the account (its trigger).
+            await conn.execute(
+                "UPDATE admin_audit_log SET details = jsonb_build_object("
+                "'updated_fields', jsonb_build_array('role'), "
+                "'values', jsonb_build_object('role', details #> '{values,role}'), "
+                "'previous_role', details -> 'previous_role') "
+                f"WHERE target_user_id = $1 AND {_ADMIN_ROLE_CHANGE_SQL}",
+                user_id,
+            )
+            await conn.execute(
+                "UPDATE admin_audit_log "
+                "SET details = jsonb_build_object('trigger', details -> 'trigger') "
+                f"WHERE target_user_id = $1 AND {_ADMIN_EMAILS_PROMOTION_SQL}",
+                user_id,
+            )
             audit_status = await conn.execute(
-                "DELETE FROM admin_audit_log WHERE target_user_id = $1", user_id
+                "DELETE FROM admin_audit_log WHERE target_user_id = $1 "
+                f"AND NOT {_ADMIN_ROLE_CHANGE_SQL} AND NOT {_ADMIN_EMAILS_PROMOTION_SQL}",
+                user_id,
             )
             user_status = await conn.execute("DELETE FROM users WHERE id = $1", user_id)
 
@@ -2459,18 +2659,27 @@ class PostgresOperationalStore(
         admin_id: str,
         note: str | None = None,
     ) -> list[Row]:
-        """Approve the listed users still pending, in one guarded UPDATE."""
+        """Approve the listed users still pending and approved as ``free``, in one guarded UPDATE."""
         if not user_ids:
             return []
+        # Approving an account with a role above free gives it that role, and
+        # an address in ADMIN_EMAILS (compared as at the promotion in
+        # ``initialize``) becomes an administrator at its next sign-in: each
+        # asks the administrator to confirm, one account at a time.
+        confirmed_roles = [role for role, rank in ROLE_RANK.items() if rank > ROLE_RANK["free"]]
         async with self._pool.acquire() as conn:
             rows = await conn.fetch(
                 "UPDATE users SET status = 'active', approval_note = $1, "
                 "reviewed_at = NOW(), reviewed_by = $2 "
                 "WHERE id = ANY($3::text[]) AND status = 'pending_approval' "
-                "RETURNING id, email, phone, login_name",
+                "AND NOT (role = ANY($4::text[])) "
+                "AND NOT COALESCE(lower(trim(email)) = ANY($5::text[]), FALSE) "
+                "RETURNING id, email, phone, login_name, role",
                 note,
                 admin_id,
                 list(user_ids),
+                confirmed_roles,
+                admin_email_addresses(),
             )
         return [dict(r) for r in rows]
 
@@ -2714,15 +2923,27 @@ class PostgresOperationalStore(
         given values become the account's, and every other unrevoked key of
         the user is set to them in the same transaction.
 
-        ``max_active_keys`` caps the account's active keys. Everything runs
-        under the account lock (:func:`_lock_account_keys`), so two concurrent
-        creates cannot both pass a cap of one remaining slot, and a quota or
-        status written to the account meanwhile reaches the new key.
+        ``max_active_keys`` caps the account's active keys. The status and
+        expiry ``update_key`` wrote to the account's unrevoked keys bind the new
+        one too (:func:`_account_key_expiry`): none is made while one of them is
+        suspended or once the soonest of their expiries has passed, and the new
+        key expires no later than that, whatever ``expires_at`` asked.
+        Everything runs under the account lock (:func:`_lock_account_keys`), so
+        two concurrent creates cannot both pass a cap of one remaining slot,
+        and a quota, status or expiry written to the account meanwhile reaches
+        the new key.
+
+        Returns the row's ``id``, ``created_at`` and the ``expires_at`` it was
+        given.
 
         Raises:
             APIKeyLimitReachedError: The account already holds ``max_active_keys``.
             KeyOwnerSuspendedError: The account is suspended. A suspension
                 revokes every key, so none is made after it.
+            AccountKeysSuspendedError: One of the account's unrevoked keys is
+                suspended (a :class:`KeyOwnerSuspendedError`).
+            AccountKeysExpiredError: The soonest expiry of the account's
+                unrevoked keys has passed.
         """
         async with self._pool.acquire() as conn, conn.transaction():
             return await _insert_key(
@@ -2754,6 +2975,33 @@ class PostgresOperationalStore(
                 user_id,
             )
         return int(count or 0)
+
+    async def has_suspended_key(self, user_id: str) -> bool:
+        """Whether one of *user_id*'s keys is suspended, so the account gets no new key."""
+        async with self._pool.acquire() as conn:
+            return bool(
+                await conn.fetchval(
+                    "SELECT EXISTS (SELECT 1 FROM api_keys "
+                    "WHERE user_id = $1 AND status = 'suspended')",
+                    user_id,
+                )
+            )
+
+    async def has_expired_key(self, user_id: str) -> bool:
+        """Whether one of *user_id*'s unrevoked keys has expired, so the account gets no new key.
+
+        An early answer, read without the account lock. A key that is made is
+        held to the same test under it (:func:`_account_key_expiry`): one of
+        the keys has expired exactly when the soonest of their expiries has.
+        """
+        async with self._pool.acquire() as conn:
+            return bool(
+                await conn.fetchval(
+                    "SELECT EXISTS (SELECT 1 FROM api_keys "
+                    "WHERE user_id = $1 AND status <> 'revoked' AND expires_at <= NOW())",
+                    user_id,
+                )
+            )
 
     async def list_account_keys(self, account_id: str) -> list[Row]:
         """Every key the account owns, live first then newest, for its own console.
@@ -2926,7 +3174,18 @@ class PostgresOperationalStore(
         return self._project_row(row) if row else None
 
     async def archive_project(self, user_id: str, project_id: str) -> int:
-        """Archive a non-default project and revoke its keys atomically."""
+        """Archive a non-default project and revoke its keys atomically.
+
+        Not while the project holds a suspended key. Its suspension is the
+        account's (``update_key``) and keeps the account from new keys
+        (:func:`_account_key_expiry`), so it is not its owner's to lift:
+        ``DELETE /user/api-keys`` does not revoke a suspended key, and
+        archiving its project does not either.
+
+        Raises:
+            ValueError: The project is the account's Default project.
+            AccountKeysSuspendedError: The project holds a suspended key.
+        """
         async with self._pool.acquire() as conn, conn.transaction():
             await _lock_account_keys(conn, user_id)
             project = await conn.fetchrow(
@@ -2939,6 +3198,12 @@ class PostgresOperationalStore(
                 return 0
             if project["is_default"]:
                 raise ValueError("The Default project cannot be archived.")
+            if await conn.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM api_keys "
+                "WHERE project_id = $1 AND status = 'suspended')",
+                project_id,
+            ):
+                raise AccountKeysSuspendedError
             revoked = await conn.execute(
                 "UPDATE api_keys SET status = 'revoked', revoked_at = NOW() "
                 "WHERE project_id = $1 AND status <> 'revoked'",
@@ -2974,6 +3239,17 @@ class PostgresOperationalStore(
         return (
             daily if daily is not None else policy.from_usd(quota.DEFAULT_DAILY_QUOTA_USD)
         ), monthly
+
+    async def get_account_quota(self, user_id: str) -> Row | None:
+        """The account's recorded quota, the one its next key takes; None when it has none.
+
+        :data:`ACCOUNT_QUOTA_SOURCE_SQL`'s row, with ``has_key``: the
+        ``account_quotas`` record, else the copy on the account's keys,
+        revoked ones included. A request-path read (:data:`REQUEST_PATH_READS`).
+        """
+        async with self._request_connection() as conn:
+            row = await conn.fetchrow(ACCOUNT_QUOTA_SOURCE_SQL, user_id)
+        return dict(row) if row is not None else None
 
     async def count_project_keys(self, project_id: str) -> int:
         """Count active keys attached to a project."""
@@ -3101,10 +3377,20 @@ class PostgresOperationalStore(
         the rotation as before, and its request history stays its own. The old
         secret stops authenticating with the commit.
 
+        A new secret is a new credential, so the status and expiry
+        ``update_key`` wrote to the account's unrevoked keys bind it as they
+        bind a new key (:func:`_account_key_expiry`): no key is rotated while
+        one of them is suspended or once the soonest of their expiries has
+        passed, and the rotated key keeps its expiry unless one of theirs comes
+        sooner, which it then takes. A key made beside them before new keys
+        kept to them does not keep a new secret past them.
+
         One transaction under the account lock. A *key_prefix* of None means the
         account's only active key, for clients written when an account held
         one. Which key that is gets decided under the lock, so a key created
-        meanwhile is never rotated in its place.
+        meanwhile is never rotated in its place. The key is found before the
+        account's keys are read, so a prefix the account holds no active key
+        under is answered as such, whatever its other keys are.
 
         Returns ``{"id", "created_at", "old_key_prefix"}``, or None when the
         account has no such active key.
@@ -3112,6 +3398,10 @@ class PostgresOperationalStore(
         Raises:
             AmbiguousAPIKeyError: *key_prefix* is None and the account holds
                 several active keys.
+            AccountKeysSuspendedError: One of the account's unrevoked keys is
+                suspended.
+            AccountKeysExpiredError: The soonest expiry of the account's
+                unrevoked keys has passed.
         """
         async with self._pool.acquire() as conn, conn.transaction():
             await _lock_account_keys(conn, account_id)
@@ -3126,8 +3416,17 @@ class PostgresOperationalStore(
                 if not live:
                     return None
                 key_prefix = live[0]["key_prefix"]
+            elif not await conn.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM api_keys "
+                "WHERE account_id = $1 AND key_prefix = $2 AND status = 'active')",
+                account_id,
+                key_prefix,
+            ):
+                return None
+            account_expiry = await _account_key_expiry(conn, account_id, None)
             row = await conn.fetchrow(
-                "UPDATE api_keys SET key_hash = $3, key_prefix = $4, api_key_encrypted = $5 "
+                "UPDATE api_keys SET key_hash = $3, key_prefix = $4, api_key_encrypted = $5, "
+                "expires_at = LEAST(expires_at, $6::timestamptz) "
                 "WHERE account_id = $1 AND key_prefix = $2 AND status = 'active' "
                 "RETURNING id, created_at",
                 account_id,
@@ -3135,6 +3434,7 @@ class PostgresOperationalStore(
                 new_key_hash,
                 new_key_prefix,
                 api_key_encrypted,
+                account_expiry,
             )
         if row is None:
             return None
@@ -3229,6 +3529,9 @@ class PostgresOperationalStore(
         fields here (quota, status, expiry, notes) describe the account, so
         all of its live keys change together -- which is also what keeps the
         account quota identical on each of them (see :func:`_sync_account_quota`).
+        The status and expiry also bind the keys the account gets later
+        (:func:`_account_key_expiry`): none while its keys are suspended or
+        once their expiry has passed, and none that outlives that expiry.
 
         Revoked rows are never touched: a user keeps old revoked rows after
         regenerating a key, and updating them would silently resurrect dead
@@ -3329,9 +3632,31 @@ class PostgresOperationalStore(
         jti: str,
         sid: str,
         expires_at: datetime,
-    ) -> None:
-        """Insert a new auth session."""
-        async with self._pool.acquire() as conn:
+        password_hash: str | None = None,
+    ) -> bool:
+        """Insert a new auth session; see the base class.
+
+        For a password sign-in the account's row is locked first, as a reset
+        link, a password change and the operator's reset command lock it to
+        write a password, and read again under the lock, never from a cache:
+        of a sign-in and such a write, either the session is stored first and
+        the write's revocation ends it, or the write commits first and the
+        sign-in finds a hash other than the one it checked. Only the password,
+        the status and single sign-on are compared, so another write to the
+        account in between (its name, its last sign-in) refuses nothing.
+        """
+        async with self._pool.acquire() as conn, conn.transaction():
+            if password_hash is not None:
+                owner = await conn.fetchrow(
+                    "SELECT status, password_hash FROM users WHERE id = $1 FOR UPDATE", user_id
+                )
+                if (
+                    owner is None
+                    or owner["status"] != "active"
+                    or owner["password_hash"] != password_hash
+                    or await signs_in_through_sso_only(conn, user_id)
+                ):
+                    return False
             await conn.execute(
                 "INSERT INTO auth_sessions "
                 "(id, user_id, refresh_token_hash, jti, sid, expires_at, revoked) "
@@ -3344,16 +3669,7 @@ class PostgresOperationalStore(
                 expires_at,
                 False,
             )
-
-    async def get_session_by_token_hash(self, token_hash: str) -> Row | None:
-        """Fetch session row by refresh_token_hash."""
-        async with self._pool.acquire() as conn:
-            row = await conn.fetchrow(
-                "SELECT id, user_id, sid, expires_at, revoked "
-                "FROM auth_sessions WHERE refresh_token_hash = $1",
-                token_hash,
-            )
-        return dict(row) if row else None
+        return True
 
     async def session_is_live(self, user_id: str, sid: str) -> bool:
         """Whether *user_id*'s session *sid* exists, unrevoked and unexpired.
@@ -3510,31 +3826,76 @@ class PostgresOperationalStore(
             )
             if revoked is None or revoked:
                 return False
-            previous = await conn.fetchval(
-                "SELECT auth_session_id FROM browser_session_accounts "
-                "WHERE browser_session_id = $1 AND user_id = $2 FOR UPDATE",
-                browser_session_id,
-                user_id,
-            )
-            await conn.execute(
-                "INSERT INTO browser_session_accounts (browser_session_id, user_id, auth_session_id) "
-                "VALUES ($1, $2, $3) ON CONFLICT (browser_session_id, user_id) "
-                "DO UPDATE SET auth_session_id = EXCLUDED.auth_session_id",
-                browser_session_id,
-                user_id,
-                auth_session_id,
-            )
-            if previous is not None and previous != auth_session_id:
-                await conn.execute(
-                    "UPDATE auth_sessions SET revoked = TRUE WHERE id = $1", previous
-                )
-            await conn.execute(
-                "UPDATE browser_sessions SET active_user_id = $1, last_used_at = NOW() "
-                "WHERE id = $2",
-                user_id,
-                browser_session_id,
+            await self._attach_locked(
+                conn, browser_session_id, user_id=user_id, auth_session_id=auth_session_id
             )
         return True
+
+    async def sign_in_to_browser_session(
+        self,
+        browser_session_id: str,
+        *,
+        user_id: str,
+        auth_session_id: str,
+        current_secret_hash: str,
+        new_secret_hash: str,
+        expires_at: datetime,
+    ) -> BrowserSignIn:
+        """Attach a sign-in and replace the cookie hash, only while it is *current_secret_hash*.
+
+        One transaction under the browser row lock, which a refresh's rotation,
+        a sign-out and another sign-in take too: whichever comes first, the
+        others see what it did. So a refresh that rotated the cookie first
+        leaves this sign-in nothing to attach to, and one that comes after
+        finds the hash this sign-in set, not the value it presented.
+        """
+        async with self._pool.acquire() as conn, conn.transaction():
+            row = await conn.fetchrow(
+                "SELECT revoked, secret_hash FROM browser_sessions WHERE id = $1 FOR UPDATE",
+                browser_session_id,
+            )
+            if row is None or row["revoked"]:
+                return "retired"
+            if row["secret_hash"] != current_secret_hash:
+                return "changed"
+            await self._attach_locked(
+                conn, browser_session_id, user_id=user_id, auth_session_id=auth_session_id
+            )
+            await conn.execute(
+                "UPDATE browser_sessions SET secret_hash = $1, "
+                "expires_at = GREATEST(expires_at, $2) WHERE id = $3",
+                new_secret_hash,
+                expires_at,
+                browser_session_id,
+            )
+        return "signed_in"
+
+    @staticmethod
+    async def _attach_locked(
+        conn: Any, browser_session_id: str, *, user_id: str, auth_session_id: str
+    ) -> None:
+        """Attach the session and make its account active; the caller holds the browser row."""
+        previous = await conn.fetchval(
+            "SELECT auth_session_id FROM browser_session_accounts "
+            "WHERE browser_session_id = $1 AND user_id = $2 FOR UPDATE",
+            browser_session_id,
+            user_id,
+        )
+        await conn.execute(
+            "INSERT INTO browser_session_accounts (browser_session_id, user_id, auth_session_id) "
+            "VALUES ($1, $2, $3) ON CONFLICT (browser_session_id, user_id) "
+            "DO UPDATE SET auth_session_id = EXCLUDED.auth_session_id",
+            browser_session_id,
+            user_id,
+            auth_session_id,
+        )
+        if previous is not None and previous != auth_session_id:
+            await conn.execute("UPDATE auth_sessions SET revoked = TRUE WHERE id = $1", previous)
+        await conn.execute(
+            "UPDATE browser_sessions SET active_user_id = $1, last_used_at = NOW() WHERE id = $2",
+            user_id,
+            browser_session_id,
+        )
 
     async def set_browser_session_active(
         self, browser_session_id: str, user_id: str | None
@@ -3666,24 +4027,43 @@ class PostgresOperationalStore(
         except (ValueError, IndexError):
             return 0
 
+    async def _link_match(self, conn: Any, table: str) -> str:
+        """The condition that finds a link in *table* by the hash of its token ($1).
+
+        :data:`_LINK_TOKEN_MATCHES` while the table may still hold a row an
+        earlier release stored by its token, :data:`_LINK_TOKEN_IS` once it
+        holds none. The answer is asked again after
+        :data:`_LEGACY_LINK_RECHECK_SECONDS`, so a row a process of that
+        release writes during a rolling deploy is found within that time.
+        """
+        now = time.monotonic()
+        checked = self._legacy_link_rows.get(table)
+        if checked is None or now - checked[0] >= _LEGACY_LINK_RECHECK_SECONDS:
+            legacy = bool(await conn.fetchval(_LEGACY_LINK_ROWS.format(table=table)))
+            self._legacy_link_rows[table] = (now, legacy)
+        else:
+            legacy = checked[1]
+        return _LINK_TOKEN_MATCHES if legacy else _LINK_TOKEN_IS
+
     # -- email verification tokens -------------------------------------------
 
     async def create_verification_token(
         self,
         *,
-        token: str,
+        token_hash: str,
         user_id: str,
         expires_at: datetime,
         pending_email: str | None = None,
     ) -> None:
-        """Insert a new email verification token."""
+        """Insert a new email verification link, by the hash of its token."""
+        _require_link_token_hash(token_hash)
         async with self._pool.acquire() as conn:
             if pending_email is not None:
                 await conn.execute(
                     "INSERT INTO email_verification_tokens "
                     "(token, user_id, expires_at, pending_email) "
                     "VALUES ($1, $2, $3, $4)",
-                    token,
+                    token_hash,
                     user_id,
                     expires_at,
                     pending_email,
@@ -3692,40 +4072,36 @@ class PostgresOperationalStore(
                 await conn.execute(
                     "INSERT INTO email_verification_tokens (token, user_id, expires_at) "
                     "VALUES ($1, $2, $3)",
-                    token,
+                    token_hash,
                     user_id,
                     expires_at,
                 )
+            # Every request the mail limiter lets through mints a link, so dead
+            # ones are swept here, as identity codes are, rather than by a
+            # scheduled job. For a week they still answer "expired" or
+            # "already verified" rather than "invalid".
+            await conn.execute(
+                "DELETE FROM email_verification_tokens WHERE expires_at < NOW() - INTERVAL '7 days'"
+            )
 
-    async def get_verification_token(self, token: str) -> Row | None:
-        """Fetch verification token row."""
+    async def get_verification_token(self, token_hash: str) -> Row | None:
+        """Fetch the verification link whose token hashes to *token_hash*."""
         async with self._pool.acquire() as conn:
+            match = await self._link_match(conn, "email_verification_tokens")
             row = await conn.fetchrow(
-                "SELECT token, user_id, created_at, expires_at, used_at, pending_email "
-                "FROM email_verification_tokens WHERE token = $1",
-                token,
+                "SELECT user_id, created_at, expires_at, used_at, pending_email "
+                f"FROM email_verification_tokens WHERE {match}",
+                token_hash,
             )
         return dict(row) if row else None
 
-    async def get_live_verification_token(
-        self, user_id: str, *, valid_until: datetime
-    ) -> str | None:
-        """Return the newest unused signup verification token valid past *valid_until*."""
+    async def mark_verification_used(self, token_hash: str) -> None:
+        """Set ``used_at = NOW()`` on the link whose token hashes to *token_hash*."""
         async with self._pool.acquire() as conn:
-            return await conn.fetchval(
-                "SELECT token FROM email_verification_tokens "
-                "WHERE user_id = $1 AND used_at IS NULL AND pending_email IS NULL "
-                "AND expires_at > $2 ORDER BY expires_at DESC LIMIT 1",
-                user_id,
-                valid_until,
-            )
-
-    async def mark_verification_used(self, token: str) -> None:
-        """Set ``used_at = NOW()`` on the token."""
-        async with self._pool.acquire() as conn:
+            match = await self._link_match(conn, "email_verification_tokens")
             await conn.execute(
-                "UPDATE email_verification_tokens SET used_at = NOW() WHERE token = $1",
-                token,
+                f"UPDATE email_verification_tokens SET used_at = NOW() WHERE {match}",
+                token_hash,
             )
 
     async def mark_user_email_verified(self, user_id: str) -> None:
@@ -3743,47 +4119,43 @@ class PostgresOperationalStore(
     async def create_reset_token(
         self,
         *,
-        token: str,
+        token_hash: str,
         user_id: str,
         expires_at: datetime,
     ) -> None:
-        """Insert a new password reset token."""
+        """Insert a new password reset link, by the hash of its token."""
+        _require_link_token_hash(token_hash)
         async with self._pool.acquire() as conn:
             await conn.execute(
                 "INSERT INTO password_reset_tokens (token, user_id, expires_at) "
                 "VALUES ($1, $2, $3)",
-                token,
+                token_hash,
                 user_id,
                 expires_at,
             )
+            # Swept as verification links are (create_verification_token).
+            await conn.execute(
+                "DELETE FROM password_reset_tokens WHERE expires_at < NOW() - INTERVAL '7 days'"
+            )
 
-    async def get_reset_token(self, token: str) -> Row | None:
-        """Fetch reset token row."""
+    async def get_reset_token(self, token_hash: str) -> Row | None:
+        """Fetch the reset link whose token hashes to *token_hash*."""
         async with self._pool.acquire() as conn:
+            match = await self._link_match(conn, "password_reset_tokens")
             row = await conn.fetchrow(
-                "SELECT token, user_id, created_at, expires_at, used_at "
-                "FROM password_reset_tokens WHERE token = $1",
-                token,
+                "SELECT user_id, created_at, expires_at, used_at "
+                f"FROM password_reset_tokens WHERE {match}",
+                token_hash,
             )
         return dict(row) if row else None
 
-    async def get_live_reset_token(self, user_id: str, *, valid_until: datetime) -> str | None:
-        """Return the newest unused password reset token valid past *valid_until*."""
+    async def mark_reset_used(self, token_hash: str) -> None:
+        """Set ``used_at = NOW()`` on the link whose token hashes to *token_hash*."""
         async with self._pool.acquire() as conn:
-            return await conn.fetchval(
-                "SELECT token FROM password_reset_tokens "
-                "WHERE user_id = $1 AND used_at IS NULL AND expires_at > $2 "
-                "ORDER BY expires_at DESC LIMIT 1",
-                user_id,
-                valid_until,
-            )
-
-    async def mark_reset_used(self, token: str) -> None:
-        """Set ``used_at = NOW()`` on the token."""
-        async with self._pool.acquire() as conn:
+            match = await self._link_match(conn, "password_reset_tokens")
             await conn.execute(
-                "UPDATE password_reset_tokens SET used_at = NOW() WHERE token = $1",
-                token,
+                f"UPDATE password_reset_tokens SET used_at = NOW() WHERE {match}",
+                token_hash,
             )
 
     async def delete_user_reset_tokens(self, user_id: str) -> None:
@@ -3791,8 +4163,8 @@ class PostgresOperationalStore(
         async with self._pool.acquire() as conn:
             await conn.execute("DELETE FROM password_reset_tokens WHERE user_id = $1", user_id)
 
-    async def redeem_reset_token(self, token: str, *, password_hash: str) -> ResetRedemption:
-        """Spend reset link *token* on *password_hash*; see the base class.
+    async def redeem_reset_token(self, token_hash: str, *, password_hash: str) -> ResetRedemption:
+        """Spend the reset link whose token hashes to *token_hash*; see the base class.
 
         The account row is locked before any link is read under a lock, as the
         account deletions lock it before deleting its links and sessions, so
@@ -3802,17 +4174,19 @@ class PostgresOperationalStore(
         sibling by the one that went first.
         """
         async with self._pool.acquire() as conn, conn.transaction():
+            match = await self._link_match(conn, "password_reset_tokens")
             owner = await conn.fetchval(
-                "SELECT user_id FROM password_reset_tokens WHERE token = $1", token
+                f"SELECT user_id FROM password_reset_tokens WHERE {match}",
+                token_hash,
             )
             if owner is None:
                 return ResetRedemption("invalid")
             if await conn.fetchval("SELECT id FROM users WHERE id = $1 FOR UPDATE", owner) is None:
                 return ResetRedemption("invalid")
             link = await conn.fetchrow(
-                "SELECT used_at, expires_at < NOW() AS expired "
-                "FROM password_reset_tokens WHERE token = $1 AND user_id = $2 FOR UPDATE",
-                token,
+                "SELECT used_at, expires_at < NOW() AS expired FROM password_reset_tokens "
+                f"WHERE {match} AND user_id = $2 FOR UPDATE",
+                token_hash,
                 owner,
             )
             if link is None:
@@ -3832,7 +4206,9 @@ class PostgresOperationalStore(
             await conn.execute("DELETE FROM auth_sessions WHERE user_id = $1", owner)
         return ResetRedemption("reset", owner)
 
-    async def set_user_password(self, user_id: str, password_hash: str) -> bool:
+    async def set_user_password(
+        self, user_id: str, password_hash: str, *, replacing: str | None = None
+    ) -> bool:
         """Give an account a password, unless it signs in through single sign-on only.
 
         Decided under the lock on the account's row, which the event that makes
@@ -3840,15 +4216,22 @@ class PostgresOperationalStore(
         ends with no password on the account whichever comes first. False, with
         nothing written, for a member of an organization that is not a platform
         administrator, and for an account that does not exist.
+
+        *replacing* is compared under the same lock, which a reset link takes
+        to write its password: of a change that checked the old password and a
+        reset at the same time, the one that comes second finds the password
+        replaced (see the base class).
         """
         async with self._pool.acquire() as conn, conn.transaction():
-            if (
-                await conn.fetchval("SELECT id FROM users WHERE id = $1 FOR UPDATE", user_id)
-                is None
-            ):
+            account = await conn.fetchrow(
+                "SELECT password_hash FROM users WHERE id = $1 FOR UPDATE", user_id
+            )
+            if account is None:
                 return False
             if await signs_in_through_sso_only(conn, user_id):
                 return False
+            if replacing is not None and account["password_hash"] != replacing:
+                raise PasswordChangedError
             await conn.execute(
                 "UPDATE users SET password_hash = $2 WHERE id = $1", user_id, password_hash
             )
@@ -3938,6 +4321,87 @@ class PostgresOperationalStore(
                 code_hash,
             )
         return dict(row) if row else None
+
+    # -- application accounts ------------------------------------------------
+
+    async def application_account_user(self, *, application: str, handle_hash: str) -> str | None:
+        """Return the account bound to *application*'s handle, or ``None`` before one is made."""
+        async with self._pool.acquire() as conn:
+            return await conn.fetchval(
+                "SELECT user_id FROM application_accounts "
+                "WHERE application = $1 AND handle_hash = $2",
+                application,
+                handle_hash,
+            )
+
+    async def create_application_account(
+        self,
+        *,
+        application: str,
+        handle_hash: str,
+        user_id: str,
+        login_name: str,
+        user_name: str,
+        per_hour: int,
+    ) -> tuple[str, bool]:
+        """Make the account *application*'s handle stands for, unless one is bound already."""
+        from serving.storage.project_backfill import ensure_default_project
+
+        async with self._pool.acquire() as conn, conn.transaction():
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock("
+                "hashtextextended('hybridinference:application-accounts:' || $1, 0))",
+                application,
+            )
+            bound = await conn.fetchval(
+                "SELECT user_id FROM application_accounts "
+                "WHERE application = $1 AND handle_hash = $2",
+                application,
+                handle_hash,
+            )
+            if bound is not None:
+                return bound, False
+            made = await conn.fetchval(
+                "SELECT COUNT(*) FROM application_accounts "
+                "WHERE application = $1 AND created_at > NOW() - INTERVAL '1 hour'",
+                application,
+            )
+            if made >= per_hour:
+                raise ApplicationAccountLimitReachedError(per_hour)
+            await conn.execute(
+                "INSERT INTO users (id, email, password_hash, user_name, email_verified, "
+                "status, login_name, is_service_account, signup_consent) "
+                "VALUES ($1, NULL, NULL, $2, FALSE, 'active', $3, FALSE, 'none')",
+                user_id,
+                user_name,
+                login_name.lower(),
+            )
+            await ensure_default_project(conn, user_id=user_id)
+            await conn.execute(
+                "INSERT INTO application_accounts (application, handle_hash, user_id) "
+                "VALUES ($1, $2, $3)",
+                application,
+                handle_hash,
+                user_id,
+            )
+        return user_id, True
+
+    async def revoke_older_application_keys(
+        self, *, user_id: str, application: str, newer_than: int
+    ) -> int:
+        """Revoke the account's active keys for *application* older than key *newer_than*."""
+        async with self._pool.acquire() as conn, conn.transaction():
+            await _lock_account_keys(conn, user_id)
+            revoked = await conn.execute(
+                "UPDATE api_keys SET status = 'revoked', revoked_at = NOW() "
+                "WHERE user_id = $1 AND status = 'active' AND id < $3 "
+                "AND metadata->>'created_by' = 'api_key_authorization' "
+                "AND metadata->>'callback_host' = $2",
+                user_id,
+                application,
+                newer_than,
+            )
+        return _parse_command_tag_count(revoked)
 
     # -- inference grants ----------------------------------------------------
 
@@ -4072,9 +4536,7 @@ class PostgresOperationalStore(
     async def log_admin_action(
         self,
         *,
-        admin_ip: str | None = None,
         action: str,
-        target_user_id: str | None = None,
         details: dict[str, Any] | None = None,
         success: bool = True,
         actor: AuditActor | None = None,
@@ -4082,13 +4544,7 @@ class PostgresOperationalStore(
         organization_id: str | None = None,
     ) -> None:
         """Insert a row into admin_audit_log, attributed to *actor* and *target*."""
-        columns = audit_columns(
-            admin_ip=admin_ip,
-            target_user_id=target_user_id,
-            actor=actor,
-            target=target,
-            organization_id=organization_id,
-        )
+        columns = audit_columns(actor=actor, target=target, organization_id=organization_id)
         async with self._pool.acquire() as conn:
             await insert_audit_row(
                 conn, columns=columns, action=action, details=details, success=success

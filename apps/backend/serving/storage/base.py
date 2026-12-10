@@ -64,6 +64,21 @@ Their saved prober layout, the largest entry, comes to a few KiB even listing
 every model of a deployment of dozens; the language choice is under 100 bytes.
 """
 
+ADMIN_EMAILS_PROMOTION = "admin_emails.promote"
+"""The audit action of ``ADMIN_EMAILS`` raising an account to ``admin``.
+
+Written by the system, in the transaction that raises it, with the account as
+the target and the address and the trigger (:data:`PromotionTrigger`) in the
+details; the administrator-activity monitor reports it
+(``serving.admin.admin_activity_monitor``). Permanently deleting the account
+keeps the row, with the trigger alone in its details
+(:meth:`OperationalStore.hard_delete_user`).
+"""
+
+PromotionTrigger = Literal["sign_in", "token", "startup"]
+"""What raised an account through ``ADMIN_EMAILS``: its sign-in, a later token
+of a signed-in account (a refresh or an account switch), or a gateway start."""
+
 SignupConsent = Literal["terms", "research", "none"]
 """What an account confirmed when it was created: ``users.signup_consent``.
 
@@ -73,6 +88,14 @@ sign-up asks for while ``signup_research_consent`` is on. ``none`` is an
 account created without a consent step: by single sign-on, by first-run setup
 (the first administrator), or as a service account. NULL in the column is an
 account created before the gateway recorded this.
+"""
+
+BrowserSignIn = Literal["signed_in", "retired", "changed"]
+"""How :meth:`OperationalStore.sign_in_to_browser_session` ended.
+
+``signed_in`` when the account was added and the cookie hash replaced;
+otherwise nothing changed, because the browser session is ``retired`` or its
+cookie hash ``changed`` since the sign-in read it.
 """
 
 
@@ -210,6 +233,15 @@ class OrganizationSuspendedError(RuntimeError):
 
     Raised by a store that was asked to create an account through a connection
     of such an organization. Nothing was written.
+    """
+
+
+class PasswordChangedError(Exception):
+    """An account's password is no longer the one a caller checked.
+
+    Raised by :meth:`OperationalStore.set_user_password` when asked to replace
+    a password that a reset or another change has replaced since the caller
+    checked it. Nothing was written.
     """
 
 
@@ -621,7 +653,6 @@ class OperationalStore(ABC):
         marker_key: str,
         marker_value: str,
         code_key: str,
-        admin_ip: str | None = None,
         actor: AuditActor | None = None,
     ) -> bool:
         """Create the deployment's first administrator, at most once.
@@ -646,6 +677,32 @@ class OperationalStore(ABC):
 
         Accepted keyword arguments map directly to column names, e.g.
         ``update_user_fields(uid, role="admin", status="active")``.
+        """
+
+    @abstractmethod
+    async def promote_listed_account(
+        self,
+        user_id: str,
+        *,
+        email: str,
+        require_authenticator: bool,
+        trigger: PromotionTrigger,
+        password_hash: str | None = None,
+    ) -> bool:
+        """Give *user_id* the ``admin`` role for ``ADMIN_EMAILS``, if that still applies.
+
+        The caller found *email* listed on the account as it read it. One
+        write decides again, so that nothing changed in between is
+        overwritten: the account must still hold *email* (compared as
+        lowercase), verified, at the default role ``free``, and, with
+        *require_authenticator*, have a confirmed authenticator. A role an
+        administrator set meanwhile, a new or unverified address or a removed
+        authenticator leaves it as it is. A password sign-in passes the
+        *password_hash* it checked the password against: the account must
+        still have it, as for the session it stores (:meth:`create_session`),
+        so a sign-in whose password was reset or changed before this write
+        raises nothing. When it is raised, an :data:`ADMIN_EMAILS_PROMOTION`
+        audit row is written in the same transaction. Returns whether it was.
         """
 
     @abstractmethod
@@ -687,7 +744,6 @@ class OperationalStore(ABC):
         self,
         user_id: str,
         *,
-        admin_ip: str | None = None,
         admin_id: str | None = None,
         reason: str | None = None,
         email: str | None = None,
@@ -704,7 +760,7 @@ class OperationalStore(ABC):
         owner's own deletion rather than an administrator's, and must raise
         ``SelfDeleteRefused`` without changing anything unless the account,
         read under the same transaction's row lock, is still active and not
-        an administrator.
+        an administrator. The details also record the account's ``role``.
         """
 
     @abstractmethod
@@ -735,7 +791,6 @@ class OperationalStore(ABC):
         self,
         user_id: str,
         *,
-        admin_ip: str | None = None,
         admin_id: str | None = None,
         reason: str | None = None,
         email: str | None = None,
@@ -745,6 +800,7 @@ class OperationalStore(ABC):
 
         API keys remain ``revoked`` — the user must re-create one through
         the normal flow.  All mutations and the audit-log insert are atomic.
+        The audit row's details record the account's ``role``.
         """
 
     @abstractmethod
@@ -753,7 +809,6 @@ class OperationalStore(ABC):
         user_id: str,
         *,
         claim_token: str,
-        admin_ip: str | None = None,
         admin_id: str | None = None,
         reason: str | None = None,
         email: str | None = None,
@@ -770,7 +825,11 @@ class OperationalStore(ABC):
         - ``user_daily_cost``
         - ``admin_audit_log`` rows whose user target is this user (compliance
           loss accepted at the caller level); rows the account performed as
-          an actor about other objects are kept
+          an actor about other objects are kept, and so are the
+          ``update_user`` rows that gave it the admin role or took it away,
+          with their details reduced to that role change, and the
+          :data:`ADMIN_EMAILS_PROMOTION` rows that gave it the role, with
+          their details reduced to the trigger (the address goes)
         - ``users`` row itself
         - Inserts a NEW ``admin_audit_log`` row for the hard-delete itself,
           attributed to *actor*.
@@ -892,10 +951,15 @@ class OperationalStore(ABC):
 
         Records reviewer and note as :meth:`approve_user` does, but only on
         rows whose status is ``pending_approval`` when the update runs, so a
-        user rejected, deleted or already approved meanwhile is left as it is.
-        Returns ``id``, ``email``, ``phone`` and ``login_name`` of every user
-        approved, in no particular order; an ID that names no pending user is
-        absent. An empty list writes nothing.
+        user rejected, deleted or already approved meanwhile is left as it is,
+        and never on an account approved with a role above ``free``: one that
+        holds such a role, or whose address is in ``ADMIN_EMAILS``
+        (:func:`serving.config.settings.admin_email_addresses`), which makes it
+        an administrator. Approving one asks an administrator to confirm, one
+        account at a time.
+        Returns ``id``, ``email``, ``phone``, ``login_name`` and ``role`` of
+        every user approved, in no particular order; an ID that names no such
+        user is absent. An empty list writes nothing.
         """
 
     @abstractmethod
@@ -1059,10 +1123,21 @@ class OperationalStore(ABC):
         ``name`` labels the key for its owner. ``max_active_keys`` caps the
         account's active keys, checked atomically with the insert.
 
+        The status and expiry :meth:`update_key` wrote to the account's
+        unrevoked keys are the account's, and bind the new key too, checked
+        atomically with the insert: no key is made while one of them is
+        suspended or once the soonest of their expiries has passed, and the
+        new key expires no later than that, whatever ``expires_at`` asked. The
+        returned row carries the ``expires_at`` the key got.
+
         Raises:
             APIKeyLimitReachedError: The account already holds ``max_active_keys``.
             KeyOwnerSuspendedError: The account is suspended. A suspension
                 revokes every key, so none is made after it.
+            AccountKeysSuspendedError: One of the account's unrevoked keys is
+                suspended (a :class:`KeyOwnerSuspendedError`).
+            AccountKeysExpiredError: The soonest expiry of the account's
+                unrevoked keys has passed.
         """
 
     @abstractmethod
@@ -1072,6 +1147,14 @@ class OperationalStore(ABC):
     @abstractmethod
     async def count_active_keys(self, user_id: str) -> int:
         """Return how many active keys *user_id* holds."""
+
+    @abstractmethod
+    async def has_suspended_key(self, user_id: str) -> bool:
+        """Whether one of *user_id*'s keys is suspended, so the account gets no new key."""
+
+    @abstractmethod
+    async def has_expired_key(self, user_id: str) -> bool:
+        """Whether one of *user_id*'s unrevoked keys has expired, so the account gets no new key."""
 
     @abstractmethod
     async def list_account_keys(self, account_id: str) -> list[Row]:
@@ -1130,7 +1213,13 @@ class OperationalStore(ABC):
 
     @abstractmethod
     async def archive_project(self, user_id: str, project_id: str) -> int:
-        """Archive a project and revoke its keys; return keys revoked."""
+        """Archive a project and revoke its keys; return keys revoked.
+
+        Raises:
+            AccountKeysSuspendedError: The project holds a suspended key. Its
+                suspension is the account's (:meth:`update_key`), and its owner
+                does not lift it by revoking the key.
+        """
 
     @abstractmethod
     async def get_project_spend(self, project_id: str) -> tuple[float, float]:
@@ -1155,6 +1244,26 @@ class OperationalStore(ABC):
     async def get_account_budget_amounts(self, user_id: str) -> tuple[Decimal, Decimal | None]:
         """:meth:`get_account_budgets` in the native ledger amount."""
         raise NotImplementedError
+
+    async def get_account_quota(self, user_id: str) -> Row | None:
+        """The quota the account records, the one its next key takes; None for none.
+
+        For spending on an account that holds no live key -- a request made on
+        its behalf (``X-On-Behalf-Of``) or from the console playground -- which
+        no key lookup answers for (:meth:`get_quota_context_for_user`): its
+        recorded quota holds it all the same, so revoking, suspending or
+        deleting its keys, or letting them expire, never lifts a limit an
+        administrator set.
+
+        The row has ``quota_daily_cost_usd`` and ``quota_monthly_cost_usd``
+        with their native ``*_amount`` beside them (a NULL monthly quota is
+        none), and ``has_key``: whether the account holds a key row at all,
+        revoked ones included. A NULL daily quota with ``has_key`` is the one
+        its keys carry, the store's default; without it nothing has set one.
+        None for an account with no record and no key row, and from a store
+        that keeps none.
+        """
+        return None
 
     @abstractmethod
     async def update_key_settings(
@@ -1190,9 +1299,19 @@ class OperationalStore(ABC):
         ``{"id", "created_at", "old_key_prefix"}``, or None when the account
         has no such active key.
 
+        A new secret is bound as a new key is (:meth:`create_key`): no key is
+        rotated while one of the account's unrevoked keys is suspended or once
+        the soonest of their expiries has passed, and the rotated key takes
+        that expiry when it comes before its own. Which key is meant is settled
+        first, so an account without it gets None whatever its other keys are.
+
         Raises:
             AmbiguousAPIKeyError: *key_prefix* is None and the account holds
                 several active keys.
+            AccountKeysSuspendedError: One of the account's unrevoked keys is
+                suspended.
+            AccountKeysExpiredError: The soonest expiry of the account's
+                unrevoked keys has passed.
         """
 
     @abstractmethod
@@ -1214,7 +1333,9 @@ class OperationalStore(ABC):
         """Dynamically update key columns on every unrevoked key *user_id* holds.
 
         Account-level: the quota in particular must stay identical on each of
-        the account's live keys (see :meth:`create_key`).
+        the account's live keys (see :meth:`create_key`). The status and
+        expiry written here bind the keys the account gets later as well
+        (:meth:`create_key`, :meth:`rotate_key`).
         """
 
     @abstractmethod
@@ -1237,14 +1358,18 @@ class OperationalStore(ABC):
         jti: str,
         sid: str,
         expires_at: datetime,
-    ) -> None:
-        """Insert a new auth session."""
+        password_hash: str | None = None,
+    ) -> bool:
+        """Insert a new auth session; False, with nothing stored, when it is refused.
 
-    @abstractmethod
-    async def get_session_by_token_hash(self, token_hash: str) -> Row | None:
-        """Fetch session row by refresh_token_hash.
-
-        Returns: ``user_id, expires_at, revoked``.
+        *password_hash*, for a sign-in with a password, is the hash the
+        password was checked against. The session is then stored only while
+        the account still has that hash, is active and does not sign in
+        through single sign-on only, decided under the lock on the account's
+        row that every write of a password takes: a sign-in whose check passed
+        before a reset or a change committed stores no session after it, which
+        would outlive the sessions the reset or change ended. Without it
+        (single sign-on, first-run setup) the session is stored as asked.
         """
 
     @abstractmethod
@@ -1568,6 +1693,28 @@ class OperationalStore(ABC):
         """
 
     @abstractmethod
+    async def sign_in_to_browser_session(
+        self,
+        browser_session_id: str,
+        *,
+        user_id: str,
+        auth_session_id: str,
+        current_secret_hash: str,
+        new_secret_hash: str,
+        expires_at: datetime,
+    ) -> BrowserSignIn:
+        """Attach a sign-in to a browser and replace its cookie hash, as one change.
+
+        What :meth:`attach_browser_session_account` and then
+        :meth:`rotate_browser_session` do, but only while the cookie hash is
+        still *current_secret_hash*, the one the sign-in's request presented:
+        whoever rotated the cookie since holds a value the account must not be
+        added to. Returns ``"signed_in"`` when done; otherwise changes nothing
+        and returns ``"retired"`` (the browser session is retired) or
+        ``"changed"`` (its cookie hash is no longer *current_secret_hash*).
+        """
+
+    @abstractmethod
     async def set_browser_session_active(
         self, browser_session_id: str, user_id: str | None
     ) -> None:
@@ -1628,38 +1775,32 @@ class OperationalStore(ABC):
         """
 
     # -- email verification tokens -------------------------------------------
+    #
+    # A verification or reset link is stored by the hash of its token
+    # (serving.auth.mail_links), never by the token: a read of these tables
+    # must not yield a link that works. Every method here takes that hash.
 
     @abstractmethod
     async def create_verification_token(
         self,
         *,
-        token: str,
+        token_hash: str,
         user_id: str,
         expires_at: datetime,
         pending_email: str | None = None,
     ) -> None:
-        """Insert a new email verification token."""
+        """Insert a new email verification link, by the hash of its token."""
 
     @abstractmethod
-    async def get_verification_token(self, token: str) -> Row | None:
-        """Fetch verification token row.
+    async def get_verification_token(self, token_hash: str) -> Row | None:
+        """Fetch the verification link whose token hashes to *token_hash*.
 
-        Returns: ``token, user_id, created_at, expires_at, used_at``.
+        Returns: ``user_id, created_at, expires_at, used_at, pending_email``.
         """
 
     @abstractmethod
-    async def get_live_verification_token(
-        self, user_id: str, *, valid_until: datetime
-    ) -> str | None:
-        """Return *user_id*'s newest unused signup verification token valid past *valid_until*.
-
-        A token that proves a new address (``pending_email``) is never
-        returned. None when the account holds no such token.
-        """
-
-    @abstractmethod
-    async def mark_verification_used(self, token: str) -> None:
-        """Set ``used_at = NOW()`` on the token."""
+    async def mark_verification_used(self, token_hash: str) -> None:
+        """Set ``used_at = NOW()`` on the link whose token hashes to *token_hash*."""
 
     @abstractmethod
     async def mark_user_email_verified(self, user_id: str) -> None:
@@ -1675,47 +1816,63 @@ class OperationalStore(ABC):
     async def create_reset_token(
         self,
         *,
-        token: str,
+        token_hash: str,
         user_id: str,
         expires_at: datetime,
     ) -> None:
-        """Insert a new password reset token."""
+        """Insert a new password reset link, by the hash of its token."""
 
     @abstractmethod
-    async def get_reset_token(self, token: str) -> Row | None:
-        """Fetch reset token row.
+    async def get_reset_token(self, token_hash: str) -> Row | None:
+        """Fetch the reset link whose token hashes to *token_hash*.
 
-        Returns: ``token, user_id, created_at, expires_at, used_at``.
+        Returns: ``user_id, created_at, expires_at, used_at``.
         """
 
     @abstractmethod
-    async def get_live_reset_token(self, user_id: str, *, valid_until: datetime) -> str | None:
-        """Return *user_id*'s newest unused password reset token valid past *valid_until*.
-
-        None when the account holds no such token.
-        """
-
-    @abstractmethod
-    async def mark_reset_used(self, token: str) -> None:
-        """Set ``used_at = NOW()`` on the token."""
+    async def mark_reset_used(self, token_hash: str) -> None:
+        """Set ``used_at = NOW()`` on the link whose token hashes to *token_hash*."""
 
     @abstractmethod
     async def delete_user_reset_tokens(self, user_id: str) -> None:
         """Delete all reset tokens for a user."""
 
-    async def set_user_password(self, user_id: str, password_hash: str) -> bool:
+    async def set_user_password(
+        self, user_id: str, password_hash: str, *, replacing: str | None = None
+    ) -> bool:
         """Give an account a password, unless it signs in through single sign-on only.
 
         False, with nothing written, for a member of an organization that is
         not a platform administrator. A store that keeps no organizations
         writes the password as any other field.
+
+        *replacing*, when the caller checked the account's current password,
+        is the hash it was checked against: the new password is written only
+        while the account still has that one, so a change that checked the old
+        password cannot undo a reset or another change that committed since.
+        False, with nothing written, when the account is gone by then.
+
+        This default reads the account and then writes, so a reset that
+        commits in between is not seen: a store that serves requests
+        concurrently overrides it and compares under the lock on the
+        account's row that its reset takes (``PostgresOperationalStore``).
+
+        Raises:
+            PasswordChangedError: When *replacing* is no longer the account's
+                password. Nothing was written.
         """
+        if replacing is not None:
+            account = await self.get_user_by_id(user_id)
+            if account is None:
+                return False
+            if account.get("password_hash") != replacing:
+                raise PasswordChangedError
         await self.update_user_fields(user_id, password_hash=password_hash)
         return True
 
     @abstractmethod
-    async def redeem_reset_token(self, token: str, *, password_hash: str) -> ResetRedemption:
-        """Spend reset link *token* on a new password, all in one transaction.
+    async def redeem_reset_token(self, token_hash: str, *, password_hash: str) -> ResetRedemption:
+        """Spend the reset link whose token hashes to *token_hash*, all in one transaction.
 
         When the link is live, the account's password becomes *password_hash*,
         every reset link the account holds is deleted, and so is every session
@@ -1790,6 +1947,49 @@ class OperationalStore(ABC):
         unused, and each would create a key.
         """
 
+    # -- application accounts ------------------------------------------------
+
+    @abstractmethod
+    async def application_account_user(self, *, application: str, handle_hash: str) -> str | None:
+        """Return the account bound to *application*'s handle, or ``None`` before one is made."""
+
+    @abstractmethod
+    async def create_application_account(
+        self,
+        *,
+        application: str,
+        handle_hash: str,
+        user_id: str,
+        login_name: str,
+        user_name: str,
+        per_hour: int,
+    ) -> tuple[str, bool]:
+        """Make the account *application*'s handle stands for, unless one is bound already.
+
+        Returns the bound account's id, and whether this call made it. One
+        transaction under a lock per application: the binding is read again
+        under it, so two requests for one new handle make one account, and no
+        two requests both take the hour's last account. The account is active,
+        with no email, password or phone, the given login name, ``signup_consent``
+        ``none``, and its Default project.
+
+        Raises:
+            ApplicationAccountLimitReachedError: *application* made *per_hour*
+                accounts in the last hour.
+        """
+
+    @abstractmethod
+    async def revoke_older_application_keys(
+        self, *, user_id: str, application: str, newer_than: int
+    ) -> int:
+        """Revoke the account's active keys for *application* older than key *newer_than*.
+
+        A key is *application*'s when its metadata names it, as the auth
+        lookups read ``key_application``. Under the account lock, so a key
+        created meanwhile is either newer, and kept, or older, and revoked.
+        Returns how many were revoked.
+        """
+
     # -- inference grants ----------------------------------------------------
 
     @abstractmethod
@@ -1861,9 +2061,7 @@ class OperationalStore(ABC):
     async def log_admin_action(
         self,
         *,
-        admin_ip: str | None = None,
         action: str,
-        target_user_id: str | None = None,
         details: dict[str, Any] | None = None,
         success: bool = True,
         actor: AuditActor | None = None,
@@ -1875,13 +2073,8 @@ class OperationalStore(ABC):
         *actor* and *target* are the row's attribution (see
         :mod:`serving.audit`): ``actor_type`` / ``actor_id`` / ``source_ip``
         come from the actor, with ``admin_ip`` mirroring its address, and
-        ``target_user_id`` is set only for a user target. A caller that
-        passes neither writes a legacy row: *admin_ip* and *target_user_id*
-        stored raw as given, and every attribution column NULL. A legacy
-        *target_user_id* stays untyped; its type is never inferred from it.
-        Passing a legacy argument together with the actor or target it would
-        contradict raises ``ValueError``. *organization_id* is the
-        organization the row belongs to, None for a row of none.
+        ``target_user_id`` is set only for a user target. *organization_id* is
+        the organization the row belongs to, None for a row of none.
         """
 
     @abstractmethod
@@ -2921,6 +3114,22 @@ class LogStore(ABC):
         ``None`` when none does; ``reasoning_tokens_known_requests`` counts
         those rows. An implementation may answer from a cache a few seconds
         old.
+        """
+
+    @abstractmethod
+    async def get_user_activity(self, user_id: str, days: int) -> dict[str, Any]:
+        """Return a user's usage day by day over the last *days* UTC days, and a breakdown.
+
+        Used by the user dashboard ``/user/usage/activity`` endpoint. Returns
+        ``days``, one entry per UTC day of the period, today the last and quiet
+        days included, each with ``day`` and the figures of a window of
+        :meth:`get_user_usage_detail` plus ``cost_amount``; ``previous``, the
+        same figures summed over the as many days before the period; and
+        ``breakdown``, how the period's newest requests ended, how fast they
+        were, and which models and API keys (``key_id``) they used. Either of
+        the last two is ``None`` when it could not be read in time (see
+        :mod:`serving.storage.user_activity`). An implementation may answer
+        from a cache a minute old.
         """
 
     async def get_batch_usage_amount(

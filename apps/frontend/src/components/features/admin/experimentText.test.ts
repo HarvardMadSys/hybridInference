@@ -9,7 +9,9 @@ import {
   formatSigned,
   formatUsd,
   hasExpired,
+  KIND_LABELS,
   labelOf,
+  promptChanges,
   surfacesLabel,
   targetLabel,
   variantLabel,
@@ -40,6 +42,27 @@ describe('experimentText', () => {
         'glm',
       ),
     ).toBe('glm:b');
+  });
+
+  it("says where a prompt variant's shadows go, and what it adds to their prompt", () => {
+    const variant = {
+      kind: 'prompt' as const,
+      target: { mode: 'route' as const, model: 'glm', route_id: 'glm:b' },
+      system: { at: 'start' as const, text: 'Answer formally.' },
+      user: { at: 'end' as const, text: 'Be concise.' },
+    };
+
+    expect(variantLabel(variant, 'glm')).toBe('glm:b');
+    expect(labelOf(KIND_LABELS, 'prompt')).toBe('Prompt');
+    expect(promptChanges(variant)).toEqual([
+      { part: 'System prompt', place: 'at the start', text: 'Answer formally.' },
+      { part: 'User message', place: 'at the end', text: 'Be concise.' },
+    ]);
+    expect(promptChanges({ ...variant, system: null })).toHaveLength(1);
+    expect(promptChanges({ kind: 'engine', target: variant.target })).toEqual([]);
+    expect(labelOf(DECLINE_REASON_LABELS, 'prompt_not_editable')).toBe(
+      'No place for the prompt change',
+    );
   });
 
   it('names a variant of a kind this release does not know by its kind', () => {

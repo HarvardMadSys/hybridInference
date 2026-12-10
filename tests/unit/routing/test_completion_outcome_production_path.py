@@ -149,21 +149,12 @@ class TestUnclassifiedObservationIsInert:
         ("please wait while the model loads", True),
         ("the model is not ready yet, hold on", True),
         ("model is initializing", True),
+        # Known notice suffixes stay transient.
+        ("model is starting up, please try again shortly", True),
         # A genuine answer that merely mentions a marker stays PROGRESS.
         ("Here is how to fix it: the model is starting up because the GPU is cold.", False),
         ("The log says the model is starting up, so I will retry.", False),
         ("The answer is 42, and 'model is not ready' is a common message", False),
-    ],
-)
-def test_warmup_notice_is_transient_only_when_it_leads_the_message(text, expected):
-    outcome = classify_completion_outcome(content=text, usage=None, http_status=200, terminal=True)
-    is_transient = outcome is CompletionOutcome.TRANSIENT_NO_PROGRESS
-    assert is_transient is expected
-
-
-@pytest.mark.parametrize(
-    ("text", "expected"),
-    [
         # Answers that BEGIN with a marker but continue into an explanation:
         # the bounded notice suffix must not swallow real prose.
         (
@@ -182,21 +173,28 @@ def test_warmup_notice_is_transient_only_when_it_leads_the_message(text, expecte
         ),
         # Free-form prose after the marker is an answer, not a notice suffix.
         ("Model is loading, please wait. Meanwhile, here is the summary you asked for.", False),
-        # Known notice suffixes stay transient.
-        ("The model is starting up - this takes about 120 seconds. Please wait...", True),
-        ("model is starting up, please try again shortly", True),
-        ("the model is not ready yet, hold on", True),
     ],
 )
-def test_notice_suffix_is_bounded_to_known_provider_wording(text, expected):
+def test_warmup_notice_is_transient_only_when_it_leads_a_bounded_message(text, expected):
     outcome = classify_completion_outcome(content=text, usage=None, http_status=200, terminal=True)
     is_transient = outcome is CompletionOutcome.TRANSIENT_NO_PROGRESS
     assert is_transient is expected
 
 
-def test_adversarial_notice_punctuation_is_progress_and_bounded():
-    """Malformed notice tails stay semantic answers without regex blowup."""
-    adversarial = "the model is starting up" + (". " * 30) + "x"
+@pytest.mark.parametrize(
+    "adversarial",
+    [
+        pytest.param(
+            "the model is starting up" + (". " * 30) + "x", id="malformed-notice-punctuation"
+        ),
+        # Repeated overlapping notice words with a failing tail.
+        pytest.param(
+            "The model is starting up" + (" try again shortly" * 20) + " x",
+            id="alternating-notice-alternatives",
+        ),
+    ],
+)
+def test_adversarial_notice_tails_are_progress_without_regex_blowup(adversarial):
     start = time.perf_counter()
     outcome = classify_completion_outcome(
         content=adversarial,
@@ -246,23 +244,6 @@ def test_logger_classifies_response_body_when_supplied():
         usage={"completion_tokens": 20},
     )
     assert outcome is CompletionOutcome.TRANSIENT_NO_PROGRESS
-
-
-def test_alternating_notice_alternatives_do_not_backtrack():
-    """Repeated overlapping notice words with a failing tail stay linear."""
-    import time
-
-    adversarial = "The model is starting up" + (" try again shortly" * 20) + " x"
-    start = time.perf_counter()
-    outcome = classify_completion_outcome(
-        content=adversarial,
-        usage=None,
-        http_status=200,
-        terminal=True,
-    )
-    elapsed = time.perf_counter() - start
-    assert outcome is CompletionOutcome.PROGRESS
-    assert elapsed < 0.1, f"classification took {elapsed:.3f}s"
 
 
 def test_overlong_text_bypasses_transient_regex():

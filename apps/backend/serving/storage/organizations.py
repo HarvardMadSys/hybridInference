@@ -65,8 +65,10 @@ def not_platform_administrator(account: str) -> str:
     :data:`_SSO_ONLY_ACCOUNT`, :func:`is_protected` and
     :func:`serving.organizations.is_platform_administrator`. *account* is the
     alias of the account's row. An ``ADMIN_EMAILS`` address is one once it has
-    the role: an account whose role is ``free`` gets it at the next start of the
-    gateway or at its next sign-in. An account with a listed address and
+    the role: an account whose role is ``free`` and whose address is verified
+    gets it at the next start of the gateway or at its next sign-in or token,
+    while ``ADMIN_TWO_FACTOR_REQUIRED`` is on only once it has an authenticator
+    (:mod:`serving.auth.admin_emails`). An account with a listed address and
     another role does not get it, and a suspension applies to it.
 
     Two rules of an organization leave a platform administrator out, and so
@@ -482,8 +484,9 @@ async def lock_for_sign_in(conn: Any) -> None:
 #: A member that is not a platform administrator, as ``users u``: the account
 #: that signs in through single sign-on only. The role decides, as everywhere an
 #: organization asks (:func:`is_protected`): an ``ADMIN_EMAILS`` address is a
-#: platform administrator once it has the role, which it gets at the next start
-#: of the gateway or at its next sign-in.
+#: platform administrator once it has the role, which a verified address gets
+#: at the next start of the gateway or at its next sign-in or token
+#: (:mod:`serving.auth.admin_emails`).
 _SSO_ONLY_ACCOUNT = "u.role IS DISTINCT FROM 'admin'"
 
 
@@ -693,8 +696,6 @@ class PostgresOrganizationsMixin:
         """
         column, value = limit_write("monthly_limit", monthly_limit_usd, monthly_limit_amount)
         audit = audit_columns(
-            admin_ip=None,
-            target_user_id=None,
             actor=actor,
             target=AuditTarget.organization(organization_id),
             organization_id=organization_id,
@@ -851,8 +852,6 @@ class PostgresOrganizationsMixin:
         one that comes second is told the same.
         """
         audit = audit_columns(
-            admin_ip=None,
-            target_user_id=None,
             actor=actor,
             target=AuditTarget.organization(organization_id),
             organization_id=organization_id,
@@ -909,8 +908,6 @@ class PostgresOrganizationsMixin:
         """
         column, value = limit_write(limit, usd, amount)
         audit = audit_columns(
-            admin_ip=None,
-            target_user_id=None,
             actor=actor,
             target=AuditTarget.organization(organization_id),
             organization_id=organization_id,
@@ -967,8 +964,6 @@ class PostgresOrganizationsMixin:
         if status not in STATUSES:
             raise ValueError(f"unknown organization status {status!r}")
         audit = audit_columns(
-            admin_ip=None,
-            target_user_id=None,
             actor=actor,
             target=AuditTarget.organization(organization_id),
             organization_id=organization_id,
@@ -1057,8 +1052,6 @@ class PostgresOrganizationsMixin:
         suspended (``suspended_user_ids``) and the ids of the connections.
         """
         audit = audit_columns(
-            admin_ip=None,
-            target_user_id=None,
             actor=actor,
             target=AuditTarget.organization(organization_id),
             organization_id=organization_id,
@@ -1164,8 +1157,6 @@ class PostgresOrganizationsMixin:
         memberships are new.
         """
         audit = audit_columns(
-            admin_ip=None,
-            target_user_id=None,
             actor=actor,
             target=AuditTarget.organization(organization_id),
             organization_id=organization_id,
@@ -1200,8 +1191,6 @@ class PostgresOrganizationsMixin:
         organization.
         """
         audit = audit_columns(
-            admin_ip=None,
-            target_user_id=None,
             actor=actor,
             target=AuditTarget.organization(organization_id),
             organization_id=organization_id,
@@ -1250,8 +1239,6 @@ class PostgresOrganizationsMixin:
         if role not in ROLES:
             raise ValueError(f"unknown organization role {role!r}")
         audit = audit_columns(
-            admin_ip=None,
-            target_user_id=None,
             actor=actor,
             target=AuditTarget.user(user_id),
             organization_id=organization_id,
@@ -1297,8 +1284,6 @@ class PostgresOrganizationsMixin:
         (``"not_active"``).
         """
         audit = audit_columns(
-            admin_ip=None,
-            target_user_id=None,
             actor=actor,
             target=AuditTarget.user(user_id),
             organization_id=organization_id,
@@ -1352,8 +1337,6 @@ class PostgresOrganizationsMixin:
         stay revoked.
         """
         audit = audit_columns(
-            admin_ip=None,
-            target_user_id=None,
             actor=actor,
             target=AuditTarget.user(user_id),
             organization_id=organization_id,
@@ -1412,8 +1395,6 @@ class PostgresOrganizationsMixin:
         """
         column, value = limit_write("monthly_limit", usd, amount)
         audit = audit_columns(
-            admin_ip=None,
-            target_user_id=None,
             actor=actor,
             target=AuditTarget.user(user_id),
             organization_id=organization_id,
@@ -1483,8 +1464,6 @@ class PostgresOrganizationsMixin:
         """
         new = normalize_disabled_models(list(models))
         audit = audit_columns(
-            admin_ip=None,
-            target_user_id=None,
             actor=actor,
             target=AuditTarget.user(user_id),
             organization_id=organization_id,
@@ -1531,8 +1510,6 @@ class PostgresOrganizationsMixin:
         authenticates as, whose cached lookups the caller drops.
         """
         audit = audit_columns(
-            admin_ip=None,
-            target_user_id=None,
             actor=actor,
             target=AuditTarget.user(user_id),
             organization_id=organization_id,

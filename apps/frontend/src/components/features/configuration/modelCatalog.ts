@@ -36,10 +36,36 @@ export const ADAPTER_KINDS = [
   'cliproxy',
 ] as const;
 
+/** What an adapter is called in the console, while its ID stays the stored value. */
+export const ADAPTER_LABELS: Record<string, string> = {
+  openai_compat: 'OpenAI-compatible',
+  vllm: 'vLLM',
+  sglang: 'SGLang',
+  ollama: 'Ollama',
+  anthropic: 'Anthropic',
+  claude: 'Claude',
+  gemini: 'Gemini',
+  openrouter: 'OpenRouter',
+  deepseek: 'DeepSeek',
+  zai: 'Z.ai',
+  kimi: 'Kimi',
+  minimax: 'MiniMax',
+  chutes: 'Chutes',
+  featherless: 'Featherless',
+  cliproxy: 'CLIProxy',
+};
+
+export function adapterLabel(kind: string): string {
+  return ADAPTER_LABELS[kind] ?? kind;
+}
+
 export const DEPLOYMENT_TYPES = ['self_hosted', 'provider_api'] as const;
 export const ADMISSIONS = ['nimbus'] as const;
 export const ROUTERS = ['fixed', 'routewise', 'nimbus'] as const;
 export const MODEL_TYPES = ['chat', 'embedding'] as const;
+
+const FIXED_PARAM_KEYS = new Set<string>(['local_fraction', 'hybrid_composition']);
+const NIMBUS_PARAM_KEYS = new Set<string>(['cloud_ttft', 'cloud_max_input_tokens', 'routewise']);
 
 /** Model keys the form edits. Any other key is the model's "advanced" JSON. */
 export const FORM_MODEL_KEYS = [
@@ -227,9 +253,9 @@ export function newRoute(): JsonObject {
   return { kind: 'openai_compat', base_url: '', weight: 1 };
 }
 
-/** The router shown in the form: an omitted key uses `fixed`. */
-export function effectiveRouter(model: JsonObject): string {
-  return stringAt(model, 'router') || 'fixed';
+/** The router that applies to `model`: its explicit `router`, or the gateway default. */
+export function effectiveRouter(model: JsonObject, defaultRouter = 'fixed'): string {
+  return stringAt(model, 'router') || defaultRouter;
 }
 
 /** Nimbus `router_params.cloud_ttft` fields when present as an object. */
@@ -287,20 +313,81 @@ export function withNimbusCloudMaxInputTokens(
 }
 
 /**
- * Set a model's explicit `router`. Leaving `nimbus` clears the Nimbus-only
- * `cloud_ttft` / `cloud_max_input_tokens` keys so strict `fixed` / `routewise`
- * parameter schemas do not reject the save, while keeping any other keys intact.
+ * Set a model's `router` (or remove it when `router` is `''` so the model
+ * inherits the gateway default), reshaping `router_params` to match the target
+ * strategy's strict `extra="forbid"` schema:
+ *
+ * - `routewise` → `nimbus`: moves top-level RouteWise keys under
+ *   `router_params.routewise` and drops Fixed-only keys.
+ * - `nimbus` → `routewise`: promotes `router_params.routewise` to top-level
+ *   `router_params` and drops Nimbus-only / Fixed-only keys.
+ * - `→ fixed`: keeps only Fixed parameters (`local_fraction`,
+ *   `hybrid_composition`).
+ * - `fixed → nimbus`: keeps only Nimbus parameters (drops Fixed-only keys).
+ * - `fixed → routewise`: drops Fixed-only and Nimbus-only keys.
  */
-export function withRouter(model: JsonObject, router: string): JsonObject {
-  let next = withKey(model, 'router', router);
-  if (router !== 'nimbus' && isJsonObject(next.router_params)) {
-    let params = next.router_params;
-    if ('cloud_ttft' in params) params = withKey(params, 'cloud_ttft', undefined);
-    if ('cloud_max_input_tokens' in params) {
-      params = withKey(params, 'cloud_max_input_tokens', undefined);
-    }
-    next = withKey(next, 'router_params', Object.keys(params).length > 0 ? params : undefined);
+export function withRouter(model: JsonObject, router: string, defaultRouter = 'fixed'): JsonObject {
+  const previousRouter = effectiveRouter(model, defaultRouter);
+  const nextRouter = router || defaultRouter;
+  let next = withKey(model, 'router', router === '' ? undefined : router);
+  if (previousRouter === nextRouter || !isJsonObject(next.router_params)) {
+    return next;
   }
+  const params = next.router_params;
+  let reshaped: JsonObject;
+  if (nextRouter === 'fixed') {
+    reshaped = {};
+    for (const [key, value] of Object.entries(params)) {
+      if (FIXED_PARAM_KEYS.has(key)) define(reshaped, key, value);
+    }
+  } else if (nextRouter === 'routewise') {
+    reshaped = {};
+    const source =
+      previousRouter === 'nimbus'
+        ? isJsonObject(params.routewise)
+          ? params.routewise
+          : {}
+        : params;
+    for (const [key, value] of Object.entries(source)) {
+      if (!NIMBUS_PARAM_KEYS.has(key) && !FIXED_PARAM_KEYS.has(key)) {
+        define(reshaped, key, value);
+      }
+    }
+  } else if (nextRouter === 'nimbus') {
+    reshaped = {};
+    if ('cloud_ttft' in params) define(reshaped, 'cloud_ttft', params.cloud_ttft);
+    if ('cloud_max_input_tokens' in params) {
+      define(reshaped, 'cloud_max_input_tokens', params.cloud_max_input_tokens);
+    }
+    const nested: JsonObject = {};
+    if (isJsonObject(params.routewise)) {
+      for (const [key, value] of Object.entries(params.routewise)) {
+        if (!NIMBUS_PARAM_KEYS.has(key) && !FIXED_PARAM_KEYS.has(key)) {
+          define(nested, key, value);
+        }
+      }
+    }
+    if (previousRouter === 'routewise') {
+      for (const [key, value] of Object.entries(params)) {
+        if (!NIMBUS_PARAM_KEYS.has(key) && !FIXED_PARAM_KEYS.has(key)) {
+          define(nested, key, value);
+        }
+      }
+    }
+    if (Object.keys(nested).length > 0) {
+      define(reshaped, 'routewise', nested);
+    }
+  } else {
+    reshaped = params;
+    if (previousRouter === 'nimbus') {
+      if ('cloud_ttft' in reshaped) reshaped = withKey(reshaped, 'cloud_ttft', undefined);
+      if ('cloud_max_input_tokens' in reshaped) {
+        reshaped = withKey(reshaped, 'cloud_max_input_tokens', undefined);
+      }
+      if ('routewise' in reshaped) reshaped = withKey(reshaped, 'routewise', undefined);
+    }
+  }
+  next = withKey(next, 'router_params', Object.keys(reshaped).length > 0 ? reshaped : undefined);
   return next;
 }
 
@@ -329,7 +416,10 @@ export function duplicateModel(model: JsonObject, taken: readonly string[]): Jso
 }
 
 /** What is wrong with each model that the form can tell, by position. */
-export function modelProblems(models: readonly JsonObject[]): Record<number, string[]> {
+export function modelProblems(
+  models: readonly JsonObject[],
+  defaultRouter = 'fixed',
+): Record<number, string[]> {
   const problems: Record<number, string[]> = {};
   const add = (index: number, problem: string) => {
     (problems[index] ??= []).push(problem);
@@ -366,12 +456,42 @@ export function modelProblems(models: readonly JsonObject[]): Record<number, str
         }
       });
     }
-    if (stringAt(model, 'router') === 'nimbus') {
+    const router = effectiveRouter(model, defaultRouter);
+    if (isJsonObject(model.router_params)) {
+      const paramKeys = Object.keys(model.router_params);
+      if (router === 'fixed') {
+        const invalid = paramKeys.filter((key) => !FIXED_PARAM_KEYS.has(key));
+        if (invalid.length > 0) {
+          add(index, `Fixed router does not accept router_params keys: ${invalid.join(', ')}.`);
+        }
+      } else if (router === 'routewise') {
+        const invalid = paramKeys.filter(
+          (key) => NIMBUS_PARAM_KEYS.has(key) || FIXED_PARAM_KEYS.has(key),
+        );
+        if (invalid.length > 0) {
+          add(index, `RouteWise router does not accept router_params keys: ${invalid.join(', ')}.`);
+        }
+      } else if (router === 'nimbus') {
+        const invalid = paramKeys.filter((key) => !NIMBUS_PARAM_KEYS.has(key));
+        if (invalid.length > 0) {
+          add(index, `Nimbus router does not accept router_params keys: ${invalid.join(', ')}.`);
+        }
+      }
+    }
+    if (router === 'nimbus') {
       const ttft = nimbusCloudTtft(model);
       const validNonNeg = (value: JsonValue | undefined) =>
         typeof value === 'number' && Number.isFinite(value) && value >= 0;
       if (!validNonNeg(ttft.fixed_ms) || !validNonNeg(ttft.per_input_token_ms)) {
         add(index, 'Nimbus router requires Cloud TTFT fixed (ms) and per token (ms).');
+      }
+      const maxInput = nimbusCloudMaxInputTokens(model);
+      if (
+        maxInput !== undefined &&
+        maxInput !== null &&
+        !(typeof maxInput === 'number' && Number.isSafeInteger(maxInput) && maxInput >= 1)
+      ) {
+        add(index, 'Cloud max input tokens must be a whole number of 1 or more.');
       }
       if (routes === null) {
         add(

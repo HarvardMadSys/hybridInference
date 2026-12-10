@@ -1,12 +1,14 @@
 """User dashboard routes for API key management and usage statistics."""
 
+import asyncio
 import json
 import time
 from collections import OrderedDict
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal, get_args
 
 from serving.accounting import get_accounting_policy
 from serving.accounting_api import primary_amounts
@@ -25,7 +27,8 @@ from serving.audit import AuditTarget
 from serving.auth import research_consent, sso_accounts
 from serving.auth.signup_policy import research_consent_required
 from serving.exceptions import (
-    AmbiguousAPIKeyError,
+    AccountKeysExpiredError,
+    AccountKeysSuspendedError,
     APIKeyLimitReachedError,
     KeyOwnerSuspendedError,
     PreferencesTooLargeError,
@@ -41,7 +44,6 @@ from serving.schemas import ModelList
 from serving.schemas_auth import (
     APIKeyCreateRequest,
     APIKeyDeleteResponse,
-    APIKeyInfo,
     APIKeyListItem,
     APIKeyListResponse,
     APIKeyRegenerateResponse,
@@ -57,8 +59,13 @@ from serving.schemas_auth import (
     LocalePreferenceUpdate,
     QuotaInfo,
     RecentRequestItem,
+    RecentRequestRouteWise,
     RecentRequestsResponse,
     ResearchConsentResponse,
+    RouteWiseProviderType,
+    UsageActivityBreakdown,
+    UsageActivityDay,
+    UsageActivityResponse,
     UsageResponse,
     UsageStats,
     UserInfo,
@@ -85,7 +92,8 @@ from serving.servers.deps import (
 )
 from serving.servers.routers.models import _build_model_list_async
 from serving.servers.routers.reauth import confirm_account_owner
-from serving.storage.base import USER_PREFERENCES_MAX_BYTES
+from serving.storage import user_activity
+from serving.storage.base import USER_PREFERENCES_MAX_BYTES, PasswordChangedError
 from serving.storage.utils import coerce_json_object
 from serving.user_tags import (
     TAG_QUOTA_DAILY_KEY,
@@ -187,12 +195,43 @@ def _escape_ilike_substring_term(term: str) -> str:
 #: row's provider, routing detail and error text are withheld with it.
 _SHOWN_MODEL_SQL = "COALESCE(metadata->'auto'->>'requested', model_id)"
 
+#: What a page reads of the RouteWise decision a row stores: the fields
+#: :class:`RecentRequestRouteWise` shows, so nothing else of the decision leaves
+#: the database. NULL for a row without one.
+_SHOWN_ROUTEWISE_SQL = (
+    "CASE WHEN jsonb_typeof(metadata->'routewise') = 'object' THEN jsonb_build_object("
+    + ", ".join(
+        f"'{name}', metadata->'routewise'->'{name}'" for name in RecentRequestRouteWise.model_fields
+    )
+    + ") END"
+)
+
 #: The columns a page shows and filters on, read from the window.
 _RECENT_ROW_COLUMNS = (
     "request_id, user_id, model_id, provider, timestamp, status_code, latency_ms, "
     "ttft_ms, stream, prompt_tokens, completion_tokens, reasoning_tokens, "
     "cache_read_tokens, cache_write_tokens, total_tokens, cost_usd, error, metadata"
 )
+
+
+def _shown_routewise(decision: Any) -> RecentRequestRouteWise | None:
+    """Return what a user's row shows of a stored RouteWise decision, or None without one.
+
+    Each field is taken only when it holds a value of its type, so nothing else
+    of the decision -- an endpoint id, a cost, a failed attempt's error -- can
+    reach the row, whatever the decision holds.
+    """
+    decision = coerce_json_object(decision)
+    if decision is None:
+        return None
+    provider_type = decision.get("selected_provider_type")
+    backup_won = decision.get("backup_won")
+    return RecentRequestRouteWise(
+        selected_provider_type=(
+            provider_type if provider_type in get_args(RouteWiseProviderType) else None
+        ),
+        backup_won=backup_won if isinstance(backup_won, bool) else None,
+    )
 
 
 def _recent_rows_sql(columns: str) -> str:
@@ -341,23 +380,19 @@ async def get_default_daily_quota_for_role(
 ) -> Decimal:
     """Return the default daily USD quota seeded onto a new API key.
 
-    Reads the ``user_daily_quota_<role>`` runtime setting if present.
-    Falls back to the ``SIGNUP_DEFAULT_DAILY_QUOTA_USD`` setting (default
-    100.00) if the role is unknown or runtime settings are unavailable (e.g.
-    early bootstrap).
+    It is the ``user_daily_quota_<role>`` runtime setting; a role without one
+    takes the free tier's. Without runtime settings (early in boot) the
+    setting's registered default applies.
     """
     from serving.config.runtime_settings import RUNTIME_SETTINGS_REGISTRY
 
     key = f"user_daily_quota_{role}"
-    if runtime_settings is not None:
-        if key in RUNTIME_SETTINGS_REGISTRY:
-            val = await runtime_settings.get_float(key)
-            return Decimal(str(val))
-        logger.warning(
-            "No quota runtime setting for role %r — falling back to SIGNUP_DEFAULT_DAILY_QUOTA_USD",
-            role,
-        )
-    return Decimal(str(get_settings().signup_default_daily_quota_usd))
+    if key not in RUNTIME_SETTINGS_REGISTRY:
+        logger.warning("No quota runtime setting for role %r; using the free tier's", role)
+        key = "user_daily_quota_free"
+    if runtime_settings is None:
+        return Decimal(str(RUNTIME_SETTINGS_REGISTRY[key]["default"]))
+    return Decimal(str(await runtime_settings.get_float(key)))
 
 
 def mask_key_prefix(key_prefix: str) -> str:
@@ -604,6 +639,8 @@ class IssuedKey:
     #: The project the key belongs to.
     project: dict[str, Any]
     created_at: datetime
+    #: The key's row id; ``None`` only from a store that does not answer it.
+    key_id: int | None = None
 
 
 async def issue_account_key(
@@ -619,17 +656,21 @@ async def issue_account_key(
     """Create an ordinary API key on an account, the way ``POST /user/api-keys`` does.
 
     The key goes to *project_id*, or to the account's Default project. It takes
-    the account's quota (the role default seeds only an account's first key),
-    counts against :data:`MAX_ACTIVE_API_KEYS_PER_ACCOUNT`, and is kept
-    encrypted so its owner can reveal it later. API key authorization creates
-    its keys here too, so a key an application receives is the same kind of key
-    as one its owner made by hand. Callers check who may create a key.
+    the account's quota (the role default seeds only an account's first key)
+    and the expiry an administrator set on the account's keys, counts against
+    :data:`MAX_ACTIVE_API_KEYS_PER_ACCOUNT`, and is kept encrypted so its owner
+    can reveal it later. API key authorization creates its keys here too, so a
+    key an application receives is the same kind of key as one its owner made
+    by hand. Callers check who may create a key.
 
     Raises:
         ProjectNotFoundError: The project is not an active one of the account's.
         APIKeyLimitReachedError: The account already holds the most active keys it may.
         KeyOwnerSuspendedError: The account was suspended, also while the key waited
-            for the account's lock.
+            for the account's lock; or, as :class:`AccountKeysSuspendedError`, an
+            administrator suspended the account's keys.
+        AccountKeysExpiredError: The expiry an administrator set on the account's
+            keys has passed: the key would be expired from the start.
     """
     if project_id:
         project = await op_store.get_project(user_id, project_id)
@@ -667,6 +708,7 @@ async def issue_account_key(
         key_prefix=key_prefix,
         project=project,
         created_at=created_at or datetime.now(UTC),
+        key_id=row.get("id") if isinstance(row, dict) else None,
     )
 
 
@@ -684,8 +726,9 @@ async def create_api_key(
     active keys (up to the :data:`MAX_ACTIVE_API_KEYS_PER_ACCOUNT` safety
     ceiling), all spending the same account quota: a key added to an account
     takes its quota, and only the first key is seeded with the role default.
-    The body is optional and may
-    give the key a ``name``.
+    It also takes the expiry an administrator set on the account's keys, and
+    while they are suspended, or once that expiry has passed, no key is added
+    (409). The body is optional and may give the key a ``name``.
     """
     if not op_store:
         raise HTTPException(status_code=500, detail="Database not available")
@@ -724,10 +767,13 @@ async def create_api_key(
                 "deployment if you need more."
             ),
         ) from exc
-    except KeyOwnerSuspendedError as exc:
+    except (KeyOwnerSuspendedError, AccountKeysExpiredError) as exc:
         # The session was admitted, and the account was suspended before the
-        # key was written: a delete of its organization held the key lock.
-        raise HTTPException(status_code=409, detail=KeyOwnerSuspendedError.MESSAGE) from exc
+        # key was written (a delete of its organization held the key lock), or
+        # an administrator suspended its keys, which a new key must not undo,
+        # or the expiry an administrator set on them has passed, which a new
+        # key would inherit.
+        raise HTTPException(status_code=409, detail=exc.MESSAGE) from exc
 
     logger.info(f"API key created for user: {current_user['user_id']}")
     await log_admin_action(
@@ -750,38 +796,6 @@ async def create_api_key(
         project_name=issued.project["name"],
         warning="Save this API key now. It will not be shown again.",
         created_at=issued.created_at,
-    )
-
-
-@router.get("/api-keys", response_model=APIKeyInfo)
-async def get_api_key_info(
-    current_user=Depends(get_current_user),
-    op_store=Depends(get_operational_store),
-) -> APIKeyInfo:
-    """Get current user's newest active API key information.
-
-    Kept for clients written when an account held one key; the console lists
-    every key through ``GET /user/api-keys/all``. Full keys are only returned
-    at creation/regeneration time.
-    """
-    if not op_store:
-        raise HTTPException(status_code=500, detail="Database not available")
-
-    key_row = await op_store.get_active_key_by_account(current_user["user_id"])
-
-    if not key_row:
-        raise HTTPException(status_code=404, detail="No active API key found")
-
-    return APIKeyInfo(
-        has_key=True,
-        api_key=None,
-        key_prefix=key_row["key_prefix"],
-        key_masked=mask_key_prefix(key_row["key_prefix"]),
-        created_at=key_row["created_at"],
-        last_used_at=key_row["last_used_at"],
-        status=key_row["status"],
-        project_id=key_row.get("project_id"),
-        project_name=key_row.get("project_name"),
     )
 
 
@@ -983,6 +997,15 @@ async def update_api_key(
 
     Only the fields sent change; ``null`` clears one. A blank name clears it
     too. The limits apply from the key's next request.
+
+    A key's status and expiry are the account's, set by an administrator
+    (``PATCH /admin/api-keys/{user_id}``), and do not change here. Once that
+    expiry has passed, the account's keys can still be renamed and their
+    limits changed, but the account gets no new key and none of its keys a
+    new secret: ``POST /user/api-keys`` and
+    ``POST /user/api-keys/{key_prefix}/regenerate`` answer 409 until an
+    administrator extends the expiry, or the owner has revoked every key
+    whose expiry has passed.
     """
     if not op_store:
         raise HTTPException(status_code=500, detail="Database not available")
@@ -1193,7 +1216,7 @@ async def delete_api_key(
 async def _rotate_api_key(
     request: Request,
     current_user: dict[str, Any],
-    old_key_prefix: str | None,
+    old_key_prefix: str,
     op_store: Any,
     db_logger: Any,
 ) -> APIKeyRegenerateResponse:
@@ -1201,10 +1224,11 @@ async def _rotate_api_key(
 
     It stays the same key: its name, limits, the account's quota (a rotation
     is not a reason to reset a limit an admin granted), what it has spent
-    against its budgets and its request history all carry on. An *old_key_prefix* of
-    None means the account's only active key, which the store picks under
-    the account lock; 409 when there are several. 404 when the account has
-    no such active key.
+    against its budgets and its request history all carry on. 404 when the
+    account has no such active key. 409 while an administrator has the account's
+    keys suspended, as a new secret would be a working key again, or once the
+    expiry an administrator set on them has passed, as it would be expired
+    already.
     """
     api_key = generate_api_key()
     key_prefix = api_key[:12]
@@ -1216,11 +1240,8 @@ async def _rotate_api_key(
             new_key_prefix=key_prefix,
             api_key_encrypted=encrypt_api_key(api_key),
         )
-    except AmbiguousAPIKeyError as exc:
-        raise HTTPException(
-            status_code=409,
-            detail="You have several active API keys; regenerate one by its prefix.",
-        ) from exc
+    except (AccountKeysSuspendedError, AccountKeysExpiredError) as exc:
+        raise HTTPException(status_code=409, detail=exc.MESSAGE) from exc
     if not rotated:
         raise HTTPException(status_code=404, detail="No active API key found")
     old_key_prefix = rotated["old_key_prefix"]
@@ -1244,25 +1265,6 @@ async def _rotate_api_key(
         warning="Save this API key now. It will not be shown again.",
         old_key_prefix=old_key_prefix,
     )
-
-
-@router.post("/api-keys/regenerate", response_model=APIKeyRegenerateResponse)
-async def regenerate_api_key(
-    request: Request,
-    current_user=Depends(get_current_user),
-    op_store=Depends(get_operational_store),
-    db_logger=Depends(get_db_logger),
-) -> APIKeyRegenerateResponse:
-    """Regenerate the current user's only active API key.
-
-    Kept for clients written when an account held one key. With several
-    active keys it cannot tell which one is meant and answers 409; use
-    ``POST /user/api-keys/{key_prefix}/regenerate`` instead.
-    """
-    if not op_store:
-        raise HTTPException(status_code=500, detail="Database not available")
-
-    return await _rotate_api_key(request, current_user, None, op_store, db_logger)
 
 
 @router.post("/api-keys/{key_prefix}/regenerate", response_model=APIKeyRegenerateResponse)
@@ -1437,19 +1439,115 @@ async def get_usage(
             reset_timezone="UTC",
             contact_email=_quota_contact(),
         ),
-        usage=UsageStats(
-            requests=int(period_data.get("requests") or 0),
-            prompt_tokens=int(period_data.get("prompt_tokens") or 0),
-            completion_tokens=int(period_data.get("completion_tokens") or 0),
-            cache_read_tokens=int(period_data.get("cache_read_tokens") or 0),
-            cache_write_tokens=int(period_data.get("cache_write_tokens") or 0),
-            reasoning_tokens=optional_token_count(period_data.get("reasoning_tokens")),
-            reasoning_tokens_known_requests=int(
-                period_data.get("reasoning_tokens_known_requests") or 0
-            ),
-            cost_usd=float(period_data.get("cost_usd") or 0),
-            **primary_amounts(period_data),
-        ),
+        usage=UsageStats(**_usage_stats_fields(period_data)),
+    )
+
+
+def _usage_stats_fields(figures: dict[str, Any]) -> dict[str, Any]:
+    """The fields of a :class:`UsageStats` from a window's or a day's figures.
+
+    *figures* as :meth:`LogStore.get_user_usage_detail` gives a window's, a
+    figure it lacks counted as none.
+    """
+    return {
+        "requests": int(figures.get("requests") or 0),
+        "prompt_tokens": int(figures.get("prompt_tokens") or 0),
+        "completion_tokens": int(figures.get("completion_tokens") or 0),
+        "cache_read_tokens": int(figures.get("cache_read_tokens") or 0),
+        "cache_write_tokens": int(figures.get("cache_write_tokens") or 0),
+        "reasoning_tokens": optional_token_count(figures.get("reasoning_tokens")),
+        "reasoning_tokens_known_requests": int(figures.get("reasoning_tokens_known_requests") or 0),
+        "cost_usd": float(figures.get("cost_usd") or 0),
+        **primary_amounts(figures),
+    }
+
+
+def _named_keys(
+    keys: list[dict[str, Any]], account_keys: Iterable[Mapping[str, Any]]
+) -> list[dict[str, Any]]:
+    """The breakdown's key entries, named from the account's own keys.
+
+    A key the account has keeps its prefix, its name and whether it is active;
+    the requests made without a key are one entry (``no_key``), and those of
+    keys the account no longer has, deleted or not its own, are summed into one
+    more (``other``). The internal key ids are dropped. Highest cost first,
+    then most requests.
+    """
+    known = {int(row["id"]): row for row in account_keys}
+    named: list[dict[str, Any]] = []
+    other: dict[str, Any] | None = None
+    for entry in keys:
+        key_id = entry.pop("key_id")
+        if key_id is None:
+            named.append({"source": "no_key", **entry})
+        elif (row := known.get(int(key_id))) is not None:
+            named.append(
+                {
+                    "source": "key",
+                    "key_prefix": row["key_prefix"],
+                    "name": row["name"] or None,
+                    "active": row["status"] == "active",
+                    **entry,
+                }
+            )
+        elif other is None:
+            other = {"source": "other", **entry}
+            named.append(other)
+        else:
+            for figure, value in entry.items():
+                other[figure] += value
+    named.sort(key=lambda key: (-key["cost_amount"], -key["requests"]))
+    return named
+
+
+@router.get("/usage/activity", response_model=UsageActivityResponse)
+async def get_usage_activity(
+    period: Literal["7d", "30d"] = "7d",
+    current_user=Depends(get_current_user),
+    log_store=Depends(get_log_store),
+    op_store=Depends(get_operational_store),
+) -> UsageActivityResponse:
+    """Get the user's usage day by day over the last 7 or 30 UTC days, and a breakdown.
+
+    ``days`` has every UTC day of the period, today the last, with the figures
+    ``/user/usage`` reports for a window, read from the same daily rollup: a
+    period's days add up to its totals. ``previous`` has the totals of the as
+    many days before the period, and is null when they could not be read in
+    time. ``breakdown`` says how the period's newest requests ended (OK, failed
+    with which status, or waiting for capacity), how fast they were, and which
+    models and API keys they used; it covers at most
+    :data:`serving.storage.user_activity.BREAKDOWN_WINDOW` requests (``capped``)
+    and is null when it could not be read in time. All of it is counted from
+    the requests' metadata: no prompt or response is read, and an error's text
+    only to tell a "model queued" answer from a failure. The usage is read as
+    one history read (:func:`serving.storage.pools.history_read_connection`):
+    when it cannot start in time, the answer is a 503 with ``Retry-After``.
+    """
+    if not log_store:
+        raise HTTPException(status_code=500, detail="Database not available")
+    user_id = current_user["user_id"]
+    activity = await log_store.get_user_activity(user_id, user_activity.PERIOD_DAYS[period])
+    breakdown = activity["breakdown"]
+    if breakdown is not None:
+        # Keys are named from the account's own list, as the Requests page
+        # names them; without the store they cannot be, and are left out.
+        account_keys = (
+            await op_store.list_account_keys(user_id) if op_store and breakdown["keys"] else []
+        )
+        breakdown["keys"] = _named_keys(breakdown["keys"], account_keys) if op_store else []
+    return UsageActivityResponse(
+        period=period,
+        days=[
+            UsageActivityDay(
+                bucket=datetime.combine(day["day"], datetime.min.time(), tzinfo=UTC),
+                **_usage_stats_fields(day),
+            )
+            for day in activity["days"]
+        ],
+        previous=None
+        if activity["previous"] is None
+        else UsageStats(**_usage_stats_fields(activity["previous"])),
+        breakdown=None if breakdown is None else UsageActivityBreakdown.model_validate(breakdown),
     )
 
 
@@ -1555,8 +1653,16 @@ async def change_password(
     # A signed-in owner, confirmed just above: not refused for a busy queue.
     new_password_hash = await password_utils.hash_password_async(body.new_password, shed=False)
     # Decided again where it is written: the account can have become a member
-    # of an organization since the check above.
-    if not await op_store.set_user_password(current_user["user_id"], new_password_hash):
+    # of an organization since the check above, and the password checked there
+    # can have been reset or changed since. A change made with the old password
+    # must not undo that, so it is answered as a wrong one, which it now is.
+    try:
+        written = await op_store.set_user_password(
+            current_user["user_id"], new_password_hash, replacing=user_row.get("password_hash")
+        )
+    except PasswordChangedError:
+        raise HTTPException(status_code=400, detail="Current password is incorrect.") from None
+    if not written:
         raise HTTPException(status_code=403, detail=organizations.SSO_ONLY_DETAIL)
     # Whoever else holds a session (the reason to change a password, often)
     # loses it; this one stays signed in.
@@ -1578,6 +1684,49 @@ async def change_password(
     return ChangePasswordResponse(
         message="Password changed successfully. Other devices have been signed out."
     )
+
+
+def _recent_request_items(
+    rows: Iterable[Any], prefixes: Mapping[str, str]
+) -> list[RecentRequestItem]:
+    """Build a page of ``/user/recent-requests`` items, scrubbing each row's stored error.
+
+    A page holds up to 200 rows, and each row's error up to
+    ``serving.storage.bounded_log.LOGGED_ERROR_MAX_CHARS`` of text a caller can
+    make an upstream answer with, so scrubbing a page costs CPU time the caller
+    can raise. :func:`get_recent_requests` runs this in a worker thread, off
+    the event loop that serves every other request.
+    """
+    return [
+        RecentRequestItem(
+            request_id=row["request_id"],
+            model_id=row["model_id"],
+            provider="auto" if row["is_auto"] else row["provider"],
+            timestamp=row["timestamp"],
+            status_code=row["status_code"],
+            latency_ms=row["latency_ms"],
+            ttft_ms=row["ttft_ms"],
+            stream=row["stream"],
+            prompt_tokens=row["prompt_tokens"],
+            completion_tokens=row["completion_tokens"],
+            reasoning_tokens=row["reasoning_tokens"],
+            cache_read_tokens=row["cache_read_tokens"],
+            cache_write_tokens=row["cache_write_tokens"],
+            total_tokens=row["total_tokens"],
+            cost_usd=float(row["cost_usd"]) if row["cost_usd"] is not None else None,
+            error=(
+                generic_message_for_status(row["status_code"])
+                if row["is_auto"] and row["error"] and row["status_code"] is not None
+                else user_safe_error_for_log(row["error"], row["status_code"])
+            ),
+            model_queued=is_model_queued_log_error(row["error"]),
+            routewise=None if row["is_auto"] else _shown_routewise(row["routewise"]),
+            request_type=row["request_type"],
+            key_prefix=prefixes.get(row["api_key_id"]) if row["api_key_id"] else None,
+            **primary_amounts(row),
+        )
+        for row in rows
+    ]
 
 
 @router.get("/recent-requests", response_model=RecentRequestsResponse)
@@ -1664,7 +1813,7 @@ async def get_recent_requests(
                         prompt_tokens, completion_tokens, reasoning_tokens,
                         cache_read_tokens, cache_write_tokens,
                         total_tokens, cost_usd, error,
-                        metadata->'routewise' AS routewise,
+                        {_SHOWN_ROUTEWISE_SQL} AS routewise,
                         metadata->>'request_type' AS request_type,
                         metadata->'auto'->>'requested' IS NOT NULL AS is_auto,
                         metadata->>'api_key_id' AS api_key_id
@@ -1688,36 +1837,7 @@ async def get_recent_requests(
             )
             return RecentRequestsResponse(requests=[], total=0, limit=limit, offset=offset)
 
-    requests = [
-        RecentRequestItem(
-            request_id=row["request_id"],
-            model_id=row["model_id"],
-            provider="auto" if row["is_auto"] else row["provider"],
-            timestamp=row["timestamp"],
-            status_code=row["status_code"],
-            latency_ms=row["latency_ms"],
-            ttft_ms=row["ttft_ms"],
-            stream=row["stream"],
-            prompt_tokens=row["prompt_tokens"],
-            completion_tokens=row["completion_tokens"],
-            reasoning_tokens=row["reasoning_tokens"],
-            cache_read_tokens=row["cache_read_tokens"],
-            cache_write_tokens=row["cache_write_tokens"],
-            total_tokens=row["total_tokens"],
-            cost_usd=float(row["cost_usd"]) if row["cost_usd"] is not None else None,
-            error=(
-                generic_message_for_status(row["status_code"])
-                if row["is_auto"] and row["error"] and row["status_code"] is not None
-                else user_safe_error_for_log(row["error"], row["status_code"])
-            ),
-            model_queued=is_model_queued_log_error(row["error"]),
-            routewise=None if row["is_auto"] else coerce_json_object(row["routewise"]),
-            request_type=row["request_type"],
-            key_prefix=prefixes.get(row["api_key_id"]) if row["api_key_id"] else None,
-            **primary_amounts(row),
-        )
-        for row in rows
-    ]
+    requests = await asyncio.to_thread(_recent_request_items, rows, prefixes)
 
     return RecentRequestsResponse(
         requests=requests, total=total, total_capped=total_capped, limit=limit, offset=offset

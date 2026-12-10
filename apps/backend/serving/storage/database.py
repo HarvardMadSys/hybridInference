@@ -212,6 +212,10 @@ class DatabaseLogger:
         sanitized_error = strip_null_bytes(error)
         sanitized_metadata = strip_null_bytes(metadata)
         sanitized_tools = strip_null_bytes((params or {}).get("tools"))
+        # The model a client named is its text too, kept even on a request
+        # refused for naming no model the gateway serves.
+        model_id = strip_null_bytes(model_id)
+        served_model_id = strip_null_bytes(served_model_id)
 
         if should_store_full:
             # Store full prompt and response text

@@ -29,7 +29,7 @@ Sizes, per gateway process:
   under PostgreSQL's default ``max_connections`` of 100.
 
 A user's reads of their own request history on the general pool
-(``/user/recent-requests``, ``/user/usage``) hold at most
+(``/user/recent-requests``, ``/user/usage``, ``/user/usage/activity``) hold at most
 :data:`HISTORY_READS_MAX` general-pool connections at once in a process,
 however many users ask (:func:`history_read_connection`), so the log writers,
 batch work and rollups always keep the rest of the pool. One waits at most

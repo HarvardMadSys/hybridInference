@@ -100,7 +100,7 @@ export function UserPortraitCard({
       )}
       <p className="mt-1 text-[11px] text-gray-500">{portraitStatsLine(portrait)}</p>
       {(models.length > 0 || clients.length > 0) && (
-        <p className="mt-0.5 truncate text-[11px] text-gray-400">
+        <p className="mt-0.5 truncate text-[11px] text-gray-500">
           {models.map((m) => `${m.model} (${NUMBER.format(m.requests)})`).join(', ')}
           {models.length > 0 && clients.length > 0 ? ' · ' : ''}
           {clients.map((c) => c.client).join(', ')}
@@ -130,7 +130,7 @@ export function UserPortraitCard({
         </p>
       )}
       {portrait.status === 'ok' && (
-        <p className="mt-3 text-[11px] text-gray-400" suppressHydrationWarning>
+        <p className="mt-3 text-[11px] text-gray-500" suppressHydrationWarning>
           {portrait.sampled_requests} sampled request{portrait.sampled_requests === 1 ? '' : 's'}
           {portrait.model ? ` · ${portrait.model}` : ''}
           {portrait.generated_at

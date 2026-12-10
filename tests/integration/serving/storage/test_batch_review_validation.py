@@ -328,8 +328,8 @@ def _embedding_services(
 ) -> SimpleNamespace:
     """Services as the registry leaves them; the adapter is never dispatched here.
 
-    The embedding model is registered the way ``register_from_models_yaml``
-    registers one: one adapter under the canonical id and its alias, and the
+    The embedding model is registered the way
+    ``register_from_models_document`` registers one: one adapter under the canonical id and its alias, and the
     access gate on the router under the same names. ``gate_role=None`` leaves
     the gate out, the inconsistency every embeddings surface must refuse.
     """

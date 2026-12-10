@@ -266,18 +266,21 @@ class UserConcurrencyLimiter:
 # limiter class defined above.
 
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from fastapi import Depends, HTTPException, Request
 from starlette.requests import ClientDisconnect
 
 from serving import quota
+from serving.auto_mode import auto_mode_for
 from serving.batch.interactive_load import INTERACTIVE_LOAD, InteractiveLoadTracker
 from serving.pricing import effective_pricing
 from serving.shared_spend.ledger import AccountErased
 from serving.spend_ledger import Reservation, spend_check_of
 from serving.surfaces.context import InteractiveAdmission
 from serving.utils import context as req_ctx
+from serving.utils.tokens import output_allowance, token_limit
 
 from .auth import _quota_exceeded, verify_api_key
 from .deps import (
@@ -286,9 +289,36 @@ from .deps import (
     get_router,
     get_user_concurrency_limiter,
 )
+from .request_body import decode_json_body
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Iterator
+    from collections.abc import AsyncGenerator, Iterable, Iterator, Mapping
+
+_Endpoint = TypeVar("_Endpoint", bound=Callable[..., Any])
+
+#: The one body field each API forwards upstream as a request's output limit,
+#: by the names its batch target shares; None for embeddings, which write no
+#: output. An API ignores every other output-limit field a body carries, so
+#: the estimate of what a request may cost does too: trusted, a field set to
+#: 1 would shrink the request's reservation to the flat minimum while it ran
+#: with the limit it forwards, or with none.
+OUTPUT_LIMIT_FIELDS: Mapping[str, str | None] = MappingProxyType(
+    {
+        # The chat request (``ChatCompletionRequest``) reads ``max_tokens``
+        # and drops ``max_completion_tokens`` and ``max_output_tokens``; the
+        # legacy completions and the playground's chat are served as it.
+        "chat": "max_tokens",
+        # Required; forwarded as it is, or translated to the chat ``max_tokens``.
+        "messages": "max_tokens",
+        # Translated to the chat ``max_tokens``
+        # (``responses_request_to_chat_params``); a ``max_tokens`` of its own
+        # is dropped.
+        "responses": "max_output_tokens",
+        "embeddings": None,
+    }
+)
+#: The attribute a route's endpoint names the API it serves with (:func:`estimated_as`).
+ESTIMATE_SURFACE_ATTRIBUTE = "estimate_surface"
 
 
 async def _admit_spend(
@@ -308,9 +338,12 @@ async def _admit_spend(
     is what keeps concurrent requests from all fitting into the same remaining
     budget. Raises the same 429 the gate does when the request no longer fits.
     What is reserved is the request's own estimate (:func:`_reserved_cost`),
-    up to what the caller's limits have left. ``None`` for a caller with no
-    check (auth disabled, or a gate that a test replaced): nothing to reserve
-    against.
+    up to what the caller's limits have left: the output it allows read from
+    the field its route's API forwards (:func:`estimated_as`), and for an auto
+    model at the dearest model its tier may serve the caller
+    (:func:`_auto_candidates`), since which of them serves is decided only
+    after admission. ``None`` for a caller with no check (auth disabled, or a
+    gate that a test replaced): nothing to reserve against.
 
     In the shared accounting mode the reservation is made in the database
     (:meth:`~serving.spend_ledger.SpendCheck.reserve`) and published in the
@@ -324,9 +357,16 @@ async def _admit_spend(
     check = spend_check_of(user)
     if check is None:
         return None
+    candidates = await _auto_candidates(request, user, model, router)
     try:
         reservation, refusal = await check.reserve(
-            _reserved_cost(request, model, router=router, embedding_adapters=embedding_adapters),
+            _reserved_cost(
+                request,
+                model,
+                router=router,
+                embedding_adapters=embedding_adapters,
+                candidates=candidates,
+            ),
             operation=operation,
         )
     except AccountErased:
@@ -341,8 +381,73 @@ async def _admit_spend(
             user_id=check.user_id,
             role=user.get("role") or "free",
             refusal=refusal,
+            context=user,
         )
     return reservation
+
+
+async def _auto_candidates(
+    request: Request, user: dict[str, Any], model: str | None, router: Any
+) -> list[str] | None:
+    """The models an auto model's tier may serve this caller; None for any other model.
+
+    The route chooses among them only after admission, so the request is
+    reserved at whichever of them may cost the most. They are the tier's
+    models the caller may use (:meth:`~serving.auto_mode.AutoMode.reachable`),
+    whether or not an endpoint of theirs is admitted now, and every model the
+    tier lists when that cannot be read. None while auto mode is off, when
+    the route answers the name as an unknown model. Never raises.
+    """
+    try:
+        services = getattr(request.app.state, "services", None)
+        auto_mode = await auto_mode_for(model, services)
+        if auto_mode is None or router is None:
+            return None
+        try:
+            reachable = await auto_mode.reachable(
+                model, router, user, getattr(services, "model_visibility_resolver", None)
+            )
+        except Exception:
+            logger.debug("user_concurrency: auto candidates unread", exc_info=True)
+            profile = auto_mode.config.resolve(model)
+            return [candidate.model_id for candidate in profile.candidates] if profile else []
+        return list(reachable)
+    except Exception:
+        logger.debug("user_concurrency: auto candidates skipped", exc_info=True)
+        return None
+
+
+def estimated_as(surface: str) -> Callable[[_Endpoint], _Endpoint]:
+    """Declare the API a route serves, so that its admission reads the body as that API does.
+
+    Admission (:func:`enforce_user_concurrency`, and the playground's) runs
+    before the route and estimates from the body what the request may cost.
+    Which output limit the request runs with depends on the API that reads
+    it, not on the body: the estimate reads the one field *surface* forwards
+    (:data:`OUTPUT_LIMIT_FIELDS`) and no other, and the model's output limit
+    when that field is absent. A route that declares nothing is estimated
+    trusting no field, at the output limit. Every route admitted this way
+    declares its API.
+
+    Raises:
+        ValueError: *surface* is not an API of :data:`OUTPUT_LIMIT_FIELDS`.
+    """
+    if surface not in OUTPUT_LIMIT_FIELDS:
+        raise ValueError(f"unknown API {surface!r}; one of {sorted(OUTPUT_LIMIT_FIELDS)}")
+
+    def declare(endpoint: _Endpoint) -> _Endpoint:
+        setattr(endpoint, ESTIMATE_SURFACE_ATTRIBUTE, surface)
+        return endpoint
+
+    return declare
+
+
+def _estimate_surface(request: Any) -> str | None:
+    """The API the request's route serves (:func:`estimated_as`); None for one that names none."""
+    scope = getattr(request, "scope", None)
+    route = scope.get("route") if isinstance(scope, dict) else None
+    surface = getattr(getattr(route, "endpoint", None), ESTIMATE_SURFACE_ATTRIBUTE, None)
+    return surface if isinstance(surface, str) and surface in OUTPUT_LIMIT_FIELDS else None
 
 
 def _reserved_cost(
@@ -351,46 +456,87 @@ def _reserved_cost(
     *,
     router: Any,
     embedding_adapters: dict[str, Any] | None,
+    candidates: Iterable[str] | None = None,
 ) -> float:
     """What a request may cost, reserved against its caller's limits while it runs.
 
-    In the ledger currency, as the spend ledger counts: the prices are
-    :func:`~serving.pricing.effective_pricing`'s, and the flat minimum is
-    :func:`serving.quota.estimated_request_cost`.
+    :func:`request_cost_estimate` of the body the request sent and the JSON
+    read from it, read as the API its route serves reads it
+    (:func:`estimated_as`), for the model it names -- or, for an auto model,
+    for *candidates*: the models its tier may serve the caller
+    (:func:`_auto_candidates`). The flat minimum when the body was not read.
+    """
+    return request_cost_estimate(
+        getattr(request, "_body", None),
+        getattr(request, "_json", None),
+        [model] if candidates is None else candidates,
+        surface=_estimate_surface(request),
+        router=router,
+        embedding_adapters=embedding_adapters,
+    )
 
-    :func:`serving.quota.estimate_request_cost` of the prompt -- the body's
-    size, a token for every four bytes, at most the model's context window --
-    and of the output the request allows: its ``max_tokens`` (or
-    ``max_completion_tokens``, or the Responses ``max_output_tokens``), at most
-    the model's output limit, and that limit when it names none. Each at the
-    dearest of the model's routes, since any of them may serve it. The flat
-    minimum when the body was not read or the model or its prices are unknown
-    (an auto model's among them). Never raises: an estimate must not cost a
-    request its admission.
+
+def request_cost_estimate(
+    body: Any,
+    payload: Any,
+    models: Iterable[str | None],
+    *,
+    surface: str | None,
+    router: Any,
+    embedding_adapters: dict[str, Any] | None,
+) -> float:
+    """What a request may cost: what its admission reserves while it runs.
+
+    An interactive request (:func:`_reserved_cost`) and a batch item (the
+    body its attempt sends, :class:`~serving.batch.scheduler.BatchScheduler`)
+    are estimated alike. In the ledger currency, as the spend ledger counts:
+    the prices are :func:`~serving.pricing.effective_pricing`'s, and the flat
+    minimum is :func:`serving.quota.estimated_request_cost`.
+
+    :func:`serving.quota.estimate_request_cost` of the prompt -- *body*, the
+    bytes the request sends, a token for every four, at most the context
+    window -- and of the output *payload*, the JSON they hold, allows. That
+    is the one field the request's API, *surface*, forwards as its output
+    limit (:data:`OUTPUT_LIMIT_FIELDS`: ``max_tokens`` for Chat Completions
+    and Messages, ``max_output_tokens`` for Responses), at most the output
+    limit, and that limit when the field is absent: the request then runs
+    with no limit of its own. Any other output-limit field the body carries
+    is ignored, as its API ignores it, and with *surface* None (an API not
+    known) every one is. An embedding has no output: its input is all it
+    costs. Each at the dearest of the routes of *models*
+    (:func:`_route_configs`), since any of them may serve it: the model the
+    request names, or every model an auto model's tier may serve the
+    caller. The flat minimum when there is no
+    body or no model of *models* is known and priced. Never raises: an
+    estimate must not cost a request its admission.
     """
     try:
-        body = getattr(request, "_body", None)
-        if not isinstance(model, str) or not isinstance(body, bytes) or router is None:
+        if not isinstance(body, bytes) or router is None:
             return quota.estimated_request_cost()
-        resolved = resolve_anthropic_alias(model)
-        route = router.routes.get(resolved)
-        if route is not None:
-            configs = [adapter.config for adapter, _weight in route.adapters]
-        else:
-            embedding = (embedding_adapters or {}).get(resolved)
-            configs = [embedding.config] if embedding is not None else []
+        configs = [
+            config
+            for model in models
+            for config in _route_configs(
+                model, router=router, embedding_adapters=embedding_adapters
+            )
+        ]
         prices = [price for price in map(_prices, configs) if price is not None]
         if not prices:
             return quota.estimated_request_cost()
-        context_limit = max(_count(getattr(config, "context_length", 0)) for config in configs)
-        output_limit = max(_count(getattr(config, "max_output_length", 0)) for config in configs)
+        context_limit = max(token_limit(getattr(config, "context_length", 0)) for config in configs)
+        output_limit = max(
+            token_limit(getattr(config, "max_output_length", 0)) for config in configs
+        )
         prompt_tokens = len(body) // 4
         if context_limit:
             prompt_tokens = min(prompt_tokens, context_limit)
-        if all(getattr(config, "model_type", "chat") == "embedding" for config in configs):
+        if surface == "embeddings" or all(
+            getattr(config, "model_type", "chat") == "embedding" for config in configs
+        ):
             output_tokens = 0
         else:
-            output_tokens = _output_allowance(getattr(request, "_json", None), output_limit)
+            field = OUTPUT_LIMIT_FIELDS.get(surface) if surface is not None else None
+            output_tokens = output_allowance(payload, output_limit, field)
         return quota.estimate_request_cost(
             prompt_tokens=prompt_tokens,
             output_tokens=output_tokens,
@@ -402,6 +548,37 @@ def _reserved_cost(
         return quota.estimated_request_cost()
 
 
+def _route_configs(
+    model: str | None, *, router: Any, embedding_adapters: dict[str, Any] | None
+) -> list[Any]:
+    """The configs of the routes that may serve *model*: its chat routes', else its embedding's.
+
+    Chat Completions and Responses look a model up by the name the request
+    gives, an auto tier's candidates included; Messages by the registry id
+    the Anthropic alias map rewrites it to
+    (:func:`~serving.adapters.anthropic_aliases.resolve_anthropic_alias`). A
+    model registered under an id the map also rewrites (``claude-opus-4-6``)
+    is served by its own route on the first and by its alias's on the second,
+    so the routes of both names count: looked up only as its alias, it found
+    no route and was reserved at the flat minimum, or at another model's
+    prices.
+    """
+    if not isinstance(model, str):
+        return []
+    names = dict.fromkeys((model, resolve_anthropic_alias(model)))
+    configs = [
+        adapter.config
+        for route in (router.routes.get(name) for name in names)
+        if route is not None
+        for adapter, _weight in route.adapters
+    ]
+    if configs:
+        return configs
+    embeddings = embedding_adapters or {}
+    embedding = next((embeddings[name] for name in names if name in embeddings), None)
+    return [embedding.config] if embedding is not None else []
+
+
 def _prices(config: Any) -> tuple[float, float] | None:
     """A route's ``(prompt, completion)`` prices, USD per million tokens; None if unpriced."""
     try:
@@ -411,21 +588,6 @@ def _prices(config: Any) -> tuple[float, float] | None:
         return float(pricing.get("prompt") or 0), float(pricing.get("completion") or 0)
     except Exception:
         return None
-
-
-def _count(value: Any) -> int:
-    """A configured token limit as a non-negative int (0: none)."""
-    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
-
-
-def _output_allowance(payload: Any, output_limit: int) -> int:
-    """The output tokens a request allows: what it asks for, within *output_limit*."""
-    if isinstance(payload, dict):
-        for field in ("max_completion_tokens", "max_tokens", "max_output_tokens"):
-            asked = _count(payload.get(field))
-            if asked:
-                return min(asked, output_limit) if output_limit else asked
-    return output_limit
 
 
 @contextmanager
@@ -550,12 +712,18 @@ async def _request_model(
     A body that never arrives ends the request here with the 400 the route
     would answer, instead of admitting it: the client went away, or the request
     body limit refused the body (it answers 413 itself and reports a
-    disconnect), and either way there is nothing to hold a slot for.
+    disconnect), and either way there is nothing to hold a slot for. A body
+    with more JSON values than a request needs is refused with 413 before it is
+    decoded (:func:`~serving.servers.request_body.decode_json_body`), and one
+    that is not valid JSON is admitted for the route to answer: its decode is
+    not repeated there.
     """
     if router is None or request.method != "POST":
         return None, None
     try:
-        body = await request.json()
+        body = await decode_json_body(request)
+    except HTTPException:
+        raise
     except ClientDisconnect:
         raise HTTPException(status_code=400, detail="There was an error parsing the body") from None
     except Exception:

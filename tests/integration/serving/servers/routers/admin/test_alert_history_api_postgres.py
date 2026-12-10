@@ -766,6 +766,59 @@ async def test_deep_or_malformed_bodies_are_a_neutral_422(api, caplog):
     assert await stored(pool) == 0
 
 
+@pytest.mark.parametrize("field", ["message", "model_id", "endpoint_id"])
+async def test_a_lone_surrogate_is_a_422_naming_only_its_event(api, field):
+    """Half of a surrogate pair, escaped without the other half, is refused per event.
+
+    ``model_id`` and ``endpoint_id`` take any printable text, so the event
+    reached its digest, which could not encode it: a 500. A source drops the
+    events a 422 names and resends the rest. A pair, the way JSON writes an
+    emoji, is one character and is stored as that character.
+    """
+    client, _rt, pool = api
+    message = {
+        "title": "Model unavailable",
+        "format": "plain",
+        "format_version": "1",
+        "redacted": False,
+        "truncated": False,
+    }
+
+    def batch(text):
+        value = {**message, "body": f"probe {text}"} if field == "message" else f"label-{text}"
+        return [trigger("u:0"), trigger("u:1", **{field: value}), trigger("u:2")]
+
+    async def send(events):
+        # json.dumps writes each half of a pair, and a lone half, as a \u escape.
+        return await client.post(
+            "/internal/alert-history/events",
+            headers={**bearer(WRITER), "content-type": "application/json"},
+            content=json.dumps({"schema_version": 1, "events": events}).encode(),
+        )
+
+    refused = await send(batch("\ud83d"))
+    assert refused.status_code == 422, refused.text
+    assert refused.json()["error"]["type"] == "invalid_request"
+    named = "events.1.message.body" if field == "message" else f"events.1.{field}"
+    assert refused.json()["error"]["details"] == [
+        {"index": 1, "field": named, "code": "string_unicode"}
+    ]
+    assert await stored(pool) == 0
+
+    rest = await send([event for index, event in enumerate(batch("")) if index != 1])
+    assert rest.status_code == 200, rest.text
+    paired = await send(batch("\U0001f600")[1:2])
+    assert paired.status_code == 200, paired.text
+    assert await stored(pool) == 3
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT model_id, endpoint_id, message::text AS message FROM alert_history_events "
+            "WHERE deployment_id LIKE 'ahtest-%' AND origin_record_id = 'u:1'"
+        )
+    kept = json.loads(row["message"])["body"] if field == "message" else row[field]
+    assert kept.endswith("\U0001f600")
+
+
 async def test_a_slow_body_gets_its_own_bounded_budget(api, monkeypatch):
     client, rt, _pool = api
 

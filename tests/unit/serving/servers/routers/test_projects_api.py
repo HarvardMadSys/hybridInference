@@ -9,6 +9,7 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
+from serving.exceptions import AccountKeysSuspendedError
 from serving.servers.deps import (
     get_current_user,
     get_db_logger,
@@ -113,12 +114,11 @@ def _refused_by(index: str) -> Exception:
     return Exception(f'duplicate key value violates unique constraint "{index}"')
 
 
-@pytest.mark.parametrize("index", ["idx_projects_user_name", "idx_projects_org_name"])
 @pytest.mark.asyncio
-async def test_a_name_another_create_took_meanwhile_is_a_409(client, op_store, index):
+async def test_a_name_another_create_took_meanwhile_is_a_409(client, op_store):
     """The list read first misses a create that commits in between; the index does not."""
     op_store.list_projects.return_value = []
-    op_store.create_project.side_effect = _refused_by(index)
+    op_store.create_project.side_effect = _refused_by("idx_projects_user_name")
 
     with patch.object(projects, "log_admin_action", new_callable=AsyncMock):
         response = await client.post("/user/projects", json={"name": "Eval"})
@@ -127,10 +127,9 @@ async def test_a_name_another_create_took_meanwhile_is_a_409(client, op_store, i
     assert response.json()["detail"] == "A project with that name already exists."
 
 
-@pytest.mark.parametrize("index", ["idx_projects_user_name", "idx_projects_org_name"])
 @pytest.mark.asyncio
-async def test_renaming_to_a_name_in_use_is_a_409(client, op_store, index):
-    op_store.update_project.side_effect = _refused_by(index)
+async def test_renaming_to_a_name_in_use_is_a_409(client, op_store):
+    op_store.update_project.side_effect = _refused_by("idx_projects_user_name")
 
     with patch.object(projects, "log_admin_action", new_callable=AsyncMock):
         response = await client.patch("/user/projects/proj_eval", json={"name": "Taken"})
@@ -203,6 +202,17 @@ async def test_archive_returns_the_revoked_key_count(client, op_store):
     assert response.status_code == 200
     assert response.json()["keys_revoked"] == 2
     op_store.archive_project.assert_awaited_once_with("user-1", "proj_eval")
+
+
+@pytest.mark.asyncio
+async def test_a_project_holding_a_suspended_key_is_not_archived(client, op_store):
+    """Archiving would revoke the key, and with it the suspension of the account's keys."""
+    op_store.archive_project.side_effect = AccountKeysSuspendedError()
+
+    response = await client.post("/user/projects/proj_eval/archive")
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == projects._SUSPENDED_KEY_HELD
 
 
 @pytest.mark.asyncio

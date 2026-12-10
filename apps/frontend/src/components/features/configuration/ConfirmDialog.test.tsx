@@ -41,4 +41,23 @@ describe('ConfirmDialog', () => {
     expect(onConfirm).not.toHaveBeenCalled();
     expect(onCancel).toHaveBeenCalledOnce();
   });
+
+  it.each([
+    ['inside the console', true],
+    ['on a page outside it', false],
+  ])('takes the console theme only when opened %s', (_where, inConsole) => {
+    const page = (open: boolean) => (
+      <div className={inConsole ? 'console-theme' : undefined}>
+        {open ? (
+          <ConfirmDialog title="Confirm?" confirmLabel="OK" onConfirm={vi.fn()} onCancel={vi.fn()}>
+            <p>Body</p>
+          </ConfirmDialog>
+        ) : null}
+      </div>
+    );
+    const { rerender } = render(page(false));
+    rerender(page(true));
+    const themed = screen.getByRole('dialog').closest('.console-theme');
+    expect(themed !== null).toBe(inConsole);
+  });
 });

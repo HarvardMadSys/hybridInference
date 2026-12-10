@@ -585,11 +585,25 @@ async def _replay(new_rule, old_rule, records, clock: _Clock, rng, new_calls, ol
 
 
 @pytest.mark.parametrize("seed", range(8))
-async def test_failed_request_rate_matches_the_rescan_it_replaced(seed, monkeypatch):
+@pytest.mark.parametrize(
+    ("rule", "legacy", "thresholds"),
+    [
+        pytest.param(
+            FailedRequestRateRule,
+            _LegacyFailedRequestRate,
+            [5.0, 20.0, 33.3],
+            id="failed-request-rate",
+        ),
+        pytest.param(FivexxRateRule, _LegacyFivexxRate, [5.0, 20.0, 25.0], id="fivexx-rate"),
+    ],
+)
+async def test_a_rate_rule_matches_the_rescan_it_replaced(
+    seed, rule, legacy, thresholds, monkeypatch
+):
     rng = random.Random(seed)
     cfg = RateRule(
         window_sec=60,
-        threshold_pct=rng.choice([5.0, 20.0, 33.3]),
+        threshold_pct=rng.choice(thresholds),
         min_samples=rng.choice([1, 10, 40]),
         cooldown_sec=0,
     )
@@ -599,35 +613,8 @@ async def test_failed_request_rate_matches_the_rescan_it_replaced(seed, monkeypa
     clock = _Clock(monkeypatch, cfg.window_sec)
     records = [_random_request(rng, i) for i in range(1500)]
     await _replay(
-        FailedRequestRateRule(cfg),
-        _LegacyFailedRequestRate(cfg, _recorder(old_calls)),
-        records,
-        clock,
-        rng,
-        new_calls,
-        old_calls,
-    )
-    assert any(call["breached"] for call in new_calls)
-    assert any(not call["breached"] for call in new_calls)
-
-
-@pytest.mark.parametrize("seed", range(8))
-async def test_fivexx_rate_matches_the_rescan_it_replaced(seed, monkeypatch):
-    rng = random.Random(seed)
-    cfg = RateRule(
-        window_sec=60,
-        threshold_pct=rng.choice([5.0, 20.0, 25.0]),
-        min_samples=rng.choice([1, 10, 40]),
-        cooldown_sec=0,
-    )
-    new_calls: list[dict[str, Any]] = []
-    old_calls: list[dict[str, Any]] = []
-    monkeypatch.setattr(alert_rules, "alert_on_transition", _recorder(new_calls))
-    clock = _Clock(monkeypatch, cfg.window_sec)
-    records = [_random_request(rng, i) for i in range(1500)]
-    await _replay(
-        FivexxRateRule(cfg),
-        _LegacyFivexxRate(cfg, _recorder(old_calls)),
+        rule(cfg),
+        legacy(cfg, _recorder(old_calls)),
         records,
         clock,
         rng,

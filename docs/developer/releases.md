@@ -29,8 +29,10 @@ no published image; build it from source. Images published earlier carry
 `apps/frontend/package.json` identifies no build.
 
 Each release run builds both images from source, even when its commit's tag
-already exists, and signs the build provenance of what it publishes. A tag, or
-the `org.opencontainers.image.revision` label inside an image, says only what
+already exists, and signs the build provenance of what it publishes. It uses no
+build cache: a run on `main` can read cache entries that runs on `dev` wrote, so
+no layer of a release image may come from a cache. A tag, or the
+`org.opencontainers.image.revision` label inside an image, says only what
 whoever pushed it wrote. Before you pin a digest, check that this repository's
 CI built it from `main`:
 
@@ -42,7 +44,12 @@ gh attestation verify oci://ghcr.io/harvardmadsys/hybridinference-backend@sha256
   --deny-self-hosted-runners
 ```
 
-Images published before signing began have no signature to check.
+Images published before signing began have no signature to check. Release runs
+used the build cache until their commit's `.github/workflows/ci.yml` set
+`no-cache: true` on the image builds, and a re-run of such a run still does: a
+re-run uses the workflow of its run's commit. An image built with the cache
+passes the check above all the same, but a layer in it may have come from a run
+on `dev`; prefer a release built without it.
 
 Report problems against the latest release when you can. Fixes land on `dev` and
 reach a later release; there is no LTS branch, backport window or response-time

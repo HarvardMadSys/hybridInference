@@ -80,7 +80,7 @@ function visibilityItem(
     baseline_required_role: role,
     override_required_role: null,
     effective_required_role: role,
-    ...(reservedFor ? { reserved_for: reservedFor } : {}),
+    reserved_for: reservedFor ?? [],
   };
 }
 
@@ -186,6 +186,75 @@ describe('buildPayload', () => {
       kind: 'engine',
       target: { mode: 'router', model: 'qwen3-admin', route_id: null },
     });
+  });
+
+  it("adds a prompt variant's text as typed, and a text of only whitespace adds nothing", () => {
+    const { payload, problems } = build(
+      newDraft({
+        kind: 'prompt',
+        systemText: '  \n ',
+        userText: 'Be concise.\n',
+        userAt: 'start',
+      }),
+    );
+
+    expect(problems).toEqual({});
+    expect(payload.variant).toEqual({
+      kind: 'prompt',
+      target: { mode: 'route', model: SOURCE_MODEL, route_id: CANDIDATE_ROUTE },
+      system: null,
+      user: { at: 'start', text: 'Be concise.\n' },
+    });
+    // An engine variant sends no edits, whatever the hidden fields hold.
+    expect(build(newDraft({ userText: 'Be concise.' })).payload.variant).toEqual({
+      kind: 'engine',
+      target: { mode: 'route', model: SOURCE_MODEL, route_id: CANDIDATE_ROUTE },
+    });
+  });
+
+  it('asks a prompt variant for some text, at most 2,000 characters a part', () => {
+    expect(build(newDraft({ kind: 'prompt' })).problems).toEqual({
+      userText: 'Add text to the system prompt, the user message or both.',
+    });
+    const long = build(newDraft({ kind: 'prompt', systemText: 'x'.repeat(2001), userText: 'y' }));
+    expect(long.problems).toEqual({ systemText: 'At most 2,000 characters.' });
+    // Counted as the gateway counts them: an emoji is one character, not two.
+    expect(build(newDraft({ kind: 'prompt', userText: '🙂'.repeat(2000) })).problems).toEqual({});
+    expect(build(newDraft({ kind: 'prompt', userText: '🙂'.repeat(2001) })).problems).toEqual({
+      userText: 'At most 2,000 characters.',
+    });
+  });
+
+  it("lets a prompt variant take a weighted pick among the source's own routes", () => {
+    const own = build(newDraft({ kind: 'prompt', targetRouteId: '', userText: 'Be concise.' }));
+
+    expect(own.problems).toEqual({});
+    expect(own.payload.variant.target).toEqual({
+      mode: 'route',
+      model: SOURCE_MODEL,
+      route_id: null,
+    });
+  });
+
+  it('loads a stored prompt variant and saves it back unchanged', () => {
+    const stored = makeExperiment({
+      variant: {
+        kind: 'prompt',
+        target: { mode: 'route', model: SOURCE_MODEL, route_id: CANDIDATE_ROUTE },
+        system: { at: 'start', text: 'Answer formally.' },
+        user: null,
+      },
+    });
+    const draft = draftFrom(stored, EXPERIMENT_LIMITS, false);
+
+    expect([draft.kind, draft.systemText, draft.systemAt, draft.userText]).toEqual([
+      'prompt',
+      'Answer formally.',
+      'start',
+      '',
+    ]);
+    const { payload } = build(draft, { creating: false, expectedVersion: stored.version });
+    expect(payload.variant).toEqual(stored.variant);
   });
 
   it("asks for at least one API, and saves those checked in the console's order", () => {
@@ -338,7 +407,7 @@ describe('ExperimentEditor', () => {
     vi.clearAllMocks();
     vi.mocked(listExperiments).mockResolvedValue(makeExperimentList());
     vi.mocked(listProviderRoutes).mockResolvedValue({ provider_options: [], routes: ROUTES });
-    vi.mocked(listModelVisibility).mockResolvedValue({ models: VISIBILITY });
+    vi.mocked(listModelVisibility).mockResolvedValue({ models: VISIBILITY, applications: [] });
   });
 
   afterEach(() => {
@@ -415,7 +484,7 @@ describe('ExperimentEditor', () => {
     ]);
   });
 
-  it('offers the engine kind, and says what an engine variant changes', async () => {
+  it('offers the engine and prompt kinds, and says what each changes', async () => {
     const editor = await openNew();
 
     expect(within(editor).getByRole('combobox', { name: 'Kind' })).toHaveTextContent(
@@ -424,8 +493,51 @@ describe('ExperimentEditor', () => {
     expect(
       within(editor).getByText(/An engine variant sends the shadow upstream elsewhere/),
     ).toBeInTheDocument();
+    expect(within(editor).queryByLabelText('Add to the last user message')).toBeNull();
     openOptions(within(editor).getByRole('combobox', { name: 'Kind' }));
-    expect(optionLabels()).toEqual(['Engine: another route, model or router']);
+    expect(optionLabels()).toEqual([
+      'Engine: another route, model or router',
+      "Prompt: add text to the shadow's prompt",
+    ]);
+
+    chooseOption('Kind', "Prompt: add text to the shadow's prompt", editor);
+
+    expect(
+      within(editor).getByText(/A prompt variant adds text to the shadow's prompt/),
+    ).toBeInTheDocument();
+    expect(within(editor).getByLabelText('Add to the system prompt')).toBeInTheDocument();
+    expect(within(editor).getByLabelText('Add to the last user message')).toBeInTheDocument();
+  });
+
+  it("creates a prompt experiment, and offers it the source's own routes by weight", async () => {
+    vi.mocked(saveExperiment).mockResolvedValue(makeExperiment({ experiment_id: 'concise' }));
+    const editor = await openNew();
+    fillNew(editor, 'concise');
+    chooseOption('Kind', "Prompt: add text to the shadow's prompt", editor);
+
+    fireEvent.click(within(editor).getByRole('button', { name: 'Save stopped' }));
+    expect(
+      within(editor).getByText('Add text to the system prompt, the user message or both.'),
+    ).toBeInTheDocument();
+    expect(saveExperiment).not.toHaveBeenCalled();
+
+    chooseOption('Target route', 'Weighted pick among its live routes', editor);
+    expect(
+      within(editor).getByText(/A weighted pick among glm-4.7's live routes/),
+    ).toBeInTheDocument();
+    fireEvent.change(within(editor).getByLabelText('Add to the last user message'), {
+      target: { value: 'Be concise.' },
+    });
+    chooseOption('Where in the system prompt', 'At the start', editor);
+    fireEvent.click(within(editor).getByRole('button', { name: 'Save stopped' }));
+
+    await waitFor(() => expect(saveExperiment).toHaveBeenCalledTimes(1));
+    expect(savedPayloads()[0].variant).toEqual({
+      kind: 'prompt',
+      target: { mode: 'route', model: SOURCE_MODEL, route_id: null },
+      system: null,
+      user: { at: 'end', text: 'Be concise.' },
+    });
   });
 
   it('warns when a router target is a model users may use', async () => {

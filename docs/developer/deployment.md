@@ -67,6 +67,15 @@ Which paths the console serves and which it forwards is set by
 `deploy/public-paths.json` and `next.config.js`, not by the proxy; see
 [The public path table](public-path-table.md).
 
+A page on an origin in `CORS_ALLOWED_ORIGINS` can call the API with the
+signed-in user's cookies and read the answers, so list only origins you
+control, each one in full, such as `https://console.example.com`. The gateway
+refuses `*` and `null`, either of which would let any site do that. Earlier
+releases accepted them: a stored one is now ignored with a warning, and the
+list from the environment or the default applies in its place; one in the
+environment stops the gateway from starting until you correct the variable or
+store a list of origins.
+
 #### What your proxy still has to do
 
 Nothing inside the stack provides these. Without a proxy (a tunnel daemon
@@ -78,9 +87,107 @@ warns you:
 | Next.js Server Action guard | Refuse requests carrying a `Next-Action` header (`if ($http_next_action) { return 403; }`), so nobody outside the console can invoke its server actions |
 | Request body cap on `/v1/` | Bound request bodies (commonly `client_max_body_size 50m`). The gateway itself refuses bodies over `REQUEST_MAX_BODY_MB` (32 MiB) |
 | `X-Forwarded-For` rewriting | Overwrite a client-supplied chain, so only hops the proxy added reach the gateway |
+| `Strict-Transport-Security` | Send `Strict-Transport-Security: max-age=31536000; includeSubDomains` with every HTTPS answer, so browsers stop making the plain-HTTP requests that anyone on the network path could answer with cookies for the site; see [Cookies another host can set](#cookies-another-host-can-set) |
 
 The gateway reads forwarded headers only from proxies you authorize, but never
 rewrites them; see [Trusted proxies and client IPs](trusted-proxies-and-client-ips.md).
+
+### Cookies another host can set
+
+A browser sends the console every cookie set for the console's host and for
+each domain above it. Any other host of the same site, such as a staging
+deployment or a documentation host, can set a cookie for the whole site, and so
+can anyone who answers one of the browser's plain-HTTP requests. The browser
+then sends that cookie beside the console's own, or alone when it holds none of
+its own.
+
+The gateway names the session cookie after `REFRESH_TOKEN_COOKIE_NAME`
+(`refresh_token` unless you set it) with the strongest prefix the cookie
+settings allow:
+
+| Settings | Session cookie | Who else can set it |
+|---|---|---|
+| `COOKIE_SECURE` on, `COOKIE_DOMAIN` empty (the default) | `__Host-refresh_token` | Nobody: a browser accepts a `__Host-` cookie only from its own host, over HTTPS, on `/` and without a `Domain` |
+| `COOKIE_SECURE` on, `COOKIE_DOMAIN` set | `__Secure-refresh_token`, for that domain | Every host of the site, over HTTPS |
+| `COOKIE_SECURE` off | `refresh_token` | Every host of the site, and anyone who answers a plain-HTTP request |
+
+Compose passes the setting to the console too, which keeps the cookie, under
+each of these names, from the apps it relays. A prefix written in the setting
+asks for at least its protection: the gateway refuses to start with a `__Host-`
+name unless `COOKIE_SECURE` is on and `COOKIE_DOMAIN` is empty, and with a
+`__Secure-` name unless `COOKIE_SECURE` is on.
+
+**Upgrading signs every browser out once where the name changes**, as it does
+for the default `refresh_token` behind HTTPS: earlier releases named the cookie
+exactly as the setting did. The gateway never reads the cookie under its old
+name, which another host can set; the browser's next sign-in, or signing out,
+expires it. A setting written with `__Secure-` also renames the device cookie,
+from `__Secure-<name>_device` to `<name>_device`, so its browsers sign in once
+without the device entries they held.
+
+Changing `COOKIE_SECURE` or `COOKIE_DOMAIN` later, in
+**Admin → Settings → Sign-in & security**, also signs every browser out once.
+Either the cookie's name changes, as the table shows, or the cookie is set for
+the new domain beside the copy the browser already holds, and the gateway reads
+neither the old name nor a cookie sent twice.
+
+Where the name is not `__Host-`, the gateway never chooses between two copies of
+the session cookie. A request that carries it more than once is answered with a
+401 whose `error.type` is `session_cookie_repeated`, and every copy that reached
+the request is expired, so the browser signs in again from a clean slate; a
+sign-in from such a browser starts a browser session of its own. That still
+lets another host:
+
+- sign any browser out, by setting a second copy;
+- sign a browser that holds no session cookie in to an account of the other
+  host's choice, by setting the only copy: a browser that never signed in, one
+  that signed out, or one just answered with that 401. The console then shows
+  that account, and what the user does there, an API key created or a request
+  sent, happens in it.
+
+Nor can the gateway expire a copy set `Partitioned`, or one set without a name
+whose value starts with the cookie's name and `=`: a browser replaces neither
+with the cookie the gateway sets. Current browsers let no other host set either
+under a `__Host-` name.
+
+The device cookie (see [The first admin account](#the-first-admin-account))
+lives on `/auth`, a path `__Host-` forbids, so its name has no prefix and
+another host can set it as well. Its entries are signed: a copy cannot make a
+browser recognized, but its entries can take the place of the browser's own
+when the browser next signs in, and the browser's other accounts then sign in
+from it under the shared limits.
+
+Single sign-on's cookies take the same prefix as the session cookie; see step 6
+of [Connect a provider](sso.md#connect-a-provider).
+
+### Sign-in requests from other pages
+
+A browser sends the session cookie with the requests that every page of the
+same site makes to the console, and a form or a `no-cors` fetch from another
+host of the site needs no CORS permission. So the gateway refuses a request
+under `/auth` that can change something, any method but `GET`, `HEAD` and
+`OPTIONS`, unless the headers the browser sets say the console sent it:
+
+- `Sec-Fetch-Site: same-origin` or `none` passes: the console's own page, or
+  the user typing an address.
+- Any other `Sec-Fetch-Site` passes only with an `Origin` the deployment trusts:
+  that of `FRONTEND_URL`, of `BASE_URL`, or one in `CORS_ALLOWED_ORIGINS`, read
+  on each request. Neither `*` nor `null` is trusted.
+- Without `Sec-Fetch-Site`, as from an older browser, the request passes when its
+  `Origin` is trusted or is the host the request was sent to, over HTTPS while
+  `COOKIE_SECURE` is on.
+- A request with neither header, from a server or a script, passes.
+
+The refusal is a 403 whose `error.type` is `cross_origin_request`, and the
+gateway logs the `Origin` it refused. The console relays both headers as the
+browser sent them, so its own pages pass. A console that calls the gateway on
+another host (`NEXT_PUBLIC_API_BASE`) passes when its address is `FRONTEND_URL`
+or is in `CORS_ALLOWED_ORIGINS`, which its requests need anyway.
+
+The pages of the apps the console relays on its own origin, `/agents` and
+`/pgadmin`, pass as well: their requests are `same-origin`, and the guard
+cannot tell them from the console's. The guard covers `/auth` alone; those apps
+rely on their own protection against requests from other pages.
 
 ### Splitting inference traffic at the entry
 
@@ -481,13 +588,14 @@ arrived on. Counts marked `(capped)` are lower bounds.
 ### Silencing alerts from the dashboard
 
 **Admin → Settings → Alerts** has two controls, neither of which changes
-`ALERT_RULES`. **Alert Notifications** snoozes every alert for up to 24 hours
-(the admin API accepts up to seven days). **Alert Types** mutes one type, such
-as `auth_ip_blocked`, for an hour, a day, a week or until unmuted; the two
-administrator-activity types below take a mute of at most a day, which the
-signed-in administrator confirms. Mutes are stored in the database and reach
-every process within seconds. An incident that opens while muted or snoozed
-closes without a recovery message; one posted before still gets its recovery.
+`ALERT_RULES`. **Alert Notifications** snoozes every alert but the two
+administrator-activity types below for up to 24 hours (the admin API accepts
+up to seven days). **Alert Types** mutes one type, such as `auth_ip_blocked`,
+for an hour, a day, a week or until unmuted; the two administrator-activity
+types below take a mute of at most a day, which the signed-in administrator
+confirms. Mutes are stored in the database and reach every process within
+seconds. An incident that opens while muted or snoozed closes without a
+recovery message; one posted before still gets its recovery.
 
 ### Administrator activity
 
@@ -508,16 +616,20 @@ and sends up to two cards, each an alert type you can mute on its own:
   revealing an API key, exporting request logs or reading a batch's prompts,
   downloading or restoring
   a configuration backup, adding, removing or changing provider keys and
-  definitions, muting or snoozing alerts, purging sign-in records, lifting an
+  definitions, creating or removing a model, adding a route or pointing one at
+  a new target, muting or snoozing alerts, purging sign-in records, lifting an
   auth-failure block, restarting the backend, giving an account the admin or
-  internal role, starting an experiment or widening what one runs, and
+  internal role, taking the admin role away or suspending an administrator,
+  reactivating, resuming or approving an account that has the admin or internal
+  role, `ADMIN_EMAILS` making an account an administrator (listed under that
+  name, with no address), starting an experiment or widening what one runs, and
   turning experiments on or raising their limits. Changing a setting that
   decides where alerts go, who may sign in or sign up, or which client
   addresses the backend believes, or any secret setting, counts too, and so
   does an administrator changing how its own account signs in: setting up or
   removing an authenticator, making new recovery codes, connecting a single
-  sign-on identity, or adding or removing a mobile number. Refused attempts are
-  listed as well.
+  sign-on identity, changing its sign-in email, or adding or removing a mobile
+  number. Refused attempts are listed as well.
 
 Administrators are the accounts with the admin role; an internal account
 cannot open Admin, so it is not watched. An address is an IPv4 address or an
@@ -526,13 +638,16 @@ when) and counts the rest.
 
 Each finding is reported once. When a card is delivered, the backend writes an
 `admin_activity.alerted` row to the audit log saying how far it covered, and
-the next check starts there, whichever replica runs it. A card that is not
-delivered, because the channel refused it or alerts are snoozed, goes out with
-the next check's findings, for up to seven days. A muted type is held the same
+the next check starts there, whichever replica runs it. A card the channel
+refused goes out with the next check's findings. A muted type is held the same
 way: its findings go out with the first check after the mute ends. Muting one
 takes at most 24 hours and the signed-in administrator's confirmation, which
-`ADMIN_TOKEN` cannot give. The first check covers the hour before it and records
-an `admin_activity.started` row.
+`ADMIN_TOKEN` cannot give; snoozing all alerts does not hold these cards.
+However long a card waits, nothing is skipped: a check lists the findings of
+the last seven days, and its card's first line counts the administrators'
+actions before that (and, for new addresses, their sign-ins; for dangerous
+actions, the times `ADMIN_EMAILS` made an account an administrator). The first
+check covers the hour before it and records an `admin_activity.started` row.
 
 The check reads nothing while no notification channel is set. It needs the
 backend to know client addresses (see
@@ -622,7 +737,8 @@ checks the password:
 | Per address | 20 in an hour | `LOGIN_RATE_LIMIT_PER_HOUR_PER_IP` |
 
 A browser that has signed in to the account before holds a device cookie
-(`<REFRESH_TOKEN_COOKIE_NAME>_device`, valid 180 days) and gets five attempts of
+(`<REFRESH_TOKEN_COOKIE_NAME>_device`, without a `__Host-` or `__Secure-`
+prefix the name may have, valid 180 days) and gets five attempts of
 its own per 15 minutes, so other people's guesses do not lock it out. Changing
 `JWT_SECRET_KEY` invalidates device cookies. Other browsers share the limits
 with their address, and behind the bundled console every browser has the same
@@ -689,17 +805,111 @@ a setting marked **Restart required**.
 ### Promoting accounts with `ADMIN_EMAILS`
 
 `ADMIN_EMAILS` (under **Security** in **Admin → Settings → Sign-in & security**)
-makes a listed address an administrator when that account signs in. You do not need it
-for the first administrator.
+makes the account with a listed address an administrator when it signs in, at
+its next token refresh and when the gateway restarts, as long as it still has
+the default `free` role and its address is verified. You do not need it for the
+first administrator.
 
-```{warning}
-Never combine open signup (`signup_enabled`), disabled email verification
-(`signup_require_email_verification` off) and `ADMIN_EMAILS` on an instance
-others can reach. Without verification, `POST /auth/signup` marks any address
-verified, and the backend promotes a listed address to `admin` on login and on
-every token refresh. Anyone who guesses an `ADMIN_EMAILS` value becomes an
-administrator.
+Each time, one write gives the role and checks the account again as it does, so
+a role given in **Admin → Users**, an address changed or an authenticator
+removed after the gateway read the account leaves it as it is. Every account it
+makes an administrator gets an `admin_emails.promote` row in the audit log,
+written by the system, with the account as its target and, in its details, the
+address and what raised it: `sign_in`, `token` (a refresh or an account switch)
+or `startup`. The [administrator-activity check](#administrator-activity)
+reports it as a dangerous action. Permanently deleting the account keeps the
+row, with what raised it and without the address.
+
+While its address is listed, an account above `free` cannot be lowered to
+`free`, because `ADMIN_EMAILS` would make it an administrator once it
+qualifies, with a verified address and, where `ADMIN_TWO_FACTOR_REQUIRED` asks
+for one, an authenticator. Even where **Admin → Users** asks for your password
+first, the gateway refuses the change with a 409 that says so before it checks
+any confirmation, so no password or code is spent. To take the admin role away
+for good, remove the address from `ADMIN_EMAILS` first, then change the role
+once the setting has applied, within about ten seconds. To contain a
+compromised administrator at once, suspend the account, which revokes its
+sessions and API keys. Send the suspension on its own: a request that also
+lowers the role to `free` is refused whole and suspends nothing. Any role other
+than `free` stays as you give it.
+
+An address is verified once its owner opens a verification link mailed to it
+and presses **Verify this address** on the page it opens, or confirms it in
+**Account Settings → Email Address**, and so is the address of an account that
+single sign-on or `ops/admin/create_admin.py` created. Opening the link verifies
+nothing, so a mail scanner that opens it proves nothing, and the mail says that
+someone signed up with the address and tells a reader who did not to ignore it.
+Sign-up never marks an address verified. With
+`signup_require_email_verification` off an account signs in without proving its
+address, and its **Account Settings** page offers to mail it the link.
+
+The console's page describes a link with `POST /auth/verify-email/preview`,
+which changes nothing, and verifies it with `POST /auth/verify-email`.
+`GET /auth/verify-email` still verifies a sign-up link, for clients that call
+it.
+
+Public sign-up refuses a listed address, whether or not verification is on, and
+answers as it answers an address another account holds: whoever signs up
+chooses the password, and the owner, verifying the address, would make that
+account an administrator. Give a new administrator an account another way:
+
+- create it on the host with `ops/admin/create_admin.py`;
+- let its owner sign up and verify the address, then list the address;
+- give an existing account the role in **Admin → Users**.
+
+With `ADMIN_TWO_FACTOR_REQUIRED` on, a listed account is made an administrator
+only once it has an authenticator, as **Admin → Users** gives the role only
+then. Until it has one it signs in with its own role, and its
+**Account Settings** page shows a **Two-Factor Authentication** section that
+says administrator access is off until it has an authenticator. Once its owner
+adds one there, the account's next sign-in or token refresh makes it an
+administrator. Anyone with its password can add theirs first, so ask the owner
+to add one before you list the address: send them to
+`/dashboard/settings#two-factor` on the console, which opens that section for
+any account.
+
+**Account Settings → Email Address** (`POST /auth/email/bind`) mails the new
+address a link, and opening the link adds nothing: the page it opens names the
+account that asked, and only that account, signed in, adds the address
+(`POST /auth/email/bind/confirm`). A mail scanner that opens the link, or the
+address's owner following a link that someone else's account asked for, adds
+nothing to that account.
+
+An account cannot add a listed address to itself there unless it already has
+the `admin` role: whoever asks chose the account's password. The request is
+refused like an address another account holds, and so is its confirmation if
+the address was listed in the meantime. To make an existing account an
+administrator, give it the role in **Admin → Users**. Before you list an address
+that already belongs to an account, check there whose account it is: the role
+goes to whichever account holds the address. List it only once that account
+has verified the address and you know the account is its owner's: the account
+is made an administrator as soon as its address is verified, whoever asked for
+the link.
+
+**Account Settings → Email Address** mails one inbox at most three links an
+hour, however its address is spelled (with a `+tag`, or with dots at Gmail),
+and one account can ask for at most five an hour. Each client address shares
+ten an hour with the password-reset and verification mail. Any signed-in
+account can use up an inbox's three for an hour, and so keep its owner from
+adding the address for that hour. A request counts before the address is
+looked up, so that a refusal does not say whether the address is taken: a
+request for an address no other account holds mails the owner a link, but one
+for an address another account holds, or a listed one, mails nothing, and the
+owner is not told.
+
+Earlier releases marked an address verified at sign-up whenever verification
+was off, and **Admin → Users** shows such an address as verified although
+nobody proved it. If your deployment signed accounts up that way, have the
+account prove its address before you list it:
+
+```sql
+UPDATE users SET email_verified = FALSE WHERE id = '<the account id>';
 ```
+
+Its owner then verifies the address with the link its **Account Settings** page
+sends. Turning `signup_require_email_verification` on stops every account whose
+address is unverified, those that signed up while it was off among them, until
+its owner follows such a link, so turn it on only with working mail.
 
 Email verification is on by default and needs working mail: set `SMTP_HOST`,
 `SMTP_USER` and `SMTP_PASSWORD` with `EMAIL_PROVIDER=smtp`, or
@@ -723,7 +933,10 @@ session cannot switch it off. With it on:
 - a console session reaches the Admin API and pgAdmin only after giving a
   code, and again when it appears in a different kind of client;
 - an administrator without an authenticator has no administrator access until
-  they add one, and only an account with one can be given the `admin` role;
+  they add one, and only an account with one is given the `admin` role in
+  **Admin → Users** or through `ADMIN_EMAILS` (`ops/admin/create_admin.py`,
+  which runs on the host, does not ask), or is approved, reactivated or resumed
+  while it has it;
 - `ADMIN_TOKEN` is read-only, so move automation that writes with it first.
 
 Enroll the administrators before you turn it on: until an account has an
@@ -872,6 +1085,23 @@ brief block that every unresolved caller of a process shares (200 failures in a
 minute by default), and no entry can exempt it. To exempt such a caller, first
 have the gateway resolve its address; see
 [Trusted Proxies and Client IPs](trusted-proxies-and-client-ips.md).
+
+`OPENINFRA_HISTORY_PASSWORD`, the password for a fine OpenInfra history, is
+shared the same way with the readers you gave it to, and a wrong one counts the
+same way. The page drops a password the gateway refuses and asks for the new
+one, so each browser tab still holding the old password fails once, and that
+failure counts against its address. Give your readers the new password when you
+set it.
+
+Each of these values must be at least 32 printable characters without spaces,
+such as the output of `openssl rand -hex 32`. A shorter one stored in the
+database does not apply, and a shorter one from the environment stops the
+gateway from starting. Earlier releases accepted a shorter
+`OPENINFRA_HISTORY_PASSWORD`. To replace a short one without stopping the
+gateway or the fine history, set the new value in
+**Admin → Settings → Integrations** while the earlier release still runs, then
+upgrade. The stored value wins over the environment, so a short value left in
+`.env` then only logs a warning; remove it from `.env` afterwards.
 
 ### Resetting the stack
 

@@ -35,7 +35,7 @@ function KeyLine({ entry }: { entry: KeyEntry }) {
   return (
     <li className="flex flex-wrap items-baseline justify-between gap-x-3 py-1 text-[12px]">
       <span className="min-w-0 truncate">
-        <span className={entry.name ? 'font-medium text-gray-900' : 'italic text-gray-400'}>
+        <span className={entry.name ? 'font-medium text-gray-900' : 'italic text-gray-500'}>
           {entry.name ?? t('console.projects.unnamed_key', 'Unnamed key')}
         </span>
         {entry.masked !== undefined && (
@@ -45,7 +45,7 @@ function KeyLine({ entry }: { entry: KeyEntry }) {
           </>
         )}
         {entry.statusNote !== undefined && (
-          <span className="ml-1.5 text-[11px] text-gray-400">{entry.statusNote}</span>
+          <span className="ml-1.5 text-[11px] text-gray-500">{entry.statusNote}</span>
         )}
       </span>
       {entry.action === undefined ? (
@@ -65,7 +65,7 @@ function KeyList({ keys }: { keys: KeyEntry[] }) {
   const t = useT();
   if (keys.length === 0) {
     return (
-      <p className="mt-1 pl-3 text-[12px] text-gray-400">
+      <p className="mt-1 pl-3 text-[12px] text-gray-500">
         {t('console.projects.no_keys', 'No keys.')}
       </p>
     );
@@ -104,7 +104,7 @@ export function ProjectsAndKeys({
       <div className={headingClass}>{t('console.projects.title', 'Projects and keys')}</div>
       {error && <InlineErrorText message={error} />}
       {!projects && !error && (
-        <p className="text-[12px] text-gray-400">{t('console.projects.loading', 'Loading…')}</p>
+        <p className="text-[12px] text-gray-500">{t('console.projects.loading', 'Loading…')}</p>
       )}
       {projects?.map((project) => (
         <section key={project.id} aria-label={project.name} className="pt-1">

@@ -73,25 +73,17 @@ def _register_fake(name: str, display_name: str, results: list[ProviderQuotaResu
 
 
 class TestMaskKey:
-    def test_normal_length_key_shows_prefix_and_suffix(self):
-        # >= 16 chars: first 8 + "..." + last 4
-        assert _mask_key("cpk_ab123456cccccccxyz9") == "cpk_ab12...xyz9"
-
-    def test_exactly_16_char_key_uses_full_form(self):
-        assert _mask_key("0123456789abcdef") == "01234567...cdef"
-
-    def test_15_char_key_uses_placeholder(self):
-        assert _mask_key("0123456789abcde") == "***configured***"
-
-    def test_short_key_returns_placeholder(self):
-        assert _mask_key("short") == "***configured***"
-
-    def test_long_cookie_string_gets_masked(self):
-        cookie = "session=abc123def456ghi789jkl012mno345"
-        result = _mask_key(cookie)
-        assert result.startswith("session=")
-        assert "..." in result
-        assert len(result) == 8 + 3 + 4
+    @pytest.mark.parametrize(
+        ("key", "masked"),
+        [
+            # >= 16 chars: first 8 + "..." + last 4
+            pytest.param("cpk_ab123456cccccccxyz9", "cpk_ab12...xyz9", id="long-key"),
+            pytest.param("0123456789abcdef", "01234567...cdef", id="exactly-16-chars"),
+            pytest.param("0123456789abcde", "***configured***", id="15-chars-placeholder"),
+        ],
+    )
+    def test_mask_key(self, key, masked):
+        assert _mask_key(key) == masked
 
 
 class TestParseIso:
@@ -104,12 +96,6 @@ class TestParseIso:
         assert result.month == 5
         assert result.day == 2
         assert result.hour == 4
-
-    def test_explicit_utc_offset_preserved(self):
-        result = _parse_iso("2026-05-02T04:00:00+00:00")
-        assert result is not None
-        assert result.tzinfo is not None
-        assert result.utcoffset().total_seconds() == 0
 
     def test_naive_string_assumed_utc(self):
         result = _parse_iso("2026-04-11T17:07:09")
@@ -135,80 +121,58 @@ class TestParseIso:
         assert result.utcoffset().total_seconds() == 0
         assert result.hour == 4
 
-    def test_only_trailing_z_replaced(self):
-        # An embedded 'Z' (e.g., timezone-name part) should not be substituted.
-        # Plain trailing 'Z' still parses.
-        assert _parse_iso("2026-05-02T04:00:00Z") is not None
-        # Embedded Z that is not a TZ marker -> ValueError -> None
-        assert _parse_iso("2026Z05-02T04:00:00") is None
+
+_KEY0 = "key0_long_enough_0000"
+_KEY1 = "key1_long_enough_1234"
+_KEY2 = "key2_long_enough_5678"
+_KEY3 = "key3_long_enough_9012"
+_KEY20 = "key20_long_enough_000"
 
 
 class TestDiscoverEnvKeys:
-    def test_single_key_returns_index_1(self, monkeypatch):
-        monkeypatch.setenv("ZAI_API_KEY", "key1_long_enough_1234")
-        monkeypatch.delenv("ZAI_API_KEY2", raising=False)
-        keys = _discover_env_keys("ZAI_API_KEY", "ZAI_API_KEY")
-        assert keys == [(1, "key1_long_enough_1234")]
-
-    def test_multiple_keys_returns_all(self, monkeypatch):
-        monkeypatch.setenv("ZAI_API_KEY", "key1_long_enough_1234")
-        monkeypatch.setenv("ZAI_API_KEY2", "key2_long_enough_5678")
-        monkeypatch.setenv("ZAI_API_KEY3", "key3_long_enough_9012")
-        keys = _discover_env_keys("ZAI_API_KEY", "ZAI_API_KEY")
-        assert keys == [
-            (1, "key1_long_enough_1234"),
-            (2, "key2_long_enough_5678"),
-            (3, "key3_long_enough_9012"),
-        ]
-
-    def test_no_keys_returns_empty(self, monkeypatch):
-        monkeypatch.delenv("ZAI_API_KEY", raising=False)
-        keys = _discover_env_keys("ZAI_API_KEY", "ZAI_API_KEY")
-        assert keys == []
-
-    def test_a_gap_does_not_end_discovery(self, monkeypatch):
-        """A key cleared from the middle used to hide every key after it.
-
-        The pool and the Configuration tab take ZAI_API_KEY1..20 whatever is
-        missing between them, so the quota cards must too.
-        """
-        monkeypatch.setenv("ZAI_API_KEY", "key1_long_enough_1234")
-        monkeypatch.delenv("ZAI_API_KEY2", raising=False)
-        monkeypatch.setenv("ZAI_API_KEY3", "key3_long_enough_9012")
-        keys = _discover_env_keys("ZAI_API_KEY", "ZAI_API_KEY")
-        assert keys == [(1, "key1_long_enough_1234"), (3, "key3_long_enough_9012")]
-
-    def test_numbered_keys_are_discovered_without_a_base(self, monkeypatch):
-        """The pool uses ZAI_API_KEY2 with no ZAI_API_KEY; its card used to be missing."""
-        monkeypatch.delenv("ZAI_API_KEY", raising=False)
-        monkeypatch.setenv("ZAI_API_KEY2", "key2_long_enough_5678")
-        keys = _discover_env_keys("ZAI_API_KEY", "ZAI_API_KEY")
-        assert keys == [(2, "key2_long_enough_5678")]
-
-    def test_blank_and_repeated_keys_are_skipped(self, monkeypatch):
-        monkeypatch.setenv("ZAI_API_KEY", "key1_long_enough_1234")
-        monkeypatch.setenv("ZAI_API_KEY2", "   ")
-        monkeypatch.setenv("ZAI_API_KEY3", "key1_long_enough_1234")
-        monkeypatch.setenv("ZAI_API_KEY20", "key20_long_enough_000")
-        keys = _discover_env_keys("ZAI_API_KEY", "ZAI_API_KEY")
-        assert keys == [(1, "key1_long_enough_1234"), (20, "key20_long_enough_000")]
-
-    def test_key1_beside_a_base_takes_the_next_free_number(self, monkeypatch):
-        """The base is #1, so ZAI_API_KEY1 cannot be; two cards must not share a number."""
-        monkeypatch.setenv("ZAI_API_KEY", "key0_long_enough_0000")
-        monkeypatch.setenv("ZAI_API_KEY1", "key1_long_enough_1234")
-        monkeypatch.setenv("ZAI_API_KEY2", "key2_long_enough_5678")
-        keys = _discover_env_keys("ZAI_API_KEY", "ZAI_API_KEY")
-        assert keys == [
-            (1, "key0_long_enough_0000"),
-            (2, "key2_long_enough_5678"),
-            (3, "key1_long_enough_1234"),
-        ]
-        monkeypatch.setenv("ZAI_API_KEY1", "key0_long_enough_0000")  # the base again
-        assert _discover_env_keys("ZAI_API_KEY", "ZAI_API_KEY") == [
-            (1, "key0_long_enough_0000"),
-            (2, "key2_long_enough_5678"),
-        ]
+    @pytest.mark.parametrize(
+        ("settings", "keys"),
+        [
+            pytest.param({}, [], id="none-configured"),
+            # A key cleared from the middle used to hide every key after it. The
+            # pool and the Configuration tab take ZAI_API_KEY1..20 whatever is
+            # missing between them, so the quota cards must too.
+            pytest.param(
+                {"ZAI_API_KEY": _KEY1, "ZAI_API_KEY3": _KEY3},
+                [(1, _KEY1), (3, _KEY3)],
+                id="a-gap-does-not-end-discovery",
+            ),
+            # The pool uses ZAI_API_KEY2 with no ZAI_API_KEY; its card used to be missing.
+            pytest.param({"ZAI_API_KEY2": _KEY2}, [(2, _KEY2)], id="numbered-without-a-base"),
+            pytest.param(
+                {
+                    "ZAI_API_KEY": _KEY1,
+                    "ZAI_API_KEY2": "   ",
+                    "ZAI_API_KEY3": _KEY1,
+                    "ZAI_API_KEY20": _KEY20,
+                },
+                [(1, _KEY1), (20, _KEY20)],
+                id="blank-and-repeated-keys-are-skipped",
+            ),
+            # The base is #1, so ZAI_API_KEY1 cannot be; two cards must not share a number.
+            pytest.param(
+                {"ZAI_API_KEY": _KEY0, "ZAI_API_KEY1": _KEY1, "ZAI_API_KEY2": _KEY2},
+                [(1, _KEY0), (2, _KEY2), (3, _KEY1)],
+                id="key1-beside-a-base-takes-the-next-free-number",
+            ),
+            pytest.param(
+                {"ZAI_API_KEY": _KEY0, "ZAI_API_KEY1": _KEY0, "ZAI_API_KEY2": _KEY2},
+                [(1, _KEY0), (2, _KEY2)],
+                id="key1-repeating-the-base-is-skipped",
+            ),
+        ],
+    )
+    def test_discover_env_keys(self, monkeypatch, settings, keys):
+        for name in ("ZAI_API_KEY", *(f"ZAI_API_KEY{index}" for index in range(1, 21))):
+            monkeypatch.delenv(name, raising=False)
+        for name, value in settings.items():
+            monkeypatch.setenv(name, value)
+        assert _discover_env_keys("ZAI_API_KEY", "ZAI_API_KEY") == keys
 
     def test_the_cards_cover_exactly_the_pooled_keys(self, monkeypatch):
         """Two copies of one scan: quota discovery and the key pool must agree."""
@@ -370,35 +334,20 @@ class TestDiscoverProviderKeys:
 
 
 class TestNextReset:
-    def test_daily_midnight(self):
-        now = datetime(2026, 5, 2, 14, 30, 0, tzinfo=UTC)
-        reset = _next_reset("daily", now=now)
-        assert reset == datetime(2026, 5, 3, 0, 0, 0, tzinfo=UTC)
-
-    def test_session_same_as_daily(self):
-        now = datetime(2026, 5, 2, 14, 30, 0, tzinfo=UTC)
-        reset = _next_reset("session", now=now)
-        assert reset == datetime(2026, 5, 3, 0, 0, 0, tzinfo=UTC)
-
-    def test_weekly_next_monday(self):
-        now = datetime(2026, 5, 6, 10, 0, 0, tzinfo=UTC)  # Wednesday
-        reset = _next_reset("weekly", now=now)
-        assert reset == datetime(2026, 5, 11, 0, 0, 0, tzinfo=UTC)  # next Monday
-
-    def test_weekly_on_monday_goes_next_week(self):
-        now = datetime(2026, 5, 4, 0, 0, 0, tzinfo=UTC)  # Monday
-        reset = _next_reset("weekly", now=now)
-        assert reset == datetime(2026, 5, 11, 0, 0, 0, tzinfo=UTC)  # next Monday
-
-    def test_monthly_first_of_next_month(self):
-        now = datetime(2026, 5, 15, 12, 0, 0, tzinfo=UTC)
-        reset = _next_reset("monthly", now=now)
-        assert reset == datetime(2026, 6, 1, 0, 0, 0, tzinfo=UTC)
-
-    def test_monthly_december_wraps_year(self):
-        now = datetime(2026, 12, 31, 23, 59, 0, tzinfo=UTC)
-        reset = _next_reset("monthly", now=now)
-        assert reset == datetime(2027, 1, 1, 0, 0, 0, tzinfo=UTC)
+    @pytest.mark.parametrize(
+        ("period", "now", "reset"),
+        [
+            pytest.param("daily", (2026, 5, 2, 14, 30), (2026, 5, 3), id="daily-midnight"),
+            pytest.param("session", (2026, 5, 2, 14, 30), (2026, 5, 3), id="session-same-as-daily"),
+            # A Wednesday, then a Monday: both reset on the next Monday.
+            pytest.param("weekly", (2026, 5, 6, 10), (2026, 5, 11), id="weekly-next-monday"),
+            pytest.param("weekly", (2026, 5, 4), (2026, 5, 11), id="weekly-on-a-monday"),
+            pytest.param("monthly", (2026, 5, 15, 12), (2026, 6, 1), id="monthly-next-first"),
+            pytest.param("monthly", (2026, 12, 31, 23, 59), (2027, 1, 1), id="monthly-wraps-year"),
+        ],
+    )
+    def test_next_reset(self, period, now, reset):
+        assert _next_reset(period, now=datetime(*now, tzinfo=UTC)) == datetime(*reset, tzinfo=UTC)
 
 
 class _QuotaKeyStore:

@@ -2,8 +2,7 @@
  * What Admin → Settings → Overview says about a gateway: one line for each
  * thing an administrator sets up — its address, email, sign-up, API access
  * and alerts — with how it stands and the tab that changes it. Read from what
- * the page has already loaded; a gateway that does not report a setting gets
- * no line for it.
+ * the page has already loaded; a setting it could not read gets no line.
  */
 
 import type { RuntimeSettingItem } from '@/lib/api/admin';

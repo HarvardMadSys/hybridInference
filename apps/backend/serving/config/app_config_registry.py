@@ -51,7 +51,7 @@ class Category:
     """A group of entries in the admin console.
 
     Each is a section of the Settings tab, except the model catalog, which the
-    Providers tab's Models section shows with the per-model overrides.
+    Routing tab's Models section shows with the per-model overrides.
     """
 
     id: str
@@ -326,10 +326,17 @@ def _setting(
 # Descriptions are operator-facing; they come from the comments in settings.py
 # and .env.example.
 def _document_validator(key: str) -> Callable[[str], None]:
+    """Hold a document to the rules of one in force, stored or from the environment.
+
+    Those let through a cookie typed inline, which a document could hold before
+    cookies counted as credentials, so it keeps serving; ``app_config`` refuses
+    to store one (``documents.inline_cookies``) and never shows it.
+    """
+
     def validate(text: str) -> None:
         from serving.config.documents import validate as validate_document
 
-        validate_document(key, text)
+        validate_document(key, text, in_force=True)
 
     return validate
 
@@ -346,6 +353,13 @@ def _reserved_models_validator(text: str) -> None:
     from serving.reserved_models import validate_reserved_models_setting
 
     validate_reserved_models_setting(text)
+
+
+def _account_applications_validator(text: str) -> None:
+    """Refuse an application that may have accounts made but is not named by a callback host."""
+    from serving.utils.application_accounts import validate_account_applications_setting
+
+    validate_account_applications_setting(text)
 
 
 def _application_secrets_validator(text: str) -> None:
@@ -467,6 +481,14 @@ _STATIC_ENTRIES: tuple[ConfigEntry, ...] = (
         one_time=True,
     ),
     ConfigEntry(
+        "SITE_QUOTA_NOTE",
+        "general",
+        "What users who run out of quota or ask for more are told, for example that "
+        "quotas adjust with usage and load. Empty: they are told to email the support "
+        "address.",
+        one_time=True,
+    ),
+    ConfigEntry(
         "SITE_DOCS_URL",
         "general",
         "HTTPS documentation URL rendered into backend-produced content. Overrides the "
@@ -526,7 +548,11 @@ _STATIC_ENTRIES: tuple[ConfigEntry, ...] = (
     _setting(
         "admin_emails",
         "security",
-        "Comma-separated addresses that are administrators when they sign up.",
+        "Comma-separated addresses whose accounts are made administrators when they sign "
+        "in, at a token refresh or at a restart, while they keep the default role and "
+        "their address is verified. With ADMIN_TWO_FACTOR_REQUIRED on, only once they "
+        "have an authenticator. Each promotion is recorded in the audit log. Public "
+        "sign-up refuses a listed address.",
         "list",
     ),
     # The bounds below keep one stored value from signing every user out: the
@@ -563,14 +589,19 @@ _STATIC_ENTRIES: tuple[ConfigEntry, ...] = (
         "cookie_secure",
         "security",
         "Mark the refresh-token cookie Secure (sent over HTTPS only). Turn it off only "
-        "for a plain-http local run.",
+        "for a plain-http local run. It also sets the prefix of the cookie's name: __Host- "
+        "(__Secure- with a cookie domain) while it is on, none while it is off. Changing it "
+        "renames the cookie, which signs every browser out once.",
         "bool",
         one_time=True,
     ),
     _setting(
         "cookie_domain",
         "security",
-        "Domain attribute of the refresh-token cookie. Empty for a host-only cookie.",
+        "Domain attribute of the refresh-token cookie. Empty for a host-only cookie. While "
+        "the cookie is Secure it also sets the prefix of the cookie's name: __Host- while "
+        "this is empty, __Secure- once it is set. Changing it renames or moves the cookie, "
+        "which signs every browser out once.",
         "str",
         one_time=True,
     ),
@@ -676,15 +707,6 @@ _STATIC_ENTRIES: tuple[ConfigEntry, ...] = (
         "Comma-separated recipients of new-registration approval emails. Empty sends "
         "them to ADMIN_EMAILS.",
         "list",
-    ),
-    _setting(
-        "signup_default_daily_quota_usd",
-        "signup",
-        "Deprecated: daily USD quota for new users, used only when no per-role quota "
-        "runtime setting applies.",
-        "float",
-        minimum=0,
-        one_time=True,
     ),
     _setting(
         "signup_rate_limit_per_hour",
@@ -1259,6 +1281,22 @@ _STATIC_ENTRIES: tuple[ConfigEntry, ...] = (
         minimum=1,
         maximum=256,
     ),
+    # Read each time a cut-off stream is billed, by
+    # serving.adapters.dispatch_watch.hidden_reasoning_rate, which falls back to
+    # the same default for a missing or invalid value.
+    ConfigEntry(
+        "HIDDEN_REASONING_TOKENS_PER_SECOND",
+        "routing",
+        "Fastest an upstream is taken to generate reasoning it does not show, in tokens "
+        "per second. A stream the client cuts off after such reasoning, before the "
+        "upstream reported its usage, is billed at least this many output tokens for "
+        "each second since the request was sent, up to the output cap it was sent "
+        "with. Keep it at or above the fastest such route: below a route's real speed, "
+        "a cut stream there is billed less than the upstream charges.",
+        type="int",
+        default="2000",
+        minimum=1,
+    ),
     # --- batch inference ---------------------------------------------------
     # Read through serving.batch.config, which falls back to the same defaults
     # and bounds; tests/unit/serving/config/test_app_config_registry.py holds the two
@@ -1492,7 +1530,9 @@ _STATIC_ENTRIES: tuple[ConfigEntry, ...] = (
     _setting(
         "cors_allowed_origins",
         "network",
-        "Comma-separated browser origins allowed to call this API with credentials.",
+        "Comma-separated browser origins allowed to call this API with credentials, each "
+        "one origin such as https://console.example.com. '*' and 'null' are refused: "
+        "either would let any site read what a signed-in browser is sent.",
         "list",
     ),
     _setting(
@@ -1538,10 +1578,10 @@ _STATIC_ENTRIES: tuple[ConfigEntry, ...] = (
         "ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS",
         "network",
         "Let administrators save and probe provider Base URLs, and the model queue status "
-        "address, on private, loopback and link-local addresses (self-hosted engines). Off "
-        "refuses them when saved or probed and at connect time, for a gateway kept apart "
-        "from its own network; routes saved earlier keep serving. Cloud metadata addresses "
-        "are always refused.",
+        "address, on private, loopback and link-local addresses (self-hosted engines), and "
+        "let single sign-on reach an identity provider there. Off refuses them when saved "
+        "or probed and at connect time, for a gateway kept apart from its own network; "
+        "routes saved earlier keep serving. Cloud metadata addresses are always refused.",
         type="bool",
         default="1",
         flag=True,
@@ -1747,6 +1787,29 @@ _STATIC_ENTRIES: tuple[ConfigEntry, ...] = (
         validator=_application_secrets_validator,
     ),
     ConfigEntry(
+        "API_KEY_AUTHORIZATION_ACCOUNT_APPLICATIONS",
+        "integrations",
+        "Comma-separated applications, each named by the host of its API key authorization "
+        "callback, that may have this gateway make accounts for their own users: its server "
+        "sends POST /v1/auth/application-accounts with its secret and a random handle per user, "
+        "and gets an API key on the account that handle stands for, made the first time. Such "
+        "an account has no email, password or phone, and is reached only through its handle, "
+        "never matched by email. The application needs a secret in "
+        "API_KEY_AUTHORIZATION_APPLICATION_SECRETS. Empty turns this off.",
+        type="list",
+        validator=_account_applications_validator,
+    ),
+    ConfigEntry(
+        "API_KEY_AUTHORIZATION_ACCOUNTS_PER_HOUR",
+        "integrations",
+        "How many accounts each application listed in "
+        "API_KEY_AUTHORIZATION_ACCOUNT_APPLICATIONS may have made in an hour. Accounts it "
+        "already made still get keys past it. 0 makes no new account.",
+        type="int",
+        default="60",
+        minimum=0,
+    ),
+    ConfigEntry(
         "GATEWAY_GRANT_DISPATCH_TOKEN",
         "integrations",
         "Shared secret the cloud agent's control plane presents to mint inference grants "
@@ -1797,9 +1860,10 @@ _STATIC_ENTRIES: tuple[ConfigEntry, ...] = (
         "OPENINFRA_HISTORY_PASSWORD",
         "integrations",
         "Password a reader of the /openinfra page gives to draw more than 7,200 points a "
-        "line, such as five-second points over more than ten hours. Empty, the page serves "
-        "no history that fine.",
+        "line, such as five-second points over more than ten hours: at least 32 printable "
+        "characters without spaces. Empty, the page serves no history that fine.",
         secret=True,
+        validator=_shared_secret_validator,
     ),
     ConfigEntry(
         "OPENINFRA_RETENTION_DAYS",
@@ -1989,14 +2053,16 @@ ENVIRONMENT_ONLY: Mapping[str, str] = {
 #: nor written here, and every boot that finds one warns about it once. An
 #: administrator may still delete the row.
 RETIRED_SETTINGS: Mapping[str, str] = {
-    "MODELS_CONFIG_PATH": "the model catalog is configured in Admin Providers > Models",
-    "MODELS_CONFIG": "the model catalog is configured in Admin Providers > Models",
+    "MODELS_CONFIG_PATH": "the model catalog is configured in Admin > Routing > Models",
+    "MODELS_CONFIG": "the model catalog is configured in Admin > Routing > Models",
     "ROUTING_CONFIG_PATH": "application documents are configured in Admin Settings",
     "ROUTING_CONFIG": "application documents are configured in Admin Settings",
     "ALERTS_CONFIG_PATH": "application documents are configured in Admin Settings",
     "DISTRIBUTION_CONFIG_PATH": "application documents are configured in Admin Settings",
     "DISTRIBUTION_CONFIG_MODE": "application documents are configured in Admin Settings",
     "BATCH_EXPANSION_ENABLED": "every batch kind is available whenever BATCH_ENABLED is on",
+    "SIGNUP_DEFAULT_DAILY_QUOTA_USD": "a new key takes its role's daily quota, "
+    "user_daily_quota_<role> in Admin > Settings",
 }
 
 #: ``Settings`` fields deliberately left out of the registry, and why.
@@ -2107,6 +2173,7 @@ SECRET_NAME_WORDS: tuple[str, ...] = (
     "CERT",
     "DSN",
     "SA_JSON",
+    "COOKIE",
 )
 
 

@@ -35,6 +35,7 @@ from serving.servers.routers import agent_grants, internal_lookups
 from serving.storage.batch_store import PAUSE_ORGANIZATION_SUSPENDED, BatchStore
 from tests.fixtures import organizations_app as shared
 from tests.fixtures.oidc_provider import ISSUER
+from tests.fixtures.on_behalf import on_behalf_request
 from tests.fixtures.organizations_app import (
     BOB,
     _audit_actions,
@@ -110,8 +111,10 @@ def _doors(store, key: str, *, on_behalf_of: str | None = None) -> dict[str, Any
     request, bearer = MagicMock(spec=Request), f"Bearer {key}"
     return {
         # /v1/chat/completions, /v1/messages, /v1/embeddings, /v1/responses ...
+        # A request on someone's behalf is the docs assistant's chat completion,
+        # with the gateway's own assertion for it.
         "inference": verify_api_key(
-            request=request,
+            request=on_behalf_request(on_behalf_of) if on_behalf_of else request,
             authorization=bearer,
             x_api_key=None,
             x_on_behalf_of=on_behalf_of,
@@ -427,7 +430,7 @@ async def test_a_session_of_a_member_is_refused_can_sign_out_and_works_again_aft
 
     await _suspend(state)
 
-    for path in ("/user/me", "/user/usage", "/user/api-keys"):
+    for path in ("/user/me", "/user/usage", "/user/api-keys/all"):
         refused = await bob.get(path, headers=bob_headers)
         assert refused.status_code == 403, path
         assert refused.json()["detail"] == REFUSAL["message"]

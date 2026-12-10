@@ -79,6 +79,16 @@ function entry(overrides: Partial<ConfigEntry>): ConfigEntry {
     used_by: [],
     updated_at: null,
     updated_by: null,
+    locked: false,
+    choices: [],
+    case_sensitive: false,
+    applies_when: null,
+    one_time: false,
+    origin: 'static',
+    security_relevant: false,
+    document: false,
+    group: null,
+    apply_mode: 'live',
     ...overrides,
   };
 }
@@ -115,6 +125,9 @@ const CONFIG: ConfigResponse = {
   missing: ['SMTP_PASSWORD', 'ZAI_API_KEY'],
   pending_restart: [],
   restart_supported: true,
+  source_version: null,
+  saved_version: null,
+  groups: [],
 };
 
 const RUNTIME_SETTINGS = {
@@ -123,6 +136,7 @@ const RUNTIME_SETTINGS = {
       key: 'signup_enabled',
       value: true,
       value_type: 'bool',
+      security_relevant: false,
       default_value: true,
       description: 'Allow new user signups',
     },
@@ -130,6 +144,7 @@ const RUNTIME_SETTINGS = {
       key: 'signup_require_email_verification',
       value: true,
       value_type: 'bool',
+      security_relevant: false,
       default_value: true,
       description: 'Require email verification for new signups',
     },
@@ -204,6 +219,7 @@ beforeEach(() => {
     key,
     value,
     value_type: 'bool',
+    security_relevant: false,
     default_value: true,
     description: '',
   }));
@@ -275,9 +291,30 @@ describe('step 1: create administrator', () => {
         'Use 3–32 lowercase letters, digits, dots, underscores or hyphens, starting with a lowercase letter or digit.',
       ),
     ).toBeInTheDocument();
-    expect(screen.getByText('A nickname has 2–50 characters.')).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        'A nickname has 2–50 characters, and no control characters, line breaks or text-direction controls.',
+      ),
+    ).toBeInTheDocument();
     expect(screen.getByText('Password must be at least 8 characters')).toBeInTheDocument();
     expect(screen.getByText('Passwords do not match.')).toBeInTheDocument();
+    expect(createSetupAdmin).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['a tab', 'Ops\tTeam'],
+    ['a right-to-left override', 'Ops\u202eTeam'],
+  ])('refuses a nickname with %s before submission', async (_label, displayName) => {
+    renderPage();
+    await screen.findByLabelText('Setup code');
+
+    fillAdmin({ displayName });
+
+    expect(
+      await screen.findByText(
+        'A nickname has 2–50 characters, and no control characters, line breaks or text-direction controls.',
+      ),
+    ).toBeInTheDocument();
     expect(createSetupAdmin).not.toHaveBeenCalled();
   });
 

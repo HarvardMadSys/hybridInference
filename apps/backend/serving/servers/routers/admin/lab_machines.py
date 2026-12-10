@@ -18,13 +18,18 @@ preemptible engines at once. A proxy that cannot be told does not undo the
 switch: routing has already stopped sending it batch work, and its idle timeout
 frees the GPUs later. Each proxy's answer is returned as ``proxy_sync``.
 
-Both proxy calls carry ``LOCAL_API_KEY`` as a bearer key, so they go only to
-the scheme, host and port of one of the machine's own lab routes, which the
-catalog points there (its changes need an administrator's confirmation). The
-status address an administrator stores is not trusted with the key on its
-own: an address elsewhere is not called at all, and the page says why. The
-calls follow no redirect, refuse cloud metadata addresses (and private ones
-under ``ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS=0``), give up after
+Both proxy calls carry ``LOCAL_API_KEY`` as a bearer key, so they go only where
+the gateway already sends that key (:func:`_key_origins`): the scheme, host and
+port the catalog gives one of the machine's lab routes, which only a confirmed
+catalog change moves, or those of one of its lab routes that sends
+``LOCAL_API_KEY`` itself, whose keys move somewhere new only with a
+confirmation too. Not wherever a lab route points now: the Routing tab
+retargets one onto another provider, a custom one included, without a
+confirmation where that provider's own keys already go, and the route keeps its
+machine. The status address an administrator stores is not trusted with the key
+on its own either: an address elsewhere is not called at all, and the page says
+why. The calls follow no redirect, refuse cloud metadata addresses (and private
+ones under ``ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS=0``), give up after
 ``_PROXY_TIMEOUT_SECONDS`` and read at most ``_MAX_STATUS_BYTES``. A failure is
 reported in the response, never raised, so the page can say what went wrong.
 """
@@ -75,6 +80,7 @@ from serving.servers.deps import (
     get_services,
     verify_admin_access,
 )
+from serving.servers.routers.admin.provider_routes import BASELINE_ENTRIES_ATTR, _route_secrets
 from serving.utils.admin_upstreams import admin_upstream_socket
 from serving.utils.logging import get_logger
 
@@ -276,17 +282,50 @@ def _origin_text(origin: _Origin) -> str:
     return f"{scheme}://{f'[{host}]' if ':' in host else host}:{port}"
 
 
-def _key_origins(lab_routes: list[_LabRoute]) -> frozenset[_Origin]:
-    """Where a machine's proxy may be sent ``LOCAL_API_KEY``: its lab routes' origins.
+def _catalog_adapters(route: Any) -> list[Any]:
+    """The adapters the catalog gave *route*, whatever the Routing tab has made of them since.
 
-    The catalog points those routes at the machine's proxy, and a change to it
-    needs an administrator's confirmation, so the key goes nowhere new.
+    The Routing tab saves a catalog model's routes (``BASELINE_ENTRIES_ATTR``)
+    before it first changes the model, and no later edit, restore, reconcile or
+    saved edit reapplied at start changes that copy; until the first change the
+    live routes are the catalog's. A model created on the Routing tab has none.
     """
-    return frozenset(
-        origin
-        for lab_route in lab_routes
-        if (origin := _origin(getattr(lab_route.adapter.config, "base_url", None))) is not None
-    )
+    catalog = getattr(route, BASELINE_ENTRIES_ATTR, None)
+    entries = getattr(route, "adapters", None) if catalog is None else catalog
+    return [entry[0] for entry in entries or ()]
+
+
+def _key_origins(
+    services: Any, lab_routes: dict[str, list[_LabRoute]], api_key: str
+) -> dict[str, frozenset[_Origin]]:
+    """Where each machine's proxy may be sent ``LOCAL_API_KEY`` (*api_key*), by machine id.
+
+    Only where the key already goes: the scheme, host and port the catalog
+    gives one of the machine's lab routes, which only a confirmed catalog
+    change moves, and those of its live lab routes (*lab_routes*) that send the
+    key themselves, since moving a route's keys somewhere new needs an
+    administrator's confirmation (``provider_routes._verify_for_save``). Not
+    those of every live lab route: one retargeted onto another provider keeps
+    its machine but sends that provider's keys, and the move needs no
+    confirmation where those keys already go, such as a custom provider's own
+    base URL.
+    """
+    found: dict[str, set[_Origin]] = defaultdict(set)
+    routes = getattr(getattr(services, "router", None), "routes", None)
+    if isinstance(routes, dict):
+        # Aliases share their model's route: each route once.
+        for route in {id(route): route for route in list(routes.values())}.values():
+            for adapter in _catalog_adapters(route):
+                machine_id = lab_machine_for_adapter(adapter)
+                origin = _origin(getattr(adapter.config, "base_url", None))
+                if machine_id is not None and origin is not None:
+                    found[machine_id].add(origin)
+    for machine_id, machine_routes in lab_routes.items():
+        for lab_route in machine_routes:
+            origin = _origin(getattr(lab_route.adapter.config, "base_url", None))
+            if origin is not None and api_key and api_key in _route_secrets(lab_route.adapter):
+                found[machine_id].add(origin)
+    return {machine_id: frozenset(origins) for machine_id, origins in found.items()}
 
 
 def _key_refusal(url: str, origins: frozenset[_Origin]) -> str | None:
@@ -305,7 +344,8 @@ def _key_refusal(url: str, origins: frozenset[_Origin]) -> str | None:
         )
     return (
         f"The gateway sends {PROXY_API_KEY_KEY} only to the scheme, host and port of one of "
-        f"this machine's lab routes ({', '.join(sorted(map(_origin_text, origins)))}), and "
+        f"this machine's lab routes as the catalog sets them, or of one that sends "
+        f"{PROXY_API_KEY_KEY} itself ({', '.join(sorted(map(_origin_text, origins)))}), and "
         "this status address is elsewhere."
     )
 
@@ -384,12 +424,13 @@ async def _view(
             logger.warning("lab machines: could not count batch requests per model: %s", exc)
     machine_ids = sorted(set(lab_routes) | set(document.machines))
     api_key = _api_key()
+    key_origins = _key_origins(services, lab_routes, api_key)
     statuses = await asyncio.gather(
         *(
             _status(
                 _status_url(document, machine_id),
                 api_key,
-                _key_origins(lab_routes.get(machine_id, [])),
+                key_origins.get(machine_id, frozenset()),
             )
             for machine_id in machine_ids
         )
@@ -500,8 +541,8 @@ async def _sync_proxies(
 ) -> list[LabMachineSyncResult]:
     """Tell each proxy whose machine's batch work a write turned on or off.
 
-    Only at an origin of the machine's lab routes (:func:`_key_refusal`); a
-    proxy elsewhere is not told, and its result says why.
+    Only where the machine's ``LOCAL_API_KEY`` may go (:func:`_key_origins`);
+    a proxy elsewhere is not told, and its result says why.
     """
     targets: list[tuple[str, str, bool]] = []
     for machine_id in sorted(set(old.machines) | set(new.machines)):
@@ -515,10 +556,10 @@ async def _sync_proxies(
     if not targets:
         return []
     api_key = _api_key()
-    lab_routes = _lab_routes(services)
+    key_origins = _key_origins(services, _lab_routes(services), api_key)
 
     async def _one(machine_id: str, status_url: str, enabled: bool) -> LabMachineSyncResult:
-        refusal = _key_refusal(status_url, _key_origins(lab_routes.get(machine_id, [])))
+        refusal = _key_refusal(status_url, key_origins.get(machine_id, frozenset()))
         if refusal is not None:
             return LabMachineSyncResult(machine=machine_id, ok=False, error=refusal)
         try:

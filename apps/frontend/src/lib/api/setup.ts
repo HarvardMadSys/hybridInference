@@ -24,12 +24,7 @@ interface SetupAdminRequest {
   display_name?: string;
 }
 
-/**
- * Whether this deployment still needs its first administrator.
- *
- * A gateway that predates first-run setup answers 404, and it has nothing to
- * set up: the console must keep working against it during a rolling upgrade.
- */
+/** Whether this deployment still needs its first administrator. */
 export async function getSetupStatus(): Promise<SetupStatus> {
   const resp = await safeFetch(`${API_BASE}/auth/setup/status`, {
     method: 'GET',
@@ -37,12 +32,7 @@ export async function getSetupStatus(): Promise<SetupStatus> {
     credentials: 'include',
     cache: 'no-store',
   });
-  if (resp.status === 404) return { setup_required: false, database_enabled: false };
-  const status = await readJson<Partial<SetupStatus>>(resp);
-  return {
-    setup_required: status.setup_required === true,
-    database_enabled: status.database_enabled === true,
-  };
+  return readJson<SetupStatus>(resp);
 }
 
 /**

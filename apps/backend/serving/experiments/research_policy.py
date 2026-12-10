@@ -16,6 +16,11 @@ policy :func:`research_problems` checks:
   registered for a researcher's own endpoint;
 - it has a daily request cap.
 
+The rules hold for both kinds of variant a research experiment may have: an
+``engine`` variant, and a ``prompt`` variant, whose shadows also carry text the
+researcher added to the prompt. That text is the researcher's own, and the
+administrator who starts the experiment reads it first; no rule here reads it.
+
 At most :data:`MAX_RESEARCH_EXPERIMENTS` research experiments exist at once, so
 the research platform can never take up the deployment's whole
 :data:`~serving.config.experiments.MAX_EXPERIMENTS`.
@@ -28,7 +33,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from serving.config.experiments import EngineVariant
+from serving.config.experiments import EngineVariant, PromptVariant
 
 if TYPE_CHECKING:
     from serving.config.experiments import Experiment
@@ -67,7 +72,7 @@ def research_problems(experiment: Experiment) -> list[str]:
         problems.append("its shadows run at the lowest priority (priority)")
     variant = experiment.variant
     if (
-        not isinstance(variant, EngineVariant)
+        not isinstance(variant, EngineVariant | PromptVariant)
         or variant.target.mode != "route"
         or variant.target.route_id is None
     ):

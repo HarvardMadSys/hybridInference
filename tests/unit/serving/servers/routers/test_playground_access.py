@@ -370,6 +370,76 @@ async def test_an_over_quota_user_is_refused_in_every_format() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_user_whose_keys_are_gone_is_held_to_the_quota_their_account_records() -> None:
+    """Revoking every key leaves an administrator's $0 a day, not the role's default."""
+    deployment = _Deployment()
+    store = _Store(
+        live_key=False,
+        account_quota={
+            "quota_daily_cost_usd": 0.0,
+            "quota_monthly_cost_usd": None,
+            "has_key": True,
+        },
+    )
+    async with _client(deployment, INTERNAL, store=store) as client:
+        chat = await _chat(client, "open-model")
+        responses = await _responses(client, "open-model", stream=True)
+        messages = await _messages(client, "open-model", stream=True)
+
+    assert (chat.status_code, responses.status_code, messages.status_code) == (429, 429, 429)
+    assert chat.json()["detail"]["quota_usd"] == 0.0
+    assert deployment.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_a_user_who_never_held_a_key_gets_their_roles_default_quota() -> None:
+    deployment = _Deployment()
+    store = _Store(live_key=False, account_quota=None)
+    async with _client(deployment, INTERNAL, store=store) as client:
+        response = await _chat(client, "open-model")
+
+    assert response.status_code == 200
+    assert deployment.calls == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("has_key", "status"), [(True, 200), (False, 429)], ids=["key-rows-left", "no-key-rows"]
+)
+async def test_a_null_daily_quota_is_the_keys_default_while_the_account_holds_key_rows(
+    monkeypatch, has_key: bool, status: int
+) -> None:
+    """Its revoked keys carried no daily quota: the store's $1000, as a key added now would.
+
+    $150 spent today is within that, and past the role's default ($100 here),
+    which only an account with no daily quota recorded and no key rows gets.
+    """
+    from serving.servers.routers import user_routes
+
+    async def role_default(role: str, runtime_settings: Any) -> float:
+        return 100.0
+
+    monkeypatch.setattr(user_routes, "get_default_daily_quota_for_role", role_default)
+    deployment = _Deployment()
+    store = _Store(
+        live_key=False,
+        spent_today=150.0,
+        account_quota={
+            "quota_daily_cost_usd": None,
+            "quota_monthly_cost_usd": None,
+            "has_key": has_key,
+        },
+    )
+    async with _client(deployment, INTERNAL, store=store) as client:
+        response = await _chat(client, "open-model")
+
+    assert response.status_code == status
+    assert deployment.calls == (1 if status == 200 else 0)
+    if status == 429:
+        assert response.json()["detail"]["quota_usd"] == 100.0
+
+
+@pytest.mark.asyncio
 async def test_the_playground_bills_the_session_user() -> None:
     """A chat turn's cost is recorded against the signed-in user, with no API key."""
     deployment = _Deployment()
@@ -408,6 +478,68 @@ async def test_the_playground_reserves_the_request_estimate() -> None:
 
     assert response.status_code == 200
     assert reserved > quota.ESTIMATED_REQUEST_COST_USD
+
+
+async def _reserved_for(send: Callable[..., Any], **extra: Any) -> tuple[float, Any, Any]:
+    """What a playground turn on ``open-model`` reserved while it ran, its answer, and its limit.
+
+    The model costs $1/$100 per million tokens and writes at most 4096.
+    """
+    deployment = _Deployment()
+    deployment.lan.config.pricing = {"prompt": "1", "completion": "100"}
+    deployment.lan.gate = asyncio.Event()
+    store = _Store()
+    async with _client(deployment, INTERNAL, store=store) as client:
+        turn = asyncio.create_task(send(client, "open-model", stream=True, **extra))
+        ledger = ledger_for(store)
+        try:
+            for _ in range(500):
+                if ledger._reserved_users.get("u-internal"):
+                    break
+                await asyncio.sleep(0.01)
+            reserved = float(ledger._reserved_users["u-internal"][0])
+        finally:
+            deployment.lan.gate.set()
+        response = await turn
+    return reserved, response, deployment.lan.params[-1].get("max_tokens")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("send", "extra", "output_tokens"),
+    [
+        pytest.param(_chat, {"max_completion_tokens": 1}, 4096, id="chat-default"),
+        pytest.param(
+            _chat, {"max_completion_tokens": 1, "max_tokens": 2000}, 2000, id="chat-max_tokens"
+        ),
+        pytest.param(
+            _responses,
+            {"max_tokens": 1, "max_output_tokens": 2000},
+            2000,
+            id="responses-max_output_tokens",
+        ),
+        pytest.param(
+            _messages,
+            {"max_tokens": 2000, "max_completion_tokens": 1},
+            2000,
+            id="messages-max_tokens",
+        ),
+    ],
+)
+async def test_the_playground_reserves_the_output_its_api_lets_the_turn_write(
+    send, extra, output_tokens
+) -> None:
+    """An output-limit field the playground's API ignores, set to 1, does not shrink it.
+
+    The chat turn ignores ``max_completion_tokens`` and runs with its own
+    ``max_tokens``, 4096 by default: read first, the field made the turn's
+    reservation the flat minimum.
+    """
+    reserved, response, sent = await _reserved_for(send, **extra)
+
+    assert response.status_code == 200
+    assert sent == output_tokens
+    assert reserved == pytest.approx(output_tokens * 100 / 1_000_000, abs=1e-4)
 
 
 @pytest.mark.asyncio

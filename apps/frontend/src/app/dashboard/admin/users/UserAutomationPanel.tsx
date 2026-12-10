@@ -5,6 +5,7 @@ import { useAccountToast } from '@/lib/hooks/useAccountToast';
 import { getUserAutomationScore } from '@/lib/api/admin';
 import type { UserAutomationScore } from '@/lib/api/admin';
 import { getErrorMessage } from '@/lib/utils/errors';
+import { BUTTON_SECONDARY } from './ui';
 import { bandStyle, DETAIL_LABELS, SIGNAL_LABELS } from './lib/automation';
 
 function fmtMetric(value: number | null): string {
@@ -25,7 +26,7 @@ function ScoreCard({ score }: { score: UserAutomationScore }) {
         >
           {band.label}
         </span>
-        <div className="text-[11px] text-gray-400">
+        <div className="text-[11px] text-gray-500">
           confidence {score.confidence.toFixed(2)} · {score.n_req.toLocaleString()} req
           {score.insufficient_data && (
             <span className="ml-1 text-amber-600">· insufficient data</span>
@@ -52,7 +53,7 @@ function ScoreCard({ score }: { score: UserAutomationScore }) {
                   <div className="w-9 text-right tabular-nums text-gray-600">{sub.toFixed(2)}</div>
                 </>
               ) : (
-                <div className="flex-1 text-gray-300">— not enough data</div>
+                <div className="flex-1 text-gray-500">— not enough data</div>
               )}
             </div>
           );
@@ -65,7 +66,7 @@ function ScoreCard({ score }: { score: UserAutomationScore }) {
           {Object.entries(DETAIL_LABELS).map(([key, label]) =>
             score.detail[key] != null ? (
               <div key={key} className="flex justify-between gap-2">
-                <span className="text-gray-400">{label}</span>
+                <span className="text-gray-500">{label}</span>
                 <span className="tabular-nums text-gray-600">{fmtMetric(score.detail[key])}</span>
               </div>
             ) : null,
@@ -73,7 +74,7 @@ function ScoreCard({ score }: { score: UserAutomationScore }) {
         </div>
       )}
 
-      <p className="text-[10px] leading-snug text-gray-400">
+      <p className="text-[10px] leading-snug text-gray-500">
         HIGH = mostly automatic scripts/batch/cron · LOW = interactive human (incl. human-driven
         coding agents). A heuristic for triage — read it together with the confidence and the
         per-signal bars.
@@ -112,18 +113,18 @@ export function UserAutomationPanel({ userId }: { userId: string }) {
       <div className="flex items-center justify-between">
         <div className="text-[11px] font-medium uppercase tracking-wide text-gray-500">
           Automation score
-          <span className="ml-1 normal-case text-gray-400">— human vs. script (last 30d)</span>
+          <span className="ml-1 normal-case text-gray-500">— human vs. script (last 30d)</span>
         </div>
         <button
           type="button"
           onClick={run}
           disabled={loading}
-          className="rounded-md border border-gray-200 bg-white px-2 py-1 text-[11px] text-gray-600 hover:bg-gray-50 disabled:opacity-50"
+          className={`${BUTTON_SECONDARY} whitespace-nowrap`}
         >
           {loading ? 'Computing…' : score ? 'Recompute' : 'Compute automation score'}
         </button>
       </div>
-      {error && <div className="text-[12px] text-red-500">Failed to compute: {error}</div>}
+      {error && <div className="text-[12px] text-red-600">Failed to compute: {error}</div>}
       {score && <ScoreCard score={score} />}
     </div>
   );

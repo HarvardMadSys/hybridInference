@@ -55,7 +55,7 @@ export function NeutralAuthCard({
         {children}
         {/* The shared page supplies the account cross-link; the card places it. */}
         {topbar ? (
-          <p className="mt-5 text-center text-sm text-gray-600 [&_a]:font-medium [&_a]:text-blue-600 [&_a:hover]:text-blue-700">
+          <p className="mt-5 text-center text-sm text-gray-600 [&_a]:inline-flex [&_a]:min-h-8 [&_a]:items-center [&_a]:font-medium [&_a]:text-blue-600 [&_a:hover]:text-blue-700">
             {topbar}
           </p>
         ) : null}

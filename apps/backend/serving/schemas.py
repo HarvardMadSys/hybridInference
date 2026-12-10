@@ -9,10 +9,24 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 from serving.accounting import get_accounting_policy
 from serving.accounting_api import Currency, accounting_currency
+from serving.protocols.request_limits import (
+    MAX_EFFORT_CHARS,
+    MAX_OPTION_CHARS,
+    MAX_RESPONSE_FORMAT_CHARS,
+    MAX_STOP_CHARS,
+    json_chars_over,
+)
 from serving.utils.messages import merge_leading_system_messages
 from serving.utils.token_utils import BILLING_USAGE_FIELDS
 
@@ -107,8 +121,22 @@ class ResponseFormat(BaseModel):  # type: ignore[no-any-unimported]
     json_schema: dict[str, Any] | None = None
 
 
+def _json_within(value: Any, limit: int) -> Any:
+    """*value* itself, or ``ValueError`` when it takes more than *limit* characters as JSON."""
+    if json_chars_over(value, limit):
+        raise ValueError(f"Value should take at most {limit} characters as JSON")
+    return value
+
+
 class ChatCompletionRequest(BaseModel):  # type: ignore[no-any-unimported]
-    """OpenAI-compatible chat completions request payload."""
+    """OpenAI-compatible chat completions request payload.
+
+    Its options are bounded in size (:mod:`serving.protocols.request_limits`):
+    a route that does not take one drops it, and the request holds it for as
+    long as it is served. An option's JSON is counted only up to its bound
+    (:func:`~serving.protocols.request_limits.json_chars_over`), whatever was
+    sent.
+    """
 
     model: str
     messages: list[ChatMessage]
@@ -135,7 +163,7 @@ class ChatCompletionRequest(BaseModel):  # type: ignore[no-any-unimported]
     top_logprobs: int | None = Field(default=None, ge=0, le=20)
 
     # Reasoning effort: "low", "medium", "high"
-    reasoning_effort: str | None = None
+    reasoning_effort: str | None = Field(default=None, max_length=MAX_EFFORT_CHARS)
 
     # Reasoning / thinking control (ZAI GLM-4.7/GLM-5, MiniMax M2.5)
     thinking: dict[str, Any] | None = None
@@ -147,6 +175,27 @@ class ChatCompletionRequest(BaseModel):  # type: ignore[no-any-unimported]
 
     # Pydantic v2 configuration: ignore extra fields in requests
     model_config = ConfigDict(extra="ignore")
+
+    @field_validator("stop", mode="before")
+    @classmethod
+    def _short_stop_sequences(cls, value: Any) -> Any:
+        """Refuse a stop sequence of more than ``MAX_STOP_CHARS`` characters."""
+        sequences = value if isinstance(value, list) else [value]
+        if any(isinstance(item, str) and len(item) > MAX_STOP_CHARS for item in sequences):
+            raise ValueError(f"A stop sequence should have at most {MAX_STOP_CHARS} characters")
+        return value
+
+    @field_validator("thinking", "tool_choice", mode="before")
+    @classmethod
+    def _small_option(cls, value: Any) -> Any:
+        """Refuse a ``thinking`` or ``tool_choice`` of more than ``MAX_OPTION_CHARS`` of JSON."""
+        return _json_within(value, MAX_OPTION_CHARS)
+
+    @field_validator("response_format", mode="before")
+    @classmethod
+    def _bounded_response_format(cls, value: Any) -> Any:
+        """Refuse a ``response_format`` of more than ``MAX_RESPONSE_FORMAT_CHARS`` of JSON."""
+        return _json_within(value, MAX_RESPONSE_FORMAT_CHARS)
 
     @model_validator(mode="after")
     def _fold_developer_messages(self) -> ChatCompletionRequest:

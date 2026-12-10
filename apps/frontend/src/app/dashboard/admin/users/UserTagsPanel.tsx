@@ -432,9 +432,9 @@ function TagEditor({
                 {preview.matched.map((match) => (
                   <li key={match.user_id} className="flex items-center gap-2">
                     <span className="truncate">{userAccountLabel(match) || match.user_id}</span>
-                    <span className="text-gray-400">{match.active_hours} active hours</span>
+                    <span className="text-gray-500">{match.active_hours} active hours</span>
                     {match.member_source && (
-                      <span className="text-gray-400">({match.member_source})</span>
+                      <span className="text-gray-500">({match.member_source})</span>
                     )}
                   </li>
                 ))}
@@ -581,7 +581,7 @@ export function UserTagsPanel({
                   <div className="flex flex-wrap items-center gap-2">
                     <TagChip name={tag.name} />
                     {tag.system && (
-                      <span className="text-[10px] font-semibold uppercase tracking-wide text-gray-400">
+                      <span className="text-[10px] font-semibold uppercase tracking-wide text-gray-500">
                         built in
                       </span>
                     )}

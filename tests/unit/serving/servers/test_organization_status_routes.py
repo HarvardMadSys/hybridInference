@@ -119,6 +119,8 @@ NAMED: dict[tuple[str, str], str] = {
             ("POST", "/auth/reset-password"),
             ("POST", "/auth/resend-verification"),
             ("GET", "/auth/verify-email"),
+            ("POST", "/auth/verify-email"),
+            ("POST", "/auth/verify-email/preview"),
             ("POST", "/auth/sso/discover"),
             ("GET", "/auth/sso/{provider_id}/start"),
         ],
@@ -135,6 +137,11 @@ NAMED: dict[tuple[str, str], str] = {
     ("POST", "/v1/auth/keys"): (
         "it makes a key for the account that approved its code: its handler checks the "
         "organization (organizations.account_available)"
+    ),
+    ("POST", "/v1/auth/application-accounts"): (
+        "it makes a key for the account an application's handle is bound to, on the "
+        "application's secret: its handler checks the organization "
+        "(organizations.account_available)"
     ),
     **dict.fromkeys(
         [

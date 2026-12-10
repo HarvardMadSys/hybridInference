@@ -103,6 +103,11 @@ function member(overrides: Partial<OrganizationMember>): OrganizationMember {
     cost_usd: null,
     spent_month_usd: 0,
     monthly_limit_source: 'none',
+    protected: false,
+    spent_today_usd: 0,
+    spent_7d_usd: 0,
+    spent_alltime_usd: 0,
+    spend_days: [],
     ...overrides,
   };
 }
@@ -111,7 +116,13 @@ const MEMBERS: MemberList = {
   total: 3,
   members: [
     member({}),
-    member({ user_id: 'u-yu', email: 'yu.chen@example.edu', user_name: 'Yu Chen', role: 'admin' }),
+    member({
+      user_id: 'u-yu',
+      email: 'yu.chen@example.edu',
+      user_name: 'Yu Chen',
+      role: 'admin',
+      protected: true,
+    }),
     member({
       user_id: 'u-root',
       email: 'root@platform.example.org',

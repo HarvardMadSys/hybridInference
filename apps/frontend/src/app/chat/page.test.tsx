@@ -23,6 +23,7 @@ vi.mock('@/components/providers/SiteConfigProvider', () => ({
   useSiteConfig: () => ({ features: { rag: true } }),
 }));
 vi.mock('@/lib/api/chat', () => ({
+  MAX_TURN_CHARS: 32_000,
   streamRagChat: (options: StreamOptions) =>
     new Promise<void>((resolve) => {
       stream.options = options;
@@ -99,5 +100,13 @@ describe('the docs assistant', () => {
     // The frame that was pending draws nothing more.
     nextFrame();
     expect(drawn.texts.at(-1)).toBe('Done');
+  });
+
+  // A longer question was sent, refused by the server and reported as a
+  // generic failure.
+  it('takes no longer a question than the server accepts', () => {
+    render(<ChatPage />);
+
+    expect(screen.getByRole('textbox')).toHaveAttribute('maxlength', '32000');
   });
 });

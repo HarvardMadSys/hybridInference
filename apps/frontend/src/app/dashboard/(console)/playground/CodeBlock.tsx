@@ -20,7 +20,7 @@ const GRAMMARS: Record<CodeLanguage, Prism.Grammar> = {
 export function CodeBlock({ code, language }: { code: string; language: CodeLanguage }) {
   const html = useMemo(() => Prism.highlight(code, GRAMMARS[language], language), [code, language]);
   return (
-    <pre className="code-highlight whitespace-pre font-mono text-[12px] leading-5 text-gray-800">
+    <pre className="code-highlight whitespace-pre font-mono text-[12px] leading-5 text-gray-800 [scrollbar-width:thin]">
       <code dangerouslySetInnerHTML={{ __html: html }} />
     </pre>
   );

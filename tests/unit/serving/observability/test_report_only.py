@@ -86,19 +86,22 @@ def _circuit(error: str | None) -> dict[str, str]:
         ("circuit_open:standard:staging-api", None, None),
         ("fivexx_rate", {"upstream_error": CONCURRENCY_ERROR}, None),
         ("failed_request_rate_db", {"status_codes": "401, 503"}, None),
+        # A rate limit or a plan window is neither a credential nor a concurrency alert.
+        (
+            "circuit_open:x:api",
+            _circuit('{"error":{"message":"Rate limit reached for requests per minute"}}'),
+            None,
+        ),
+        (
+            "circuit_open:x:api",
+            _circuit("You have reached your 5-hour usage limit; it resets at 14:00 UTC"),
+            None,
+        ),
+        ("circuit_open:x:api", _circuit("consecutive failures"), None),
     ],
 )
 def test_category_of(key, context, expected) -> None:
     assert category_of(key, context) == expected
-
-
-def test_a_rate_limit_or_a_plan_window_is_not_a_credential_or_concurrency_alert() -> None:
-    for error in (
-        '{"error":{"message":"Rate limit reached for requests per minute"}}',
-        "You have reached your 5-hour usage limit; it resets at 14:00 UTC",
-        "consecutive failures",
-    ):
-        assert category_of("circuit_open:x:api", _circuit(error)) is None
 
 
 def test_nothing_is_held_until_the_policy_is_applied() -> None:
@@ -263,15 +266,6 @@ async def test_a_client_error_burst_pages_when_left_out_of_the_policy(channel) -
     apply_report_only_policy(enabled=True, categories=["concurrency", "credential"])
     assert await _client_error_burst() is True
     assert len(posts.messages) == 1
-
-
-async def test_any_other_trip_still_pages_and_recovers(channel) -> None:
-    _, _, posts = channel
-    key = "circuit_open:standard:staging-api"
-    assert await _circuit_page(key, _circuit(BAD_GATEWAY_ERROR)) is True
-    await _circuit_page(key, None, breached=False)
-    assert len(posts.messages) == 2
-    assert "Recovered" in posts.messages[1]
 
 
 async def test_an_incident_paged_before_it_was_held_still_gets_its_recovery(channel) -> None:

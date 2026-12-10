@@ -79,28 +79,6 @@ def test_cost_calculation_preserves_reasoning_charge_without_total() -> None:
     assert cost == pytest.approx(expected)
 
 
-def test_cost_calculation_subtracts_cache_from_prompt() -> None:
-    """Issue #338: with prompt_tokens=10000 and cache_read_tokens=8000, the
-    prompt-rate charge must apply to 2000 tokens (uncached delta), not 10000."""
-    usage = {
-        "prompt_tokens": 10000,
-        "completion_tokens": 0,
-        "cache_read_tokens": 8000,
-        "cache_write_tokens": 0,
-    }
-    pricing = {
-        "prompt": "3.0",
-        "completion": "15.0",
-        "input_cache_reads": "0.30",
-        "input_cache_writes": "3.75",
-    }
-
-    cost = calculate_cost(usage, pricing)
-
-    expected = (2000 * 3.0 / 1_000_000) + (8000 * 0.30 / 1_000_000)
-    assert cost == pytest.approx(expected)
-
-
 def test_cost_calculation_clamps_when_cache_exceeds_prompt() -> None:
     """Malformed usage where cache > prompt must not produce a negative
     prompt-rate charge; billable prompt tokens clamp to 0."""

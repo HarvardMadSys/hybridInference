@@ -1,18 +1,20 @@
 'use client';
 
-import { Suspense, useMemo, useState, useEffect } from 'react';
+import { Suspense, useMemo, useState } from 'react';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
 import { createAuthSchemas } from '@/lib/schemas/auth';
 import { resetPassword } from '@/lib/api/auth';
-import { getErrorMessage } from '@/lib/utils/errors';
+import { APIError, getErrorMessage } from '@/lib/utils/errors';
 import { useLinkToken } from '@/lib/hooks/useLinkToken';
 import Link from 'next/link';
 import { useT } from '@/components/providers/useT';
 import { AuthField, AuthLoading, AuthNotice } from '@/components/auth/AuthForm';
+import { PasswordInput } from '@/components/auth/PasswordInput';
 import { useAuthAppearance } from '@/site-ui/appearance';
 import { AuthPageFrame } from '@/site-ui/SiteUiBoundary';
+import { useHydrated } from '@/lib/hooks/useHydrated';
 
 export const dynamic = 'force-dynamic';
 
@@ -37,6 +39,10 @@ function ResetPasswordContent() {
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState(false);
+  // The link the gateway refused: show recovery instead of a form that can
+  // never succeed.
+  const [linkRejected, setLinkRejected] = useState(false);
+  const hydrated = useHydrated();
   // The shared password rules and match check, rebuilt per translator so the
   // messages resolve through the same slots the signup form uses.
   const resetPasswordSchema = useMemo(() => {
@@ -52,11 +58,7 @@ function ResetPasswordContent() {
       });
   }, [t]);
 
-  useEffect(() => {
-    if (!token) {
-      setError(t('auth.reset.invalid_token', 'Invalid or missing reset token'));
-    }
-  }, [token, t]);
+  const linkInvalid = linkRejected || !token;
 
   const {
     register,
@@ -79,6 +81,20 @@ function ResetPasswordContent() {
       await resetPassword(token, data.password);
       setSuccess(true);
     } catch (err) {
+      // A password reset link that the gateway says is unusable is a dead end
+      // for this form; offer a new link instead of the same fields again.
+      if (
+        err instanceof APIError &&
+        [
+          'RESET_TOKEN_INVALID',
+          'RESET_TOKEN_EXPIRED',
+          'RESET_TOKEN_USED',
+          'INVALID_TOKEN',
+        ].includes(err.code)
+      ) {
+        setLinkRejected(true);
+        return;
+      }
       setError(getErrorMessage(err));
     } finally {
       setIsLoading(false);
@@ -105,6 +121,33 @@ function ResetPasswordContent() {
     );
   }
 
+  if (linkInvalid) {
+    return (
+      <AuthPageFrame
+        page="reset-password"
+        kicker={t('auth.reset.invalid_link_kicker', 'LINK EXPIRED')}
+        title={t('auth.reset.invalid_link_title', 'This reset link is invalid or has expired')}
+        subtitle={t(
+          'auth.reset.invalid_link_body',
+          'Request a new reset link and open the latest email we send you.',
+        )}
+      >
+        <div className={skin.form} data-auth="form">
+          <Link href="/forgot-password" className={skin.submit} data-auth="submit" prefetch={false}>
+            {t('auth.reset.request_new', 'Request a new reset link')}
+          </Link>
+          <Link
+            href="/login"
+            className="mx-auto inline-flex min-h-8 items-center text-sm font-medium text-blue-600 hover:text-blue-700"
+            prefetch={false}
+          >
+            {t('auth.reset.login_link', 'Log In')}
+          </Link>
+        </div>
+      </AuthPageFrame>
+    );
+  }
+
   return (
     <AuthPageFrame
       page="reset-password"
@@ -120,7 +163,7 @@ function ResetPasswordContent() {
         </>
       }
     >
-      <form onSubmit={handleSubmit(onSubmit)} className={skin.form} data-auth="form">
+      <form method="post" onSubmit={handleSubmit(onSubmit)} className={skin.form} data-auth="form">
         {error && <AuthNotice tone="error">{error}</AuthNotice>}
 
         <AuthField
@@ -132,12 +175,12 @@ function ResetPasswordContent() {
           )}
           error={errors.password?.message}
         >
-          <input
+          <PasswordInput
             id="password"
             className={errors.password?.message ? skin.inputError : skin.input}
             data-auth="control"
-            type="password"
             autoComplete="new-password"
+            disabled={!hydrated}
             {...register('password')}
           />
         </AuthField>
@@ -147,12 +190,12 @@ function ResetPasswordContent() {
           label={t('auth.reset.confirm_password_label', 'Confirm New Password')}
           error={errors.confirmPassword?.message}
         >
-          <input
+          <PasswordInput
             id="confirmPassword"
             className={errors.confirmPassword?.message ? skin.inputError : skin.input}
             data-auth="control"
-            type="password"
             autoComplete="new-password"
+            disabled={!hydrated}
             {...register('confirmPassword')}
           />
         </AuthField>
@@ -161,7 +204,7 @@ function ResetPasswordContent() {
           type="submit"
           className={skin.submit}
           data-auth="submit"
-          disabled={isLoading || !token}
+          disabled={isLoading || !token || !hydrated}
           aria-busy={isLoading}
         >
           {isLoading

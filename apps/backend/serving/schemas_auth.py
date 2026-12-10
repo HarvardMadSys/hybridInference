@@ -5,16 +5,115 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Annotated, Any, ClassVar, Literal
 
-from pydantic import BaseModel, EmailStr, Field, StringConstraints, field_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    EmailStr,
+    Field,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
 from pydantic.networks import validate_email
 
 from serving.accounting_api import MoneyInput, MoneyResponse
 from serving.config.site_identity import get_site_identity
+from serving.quota import quota_help
 from serving.schemas_organization import OrganizationRef
 from serving.utils.password import validate_password_strength
 from serving.utils.phone_auth import normalize_phone
 
-UserName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=50)]
+#: Shortest and longest display name (``users.user_name``), counted after the
+#: ends are trimmed.
+DISPLAY_NAME_MIN_LENGTH = 2
+DISPLAY_NAME_MAX_LENGTH = 50
+
+# What no display name may hold: the control characters (category Cc: tab, line
+# feed, carriage return, NUL, ESC, DEL and the C1 controls), the line and
+# paragraph separators, and the bidirectional embedding, override and isolate
+# controls, which reorder the text shown around them. A name is copied into
+# line-based reports, plain-text mail and admin pages, where any of these can
+# forge a line or hide text. Not ``str.isprintable``: that would also refuse
+# the full-width and no-break spaces and the zero-width non-joiner and joiner
+# (U+200C, U+200D) that real names and emoji sequences hold.
+_DISPLAY_NAME_REFUSED = r"\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069"
+_REFUSED_CHARACTER = re.compile(f"[{_DISPLAY_NAME_REFUSED}]")
+#: Lone surrogates (U+D800-U+DFFF): what a JSON ``\ud800`` escape decodes to,
+#: half of a UTF-16 pair. No UTF-8 text holds one, so PostgreSQL cannot store a
+#: name with one. A name a person sends never gets that far: the gateway
+#: refuses the request body first (a 400 from ``RequestBodyUnicodeMiddleware``),
+#: and pydantic, checking the name's length, refuses it too (``string_unicode``).
+_LONE_SURROGATES = r"\ud800-\udfff"
+#: A run of refused characters, lone surrogates and spaces (U+0020), matched
+#: whole, so a search never starts inside one and takes time linear in the
+#: name's length. Not `` *[...]+ *``: a search for that restarts at each space
+#: of a long run that no refused character follows and rescans the rest of the
+#: run, in time quadratic in its length.
+_REFUSED_OR_SPACE_RUN = re.compile(f"[ {_DISPLAY_NAME_REFUSED}{_LONE_SURROGATES}]+")
+#: How many characters of a provider's name are read. A display name keeps
+#: ``DISPLAY_NAME_MAX_LENGTH``, far fewer; reading no further bounds the time
+#: a name of any length takes to clean.
+_PROVIDER_NAME_READ_LENGTH = 1_000
+
+
+def check_display_name(value: str) -> str:
+    """Return *value*, a display name, if it holds no character a name may not.
+
+    Raises:
+        ValueError: It holds a control character, a line or paragraph
+            separator, or a bidirectional embedding, override or isolate
+            control.
+    """
+    if _REFUSED_CHARACTER.search(value):
+        raise ValueError(
+            "Name must not contain control characters, line breaks or text-direction controls"
+        )
+    return value
+
+
+#: A display name a person chooses: trimmed, 2-50 characters, and refused
+#: (422) when it holds a character :func:`check_display_name` refuses.
+UserName = Annotated[
+    str,
+    StringConstraints(
+        strip_whitespace=True,
+        min_length=DISPLAY_NAME_MIN_LENGTH,
+        max_length=DISPLAY_NAME_MAX_LENGTH,
+    ),
+    AfterValidator(check_display_name),
+]
+
+
+def _clean_run(run: re.Match[str]) -> str:
+    # Spaces alone are the name's own. A run with a refused character or a
+    # lone surrogate in it becomes one space when it holds whitespace, so the
+    # words it separated stay apart, and nothing otherwise.
+    text = run.group()
+    if not text.strip(" "):
+        return text
+    return " " if any(char.isspace() for char in text) else ""
+
+
+def display_name_from_provider(value: str | None) -> str | None:
+    """Return *value*, a name an identity provider sent, made fit to be a display name.
+
+    Cleaned, never refused, so a sign-in does not fail over the provider's
+    data. Only the first ``_PROVIDER_NAME_READ_LENGTH`` characters are read:
+    this runs on the event loop of a sign-in, in time linear in what it reads.
+    A run of the characters :func:`check_display_name` refuses and of lone
+    surrogates (U+D800-U+DFFF, which no database can store), together with
+    the spaces around it, becomes one space when it holds whitespace (a space,
+    a tab, a line break or another separator) and is dropped otherwise; runs
+    with only spaces between them count as one. The result is trimmed and cut
+    to ``DISPLAY_NAME_MAX_LENGTH`` characters; None when fewer than
+    ``DISPLAY_NAME_MIN_LENGTH`` remain.
+    """
+    if not value:
+        return None
+    name = _REFUSED_OR_SPACE_RUN.sub(_clean_run, value[:_PROVIDER_NAME_READ_LENGTH])
+    name = name.strip()[:DISPLAY_NAME_MAX_LENGTH].rstrip()
+    return name if len(name) >= DISPLAY_NAME_MIN_LENGTH else None
+
 
 # The sign-in name of an account created without an email address (the
 # first-run setup administrator). Stored lowercased; it can never contain
@@ -132,6 +231,34 @@ class BindEmailResponse(BaseModel):
     email_verified: bool
 
 
+class ConfirmEmailBindRequest(BaseModel):
+    """Add the address of a link ``POST /auth/email/bind`` sent to the account that asked.
+
+    ``token`` is the link's; the account that asked confirms, signed in.
+    """
+
+    token: str = Field(..., min_length=1, max_length=256)
+
+
+class EmailBindAccount(BaseModel):
+    """The account that asked for an address, named by what it signs in with.
+
+    ``kind`` says which: its ``email``, else its ``login_name``, else its
+    verified ``phone``, of which ``value`` holds only the last four digits. The
+    bind mail names it the same way.
+    """
+
+    kind: Literal["email", "login_name", "phone"]
+    value: str
+
+
+class EmailBindLink(BaseModel):
+    """What a link ``POST /auth/email/bind`` sent asks: the address, and for which account."""
+
+    email: str
+    account: EmailBindAccount | None = None
+
+
 # Authentication request/response schemas
 class SignupRequest(BaseModel):
     """User signup request.
@@ -204,11 +331,30 @@ class LogoutResponse(BaseModel):
     message: str
 
 
+class VerifyEmailRequest(BaseModel):
+    """A verification link's token, sent in the body rather than the address."""
+
+    token: str = Field(..., min_length=1, max_length=256)
+
+
 class VerifyEmailResponse(BaseModel):
-    """Email verification response."""
+    """Email verification response.
+
+    ``bind`` is set for a link that adds an address to an existing account
+    (``POST /auth/email/bind``): opening it changes nothing, ``email_verified``
+    is false, and the account that asked adds the address signed in, with
+    ``POST /auth/email/bind/confirm``.
+
+    ``email`` is set, with ``email_verified`` false, when
+    ``POST /auth/verify-email/preview`` describes a sign-up link not yet
+    followed: the address it verifies once its owner asks, with
+    ``POST /auth/verify-email``.
+    """
 
     message: str
     email_verified: bool
+    bind: EmailBindLink | None = None
+    email: str | None = None
 
 
 # User info schemas
@@ -382,9 +528,9 @@ class SetupAdminRequest(BaseModel):
         if value is None or not value.strip():
             return None
         value = value.strip()
-        if not 2 <= len(value) <= 50:
+        if not DISPLAY_NAME_MIN_LENGTH <= len(value) <= DISPLAY_NAME_MAX_LENGTH:
             raise ValueError("Display name must be 2-50 characters")
-        return value
+        return check_display_name(value)
 
 
 AVATAR_URL_PATTERN = re.compile(r"^data:image/(?:webp|png|jpeg);base64,[A-Za-z0-9+/=]+$")
@@ -504,26 +650,9 @@ class APIKeyResponse(BaseModel):
     created_at: datetime
 
 
-class APIKeyInfo(BaseModel):
-    """API key information (masked)."""
-
-    has_key: bool
-    api_key: str | None = None
-    key_prefix: str | None = None
-    key_masked: str | None = None
-    created_at: datetime | None = None
-    last_used_at: datetime | None = None
-    status: str | None = None
-    project_id: str | None = None
-    project_name: str | None = None
-
-
 class APIKeyListItem(MoneyResponse):
     """Single API key record for the current user."""
 
-    #: Always null: the listing never carries a full key. One saved key is
-    #: shown through ``POST /user/api-keys/{key_prefix}/reveal`` instead.
-    api_key: str | None = None
     key_prefix: str
     key_masked: str
     #: Whether the key's full value is saved, so that its owner can reveal it.
@@ -608,8 +737,12 @@ class QuotaInfo(MoneyResponse):
     max_concurrency: int | None = None
     reset_at: datetime | None = None
     reset_timezone: str = "UTC"
-    contact_email: str = Field(default_factory=lambda: get_site_identity().support_email)
-    increase_request_message: str = Field(default_factory=lambda: _quota_message())
+    #: The three below come from one site-identity read (:meth:`_quota_help`).
+    contact_email: str = ""
+    #: The deployment's ``SITE_QUOTA_NOTE``, empty when it has none: the console
+    #: shows it as written, and otherwise its own translated invitation to email.
+    quota_note: str = ""
+    increase_request_message: str = ""
 
     daily_limit: float | None = None
     monthly_limit: float | None = None
@@ -617,20 +750,26 @@ class QuotaInfo(MoneyResponse):
     spent_month: float | None = None
     remaining_today: float | None = None
 
+    @model_validator(mode="before")
+    @classmethod
+    def _quota_help(cls, value: Any) -> Any:
+        """Fill the contact, the note and the message from one site-identity read.
 
-def _quota_message() -> str:
-    """Ask for more quota, naming an address only when there is one.
-
-    A deployment that has configured no support address renders the empty
-    string, and "Email  and explain your use case." reads as a bug in the
-    product rather than as a gap in its configuration. Same rule as the 429
-    path and the OpenRouter attribution headers: say the true thing or say
-    nothing, never say a blank.
-    """
-    contact = get_site_identity().support_email
-    if contact:
-        return f"Need more quota? Email {contact} and explain your use case."
-    return "Need more quota? Contact the operator of this deployment and explain your use case."
+        One read keeps the three from one snapshot of the settings, and the
+        message follows the contact and note this response carries.
+        """
+        keys = ("contact_email", "quota_note", "increase_request_message")
+        if not isinstance(value, dict) or all(key in value for key in keys):
+            return value
+        result = dict(value)
+        identity = get_site_identity()
+        result.setdefault("contact_email", identity.support_email)
+        result.setdefault("quota_note", identity.quota_note)
+        result.setdefault(
+            "increase_request_message",
+            quota_help(contact_email=result["contact_email"], quota_note=result["quota_note"]),
+        )
+        return result
 
 
 class UsageStats(MoneyResponse):
@@ -671,6 +810,141 @@ class UsageResponse(BaseModel):
     period: str
     quota: QuotaInfo
     usage: UsageStats
+
+
+class UsageActivityDay(UsageStats):
+    """One UTC day of the account's usage, with the figures ``/user/usage`` reports."""
+
+    bucket: datetime = Field(description="The UTC midnight that starts the day")
+
+
+class UsageActivityUsage(MoneyResponse):
+    """One group of the breakdown's requests: how they ended, and their tokens and cost."""
+
+    requests: int = 0
+    ok: int = Field(default=0, description="Requests that ended below status 400")
+    failed: int = Field(
+        default=0, description="Requests that ended at status 400 or above, waits excluded"
+    )
+    queued: int = Field(
+        default=0,
+        description="Requests the model could not take: it waited for capacity and nothing ran",
+    )
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    cached_tokens: int = Field(
+        default=0, description="Input tokens served from the prompt cache; part of prompt_tokens"
+    )
+    cost_usd: float = 0.0
+
+    cost: float | None = None
+
+
+class UsageActivityModel(UsageActivityUsage):
+    """One model of the breakdown: the requests that asked for it, and how they ended."""
+
+    model_id: str
+    avg_latency_ms: float | None = Field(
+        default=None, description="Mean latency of the OK requests; null when none recorded one"
+    )
+    avg_ttft_ms: float | None = Field(
+        default=None,
+        description="Mean time to first token of the OK requests that streamed; null for none",
+    )
+    p50_latency_ms: float | None = Field(
+        default=None, description="Median latency of the OK requests; null when none recorded one"
+    )
+    output_tokens_per_sec: float | None = Field(
+        default=None,
+        description=(
+            "Median output speed of the OK streams, in tokens a second after the first; "
+            "null when none decoded long enough to measure one"
+        ),
+    )
+
+
+class UsageActivityKey(UsageActivityUsage):
+    """The requests made with one API key, or without any."""
+
+    source: Literal["key", "no_key", "other"] = Field(
+        description=(
+            "key: one of the account's API keys; no_key: requests made without an API "
+            "key, such as the console's; other: keys the account no longer has"
+        )
+    )
+    key_prefix: str | None = Field(default=None, description="The key's prefix, for source key")
+    name: str | None = Field(default=None, description="The key's name, if it has one")
+    active: bool | None = Field(
+        default=None, description="Whether the key is still active; null unless source is key"
+    )
+
+
+class UsageActivityFailure(BaseModel):
+    """How many of the breakdown's failed requests ended with one status."""
+
+    status_code: int
+    requests: int
+
+
+class UsageActivityBreakdown(BaseModel):
+    """How the period's newest requests ended, their speed, and what they used."""
+
+    requests: int = Field(description="Requests covered: ok, failed and queued add up to it")
+    ok: int
+    failed: int
+    queued: int
+    window: int = Field(description="The most requests a breakdown covers: the newest")
+    capped: bool = Field(
+        description=(
+            "True when the period had more requests than window: the breakdown "
+            "covers only its newest ones"
+        )
+    )
+    avg_latency_ms: float | None = None
+    avg_ttft_ms: float | None = None
+    p50_latency_ms: float | None = Field(
+        default=None, description="Median latency of the OK requests"
+    )
+    p95_latency_ms: float | None = Field(
+        default=None, description="95th percentile latency of the OK requests"
+    )
+    p50_ttft_ms: float | None = Field(
+        default=None, description="Median time to first token of the OK streams"
+    )
+    p95_ttft_ms: float | None = Field(
+        default=None, description="95th percentile time to first token of the OK streams"
+    )
+    models: list[UsageActivityModel] = Field(
+        description="One entry per model, the highest cost first, then the most requests"
+    )
+    keys: list[UsageActivityKey] = Field(
+        default_factory=list,
+        description="One entry per API key, the highest cost first, then the most requests",
+    )
+    failures: list[UsageActivityFailure] = Field(
+        default_factory=list,
+        description="The failed requests by status, the commonest first; model-queued excluded",
+    )
+
+
+class UsageActivityResponse(BaseModel):
+    """The account's usage day by day over a period, and a breakdown of its requests."""
+
+    period: Literal["7d", "30d"]
+    days: list[UsageActivityDay] = Field(
+        description="Every UTC day of the period, oldest first, today the last"
+    )
+    previous: UsageStats | None = Field(
+        default=None,
+        description=(
+            "The totals of the as many UTC days before the period, to compare with; "
+            "null when they could not be read in time"
+        ),
+    )
+    breakdown: UsageActivityBreakdown | None = Field(
+        default=None,
+        description="Null when it could not be read in time; the days are answered all the same",
+    )
 
 
 # Password reset schemas (optional, for future)
@@ -744,6 +1018,26 @@ class DeleteAccountResponse(BaseModel):
 
 
 # Recent requests schemas
+#: The kinds of provider RouteWise chooses among (``routing.routewise.candidates.ProviderType``).
+RouteWiseProviderType = Literal["on_demand", "quota", "concurrency"]
+
+
+class RecentRequestRouteWise(BaseModel):
+    """What a user's request log shows of the RouteWise decision that served a request.
+
+    RouteWise stores its whole decision with the request: each candidate
+    endpoint with its cost and expected latency, the provider accounts' quota
+    and concurrency state, and each failed attempt with its error. An endpoint
+    id names where the endpoint is (``local-12003``, ``12-api``), and an error
+    can quote an internal address. The console shows the kind of provider that
+    served the request and whether a hedge's backup won; the provider is the
+    row's own.
+    """
+
+    selected_provider_type: RouteWiseProviderType | None = None
+    backup_won: bool | None = None
+
+
 class RecentRequestItem(MoneyResponse):
     """A single API request log entry (user-facing)."""
 
@@ -767,7 +1061,7 @@ class RecentRequestItem(MoneyResponse):
     # capacity and nothing ran. ``error`` is the scrubbed text, which does not
     # say so; the dashboard shows the row as a wait, not as a failed request.
     model_queued: bool = False
-    routewise: dict[str, Any] | None = None
+    routewise: RecentRequestRouteWise | None = None
     # "embedding" for /v1/embeddings traffic; None (legacy) implies a
     # chat/completion request.
     request_type: str | None = None

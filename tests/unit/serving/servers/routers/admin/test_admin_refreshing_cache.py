@@ -1,4 +1,4 @@
-"""The refreshing cache behind the Providers tab's slow admin views.
+"""The refreshing cache behind Routing → Performance's slow admin views.
 
 ``_refreshing_cache.RefreshingResult`` keeps one expensive result per key, and
 through a ``ResultStore`` across restarts. No request waits for a refresh: a

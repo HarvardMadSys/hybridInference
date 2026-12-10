@@ -3,8 +3,8 @@
 config/examples/models.openrouter.json is the out-of-the-box catalog for a
 fresh deployment (the "default route": one OPENROUTER_API_KEY and requests
 flow, plus a local-first hybrid demo). This test freezes that promise: the
-example registers through ``register_from_models_yaml`` exactly like the
-production catalog does.
+example registers through ``register_from_models_document`` exactly like
+the production catalog does.
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ import re
 from pathlib import Path
 
 from routing.routers import FixedRouter
-from serving.servers import registry
+from tests.fixtures.model_catalog import register_models_file
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 EXAMPLE_YAML = REPO_ROOT / "config" / "examples" / "models.openrouter.json"
@@ -28,7 +28,7 @@ def test_example_registry_registers_with_one_key(monkeypatch):
     monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-example-dummy")
 
     exe = FixedRouter()
-    count, infos = registry.register_from_models_yaml(exe, EXAMPLE_YAML)
+    count, infos = register_models_file(exe, EXAMPLE_YAML)
 
     assert count == 3
     assert set(exe.routes) == {"llama-3.3-70b", "llama-3.1-8b", "llama-3.1-8b-hybrid"}
@@ -62,9 +62,7 @@ def test_empty_catalog_names_the_variable_that_would_fix_it(monkeypatch, caplog)
 
     exe = FixedRouter()
     with caplog.at_level(logging.ERROR, logger="serving.servers.registry"):
-        count, _infos = registry.register_from_models_yaml(
-            exe, EXAMPLE_YAML, continue_on_missing_env=True
-        )
+        count, _infos = register_models_file(exe, EXAMPLE_YAML, continue_on_missing_env=True)
 
     assert count == 0
     errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]

@@ -289,7 +289,8 @@ function pyLiteral(value: unknown, indent = 0): string {
   if (Array.isArray(value)) {
     if (value.length === 0) return '[]';
     const items = value.map((item) => pyLiteral(item, indent + 4));
-    if (items.every((item) => !item.includes('\n'))) return `[${items.join(', ')}]`;
+    const inline = `[${items.join(', ')}]`;
+    if (items.every((item) => !item.includes('\n')) && inline.length <= 72) return inline;
     return `[\n${items.map((item) => `${' '.repeat(indent + 4)}${item},`).join('\n')}\n${pad}]`;
   }
   if (typeof value === 'object') {
@@ -298,8 +299,9 @@ function pyLiteral(value: unknown, indent = 0): string {
     const items = entries.map(
       ([key, item]) => `${JSON.stringify(key)}: ${pyLiteral(item, indent + 4)}`,
     );
-    if (items.length <= 3 && items.every((item) => !item.includes('\n'))) {
-      return `{${items.join(', ')}}`;
+    const inline = `{${items.join(', ')}}`;
+    if (items.length <= 3 && items.every((item) => !item.includes('\n')) && inline.length <= 72) {
+      return inline;
     }
     return `{\n${items.map((item) => `${' '.repeat(indent + 4)}${item},`).join('\n')}\n${pad}}`;
   }

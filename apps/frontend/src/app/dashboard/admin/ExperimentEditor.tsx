@@ -16,10 +16,13 @@ import {
 import {
   getExperiment,
   EXPERIMENT_SURFACES,
+  MAX_PROMPT_EDIT_CHARS,
+  promptEditChars,
   surfacesServedBy,
   type AdminModelVisibilityItem,
   type Experiment,
   type ExperimentLimits,
+  type ExperimentPromptEdit,
   type ExperimentSampleBy,
   type ExperimentSourceFilter,
   type ExperimentStreamFilter,
@@ -82,10 +85,24 @@ const SAMPLE_BY_OPTIONS: ReadonlyArray<{
 /**
  * What a variant may change, one option per kind this release can edit. An
  * engine variant sends the shadow upstream elsewhere; everything before the
- * upstream call runs as it did for the user's request.
+ * upstream call runs as it did for the user's request. A prompt variant also
+ * adds text to the shadow's prompt.
  */
 const KIND_OPTIONS: ReadonlyArray<SelectOption<ExperimentVariant['kind']>> = [
   { value: 'engine', label: 'Engine: another route, model or router' },
+  { value: 'prompt', label: "Prompt: add text to the shadow's prompt" },
+];
+
+const KIND_HINTS: Record<ExperimentVariant['kind'], string> = {
+  engine:
+    "An engine variant sends the shadow upstream elsewhere; everything before the upstream call runs as it did for the user's request.",
+  prompt:
+    "A prompt variant adds text to the shadow's prompt and sends it to the target. The user's request runs as they sent it, and is what the shadow is compared with.",
+};
+
+const PLACE_OPTIONS: ReadonlyArray<SelectOption<ExperimentPromptEdit['at']>> = [
+  { value: 'end', label: 'At the end' },
+  { value: 'start', label: 'At the start' },
 ];
 
 const TARGET_MODE_OPTIONS: ReadonlyArray<SelectOption<'route' | 'router'>> = [
@@ -140,6 +157,12 @@ export interface ExperimentDraft {
   targetModel: string;
   /** `''` for a weighted pick among the target model's live routes. */
   targetRouteId: string;
+  /** A prompt variant's text for the system prompt; only whitespace adds none. */
+  systemText: string;
+  systemAt: ExperimentPromptEdit['at'];
+  /** A prompt variant's text for the last user message; only whitespace adds none. */
+  userText: string;
+  userAt: ExperimentPromptEdit['at'];
   ratePercent: string;
   sampleBy: ExperimentSampleBy;
   /** `''` keeps the stored salt, or gives a new experiment a fresh one. */
@@ -210,6 +233,10 @@ export function draftFrom(
       targetMode: 'route',
       targetModel: '',
       targetRouteId: '',
+      systemText: '',
+      systemAt: 'end',
+      userText: '',
+      userAt: 'end',
       ratePercent: '1',
       sampleBy: 'conversation',
       salt: '',
@@ -235,7 +262,7 @@ export function draftFrom(
     };
   }
   const expired = new Date(experiment.expires_at).getTime() <= Date.now();
-  const { target } = experiment.variant;
+  const { target, system, user } = experiment.variant;
   const { filters, caps } = experiment;
   return {
     experimentId: experiment.experiment_id,
@@ -246,6 +273,10 @@ export function draftFrom(
     targetMode: target.mode,
     targetModel: target.model,
     targetRouteId: target.route_id ?? '',
+    systemText: system?.text ?? '',
+    systemAt: system?.at ?? 'end',
+    userText: user?.text ?? '',
+    userAt: user?.at ?? 'end',
     ratePercent: formatNumber(experiment.rate * 100),
     sampleBy: experiment.sample_by,
     salt: '',
@@ -299,6 +330,11 @@ export function surfacesForMode(
     return [...served, ...unknown];
   }
   return surfaces.filter((surface) => served.includes(surface) || !known.includes(surface));
+}
+
+/** The edit a prompt variant makes to one part of the prompt, or null when its text adds nothing. */
+function promptEdit(text: string, at: ExperimentPromptEdit['at']): ExperimentPromptEdit | null {
+  return text.trim() ? { at, text } : null;
 }
 
 function ids(text: string): string[] {
@@ -367,13 +403,26 @@ export function buildPayload(
   if (draft.targetMode === 'router' && sameModel && draft.targetModel.trim()) {
     problems.targetModel = 'A router target must be another model than the source.';
   }
+  // A prompt variant may take a weighted pick among the source's own routes:
+  // its shadows' prompts differ from the users', so it is no A/A test.
   if (
+    draft.kind === 'engine' &&
     draft.targetMode === 'route' &&
     sameModel &&
     !draft.targetRouteId &&
     draft.targetModel.trim()
   ) {
     problems.targetRouteId = 'On the source model, choose the route to send shadows to.';
+  }
+  const systemEdit = promptEdit(draft.systemText, draft.systemAt);
+  const userEdit = promptEdit(draft.userText, draft.userAt);
+  if (draft.kind === 'prompt') {
+    const tooLong = `At most ${MAX_PROMPT_EDIT_CHARS.toLocaleString('en-US')} characters.`;
+    if (promptEditChars(draft.systemText) > MAX_PROMPT_EDIT_CHARS) problems.systemText = tooLong;
+    if (promptEditChars(draft.userText) > MAX_PROMPT_EDIT_CHARS) problems.userText = tooLong;
+    if (!systemEdit && !userEdit) {
+      problems.userText = 'Add text to the system prompt, the user message or both.';
+    }
   }
   if (draft.surfaces.length === 0) problems.surfaces = 'Choose at least one API.';
   else if (draft.targetMode === 'router' && draft.surfaces.includes('messages')) {
@@ -435,6 +484,7 @@ export function buildPayload(
         model: draft.targetModel.trim(),
         route_id: draft.targetMode === 'route' && draft.targetRouteId ? draft.targetRouteId : null,
       },
+      ...(draft.kind === 'prompt' ? { system: systemEdit, user: userEdit } : {}),
     },
     rate: Number.isFinite(rate) ? Number((rate / 100).toPrecision(12)) : 0,
     sample_by: draft.sampleBy,
@@ -494,9 +544,7 @@ export function sharedEndpoint(
 ): { route: ProviderRoute; userModel: string } | null {
   const userModels = new Set(
     visibility
-      .filter(
-        (item) => item.effective_required_role !== 'admin' || (item.reserved_for ?? []).length > 0,
-      )
+      .filter((item) => item.effective_required_role !== 'admin' || item.reserved_for.length > 0)
       .map((item) => item.model_id),
   );
   const userEndpoints = new Map<string, string>();
@@ -634,7 +682,7 @@ export function ExperimentEditor({
     [visibility],
   );
   const reservedFor = useMemo(
-    () => new Map(visibility.map((item) => [item.model_id, item.reserved_for ?? []])),
+    () => new Map(visibility.map((item) => [item.model_id, item.reserved_for])),
     [visibility],
   );
   const targetRoutes = useMemo(
@@ -855,11 +903,7 @@ export function ExperimentEditor({
                   />
                 )}
               </Field>
-              <Field
-                label="Kind"
-                htmlFor={fieldId('kind')}
-                hint="An engine variant sends the shadow upstream elsewhere; everything before the upstream call runs as it did for the user's request."
-              >
+              <Field label="Kind" htmlFor={fieldId('kind')} hint={KIND_HINTS[draft.kind]}>
                 <Select<ExperimentDraft['kind']>
                   id={fieldId('kind')}
                   className="w-full"
@@ -893,7 +937,9 @@ export function ExperimentEditor({
                 hint={
                   draft.targetMode === 'router'
                     ? 'Its own router picks among its routes and learns from the shadows, so it must be a model only administrators may use, with endpoint ids of its own.'
-                    : 'The source model, to try another of its routes, or another model.'
+                    : draft.kind === 'prompt'
+                      ? 'The source model, to compare on its own routes, or another model.'
+                      : 'The source model, to try another of its routes, or another model.'
                 }
               >
                 {pickers ? (
@@ -938,9 +984,10 @@ export function ExperimentEditor({
                       value={draft.targetRouteId}
                       onValueChange={(value) => set('targetRouteId', value)}
                       options={[
-                        // Only another model may take a weighted pick; on the
-                        // source model one route must be named.
-                        ...(sameModel
+                        // Only another model, or a prompt variant, may take a
+                        // weighted pick; on the source model an engine
+                        // variant must name one route.
+                        ...(sameModel && draft.kind === 'engine'
                           ? []
                           : [{ value: '', label: 'Weighted pick among its live routes' }]),
                         ...(draft.targetRouteId && !chosenRoute
@@ -966,7 +1013,11 @@ export function ExperimentEditor({
                       className={input('targetRouteId', 'font-mono')}
                       value={draft.targetRouteId}
                       onChange={(event) => set('targetRouteId', event.target.value)}
-                      placeholder={sameModel ? '' : 'Empty: weighted pick among its live routes'}
+                      placeholder={
+                        sameModel && draft.kind === 'engine'
+                          ? ''
+                          : 'Empty: weighted pick among its live routes'
+                      }
                       disabled={busy}
                     />
                   )}
@@ -977,6 +1028,17 @@ export function ExperimentEditor({
               <AdminNotice tone="warning">
                 This route is disabled. A running experiment cannot send shadows to it: enable the
                 route, or save the experiment stopped.
+              </AdminNotice>
+            ) : null}
+            {draft.kind === 'prompt' &&
+            draft.targetMode === 'route' &&
+            sameModel &&
+            !draft.targetRouteId &&
+            !draft.allowSharedCapacity ? (
+              <AdminNotice tone="warning">
+                A weighted pick among {draft.targetModel}&apos;s live routes sends shadows where
+                users&apos; requests go, so they would compete with them. A running experiment is
+                refused unless it allows shared capacity (below).
               </AdminNotice>
             ) : null}
             {chosenRoute && chosenRoute.effective_weight > 0 && !draft.allowSharedCapacity ? (
@@ -1007,6 +1069,71 @@ export function ExperimentEditor({
               </AdminNotice>
             ) : null}
           </Fieldset>
+
+          {draft.kind === 'prompt' ? (
+            <Fieldset legend="The change to the shadow's prompt">
+              <p className={FIELD_HINT}>
+                The text is added as written: joined to what is there by a blank line, or as a part
+                of its own where the content is made of parts. Only the shadow&apos;s prompt
+                changes. A request with no place for the change, such as one without a user message,
+                is declined rather than run without it.
+              </p>
+              <div className="grid gap-3 sm:grid-cols-[1fr_11rem]">
+                <Field
+                  label="Add to the system prompt"
+                  htmlFor={fieldId('systemText')}
+                  problem={shown.systemText}
+                  hint="Empty adds nothing. A request without a system prompt gets one."
+                >
+                  <textarea
+                    id={fieldId('systemText')}
+                    className={input('systemText')}
+                    rows={3}
+                    value={draft.systemText}
+                    onChange={(event) => set('systemText', event.target.value)}
+                    aria-invalid={Boolean(shown.systemText)}
+                    disabled={busy}
+                  />
+                </Field>
+                <Field label="Where in the system prompt" htmlFor={fieldId('systemAt')}>
+                  <Select<ExperimentPromptEdit['at']>
+                    id={fieldId('systemAt')}
+                    className="w-full"
+                    value={draft.systemAt}
+                    onValueChange={(value) => set('systemAt', value)}
+                    options={PLACE_OPTIONS}
+                    disabled={busy}
+                  />
+                </Field>
+                <Field
+                  label="Add to the last user message"
+                  htmlFor={fieldId('userText')}
+                  problem={shown.userText}
+                  hint='Empty adds nothing. For example "Be concise." at the end.'
+                >
+                  <textarea
+                    id={fieldId('userText')}
+                    className={input('userText')}
+                    rows={3}
+                    value={draft.userText}
+                    onChange={(event) => set('userText', event.target.value)}
+                    aria-invalid={Boolean(shown.userText)}
+                    disabled={busy}
+                  />
+                </Field>
+                <Field label="Where in the user message" htmlFor={fieldId('userAt')}>
+                  <Select<ExperimentPromptEdit['at']>
+                    id={fieldId('userAt')}
+                    className="w-full"
+                    value={draft.userAt}
+                    onValueChange={(value) => set('userAt', value)}
+                    options={PLACE_OPTIONS}
+                    disabled={busy}
+                  />
+                </Field>
+              </div>
+            </Fieldset>
+          ) : null}
 
           <Fieldset legend="Sampling">
             <div className="grid gap-3 sm:grid-cols-3">

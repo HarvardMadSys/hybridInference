@@ -12,6 +12,15 @@ The console's access token lives in page memory and travels in the
 ``Authorization`` header, which a navigation cannot carry. So every write here
 that acts for a signed-in account is a ``POST`` with that header; the callback,
 a navigation, acts only on what the flow row recorded when it was started.
+
+No other host may set these cookies. One that could would bind its own flow to
+someone else's browser, and finish its sign-in there, or leave an identity of
+its own waiting to be linked. So their names take ``__Host-`` behind HTTPS
+without ``COOKIE_DOMAIN``, which a browser accepts only from the host itself,
+and ``__Secure-`` with ``COOKIE_DOMAIN``, whose every host is then trusted
+(:func:`serving.auth.cookies.gateway_cookie_scope`). Where another host can
+still add a copy, a request that carries one of them more than once is not
+chosen between: the callback claims no flow and expires every copy.
 """
 
 from __future__ import annotations
@@ -28,6 +37,15 @@ from serving import organizations
 from serving.audit import AuditActor, AuditTarget
 from serving.auth import oidc, sso_accounts
 from serving.auth.browser_sessions import prepare_sign_in
+from serving.auth.cookies import (
+    cookie_stem,
+    cookie_values,
+    copies_to_act_on,
+    expire_every_copy,
+    gateway_cookie_scope,
+    only_cookie,
+)
+from serving.auth.request_origin import require_console_origin
 from serving.config import sso as sso_config
 from serving.config.settings import get_settings, get_signup_notify_emails
 from serving.schemas_auth import (
@@ -60,7 +78,11 @@ from serving.utils.sso_rate_limit import check_and_record_sso_start
 if TYPE_CHECKING:
     from serving.config.sso import SsoProvider
 
-router = APIRouter(prefix="/auth/sso", tags=["Authentication"])
+# A POST here must come from the console (serving.auth.request_origin); the
+# callback is a GET, a navigation from the provider.
+router = APIRouter(
+    prefix="/auth/sso", tags=["Authentication"], dependencies=[Depends(require_console_origin)]
+)
 logger = get_logger(__name__)
 
 #: How long a redirect to a provider, and an identity waiting to be linked, stay good.
@@ -76,6 +98,15 @@ _LOGIN_PAGE = "/login"
 # -- small helpers --------------------------------------------------------------
 
 
+def _cookie_name(suffix: str) -> str:
+    """A cookie of these routes: the session cookie's stem and *suffix*, with their prefix.
+
+    ``__Host-``, ``__Secure-`` or none, as :func:`gateway_cookie_scope` finds
+    the deployment allows, the same prefix the session cookie gets.
+    """
+    return f"{gateway_cookie_scope(_COOKIE_PATH).prefix}{cookie_stem()}_{suffix}"
+
+
 def _flow_cookie(purpose: str) -> str:
     """The cookie that binds a flow of one purpose to the browser that started it.
 
@@ -83,15 +114,15 @@ def _flow_cookie(purpose: str) -> str:
     site; with a cookie of its own it cannot replace the binding of a
     confirmation or a link the signed-in user is in the middle of.
     """
-    return f"{get_settings().refresh_token_cookie_name}_sso_flow_{purpose}"
+    return _cookie_name(f"sso_flow_{purpose}")
 
 
 def _link_cookie() -> str:
-    return f"{get_settings().refresh_token_cookie_name}_sso_link"
+    return _cookie_name("sso_link")
 
 
 def _set_cookie(response: Response, name: str, value: str, lifetime: timedelta) -> None:
-    settings = get_settings()
+    scope = gateway_cookie_scope(_COOKIE_PATH)
     # Always Lax, whatever the site-wide setting: the provider sends the browser
     # back in a cross-site navigation, which a Strict cookie would not join.
     response.set_cookie(
@@ -99,22 +130,30 @@ def _set_cookie(response: Response, name: str, value: str, lifetime: timedelta) 
         value=value,
         max_age=int(lifetime.total_seconds()),
         httponly=True,
-        secure=settings.cookie_secure,
+        secure=scope.secure,
         samesite="lax",
-        domain=settings.cookie_domain,
-        path=_COOKIE_PATH,
+        domain=scope.domain,
+        path=scope.path,
     )
 
 
 def _clear_cookie(response: Response, name: str) -> None:
-    settings = get_settings()
+    scope = gateway_cookie_scope(_COOKIE_PATH)
     response.delete_cookie(
         key=name,
         httponly=True,
-        secure=settings.cookie_secure,
+        secure=scope.secure,
         samesite="lax",
-        domain=settings.cookie_domain,
-        path=_COOKIE_PATH,
+        domain=scope.domain,
+        path=scope.path,
+    )
+
+
+def _clear_every_copy(request: Request, response: Response, name: str) -> None:
+    """Expire each copy of cookie *name* the request carried, wherever it was set."""
+    scope = gateway_cookie_scope(_COOKIE_PATH)
+    expire_every_copy(
+        request, response, name, domain=scope.domain, secure=scope.secure, samesite="lax"
     )
 
 
@@ -395,15 +434,21 @@ async def sso_callback(
     Always answers with a redirect to a console page. The flow is claimed
     first, exactly once, and only by the browser that started it at this
     provider; then the code is exchanged and the identity validated; then the
-    flow's purpose decides what the identity is used for.
+    flow's purpose decides what the identity is used for. A request that
+    carries a flow cookie more than once claims nothing.
     """
     if not op_store or await refresh_setup_state():
         return _login_error("unavailable")
-    bindings = [
-        oidc.hash_value(value)
-        for purpose in _PURPOSES
-        if (value := request.cookies.get(_flow_cookie(purpose)))
-    ]
+    names = [_flow_cookie(purpose) for purpose in _PURPOSES]
+    repeated = [name for name in names if len(cookie_values(request, name)) > 1]
+    if repeated:
+        # A copy another host set, beside or instead of the browser's own:
+        # neither is chosen, no flow is claimed, and every copy is expired.
+        response = _login_error("expired")
+        for name in repeated:
+            _clear_every_copy(request, response, name)
+        return response
+    bindings = [oidc.hash_value(value) for name in names if (value := only_cookie(request, name))]
     # One statement finds the flow, checks that this browser holds its cookie
     # and that this is the provider it was started at, and marks it used. A
     # request that fails any of these changes nothing: the flow stays good for
@@ -554,6 +599,30 @@ async def _finish_login(
         )
         return _login_error("browser_full")
 
+    target = _with_param(_LOGIN_PAGE, "sso", "complete")
+    response = _redirect(_with_param(target, "next", flow["return_to"]))
+    try:
+        await start_user_session(
+            op_store, response, browser, user, user_role=user.get("role") or "free", request=request
+        )
+    except HTTPException as exc:
+        if exc.status_code != 401:
+            raise
+        # The browser's cookie was rotated after this request read it: the
+        # sign-in added the account nowhere, and the page asks to start again.
+        await _record_login(
+            op_store,
+            request,
+            provider=provider,
+            email=identity.email or user.get("email"),
+            outcome="failure",
+            failure_reason="browser_session_changed",
+            user_id=user["id"],
+        )
+        return _login_error("expired")
+    # Only once the account is signed in: a sign-in refused above is no
+    # sign-in, and a success here makes its address a known one for the
+    # administrator-activity alerts.
     await op_store.update_user_last_login(user["id"])
     if resolution.identity_id:
         await op_store.touch_user_identity(resolution.identity_id)
@@ -565,11 +634,6 @@ async def _finish_login(
         outcome="success",
         failure_reason=None,
         user_id=user["id"],
-    )
-    target = _with_param(_LOGIN_PAGE, "sso", "complete")
-    response = _redirect(_with_param(target, "next", flow["return_to"]))
-    await start_user_session(
-        op_store, response, browser, user, user_role=user.get("role") or "free", request=request
     )
     logger.info(f"User signed in through single sign-on: {user['id']} ({provider.id})")
     return response
@@ -709,9 +773,10 @@ async def get_pending_link(
     Read from the browser's cookie, so the email never travels in a URL.
 
     Raises:
-        HTTPException: 404 when nothing is waiting, or it expired.
+        HTTPException: 404 when nothing is waiting, or it expired, or the
+            browser sent the cookie more than once.
     """
-    token = request.cookies.get(_link_cookie())
+    token = only_cookie(request, _link_cookie())
     pending = (
         await op_store.get_sso_pending_link(oidc.hash_value(token)) if token and op_store else None
     )
@@ -743,12 +808,13 @@ async def confirm_pending_link(
     accept an identity another person left waiting.
 
     Raises:
-        HTTPException: 404 when nothing is waiting or it expired; 409 when the
-            signed-in account has another email, already holds an identity
-            from the same provider, or the identity was linked elsewhere
-            meanwhile; 403 when the account is not active.
+        HTTPException: 404 when nothing is waiting or it expired, or the
+            browser sent the cookie more than once; 409 when the signed-in
+            account has another email, already holds an identity from the
+            same provider, or the identity was linked elsewhere meanwhile; 403
+            when the account is not active.
     """
-    token = request.cookies.get(_link_cookie())
+    token = only_cookie(request, _link_cookie())
     token_hash = oidc.hash_value(token) if token else None
     pending = await op_store.get_sso_pending_link(token_hash) if token_hash else None
     if pending is None:
@@ -803,11 +869,22 @@ async def cancel_pending_link(
     response: Response,
     op_store=Depends(get_operational_store),
 ) -> SsoMessageResponse:
-    """Drop the identity this browser left waiting; nothing is linked."""
-    token = request.cookies.get(_link_cookie())
-    if token and op_store:
-        await op_store.delete_sso_pending_link(oidc.hash_value(token))
-    _clear_cookie(response, _link_cookie())
+    """Drop the identity this browser left waiting; nothing is linked.
+
+    Each copy of the cookie the browser sent is dropped and expired: one
+    left behind, set by another host, would be what the browser has waiting.
+    Only so many copies are looked up
+    (:func:`~serving.auth.cookies.copies_to_act_on`); one beyond them is
+    expired unread.
+    """
+    if op_store:
+        for token in copies_to_act_on(request, _link_cookie()):
+            if token:
+                await op_store.delete_sso_pending_link(oidc.hash_value(token))
+    if len(cookie_values(request, _link_cookie())) > 1:
+        _clear_every_copy(request, response, _link_cookie())
+    else:
+        _clear_cookie(response, _link_cookie())
     return SsoMessageResponse(message="Single sign-on was not connected.")
 
 

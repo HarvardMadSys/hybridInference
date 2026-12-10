@@ -642,7 +642,7 @@ async def _get_cached_performance_metrics(
 
 
 async def warm_performance_caches(db_logger) -> None:
-    """Prepare the Providers tab's cached views before the first admin asks.
+    """Prepare Routing → Performance's cached views before the first admin asks.
 
     First the admin views' background indexes on api_logs -- the performance
     distributions' covering index and the request lists' source index -- each
@@ -873,7 +873,6 @@ def _build_recent_requests_filters(
     session_id: str | None = None,
     model_id: str | None = None,
     status_code: int | None = None,
-    errors_only: bool = False,
     outcome: str | None = None,
     request_type: str | None = None,
     source: str | None = None,
@@ -945,11 +944,9 @@ def _build_recent_requests_filters(
         params.append(status_code)
 
     # Outcome class: errors, errors excluding client disconnects, or the
-    # disconnects on their own. Supersedes the older ``errors_only`` boolean,
-    # which is still honored (as ``outcome="errors"``) when no outcome is given.
-    # The predicate is constant, so it composes with the LIMIT/OFFSET
-    # placeholders a caller appends after these params.
-    outcome_sql = resolve_request_outcome_filter(outcome, errors_only=errors_only)
+    # disconnects on their own. The predicate is constant, so it composes with
+    # the LIMIT/OFFSET placeholders a caller appends after these params.
+    outcome_sql = resolve_request_outcome_filter(outcome)
     if outcome_sql:
         clauses.append(outcome_sql)
 
@@ -1029,7 +1026,6 @@ async def admin_list_recent_requests(
     session_id: str | None = None,
     model_id: str | None = None,
     status_code: int | None = None,
-    errors_only: bool = False,
     outcome: str | None = None,
     request_type: str | None = None,
     source: str | None = None,
@@ -1055,15 +1051,13 @@ async def admin_list_recent_requests(
     - session_id: Filter to one session (exact match on ``api_logs.session_id``)
     - model_id: Filter by model ID
     - status_code: Filter by HTTP status code
-    - errors_only: If true, only show requests with errors. Equivalent to
-      ``outcome=errors``; kept for existing callers and bookmarked URLs
     - outcome: Outcome class to show — ``"all"``, ``"errors"`` (every non-2xx/3xx
       or errored row, client disconnects included), ``"client_disconnect"``
       (status 499 only), ``"errors_excluding_disconnects"`` (real failures,
       with the 499s filtered out) or ``"model_queued"`` (an on-demand model's
       upstream answering that it waits for capacity: a wait, so in neither
-      error class). Wins over ``errors_only``; an unrecognized value is a 422
-      rather than a silently unfiltered page
+      error class). An unrecognized value is a 422 rather than a silently
+      unfiltered page
     - request_type: ``"embedding"`` to show only embedding requests, ``"chat"``
       to exclude them; any other value (or omission) applies no type filter
     - source: ``"interactive"`` for the requests callers made directly,
@@ -1092,7 +1086,6 @@ async def admin_list_recent_requests(
         session_id=session_id,
         model_id=model_id,
         status_code=status_code,
-        errors_only=errors_only,
         outcome=outcome,
         request_type=request_type,
         source=source,
@@ -1483,8 +1476,8 @@ async def admin_recent_requests_performance(
       ``/recent-requests``
     - refresh: Bypass the short-lived per-filter cache (the panel's Refresh)
 
-    ``errors_only``, ``outcome`` and ``status_code`` are deliberately not
-    accepted — this view is always scoped to successful requests.
+    ``outcome`` and ``status_code`` are deliberately not accepted — this view
+    is always scoped to successful requests.
 
     Requires: Admin authentication (JWT or ADMIN_TOKEN)
     """
@@ -1699,8 +1692,8 @@ async def admin_recent_requests_offloads(
       ``/recent-requests``
     - refresh: Bypass the short-lived per-filter cache (the tab's Refresh)
 
-    ``errors_only``, ``outcome`` and ``status_code`` are not accepted: every
-    offloaded request is counted, and ``failed_count`` says how many failed.
+    ``outcome`` and ``status_code`` are not accepted: every offloaded request
+    is counted, and ``failed_count`` says how many failed.
 
     Requires: Admin authentication (JWT or ADMIN_TOKEN)
     """

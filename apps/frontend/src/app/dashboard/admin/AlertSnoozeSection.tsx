@@ -118,7 +118,7 @@ export function AlertSnoozeSection({ onToast }: AlertSnoozeSectionProps) {
   return (
     <AdminSection
       title="Alert Notifications"
-      description="Temporarily mute all outgoing backend alert notifications (e.g. during maintenance or a known incident). Alerting resumes automatically when the snooze elapses."
+      description="Temporarily mute outgoing backend alert notifications (e.g. during maintenance or a known incident). The administrator-activity alerts are still sent: only a confirmed mute of at most a day, under Alert Types, holds them. Alerting resumes automatically when the snooze elapses."
     >
       {error && (
         <div className="mb-3">

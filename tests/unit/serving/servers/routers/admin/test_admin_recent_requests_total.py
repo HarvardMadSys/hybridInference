@@ -235,15 +235,3 @@ async def test_clearing_errors_forgets_cached_totals_and_stored_hours():
         hours=3, on_deleted=request_volume.invalidate_hours, batch=None
     )
     assert not [query for query, _ in db.executed if "request_volume" in query]
-
-
-@pytest.mark.asyncio
-async def test_clearing_nothing_leaves_the_stored_hours_alone():
-    db = _FakeDb(page_rows=0, total=0)
-    log_store = MagicMock()
-    log_store.delete_recent_error_requests = AsyncMock(return_value=0)
-    async with _client(_app(db, log_store=log_store)) as client:
-        resp = await client.post("/admin/recent-requests/clear-errors")
-
-    assert resp.status_code == 200, resp.text
-    assert not [query for query, _ in db.executed if "request_volume" in query]

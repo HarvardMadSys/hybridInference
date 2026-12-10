@@ -8,7 +8,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: HybridInference \n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-01 00:20+0000\n"
+"POT-Creation-Date: 2026-12-10 01:24+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: zh_CN\n"
@@ -267,6 +267,29 @@ msgstr ""
 "密钥的预算、其项目的预算、账户的每日和每月额度，并在固定预估下限与预留上限之间预留一笔估算费用。完成后的费用计入账户、密钥和项目计数器。失败或取消的请求按计费点记录的金额收费；没有产生可计费用量的则不收费。"
 
 #: ../developer/accounting.md:42
+msgid ""
+"A stream the client or the request timeout cuts off is charged for what "
+"the upstream already did, including text a processor stripped from it, "
+"such as `<think>` blocks. After reasoning the stream did not show, such "
+"as Anthropic thinking or the reasoning an OpenAI-compatible upstream does"
+" without streaming it, it is charged at least what the upstream can have "
+"generated: the output cap the gateway sent, or, when less, "
+"`HIDDEN_REASONING_TOKENS_PER_SECOND` (**Admin → Settings → Routing**, "
+"2,000 by default) for each second since the request went upstream. A "
+"stream that runs to its end is charged the usage the upstream reports, so"
+" a route that hides reasoning needs `include_usage_in_stream`. "
+"[Authentication and quota](architecture.md#2-authentication-and-quota) "
+"gives the rules."
+msgstr ""
+"被客户端或请求超时中断的流，按上游已经完成的部分收费，包括处理器从流中去掉的文本（例如 `<think>` 块）。如果流有未展示的推理（例如 "
+"Anthropic 的思考，或兼容 OpenAI "
+"的上游没有流式返回的推理），至少按上游可能已经生成的输出收费：网关发送的输出上限；如果更少，则按请求发往上游以来的秒数乘以 "
+"`HIDDEN_REASONING_TOKENS_PER_SECOND`（在 **Admin → Settings → Routing** "
+"中设置，默认 2,000）计。运行到结束的流按上游报告的用量收费，所以隐藏推理的路由需要开启 "
+"`include_usage_in_stream`。规则见[认证与配额](architecture.md#2-authentication-"
+"and-quota)。"
+
+#: ../developer/accounting.md:44
 #, python-brace-format
 msgid ""
 "Projects, multiple API keys and per-key budgets are described in the "
@@ -301,7 +324,10 @@ msgid ""
 "cost its request log shows, except that a cost above the per-request "
 "ceiling is counted, and reported, as the ceiling. A free model's is `0`. "
 "A request whose price is unknown has no `cost_usd`."
-msgstr "`cost_usd` 是该请求计入调用方限额的费用，包括网关为它进行的结构化输出重试。它与请求日志显示的费用相同，但超过单次请求上限的费用按上限计入，也按上限报告。免费模型的为 `0`。价格未知的请求没有 `cost_usd`。"
+msgstr ""
+"`cost_usd` "
+"是该请求计入调用方限额的费用，包括网关为它进行的结构化输出重试。它与请求日志显示的费用相同，但超过单次请求上限的费用按上限计入，也按上限报告。免费模型的为"
+" `0`。价格未知的请求没有 `cost_usd`。"
 
 #: ../developer/accounting.md:66
 msgid ""
@@ -428,19 +454,12 @@ msgstr "预览是只读的。它显示新旧两个策略，并针对每个金额
 msgid ""
 "Run the same command with `--apply`. In one serializable transaction it "
 "fills every native amount at the rate, records `accounting:policy` and "
-"`accounting:migration` in `site_settings`, writes an audit row to "
-"`accounting_currency_migrations`, and raises the compatibility floor to "
-"`0022_ledger_currency`. Keep the JSON result and check that `applied` and"
-" `migration_complete` are true. The `*_usd` values are not touched. "
-"Running the same policy again returns `already_applied` and changes "
-"nothing; any other policy, including another rate, is refused."
-msgstr ""
-"加上 `--apply` 再运行同一条命令。它在一个可串行化事务中按汇率填写所有原生金额，在 `site_settings` 中记录 "
-"`accounting:policy` 和 `accounting:migration`，向 "
-"`accounting_currency_migrations` 写入一行审计记录，并把兼容下限提升到 "
-"`0022_ledger_currency`。保留输出的 JSON，确认 `applied` 和 `migration_complete` 为 "
-"true。`*_usd` 值不会被修改。以同一策略再次运行会返回 `already_applied` "
-"且不做任何改动；任何其他策略（包括不同的汇率）都会被拒绝。"
+"`accounting:migration` in `site_settings` and writes an audit row to "
+"`accounting_currency_migrations`. Keep the JSON result and check that "
+"`applied` and `migration_complete` are true. The `*_usd` values are not "
+"touched. Running the same policy again returns `already_applied` and "
+"changes nothing; any other policy, including another rate, is refused."
+msgstr "加上 `--apply` 再运行同一条命令。它在一个可串行化事务中按汇率填写所有原生金额，在 `site_settings` 中记录 `accounting:policy` 和 `accounting:migration`，并向 `accounting_currency_migrations` 写入一行审计记录。保留输出的 JSON，确认 `applied` 和 `migration_complete` 为 true。`*_usd` 值不会被修改。以同一策略再次运行会返回 `already_applied` 且不做任何改动；任何其他策略（包括不同的汇率）都会被拒绝。"
 
 #: ../developer/accounting.md:97
 msgid ""
@@ -475,43 +494,17 @@ msgstr ""
 msgid "Compatibility and rollback"
 msgstr "兼容性与回滚"
 
-#: ../developer/accounting.md
-msgid "Database"
-msgstr "数据库"
-
-#: ../developer/accounting.md
-msgid "Images that start on it"
-msgstr "可以在其上启动的镜像"
-
-#: ../developer/accounting.md
-msgid "USD, at `0022_ledger_currency`"
-msgstr "USD，处于 `0022_ledger_currency`"
-
-#: ../developer/accounting.md
-msgid "this release and the previous one (the revision only expands the schema)"
-msgstr "本版本和上一版本（该迁移只扩展库结构）"
-
-#: ../developer/accounting.md
-msgid "CNY, migrated by `ops/accounting_currency.py`"
-msgstr "CNY，已由 `ops/accounting_currency.py` 迁移"
-
-#: ../developer/accounting.md
+#: ../developer/accounting.md:108
 msgid ""
-"this release and later ones; older images refuse to start, because the "
-"compatibility floor is `0022_ledger_currency`"
-msgstr "本版本及之后的版本；更早的镜像会拒绝启动，因为兼容下限为 `0022_ledger_currency`"
+"Images older than `0022_ledger_currency` know only USD and would charge a"
+" CNY tariff as dollars. None of them starts on this release's database: "
+"its compatibility floor, `0030_legacy_orgs_unused` since "
+"`0042_drop_legacy_objects`, is later. A failed `--apply` rolls back its "
+"transaction: keep services stopped, fix the cause and run it again with "
+"the same inputs."
+msgstr "早于 `0022_ledger_currency` 的镜像只认识 USD，会把 CNY 价格当作美元计费。它们都无法在本版本的数据库上启动：自 `0042_drop_legacy_objects` 起，数据库的兼容下限为 `0030_legacy_orgs_unused`，晚于这些镜像。失败的 `--apply` 会回滚其事务：保持服务停止，修正原因后用相同的输入再次运行。"
 
-#: ../developer/accounting.md:113
-msgid ""
-"Older images know only USD and would charge a CNY tariff as dollars, "
-"which the floor prevents. A failed `--apply` rolls back its transaction: "
-"keep services stopped, fix the cause and run it again with the same "
-"inputs."
-msgstr ""
-"旧镜像只认识 USD，会把 CNY 价格当作美元计费，兼容下限阻止了这种情况。失败的 `--apply` "
-"会回滚其事务：保持服务停止，修正原因后用相同的输入再次运行。"
-
-#: ../developer/accounting.md:115
+#: ../developer/accounting.md:110
 msgid ""
 "An applied CNY policy cannot be reversed or given another rate in place. "
 "To go back, stop every client, restore the pre-migration backup and the "
@@ -524,23 +517,23 @@ msgstr ""
 "策略不能原地撤销，也不能改用其他汇率。要退回，需停止所有客户端，恢复迁移前的备份和之前的配置，并处理备份之后接受的写入。切勿通过编辑声明或策略行、或应用反向汇率来模拟回滚。回滚不涉及"
 " schema 降级：`0022_ledger_currency` 的降级会保留所有列。"
 
-#: ../developer/accounting.md:117
+#: ../developer/accounting.md:112
 msgid "Databases built by a distribution"
 msgstr "由发行版构建的数据库"
 
-#: ../developer/accounting.md:119
+#: ../developer/accounting.md:114
 msgid ""
 "If a distribution's own revisions already created these objects, with the"
 " same `accounting_sync_amounts` function, columns and triggers:"
 msgstr "如果某个发行版自己的修订已经创建了这些对象，且 `accounting_sync_amounts` 函数、列和触发器都相同："
 
-#: ../developer/accounting.md:121
+#: ../developer/accounting.md:116
 msgid ""
 "Keep its released revisions (files, ids and parents), so a database that "
 "ran them never runs them again."
 msgstr "保留它已发布的修订（文件、id 和父修订），使运行过它们的数据库不会再次运行。"
 
-#: ../developer/accounting.md:122
+#: ../developer/accounting.md:117
 msgid ""
 "Add one empty merge revision: `down_revision = (\"<distribution head>\", "
 "\"0022_ledger_currency\")`."
@@ -548,7 +541,7 @@ msgstr ""
 "添加一个空的合并修订：`down_revision = (\"<distribution head>\", "
 "\"0022_ledger_currency\")`。"
 
-#: ../developer/accounting.md:123
+#: ../developer/accounting.md:118
 msgid ""
 "Upgrade. `0022_ledger_currency` checks the function digest "
 "(`SYNC_FUNCTION_SHA256`), adds only what is missing, converts no amount, "
@@ -563,6 +556,30 @@ msgstr ""
 " `organizations` 两个桥接函数，这两个函数之后由 `0030_legacy_orgs_unused` 删除。如果 CNY "
 "数据库的共享预留或对账记录缺少原生金额，它会拒绝运行。它不会提升兼容下限，因此该发行版的上一个镜像仍可启动。"
 
-#: ../developer/accounting.md:124
+#: ../developer/accounting.md:119
 msgid "Keep `accounting.currency` declared in `SITE_CONFIGURATION`."
 msgstr "在 `SITE_CONFIGURATION` 中保留 `accounting.currency` 声明。"
+
+#~ msgid "Database"
+#~ msgstr "数据库"
+
+#~ msgid "Images that start on it"
+#~ msgstr "可以在其上启动的镜像"
+
+#~ msgid "USD, at `0022_ledger_currency`"
+#~ msgstr "USD，处于 `0022_ledger_currency`"
+
+#~ msgid ""
+#~ "this release and the previous one "
+#~ "(the revision only expands the schema)"
+#~ msgstr "本版本和上一版本（该迁移只扩展库结构）"
+
+#~ msgid "CNY, migrated by `ops/accounting_currency.py`"
+#~ msgstr "CNY，已由 `ops/accounting_currency.py` 迁移"
+
+#~ msgid ""
+#~ "this release and later ones; older "
+#~ "images refuse to start, because the "
+#~ "compatibility floor is `0022_ledger_currency`"
+#~ msgstr "本版本及之后的版本；更早的镜像会拒绝启动，因为兼容下限为 `0022_ledger_currency`"
+

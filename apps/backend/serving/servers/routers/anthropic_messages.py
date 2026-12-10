@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import copy
+import gc
 import json
 import time
 from dataclasses import dataclass, field, replace
@@ -48,6 +48,7 @@ from routing.routers import (
 from routing.telemetry import http_status_of, is_uncharged_failure
 from serving.accounting import Money, get_accounting_policy
 from serving.adapters import dispatch_watch
+from serving.adapters.anthropic import unbilled_work_refusal
 from serving.adapters.anthropic_aliases import resolve_anthropic_alias
 from serving.adapters.anthropic_translator import (
     ATTEMPT_START_SINK_KEY,
@@ -60,7 +61,12 @@ from serving.adapters.anthropic_translator import (
     openai_response_to_anthropic,
     openai_usage_record,
 )
-from serving.adapters.dispatch_watch import DispatchRecord
+from serving.adapters.dispatch_watch import (
+    NO_FLOOR,
+    DispatchRecord,
+    OutputFloor,
+    hidden_reasoning_rate,
+)
 from serving.adapters.engine_admission import admission_context
 from serving.adapters.key_pool import KeyPool, KeyPoolExhausted
 from serving.adapters.reasoning_effort import (
@@ -82,6 +88,7 @@ from serving.auto_mode import (
     session_key,
     strip_foreign_thinking,
 )
+from serving.batch.admission import MAX_JSON_DEPTH
 from serving.batch.attempts import note_request_id, observe_billing
 from serving.batch.targets import AdapterRequirement
 from serving.config.app_config import config_value, on_change
@@ -118,6 +125,7 @@ from serving.servers.auth import (
 from serving.servers.concurrency import (
     enforce_count_tokens_concurrency,
     enforce_user_concurrency,
+    estimated_as,
 )
 from serving.servers.deps import (
     get_completions_logger,
@@ -127,6 +135,7 @@ from serving.servers.deps import (
     get_router,
 )
 from serving.servers.model_availability import model_not_found_detail
+from serving.servers.request_body import decode_json_body, take_json_body
 from serving.servers.routers.routing_info import RoutingInfo, merge_adapter_routing
 from serving.servers.routewise_compat import RouteWiseRouter
 from serving.servers.surface_http import client_origin, timeout_probe
@@ -140,7 +149,11 @@ from serving.utils.logging import get_logger
 from serving.utils.request_ip import derive_affinity_key
 from serving.utils.session_identity import consume_session_fields, session_identity
 from serving.utils.synthetic_probe import is_trusted_probe_headers, probe_marker_in
-from serving.utils.token_utils import optional_token_count, usage_count
+from serving.utils.token_utils import (
+    optional_token_count,
+    usage_count,
+    with_completion_at_least,
+)
 from serving.utils.tokens import (
     estimate_prompt_tokens_bounded,
     estimate_text_tokens,
@@ -237,6 +250,7 @@ _ERROR_TYPE_BY_STATUS = {
     401: "authentication_error",
     403: "permission_error",
     404: "not_found_error",
+    413: "request_too_large",
     429: "rate_limit_error",
     500: "api_error",
     502: "api_error",
@@ -417,12 +431,51 @@ async def anthropic_aware_http_exception_handler(request: Request, exc: HTTPExce
 #: How many ``loc`` paths a 422 body will name. A caller controls how many
 #: validation errors one request produces -- a 500-element array of malformed
 #: objects yields 500 entries -- so the field list is capped to keep the
-#: response bounded. The log line below carries the full set either way.
+#: response bounded. The log line below carries more of them.
 _MAX_REPORTED_VALIDATION_FIELDS = 10
+
+#: How many validation errors the log line renders. It keeps 2,000 characters,
+#: which a few dozen fill, and a body can fail once per element it holds:
+#: rendering every one cost as much as the body held, to be cut to that.
+_MAX_LOGGED_VALIDATION_ERRORS = 64
+
+#: Most characters of one ``loc`` segment, or of an error's type or message,
+#: that the log line or the 422 renders, and most segments of a ``loc``. A
+#: ``dict[str, ...]`` field's key is a segment, and the caller's, of any length.
+_MAX_VALIDATION_TEXT_CHARS = 256
+_MAX_VALIDATION_LOC_PARTS = 32
+
+
+def _short(value: Any) -> Any:
+    """*value*, cut to :data:`_MAX_VALIDATION_TEXT_CHARS` if it is longer text."""
+    if isinstance(value, str) and len(value) > _MAX_VALIDATION_TEXT_CHARS:
+        return value[:_MAX_VALIDATION_TEXT_CHARS] + "…"
+    return value
+
+
+def _bounded_loc(loc: Any) -> Any:
+    """*loc* itself, or its first segments each cut short when it is longer than that."""
+    if not isinstance(loc, tuple | list):
+        return _short(loc)
+    if len(loc) <= _MAX_VALIDATION_LOC_PARTS and not any(
+        isinstance(part, str) and len(part) > _MAX_VALIDATION_TEXT_CHARS for part in loc
+    ):
+        return loc
+    return tuple(_short(part) for part in loc[:_MAX_VALIDATION_LOC_PARTS])
+
+
+def _logged_validation_error(error: Any) -> Any:
+    """The type, ``loc`` and message of one validation error, each bounded, for the log line."""
+    if not isinstance(error, dict):
+        return "<error>"
+    logged = {key: _short(error[key]) for key in ("type", "loc", "msg") if key in error}
+    if "loc" in logged:
+        logged["loc"] = _bounded_loc(error["loc"])
+    return logged
 
 
 def _validation_field_paths(errors: list[Any] | None) -> list[str]:
-    """Return the ``loc`` paths of a validation error, and nothing else.
+    r"""Return the ``loc`` paths of a validation error, and nothing else.
 
     Only ``loc`` is read. ``input`` (the caller's submitted value) and ``ctx``
     (which can embed that value in a custom validator's message) are never
@@ -433,12 +486,22 @@ def _validation_field_paths(errors: list[Any] | None) -> list[str]:
     caller-derived segment that can appear is a mapping *key* on a
     ``dict[str, ...]`` field -- a key name, never a value -- which is why
     publishing ``loc`` does not reopen the echo that publishing ``input`` was.
+
+    A character UTF-8 cannot encode, a lone surrogate from a JSON ``\ud800``
+    escape in such a key, comes back as that escape: sent as it came, it would
+    make the 422 impossible to render, and the caller would get a 500 instead.
+    Pydantic already replaces one in the paths it builds; a validation error
+    raised by hand carries whatever it was given.
     """
     paths: list[str] = []
-    for err in errors or []:
+    # The first errors only: errors that share their paths would be read to
+    # the end of a list as long as the body.
+    for err in (errors or [])[:_MAX_LOGGED_VALIDATION_ERRORS]:
         if not isinstance(err, dict):
             continue
-        path = ".".join(str(part) for part in (err.get("loc") or ()))
+        loc = _bounded_loc(err.get("loc") or ())
+        path = ".".join(str(part) for part in (loc if isinstance(loc, tuple | list) else (loc,)))
+        path = path.encode("utf-8", "backslashreplace").decode("utf-8")
         if path and path not in paths:
             paths.append(path)
         if len(paths) >= _MAX_REPORTED_VALIDATION_FIELDS:
@@ -533,12 +596,7 @@ async def anthropic_aware_validation_exception_handler(
     # on route names to identify credentials: mounts and future endpoints
     # must receive the same protection. ``ctx`` can carry submitted values too.
     detail = (
-        str(
-            [
-                {key: error[key] for key in ("type", "loc", "msg") if key in error}
-                for error in errors
-            ]
-        )
+        str([_logged_validation_error(error) for error in errors[:_MAX_LOGGED_VALIDATION_ERRORS]])
         if errors is not None
         else _unrenderable_validation_detail(exc, errors_failure)
     )
@@ -1923,11 +1981,14 @@ def _estimate_request_input_tokens(request_payload: dict[str, Any] | None) -> in
     return estimate_prompt_tokens_bounded(est_messages, extra_texts=tool_texts)
 
 
-def _accumulated_output_text(response_acc: dict | None) -> str:
-    """Concatenate assistant text/thinking/tool-call JSON from the accumulated response.
+def _accumulated_output_text(response_acc: dict | None, *, thinking: bool = True) -> str:
+    """Concatenate assistant text, thinking and tool calls from the accumulated response.
 
     Used for an output-token estimate when the upstream omitted usage. Expects a
-    finalized accumulator (tool_use ``input`` already resolved).
+    finalized accumulator (tool_use ``input`` already resolved). A tool call
+    counts its name as well as its arguments, as the chat surface counts it:
+    the model generated both, and a call with no arguments is still an answer.
+    Thinking text is left out when *thinking* is false.
     """
     if not isinstance(response_acc, dict):
         return ""
@@ -1938,9 +1999,12 @@ def _accumulated_output_text(response_acc: dict | None) -> str:
         btype = block.get("type")
         if btype == "text" and isinstance(block.get("text"), str):
             parts.append(block["text"])
-        elif btype == "thinking" and isinstance(block.get("thinking"), str):
+        elif btype == "thinking" and thinking and isinstance(block.get("thinking"), str):
             parts.append(block["thinking"])
         elif btype == "tool_use":
+            name = block.get("name")
+            if isinstance(name, str):
+                parts.append(name)
             inp = block.get("input")
             if isinstance(inp, str):
                 parts.append(inp)
@@ -1950,10 +2014,27 @@ def _accumulated_output_text(response_acc: dict | None) -> str:
     return "".join(parts)
 
 
+def _relayed_output(response_acc: dict | None) -> bool:
+    """Whether the stream relayed anything generated: text, thinking text or a tool call.
+
+    A tool call counts from the block that opens it, before any argument has
+    arrived: its name alone can be the answer (one tool per choice).
+    """
+    if not isinstance(response_acc, dict):
+        return False
+    return any(
+        isinstance(block, dict) and block.get("type") == "tool_use"
+        for block in response_acc.get("content") or []
+    ) or bool(_accumulated_output_text(response_acc))
+
+
 def _resolve_stream_usage(
     request_usage: dict[str, Any],
     response_acc: dict | None,
     request_payload: dict[str, Any] | None,
+    *,
+    output_floor: int = 0,
+    withheld_text: str = "",
 ) -> tuple[dict[str, Any], bool]:
     """Resolve the usage to log for a streaming request, recovering lost counts.
 
@@ -1977,7 +2058,11 @@ def _resolve_stream_usage(
       2. Estimate input tokens from the request payload (messages, system and
          tool definitions).
       3. Output: the larger of any observed count and an estimate from the
-         accumulated assistant content.
+         accumulated assistant content and *withheld_text* (generated text a
+         processor kept from the client, ``DispatchRecord.withheld_output``),
+         and at least *output_floor*: the floor a stream cut off after
+         reasoning it did not show is billed (:func:`_hidden_reasoning_floor`),
+         0 for any other.
 
     Returns ``(usage, estimated)`` where ``usage`` is the Anthropic-shaped dict
     and ``estimated`` is True when any field was filled by estimation.
@@ -2046,12 +2131,75 @@ def _resolve_stream_usage(
         value = acc_usage.get("output_tokens")
         if isinstance(value, int) and value > 0:
             observed_output = value
-    est_out = _bounded_text_tokens(_accumulated_output_text(response_acc))
+    est_out = max(
+        _bounded_text_tokens(_accumulated_output_text(response_acc) + withheld_text),
+        output_floor,
+    )
     base["output_tokens"] = max(observed_output, est_out)
     if est_out > observed_output:
         estimated = True
 
     return base, estimated
+
+
+def _hidden_reasoning_floor(response_acc: dict | None, dispatch: DispatchRecord) -> OutputFloor:
+    """The least output a stream cut off before its usage is billed, when it reasoned out of sight.
+
+    Anthropic bills thinking as output whether its text is omitted or
+    summarized, and counts it only in the terminal ``message_delta``; an
+    OpenAI-compatible upstream that reasons, asked or by default
+    (``hides_reasoning``), counts what it reasoned only in its final usage. A
+    stream cut off after part of the answer would otherwise be billed for its
+    relayed text alone. The adapter that read such reasoning reports it with
+    the most output its request let the upstream generate, as sent: the
+    ``max_tokens`` the native passthrough forwarded as the client wrote it, the
+    one a translated route sent after clamping it, or the route's
+    ``max_output_length`` when it sent none. Never a field of the client's body
+    that no upstream saw. Once anything generated -- answer, tool call or
+    thinking summary -- was relayed, the floor is that cap or, when less, what
+    the relayed attempt can have generated since it was sent at
+    ``HIDDEN_REASONING_TOKENS_PER_SECOND`` (``DispatchRecord.output_floor``);
+    :data:`NO_FLOOR` before then, and when no adapter reported hidden reasoning.
+    """
+    if not _relayed_output(response_acc):
+        return NO_FLOOR
+    return dispatch.output_floor(hidden_reasoning_rate())
+
+
+def _with_reported_usage(
+    request_usage: dict[str, Any],
+    reported: dict[str, Any] | None,
+    response_acc: dict | None,
+    *,
+    withheld_text: str = "",
+) -> tuple[dict[str, Any], bool]:
+    """*request_usage*, or the usage an adapter reported mid-stream when it flushed none.
+
+    A translated stream's adapter flushes the upstream's usage into the sink
+    only once the upstream finished. One that read the usage as it arrived
+    (``dispatch_watch.report_usage``: Gemini's usage metadata) has the counts so
+    far for a stream cut off before then. They are the upstream's, but its
+    completion count can trail what the stream relayed, or be missing, so the
+    completion is at least an estimate of the relayed output
+    (``token_utils.with_completion_at_least``): text and tool calls, and
+    thinking text and *withheld_text* (generated text a processor kept from
+    the client) unless a reasoning count was reported, which counts them.
+    Returns the usage and whether that estimate raised it.
+    """
+    if (
+        not reported
+        or OPENAI_USAGE_SINK_KEY in request_usage
+        or request_usage.get("input_tokens")
+        or request_usage.get("output_tokens")
+    ):
+        return request_usage, False
+    record = openai_usage_record(reported)
+    reasoning_counted = bool(record.get("reasoning_tokens"))
+    relayed = _accumulated_output_text(response_acc, thinking=not reasoning_counted)
+    if not reasoning_counted:
+        relayed += withheld_text
+    record, raised = with_completion_at_least(record, _bounded_text_tokens(relayed))
+    return {**request_usage, OPENAI_USAGE_SINK_KEY: record}, raised
 
 
 def _resolve_messages_log_routing(
@@ -2416,17 +2564,58 @@ _NESTED_TOO_DEEPLY = "Request body is nested too deeply"
 
 
 def _copy_of(body: dict[str, Any]) -> dict[str, Any] | None:
-    """Return a deep copy of *body*, or None when it is nested too deeply to copy.
+    """Return a copy of *body*'s objects and arrays, or None when it is nested too deeply.
 
-    ``copy.deepcopy`` recurses for every level of nesting, and past about 500
-    levels it reaches the interpreter's recursion limit: a client's own
-    nesting raised ``RecursionError``, answered 500, which the 5xx-rate alert
-    counts against the gateway. The caller answers None with a 400.
+    Dispatch may rewrite a body's objects and arrays in place; its text and
+    numbers cannot change, so the copy shares them with *body*, as
+    ``copy.deepcopy`` did, and a body of long text costs it only its
+    containers. Each container is copied in C (``dict``, ``list``) by a walk
+    that keeps its own stacks, as
+    :func:`~serving.batch.admission.nests_too_deeply` does: unlike
+    ``copy.deepcopy``, it does not recurse, call itself for every string and
+    number, or keep a memo of everything it copied. A body nested more than
+    :data:`~serving.batch.admission.MAX_JSON_DEPTH` levels is not copied, as
+    the batch path refuses one at admission, and the caller answers None with
+    a 400.
+
+    The garbage collector is paused while the walk runs. The copy makes no
+    reference cycle, so a collection could free nothing it made, and the
+    collections its containers set off would cost several times the copy: at
+    the value bound, 0.4 s of CPU for a body of lists nested fifty deep
+    instead of 0.15 s, the young collections it leaves for later included.
     """
+    collecting = gc.isenabled()
+    gc.disable()
     try:
-        return copy.deepcopy(body)
-    except RecursionError:
-        return None
+        return _copied_containers(body)
+    finally:
+        if collecting:
+            gc.enable()
+
+
+def _copied_containers(body: dict[str, Any]) -> dict[str, Any] | None:
+    """The walk of :func:`_copy_of`, which pauses the collector for it."""
+    root = dict(body)
+    containers: list[Any] = [root]
+    depths = [1]
+    while containers:
+        container = containers.pop()
+        depth = depths.pop()
+        children = container.items() if isinstance(container, dict) else enumerate(container)
+        for place, child in children:
+            if isinstance(child, dict):
+                child = dict(child)
+            elif isinstance(child, list):
+                child = list(child)
+            else:
+                continue
+            if depth >= MAX_JSON_DEPTH:
+                return None
+            # A value replaced in place: the container keeps its size.
+            container[place] = child
+            containers.append(child)
+            depths.append(depth + 1)
+    return root
 
 
 # --- Protocol execution, shared with the batch worker (issue #1690) ----------
@@ -2674,6 +2863,7 @@ async def _unstarted_stream_release() -> AsyncIterator[list[MessagesStream]]:
 
 @router.post("/v1/messages", response_model=None)
 @router.post("/anthropic/v1/messages", response_model=None)
+@estimated_as("messages")
 async def anthropic_messages(
     request: Request,
     user_ctx: dict = Depends(verify_api_key),
@@ -2692,7 +2882,9 @@ async def anthropic_messages(
     admitted (``serving.experiments.edge``).
     """
     try:
-        body: Any = await request.json()
+        body: Any = await take_json_body(request)
+    except HTTPException:
+        raise
     except Exception:
         body = MALFORMED_BODY
     outcome = await execute_messages(
@@ -3248,6 +3440,26 @@ async def execute_messages(
             refused := _undeclared_mapped_effort(body, adapter)
         ):
             return _messages_error(400, refused.message)
+        # The native passthrough forwards this body and the beta header as sent,
+        # and refuses work it cannot bill (serving.adapters.anthropic). Asked
+        # here too, before the claim, so that a streamed request is answered
+        # with a 400 rather than inside a stream that already said 200.
+        if adapter.native_format == "anthropic" and (
+            unbillable := unbilled_work_refusal(body, forwarded_headers)
+        ):
+            logger.warning(f"[{request_id}] Refused before dispatch: {unbillable}")
+            if carry is None:
+                _log_rejection(  # its row is written after the 4xx is sent
+                    ctx,
+                    services,
+                    status_code=400,
+                    error_code="invalid_request",
+                    reason=unbillable,
+                    user=user_ctx,
+                    model_id=model_id,
+                    prompt=body.get("messages") or "",
+                )
+            return _messages_error(400, unbillable)
         dispatch_claim = health_registry.begin_dispatch(dispatch_endpoint_id)
         if dispatch_claim is None:
             return _messages_error(
@@ -3462,6 +3674,9 @@ async def execute_messages(
             stream_error_operator: str | None = None
             stream_exception: BaseException | None = None
             stream_cancelled = False
+            # Whether the upstream's own output count reached the stream: the
+            # terminal message_delta's usage, which a cut-off stream lacks.
+            usage_reported = False
             # Whether this stream's success has already been reported to the
             # health registry. Recorded once, on the first content delta.
             health_success_recorded = False
@@ -3510,7 +3725,7 @@ async def execute_messages(
                     nothing either way; the return exists so the wire and the
                     accounting cannot disagree about what was delivered.
                     """
-                    nonlocal sse_buffer, response_acc, health_success_recorded
+                    nonlocal sse_buffer, response_acc, health_success_recorded, usage_reported
                     events, sse_buffer = _parse_sse_chunk(sse_buffer, raw)
                     well_formed = bool(events)
                     for event_type, data in events:
@@ -3524,6 +3739,13 @@ async def execute_messages(
                             well_formed = False
                             continue
                         response_acc = _apply_sse_payload(response_acc, event_type, payload)
+                        if (
+                            event_type == "message_delta"
+                            and isinstance(payload, dict)
+                            and isinstance(payload.get("usage"), dict)
+                            and "output_tokens" in payload["usage"]
+                        ):
+                            usage_reported = True
                         if not health_success_recorded and _is_content_delta(event_type, payload):
                             # Same success signal as
                             # FixedRouter.stream_chat_completion: the first
@@ -3833,13 +4055,48 @@ async def execute_messages(
                         request_id=request_id,
                         routewise_dispatched=routewise_dispatcher is not None,
                     )
+                    # A stream cut off before the upstream reported its usage
+                    # bills the counts an adapter read so far, at least the
+                    # output it relayed, or else an estimate, which counts the
+                    # text a processor withheld; after reasoning the stream did
+                    # not show, at least what the upstream can have generated
+                    # (_hidden_reasoning_floor).
+                    output_floor = NO_FLOOR
+                    reported_usage = None
+                    if stream_cancelled and not stream_failed and upstream_dispatch.sent:
+                        reported_usage = upstream_dispatch.reported_usage
+                    if (
+                        stream_cancelled
+                        and upstream_dispatch.sent
+                        and not (stream_failed or usage_reported or reported_usage)
+                    ):
+                        try:
+                            output_floor = _hidden_reasoning_floor(final_acc, upstream_dispatch)
+                        except Exception:
+                            # Billed without the floor rather than not at all.
+                            logger.warning(
+                                f"[{request_id}] hidden-reasoning floor failed, billed without it",
+                                exc_info=True,
+                            )
                     try:
                         if stream_failed or not upstream_dispatch.sent:
                             resolved_usage, usage_estimated = request_usage, False
                         else:
-                            resolved_usage, usage_estimated = _resolve_stream_usage(
-                                request_usage, final_acc, request_payload_for_log
+                            withheld_text = upstream_dispatch.withheld_output
+                            billed_usage, relayed_estimate_billed = _with_reported_usage(
+                                request_usage,
+                                reported_usage,
+                                final_acc,
+                                withheld_text=withheld_text,
                             )
+                            resolved_usage, usage_estimated = _resolve_stream_usage(
+                                billed_usage,
+                                final_acc,
+                                request_payload_for_log,
+                                output_floor=output_floor.tokens,
+                                withheld_text=withheld_text,
+                            )
+                            usage_estimated = usage_estimated or relayed_estimate_billed
                     except Exception:
                         logger.debug(
                             f"[{request_id}] stream usage resolution failed", exc_info=True
@@ -3854,6 +4111,17 @@ async def execute_messages(
                             if usage_estimated
                             else routed_metadata
                         )
+                        if (
+                            usage_estimated
+                            and output_floor.tokens
+                            and resolved_usage.get("output_tokens") == output_floor.tokens
+                        ):
+                            # The floor is what the output was billed at.
+                            log_metadata = {
+                                **log_metadata,
+                                "usage_output_floor": output_floor.tokens,
+                                "usage_output_floor_bound": output_floor.bound,
+                            }
                         if is_empty_completion:
                             log_metadata = {**log_metadata, "empty_completion": True}
                         _schedule_log_store_task(
@@ -4263,13 +4531,15 @@ async def anthropic_count_tokens(
     which left its context tracking blind). Returns ``{"input_tokens": N}``.
 
     Counting is not billed, so it is bounded instead: the body by the request
-    size limit, the caller by a per-user slot of its own
-    (:func:`enforce_count_tokens_concurrency`), and the work by running the
-    translation and the encode in the tokenizer pool, off the event loop,
+    size limit and its count of JSON values, the caller by a per-user slot of
+    its own (:func:`enforce_count_tokens_concurrency`), and the work by running
+    the translation and the encode in the tokenizer pool, off the event loop,
     tokenizing at most :data:`COUNT_TOKENS_MAX_CHARS` characters.
     """
     try:
-        body = await request.json()
+        body = await decode_json_body(request)
+    except HTTPException:
+        raise
     except Exception:
         return _anthropic_error(400, "Invalid JSON in request body")
     if not isinstance(body, dict):

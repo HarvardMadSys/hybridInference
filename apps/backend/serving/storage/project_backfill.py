@@ -8,11 +8,9 @@ Ids are derived from the user id, so the work is idempotent: a second run finds
 rows that already exist and does nothing, and a crash halfway through resumes
 where it stopped.
 
-Nothing here writes the personal organizations of ``0015_projects``
-(``organizations``, ``org_members``, ``projects.org_id``, ``api_keys.org_id``):
-a project and a key belong to their account alone, and ``0030_legacy_orgs_unused``
-keeps an account's project names unique on ``projects.user_id``. A later
-revision drops those objects.
+A project and a key belong to their account alone; the unique indexes on
+``projects.user_id`` keep an account's project names, and its Default project,
+unique.
 """
 
 from __future__ import annotations

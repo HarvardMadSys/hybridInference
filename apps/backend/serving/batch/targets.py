@@ -14,13 +14,15 @@ dropped on the way to a provider without the caller knowing:
 - ``chat`` and ``embeddings`` accept what the interactive endpoints accept.
 - ``messages`` accepts a fixed set of parameters, content blocks and tool kinds
   (:data:`_NATIVE_TOP_LEVEL`, :data:`_NATIVE_BLOCKS`): server tools, Files API
-  sources, containers, MCP servers and betas are refused until each is
-  accepted on its own. A route served through an OpenAI-compatible adapter only
-  translates a subset (:func:`openai_translation_problem`); a request outside
-  it needs a native Anthropic adapter on the route. The same rule filters the
-  candidates when the item runs (:class:`AdapterRequirement`): a fallback that
-  could not serve the item faithfully is never used, and the item fails rather
-  than degrades when no compatible candidate is left.
+  sources, containers, MCP servers, betas and a cache marker other than an
+  ``ephemeral`` one with the default five-minute lifetime are refused until
+  each is accepted on its own. A route
+  served through an OpenAI-compatible adapter only translates a subset
+  (:func:`openai_translation_problem`); a request outside it needs a native
+  Anthropic adapter on the route. The same rule filters the candidates when
+  the item runs (:class:`AdapterRequirement`): a fallback that could not serve
+  the item faithfully is never used, and the item fails rather than degrades
+  when no compatible candidate is left.
 - ``responses`` is restricted to independent, non-streaming, unstored
   requests: ``store`` must be omitted or false, and ``previous_response_id``,
   ``conversation``, ``background`` and ``stream`` are refused, as are hosted
@@ -31,12 +33,18 @@ Auto models are refused for every target: a batch names a specific model.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
 
 from routing.model_selection import AUTO_MODEL_ID, AUTO_MODEL_PREFIX, is_auto_model_id
+from serving.adapters.anthropic import (
+    cache_marker_refusal,
+    long_cache_lifetime,
+    service_tier_refusal,
+)
 from serving.adapters.anthropic_aliases import resolve_anthropic_alias
 from serving.adapters.reasoning_effort import declared_public_levels
 from serving.auto_mode import auto_mode_for
@@ -58,6 +66,7 @@ from serving.protocols.request_limits import (
     responses_limit_problem,
 )
 from serving.protocols.responses_translator import (
+    echo_problem,
     merge_leading_system_messages,
     responses_input_to_messages,
     responses_request_to_chat_params,
@@ -70,7 +79,7 @@ from serving.storage.batch_store import (
     TARGET_MESSAGES,
     TARGET_RESPONSES,
 )
-from serving.utils.errors import summarize_validation_error
+from serving.utils.errors import echoed_value, summarize_validation_error
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -155,6 +164,22 @@ def _label(value: Any) -> str:
     if isinstance(value, str):
         return repr(value[:80])
     return f"of JSON type {type(value).__name__}"
+
+
+#: A key a refusal names as it is. Any other is the caller's text and is shown
+#: escaped (``echoed_value``), so that a key cannot add a line to the message or
+#: to the log that records it.
+_PLAIN_KEY = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+#: How many refused keys a refusal names before it counts the rest.
+_KEYS_NAMED = 5
+
+
+def _keys(keys: list[str]) -> str:
+    """Refused top-level keys as a refusal names them: plain ones as they are, others escaped."""
+    named = [key if _PLAIN_KEY.fullmatch(key) else echoed_value(key) for key in keys[:_KEYS_NAMED]]
+    if len(keys) > _KEYS_NAMED:
+        named.append(f"and {len(keys) - _KEYS_NAMED} more")
+    return ", ".join(named)
 
 
 def _responses_tools_problem(tools: Any) -> str | None:
@@ -285,7 +310,12 @@ def native_messages_problem(body: dict[str, Any]) -> str | None:
     """
     unknown = sorted(set(body) - _NATIVE_TOP_LEVEL)
     if unknown:
-        return f"{', '.join(unknown)}: not supported in Messages batch requests"
+        return f"{_keys(unknown)}: not supported in Messages batch requests"
+    # A tier the passthrough would refuse is refused when the batch is created,
+    # rather than when the item runs.
+    tier_refused = service_tier_refusal(body.get("service_tier"))
+    if tier_refused:
+        return tier_refused
     if body.get("stream"):
         return "stream: must not be true in a batch"
     problem = _tools_problem(body.get("tools"), translated=False)
@@ -315,7 +345,20 @@ def native_messages_problem(body: dict[str, Any]) -> str | None:
     metadata = body.get("metadata")
     if metadata is not None and (not isinstance(metadata, dict) or set(metadata) - {"user_id"}):
         return "metadata: only user_id is accepted"
-    return None
+    # A route prices cache writes at the five-minute rate, and a one-hour write
+    # is billed above it: refused here as the native passthrough refuses it
+    # (serving.adapters.anthropic), when the batch is created rather than when
+    # the item runs.
+    lifetime = long_cache_lifetime(body)
+    if lifetime is not None:
+        path, ttl = lifetime
+        return (
+            f"{path}.ttl: a cache lifetime {_label(ttl)} is not supported in batches; "
+            "leave ttl out for the default 5 minutes"
+        )
+    # So is every other cache marker the passthrough refuses: one that is not
+    # an object, of a type other than ephemeral, or with another key or scope.
+    return cache_marker_refusal(body)
 
 
 def openai_translation_problem(body: dict[str, Any], adapter: Any = None) -> str | None:
@@ -326,7 +369,7 @@ def openai_translation_problem(body: dict[str, Any], adapter: Any = None) -> str
     """
     unknown = sorted(set(body) - _TRANSLATED_TOP_LEVEL)
     if unknown:
-        return f"{', '.join(unknown)}: needs a native Anthropic route"
+        return f"{_keys(unknown)}: needs a native Anthropic route"
     problem = _tools_problem(body.get("tools"), translated=True)
     if problem:
         return problem
@@ -747,7 +790,7 @@ async def _admit_responses(body: dict[str, Any], ctx: AdmissionContext) -> str:
     unknown = sorted(set(body) - _RESPONSES_KEYS)
     if unknown:
         raise ItemRejected(
-            "invalid_request", f"{', '.join(unknown)}: not supported in batch Responses requests"
+            "invalid_request", f"{_keys(unknown)}: not supported in batch Responses requests"
         )
     if body.get("store") is True:
         raise ItemRejected(
@@ -767,6 +810,10 @@ async def _admit_responses(body: dict[str, Any], ctx: AdmissionContext) -> str:
             "parallel_tool_calls: false is not supported in batch Responses requests",
             param="parallel_tool_calls",
         )
+    # Refused as the request would be when it runs; a batch takes no
+    # truncation at all (_RESPONSES_KEYS), so only metadata can fail here.
+    if problem := echo_problem(body):
+        raise ItemRejected("invalid_request", problem, param="metadata")
     if "input" not in body:
         raise ItemRejected("invalid_request", "input: Field required", param="input")
     problem = _responses_input_problem(body.get("input"))

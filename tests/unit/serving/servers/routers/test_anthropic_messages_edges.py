@@ -11,15 +11,20 @@ buffered and the streaming path.
 
 from __future__ import annotations
 
+import gc
 import json
+from typing import Any
 
 import pytest
 
 from serving.adapters.anthropic import AnthropicAdapter
 from serving.adapters.key_pool import KeyPoolExhausted
 from serving.adapters.upstream_limiter import UpstreamSaturated
+from serving.batch.admission import MAX_JSON_DEPTH
+from serving.protocols import request_limits
 from serving.protocols.request_limits import MAX_MESSAGES
 from serving.servers.routers import anthropic_messages as amod
+from tests.fixtures.request_bodies import record_decodes, with_too_many_values
 
 NATIVE_MODEL = "claude-opus-4.7"
 OPENAI_MODEL = "glm-4.7"
@@ -99,7 +104,9 @@ def test_text_thinking_and_tool_blocks_are_all_accumulated():
         "output_tokens": 30,
         "cache_read_input_tokens": 400,
     }
-    assert amod._accumulated_output_text(acc) == 'Need the weather.Checking.{"city": "Rome"}'
+    # A tool call counts its name as well as its arguments, as chat counts it.
+    assert amod._accumulated_output_text(acc) == 'Need the weather.Checking.weather{"city": "Rome"}'
+    assert amod._accumulated_output_text(acc, thinking=False) == 'Checking.weather{"city": "Rome"}'
 
 
 def test_a_tool_call_cut_off_mid_arguments_still_counts_as_output():
@@ -134,7 +141,9 @@ def test_a_tool_call_with_no_arguments_finalizes_to_an_empty_object():
     )
 
     assert acc["content"] == [{"type": "tool_use", "id": "toolu_1", "name": "now", "input": {}}]
-    assert amod._accumulated_output_text(acc) == ""
+    # The call is the answer: generated output, though it has no arguments.
+    assert amod._accumulated_output_text(acc) == "now"
+    assert amod._relayed_output(acc) is True
 
 
 @pytest.mark.parametrize(
@@ -338,6 +347,31 @@ async def test_a_malformed_request_gets_an_anthropic_400(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/v1/messages", "/v1/messages/count_tokens"])
+async def test_a_body_of_too_many_values_gets_an_anthropic_413_before_it_is_decoded(
+    anthropic_test_client, monkeypatch, path
+):
+    """Counted on the bytes, so it is refused before any of the 400s above can be found."""
+    decoded = record_decodes(monkeypatch)
+    r = await anthropic_test_client.post(
+        path,
+        content=with_too_many_values({"model": OPENAI_MODEL}),
+        headers={**_auth(), "content-type": "application/json"},
+    )
+
+    assert r.status_code == 413
+    assert r.json() == {
+        "type": "error",
+        "error": {
+            "type": "request_too_large",
+            "message": "Request body holds too many JSON values: "
+            f"more than {request_limits.MAX_BODY_VALUES}. {request_limits.VALUES_ADVICE}.",
+        },
+    }
+    assert decoded == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize(
     ("field", "message"),
@@ -393,7 +427,7 @@ def _nested(depth: int) -> list:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model", [NATIVE_MODEL, OPENAI_MODEL])
-@pytest.mark.parametrize("depth", [600, 5_000])
+@pytest.mark.parametrize("depth", [MAX_JSON_DEPTH, 600, 5_000])
 @pytest.mark.parametrize(
     "nest",
     [
@@ -425,6 +459,101 @@ async def test_a_body_nested_too_deeply_to_copy_is_a_400_not_a_500(
             "message": "Request body is nested too deeply",
         },
     }
+
+
+_DECODED = (
+    '{"model": "m", "max_tokens": 5, "stream": true, "stop_sequences": null,'
+    ' "metadata": {"user_id": "u"}, "temperature": 0.5,'
+    ' "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]}'
+)
+
+
+def test_a_copy_of_a_body_is_equal_to_it_and_shares_no_object_or_array_with_it():
+    body = json.loads(_DECODED)
+
+    copied = amod._copy_of(body)
+
+    assert copied == body
+    copied["messages"][0]["content"][0]["text"] = "changed"
+    copied["messages"][0]["content"].append({"type": "text", "text": "more"})
+    copied["metadata"]["user_id"] = "v"
+    del copied["temperature"]
+    assert body == json.loads(_DECODED)
+
+
+def test_a_copy_shares_the_text_of_a_body():
+    """A snapshot costs a body's objects and arrays, not its text.
+
+    A held stream keeps its snapshot for as long as it runs: a copy of every
+    string would keep a body of one long text twice.
+    """
+    body = json.loads(_DECODED)
+    body["system"] = "x" * 100_000 + "\U0001f600"
+
+    copied = amod._copy_of(body)
+
+    assert copied["system"] is body["system"]
+    text = body["messages"][0]["content"][0]["text"]
+    assert copied["messages"][0]["content"][0]["text"] is text
+    assert copied["messages"][0]["content"][0] is not body["messages"][0]["content"][0]
+
+
+def test_a_value_json_does_not_decode_to_is_still_copied():
+    """What is neither an object nor an array is shared, whatever its type."""
+
+    class Tag(str):
+        pass
+
+    body = {"model": Tag("m"), "messages": [{"role": "user", "content": "hi"}]}
+
+    copied = amod._copy_of(body)
+
+    assert copied == body
+    assert type(copied["model"]) is Tag
+    assert copied["messages"] is not body["messages"]
+
+
+def test_a_body_nested_past_the_batch_depth_limit_is_not_copied():
+    """The online path refuses what a batch item may not hold, before the recursion limit."""
+    at_limit = {"pad": _nested(MAX_JSON_DEPTH - 1)}  # the body itself is the first level
+    past_it = {"pad": _nested(MAX_JSON_DEPTH)}
+
+    assert amod._copy_of(at_limit) == at_limit
+    assert amod._copy_of(past_it) is None
+
+
+def test_a_copy_sets_off_no_collection_and_leaves_the_collector_as_it_was():
+    """Its containers set off a collection every few hundred, which could free none of them."""
+    body = {"pad": [[0] for _ in range(50_000)]}
+    started: list[int] = []
+
+    def watch(phase: str, info: dict[str, Any]) -> None:
+        if phase == "start":
+            started.append(info["generation"])
+
+    was_enabled = gc.isenabled()
+    gc.enable()
+    try:
+        gc.callbacks.append(watch)
+        try:
+            copied = amod._copy_of(body)
+        finally:
+            gc.callbacks.remove(watch)
+        assert gc.isenabled()
+        with pytest.raises(TypeError):
+            amod._copy_of([0])  # type: ignore[arg-type]
+        assert gc.isenabled()
+        gc.disable()
+        assert amod._copy_of(body) == body
+        assert not gc.isenabled()
+    finally:
+        if was_enabled:
+            gc.enable()
+        else:
+            gc.disable()
+
+    assert copied == body
+    assert started == []
 
 
 @pytest.mark.asyncio

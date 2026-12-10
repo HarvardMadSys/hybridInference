@@ -10,6 +10,9 @@ const runtimeDocument = {
   site: { public_base_url: 'https://runtime.example.test', support_email: '' },
   features: { routers: ['fixed'], public_signup: true, rag: false },
   branding: null,
+  setup: { required: false },
+  configuration: { incomplete: false },
+  accounting: { currency: 'USD' },
 };
 
 describe('loadRuntimeSiteConfig', () => {
@@ -240,6 +243,9 @@ describe('loadRuntimeSiteConfig', () => {
           site: { public_base_url: '', support_email: '' },
           features: { routers: [], public_signup: null, rag: null },
           branding: null,
+          setup: { required: false },
+          configuration: { incomplete: false },
+          accounting: { currency: 'USD' },
         }),
       }),
     );

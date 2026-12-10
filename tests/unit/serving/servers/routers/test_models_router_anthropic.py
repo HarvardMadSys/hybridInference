@@ -59,9 +59,17 @@ async def test_v1_models_returns_openai_format_by_default(test_client):
 
 
 @pytest.mark.asyncio
-async def test_v1_models_with_anthropic_version_header_returns_anthropic_format(test_client):
-    """anthropic-version header triggers Anthropic response shape on /v1/models."""
-    r = await test_client.get("/v1/models", headers={"anthropic-version": "2023-06-01"})
+@pytest.mark.parametrize(
+    "headers",
+    [
+        pytest.param({"anthropic-version": "2023-06-01"}, id="anthropic-version-header"),
+        pytest.param({"user-agent": "claude-cli/2.0"}, id="claude-cli-user-agent"),
+        pytest.param({"user-agent": "anthropic-python/0.42.0"}, id="anthropic-sdk-user-agent"),
+    ],
+)
+async def test_v1_models_returns_anthropic_format_to_an_anthropic_client(test_client, headers):
+    """An anthropic-version header or an Anthropic User-Agent gets the Anthropic shape."""
+    r = await test_client.get("/v1/models", headers=headers)
     assert r.status_code == 200
     body = r.json()
     assert "data" in body
@@ -73,26 +81,6 @@ async def test_v1_models_with_anthropic_version_header_returns_anthropic_format(
         assert item["type"] == "model"
         assert "display_name" in item
         assert "created_at" in item
-
-
-@pytest.mark.asyncio
-async def test_v1_models_with_claude_cli_user_agent_returns_anthropic_format(test_client):
-    """claude-cli User-Agent triggers Anthropic response shape on /v1/models."""
-    r = await test_client.get("/v1/models", headers={"user-agent": "claude-cli/2.0"})
-    assert r.status_code == 200
-    body = r.json()
-    if body["data"]:
-        assert body["data"][0]["type"] == "model"
-
-
-@pytest.mark.asyncio
-async def test_v1_models_with_anthropic_sdk_user_agent_returns_anthropic_format(test_client):
-    """anthropic-python User-Agent triggers Anthropic response shape on /v1/models."""
-    r = await test_client.get("/v1/models", headers={"user-agent": "anthropic-python/0.42.0"})
-    assert r.status_code == 200
-    body = r.json()
-    if body["data"]:
-        assert body["data"][0]["type"] == "model"
 
 
 @pytest.mark.asyncio

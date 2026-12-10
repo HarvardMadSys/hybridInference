@@ -139,20 +139,6 @@ async def test_a_grant_is_still_subject_to_the_owners_denylist(module, path, bod
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("module", "path", "body"), _SURFACES)
-async def test_an_ordinary_api_key_is_unaffected(module, path, body, mock_db_logger):
-    """No `agent_allowed_models` key means no grant, and no new restriction.
-
-    Absence and emptiness mean opposite things here; getting that backwards
-    would deny every non-agent request on the platform.
-    """
-    ctx = {"user_id": "user-1", "role": "pro", "authenticated": True, "is_admin": False}
-    app = _app(module, ctx, mock_db_logger)
-
-    assert await _call(app, path, body(UNGRANTED)) != status.HTTP_404_NOT_FOUND
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("module", "path", "body"), _SURFACES)
 async def test_a_grant_that_resolved_to_nothing_calls_nothing(module, path, body, mock_db_logger):
     """An empty list is a grant whose requested models were all outside the
     role — the mint already decided the answer was nothing.

@@ -1,6 +1,14 @@
 import { NextRequest } from 'next/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import {
+  FRAMEABLE_POLICY,
+  FRAMING,
+  ORIGIN_WIDE_HEADERS,
+  WORKER_SCRIPT,
+  widestWorkerScope,
+} from '@/test-utils/proxiedApps';
+
 import { GET, HEAD, PATCH, POST } from './route';
 
 const WEB = 'http://agent-web:3000';
@@ -236,6 +244,182 @@ describe('/agents runtime proxy', () => {
     ]);
   });
 
+  // The agent is served on the console's origin, so a file it serves back with
+  // no type, sniffed into a page, would run as the console. It sets its own
+  // headers; the proxy always turns sniffing off, and fills in framing where
+  // the agent leaves it out.
+  it.each(['/agents/jobs/job-1/output', '/agents/api/v1/files/upload-1'])(
+    'adds nosniff and same-origin framing to %s when the agent sets neither',
+    async (path) => {
+      stubFetch(() => new Response(new TextEncoder().encode('<script>steal()</script>')));
+
+      const response = await GET(request(path));
+
+      expect(response.headers.get('content-type')).toBeNull();
+      expect(response.headers.get('x-content-type-options')).toBe('nosniff');
+      expect(response.headers.get('x-frame-options')).toBe('SAMEORIGIN');
+    },
+  );
+
+  it('keeps the agent’s own X-Frame-Options', async () => {
+    stubFetch(
+      () =>
+        new Response('<html></html>', {
+          headers: {
+            'content-type': 'text/html; charset=utf-8',
+            'x-content-type-options': 'nosniff',
+            'x-frame-options': 'DENY',
+          },
+        }),
+    );
+
+    const response = await GET(request('/agents'));
+
+    expect(response.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(response.headers.get('x-frame-options')).toBe('DENY');
+  });
+
+  // A browser lets any site frame a response whose X-Frame-Options is neither
+  // DENY nor SAMEORIGIN, so the agent's own is relayed only when it is one of
+  // those two, and SAMEORIGIN is sent otherwise, with a frame-ancestors policy
+  // to match.
+  it.each(FRAMING)(
+    'relays the agent’s X-Frame-Options "%s" as "%s"',
+    async (sent, relayed, policy) => {
+      stubFetch(
+        () =>
+          new Response('<html></html>', {
+            headers: { 'content-type': 'text/html; charset=utf-8', 'x-frame-options': sent },
+          }),
+      );
+
+      const response = await GET(request('/agents'));
+
+      expect(response.headers.get('x-frame-options')).toBe(relayed);
+      expect(response.headers.get('content-security-policy')).toBe(policy);
+    },
+  );
+
+  // A browser obeys a frame-ancestors directive in place of X-Frame-Options,
+  // so the agent's own policy could let any site frame it. It enforces every
+  // policy a response sends: the console's follows the agent's, which is
+  // relayed as sent.
+  it.each([
+    ['SAMEORIGIN', "frame-ancestors 'self'"],
+    ['DENY', "frame-ancestors 'none'"],
+  ])('adds a frame-ancestors policy after the agent’s own, with %s', async (framing, policy) => {
+    stubFetch(
+      () =>
+        new Response('<html></html>', {
+          headers: {
+            'content-type': 'text/html; charset=utf-8',
+            'content-security-policy': FRAMEABLE_POLICY,
+            'x-frame-options': framing,
+          },
+        }),
+    );
+
+    const response = await GET(request('/agents'));
+
+    expect(response.headers.get('content-security-policy')).toBe(`${FRAMEABLE_POLICY}, ${policy}`);
+  });
+
+  // `nosniff` is the header's only meaningful value. Any other the agent sends
+  // leaves sniffing on -- of several, a browser reads the first -- so it is
+  // replaced, whatever it says.
+  it.each(['none', '', 'none, nosniff'])(
+    'sends nosniff in place of the agent’s own X-Content-Type-Options "%s"',
+    async (value) => {
+      stubFetch(
+        () =>
+          new Response(new TextEncoder().encode('<script>steal()</script>'), {
+            headers: { 'x-content-type-options': value, 'x-frame-options': 'DENY' },
+          }),
+      );
+
+      const response = await GET(request('/agents/api/v1/files/upload-1'));
+
+      expect(response.headers.get('x-content-type-options')).toBe('nosniff');
+      expect(response.headers.get('x-frame-options')).toBe('DENY');
+    },
+  );
+
+  // An agent that sets its own framing still gets nosniff.
+  it('adds nosniff to a response that sets only its own framing', async () => {
+    stubFetch(
+      () =>
+        new Response('<html></html>', {
+          headers: { 'content-type': 'text/html; charset=utf-8', 'x-frame-options': 'DENY' },
+        }),
+    );
+
+    const response = await GET(request('/agents'));
+
+    expect(response.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(response.headers.get('x-frame-options')).toBe('DENY');
+  });
+
+  // A browser lets a service worker claim the directory of its script, or what
+  // Service-Worker-Allowed names instead. The directory of a script at the bare
+  // /agents is `/`: a worker served there, header or no header, would answer
+  // for every page of the console. Whatever the agent sends, a worker it serves
+  // stays under the prefix of the service that served it, and no wider than
+  // its own directory.
+  it.each([
+    // The path, the agent's own Service-Worker-Allowed ('' for none), and the
+    // widest scope a worker served there may claim.
+    ['/agents', '', '/agents/'],
+    ['/agents', '/', '/agents/'],
+    ['/agents/', '/', '/agents/'],
+    ['/agents/sw.js', '/', '/agents/'],
+    ['/agents/jobs/job-1/sw.js', '/agents/', '/agents/jobs/job-1/'],
+    ['/agents/api', '', '/agents/api/'],
+    ['/agents/api/v1/files/sw.js', '/', '/agents/api/v1/files/'],
+  ])(
+    'keeps a service worker served at %s, with Service-Worker-Allowed "%s", to %s',
+    async (path, allowed, scope) => {
+      stubFetch(
+        () =>
+          new Response(WORKER_SCRIPT, {
+            headers: {
+              'content-type': 'text/javascript',
+              ...(allowed ? { 'service-worker-allowed': allowed } : {}),
+            },
+          }),
+      );
+
+      const response = await GET(request(path));
+
+      expect(widestWorkerScope(path, response)).toBe(scope);
+      expect(response.headers.get('service-worker-allowed')).toBe(scope);
+      expect(response.headers.get('content-type')).toBe('text/javascript');
+    },
+  );
+
+  it.each(['/agents', '/agents/api/v1/files/upload-1'])(
+    'relays no header from %s that acts on the whole origin',
+    async (path) => {
+      const csp = "default-src 'self'";
+      stubFetch(
+        () =>
+          new Response('{}', {
+            headers: { ...ORIGIN_WIDE_HEADERS, 'content-security-policy': csp },
+          }),
+      );
+
+      const response = await GET(request(path));
+
+      for (const name of Object.keys(ORIGIN_WIDE_HEADERS)) {
+        expect(response.headers.has(name), name).toBe(false);
+      }
+      // One that acts on this response alone is the agent's to set; the console's
+      // frame-ancestors policy follows it.
+      expect(response.headers.get('content-security-policy')).toBe(
+        `${csp}, frame-ancestors 'self'`,
+      );
+    },
+  );
+
   it('folds internal redirects back through the public API prefix', async () => {
     stubFetch(
       () =>
@@ -296,6 +480,97 @@ describe('/agents runtime proxy', () => {
       expect(response.headers.get('location')).toBe(expected);
     },
   );
+
+  // Resolving dot segments can leave a path that starts with two slashes,
+  // which a browser reads as another site: `/agents/..//evil.example/` stays
+  // on this one as the agent sent it, but folded to `//evil.example/` it would
+  // leave. A relative Location that would not fold to a path under its public
+  // prefix is relayed as is.
+  it.each([
+    ['/agents/login', '/agents/..//evil.example/'],
+    ['/agents/login', '/agents/%2e%2e//evil.example/'],
+    ['/agents/login', '/agents/x/../..//evil.example/'],
+    ['/agents/login', '..//evil.example/'],
+    ['/agents/login', '/agents/../\\evil.example/'],
+  ])(
+    'never folds a redirect from %s to %s into an address on another site',
+    async (path, location) => {
+      stubFetch(() => new Response(null, { status: 303, headers: { location } }));
+
+      const response = await GET(request(path));
+
+      const relayed = response.headers.get('location') ?? '';
+      expect(relayed).toBe(location);
+      expect(new URL(relayed, `https://freeinference.org${path}`).origin).toBe(
+        'https://freeinference.org',
+      );
+    },
+  );
+
+  // One that names an internal host outside the prefix is not relayed either:
+  // the browser would be shown that name, which resolves nowhere, or through a
+  // DNS search domain on some other host of the visitor's network. It becomes
+  // a path on the console's origin, where the agent could send the visitor
+  // anyway, its leading slashes made one.
+  it.each([
+    ['/agents/login', 'http://agent-web:3000//evil.example/x', '/evil.example/x'],
+    ['/agents/login', 'http://agent-web:9999/agents/..//evil.example/', '/evil.example/'],
+    ['/agents/login', '//agent-web:3000//evil.example/x?y=1', '/evil.example/x?y=1'],
+    ['/agents/login', '/\\agent-web/elsewhere', '/elsewhere'],
+    ['/agents/login', 'http://agent-web:3000/elsewhere#top', '/elsewhere#top'],
+    [
+      '/agents/api/v1/jobs/job-1',
+      'http://agent-web:3000/agents/..//evil.example/',
+      '/evil.example/',
+    ],
+  ])(
+    'turns a redirect from %s to %s, which names an internal host, into %s on the console',
+    async (path, location, expected) => {
+      stubFetch(() => new Response(null, { status: 303, headers: { location } }));
+
+      const response = await GET(request(path));
+
+      const folded = response.headers.get('location') ?? '';
+      expect(folded).toBe(expected);
+      expect(new URL(folded, `https://freeinference.org${path}`).origin).toBe(
+        'https://freeinference.org',
+      );
+    },
+  );
+
+  it('never folds the web app’s base path into an address on another site', async () => {
+    vi.stubEnv('AGENT_WEB_INTERNAL_URL', 'http://agent-web:3000/base');
+    stubFetch(
+      () => new Response(null, { status: 303, headers: { location: '/base//evil.example/' } }),
+    );
+
+    const response = await GET(request('/agents/login'));
+
+    expect(response.headers.get('location')).toBe('/base//evil.example/');
+  });
+
+  it('turns the web app’s base path, named with its host, into a path on the console', async () => {
+    vi.stubEnv('AGENT_WEB_INTERNAL_URL', 'http://agent-web:3000/base');
+    stubFetch(
+      () =>
+        new Response(null, {
+          status: 303,
+          headers: { location: 'http://agent-web:3000/base//evil.example/' },
+        }),
+    );
+
+    const response = await GET(request('/agents/login'));
+
+    expect(response.headers.get('location')).toBe('/evil.example/');
+  });
+
+  it('leaves a web app redirect elsewhere on the console alone', async () => {
+    stubFetch(() => new Response(null, { status: 307, headers: { location: '/login?next=1' } }));
+
+    const response = await GET(request('/agents/login'));
+
+    expect(response.headers.get('location')).toBe('/login?next=1');
+  });
 
   it('passes the first SSE chunk through before the delayed second chunk exists', async () => {
     vi.useFakeTimers();

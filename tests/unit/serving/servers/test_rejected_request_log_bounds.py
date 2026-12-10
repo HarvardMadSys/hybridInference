@@ -112,7 +112,9 @@ async def test_a_billed_request_does_not_store_a_field_the_gateway_ignored() -> 
     assert row["status_code"] == 200
     assert "pad" not in row["request_payload"]
     assert row["request_payload"]["max_tokens"] == 1
-    assert row["request_payload"]["messages"] == messages
+    # The prompt column holds them, so the body keeps no second copy.
+    assert [{key: message[key] for key in messages[0]} for message in row["prompt"]] == messages
+    assert "messages" not in row["request_payload"]
     assert row["metadata"]["payload_truncated"] is True
 
 

@@ -98,41 +98,113 @@ describe('modelCatalog', () => {
     expect(namedInRefusal("bad (model 'ab')", 'a')).toBe(false);
   });
 
-  it('exposes explicit routers including nimbus and edits Nimbus params without losing sibling keys', () => {
+  it('exposes explicit routers including nimbus, resolves gateway default, and reshapes router_params on switch', () => {
     expect(ROUTERS).toEqual(['fixed', 'routewise', 'nimbus']);
     expect(ADMISSIONS).toEqual(['nimbus']);
     expect(effectiveRouter({ id: 'a' })).toBe('fixed');
-    expect(effectiveRouter({ id: 'a', router: 'nimbus' })).toBe('nimbus');
+    expect(effectiveRouter({ id: 'a' }, 'routewise')).toBe('routewise');
+    expect(effectiveRouter({ id: 'a', router: 'nimbus' }, 'routewise')).toBe('nimbus');
     expect(newModel([])).toMatchObject({ id: 'new-model', router: 'fixed' });
     expect(otherRouteKeys({ kind: 'sglang', admission: 'nimbus', extra: 1 })).toEqual(['extra']);
 
+    // routewise -> nimbus nests top-level RouteWise params under router_params.routewise.
     let model: JsonObject = {
       id: 'glm',
-      router: 'nimbus',
-      router_params: { routewise: { alpha: 0.7 } },
+      router: 'routewise',
+      router_params: { budget_alpha: 0.7, latency_slo_sec: 2.5 },
     };
+    model = withRouter(model, 'nimbus');
+    expect(model.router).toBe('nimbus');
+    expect(model.router_params).toEqual({
+      routewise: { budget_alpha: 0.7, latency_slo_sec: 2.5 },
+    });
+
     model = withNimbusCloudTtftField(model, 'fixed_ms', 250);
     model = withNimbusCloudTtftField(model, 'per_input_token_ms', 0.04);
     model = withNimbusCloudMaxInputTokens(model, 131072);
     expect(nimbusCloudTtft(model)).toEqual({ fixed_ms: 250, per_input_token_ms: 0.04 });
     expect(nimbusCloudMaxInputTokens(model)).toBe(131072);
     expect(model.router_params).toEqual({
-      routewise: { alpha: 0.7 },
+      routewise: { budget_alpha: 0.7, latency_slo_sec: 2.5 },
       cloud_ttft: { fixed_ms: 250, per_input_token_ms: 0.04 },
       cloud_max_input_tokens: 131072,
     });
 
-    // Leaving nimbus strips Nimbus-only keys while keeping other router_params keys intact.
+    // nimbus -> routewise promotes router_params.routewise back to top level and strips Nimbus keys.
+    const backToRoutewise = withRouter(model, 'routewise');
+    expect(backToRoutewise.router).toBe('routewise');
+    expect(backToRoutewise.router_params).toEqual({ budget_alpha: 0.7, latency_slo_sec: 2.5 });
+
+    // nimbus -> fixed strips Nimbus keys and nested routewise so FixedParams accepts the catalog.
     const asFixed = withRouter(model, 'fixed');
     expect(asFixed.router).toBe('fixed');
-    expect(asFixed.router_params).toEqual({ routewise: { alpha: 0.7 } });
+    expect(asFixed.router_params).toBeUndefined();
 
-    // Pruning the last key drops empty router_params cleanly.
-    const minimal = withRouter(
-      withNimbusCloudTtftField({ id: 'm', router: 'nimbus' }, 'fixed_ms', 100),
-      'fixed',
+    // fixed -> nimbus and fixed -> routewise strip Fixed-only keys (extra="forbid").
+    const fixedWithParams: JsonObject = {
+      id: 'm',
+      router: 'fixed',
+      router_params: { local_fraction: 0.8, hybrid_composition: true },
+    };
+    expect(withRouter(fixedWithParams, 'nimbus').router_params).toBeUndefined();
+    expect(withRouter(fixedWithParams, 'routewise').router_params).toBeUndefined();
+
+    // routewise -> fixed drops RouteWise keys.
+    expect(withRouter(backToRoutewise, 'fixed').router_params).toBeUndefined();
+
+    // Switching back to '' (Gateway default) omits router and reshapes for the resolved default.
+    const inheritedRoutewise = withRouter(model, '', 'routewise');
+    expect(inheritedRoutewise.router).toBeUndefined();
+    expect(inheritedRoutewise.router_params).toEqual({ budget_alpha: 0.7, latency_slo_sec: 2.5 });
+    const inheritedFixed = withRouter(model, '', 'fixed');
+    expect(inheritedFixed.router).toBeUndefined();
+    expect(inheritedFixed.router_params).toBeUndefined();
+  });
+
+  it('flags incompatible router_params keys in modelProblems', () => {
+    const problems = modelProblems(
+      [
+        {
+          id: 'fixed-bad',
+          provider: 'vllm',
+          router: 'fixed',
+          router_params: { routewise: { budget_alpha: 0.7 } },
+        },
+        {
+          id: 'rw-bad',
+          provider: 'vllm',
+          router: 'routewise',
+          router_params: { routewise: { budget_alpha: 0.7 }, local_fraction: 0.5 },
+        },
+        {
+          id: 'nimbus-bad',
+          router: 'nimbus',
+          router_params: {
+            cloud_ttft: { fixed_ms: 250, per_input_token_ms: 0.04 },
+            latency_slo_sec: 3,
+          },
+          route: [
+            { kind: 'sglang', base_url: 'http://localhost:8000/v1', admission: 'nimbus' },
+            { kind: 'zai', base_url: 'https://api.z.ai/v4' },
+          ],
+        },
+        // Omitted router inherits gateway default (routewise), so RouteWise params are valid.
+        {
+          id: 'inherited-rw',
+          provider: 'vllm',
+          router_params: { latency_slo_sec: 2 },
+        },
+      ],
+      'routewise',
     );
-    expect(minimal.router_params).toBeUndefined();
+    expect(problems[0]).toEqual(['Fixed router does not accept router_params keys: routewise.']);
+    expect(problems[1]).toEqual([
+      'RouteWise router does not accept router_params keys: routewise, local_fraction.',
+    ]);
+    expect(problems[2]).toEqual([
+      'Nimbus router does not accept router_params keys: latency_slo_sec.',
+    ]);
+    expect(problems[3]).toBeUndefined();
   });
 
   it('validates Nimbus router prerequisites in modelProblems', () => {

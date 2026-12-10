@@ -1,7 +1,8 @@
 """Per-type Slack-alert mutes: silence one kind of alert and keep the rest.
 
 The global snooze (:mod:`serving.observability.alert_snooze`) pauses every alert
-at once, which is the wrong tool for one noisy type: muting ``auth_ip_blocked``
+at once (except the administrator-activity ones, which only their own mute
+holds), which is the wrong tool for one noisy type: muting ``auth_ip_blocked``
 for a week must not also hide a database outage. A mute here names one alert
 *type* from :mod:`serving.observability.alert_types` and lasts until a deadline,
 or until an admin lifts it.

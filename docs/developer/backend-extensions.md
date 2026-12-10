@@ -56,7 +56,7 @@ old when it was changed outside this gateway process.
 
 ## Quota reporting
 
-The **Quotas** section of **Admin → Providers** and RouteWise's quota-aware
+The **Quotas** section of **Admin → Routing → Providers** and RouteWise's quota-aware
 routing read usage from quota sources. The gateway ships none: an extension registers one per
 provider, from the provider's usage API or your own metering. Call
 `serving.admin.provider_quotas.register_quota_fetcher(provider, display_name, fetch)`
@@ -141,9 +141,9 @@ next snapshot, requests go to the fallback.
 
 To see the card in the console, configure the same extension and registry on a
 local full-stack demo backend (see the [Quickstart](router-tutorial.md)), open
-**Providers** and scroll to **Quotas**, below the keys. Inside Compose,
+**Routing → Providers** and scroll to **Quotas**, below the keys. Inside Compose,
 `127.0.0.1` is the backend container, not the host. Without results, the Quotas
-section links back here; the rest of the Providers tab needs no quota source.
+section links back here; the rest of the Providers page needs no quota source.
 
 For your own integration, copy the extension and replace its query with a data
 source you are authorized to use. Keep the result contract, give every request

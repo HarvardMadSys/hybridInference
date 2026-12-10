@@ -8,7 +8,9 @@ it declares, so a field the admin models gain later reaches the research
 platform only once it is added here. Whatever the admin models hold, the
 research platform never receives:
 
-- prompt or answer text, or whether any was kept;
+- prompt or answer text, or whether any was kept. The text a prompt
+  experiment adds to its shadows' prompts (``prompt``) is the experiment's
+  own, as the platform proposed it or an administrator changed it;
 - who sent a request: ``user_id``, ``credential_owner_id`` and ``role``, nor
   the role, user, project and organization filters an administrator sets;
 - ``primary_request_id`` and ``shadow_request_id``, which join to the request
@@ -20,8 +22,12 @@ research platform never receives:
   upstream reported, the sampling salt, and the isolation guards' counters;
 - when a request was sampled, finer than the minute: each sample's
   ``created_at``, and a summary's ``first_at`` and ``last_at``, are cut to the
-  minute, and the cursor of a page of samples is sealed
-  (:mod:`serving.servers.routers.research`).
+  minute. Nor does anything else in a page of samples tell a finer time, or
+  how many results were written in between
+  (:mod:`serving.servers.routers.research`). Each sample's ``id`` is a keyed
+  hash, not its row id (a table-wide sequence, drawn as results are written);
+  the samples of a minute run in the order of those ids, not of time; and
+  the cursor is sealed.
 """
 
 from __future__ import annotations
@@ -34,11 +40,14 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt
 from serving.schemas_admin import ExperimentSurface  # noqa: TC001 -- read at runtime, as above
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from serving.schemas_admin import (
         ExperimentItem,
         ExperimentSample,
         ExperimentSamplesResponse,
         ExperimentSummaryResponse,
+        ExperimentVariantSpec,
     )
 
 #: The summary breakdowns the research platform reads; the others are by endpoint id.
@@ -84,6 +93,32 @@ class ResearchCaps(BaseModel):
     timeout_s: float = Field(default=300.0, allow_inf_nan=False)
 
 
+class ResearchPromptEdit(BaseModel):
+    """Text the shadow adds to one part of its prompt, at the ``start`` or the ``end`` of it."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    at: Literal["start", "end"]
+    text: str
+
+
+class ResearchPromptChange(BaseModel):
+    """What a research experiment adds to the shadow's prompt.
+
+    ``system`` adds to the system prompt and ``user`` to the last user
+    message; at least one is set. Each text is 1 to 2,000 characters, not only
+    whitespace. Only the shadow's copy of a request changes: the user's own
+    request is answered as they sent it, and is what the shadow is compared
+    with. A sampled request with no place for the change is declined
+    (``prompt_not_editable``), not run without it.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    system: ResearchPromptEdit | None = None
+    user: ResearchPromptEdit | None = None
+
+
 class ResearchExperimentRequest(BaseModel):
     """Create or replace a stopped research experiment.
 
@@ -93,7 +128,9 @@ class ResearchExperimentRequest(BaseModel):
     research use, keeps no text, shares no capacity with users' requests and
     runs at the lowest priority. A ``null`` ``expires_at`` keeps the stored
     one; a new experiment ends 7 days after it is proposed, which an
-    administrator moves when starting it.
+    administrator moves when starting it. With ``prompt`` the shadow also
+    changes its prompt (a ``prompt`` variant); without it, it is sent to the
+    target as the user sent it (an ``engine`` variant).
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -103,6 +140,7 @@ class ResearchExperimentRequest(BaseModel):
     notes: str = ""
     source_model: str
     target: ResearchTarget
+    prompt: ResearchPromptChange | None = None
     rate: float = Field(..., allow_inf_nan=False)
     sample_by: Literal["conversation", "caller", "request"] = "conversation"
     filters: ResearchFilters = Field(default_factory=ResearchFilters)
@@ -203,6 +241,20 @@ class ResearchTargetView(BaseModel):
     route_id: str | None = None
 
 
+class ResearchPromptEditView(BaseModel):
+    """Text a stored experiment's shadows add to one part of the prompt, and where."""
+
+    at: str
+    text: str
+
+
+class ResearchPromptView(BaseModel):
+    """What a stored experiment's shadows add to the prompt."""
+
+    system: ResearchPromptEditView | None = None
+    user: ResearchPromptEditView | None = None
+
+
 class ResearchFiltersView(BaseModel):
     """The filters of a stored experiment the research platform may see."""
 
@@ -232,16 +284,20 @@ class ResearchSpend(BaseModel):
 class ResearchExperiment(BaseModel):
     """One research experiment as stored, and whether it runs now.
 
-    ``updated_by`` says who changed it last: ``research_platform``, or an
-    ``administrator`` (who starts it), never which one. ``inactive_reason``,
-    ``variant_problem`` and ``warnings`` are as Admin shows them.
+    ``variant_kind`` is ``engine``, or ``prompt`` when the shadows also change
+    the prompt as ``prompt`` says. ``updated_by`` says who changed it last:
+    ``research_platform``, or an ``administrator`` (who starts it), never
+    which one. ``inactive_reason``, ``variant_problem`` and ``warnings`` are
+    as Admin shows them.
     """
 
     experiment_id: str
     name: str
     notes: str
     source_model: str
+    variant_kind: str
     target: ResearchTargetView
+    prompt: ResearchPromptView | None = None
     rate: float
     sample_by: str
     filters: ResearchFiltersView
@@ -478,13 +534,15 @@ class ResearchShadowArm(ResearchPrimaryArm):
 class ResearchSample(BaseModel):
     """One sampled request's measurements, both arms side by side, and nothing of who sent it.
 
-    ``id`` is the sample's row in the results, which nothing outside them names.
     ``created_at`` is the minute the request was sampled in, its seconds cut:
     with the size, API and stream mode of a request, an exact time could single
-    out who sent it.
+    out who sent it. ``id`` is opaque: a keyed hash of the experiment and the
+    sample's row, the same on every page while the gateway keeps its
+    ``JWT_SECRET_KEY``. Two ids tell neither which sample was taken first nor
+    how many results the gateway wrote between them, as row ids would.
     """
 
-    id: int
+    id: str
     created_at: datetime
     experiment_version: int
     variant_kind: str
@@ -503,11 +561,13 @@ class ResearchSample(BaseModel):
 
 
 class ResearchSamplesResponse(BaseModel):
-    """A page of a research experiment's samples, newest first.
+    """A page of a research experiment's samples, newest minute first.
 
-    ``next_cursor`` asks for the next page, passed back unchanged. It is
-    sealed, so it tells nothing, a sample's time included, and the gateway
-    refuses one that was changed or issued for another experiment (400).
+    Within a minute the samples run by ``id``, highest first, not in the
+    order they were taken. ``next_cursor`` asks for the next page, passed
+    back unchanged. It is sealed, so it tells nothing, a sample's time
+    included, and the gateway refuses one that was changed or issued for
+    another experiment (400).
     """
 
     experiment_id: str
@@ -543,6 +603,16 @@ def _updated_by(updated_by: str | None, platform_name: str | None) -> str | None
     return "administrator"
 
 
+def _prompt_view(variant: ExperimentVariantSpec) -> ResearchPromptView | None:
+    """What *variant* adds to the shadow's prompt, or None when it adds nothing."""
+    if variant.system is None and variant.user is None:
+        return None
+    return ResearchPromptView(
+        system=None if variant.system is None else _pick(ResearchPromptEditView, variant.system),
+        user=None if variant.user is None else _pick(ResearchPromptEditView, variant.user),
+    )
+
+
 def project_experiment(item: ExperimentItem, *, platform_prefix: str) -> ResearchExperiment:
     """What the research platform sees of *item*.
 
@@ -555,7 +625,9 @@ def project_experiment(item: ExperimentItem, *, platform_prefix: str) -> Researc
     return _pick(
         ResearchExperiment,
         item,
+        variant_kind=item.variant.kind,
         target=ResearchTargetView(mode=target.mode, model=target.model, route_id=target.route_id),
+        prompt=_prompt_view(item.variant),
         filters=_pick(
             ResearchFiltersView, item.filters, surfaces=list(item.filters.surfaces or [])
         ),
@@ -603,21 +675,30 @@ def project_summary(summary: ExperimentSummaryResponse) -> ResearchSummary:
     )
 
 
-def project_sample(sample: ExperimentSample) -> ResearchSample:
-    """What the research platform sees of one sample: its time to the minute."""
+def project_sample(sample: ExperimentSample, *, sample_id: Callable[[int], str]) -> ResearchSample:
+    """What the research platform sees of one sample: its time to the minute, and an opaque id.
+
+    Args:
+        sample: The sample as Admin describes it.
+        sample_id: The research id of a sample of this experiment, from its row
+            id (:func:`serving.servers.routers.research._sample_ids`).
+    """
     return _pick(
         ResearchSample,
         sample,
+        id=sample_id(sample.id),
         created_at=_to_the_minute(sample.created_at),
         primary=_pick(ResearchPrimaryArm, sample.primary, errored=sample.primary.error is not None),
         shadow=_pick(ResearchShadowArm, sample.shadow, errored=sample.shadow.error is not None),
     )
 
 
-def project_samples(page: ExperimentSamplesResponse) -> ResearchSamplesResponse:
-    """What the research platform sees of a page of samples."""
+def project_samples(
+    page: ExperimentSamplesResponse, *, sample_id: Callable[[int], str]
+) -> ResearchSamplesResponse:
+    """What the research platform sees of a page of samples; *sample_id* as for one."""
     return ResearchSamplesResponse(
         experiment_id=page.experiment_id,
-        samples=[project_sample(sample) for sample in page.samples],
+        samples=[project_sample(sample, sample_id=sample_id) for sample in page.samples],
         next_cursor=page.next_cursor,
     )

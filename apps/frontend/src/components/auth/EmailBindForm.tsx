@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
-import { bindEmail } from '@/lib/api/auth';
+import { bindEmail, resendVerification } from '@/lib/api/auth';
 import { createAuthSchemas, type EmailBindFormData } from '@/lib/schemas/auth';
 import { APIError, getErrorMessage } from '@/lib/utils/errors';
 import { fill } from '@/lib/utils/interpolate';
@@ -25,14 +25,21 @@ import { AuthField, AuthNotice } from './AuthForm';
  * for an account without one, a code sent to its verified `phone`, or, with
  * neither, a sign-in at its identity provider. The address itself is then
  * proven by a link sent to it.
+ *
+ * The current address is marked verified only when `currentEmailVerified`
+ * says its owner proved it. An account that signed up while the deployment
+ * did not ask for that has an address nobody proved: the form says so, and
+ * sends it a verification link on request.
  */
 export function EmailBindForm({
   currentEmail,
+  currentEmailVerified = false,
   hasPassword,
   phone,
   onSuccess,
 }: {
   currentEmail?: string | null;
+  currentEmailVerified?: boolean;
   hasPassword: boolean;
   phone?: string | null;
   onSuccess: () => Promise<void>;
@@ -59,6 +66,7 @@ export function EmailBindForm({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [sendingLink, setSendingLink] = useState(false);
 
   // Follow the account's address when it changes, not when the form mounts:
   // what the field starts with is decided above.
@@ -122,9 +130,10 @@ export function EmailBindForm({
         result.email_verified
           ? t('auth.email_bind.updated', 'Email address updated successfully.')
           : fill(
+              // Opening the link adds nothing: this account confirms it, signed in.
               t(
                 'auth.email_bind.sent',
-                'Verification email sent to {email}. Click the link in your inbox to finish verifying.',
+                'We sent a link to {email}. Open it in a browser where you are signed in to this account, and confirm there to add the address.',
               ),
               { email: result.email },
             ),
@@ -141,6 +150,32 @@ export function EmailBindForm({
     }
   };
 
+  // The answer is the same whether or not a link went out (the gateway does
+  // not say which addresses need one), so it is reported as sent.
+  const sendVerificationLink = async () => {
+    if (!currentEmail || sendingLink) return;
+    setSendingLink(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await resendVerification(currentEmail);
+      setNotice(
+        fill(
+          t(
+            'auth.email_bind.verification_sent',
+            'We sent a verification link to {email}. Follow it to verify the address.',
+          ),
+          { email: currentEmail },
+        ),
+      );
+    } catch (err) {
+      setError(getErrorMessage(err));
+    } finally {
+      setSendingLink(false);
+    }
+  };
+
+  const unverifiedCurrent = Boolean(currentEmail) && !currentEmailVerified;
   const isNeutral = skin === NEUTRAL_AUTH_APPEARANCE;
   const hintText = currentEmail
     ? t(
@@ -149,7 +184,7 @@ export function EmailBindForm({
       )
     : t('auth.email_bind.bind_hint', 'We will send a verification link to this address.');
   const submitLabel = loading
-    ? 'Sending…'
+    ? t('auth.email_bind.sending', 'Sending…')
     : currentEmail
       ? t('auth.email_bind.change', 'Change Email')
       : t('auth.email_bind.send', 'Send verification email');
@@ -159,7 +194,7 @@ export function EmailBindForm({
       type="submit"
       className={isNeutral ? skin.submit.replace(/\bw-full\b/, '') : skin.submit}
       data-auth="submit"
-      disabled={loading}
+      disabled={loading || isUnchangedCurrent}
       aria-busy={loading}
     >
       {submitLabel}
@@ -195,7 +230,12 @@ export function EmailBindForm({
               },
             })}
           />
-          {isUnchangedCurrent && (
+          {isUnchangedCurrent && unverifiedCurrent && (
+            <span className="pointer-events-none absolute right-3 top-1/2 inline-flex -translate-y-1/2 items-center rounded-full bg-amber-50 px-2.5 py-0.5 text-xs font-medium text-amber-800 ring-1 ring-inset ring-amber-600/20">
+              {t('auth.email_bind.not_verified', 'Not verified')}
+            </span>
+          )}
+          {isUnchangedCurrent && !unverifiedCurrent && (
             <span className="pointer-events-none absolute right-3 top-1/2 inline-flex -translate-y-1/2 items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-0.5 text-xs font-medium text-emerald-700 ring-1 ring-inset ring-emerald-600/20">
               <svg
                 className="h-3 w-3 text-emerald-600"
@@ -214,6 +254,20 @@ export function EmailBindForm({
           )}
         </div>
       </AuthField>
+      {unverifiedCurrent && (
+        <AuthNotice>
+          <p>{t('auth.email_bind.unverified_hint', 'This address is not verified yet.')}</p>
+          <button
+            type="button"
+            onClick={sendVerificationLink}
+            className={skin.linkButton}
+            disabled={sendingLink || loading}
+            aria-busy={sendingLink}
+          >
+            {t('auth.email_bind.send_verification', 'Send a verification link')}
+          </button>
+        </AuthNotice>
+      )}
       {reauth ? (
         <SsoReauthConfirm reauth={reauth} draft={() => getValues('email')} disabled={loading} />
       ) : hasPassword ? (

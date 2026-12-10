@@ -1,7 +1,7 @@
 'use client';
 
 /**
- * The on/off switch for a provider, or one of its keys, on Admin → Providers:
+ * The on/off switch for a provider, or one of its keys, on Admin → Routing → Providers:
  * in the registry's Routing column and on each quota card. It acts on the
  * click; switching it back undoes it.
  */

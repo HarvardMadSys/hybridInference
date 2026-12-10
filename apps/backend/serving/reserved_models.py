@@ -252,6 +252,21 @@ def _secret_matches(application: str, presented: Any) -> bool:
     return matched
 
 
+def application_secret_matches(application: str, presented: Any) -> bool:
+    """Whether *presented* is one of *application*'s secrets, compared in constant time.
+
+    For a request that carries no API key, which :func:`requesting_application`
+    needs: an application's server asking for one
+    (``serving.servers.routers.application_accounts``).
+    """
+    return _secret_matches(application.strip().lower(), presented)
+
+
+def application_problem(application: str) -> str | None:
+    """Return why *application* is not a callback host as the consent page shows it."""
+    return _application_problem(application)
+
+
 def reserved_for(canonical_model_id: str) -> list[str]:
     """The applications a model is reserved for, sorted; empty when it is not reserved."""
     return sorted(reserved_models().get(canonical_model_id, frozenset()))

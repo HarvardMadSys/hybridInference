@@ -20,7 +20,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from serving.storage.cache import CachedOperationalStore, InMemoryCache
+from serving.storage.cache import CachedOperationalStore
+from serving.storage.cache_backend import InMemoryCache
 
 VALID = {"user_id": "u1", "role": "user", "status": "active"}
 REVOKED_STATE = {"user_id": "u1", "role": "user", "status": "revoked"}

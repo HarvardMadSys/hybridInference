@@ -31,6 +31,7 @@ from serving.servers.deps import (
     get_router,
     get_user_concurrency_limiter,
 )
+from tests.fixtures.request_bodies import record_decodes, with_too_many_values
 
 LIMITS = {"free": 1, "pro": 3, "internal": 10, "admin": 10}
 
@@ -717,6 +718,46 @@ async def test_the_body_limit_applies_before_the_gate_parses_a_body():
 
     assert accepted.status_code == 200
     assert limiter._slots[_exempt_slot_key("u1")].in_use == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_first", [True, False], ids=["model-first", "slot-first"])
+async def test_a_body_of_too_many_values_is_refused_before_the_gate_decodes_it(
+    monkeypatch: pytest.MonkeyPatch, model_first: bool
+):
+    """The gate's read is bounded in values as well as in bytes.
+
+    A body well under the byte limit can hold millions of values, and the
+    decoder builds each before anything counts them, so the gate counts them on
+    the bytes first. The refused request reaches no handler and keeps no slot.
+    """
+    user = {"user_id": "u1", "role": "free", "is_admin": False}
+    limiter = UserConcurrencyLimiter(static_limits_provider(LIMITS))
+    app = _make_exempt_app(user, limiter, exempt_models={"exempt-model"})
+    if not model_first:
+        # Without an exemption resolver the gate takes the slot, then reads the body.
+        app.dependency_overrides[get_model_concurrency_resolver] = lambda: None
+    app.unary_event.set()  # type: ignore[attr-defined]
+    decoded = record_decodes(monkeypatch)
+    content = with_too_many_values({"model": "normal-model", "messages": []})
+
+    transport = ASGITransport(app=app, raise_app_exceptions=False)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        refused = await client.post(
+            "/probe", content=content, headers={"content-type": "application/json"}
+        )
+        assert refused.status_code == 413
+        error = refused.json()["detail"]["error"]
+        assert (error["type"], error["code"]) == ("request_too_large", 413)
+        assert decoded == []
+        held = {intake_slot_key("u1")} if model_first else {"u1"}
+        assert set(limiter._slots) == held
+        assert all(slot.in_use == 0 for slot in limiter._slots.values())
+
+        accepted = await client.post("/probe", json={"model": "normal-model"})
+
+    assert accepted.status_code == 200
+    assert limiter._slots["u1"].in_use == 0
 
 
 @pytest.mark.asyncio

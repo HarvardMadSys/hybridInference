@@ -39,6 +39,8 @@ The role default quotas (`user_daily_quota_<role>`) are stored in USD; on a CNY 
 
 Every request is charged at one billing point, in the ledger currency, through one spend ledger: chat completions, Responses, Anthropic `/v1/messages`, embeddings, the console playground, batches, inference grants and requests made on behalf of another user. Admission checks the API key's budgets, then its project's budgets, then the account's daily and monthly quotas, and reserves an estimate between the flat minimum and the reservation ceiling. The finished cost goes to the account, key and project counters. A failed or cancelled request is charged what the billing point recorded, or nothing if it produced no billable usage.
 
+A stream the client or the request timeout cuts off is charged for what the upstream already did, including text a processor stripped from it, such as `<think>` blocks. After reasoning the stream did not show, such as Anthropic thinking or the reasoning an OpenAI-compatible upstream does without streaming it, it is charged at least what the upstream can have generated: the output cap the gateway sent, or, when less, `HIDDEN_REASONING_TOKENS_PER_SECOND` (**Admin → Settings → Routing**, 2,000 by default) for each second since the request went upstream. A stream that runs to its end is charged the usage the upstream reports, so a route that hides reasoning needs `include_usage_in_stream`. [Authentication and quota](architecture.md#2-authentication-and-quota) gives the rules.
+
 Projects, multiple API keys and per-key budgets are described in the design record {download}`2026-11-01-projects-and-api-keys-design.md <../agents/specs/2026-11-01-projects-and-api-keys-design.md>`. [User tags](user-tags.md) can lower an account's quotas further.
 
 ## Cost and quota in each response
@@ -93,7 +95,7 @@ Each process reports protocol `2`, its mode, currency and rate in its `config_in
    ```
 
    The preview is read-only. It shows both policies and, per monetary column, the row counts, the USD total and the proposed native total. Logs and their rollups describe overlapping usage, so reconcile each table on its own.
-4. Run the same command with `--apply`. In one serializable transaction it fills every native amount at the rate, records `accounting:policy` and `accounting:migration` in `site_settings`, writes an audit row to `accounting_currency_migrations`, and raises the compatibility floor to `0022_ledger_currency`. Keep the JSON result and check that `applied` and `migration_complete` are true. The `*_usd` values are not touched. Running the same policy again returns `already_applied` and changes nothing; any other policy, including another rate, is refused.
+4. Run the same command with `--apply`. In one serializable transaction it fills every native amount at the rate, records `accounting:policy` and `accounting:migration` in `site_settings` and writes an audit row to `accounting_currency_migrations`. Keep the JSON result and check that `applied` and `migration_complete` are true. The `*_usd` values are not touched. Running the same policy again returns `already_applied` and changes nothing; any other policy, including another rate, is refused.
 5. Before the gateway starts, declare the currency in `SITE_CONFIGURATION`, for example with `python -m serving.config.manage set SITE_CONFIGURATION '<json>'` in the backend image:
 
    ```json
@@ -105,12 +107,7 @@ Each process reports protocol `2`, its mode, currency and rate in its `config_in
 
 ## Compatibility and rollback
 
-| Database | Images that start on it |
-|---|---|
-| USD, at `0022_ledger_currency` | this release and the previous one (the revision only expands the schema) |
-| CNY, migrated by `ops/accounting_currency.py` | this release and later ones; older images refuse to start, because the compatibility floor is `0022_ledger_currency` |
-
-Older images know only USD and would charge a CNY tariff as dollars, which the floor prevents. A failed `--apply` rolls back its transaction: keep services stopped, fix the cause and run it again with the same inputs.
+Images older than `0022_ledger_currency` know only USD and would charge a CNY tariff as dollars. None of them starts on this release's database: its compatibility floor, `0030_legacy_orgs_unused` since `0042_drop_legacy_objects`, is later. A failed `--apply` rolls back its transaction: keep services stopped, fix the cause and run it again with the same inputs.
 
 An applied CNY policy cannot be reversed or given another rate in place. To go back, stop every client, restore the pre-migration backup and the previous configuration, and account for the writes accepted after the backup. Never imitate a rollback by editing the declaration or the policy rows, or by applying an inverse rate. No schema downgrade is involved: the downgrade of `0022_ledger_currency` keeps every column.
 

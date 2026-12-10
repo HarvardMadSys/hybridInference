@@ -11,6 +11,7 @@ from fastapi import FastAPI, Request
 from httpx import ASGITransport, AsyncClient
 
 from serving.audit import AuditActor
+from serving.exceptions import AccountKeysExpiredError, AccountKeysSuspendedError
 from serving.servers.deps import AppServices, verify_admin_access
 from serving.servers.routers import admin as admin_router
 from serving.utils import password as password_utils
@@ -135,6 +136,62 @@ async def test_create_api_key_conflict(signed_in_admin, monkeypatch):
     log_action.assert_awaited()
     call = log_action.await_args
     assert call.kwargs.get("success") is False
+
+
+@pytest.mark.asyncio
+async def test_no_key_is_minted_while_the_accounts_keys_are_suspended(signed_in_admin):
+    """Suspended keys are not active ones; the store refuses the key under the account lock."""
+    client, op_store, _log_store, _log_action = signed_in_admin
+    op_store.create_key.side_effect = AccountKeysSuspendedError()
+
+    response = await client.post(
+        "/admin/api-keys",
+        headers={"Authorization": "Bearer jwt"},
+        json={"user_id": "alice", "password": ADMIN_PASSWORD},
+    )
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == AccountKeysSuspendedError.MESSAGE
+    assert "api_key" not in response.json()
+
+
+@pytest.mark.asyncio
+async def test_no_key_is_minted_once_the_accounts_key_expiry_has_passed(signed_in_admin):
+    """A key made since the active-key check carries it; the new key would be expired already."""
+    client, op_store, _log_store, _log_action = signed_in_admin
+    op_store.create_key.side_effect = AccountKeysExpiredError()
+
+    response = await client.post(
+        "/admin/api-keys",
+        headers={"Authorization": "Bearer jwt"},
+        json={"user_id": "alice", "password": ADMIN_PASSWORD},
+    )
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == AccountKeysExpiredError.MESSAGE
+    assert "api_key" not in response.json()
+
+
+@pytest.mark.asyncio
+async def test_a_minted_key_reports_the_expiry_it_was_given(signed_in_admin):
+    """The key expires with the account's keys when they expire first; the answer says so."""
+    client, op_store, _log_store, _log_action = signed_in_admin
+    sooner = datetime(2027, 1, 1, tzinfo=UTC)
+    op_store.create_key.return_value = {
+        "id": 1,
+        "created_at": datetime(2025, 1, 1, tzinfo=UTC),
+        "expires_at": sooner,
+    }
+
+    response = await client.post(
+        "/admin/api-keys",
+        headers={"Authorization": "Bearer jwt"},
+        json={"user_id": "alice", "password": ADMIN_PASSWORD, "expires_at": "2028-01-01T00:00:00Z"},
+    )
+
+    assert response.status_code == 201, response.text
+    assert op_store.create_key.await_args.kwargs["expires_at"] == datetime(2028, 1, 1, tzinfo=UTC)
+    assert datetime.fromisoformat(response.json()["expires_at"]) == sooner
 
 
 @pytest.mark.asyncio

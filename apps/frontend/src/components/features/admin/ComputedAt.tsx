@@ -5,7 +5,7 @@ import { useEffect, useState } from 'react';
 /**
  * When a cached admin view's numbers were computed.
  *
- * The Providers tab's percentile and TTFT-scatter views are computed on the
+ * Routing → Performance's percentile and TTFT-scatter views are computed on the
  * server at most every few minutes and kept, so what is on screen can be a few
  * minutes old. This says how old, with the exact UTC time on hover, and keeps
  * saying it while the page stays open: the age is re-read every 30 seconds.
@@ -37,11 +37,11 @@ export function ComputedAt({
   }, [at]);
 
   if (!at) {
-    return refreshing ? <span className="text-[11px] text-gray-400">Computing…</span> : null;
+    return refreshing ? <span className="text-[11px] text-gray-500">Computing…</span> : null;
   }
   const utc = `${new Date(at).toISOString().replace('T', ' ').slice(0, 19)} UTC`;
   return (
-    <span className="text-[11px] text-gray-400" title={`Computed at ${utc}`}>
+    <span className="text-[11px] text-gray-500" title={`Computed at ${utc}`}>
       Computed {formatComputedAgo(at, now)}
       {refreshing ? ' · refreshing…' : ''}
     </span>

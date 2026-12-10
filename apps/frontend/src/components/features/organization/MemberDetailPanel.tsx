@@ -47,7 +47,7 @@ export function memberActions(member: OrganizationMember): {
   // member, an administrator of the platform too, which the role here does
   // not show. A removal stays the organization's to undo: an account it
   // removed can have become an administrator of the platform since.
-  if (member.protected ?? member.role === 'admin') {
+  if (member.protected) {
     return { limit: false, access: false, remove: false, restore: member.removed };
   }
   return {
@@ -169,8 +169,8 @@ function MemberProjects({
   const t = useT();
   const money = useMoney();
   const fmt = useFormatter();
-  const projects = detail.projects ?? [];
-  const keys = detail.keys ?? [];
+  const projects = detail.projects;
+  const keys = detail.keys;
   const thisMonth = (source: object) =>
     fill(t('organization.member.spent_this_month', '{amount} this month'), {
       amount: money.value(source, 'spent_month', { maximumFractionDigits: 2 }),
@@ -223,14 +223,14 @@ function MemberProjects({
  */
 function MemberModelsOff({ detail }: { detail: MemberDetail }) {
   const t = useT();
-  const platform = detail.platform_disabled_models ?? [];
-  const models = [...new Set([...(detail.disabled_models ?? []), ...platform])];
+  const platform = detail.platform_disabled_models;
+  const models = [...new Set([...detail.disabled_models, ...platform])];
   const title = t('organization.member.models_off', 'Disabled models');
   return (
     <section className={`${PANEL} p-4`} aria-label={title}>
       <h3 className={PANEL_HEADING}>{title}</h3>
       {models.length === 0 ? (
-        <p className="mt-1.5 text-[12px] text-gray-400">
+        <p className="mt-1.5 text-[12px] text-gray-500">
           {t('organization.member.models_off_none', 'No model is disabled for this member.')}
         </p>
       ) : (
@@ -239,7 +239,7 @@ function MemberModelsOff({ detail }: { detail: MemberDetail }) {
             <li key={model} className="flex items-baseline justify-between gap-3 py-1.5">
               <span className="truncate font-medium text-gray-900">{model}</span>
               {platform.includes(model) ? (
-                <span className="shrink-0 text-[12px] text-gray-400">
+                <span className="shrink-0 text-[12px] text-gray-500">
                   {t(
                     'organization.models_dialog.platform_off',
                     'disabled by the platform administrator',

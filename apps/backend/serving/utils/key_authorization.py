@@ -341,4 +341,14 @@ def key_notes(callback: Callback) -> str:
 
 def key_metadata(callback: Callback) -> dict[str, str]:
     """The metadata stored on a key created by authorization."""
-    return {"created_by": "api_key_authorization", "callback_host": callback.host}
+    return application_key_metadata(callback.host)
+
+
+def application_key_metadata(application: str) -> dict[str, str]:
+    """The metadata of a key an application receives, which names the key's application.
+
+    The auth lookups read the application from it (``key_application``), for
+    the models reserved for that application. A key an application has the
+    gateway make for an account it made carries the same.
+    """
+    return {"created_by": "api_key_authorization", "callback_host": application}

@@ -112,6 +112,43 @@ async def test_both_log_writers_attribute_a_row_to_its_batch(db_logger: Database
 
 
 @pytest.mark.asyncio
+async def test_both_log_writers_store_a_model_name_without_its_nul(db_logger: DatabaseLogger):
+    """The model a client named is cleaned of NUL as the rest of the row is.
+
+    PostgreSQL cannot store a NUL in text: the row of a request that named such
+    a model -- refused, as no model has that name -- failed to be written.
+    """
+    assert db_logger.pool is not None
+    log_store = PostgresLogStore(db_logger.pool, store_full_prompts=False)
+    writers = {"req-nul-model-logger": db_logger, "req-nul-model-store": log_store}
+    for request_id, writer in writers.items():
+        await writer.log_request(
+            request_id=request_id,
+            model_id="integration\x00-model",
+            provider="unknown",
+            prompt=[{"role": "user", "content": "hi"}],
+            response=None,
+            usage=None,
+            latency_ms=1,
+            status_code=404,
+            error="Model not found",
+            params={},
+            metadata={"user_id": "integration-user"},
+        )
+
+    async with db_logger.pool.acquire() as conn:
+        stored = await conn.fetch(
+            "SELECT request_id, model_id, served_model_id FROM api_logs "
+            "WHERE request_id = ANY($1::text[])",
+            list(writers),
+        )
+
+    assert {
+        row["request_id"]: (row["model_id"], row["served_model_id"]) for row in stored
+    } == dict.fromkeys(writers, ("integration-model", "integration-model"))
+
+
+@pytest.mark.asyncio
 async def test_log_request_persists_cost_and_usage(db_logger: DatabaseLogger):
     usage: dict[str, Any] = {
         "prompt_tokens": 1000,

@@ -211,45 +211,32 @@ async def test_email_verification_can_be_disabled(auth_client, require_db, email
     response = await auth_client.post("/auth/login", json=login_data)
     assert response.status_code == 200
     assert "access_token" in response.json()
+    # It signs in at once, but its address stays unproven until the link is followed.
+    assert response.json()["user"]["email_verified"] is False
 
 
-async def test_disabled_verification_marks_new_user_verified(
-    auth_client, require_db, email_verification_flag
+@pytest.mark.parametrize(
+    "required",
+    [
+        pytest.param(False, id="verification-off"),
+        pytest.param(True, id="verification-required"),
+    ],
+)
+async def test_a_new_user_is_stored_unverified_whatever_the_setting(
+    auth_client, require_db, email_verification_flag, required
 ):
-    """New users are stored as verified when verification is disabled.
+    """A new address stays unproven until its owner follows the link.
 
-    Regression test: previously every new user was created with
-    ``email_verified=False`` regardless of the verification setting, leaving
-    users created while verification was disabled permanently unverified (and
-    locked out if verification was later re-enabled).
+    Whoever signs up types the address. Marking it verified would hand what
+    trusts a proven address (``ADMIN_EMAILS``, application keys, identity
+    tokens, account notices) to an address nobody proved.
     """
-    await email_verification_flag(False)
+    await email_verification_flag(required)
 
     signup_data = {
-        "email": f"disabledverify_{os.urandom(4).hex()}@signuptest.dev",
+        "email": f"verifyflag_{os.urandom(4).hex()}@signuptest.dev",
         "password": "SecurePass123!",
-        "user_name": "Disabled Verify User",
-        "accepted_tos": True,
-    }
-
-    response = await auth_client.post("/auth/signup", json=signup_data)
-    assert response.status_code == 201
-
-    user_row = await require_db.get_user_by_email(signup_data["email"])
-    assert user_row is not None
-    assert user_row["email_verified"] is True
-
-
-async def test_required_verification_marks_new_user_unverified(
-    auth_client, require_db, email_verification_flag
-):
-    """New users remain unverified when verification is required."""
-    await email_verification_flag(True)
-
-    signup_data = {
-        "email": f"requiredverify_{os.urandom(4).hex()}@signuptest.dev",
-        "password": "SecurePass123!",
-        "user_name": "Required Verify User",
+        "user_name": "Verify Flag User",
         "accepted_tos": True,
     }
 
@@ -259,6 +246,46 @@ async def test_required_verification_marks_new_user_unverified(
     user_row = await require_db.get_user_by_email(signup_data["email"])
     assert user_row is not None
     assert user_row["email_verified"] is False
+
+
+async def test_turning_verification_on_asks_an_earlier_account_for_its_link(
+    auth_client, require_db, email_verification_flag, monkeypatch
+):
+    """An account made while verification was off proves its address the usual way."""
+    from unittest.mock import MagicMock
+
+    from serving.servers.routers import auth_routes
+
+    sent = MagicMock(return_value=True)
+    monkeypatch.setattr(auth_routes, "is_email_enabled", lambda: True)
+    monkeypatch.setattr("serving.utils.email.send_email", sent)
+    await email_verification_flag(False)
+    credentials = {
+        "email": f"earlier_{os.urandom(4).hex()}@signuptest.dev",
+        "password": "SecurePass123!",
+    }
+    response = await auth_client.post(
+        "/auth/signup",
+        json={**credentials, "user_name": "Earlier User", "accepted_tos": True},
+    )
+    assert response.status_code == 201
+
+    await email_verification_flag(True)
+    refused = await auth_client.post("/auth/login", json=credentials)
+    assert refused.status_code == 403
+    assert "Email not verified" in refused.text
+
+    resent = await auth_client.post(
+        "/auth/resend-verification", json={"email": credentials["email"]}
+    )
+    assert resent.status_code == 200
+    [text] = [c.args[3] for c in sent.call_args_list if c.args[0] == credentials["email"]]
+    token = text.split("/verify-email?token=", 1)[1].split()[0]
+    opened = await auth_client.get("/auth/verify-email", params={"token": token})
+    assert opened.status_code == 200, opened.text
+
+    signed_in = await auth_client.post("/auth/login", json=credentials)
+    assert signed_in.status_code == 200, signed_in.text
 
 
 async def test_unverified_user_cannot_access_protected_endpoint(

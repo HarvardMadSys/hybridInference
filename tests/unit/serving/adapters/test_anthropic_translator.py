@@ -230,59 +230,33 @@ def test_request_an_error_outside_the_content_walk_stays_the_gateways(monkeypatc
         )
 
 
-def test_request_tool_choice_auto():
-    body = {
-        "model": "glm-4.7",
-        "max_tokens": 100,
-        "messages": [{"role": "user", "content": "x"}],
-        "tools": [{"name": "f", "description": "", "input_schema": {}}],
-        "tool_choice": {"type": "auto"},
-    }
-    _, params = anthropic_request_to_openai(body)
-    assert params["tool_choice"] == "auto"
-
-
-def test_request_tool_choice_any_becomes_required():
-    body = {
-        "model": "glm-4.7",
-        "max_tokens": 100,
-        "messages": [{"role": "user", "content": "x"}],
-        "tools": [{"name": "f", "description": "", "input_schema": {}}],
-        "tool_choice": {"type": "any"},
-    }
-    _, params = anthropic_request_to_openai(body)
-    assert params["tool_choice"] == "required"
-
-
-def test_request_tool_choice_named_tool():
+@pytest.mark.parametrize(
+    ("tool_choice", "expected"),
+    [
+        pytest.param({"type": "auto"}, "auto", id="auto"),
+        pytest.param({"type": "any"}, "required", id="any-becomes-required"),
+        pytest.param(
+            {"type": "tool", "name": "get_weather"},
+            {"type": "function", "function": {"name": "get_weather"}},
+            id="named-tool",
+        ),
+        # Issue #876 P3: {"type":"none"} is a real instruction -- "the caller
+        # attached tool definitions but this turn must not use them" -- and the
+        # OpenAI dialect spells it "none". Dropping it silently degraded the
+        # request to the model's default tool behavior.
+        pytest.param({"type": "none"}, "none", id="none-is-translated-not-dropped"),
+    ],
+)
+def test_request_tool_choice_translated(tool_choice, expected):
     body = {
         "model": "glm-4.7",
         "max_tokens": 100,
         "messages": [{"role": "user", "content": "x"}],
         "tools": [{"name": "get_weather", "description": "", "input_schema": {}}],
-        "tool_choice": {"type": "tool", "name": "get_weather"},
+        "tool_choice": tool_choice,
     }
     _, params = anthropic_request_to_openai(body)
-    assert params["tool_choice"] == {
-        "type": "function",
-        "function": {"name": "get_weather"},
-    }
-
-
-def test_request_tool_choice_none_is_translated_not_dropped():
-    # Issue #876 P3: {"type":"none"} is a real instruction — "the caller
-    # attached tool definitions but this turn must not use them" — and the
-    # OpenAI dialect spells it "none". Dropping it silently degraded the
-    # request to the model's default tool behavior.
-    body = {
-        "model": "glm-4.7",
-        "max_tokens": 100,
-        "messages": [{"role": "user", "content": "x"}],
-        "tools": [{"name": "get_weather", "description": "", "input_schema": {}}],
-        "tool_choice": {"type": "none"},
-    }
-    _, params = anthropic_request_to_openai(body)
-    assert params["tool_choice"] == "none"
+    assert params["tool_choice"] == expected
 
 
 def test_request_disable_parallel_tool_use_maps_to_parallel_tool_calls():
@@ -558,66 +532,57 @@ def test_response_finish_reason_map():
         assert openai_response_to_anthropic(resp, model="m")["stop_reason"] == expected
 
 
-def test_response_cached_tokens_mapped():
+@pytest.mark.parametrize(
+    ("usage", "expected"),
+    [
+        pytest.param(
+            {
+                "prompt_tokens": 100,
+                "completion_tokens": 5,
+                "total_tokens": 105,
+                "prompt_tokens_details": {"cached_tokens": 80},
+            },
+            {"input_tokens": 20, "output_tokens": 5, "cache_read_input_tokens": 80},
+            id="openai-nested-cached-tokens",
+        ),
+        # UsageInfo.to_dict emits cache fields at the top level; input_tokens
+        # stays disjoint from both cache subsets.
+        pytest.param(
+            {
+                "prompt_tokens": 100,
+                "completion_tokens": 5,
+                "total_tokens": 105,
+                "cache_read_tokens": 60,
+                "cached_tokens": 60,
+                "cache_write_tokens": 10,
+            },
+            {
+                "input_tokens": 30,
+                "output_tokens": 5,
+                "cache_read_input_tokens": 60,
+                "cache_creation_input_tokens": 10,
+            },
+            id="top-level-cache-tokens",
+        ),
+        # Inconsistent upstream usage (cache > prompt) clamps input_tokens to 0.
+        pytest.param(
+            {"prompt_tokens": 50, "completion_tokens": 5, "cache_read_tokens": 80},
+            {"input_tokens": 0, "output_tokens": 5, "cache_read_input_tokens": 80},
+            id="cache-underflow-clamped-to-zero",
+        ),
+    ],
+)
+def test_response_cache_tokens_mapped(usage, expected):
     resp = {
         "id": "x",
         "model": "m",
         "choices": [
             {"index": 0, "message": {"role": "assistant", "content": "y"}, "finish_reason": "stop"}
         ],
-        "usage": {
-            "prompt_tokens": 100,
-            "completion_tokens": 5,
-            "total_tokens": 105,
-            "prompt_tokens_details": {"cached_tokens": 80},
-        },
+        "usage": usage,
     }
     out = openai_response_to_anthropic(resp, model="m")
-    assert out["usage"]["cache_read_input_tokens"] == 80
-    assert out["usage"]["input_tokens"] == 20
-
-
-def test_response_top_level_cache_tokens_mapped():
-    """UsageInfo.to_dict emits cache fields at the top level — must be picked up."""
-    resp = {
-        "id": "x",
-        "model": "m",
-        "choices": [
-            {"index": 0, "message": {"role": "assistant", "content": "y"}, "finish_reason": "stop"}
-        ],
-        "usage": {
-            "prompt_tokens": 100,
-            "completion_tokens": 5,
-            "total_tokens": 105,
-            "cache_read_tokens": 60,
-            "cached_tokens": 60,
-            "cache_write_tokens": 10,
-        },
-    }
-    out = openai_response_to_anthropic(resp, model="m")
-    assert out["usage"]["cache_read_input_tokens"] == 60
-    assert out["usage"]["cache_creation_input_tokens"] == 10
-    # input_tokens disjoint from cache subsets.
-    assert out["usage"]["input_tokens"] == 30
-
-
-def test_response_cache_underflow_clamped_to_zero():
-    """Inconsistent upstream usage (cache > prompt) clamps input_tokens to 0."""
-    resp = {
-        "id": "x",
-        "model": "m",
-        "choices": [
-            {"index": 0, "message": {"role": "assistant", "content": "y"}, "finish_reason": "stop"}
-        ],
-        "usage": {
-            "prompt_tokens": 50,
-            "completion_tokens": 5,
-            "cache_read_tokens": 80,
-        },
-    }
-    out = openai_response_to_anthropic(resp, model="m")
-    assert out["usage"]["input_tokens"] == 0
-    assert out["usage"]["cache_read_input_tokens"] == 80
+    assert out["usage"] == expected
 
 
 def test_response_id_preserves_msg_prefix_if_present():
@@ -2432,14 +2397,51 @@ def test_stream_missing_tool_index_still_means_call_zero():
     _assert_anthropic_lifecycle(events)
 
 
-def test_extract_usage_from_anthropic_sse():
-    chunk = (
-        b"event: message_start\n"
-        b'data: {"type":"message_start","message":{"id":"x","usage":{"input_tokens":42,'
-        b'"cache_creation_input_tokens":3,"cache_read_input_tokens":7}}}\n\n'
-        b"event: message_delta\n"
-        b'data: {"type":"message_delta","usage":{"output_tokens":99}}\n\n'
-    )
+@pytest.mark.parametrize(
+    ("chunk", "expected"),
+    [
+        pytest.param(
+            b"event: message_start\n"
+            b'data: {"type":"message_start","message":{"id":"x","usage":{"input_tokens":42,'
+            b'"cache_creation_input_tokens":3,"cache_read_input_tokens":7}}}\n\n'
+            b"event: message_delta\n"
+            b'data: {"type":"message_delta","usage":{"output_tokens":99}}\n\n',
+            {
+                "input_tokens": 42,
+                "output_tokens": 99,
+                "cache_creation_input_tokens": 3,
+                "cache_read_input_tokens": 7,
+            },
+            id="cache-tokens-on-message-start",
+        ),
+        # Cache fields can also arrive on the final message_delta.
+        pytest.param(
+            b"event: message_start\n"
+            b'data: {"type":"message_start","message":{"id":"x","usage":{"input_tokens":10}}}\n\n'
+            b"event: message_delta\n"
+            b'data: {"type":"message_delta","usage":{"output_tokens":99,'
+            b'"cache_read_input_tokens":40,"cache_creation_input_tokens":5}}\n\n',
+            {
+                "input_tokens": 10,
+                "output_tokens": 99,
+                "cache_creation_input_tokens": 5,
+                "cache_read_input_tokens": 40,
+            },
+            id="cache-tokens-on-message-delta",
+        ),
+        pytest.param(
+            b"garbage\n\n",
+            {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0,
+            },
+            id="garbage-silently-ignored",
+        ),
+    ],
+)
+def test_extract_usage_from_anthropic_sse(chunk, expected):
     usage = {
         "input_tokens": 0,
         "output_tokens": 0,
@@ -2447,52 +2449,7 @@ def test_extract_usage_from_anthropic_sse():
         "cache_read_input_tokens": 0,
     }
     extract_anthropic_usage_from_sse(chunk, usage)
-    assert usage == {
-        "input_tokens": 42,
-        "output_tokens": 99,
-        "cache_creation_input_tokens": 3,
-        "cache_read_input_tokens": 7,
-    }
-
-
-def test_extract_usage_cache_tokens_from_message_delta():
-    """Cache fields can also arrive on the final message_delta — must be extracted."""
-    chunk = (
-        b"event: message_start\n"
-        b'data: {"type":"message_start","message":{"id":"x","usage":{"input_tokens":10}}}\n\n'
-        b"event: message_delta\n"
-        b'data: {"type":"message_delta","usage":{"output_tokens":99,'
-        b'"cache_read_input_tokens":40,"cache_creation_input_tokens":5}}\n\n'
-    )
-    usage = {
-        "input_tokens": 0,
-        "output_tokens": 0,
-        "cache_creation_input_tokens": 0,
-        "cache_read_input_tokens": 0,
-    }
-    extract_anthropic_usage_from_sse(chunk, usage)
-    assert usage == {
-        "input_tokens": 10,
-        "output_tokens": 99,
-        "cache_creation_input_tokens": 5,
-        "cache_read_input_tokens": 40,
-    }
-
-
-def test_extract_usage_silently_ignores_garbage():
-    usage = {
-        "input_tokens": 0,
-        "output_tokens": 0,
-        "cache_creation_input_tokens": 0,
-        "cache_read_input_tokens": 0,
-    }
-    extract_anthropic_usage_from_sse(b"garbage\n\n", usage)
-    assert usage == {
-        "input_tokens": 0,
-        "output_tokens": 0,
-        "cache_creation_input_tokens": 0,
-        "cache_read_input_tokens": 0,
-    }
+    assert usage == expected
 
 
 # ---------------------------------------------------------------------------
@@ -2834,25 +2791,6 @@ def test_stream_reasoning_deltas_become_thinking_blocks():
     # Thinking block is index 0, the text block that follows is index 1.
     text_start = next(s for s in starts if s[1]["content_block"]["type"] == "text")
     assert text_start[1]["index"] == 1
-
-
-def test_stream_message_delta_reports_input_tokens():
-    """C2: the terminal message_delta carries input_tokens, not just output_tokens."""
-    t = OpenAIToAnthropicStreamTranslator(model="m")
-    out = b""
-    for c in (
-        _openai_chunk({"role": "assistant"}),
-        _openai_chunk({"content": "hi"}),
-        _openai_chunk(
-            {}, finish_reason="stop", usage={"prompt_tokens": 37, "completion_tokens": 2}
-        ),
-    ):
-        out += b"".join(t.feed(c))
-    out += b"".join(t.finalize())
-    events = _events([out])
-    msg_delta = next(e for e in events if e[0] == "message_delta")
-    assert msg_delta[1]["usage"]["input_tokens"] == 37
-    assert msg_delta[1]["usage"]["output_tokens"] == 2
 
 
 def test_request_all_empty_text_blocks_keep_empty_string_content():

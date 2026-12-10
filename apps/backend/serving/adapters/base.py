@@ -213,6 +213,13 @@ class ModelConfig:
     # a route that declares nothing, the same answer stays an ordinary 409.
     # Route-level only: it states what one address serves.
     admission: Admission | None = None
+    # Whether that admission process passes a JSON ``response_format`` on to its
+    # engine, so the Nimbus router may send it a request that asks for one.
+    # Nimbus does where its engine holds the reply to the format (SGLang with a
+    # grammar backend) and reports it as ``json_formats`` in ``/router/state``;
+    # an older process refuses one with a 400. Off unless declared: route-level
+    # only, beside ``admission``, since it states what one process does.
+    admission_json_formats: bool = False
     # Whether a ``*_tokens_details`` key that arrives null from this endpoint
     # means "measured, nothing cached" (0) rather than "this server does not
     # report cache usage" (None). The two are identical on the wire: sglang with
@@ -257,6 +264,14 @@ class ModelConfig:
     # deployments). A route may set `include_usage_in_stream:` in models.yaml to
     # override the kind default in either direction; see the registry loader.
     include_usage_in_stream: bool = False
+    # The upstream reasons without being asked and streams none of it as text,
+    # so the OpenAI-compatible adapter treats every request as asking for
+    # reasoning unless the body turns it off (``openai_compat.asks_for_reasoning``):
+    # an answer with no reasoning text before it then reports hidden reasoning,
+    # and a stream cut off before its usage is billed a floor for it
+    # (``dispatch_watch.DispatchRecord.output_floor``). Route-level only, like
+    # ``include_usage_in_stream``: it states how one endpoint answers.
+    hides_reasoning: bool = False
     # When set, OpenRouterAdapter pins requests to this OpenRouter upstream
     # provider via `provider.order=[<slug>]` and `allow_fallbacks=false`.
     # Set automatically by parse_openrouter_kind() when the YAML uses

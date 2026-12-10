@@ -63,7 +63,7 @@ describe('RecentRequests', () => {
     // so touch users can read it even though the row tooltip is hover-only.
     expect(screen.getAllByText('claude-sonnet')).toHaveLength(2);
     expect(screen.getByText('req_1234567890abcdefghijklmnop')).toBeInTheDocument();
-    expect(screen.getByText('anthropic')).toBeInTheDocument();
+    expect(screen.getByText('Anthropic')).toBeInTheDocument();
     expect(screen.getByText('Latency')).toBeInTheDocument();
     expect(screen.getByText('2.2s')).toBeInTheDocument();
     expect(screen.getByText('TTFT')).toBeInTheDocument();
@@ -84,14 +84,7 @@ describe('RecentRequests', () => {
       data: {
         requests: [
           makeRequest({
-            routewise: {
-              selected_provider_type: 'on_demand',
-              selected_provider: 'openai',
-              selected_endpoint_id: 'openai:key-1',
-              hedging_triggered: true,
-              hedge_backup_provider: 'anthropic',
-              backup_won: false,
-            },
+            routewise: { selected_provider_type: 'on_demand', backup_won: true },
           }),
         ],
         total: 1,
@@ -107,7 +100,7 @@ describe('RecentRequests', () => {
     fireEvent.click(screen.getAllByText('claude-sonnet')[0]);
 
     expect(screen.getByText('RouteWise')).toBeInTheDocument();
-    expect(screen.getByText('on_demand: openai; hedge -> anthropic')).toBeInTheDocument();
+    expect(screen.getByText('on_demand: anthropic; backup won')).toBeInTheDocument();
   });
 
   it('shows cached tokens in the collapsed token summary', async () => {
@@ -238,7 +231,8 @@ describe('RecentRequests with several keys', () => {
     fireEvent.click(screen.getAllByText('claude-sonnet')[0]);
 
     expect(screen.getByText('API Key')).toBeInTheDocument();
-    expect(screen.getByText('laptop (hyi-lapt****)')).toBeInTheDocument();
+    expect(screen.getByText('laptop')).toBeInTheDocument();
+    expect(screen.getByText('hyi-lapt****')).toBeInTheDocument();
   });
 
   it('filters the list to the key picked', async () => {

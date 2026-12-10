@@ -43,6 +43,16 @@ Connect identity providers; SAML and CAS are not supported.
    to a domain that covers both. Two ports on `localhost` are one host for
    cookies.
 
+   No other host of the site may set these cookies: one that could would
+   finish its own sign-in in someone else's browser. Behind HTTPS
+   (`COOKIE_SECURE` on) their names take the `__Host-` prefix, which a browser
+   accepts only from the host itself. With `COOKIE_DOMAIN` they take
+   `__Secure-`, which every host under that domain can set, so name a domain
+   whose every host you trust. A callback that carries one of these cookies
+   more than once completes nothing and ends as **The sign-in took too long**.
+   So, once, does a sign-in still in progress when the gateway is upgraded to
+   these names.
+
 The sign-in page shows **Log in with SSO** once the provider is saved; until the
 secret is stored and the gateway restarted, it reports that single sign-on is
 unavailable. A user enters their work or school email and is sent to the
@@ -73,6 +83,35 @@ secret needs one. Saving either asks the administrator to confirm who they are
 | `auto_link` | `false` | Link an existing account that has the same email without asking its owner |
 | `default_role` | `free` | Role of an account created at first sign-in: `free`, `pro` or `internal` |
 
+## Where the gateway connects
+
+The gateway calls the provider itself: it reads the discovery document at the
+issuer, exchanges the sign-in code at the token endpoint, fetches the signing
+keys from `jwks_uri`, and may ask the UserInfo endpoint for the email. These
+requests connect directly, never through `HTTP_PROXY` or `HTTPS_PROXY`, follow
+no redirect, and are checked against the address each connection reaches,
+after the name is resolved:
+
+- A cloud metadata address is always refused.
+- The issuer may be on a private or loopback address, such as a provider on the
+  organization's own network, while `ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS` is
+  on, as it is by default. With it off, the issuer must be on a public address:
+  see [Routing tab](configuration.md#routing-tab).
+- The token, JWKS and UserInfo endpoints may be on a private or loopback
+  address only when the issuer answered from one. A discovery document served
+  from a public address cannot send the gateway, and the client secret with it,
+  into the gateway's own network.
+- Those endpoints must use `https`. `http` on `localhost` is accepted only when
+  the issuer itself is `http` on `localhost`.
+
+The authorization endpoint is only where the browser is sent, and follows the
+issuer's rule. TLS trusts the public certificate authorities of the backend's
+`certifi` bundle; for a private authority, set `SSL_CERT_FILE` in the backend's
+environment to a bundle that includes it and the public authorities. A refused
+discovery, token or JWKS request makes the provider unavailable, a refused
+UserInfo request leaves the sign-in without an email, and the gateway's log
+names the refused address.
+
 ## What a sign-in does
 
 The gateway identifies a member by the provider's identifier for them, not by
@@ -94,14 +133,29 @@ allowlist, but never creates an account for an address on `ADMIN_EMAILS`. To
 let every member in at their first sign-in, set `"auto_create": true` and
 `"require_approval": false`.
 
+The account's display name is the provider's `name` claim. Characters that
+[no display name may hold](database.md#settings-and-first-run-setup) are
+cleaned out rather than refused, so the member still signs in: a tab, a line
+break or another separator becomes a space, the others are dropped, as is a
+lone surrogate (U+D800 to U+DFFF), which the database cannot store, and the
+name is cut to 50 characters. Only the claim's first 1,000 characters are
+read, and a name shorter than 2 characters once cleaned is not kept.
+
 ### Link existing accounts without asking
 
 With `auto_link` on, an active account with the same email is linked at once
 when the deployment requires email verification, the account's email is
 verified, and the account is not an administrator. Leave it off if the
-deployment has ever run without email verification (accounts registered then
-were marked verified without proof), or if the organization reassigns email
-addresses (a new member would get the previous holder's account).
+deployment ran without email verification on an earlier release (sign-up then
+marked every address verified without proof), or if the organization reassigns
+email addresses (a new member would get the previous holder's account).
+
+An address added to an existing account in **Account Settings** counts as
+verified once that account, signed in, confirms the link mailed to it. Earlier
+releases added it as soon as anyone opened the link, a mail scanner included,
+so an address added then may not be its account owner's. If the deployment ran
+one of them, check the accounts that the `request_bind_email` entries of the
+audit log name before you turn `auto_link` on.
 
 ### Providers that do not report a verified email
 
@@ -198,6 +252,9 @@ Then add a provider with `id` `keycloak`, `issuer`
 store the client secret, restart the gateway, and sign in with **Log in with
 SSO**.
 
+The gateway reaches Keycloak on `localhost` only while
+`ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS` is on, as it is by default.
+
 ## When a sign-in is refused
 
 The sign-in page shows a short message. The gateway's log names the provider and
@@ -205,7 +262,7 @@ the reason, and never contains a token or a secret.
 
 | Message says | Usual cause |
 |---|---|
-| Single sign-on is unavailable | The provider cannot be reached, the client secret setting is empty, the gateway has not restarted since the secret was stored, or `FRONTEND_URL` is not an absolute URL |
+| Single sign-on is unavailable | The provider cannot be reached, its address or an endpoint it names is refused (see [Where the gateway connects](#where-the-gateway-connects)), the client secret setting is empty, the gateway has not restarted since the secret was stored, or `FRONTEND_URL` is not an absolute URL |
 | The sign-in took too long | The user took more than ten minutes, opened the callback in another browser, or reached the console through an address other than `FRONTEND_URL`. Every sign-in ends this way when the console calls the gateway on another host and `COOKIE_DOMAIN` does not cover both: see step 6 of [Connect a provider](#connect-a-provider). A link from **Settings** also ends this way when the user signed out before it completed |
 | Too many sign-in attempts | More than 120 sign-ins were started from one client address in an hour. Behind a reverse proxy the gateway sees the proxy's address for every browser, and all of them share that allowance, until it is told which proxies to trust: see [Trusted Proxies and Client IPs](trusted-proxies-and-client-ips.md) |
 | Single sign-on failed | The provider's answer did not validate, the account lacks a claim that `required_claims` asks for, the member was linked through another provider that has the same issuer, or the account is a member of a different [organization](organizations.md) |

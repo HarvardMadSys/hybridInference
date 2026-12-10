@@ -60,7 +60,8 @@ from serving.storage.accounting_schema import (
 from serving.storage.batch_file_store import BatchFileStore
 from serving.storage.batch_store import BatchStore
 from serving.storage.batch_webhook_store import BatchWebhookStore
-from serving.storage.cache import CachedOperationalStore, InMemoryCache
+from serving.storage.cache import CachedOperationalStore
+from serving.storage.cache_backend import InMemoryCache
 from serving.storage.database import DatabaseLogger
 from serving.storage.erasure_fence import ErasureFenceUnavailable
 from serving.storage.experiment_store import (
@@ -896,8 +897,10 @@ async def _init_router_and_models(
         # Empty configuration registers no models; Admin runtime models load below.
         stored_models = get_document("models")
         # Admin's check, for a catalog that did not pass through Admin: one
-        # that holds an inline credential, say, is not served either.
-        check_document("models", stored_models)
+        # that holds an inline credential, say, is not served either. A cookie
+        # typed inline before cookies counted as credentials still is; Admin
+        # refuses to save one.
+        check_document("models", stored_models, in_force=True)
         registered, model_infos = register_from_models_document(
             router,
             stored_models,
@@ -909,7 +912,7 @@ async def _init_router_and_models(
     except Exception as exc:
         # Registration is all or nothing, so nothing of the catalog is served.
         logger.error(
-            "The model catalog (MODEL_CATALOG in Admin > Providers > Models) was not registered: "
+            "The model catalog (MODEL_CATALOG in Admin > Routing > Models) was not registered: "
             f"{str(exc) or repr(exc)}. No model from it is served until an administrator "
             "corrects it; the console asks one to configure the deployment meanwhile."
         )
@@ -1357,7 +1360,7 @@ async def initialize() -> AppServices:
                         _BACKGROUND_TASKS.add(_usage_bf_task)
                         _usage_bf_task.add_done_callback(_BACKGROUND_TASKS.discard)
 
-                        # The Providers tab's percentile and TTFT-scatter views
+                        # Routing → Performance's percentile and TTFT-scatter views
                         # take seconds to minutes over a large api_logs and are
                         # served from their last stored result; build the
                         # percentiles' covering index and the request lists'
@@ -1708,6 +1711,7 @@ async def initialize() -> AppServices:
                 _config_managed_provider_names,
                 _configured_provider_specs,
                 config_route_provider_labels,
+                warn_of_custom_providers_under_reserved_names,
             )
 
             config_specs = _configured_provider_specs()
@@ -1716,6 +1720,7 @@ async def initialize() -> AppServices:
                 reserved_providers=_config_managed_provider_names(config_specs),
                 config_label_providers=config_route_provider_labels(config_specs),
             )
+            warn_of_custom_providers_under_reserved_names()
         except Exception as exc:
             logger.warning(f"Failed to apply DB-backed provider definitions at boot: {exc}")
         try:

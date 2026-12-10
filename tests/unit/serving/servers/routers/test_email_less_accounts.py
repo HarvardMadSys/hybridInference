@@ -94,7 +94,7 @@ def op_store(users: dict[str, dict[str, Any]]) -> MagicMock:
     store.get_user_avatar = AsyncMock(return_value=None)
     store.get_organization_membership = AsyncMock(return_value=None)
     store.set_user_avatar = AsyncMock()
-    store.create_session = AsyncMock()
+    store.create_session = AsyncMock(return_value=True)
     store.rotate_session = AsyncMock()
     # No account here has an authenticator app, so each confirms by password.
     store.get_session_two_factor = AsyncMock(return_value=None)
@@ -246,20 +246,25 @@ class TestLogin:
 
     async def test_refresh_works_without_an_email(self, client, op_store, monkeypatch):
         monkeypatch.setattr(auth_routes.settings, "admin_emails", "someone@example.com")
-        legacy_session = {
-            "id": "s1",
-            "user_id": ADMIN_ID,
-            "sid": "sess",
-            "revoked": False,
-            "expires_at": datetime(2099, 1, 1, tzinfo=UTC),
-        }
-        op_store.get_session_by_token_hash = AsyncMock(return_value=legacy_session)
-        op_store.browser_sessions.remember_session(legacy_session)
+        expires_at = datetime(2099, 1, 1, tzinfo=UTC)
+        browsers = op_store.browser_sessions
+        browsers.remember_session(
+            {
+                "id": "s1",
+                "user_id": ADMIN_ID,
+                "sid": "sess",
+                "revoked": False,
+                "expires_at": expires_at,
+            }
+        )
+        await browsers.create_browser_session(
+            browser_session_id="b1", secret_hash=hash_refresh_token("tok"), expires_at=expires_at
+        )
+        await browsers.attach_browser_session_account("b1", user_id=ADMIN_ID, auth_session_id="s1")
 
         resp = await client.post("/auth/refresh", cookies={"refresh_token": "tok"})
 
         assert resp.status_code == 200, resp.text
-        op_store.get_session_by_token_hash.assert_awaited_once_with(hash_refresh_token("tok"))
         op_store.update_user_fields.assert_not_awaited()
 
 

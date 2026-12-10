@@ -3,13 +3,29 @@
 import dynamic from 'next/dynamic';
 import { useEffect, useState, type ReactNode } from 'react';
 import { useBranding } from '@/components/providers/SiteConfigProvider';
+import { useTheme } from '@/components/providers/ThemeProvider';
 import { getPublicStats, type PublicStats, type PublicStatsResult } from '@/lib/api/publicStats';
 import { fill } from '@/lib/utils/interpolate';
-import { CONTINENTS, KIND_COLORS, KIND_ORDER } from './format';
+import {
+  CONTINENTS,
+  KIND_COLORS,
+  KIND_ORDER,
+  LEVEL_STEPS,
+  levelStep,
+  MAP_ASPECT,
+  NO_REQUESTS_FILL,
+  type Appearance,
+} from './format';
 import { ModelTrafficSection } from './ModelTraffic';
 import { useStatsFormat } from './useStatsFormat';
 
 const chartLoading = () => <div className="h-[200px] animate-pulse rounded-lg bg-gray-50" />;
+const CountryMap = dynamic(() => import('./CountryMap').then((m) => m.CountryMap), {
+  ssr: false,
+  loading: () => (
+    <div className="animate-pulse rounded-lg bg-gray-50" style={{ aspectRatio: MAP_ASPECT }} />
+  ),
+});
 const DailyTokensChart = dynamic(() => import('./StatsCharts').then((m) => m.DailyTokensChart), {
   ssr: false,
   loading: chartLoading,
@@ -24,6 +40,8 @@ const KindShareChart = dynamic(() => import('./StatsCharts').then((m) => m.KindS
 });
 
 const SECOND_SERIES = '#eb6834';
+/** Languages listed until the reader asks for all: as many as the top countries. */
+const LANGUAGES_SHOWN = 12;
 
 function Card({ children, className = '' }: { children: ReactNode; className?: string }) {
   return (
@@ -35,16 +53,39 @@ function Card({ children, className = '' }: { children: ReactNode; className?: s
   );
 }
 
-function Legend({ items }: { items: { label: string; color: string; box?: boolean }[] }) {
+interface LegendItem {
+  label: string;
+  color: string;
+  /** A swatch for bars; a short line otherwise. */
+  box?: boolean;
+  /** A dashed line: the segment to a partial week. */
+  dashed?: boolean;
+}
+
+function Legend({ items }: { items: LegendItem[] }) {
   return (
     <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-gray-600">
       {items.map((item) => (
         <span key={item.label} className="inline-flex items-center gap-1.5">
-          <span
-            aria-hidden="true"
-            className={item.box ? 'h-2.5 w-2.5 rounded-sm' : 'h-0.5 w-3.5 rounded-full'}
-            style={{ backgroundColor: item.color }}
-          />
+          {item.dashed ? (
+            <svg aria-hidden="true" width="14" height="2" className="shrink-0">
+              <line
+                x1="0"
+                y1="1"
+                x2="14"
+                y2="1"
+                stroke={item.color}
+                strokeWidth="2"
+                strokeDasharray="4 3"
+              />
+            </svg>
+          ) : (
+            <span
+              aria-hidden="true"
+              className={item.box ? 'h-2.5 w-2.5 rounded-sm' : 'h-0.5 w-3.5 rounded-full'}
+              style={{ backgroundColor: item.color }}
+            />
+          )}
           {item.label}
         </span>
       ))}
@@ -52,18 +93,48 @@ function Legend({ items }: { items: { label: string; color: string; box?: boolea
   );
 }
 
+/** The five request levels, as the map and the codes below it are shaded. */
+function LevelLegend({ appearance }: { appearance: Appearance }) {
+  const { t } = useStatsFormat();
+  const swatch = 'h-2.5 w-4 rounded-sm';
+  return (
+    <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-xs text-gray-600">
+      <span className="inline-flex items-center gap-2">
+        <span>{t('stats.countries.fewer', 'Fewer requests')}</span>
+        <span className="inline-flex gap-0.5" aria-hidden="true">
+          {LEVEL_STEPS[appearance].map((step) => (
+            <span key={step.fill} className={swatch} style={{ backgroundColor: step.fill }} />
+          ))}
+        </span>
+        <span>{t('stats.countries.more', 'More requests')}</span>
+      </span>
+      <span className="inline-flex items-center gap-1.5">
+        <span
+          aria-hidden="true"
+          className={swatch}
+          style={{ backgroundColor: NO_REQUESTS_FILL[appearance] }}
+        />
+        <span>{t('stats.countries.none', 'No requests')}</span>
+      </span>
+    </div>
+  );
+}
+
 function BarList({
+  id,
   rows,
 }: {
+  id?: string;
   rows: { key: string; label: ReactNode; value: number; display: string }[];
 }) {
   const max = Math.max(...rows.map((r) => r.value), 1);
   return (
-    <ul className="space-y-1.5">
+    <ul id={id} className="space-y-1.5">
       {rows.map((r) => (
         <li
           key={r.key}
-          className="grid grid-cols-[minmax(0,10rem)_minmax(0,1fr)_3.5rem] items-center gap-3 text-sm"
+          // A narrower name column on a phone leaves the bars some length.
+          className="grid grid-cols-[minmax(0,7.5rem)_minmax(0,1fr)_3rem] items-center gap-3 text-sm sm:grid-cols-[minmax(0,10rem)_minmax(0,1fr)_3.5rem]"
         >
           <span className="truncate text-gray-800">{r.label}</span>
           <span className="h-2.5">
@@ -120,12 +191,38 @@ function Method({ lead, children }: { lead: string; children: ReactNode }) {
   );
 }
 
+/** The tiles and first chart's place while the snapshot loads, so the page does not jump. */
+function StatsSkeleton() {
+  const block = 'animate-pulse rounded-2xl border border-gray-200 bg-white shadow-sm';
+  return (
+    <div aria-hidden="true" className="space-y-4">
+      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        {[0, 1, 2, 3].map((i) => (
+          <div key={i} className={`h-[8.5rem] ${block}`} />
+        ))}
+      </div>
+      <div className={`h-80 ${block}`} />
+    </div>
+  );
+}
+
 function StatsBody({ stats }: { stats: PublicStats }) {
   const f = useStatsFormat();
   const { t } = f;
+  const appearance = useTheme().resolvedTheme;
   const [metric, setMetric] = useState<'tokens' | 'requests'>('tokens');
+  const [allLanguages, setAllLanguages] = useState(false);
   const { totals, registrations, models, countries, languages, agents, thresholds } = stats;
   const lastPartial = stats.last_week_partial;
+  // Locations reach back only as far as the country data is kept; say so when
+  // that is later than the window's first day.
+  const countriesSince =
+    countries.since && countries.since > stats.window.start.slice(0, 10) ? countries.since : null;
+  // The weekly lines dash the way to a partial week; their legends say so.
+  const partialWeek: LegendItem[] =
+    stats.first_week_partial || lastPartial
+      ? [{ label: t('stats.partial_week', 'Partial week'), color: '#9ca3af', dashed: true }]
+      : [];
   const withheld = fill(t('stats.withheld', 'fewer than {count}'), {
     count: String(thresholds.min_public_accounts),
   });
@@ -284,7 +381,7 @@ function StatsBody({ stats }: { stats: PublicStats }) {
           </div>
           <DailyTokensChart daily={stats.daily} metric={metric} />
           <p className="mt-2 text-xs text-gray-500">
-            {t('stats.partial_note', 'The first and last days are partial and drawn lighter.')}
+            {t('stats.partial_note', 'The first and last days are partial and drawn fainter.')}
           </p>
         </Card>
       </section>
@@ -296,13 +393,23 @@ function StatsBody({ stats }: { stats: PublicStats }) {
           id="stats-countries"
           title={t('stats.countries.title', 'Countries and territories')}
         >
-          {fill(
-            t(
-              'stats.countries.intro',
-              'Requests came from {count} countries and territories on {continents} continents.',
-            ),
-            { count: String(countries.total), continents: String(countries.continents) },
-          )}
+          {(() => {
+            const intro = fill(
+              t(
+                'stats.countries.intro',
+                'Requests came from {count} countries and territories on {continents} continents.',
+              ),
+              { count: String(countries.total), continents: String(countries.continents) },
+            );
+            if (!countriesSince) return intro;
+            // Joined in the catalog, as Chinese sentences take no space between them.
+            return fill(t('stats.countries.intro_and_since', '{intro} {since}'), {
+              intro,
+              since: fill(t('stats.countries.since', 'Country counts start on {date}.'), {
+                date: f.date(countriesSince),
+              }),
+            });
+          })()}
         </SectionHeading>
         <div className="grid items-start gap-4 lg:grid-cols-2">
           <Card>
@@ -319,6 +426,7 @@ function StatsBody({ stats }: { stats: PublicStats }) {
                     }),
                     color: SECOND_SERIES,
                   },
+                  ...partialWeek,
                 ]}
               />
             </div>
@@ -364,6 +472,10 @@ function StatsBody({ stats }: { stats: PublicStats }) {
           <h3 className="mb-3 text-sm font-semibold text-gray-900">
             {t('stats.countries.all', 'Every country and territory seen')}
           </h3>
+          <CountryMap countries={countries} />
+          <div className="mb-5 mt-3">
+            <LevelLegend appearance={appearance} />
+          </div>
           <dl className="space-y-3">
             {continents.map((c) => (
               <div key={c.code} className="grid gap-2 text-sm sm:grid-cols-[9rem_minmax(0,1fr)]">
@@ -371,25 +483,31 @@ function StatsBody({ stats }: { stats: PublicStats }) {
                   <span className="font-semibold text-gray-900">{c.rows.length}</span> {c.name}
                 </dt>
                 <dd className="flex flex-wrap gap-1">
-                  {c.rows.map((row) => (
-                    <span
-                      key={row.code}
-                      title={f.country(row.code, row.alpha2)}
-                      className="rounded px-1.5 py-0.5 font-mono text-[11px]"
-                      style={{
-                        backgroundColor: `rgba(42,120,214,${(0.08 + 0.17 * row.level).toFixed(2)})`,
-                        color: row.level >= 4 ? '#ffffff' : '#111827',
-                      }}
-                    >
-                      {row.code}
-                    </span>
-                  ))}
+                  {c.rows.map((row) => {
+                    const name = f.country(row.code, row.alpha2);
+                    const step = levelStep(row.level, appearance);
+                    return (
+                      <span
+                        key={row.code}
+                        title={name}
+                        className="rounded px-1.5 py-0.5 font-mono text-[11px]"
+                        style={{ backgroundColor: step.fill, color: step.ink }}
+                      >
+                        {/* The code for the eye, the name for a screen reader. */}
+                        <span aria-hidden="true">{row.code}</span>
+                        <span className="sr-only">{name}</span>
+                      </span>
+                    );
+                  })}
                 </dd>
               </div>
             ))}
           </dl>
           <p className="mt-3 text-xs text-gray-500">
-            {t('stats.countries.legend', 'Darker means more requests. Hover a code for its name.')}
+            {t(
+              'stats.countries.legend',
+              'Hover or tap a country on the map, or hover a code, for its name.',
+            )}
           </p>
         </Card>
       </section>
@@ -415,9 +533,12 @@ function StatsBody({ stats }: { stats: PublicStats }) {
           </SectionHeading>
           <div className="grid items-start gap-4 lg:grid-cols-2">
             <Card>
-              <h3 className="mb-2 text-sm font-semibold text-gray-900">
+              <h3 className="text-sm font-semibold text-gray-900">
                 {t('stats.languages.weekly', 'Languages detected per week')}
               </h3>
+              <div className="mb-2 mt-1 min-h-4">
+                <Legend items={partialWeek} />
+              </div>
               <WeeklyLinesChart
                 weeks={stats.weeks}
                 firstPartial={stats.first_week_partial}
@@ -437,14 +558,18 @@ function StatsBody({ stats }: { stats: PublicStats }) {
                 {t('stats.languages.accounts', 'Accounts writing in each language')}
               </h3>
               <BarList
-                rows={languages.items.map((item) => {
+                id="stats-languages-list"
+                rows={(allLanguages
+                  ? languages.items
+                  : languages.items.slice(0, LANGUAGES_SHOWN)
+                ).map((item) => {
                   const { name, native } = f.language(item.code);
                   return {
                     key: item.code,
                     label: (
                       <>
                         {name}
-                        {native && <span className="ml-2 text-gray-400">{native}</span>}
+                        {native && <span className="ml-2 text-gray-500">{native}</span>}
                       </>
                     ),
                     value: item.accounts ?? 1,
@@ -455,6 +580,23 @@ function StatsBody({ stats }: { stats: PublicStats }) {
                   };
                 })}
               />
+              {languages.items.length > LANGUAGES_SHOWN && (
+                <button
+                  type="button"
+                  aria-expanded={allLanguages}
+                  aria-controls="stats-languages-list"
+                  onClick={() => setAllLanguages((shown) => !shown)}
+                  className="mt-3 rounded text-xs font-medium text-gray-600 hover:text-gray-900 hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-gray-400"
+                >
+                  {allLanguages
+                    ? fill(t('stats.languages.show_top', 'Show the top {count}'), {
+                        count: String(LANGUAGES_SHOWN),
+                      })
+                    : fill(t('stats.languages.show_all', 'Show all {count} languages'), {
+                        count: String(languages.items.length),
+                      })}
+                </button>
+              )}
             </Card>
           </div>
         </section>
@@ -480,6 +622,7 @@ function StatsBody({ stats }: { stats: PublicStats }) {
                 items={[
                   { label: t('stats.agents.all', 'All agents'), color: KIND_COLORS.coding },
                   { label: t('stats.agents.known', 'Known agent products'), color: SECOND_SERIES },
+                  ...partialWeek,
                 ]}
               />
             </div>
@@ -536,7 +679,9 @@ function StatsBody({ stats }: { stats: PublicStats }) {
               <thead>
                 <tr className="border-b border-gray-200 text-left text-xs uppercase tracking-wide text-gray-500">
                   <th className="py-2 pr-4 font-medium">{t('stats.agents.col_agent', 'Agent')}</th>
-                  <th className="py-2 pr-4 font-medium">{t('stats.agents.col_kind', 'Kind')}</th>
+                  <th className="hidden py-2 pr-4 font-medium sm:table-cell">
+                    {t('stats.agents.col_kind', 'Kind')}
+                  </th>
                   <th className="py-2 pr-4 text-right font-medium">
                     {t('stats.tokens', 'Tokens')}
                   </th>
@@ -546,31 +691,46 @@ function StatsBody({ stats }: { stats: PublicStats }) {
                 </tr>
               </thead>
               <tbody>
-                {agentProducts.map((p) => (
-                  <tr key={p.name} className="border-b border-gray-100">
-                    <td className="py-2 pr-4 text-gray-900">{p.name}</td>
-                    <td className="py-2 pr-4 text-gray-600">
-                      <span className="inline-flex items-center gap-1.5">
-                        <span
-                          aria-hidden="true"
-                          className="h-2.5 w-2.5 rounded-sm"
-                          style={{ backgroundColor: KIND_COLORS[p.kind] }}
-                        />
-                        {p.kind === 'coding'
-                          ? t('stats.agents.kind_coding', 'Coding')
-                          : t('stats.agents.kind_general', 'General-purpose')}
-                      </span>
-                    </td>
-                    <td className="py-2 pr-4 text-right tabular-nums text-gray-700">
-                      {f.compact(p.tokens)}
-                    </td>
-                    <td className="py-2 text-right tabular-nums text-gray-700">
-                      {p.accounts === null
-                        ? `<${thresholds.min_public_accounts}`
-                        : f.whole(p.accounts)}
-                    </td>
-                  </tr>
-                ))}
+                {agentProducts.map((p) => {
+                  const kind =
+                    p.kind === 'coding'
+                      ? t('stats.agents.kind_coding', 'Coding')
+                      : t('stats.agents.kind_general', 'General-purpose');
+                  const swatch = (
+                    <span
+                      aria-hidden="true"
+                      className="h-2.5 w-2.5 shrink-0 rounded-sm"
+                      style={{ backgroundColor: KIND_COLORS[p.kind] }}
+                    />
+                  );
+                  return (
+                    <tr key={p.name} className="border-b border-gray-100">
+                      <td className="py-2 pr-4 text-gray-900">
+                        {/* On a phone the kind column folds into the name: its
+                            swatch, and its word for a screen reader. */}
+                        <span className="inline-flex items-center gap-1.5">
+                          <span className="inline-flex sm:hidden">{swatch}</span>
+                          {p.name}
+                          <span className="sr-only sm:hidden">{`, ${kind}`}</span>
+                        </span>
+                      </td>
+                      <td className="hidden py-2 pr-4 text-gray-600 sm:table-cell">
+                        <span className="inline-flex items-center gap-1.5">
+                          {swatch}
+                          {kind}
+                        </span>
+                      </td>
+                      <td className="whitespace-nowrap py-2 pr-4 text-right tabular-nums text-gray-700">
+                        {f.compact(p.tokens)}
+                      </td>
+                      <td className="whitespace-nowrap py-2 text-right tabular-nums text-gray-700">
+                        {p.accounts === null
+                          ? `<${thresholds.min_public_accounts}`
+                          : f.whole(p.accounts)}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -675,10 +835,16 @@ export function StatsContent(): JSX.Element {
           {fill(t('stats.title', '{app_name} usage stats'), { app_name: branding.appName })}
         </h1>
         <p className="max-w-3xl text-gray-600">
-          {t(
-            'stats.subtitle',
-            'Who has access, how much we serve, where requests come from, which languages people write in, and which agents send them. Aggregates only, refreshed daily.',
-          )}
+          {stats
+            ? t(
+                'stats.subtitle',
+                'Who has access, how much we serve, where requests come from, which languages people write in, and which agents send them. Aggregates only, refreshed daily.',
+              )
+            : result?.status === 'unavailable'
+              ? t('stats.unavailable', 'Usage stats are not published for this site yet.')
+              : result?.status === 'error'
+                ? t('stats.error', 'Usage stats could not be loaded. Try again in a few minutes.')
+                : t('stats.loading', 'Loading usage stats…')}
         </p>
         {stats && (
           <p className="text-sm text-gray-500">
@@ -692,20 +858,7 @@ export function StatsContent(): JSX.Element {
         )}
       </header>
 
-      {result === null && (
-        <p className="text-sm text-gray-500">{t('stats.loading', 'Loading usage stats…')}</p>
-      )}
-      {result?.status === 'unavailable' && (
-        <p className="text-sm text-gray-600">
-          {t('stats.unavailable', 'Usage stats are not published for this site yet.')}
-        </p>
-      )}
-      {result?.status === 'error' && (
-        <p className="text-sm text-gray-600">
-          {t('stats.error', 'Usage stats could not be loaded. Try again in a few minutes.')}
-        </p>
-      )}
-      {stats && <StatsBody stats={stats} />}
+      {stats ? <StatsBody stats={stats} /> : result === null && <StatsSkeleton />}
     </div>
   );
 }

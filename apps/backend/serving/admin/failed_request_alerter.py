@@ -47,7 +47,6 @@ if TYPE_CHECKING:
 
     import asyncpg
 
-    from serving.config.settings import Settings
     from serving.observability.alert_runtime import AlertRuntimeConfig
 
 logger = get_logger(__name__)
@@ -539,9 +538,7 @@ class FailedRequestAlerter:
             )
 
 
-def register_alerter_job(
-    pool: asyncpg.Pool, settings: Settings | None = None
-) -> FailedRequestAlerter | None:
+def register_alerter_job(pool: asyncpg.Pool) -> FailedRequestAlerter | None:
     """Register the failure-rate alerter on the running APScheduler; return it.
 
     One job, registered whenever the scheduler is running, whatever the
@@ -553,10 +550,10 @@ def register_alerter_job(
     e.g. DB init failed earlier), the function logs a warning, reports the
     detector unavailable and returns ``None``.
 
+    The parameters come from the ``alerts.runtime`` configuration in force.
+
     Args:
         pool: The pool the checks query.
-        settings: Unused; kept for callers of the earlier signature. The
-            parameters come from the ``alerts.runtime`` configuration in force.
     """
     from apscheduler.triggers.interval import IntervalTrigger
 

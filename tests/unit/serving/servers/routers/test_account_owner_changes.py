@@ -10,22 +10,32 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi import BackgroundTasks, HTTPException, Request
 
+from serving.auth.mail_links import hash_link_token
 from serving.schemas_auth import (
     BindEmailRequest,
     ChangePasswordRequest,
+    ConfirmEmailBindRequest,
+    EmailBindAccount,
     PhoneBindRequest,
     PhoneCodeRequest,
     PhoneUnbindRequest,
 )
 from serving.servers.routers import auth_routes, phone_auth_routes, reauth, user_routes
+from serving.storage.base import PasswordChangedError
 from serving.utils import password as password_utils
+from serving.utils.mail_rate_limit import (
+    MAIL_REQUESTS_PER_ACCOUNT_PER_HOUR,
+    MAIL_REQUESTS_PER_ADDRESS_PER_HOUR,
+)
 
 PHONE = "+8613800138000"
 PASSWORD = "Correct-Horse-1"
 PASSWORD_HASH = password_utils.hash_password(PASSWORD)
 
 
-def request(authorization=None):
+def request(authorization=None, client="127.0.0.1"):
+    # 127.0.0.1 is a client whose address is never resolved, as a browser
+    # behind the console's proxy is; a public address such as 8.8.4.4 is.
     headers = [(b"user-agent", b"owner-change-test")]
     if authorization:
         headers.append((b"authorization", authorization.encode()))
@@ -36,7 +46,7 @@ def request(authorization=None):
             "scheme": "https",
             "path": "/",
             "headers": headers,
-            "client": ("127.0.0.1", 1),
+            "client": (client, 1),
             "server": ("test", 443),
         }
     )
@@ -121,9 +131,14 @@ def setup(monkeypatch):
     )
 
 
-async def bind(store, body, tasks=None):
+async def bind(store, body, tasks=None, client="127.0.0.1"):
     return await auth_routes.bind_email(
-        request(), body, tasks or BackgroundTasks(), {"user_id": store.row["id"]}, store, None
+        request(client=client),
+        body,
+        tasks or BackgroundTasks(),
+        {"user_id": store.row["id"]},
+        store,
+        None,
     )
 
 
@@ -151,9 +166,43 @@ async def test_changing_email_with_the_password_sends_a_link_to_the_new_address(
     assert result.email_verified is False
     assert store.create_verification_token.call_args.kwargs["pending_email"] == "new@e2e-mail.org"
     [task] = tasks.tasks
-    assert task.func is auth_routes.send_verification_email
+    # Not the sign-up mail: it names the account that asked for the address.
+    assert task.func is auth_routes.send_bind_email_verification
     assert task.args[0] == "new@e2e-mail.org"
+    assert task.kwargs == {
+        "account_email": "owner@e2e-mail.org",
+        "account_login_name": None,
+        "account_phone": None,
+    }
     store.bind_user_email.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("email", ["new@yopmail.com", "new@inbox.yopmail.com"])
+async def test_a_disposable_domain_or_its_subdomain_is_never_bound(setup, email):
+    store = Store(account())
+    tasks = BackgroundTasks()
+    with pytest.raises(HTTPException) as exc:
+        await bind(store, BindEmailRequest(email=email, password=PASSWORD), tasks=tasks)
+    assert exc.value.status_code == 400
+    assert exc.value.detail == "This email domain is not allowed"
+    store.create_verification_token.assert_not_awaited()
+    store.bind_user_email.assert_not_awaited()
+    assert tasks.tasks == []
+
+
+@pytest.mark.asyncio
+async def test_a_phone_account_is_named_by_its_number_in_the_bind_mail(setup):
+    store = Store(phone_account())
+    tasks = BackgroundTasks()
+    await bind(store, BindEmailRequest(email="new@e2e-mail.org", phone_code="123456"), tasks)
+    [task] = tasks.tasks
+    assert task.func is auth_routes.send_bind_email_verification
+    assert task.kwargs == {
+        "account_email": None,
+        "account_login_name": None,
+        "account_phone": PHONE,
+    }
 
 
 @pytest.mark.asyncio
@@ -187,15 +236,25 @@ async def test_login_name_account_binds_a_first_email_with_its_password(setup, m
     store.create_verification_token.assert_not_awaited()
     assert limiter.await_args.args[0] == "admin"
 
-    result = await bind(store, BindEmailRequest(email="admin@e2e-mail.org", password=PASSWORD))
+    tasks = BackgroundTasks()
+    result = await bind(
+        store, BindEmailRequest(email="admin@e2e-mail.org", password=PASSWORD), tasks
+    )
     assert result.email_verified is False
     assert store.create_verification_token.call_args.kwargs["pending_email"] == "admin@e2e-mail.org"
     store.bind_user_email.assert_not_awaited()
+    # The mail names the account by the name it signs in with: it has nothing else.
+    [task] = tasks.tasks
+    assert task.kwargs == {
+        "account_email": None,
+        "account_login_name": "admin",
+        "account_phone": None,
+    }
 
-    # Following the link binds it; there is no replaced address to tell.
+    # Confirming the link binds it; there is no replaced address to tell.
     store.get_verification_token.return_value = token_row(pending_email="admin@e2e-mail.org")
     tasks = BackgroundTasks()
-    await auth_routes.verify_email("link", tasks, store)
+    await confirm(store, tasks)
     store.bind_user_email.assert_awaited_once_with("owner", "admin@e2e-mail.org")
     assert tasks.tasks == []
 
@@ -225,12 +284,152 @@ async def test_an_address_is_never_bound_unproven_even_with_signup_verification_
     store.bind_user_email.assert_not_awaited()
 
 
-# -- following the link -------------------------------------------------------
+LISTED = "boss@e2e-mail.org"
+
+
+@pytest.fixture
+def listed(monkeypatch):
+    """``ADMIN_EMAILS`` names an address nobody has an account with yet."""
+    from serving.config import settings as settings_module
+
+    monkeypatch.setattr(settings_module.settings, "admin_emails", f"other@e2e-mail.org, {LISTED}")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["free", "pro", "internal"])
+async def test_a_listed_address_is_never_bound_to_an_account_that_is_not_an_administrator(
+    setup, listed, role
+):
+    # Binding it would promote the account on its next token: an account
+    # whose password the address's owner never chose.
+    store = Store(account(role=role))
+    tasks = BackgroundTasks()
+    with pytest.raises(HTTPException) as exc:
+        await bind(store, BindEmailRequest(email="Boss@E2e-mail.org", password=PASSWORD), tasks)
+    # The answer an address another account holds gets: it does not say the
+    # address is listed.
+    assert (exc.value.status_code, exc.value.detail) == (
+        409,
+        "Email address cannot be bound to this account.",
+    )
+    store.create_verification_token.assert_not_awaited()
+    store.delete_user_verification_tokens.assert_not_awaited()
+    assert tasks.tasks == []
+
+
+@pytest.mark.asyncio
+async def test_an_unconfirmed_session_cannot_learn_whether_an_address_is_listed(setup, listed):
+    store = Store(account())
+    with pytest.raises(HTTPException) as exc:
+        await bind(store, BindEmailRequest(email=LISTED, password="Wrong-Horse-1"))
+    assert exc.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_an_administrator_binds_a_listed_address(setup, listed):
+    # The first-run administrator adding the address it is listed under.
+    store = Store(account(email=None, login_name="admin", role="admin"))
+    tasks = BackgroundTasks()
+    result = await bind(store, BindEmailRequest(email=LISTED, password=PASSWORD), tasks)
+    assert result.email_verified is False
+    assert store.create_verification_token.call_args.kwargs["pending_email"] == LISTED
+    [task] = tasks.tasks
+    assert task.args[0] == LISTED
+
+    store.get_verification_token.return_value = token_row(pending_email=LISTED)
+    await confirm(store)
+    store.bind_user_email.assert_awaited_once_with("owner", LISTED)
+
+
+# -- how often a bind mails ---------------------------------------------------
+
+
+def sender(n):
+    return Store(account(id=f"sender-{n}", email=f"sender{n}@e2e-mail.org"))
+
+
+@pytest.mark.asyncio
+async def test_an_address_receives_at_most_three_bind_links_an_hour_from_any_accounts(setup):
+    # The owner's confirmation bounds how often one account asks, never how
+    # often one inbox is mailed: any account may name any address.
+    tasks = BackgroundTasks()
+    for n in range(MAIL_REQUESTS_PER_ADDRESS_PER_HOUR):
+        body = BindEmailRequest(email="victim@e2e-mail.org", password=PASSWORD)
+        await bind(sender(n), body, tasks, client=f"8.8.{n}.4")
+    assert [task.args[0] for task in tasks.tasks] == [
+        "victim@e2e-mail.org"
+    ] * MAIL_REQUESTS_PER_ADDRESS_PER_HOUR
+
+    late = sender(9)
+    for client in ("8.8.9.4", "127.0.0.1"):
+        with pytest.raises(HTTPException) as exc:
+            await bind(
+                late,
+                BindEmailRequest(email="Victim@E2E-mail.org", password=PASSWORD),
+                client=client,
+            )
+        assert exc.value.status_code == 429
+    # Refused before the address is looked up, so it says nothing about
+    # whether it is taken, and before a link is made.
+    late.get_user_by_email.assert_not_awaited()
+    late.create_verification_token.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_one_account_asks_for_at_most_five_bind_links_an_hour(setup):
+    # Whatever the addresses, and from a client that is never resolved, where
+    # no window per client applies.
+    store = Store(account())
+    tasks = BackgroundTasks()
+    for n in range(MAIL_REQUESTS_PER_ACCOUNT_PER_HOUR):
+        await bind(store, BindEmailRequest(email=f"new{n}@e2e-mail.org", password=PASSWORD), tasks)
+    with pytest.raises(HTTPException) as exc:
+        await bind(store, BindEmailRequest(email="another@e2e-mail.org", password=PASSWORD))
+    assert exc.value.status_code == 429
+    assert len(tasks.tasks) == MAIL_REQUESTS_PER_ACCOUNT_PER_HOUR
+
+    # Another account is not held back.
+    other = sender(1)
+    await bind(other, BindEmailRequest(email="another@e2e-mail.org", password=PASSWORD))
+    other.create_verification_token.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_bind_without_the_password_spends_no_window(setup):
+    # Otherwise a session without the password could use up an address's
+    # window and hold back its owner's own bind.
+    store = Store(account())
+    for _ in range(MAIL_REQUESTS_PER_ACCOUNT_PER_HOUR + 1):
+        with pytest.raises(HTTPException) as exc:
+            await bind(store, BindEmailRequest(email="new@e2e-mail.org", password="Wrong-Horse-1"))
+        assert exc.value.status_code == 400
+    tasks = BackgroundTasks()
+    for _ in range(MAIL_REQUESTS_PER_ADDRESS_PER_HOUR):
+        await bind(store, BindEmailRequest(email="new@e2e-mail.org", password=PASSWORD), tasks)
+    assert len(tasks.tasks) == MAIL_REQUESTS_PER_ADDRESS_PER_HOUR
+
+
+@pytest.mark.asyncio
+async def test_the_account_s_own_address_costs_no_mail_and_no_window(setup):
+    store = Store(account())
+    for _ in range(MAIL_REQUESTS_PER_ACCOUNT_PER_HOUR + 1):
+        result = await bind(store, BindEmailRequest(email="Owner@e2e-mail.org", password=PASSWORD))
+        assert result.email_verified is True
+    tasks = BackgroundTasks()
+    for n in range(MAIL_REQUESTS_PER_ACCOUNT_PER_HOUR):
+        await bind(store, BindEmailRequest(email=f"new{n}@e2e-mail.org", password=PASSWORD), tasks)
+    assert len(tasks.tasks) == MAIL_REQUESTS_PER_ACCOUNT_PER_HOUR
+
+
+# -- the link -----------------------------------------------------------------
+#
+# Opening it adds nothing: a mail scanner opens it, and so does the address's
+# owner when someone else's account asked. The account that asked adds the
+# address, signed in.
 
 
 def token_row(**overrides):
     row = {
-        "token": "link",
         "user_id": "owner",
         "created_at": datetime.now(UTC),
         "expires_at": datetime.now(UTC) + timedelta(hours=1),
@@ -241,18 +440,110 @@ def token_row(**overrides):
     return row
 
 
+async def confirm(store, tasks=None, *, user_id="owner"):
+    return await auth_routes.confirm_email_bind(
+        request(),
+        ConfirmEmailBindRequest(token="link"),
+        tasks or BackgroundTasks(),
+        {"user_id": user_id},
+        store,
+        None,
+    )
+
+
 @pytest.mark.asyncio
-async def test_following_the_link_binds_and_tells_the_replaced_address(setup):
+@pytest.mark.parametrize(
+    ("row", "named"),
+    [
+        (account(), EmailBindAccount(kind="email", value="owner@e2e-mail.org")),
+        (
+            account(email=None, login_name="admin"),
+            EmailBindAccount(kind="login_name", value="admin"),
+        ),
+        (phone_account(), EmailBindAccount(kind="phone", value="8000")),
+        # A number nobody proved names nothing.
+        (phone_account(phone_verified=False), None),
+    ],
+)
+async def test_opening_the_link_adds_nothing_and_says_which_account_asked(setup, row, named):
+    store = Store(row)
+    store.get_verification_token.return_value = token_row()
+    result = await auth_routes.verify_email("link", store)
+    assert result.email_verified is False
+    assert result.bind.email == "new@e2e-mail.org"
+    assert result.bind.account == named
+    store.bind_user_email.assert_not_awaited()
+    store.mark_user_email_verified.assert_not_awaited()
+    store.mark_verification_used.assert_not_awaited()
+    store.delete_user_reset_tokens.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_the_account_that_asked_adds_the_address_and_the_replaced_one_is_told(setup):
     store = Store(account())
     store.get_verification_token.return_value = token_row()
     tasks = BackgroundTasks()
-    result = await auth_routes.verify_email("link", tasks, store)
-    assert result.email_verified is True
+    result = await confirm(store, tasks)
+    assert (result.email, result.email_verified) == ("new@e2e-mail.org", True)
+    # The link is found, and spent, by the hash of its token: the store keeps no token.
+    store.get_verification_token.assert_awaited_once_with(hash_link_token("link"))
     store.bind_user_email.assert_awaited_once_with("owner", "new@e2e-mail.org")
-    store.mark_verification_used.assert_awaited_once_with("link")
+    store.mark_verification_used.assert_awaited_once_with(hash_link_token("link"))
     [task] = tasks.tasks
     assert task.func is auth_routes.send_email_changed_email
     assert task.args == ("owner@e2e-mail.org", "new@e2e-mail.org")
+    # Recorded, and reported when it is an administrator's sign-in email.
+    audit = auth_routes.log_admin_action.await_args.kwargs
+    assert (audit["action"], audit["details"]) == ("bind_email", {"email": "new@e2e-mail.org"})
+
+
+@pytest.mark.asyncio
+async def test_another_account_signed_in_adds_nothing(setup):
+    # The address's owner, signed in to an account of their own, following a
+    # link that someone else's account asked for: the link proves the
+    # address, and the session another account.
+    store = Store(account())
+    store.get_verification_token.return_value = token_row()
+    tasks = BackgroundTasks()
+    with pytest.raises(HTTPException) as exc:
+        await confirm(store, tasks, user_id="address-owner")
+    assert exc.value.status_code == 409
+    assert exc.value.detail.startswith("This link adds the address to another account.")
+    store.bind_user_email.assert_not_awaited()
+    store.mark_verification_used.assert_not_awaited()
+    store.delete_user_reset_tokens.assert_not_awaited()
+    assert tasks.tasks == []
+    auth_routes.log_admin_action.assert_not_awaited()
+
+    # The link stays good for the account that asked.
+    await confirm(store)
+    store.bind_user_email.assert_awaited_once_with("owner", "new@e2e-mail.org")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("row", [None, token_row(pending_email=None)])
+async def test_only_a_link_that_adds_an_address_is_confirmed(setup, row):
+    # An unknown link, or a sign-up link, which proves the account's own address.
+    store = Store(account())
+    store.get_verification_token.return_value = row
+    with pytest.raises(HTTPException) as exc:
+        await confirm(store)
+    assert exc.value.status_code == 400
+    store.bind_user_email.assert_not_awaited()
+    store.mark_user_email_verified.assert_not_awaited()
+    store.mark_verification_used.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_an_expired_link_adds_nothing(setup):
+    store = Store(account())
+    store.get_verification_token.return_value = token_row(
+        expires_at=datetime.now(UTC) - timedelta(minutes=1)
+    )
+    with pytest.raises(HTTPException) as exc:
+        await confirm(store)
+    assert exc.value.status_code == 400
+    store.bind_user_email.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -261,19 +552,68 @@ async def test_a_bound_address_retires_the_reset_links_sent_to_the_old_one(setup
     # resets; a link it already holds must not outlive that either.
     store = Store(account())
     store.get_verification_token.return_value = token_row()
-    await auth_routes.verify_email("link", BackgroundTasks(), store)
+    await confirm(store)
     store.delete_user_reset_tokens.assert_awaited_once_with("owner")
 
 
 @pytest.mark.asyncio
 async def test_a_used_link_never_binds_again(setup):
-    # The account moved on to another address after following this link.
+    # The account moved on to another address after this link added one.
     store = Store(account(email="later@e2e-mail.org"))
     store.get_verification_token.return_value = token_row(used_at=datetime.now(UTC))
     with pytest.raises(HTTPException) as exc:
-        await auth_routes.verify_email("link", BackgroundTasks(), store)
+        await confirm(store)
+    assert exc.value.status_code == 400
+    with pytest.raises(HTTPException) as exc:
+        await auth_routes.verify_email("link", store)
     assert exc.value.status_code == 400
     store.bind_user_email.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_used_link_reports_the_address_it_added(setup):
+    store = Store(account(email="new@e2e-mail.org"))
+    store.get_verification_token.return_value = token_row(used_at=datetime.now(UTC))
+    result = await confirm(store)
+    assert (result.email, result.email_verified) == ("new@e2e-mail.org", True)
+    store.bind_user_email.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_link_to_an_address_listed_since_it_was_sent_binds_nothing(setup, listed):
+    # Asked for while the address was not listed, or while the account was an
+    # administrator: the link is decided against the list and role it meets.
+    store = Store(account())
+    store.get_verification_token.return_value = token_row(pending_email=LISTED)
+    tasks = BackgroundTasks()
+    with pytest.raises(HTTPException) as exc:
+        await confirm(store, tasks)
+    assert (exc.value.status_code, exc.value.detail) == (
+        409,
+        "Email address cannot be bound to this account.",
+    )
+    store.bind_user_email.assert_not_awaited()
+    store.mark_verification_used.assert_not_awaited()
+    store.delete_user_reset_tokens.assert_not_awaited()
+    assert tasks.tasks == []
+
+
+@pytest.mark.asyncio
+async def test_an_account_that_signs_in_through_its_organization_adds_no_address(
+    setup, monkeypatch
+):
+    # Asked for before the account joined an organization that signs its
+    # members in through single sign-on; its email cannot change now.
+    monkeypatch.setattr(
+        auth_routes.organizations, "signs_in_through_sso_only", AsyncMock(return_value=True)
+    )
+    store = Store(account())
+    store.get_verification_token.return_value = token_row()
+    with pytest.raises(HTTPException) as exc:
+        await confirm(store)
+    assert exc.value.status_code == 403
+    store.bind_user_email.assert_not_awaited()
+    store.mark_verification_used.assert_not_awaited()
 
 
 # -- a first password ---------------------------------------------------------
@@ -370,6 +710,29 @@ async def test_changing_the_password_retires_outstanding_reset_links(setup):
         store, ChangePasswordRequest(old_password=PASSWORD, new_password="Brand-New-Pass-1")
     )
     store.delete_user_reset_tokens.assert_awaited_once_with("owner")
+
+
+@pytest.mark.asyncio
+async def test_a_change_writes_only_over_the_password_it_checked(setup, monkeypatch):
+    # A reset link redeemed, or another change made, after the current password
+    # was checked: written over it, the old password's holder would undo that.
+    # The store refuses the write, and the old password is answered as wrong.
+    monkeypatch.setattr(user_routes, "is_email_enabled", lambda: True)
+    store = Store(account())
+    store.set_user_password.side_effect = PasswordChangedError
+    tasks = BackgroundTasks()
+    with pytest.raises(HTTPException) as exc:
+        await change(
+            store,
+            ChangePasswordRequest(old_password=PASSWORD, new_password="Brand-New-Pass-1"),
+            tasks=tasks,
+        )
+    assert exc.value.status_code == 400
+    assert exc.value.detail == "Current password is incorrect."
+    assert store.set_user_password.await_args.kwargs == {"replacing": PASSWORD_HASH}
+    store.revoke_user_sessions.assert_not_awaited()
+    store.delete_user_reset_tokens.assert_not_awaited()
+    assert tasks.tasks == []
 
 
 @pytest.mark.asyncio

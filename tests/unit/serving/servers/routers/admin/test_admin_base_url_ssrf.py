@@ -77,15 +77,6 @@ async def test_a_metadata_host_name_is_refused_before_any_lookup(monkeypatch):
     )
 
 
-async def test_a_name_resolving_to_aws_ipv6_metadata_is_refused(monkeypatch):
-    def fake_getaddrinfo(host, port, *args, **kwargs):
-        return [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("fd00:ec2::254", port or 443, 0, 0))]
-
-    monkeypatch.setattr(provider_routes.socket, "getaddrinfo", fake_getaddrinfo)
-
-    assert await _refused("http://aws6.example/v1") == "base_url host is not allowed"
-
-
 async def test_a_name_with_any_metadata_address_is_refused(monkeypatch):
     """Every address it resolves to is checked, not just the first."""
     monkeypatch.setattr(
@@ -188,9 +179,15 @@ async def test_a_resolver_answer_that_is_not_an_address_is_refused(monkeypatch):
 
 @pytest.mark.parametrize(
     "address",
-    ["::169.254.169.254", "64:ff9b::169.254.169.254", "2002:a9fe:a9fe::", "64:ff9b::a9fe:17"],
+    [
+        "fd00:ec2::254",  # AWS's own IPv6 metadata address
+        "::169.254.169.254",
+        "64:ff9b::169.254.169.254",
+        "2002:a9fe:a9fe::",
+        "64:ff9b::a9fe:17",
+    ],
 )
-async def test_a_name_resolving_to_embedded_metadata_is_refused(monkeypatch, address):
+async def test_a_name_resolving_to_ipv6_metadata_is_refused(monkeypatch, address):
     def fake_getaddrinfo(host, port, *args, **kwargs):
         return [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", (address, port or 443, 0, 0))]
 
@@ -231,6 +228,8 @@ class TestPrivateUpstreamsSwitchedOff:
             "http://[64:ff9b::10.0.0.5]/v1",  # NAT64 to a private IPv4
             "http://[2002:a00:5::1]/v1",  # 6to4 of 10.0.0.5
             "http://[2001:0:4136:e378:8000:63bf:3fff:fdd2]/v1",  # Teredo
+            "http://[fec0::5]/v1",  # site-local, which ipaddress counts as global
+            "http://[fec0::10.0.0.5]/v1",  # the same, its last 32 bits written as IPv4
         ],
     )
     async def test_a_private_or_loopback_address_is_refused(self, url):

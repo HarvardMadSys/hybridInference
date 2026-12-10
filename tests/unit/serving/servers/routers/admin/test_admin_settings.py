@@ -252,21 +252,17 @@ async def test_update_wrong_type_returns_400(admin_client):
 
 
 @pytest.mark.asyncio
-async def test_update_requires_admin_auth(admin_client):
+@pytest.mark.parametrize(
+    ("method", "path", "body"),
+    [
+        pytest.param("PATCH", "/admin/settings/signup_enabled", {"value": False}, id="update"),
+        pytest.param("GET", "/admin/settings", None, id="list"),
+    ],
+)
+async def test_settings_routes_require_admin_auth(admin_client, method, path, body):
     client, _, _ = admin_client
 
-    response = await client.patch(
-        "/admin/settings/signup_enabled",
-        json={"value": False},
-    )
-    assert response.status_code == 401
-
-
-@pytest.mark.asyncio
-async def test_list_requires_admin_auth(admin_client):
-    client, _, _ = admin_client
-
-    response = await client.get("/admin/settings")
+    response = await client.request(method, path, json=body)
     assert response.status_code == 401
 
 
@@ -421,8 +417,9 @@ async def test_update_float_setting_rejects_a_non_finite_number(admin_client, li
 
 
 @pytest.mark.asyncio
-async def test_list_settings_includes_log_rejected_requests(admin_client):
-    """The new log_rejected_requests bool setting is exposed via /admin/settings."""
+@pytest.mark.parametrize("key", ["log_rejected_requests", "log_synthetic_probes"])
+async def test_list_settings_includes_a_logging_switch(admin_client, key):
+    """The bool logging switches are exposed via /admin/settings, off by default."""
     client, op_store, _ = admin_client
     op_store.get_setting = AsyncMock(return_value=None)
 
@@ -432,23 +429,6 @@ async def test_list_settings_includes_log_rejected_requests(admin_client):
     )
     assert response.status_code == 200
     by_key = {item["key"]: item for item in response.json()["settings"]}
-    assert "log_rejected_requests" in by_key
-    assert by_key["log_rejected_requests"]["value_type"] == "bool"
-    assert by_key["log_rejected_requests"]["default_value"] is False
-
-
-@pytest.mark.asyncio
-async def test_list_settings_includes_log_synthetic_probes(admin_client):
-    """The log_synthetic_probes bool setting is exposed via /admin/settings."""
-    client, op_store, _ = admin_client
-    op_store.get_setting = AsyncMock(return_value=None)
-
-    response = await client.get(
-        "/admin/settings",
-        headers={"Authorization": "Bearer test-admin"},
-    )
-    assert response.status_code == 200
-    by_key = {item["key"]: item for item in response.json()["settings"]}
-    assert "log_synthetic_probes" in by_key
-    assert by_key["log_synthetic_probes"]["value_type"] == "bool"
-    assert by_key["log_synthetic_probes"]["default_value"] is False
+    assert key in by_key
+    assert by_key[key]["value_type"] == "bool"
+    assert by_key[key]["default_value"] is False

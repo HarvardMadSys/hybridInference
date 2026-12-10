@@ -387,9 +387,9 @@ function SearchInput({
   // input shows, so actions like Refresh/Export never read a stale value. The
   // per-keystroke fetch is debounced in the parent instead (see loadRequests).
   return (
-    <div className="relative flex-1 min-w-[160px]">
+    <div className="relative min-w-[160px] flex-1 sm:min-w-[200px]">
       <svg
-        className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400"
+        className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-500"
         fill="none"
         viewBox="0 0 24 24"
         stroke="currentColor"
@@ -411,7 +411,7 @@ function SearchInput({
         }}
         placeholder={placeholder}
         aria-label={placeholder}
-        className="w-full rounded-lg border border-gray-200 bg-white py-2 pl-9 pr-3 text-[13px] placeholder:text-gray-400 transition-shadow focus:border-gray-400 focus:outline-none focus:ring-2 focus:ring-gray-900/5"
+        className="h-8 w-full rounded-lg border border-gray-200 bg-white pl-9 pr-3 text-[13px] placeholder:text-gray-500 transition-shadow focus:border-gray-400 focus:outline-none focus:ring-2 focus:ring-gray-900/5"
       />
     </div>
   );
@@ -485,8 +485,8 @@ export function formatRequestWindow(window: RequestWindow): string {
 
 /**
  * One lookback window's volume. The figures count the requests callers made
- * directly; each bar stacks the batch worker's on top, in violet. With
- * `onSelect`, a bar is a button that lists its requests below.
+ * directly; each bar stacks the batch worker's on top, in violet. A bar is a
+ * button that lists its requests below.
  */
 function RequestMetricsCard({
   metric,
@@ -497,17 +497,15 @@ function RequestMetricsCard({
   // The stretch the list is narrowed to: its bar, if this card has it, is marked.
   // Both ends count: an hour bar and a five-minute bar can start together.
   selected?: RequestWindow | null;
-  // Absent for a gateway that cannot narrow the list to a bar.
-  onSelect?: (window: RequestWindow, bucket: AdminRequestMetricsBucket) => void;
+  onSelect: (window: RequestWindow, bucket: AdminRequestMetricsBucket) => void;
 }) {
   const stackedCount = (bucket: AdminRequestMetricsBucket) =>
-    bucket.request_count + (bucket.batch_request_count ?? 0);
+    bucket.request_count + bucket.batch_request_count;
   const maxRequests = Math.max(...metric.buckets.map(stackedCount), 1);
   // Split out of `error_requests` by the backend, so the two are read side by
-  // side. Older payloads omit the field; treating that as 0 shows the card as it
-  // looked before the split rather than inventing a count.
-  const disconnects = metric.client_disconnect_requests ?? 0;
-  const batchRequests = metric.batch_requests ?? 0;
+  // side.
+  const disconnects = metric.client_disconnect_requests;
+  const batchRequests = metric.batch_requests;
 
   return (
     <RequestVolumeCard
@@ -533,10 +531,10 @@ function RequestMetricsCard({
     >
       <div className="mt-4 flex h-16 items-end gap-px overflow-hidden rounded-md bg-gray-50 px-1 py-1">
         {metric.buckets.map((bucket) => {
-          const batch = bucket.batch_request_count ?? 0;
+          const batch = bucket.batch_request_count;
           const stacked = bucket.request_count + batch;
           const height = stacked === 0 ? 2 : (stacked / maxRequests) * 100;
-          const bucketDisconnects = bucket.client_disconnect_count ?? 0;
+          const bucketDisconnects = bucket.client_disconnect_count;
           // Disconnects are excluded here on purpose: a bar goes red to flag a
           // window where the gateway is failing, and a run of callers hanging up
           // mid-stream is not that. Batch failures are left out too: the batch
@@ -547,7 +545,7 @@ function RequestMetricsCard({
           const summary = `${formatRequestWindow(window)}: ${bucket.request_count} requests, ${
             bucket.error_count
           } errors, ${bucketDisconnects} client disconnects${
-            batch > 0 ? `, ${batch} batch (${bucket.batch_error_count ?? 0} failed)` : ''
+            batch > 0 ? `, ${batch} batch (${bucket.batch_error_count} failed)` : ''
           }`;
           const segments = (
             <>
@@ -569,18 +567,6 @@ function RequestMetricsCard({
             </>
           );
           const barClass = 'flex min-w-0 flex-1 flex-col justify-end overflow-hidden rounded-t-sm';
-          if (!onSelect) {
-            return (
-              <div
-                key={bucket.start_time}
-                className={barClass}
-                style={{ height: `${height}%` }}
-                title={summary}
-              >
-                {segments}
-              </div>
-            );
-          }
           return (
             <button
               key={bucket.start_time}
@@ -694,9 +680,6 @@ export function RequestsTab({
   const [reqJumpPage, setReqJumpPage] = useState('');
   const [reqMetrics, setReqMetrics] = useState<AdminRequestMetricsWindow[]>([]);
   const [reqMetricsLoading, setReqMetricsLoading] = useState(false);
-  // Whose requests the volume cards count, as the gateway answered: an older
-  // gateway counts every request and cannot narrow the list to a bar.
-  const [reqMetricsSource, setReqMetricsSource] = useState<string>('interactive');
   const filtersRef = useRef<HTMLDivElement>(null);
   // Bumped by Refresh / Clear errors so the per-endpoint performance panel
   // reloads alongside the volume cards and the list. Filter changes reload it
@@ -757,9 +740,8 @@ export function RequestsTab({
         if (seq !== reqSeqRef.current) return;
         setReqEntries(d.requests);
         setReqTotal(d.total);
-        setReqTotalExact(d.total_exact ?? true);
-        // An older gateway sends no has_more; its total is always exact.
-        setReqHasMore(d.has_more ?? reqOffset + d.requests.length < d.total);
+        setReqTotalExact(d.total_exact);
+        setReqHasMore(d.has_more);
       } catch (e) {
         if (seq === reqSeqRef.current) toast.error(getErrorMessage(e));
       } finally {
@@ -803,7 +785,6 @@ export function RequestsTab({
       // The requests callers made, with the batch worker's beside them per bar.
       const d = await getRequestMetrics('interactive');
       setReqMetrics(d.windows);
-      setReqMetricsSource(d.source ?? 'all');
     } catch (e) {
       toast.error(getErrorMessage(e));
     } finally {
@@ -950,7 +931,7 @@ export function RequestsTab({
         <div className="mb-4 flex items-center justify-between gap-3">
           <div>
             <h2 className="text-[15px] font-semibold text-gray-900">Batch requests</h2>
-            <p className="text-[12px] text-gray-400">
+            <p className="text-[12px] text-gray-500">
               Every request the batch worker ran, newest first: one row per attempt, with the batch
               it belongs to. Recent Requests leaves these out.
             </p>
@@ -963,17 +944,10 @@ export function RequestsTab({
           <div className="mb-3 flex items-center justify-between">
             <div>
               <h2 className="text-[15px] font-semibold text-gray-900">Request volume</h2>
-              <p className="text-[12px] text-gray-400">
-                {reqMetricsSource === 'interactive' ? (
-                  <>
-                    Requests callers made directly, over short and long lookback windows. Each bar
-                    stacks the batch worker&apos;s requests on top, in{' '}
-                    <span className="text-violet-600">violet</span>; click a bar to list its
-                    requests.
-                  </>
-                ) : (
-                  'Traffic trends across short and long lookback windows, batch requests included.'
-                )}
+              <p className="text-[12px] text-gray-500">
+                Requests callers made directly, over short and long lookback windows. Each bar
+                stacks the batch worker&apos;s requests on top, in{' '}
+                <span className="text-violet-600">violet</span>; click a bar to list its requests.
               </p>
             </div>
             {refreshButton}
@@ -985,15 +959,13 @@ export function RequestsTab({
                   key={metric.key}
                   metric={metric}
                   selected={reqWindow}
-                  // An older gateway counts every request and ignores a
-                  // stretch: its bars stay plain.
-                  onSelect={reqMetricsSource === 'interactive' ? handleSelectWindow : undefined}
+                  onSelect={handleSelectWindow}
                 />
               ))}
             </div>
           ) : !reqMetricsLoading ? (
             <div className="rounded-xl border border-dashed border-gray-200 py-8 text-center">
-              <p className="text-[13px] text-gray-400">No request metrics available.</p>
+              <p className="text-[13px] text-gray-500">No request metrics available.</p>
             </div>
           ) : null}
         </div>
@@ -1011,7 +983,7 @@ export function RequestsTab({
             setReqOffset(0);
           }}
           onSubmit={flushFilterSearch}
-          placeholder="Filter by user ID, name, or email…"
+          placeholder="Search user ID, name, or email…"
         />
         <SearchInput
           value={reqModelFilter}
@@ -1034,7 +1006,7 @@ export function RequestsTab({
                 setReqOffset(0);
               }}
               aria-label="Clear session filter"
-              className="rounded px-1 text-gray-400 transition hover:bg-gray-200 hover:text-gray-700"
+              className="rounded px-1 text-gray-500 transition hover:bg-gray-200 hover:text-gray-700"
             >
               ×
             </button>
@@ -1052,7 +1024,7 @@ export function RequestsTab({
                 setReqOffset(0);
               }}
               aria-label="Clear batch filter"
-              className="rounded px-1 text-gray-400 transition hover:bg-gray-200 hover:text-gray-700"
+              className="rounded px-1 text-gray-500 transition hover:bg-gray-200 hover:text-gray-700"
             >
               ×
             </button>
@@ -1106,7 +1078,7 @@ export function RequestsTab({
                 setReqOffset(0);
               }}
               aria-label="Clear window filter"
-              className="rounded px-1 text-gray-400 transition hover:bg-gray-200 hover:text-gray-700"
+              className="rounded px-1 text-gray-500 transition hover:bg-gray-200 hover:text-gray-700"
             >
               ×
             </button>
@@ -1160,7 +1132,7 @@ export function RequestsTab({
             type="button"
             onClick={handleClearErrors}
             disabled={clearingErrors}
-            className="ml-auto rounded-lg border border-red-200 bg-white px-3 py-2 text-[13px] font-medium text-red-600 transition-colors hover:bg-red-50 disabled:opacity-50"
+            className="ml-auto h-8 rounded-lg border border-red-200 bg-white px-3 text-[13px] font-medium text-red-600 transition-colors hover:bg-red-50 disabled:opacity-50"
           >
             {clearingErrors ? 'Clearing…' : 'Clear errors…'}
           </button>
@@ -1169,14 +1141,14 @@ export function RequestsTab({
         <button
           type="button"
           onClick={() => setShowExportPanel((v) => !v)}
-          className={`${isBatch ? 'ml-auto ' : ''}rounded-lg border border-gray-200 bg-white px-3 py-2 text-[13px] font-medium text-gray-600 transition-colors hover:bg-gray-50`}
+          className={`${isBatch ? 'ml-auto ' : ''}h-8 rounded-lg border border-gray-200 bg-white px-3 text-[13px] font-medium text-gray-600 transition-colors hover:bg-gray-50`}
         >
           Export JSONL
         </button>
       </div>
 
       {isBatch ? null : (
-        <p className="mt-2 px-1 text-[12px] text-gray-400">
+        <p className="mt-2 px-1 text-[12px] text-gray-500">
           Requests the batch worker ran are not listed here; see{' '}
           <Link
             href={BATCH_REQUESTS_PATH}
@@ -1330,7 +1302,7 @@ export function RequestsTab({
         {reqLoading ? (
           <div className="flex flex-col items-center justify-center gap-3 py-24">
             <span className="h-6 w-6 animate-spin rounded-full border-2 border-gray-200 border-t-gray-900" />
-            <p className="text-[12px] text-gray-400">Loading requests…</p>
+            <p className="text-[12px] text-gray-500">Loading requests…</p>
           </div>
         ) : reqEntries.length === 0 ? (
           <div className="flex flex-col items-center justify-center gap-2 py-24 text-center">
@@ -1353,7 +1325,7 @@ export function RequestsTab({
             <p className="text-[13px] font-medium text-gray-600">
               {isBatch ? 'No batch requests found' : 'No requests found'}
             </p>
-            <p className="text-[12px] text-gray-400">
+            <p className="text-[12px] text-gray-500">
               Try adjusting your filters or the lookback window.
             </p>
           </div>
@@ -1435,7 +1407,7 @@ export function RequestsTab({
                               </span>
                             )}
                           </div>
-                          <div className="text-[11px] text-gray-400">{req.provider}</div>
+                          <div className="text-[11px] text-gray-500">{req.provider}</div>
                           {req.error && (
                             <InlineErrorText
                               message={req.error}
@@ -1462,11 +1434,11 @@ export function RequestsTab({
                                 {req.user_name || req.user_id}
                               </span>
                               {req.user_email ? (
-                                <span className="block truncate text-[11px] text-gray-400">
+                                <span className="block truncate text-[11px] text-gray-500">
                                   {req.user_email}
                                 </span>
                               ) : (
-                                <span className="block truncate text-[11px] text-gray-400">
+                                <span className="block truncate text-[11px] text-gray-500">
                                   {req.user_id.slice(0, 12)}…
                                 </span>
                               )}
@@ -1549,7 +1521,7 @@ export function RequestsTab({
                                 setReqSessionFilter(req.session_id!);
                                 setReqOffset(0);
                               }}
-                              className="mt-0.5 block max-w-[220px] truncate font-mono text-[10px] text-gray-400 transition hover:text-gray-700 hover:underline"
+                              className="mt-0.5 block max-w-[220px] truncate font-mono text-[10px] text-gray-500 transition hover:text-gray-700 hover:underline"
                               title={`session ${req.session_id}${
                                 req.session_id_source ? ` (from ${req.session_id_source})` : ''
                               } — click to show only this session`}
@@ -1600,10 +1572,10 @@ export function RequestsTab({
                         <td className="whitespace-nowrap px-3 py-2.5 text-[12px] tabular-nums text-gray-600">
                           {req.prompt_tokens != null || req.completion_tokens != null ? (
                             <>
-                              <span className="text-gray-400">↑</span>
+                              <span className="text-gray-500">↑</span>
                               {(req.prompt_tokens ?? 0).toLocaleString()}
                               <span className="mx-0.5 text-gray-300">/</span>
-                              <span className="text-gray-400">↓</span>
+                              <span className="text-gray-500">↓</span>
                               {(req.completion_tokens ?? 0).toLocaleString()}
                             </>
                           ) : (
@@ -1641,7 +1613,7 @@ export function RequestsTab({
                         <td className="whitespace-nowrap px-3 py-2.5 text-[12px] tabular-nums text-gray-600">
                           {money.requestCost(req)}
                         </td>
-                        <td className="whitespace-nowrap px-3 py-2.5 text-right text-[12px] text-gray-400 pr-4">
+                        <td className="whitespace-nowrap px-3 py-2.5 text-right text-[12px] text-gray-500 pr-4">
                           <span title={new Date(req.timestamp).toLocaleString('en-US')}>
                             {relTime(req.timestamp)}
                           </span>
@@ -1746,7 +1718,7 @@ export function RequestsTab({
                                     </span>
                                     {req.session_id_source ? (
                                       <span
-                                        className="ml-1.5 text-gray-400"
+                                        className="ml-1.5 text-gray-500"
                                         title="Where the gateway read this session from. A value taken out of a client's composite user id is inferred; one sent under X-Session-ID was declared."
                                       >
                                         (from {req.session_id_source})
@@ -1773,7 +1745,7 @@ export function RequestsTab({
                                 const content = reqContentCache.get(req.request_id);
                                 if (!content || content.loading) {
                                   return (
-                                    <div className="col-span-full text-gray-400">
+                                    <div className="col-span-full text-gray-500">
                                       Loading prompt and response…
                                     </div>
                                   );
@@ -1826,7 +1798,7 @@ export function RequestsTab({
             only a lower bound when the backend could not count in time. */}
         {(reqOffset > 0 || reqHasMore) && (
           <div className="flex flex-col gap-3 border-t border-gray-100 bg-gray-50/40 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
-            <span className="text-[12px] text-gray-400 tabular-nums text-center sm:text-left">
+            <span className="text-[12px] text-gray-500 tabular-nums text-center sm:text-left">
               {reqOffset + 1}&ndash;{reqOffset + reqEntries.length}
               {reqTotalExact && <> of {reqTotal}</>}
               <span className="ml-2 text-gray-300">
@@ -1856,7 +1828,7 @@ export function RequestsTab({
                 <div className="flex items-center gap-2">
                   <label
                     htmlFor={reqJumpInputId}
-                    className="text-[12px] text-gray-400 whitespace-nowrap"
+                    className="text-[12px] text-gray-500 whitespace-nowrap"
                   >
                     Jump to page
                   </label>

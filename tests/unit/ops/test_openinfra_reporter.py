@@ -116,6 +116,23 @@ def test_the_example_node_configuration_is_valid(monkeypatch):
     assert all({"url", "id", "name", "engine", "gpu_indexes"} <= set(t) for t in targets)
 
 
+def test_an_engine_reports_the_configured_endpoint_never_its_scrape_url():
+    args = argparse.Namespace(node_id="node-a")
+    target = {"url": "http://user:pass@10.0.0.5:30000/v1/loads", "id": "chat", "endpoint": ""}
+    assert reporter.engine_identity(args, target, "chat", {})["endpoint"] is None
+    target["endpoint"] = "http://node-a:30000"
+    assert reporter.engine_identity(args, target, "chat", {})["endpoint"] == "http://node-a:30000"
+
+
+def test_engines_named_by_flag_or_environment_report_no_endpoint(monkeypatch):
+    url = "http://10.0.0.5:30000/metrics"
+    args = _parse(monkeypatch, "--sglang-url", url, OPENINFRA_URL="https://g.example.org")
+    monkeypatch.setenv("SGLANG_METRICS_URL", url)
+    for target in (*reporter.sglang_targets(args), *reporter.default_sglang_targets()):
+        assert target["url"] == url
+        assert reporter.engine_identity(args, target, "chat", {})["endpoint"] is None
+
+
 SGLANG_METRICS = """\
 sglang:num_running_reqs{{model_name="org/chat"}} 3
 sglang:num_queue_reqs{{model_name="org/chat"}} 1
@@ -780,6 +797,7 @@ def test_a_log_read_fills_no_metric_the_counters_measured(monkeypatch):
         (100.2, 1.0, 100.5),
         (100.5, 1.0, 101.5),  # its own slot has begun: the next one
         (100.9, 1.0, 101.5),
+        (102.8, 1.0, 103.5),  # a snapshot at 100.5 that took 2.3 s: 101.5 and 102.5 have gone
         (101.0, 5.0, 102.5),
         (103.0, 5.0, 107.5),
         (100.1, 0.5, 100.25),
@@ -787,11 +805,6 @@ def test_a_log_read_fills_no_metric_the_counters_measured(monkeypatch):
 )
 def test_snapshots_are_taken_mid_interval(now, interval, slot):
     assert reporter.next_slot(now, interval) == pytest.approx(slot)
-
-
-def test_a_slow_snapshot_skips_the_slots_it_overran():
-    # A snapshot taken at 100.5 that took 2.3 s: 101.5 and 102.5 have gone.
-    assert reporter.next_slot(102.8, 1.0) == pytest.approx(103.5)
 
 
 def test_the_flush_interval_must_be_positive(monkeypatch, capsys):
