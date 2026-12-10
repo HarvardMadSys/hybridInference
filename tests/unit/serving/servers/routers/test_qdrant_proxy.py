@@ -88,10 +88,12 @@ def _qdrant_settings(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _no_remembered_collections():
-    """Each test starts with no collection known to carry the strict mode."""
+    """Each test starts with no collection known to carry the strict mode, and no removal pending."""
     qdrant_proxy._bounded_collections.clear()
+    qdrant_proxy._unconfirmed_removals.clear()
     yield
     qdrant_proxy._bounded_collections.clear()
+    qdrant_proxy._unconfirmed_removals.clear()
 
 
 @pytest.fixture
@@ -2306,6 +2308,539 @@ class TestRemovals:
         assert (name in mock_upstream.collections) is stays
 
 
+class TestNamesStillBeingRemoved:
+    """A name the proxy is still deleting is not one the account keeps, until Qdrant says so.
+
+    While Qdrant is slow, the proxy deletes again what a create may have made
+    and it cannot keep, or that is not there yet, and Qdrant may answer the
+    delete with a 500, or not in time, and apply it later. Until then the
+    collection can still be read, and a create of its name, which Qdrant
+    applies after the delete, makes it again. Taken for a create of a name the
+    account keeps, such a create went unchecked and uncounted, and an account
+    went past its share by as many names as it started while Qdrant was slow.
+    The process now remembers each delete Qdrant has not confirmed, counts a
+    create of that name as one of a new name, and after any answer but a
+    refusal or a success deletes again, unread, what it may make. The same
+    holds for a payload index and its drop.
+    """
+
+    @pytest.fixture(params=["server-error", "no-answer"])
+    def unconfirmed(self, request, monkeypatch, mock_upstream) -> _Unconfirmed:
+        """Qdrant answers each create with a 500, or too late, and each delete with a 500."""
+        mock_upstream.set_response(404, b'{"status":{"error":"Not found"}}')
+        mock_upstream.delete_status = 500
+        if request.param == "server-error":
+            mock_upstream.create_status = 500
+            mock_upstream.index_status = 500
+            return _Unconfirmed(500, "consensus operation commit failed")
+        # Held back, a create is not applied, and so not answered, in time.
+        monkeypatch.setattr(qdrant_proxy, "_UPSTREAM_TIMEOUT_S", 0.05)
+        return _Unconfirmed(502, "Qdrant backend unavailable")
+
+    @staticmethod
+    def _held(monkeypatch, upstream: FakeQdrant, attr: str) -> dict[str, asyncio.Event]:
+        """Hold each removal the stand-in applies with *attr* until the event for its name is set.
+
+        The name is the collection's for a delete, the field's for a drop; a
+        removal of a name with no event is applied in turn, as before.
+        """
+        gates: dict[str, asyncio.Event] = {}
+        apply = getattr(upstream, attr)
+
+        async def held(*args):
+            gate = gates.get(args[-1])
+            if gate is not None:
+                await gate.wait()
+            return await apply(*args)
+
+        monkeypatch.setattr(upstream, attr, held)
+        return gates
+
+    @staticmethod
+    def _slowed(monkeypatch, upstream: FakeQdrant, attr: str, seconds: float) -> None:
+        """Make the stand-in take *seconds* over each change it applies with *attr*, in turn."""
+        apply = getattr(upstream, attr)
+
+        async def slow(*args):
+            await asyncio.sleep(seconds)
+            return await apply(*args)
+
+        monkeypatch.setattr(upstream, attr, slow)
+
+    @staticmethod
+    async def _until(predicate) -> None:
+        async with asyncio.timeout(5):
+            while not predicate():
+                await asyncio.sleep(0.001)
+
+    @staticmethod
+    def _sent(upstream: FakeQdrant, path: str) -> list[str]:
+        """The methods of the requests made to *path*, as Qdrant reads it, in order."""
+        return [r["method"] for r in upstream.requests if r["path"] == path]
+
+    @staticmethod
+    async def _index(client: AsyncClient, field: str):
+        return await client.put(
+            "/v1/qdrant/collections/mine/index",
+            json={"field_name": field, "field_schema": "keyword"},
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_collection_made_again_while_its_delete_waits_is_deleted_again(
+        self, client: AsyncClient, mock_upstream, monkeypatch, unconfirmed: _Unconfirmed
+    ):
+        """The account creates each name again as soon as it shows, before its delete is applied."""
+        limit = qdrant_proxy.MAX_COLLECTIONS_PER_USER
+        mock_upstream.listing = _listing(limit - 1)
+        gates = self._held(monkeypatch, mock_upstream, "_delete")
+        names = {n: _scoped(n) for n in ("a", "b")}
+        for name in names.values():
+            gates[name] = asyncio.Event()
+
+        with patch("serving.servers.routers.qdrant_proxy.logger") as mock_logger:
+            async with mock_upstream.busy():
+                # Not there yet when the proxy looks: each is deleted again, and
+                # Qdrant applies the delete after the create.
+                first = [
+                    await client.put(f"/v1/qdrant/collections/{n}", json=IDE_COLLECTION)
+                    for n in names
+                ]
+            again = []
+            for n, name in names.items():
+                # Qdrant has made it, and its delete is next.
+                await self._until(lambda name=name: name in mock_upstream.collections)
+                again.append(await client.put(f"/v1/qdrant/collections/{n}", json=IDE_COLLECTION))
+                gates[name].set()
+            await mock_upstream.settled()
+
+        assert [r.status_code for r in (*first, *again)] == [unconfirmed.status] * 4
+        assert all(unconfirmed.says in r.text for r in again)
+        # Each create of a name being deleted was counted, and deleted again
+        # unread: the account ends where it started.
+        assert len(_owned(mock_upstream)) == limit - 1
+        for name in names.values():
+            sent = self._sent(mock_upstream, f"/collections/{name}")
+            assert sent == ["PUT", "GET", "DELETE", "PUT", "DELETE"]
+        assert (
+            _unconfirmed_outcomes(mock_logger)
+            == ["deleted: not there yet"] * 2 + ["deleted: still being deleted"] * 2
+        )
+        assert _removals(mock_logger) == [("warning", "qdrant_proxy unconfirmed_delete")] * 4
+
+    @pytest.mark.asyncio
+    async def test_an_index_made_again_while_its_drop_waits_is_dropped_again(
+        self, client: AsyncClient, mock_upstream, monkeypatch, unconfirmed: _Unconfirmed
+    ):
+        limit = qdrant_proxy.MAX_PAYLOAD_INDEXES
+        name = _scoped("mine")
+        indexed = {f"f{i}": {"data_type": "keyword"} for i in range(limit - 1)}
+        mock_upstream.add_collection(name, strict_mode=STRICT_MODE, payload_schema=indexed)
+        schema = mock_upstream.collections[name]["payload_schema"]
+        gates = self._held(monkeypatch, mock_upstream, "_apply_drop")
+        fields = ["x", "y"]
+        for field in fields:
+            gates[field] = asyncio.Event()
+
+        with patch("serving.servers.routers.qdrant_proxy.logger") as mock_logger:
+            async with mock_upstream.busy():
+                first = [await self._index(client, field) for field in fields]
+            again = []
+            for field in fields:
+                await self._until(lambda field=field: field in schema)
+                again.append(await self._index(client, field))
+                gates[field].set()
+            await mock_upstream.settled()
+
+        assert [r.status_code for r in (*first, *again)] == [unconfirmed.status] * 4
+        assert set(schema) == set(indexed)
+        for field in fields:
+            sent = self._sent(mock_upstream, f"/collections/{name}/index/{field}")
+            assert sent == ["DELETE", "DELETE"]
+        assert (
+            _index_outcomes(mock_logger)
+            == ["dropped: not there yet"] * 2 + ["dropped: still being dropped"] * 2
+        )
+        assert (
+            _removals(mock_logger, _DROP_LINES)
+            == [("warning", "qdrant_proxy unconfirmed_index_drop")] * 4
+        )
+
+    @pytest.mark.asyncio
+    async def test_collections_made_again_as_soon_as_they_show_end_where_they_started(
+        self, client: AsyncClient, mock_upstream, monkeypatch
+    ):
+        """Nothing but creates and reads, while Qdrant takes a while over each change."""
+        limit = qdrant_proxy.MAX_COLLECTIONS_PER_USER
+        mock_upstream.listing = _listing(limit - 1)
+        mock_upstream.set_response(404, b'{"status":{"error":"Not found"}}')
+        mock_upstream.create_status = mock_upstream.delete_status = 500
+        mock_upstream.create_delay = 0.1
+        self._slowed(monkeypatch, mock_upstream, "_delete", 0.1)
+        names = ["a", "b", "c"]
+
+        first = [
+            (await client.put(f"/v1/qdrant/collections/{n}", json=IDE_COLLECTION)).status_code
+            for n in names
+        ]
+        pending, again = set(names), []
+        async with asyncio.timeout(10):
+            while pending:
+                listed = (await client.get("/v1/qdrant/collections")).json()["result"]
+                for n in sorted(pending & {c["name"] for c in listed["collections"]}):
+                    created = await client.put(f"/v1/qdrant/collections/{n}", json=IDE_COLLECTION)
+                    again.append(created.status_code)
+                    pending.discard(n)
+                await asyncio.sleep(0.005)
+        await mock_upstream.settled()
+
+        assert first == again == [500] * len(names)
+        assert len(_owned(mock_upstream)) == limit - 1
+
+    @pytest.mark.asyncio
+    async def test_indexes_made_again_as_soon_as_they_show_end_where_they_started(
+        self, client: AsyncClient, mock_upstream, monkeypatch
+    ):
+        """Nothing but index creates and reads, while Qdrant takes a while over each change."""
+        limit = qdrant_proxy.MAX_PAYLOAD_INDEXES
+        name = _scoped("mine")
+        indexed = {f"f{i}": {"data_type": "keyword"} for i in range(limit - 1)}
+        mock_upstream.add_collection(name, strict_mode=STRICT_MODE, payload_schema=indexed)
+        mock_upstream.index_status = mock_upstream.delete_status = 500
+        self._slowed(monkeypatch, mock_upstream, "_apply_index", 0.1)
+        self._slowed(monkeypatch, mock_upstream, "_apply_drop", 0.1)
+        fields = ["x", "y", "z"]
+
+        first = [(await self._index(client, field)).status_code for field in fields]
+        pending, again = set(fields), []
+        async with asyncio.timeout(10):
+            while pending:
+                info = (await client.get("/v1/qdrant/collections/mine")).json()["result"]
+                for field in sorted(pending & set(info["payload_schema"])):
+                    again.append((await self._index(client, field)).status_code)
+                    pending.discard(field)
+                await asyncio.sleep(0.005)
+        await mock_upstream.settled()
+
+        assert first == again == [500] * len(fields)
+        assert set(mock_upstream.collections[name]["payload_schema"]) == set(indexed)
+
+    @pytest.mark.asyncio
+    async def test_a_field_started_under_another_spelling_cannot_pass_the_share(
+        self, client: AsyncClient, mock_upstream, monkeypatch
+    ):
+        """As above, but each field is started under a spelling Qdrant reads as that field.
+
+        Were such a spelling taken, Qdrant would index the field, the proxy
+        would remember its drop under the spelling, and a create of the field
+        as Qdrant names it, sent as soon as it shows, would be taken for one of
+        a field indexed already: let past the share, never read back, and
+        applied after the drop.
+        """
+        limit = qdrant_proxy.MAX_PAYLOAD_INDEXES
+        name = _scoped("mine")
+        indexed = {f"f{i}": {"data_type": "keyword"} for i in range(limit - 1)}
+        mock_upstream.add_collection(name, strict_mode=STRICT_MODE, payload_schema=indexed)
+        schema = mock_upstream.collections[name]["payload_schema"]
+        mock_upstream.index_status = mock_upstream.delete_status = 500
+        self._slowed(monkeypatch, mock_upstream, "_apply_index", 0.1)
+        self._slowed(monkeypatch, mock_upstream, "_apply_drop", 0.1)
+        spellings = {"x": '"x"', "y": '"y"', "z[1]": "z[01]"}
+
+        first = [(await self._index(client, spelled)).status_code for spelled in spellings.values()]
+        again = []
+        for field in spellings:
+            # As soon as it shows, or once Qdrant has nothing left to apply.
+            await self._until(lambda field=field: field in schema or not mock_upstream._applying)
+            again.append((await self._index(client, field)).status_code)
+        await mock_upstream.settled()
+
+        assert first == [status.HTTP_403_FORBIDDEN] * len(spellings)
+        assert again == [500] * len(spellings)
+        assert set(schema) == set(indexed)
+
+    @pytest.mark.asyncio
+    async def test_a_name_being_deleted_is_counted_as_a_new_one(
+        self, client: AsyncClient, mock_upstream, monkeypatch, unconfirmed: _Unconfirmed
+    ):
+        """At a full share the create of it is refused, though Qdrant still shows the collection."""
+        limit = qdrant_proxy.MAX_COLLECTIONS_PER_USER
+        mock_upstream.listing = _listing(limit - 1)
+        name = _scoped("a")
+        gates = self._held(monkeypatch, mock_upstream, "_delete")
+        gates[name] = asyncio.Event()
+        async with mock_upstream.busy():
+            await client.put("/v1/qdrant/collections/a", json=IDE_COLLECTION)
+        await self._until(lambda: name in mock_upstream.collections)
+        # Meanwhile another gateway process takes the account's last place.
+        mock_upstream.add_collection(_scoped("theirs"), strict_mode=STRICT_MODE)
+        mock_upstream.requests.clear()
+
+        resp = await client.put("/v1/qdrant/collections/a", json=IDE_COLLECTION)
+        gates[name].set()
+        await mock_upstream.settled()
+
+        assert resp.status_code == status.HTTP_403_FORBIDDEN
+        assert "Collection limit reached" in resp.json()["detail"]
+        assert [(r["method"], r["path"]) for r in mock_upstream.requests] == [
+            ("GET", "/collections")
+        ]
+        assert name not in mock_upstream.collections
+        assert len(_owned(mock_upstream)) == limit
+
+    @pytest.mark.asyncio
+    async def test_a_field_being_dropped_is_counted_as_a_new_one(
+        self, client: AsyncClient, mock_upstream, monkeypatch, unconfirmed: _Unconfirmed
+    ):
+        """At a full share the index create is refused, though Qdrant still shows the index."""
+        limit = qdrant_proxy.MAX_PAYLOAD_INDEXES
+        name = _scoped("mine")
+        indexed = {f"f{i}": {"data_type": "keyword"} for i in range(limit - 1)}
+        mock_upstream.add_collection(name, strict_mode=STRICT_MODE, payload_schema=indexed)
+        schema = mock_upstream.collections[name]["payload_schema"]
+        gates = self._held(monkeypatch, mock_upstream, "_apply_drop")
+        gates["x"] = asyncio.Event()
+        async with mock_upstream.busy():
+            await self._index(client, "x")
+        await self._until(lambda: "x" in schema)
+        # Meanwhile another gateway process takes the collection's last place.
+        schema["theirs"] = {"data_type": "keyword"}
+        mock_upstream.requests.clear()
+
+        resp = await self._index(client, "x")
+        gates["x"].set()
+        await mock_upstream.settled()
+
+        assert resp.status_code == status.HTTP_403_FORBIDDEN
+        assert f"at most {limit} payload indexes" in resp.json()["detail"]
+        assert [(r["method"], r["path"]) for r in mock_upstream.requests] == [
+            ("GET", f"/collections/{name}")
+        ]
+        assert set(schema) == {*indexed, "theirs"}
+
+    @pytest.mark.asyncio
+    async def test_a_create_qdrant_confirms_ends_the_wait(self, client: AsyncClient, mock_upstream):
+        """A 200 says Qdrant applied the create, and so the delete sent before it."""
+        mock_upstream.set_response(404, b'{"status":{"error":"Not found"}}')
+        mock_upstream.create_status = mock_upstream.delete_status = 500
+        name = _scoped("ws-1")
+        url = qdrant_proxy._collection_url("http://qdrant:6333", name)
+        async with mock_upstream.busy():
+            failed = await client.put("/v1/qdrant/collections/ws-1", json=IDE_COLLECTION)
+        await mock_upstream.settled()
+        assert failed.status_code == 500
+        assert qdrant_proxy._unconfirmed_removals == {TEST_USER_ID: {url}}
+
+        # Qdrant is quick again: the create is counted and checked as a new one.
+        mock_upstream.create_status = mock_upstream.delete_status = 200
+        mock_upstream.requests.clear()
+        created = await client.put("/v1/qdrant/collections/ws-1", json=IDE_COLLECTION)
+
+        assert created.status_code == status.HTTP_200_OK
+        assert [(r["method"], r["path"]) for r in mock_upstream.requests] == [
+            ("GET", "/collections"),
+            ("PUT", f"/collections/{name}"),
+            ("GET", f"/collections/{name}"),
+            ("GET", "/collections"),
+        ]
+        assert name in mock_upstream.collections
+        assert qdrant_proxy._unconfirmed_removals == {}
+
+        # The account's own collection from now on: an error for it says nothing new.
+        mock_upstream.create_status = 500
+        mock_upstream.requests.clear()
+        again = await client.put("/v1/qdrant/collections/ws-1", json=IDE_COLLECTION)
+        await mock_upstream.settled()
+        assert again.status_code == 500
+        assert name in mock_upstream.collections
+        assert [r["method"] for r in mock_upstream.requests] == ["GET", "PUT"]
+
+    @pytest.mark.asyncio
+    async def test_an_index_create_qdrant_confirms_ends_the_wait(
+        self, client: AsyncClient, mock_upstream
+    ):
+        name = _scoped("mine")
+        mock_upstream.add_collection(name, strict_mode=STRICT_MODE)
+        mock_upstream.index_status = mock_upstream.delete_status = 500
+        url = qdrant_proxy._index_url("http://qdrant:6333", name, "path")
+        async with mock_upstream.busy():
+            failed = await self._index(client, "path")
+        await mock_upstream.settled()
+        assert failed.status_code == 500
+        assert qdrant_proxy._unconfirmed_removals == {TEST_USER_ID: {url}}
+
+        mock_upstream.index_status = 200
+        mock_upstream.requests.clear()
+        created = await self._index(client, "path")
+
+        assert created.status_code == status.HTTP_200_OK
+        assert [(r["method"], r["path"]) for r in mock_upstream.requests] == [
+            ("GET", f"/collections/{name}"),
+            ("PUT", f"/collections/{name}/index"),
+            ("GET", f"/collections/{name}"),
+        ]
+        assert "path" in mock_upstream.collections[name]["payload_schema"]
+        assert qdrant_proxy._unconfirmed_removals == {}
+
+    @pytest.mark.asyncio
+    async def test_a_delete_the_account_sends_does_not_end_the_wait(
+        self, client: AsyncClient, mock_upstream
+    ):
+        """It does not wait its turn with the account's creates: Qdrant may apply it first.
+
+        A create of the collection that Qdrant confirms ends the wait, for the
+        collection's indexes as well.
+        """
+        name = _scoped("mine")
+        mock_upstream.add_collection(name, strict_mode=STRICT_MODE)
+        mock_upstream.index_status = mock_upstream.delete_status = 500
+        url = qdrant_proxy._index_url("http://qdrant:6333", name, "path")
+        async with mock_upstream.busy():
+            failed = await self._index(client, "path")
+        await mock_upstream.settled()
+        assert failed.status_code == 500
+        assert qdrant_proxy._unconfirmed_removals == {TEST_USER_ID: {url}}
+
+        mock_upstream.delete_status = 200
+        deleted = await client.delete("/v1/qdrant/collections/mine")
+        await mock_upstream.settled()
+        assert deleted.status_code == status.HTTP_200_OK
+        assert name not in mock_upstream.collections
+        assert qdrant_proxy._unconfirmed_removals == {TEST_USER_ID: {url}}
+
+        created = await client.put("/v1/qdrant/collections/mine", json=IDE_COLLECTION)
+        assert created.status_code == status.HTTP_200_OK
+        assert qdrant_proxy._unconfirmed_removals == {}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("answer", "remembered", "stays"),
+        [
+            pytest.param(200, False, False, id="deleted"),
+            pytest.param(500, True, False, id="server-error"),
+            # Refused: Qdrant does not apply it, and may yet apply the first.
+            pytest.param(403, True, True, id="refused"),
+        ],
+    )
+    async def test_a_later_delete_is_remembered_by_what_qdrant_answered(
+        self,
+        client: AsyncClient,
+        mock_upstream,
+        answer: int,
+        remembered: bool,
+        stays: bool,
+    ):
+        """A delete Qdrant confirms was applied after every one sent before it."""
+        mock_upstream.set_response(404, b'{"status":{"error":"Not found"}}')
+        mock_upstream.create_status = mock_upstream.delete_status = 500
+        name = _scoped("ws-1")
+        async with mock_upstream.busy():
+            await client.put("/v1/qdrant/collections/ws-1", json=IDE_COLLECTION)
+        await mock_upstream.settled()
+        mock_upstream.delete_status = answer
+
+        resp = await client.put("/v1/qdrant/collections/ws-1", json=IDE_COLLECTION)
+        await mock_upstream.settled()
+
+        assert resp.status_code == 500
+        assert mock_upstream.requests_to("DELETE", f"/collections/{name}")[1:]
+        url = qdrant_proxy._collection_url("http://qdrant:6333", name)
+        assert qdrant_proxy._removing(TEST_USER_ID, url) is remembered
+        assert (name in mock_upstream.collections) is stays
+
+    @pytest.mark.asyncio
+    async def test_a_drop_after_an_index_create_cut_short_is_remembered_too(
+        self, client: AsyncClient, mock_upstream, monkeypatch
+    ):
+        """The drop shielded from the request's deadline is remembered as any other."""
+        base_url = "http://qdrant:6333"
+        name = _scoped("mine")
+        mock_upstream.add_collection(name, strict_mode=STRICT_MODE)
+        mock_upstream.delete_status = 500
+        schema = mock_upstream.collections[name]["payload_schema"]
+        gates = self._held(monkeypatch, mock_upstream, "_apply_drop")
+        gates["path"] = asyncio.Event()
+        index = {"field_name": "path", "field_schema": {"type": "keyword", "on_disk": True}}
+
+        async def send():
+            await mock_upstream.request(
+                "PUT", f"{base_url}/collections/{name}/index", data=json.dumps(index).encode()
+            )
+            await asyncio.Event().wait()
+
+        async with mock_upstream.busy():
+            with anyio.move_on_after(0.1) as deadline:
+                await qdrant_proxy._create_payload_index(
+                    mock_upstream, base_url, {}, name, "path", TEST_USER_ID, "request-1", send
+                )
+        assert deadline.cancelled_caught
+        # Qdrant has indexed the field, and its drop is next: the account
+        # creates the index again.
+        await self._until(lambda: "path" in schema)
+        mock_upstream.index_status = 500
+        again = await client.put("/v1/qdrant/collections/mine/index", json=index)
+        gates["path"].set()
+        await mock_upstream.settled()
+
+        assert again.status_code == 500
+        assert "path" not in schema
+        assert len(mock_upstream.requests_to("DELETE", f"/collections/{name}/index/path")) == 2
+
+    @pytest.mark.asyncio
+    async def test_an_account_with_too_many_removals_pending_makes_no_new_name(
+        self, client: AsyncClient, mock_upstream, monkeypatch
+    ):
+        monkeypatch.setattr(qdrant_proxy, "MAX_UNCONFIRMED_REMOVALS_PER_USER", 2)
+        mock_upstream.set_response(404, b'{"status":{"error":"Not found"}}')
+        mock_upstream.create_status = mock_upstream.delete_status = 500
+        mock_upstream.applies_creates = False
+        for n in ("a", "b"):
+            failed = await client.put(f"/v1/qdrant/collections/{n}", json=IDE_COLLECTION)
+            assert failed.status_code == 500
+        mock_upstream.requests.clear()
+
+        with patch("serving.servers.routers.qdrant_proxy.logger") as mock_logger:
+            refused = [
+                await client.put("/v1/qdrant/collections/c", json=IDE_COLLECTION),
+                await client.put(
+                    "/v1/qdrant/collections/a/index",
+                    json={"field_name": "path", "field_schema": "keyword"},
+                ),
+            ]
+
+        assert [r.status_code for r in refused] == [503, 503]
+        # Waiting is not what ends it, so no Retry-After says it is.
+        assert all("retry-after" not in r.headers for r in refused)
+        detail = refused[0].json()["detail"]
+        assert "removal of 2 of this account's" in detail
+        assert "Waiting does not lead to that, nor does deleting them" in detail
+        assert "creating one of them again can" in detail
+        # Counted, and nothing more asked of Qdrant.
+        assert [(r["method"], r["path"]) for r in mock_upstream.requests] == [
+            ("GET", "/collections"),
+            ("GET", f"/collections/{_scoped('a')}"),
+        ]
+        warnings = [call.args[0] for call in mock_logger.warning.call_args_list]
+        assert warnings.count("qdrant_proxy unconfirmed_removal_limit") == 2
+
+        # Qdrant applies every delete, but the process has asked it nothing it
+        # could confirm them by: the account still makes no new name.
+        await mock_upstream.settled()
+        still = await client.put("/v1/qdrant/collections/c", json=IDE_COLLECTION)
+        assert still.status_code == 503
+
+        # A name being deleted may still be created: once Qdrant confirms it,
+        # the process forgets that delete, and the account makes new names.
+        mock_upstream.create_status = 200
+        mock_upstream.applies_creates = True
+        made = await client.put("/v1/qdrant/collections/a", json=IDE_COLLECTION)
+        assert made.status_code == status.HTTP_200_OK
+        made = await client.put("/v1/qdrant/collections/c", json=IDE_COLLECTION)
+        assert made.status_code == status.HTTP_200_OK
+        assert {_scoped("a"), _scoped("c")} <= set(mock_upstream.collections)
+        url = qdrant_proxy._collection_url("http://qdrant:6333", _scoped("b"))
+        assert qdrant_proxy._unconfirmed_removals == {TEST_USER_ID: {url}}
+
+
 class TestCollectionNames:
     """Qdrant acts on the collection the proxy checked and counted, whatever its name."""
 
@@ -2935,10 +3470,10 @@ class TestUnconfirmedIndexes:
 
     A distributed Qdrant creates a payload index through consensus, as it
     creates a collection, and may apply one whose commit it stopped waiting
-    for. After any answer but a refusal (4xx), the proxy reads the
-    collection's indexes back: an index past the collection's share is
-    dropped again, as is one not there yet, and Qdrant applies the drop after
-    the create.
+    for. After any answer but a refusal (4xx) to a create for a field with no
+    index, the proxy reads the collection's indexes back: an index past the
+    collection's share is dropped again, as is one not there yet, and Qdrant
+    applies the drop after the create.
     """
 
     @pytest.fixture(autouse=True)

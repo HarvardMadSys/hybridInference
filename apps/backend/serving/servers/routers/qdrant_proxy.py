@@ -63,22 +63,35 @@ is bounded:
   :data:`MAX_FIELD_NAME_LENGTH` characters (:data:`_FIELD_NAME_RE`): Qdrant
   reads a field as a JSON path, which can be spelled several ways, while the
   proxy counts, reads back and drops an index by the name it was sent. An
-  index create is checked as a collection's is (:func:`_create_payload_index`):
-  after any answer but a refusal (4xx), the collection's indexes are read
-  back, and the new index is dropped again when the collection is past its
-  share, when it cannot be read back or when it is not there yet. A drop
-  Qdrant refuses or never gets, or answers late and then does not apply, can
-  leave one behind; each is logged (:func:`_drop_index`);
+  index create for a field with no index is checked as a collection create
+  is (:func:`_create_payload_index`): after any answer but a refusal (4xx),
+  the collection's indexes are read back, and the new index is dropped again
+  when the collection is past its share, when they cannot be read back or
+  when it is not there yet;
 - an account keeps at most :data:`MAX_COLLECTIONS_PER_USER` collections. Its
   creates are serialized in the process, and a collection a create made is
-  read back and followed by a count of the account's collections, so a create
-  racing in another process cannot keep one past the cap. A distributed
-  Qdrant can apply a create it answered with an error, or not in time, so the
-  same follows any answer but a refusal (4xx), and a collection that is not
-  there yet is deleted: Qdrant applies the delete after the create. A delete
-  Qdrant refuses or never gets, or answers late and then does not apply, can
-  still leave one behind, uncounted, which may take the account past the cap;
-  each is logged (:func:`_delete_collection`).
+  read back and followed by a count of the account's collections: one past
+  the share, as creates racing in another process can make, is deleted
+  again. A distributed Qdrant can apply a create it answered with an error,
+  or not in time, so the same follows any answer but a refusal (4xx), and a
+  collection that is not there yet is deleted: Qdrant applies the delete
+  after the create.
+
+What the proxy deletes or drops that way can stay. A removal Qdrant refuses or
+never gets leaves it, which may take the account past its share; one it
+answers with a 5xx, or not in time, leaves it only if Qdrant never applies it.
+Each is logged (:func:`_delete_collection`, :func:`_drop_index`). Until Qdrant
+confirms a later create of the same name through this process, or a removal
+the process sends after one, a read may find what such a removal is about to
+remove, and a create of the name may be applied after the removal: the process
+remembers each removal Qdrant has not confirmed
+(:data:`_unconfirmed_removals`), and counts and checks a create of its name
+(for an index, its field, in the one form the proxy takes) as one of a new
+name. The memory is the process's own: other gateway processes do not know of
+such a removal, nor does the process once restarted, and they take such a
+create for one of a name the account keeps. While Qdrant is slow, an account
+served by several processes, or by one across a restart, can still go past its
+share that way.
 
 An account may thus keep :data:`MAX_COLLECTIONS_PER_USER` times one
 collection's limits. Nothing yet bounds its total across its collections -- a
@@ -193,8 +206,40 @@ MAX_FIELD_NAME_LENGTH = 256
 #: Qdrant for is held to it, so Qdrant does not work on after the proxy gave up.
 _UPSTREAM_TIMEOUT_S = 30
 
+#: Most removals of one account's collections and payload indexes that this
+#: process may have sent without Qdrant confirming them
+#: (:data:`_unconfirmed_removals`). Past it, the account creates no collection
+#: or index of another name here until Qdrant confirms one. Waiting does not
+#: bring that about, nor does a delete the account sends: only a create of
+#: such a name through the proxy, or of an index's collection, leads to a
+#: request Qdrant can confirm one by. The process forgets them all when it
+#: restarts. An IDE indexer retries a create that failed with the same name,
+#: so it has a few at most.
+MAX_UNCONFIRMED_REMOVALS_PER_USER = 100
+
 #: Requests each account has in flight, for :data:`MAX_INFLIGHT_PER_USER`.
 _inflight: dict[str, int] = {}
+
+#: Per account, the URLs (from :func:`_collection_url` and :func:`_index_url`)
+#: of the collections and payload indexes this process deleted or dropped again
+#: without Qdrant confirming it: answered with a 5xx, or not in time, so Qdrant
+#: may still apply the removal, after whatever it took before it. Until Qdrant
+#: confirms a later request the process sends for the same name in turn with
+#: the account's creates (under :func:`_account_lock`) -- a create answered
+#: 2xx, or a removal sent after one answered 2xx or 404, each applied after it;
+#: for an index, one for its collection too -- what a read finds under that
+#: name may be what Qdrant is about to remove, and a create of it may make it
+#: again after the removal. Such a create is therefore taken for a create of a
+#: new name (:func:`_create_collection`, :func:`_create_payload_index`).
+#: Nothing else forgets a removal: a read that does not find the name proves
+#: nothing, as the create that made it may not be applied yet, and a delete the
+#: account sends does not wait for that lock, so Qdrant may apply it before a
+#: removal still on its way. An index is kept by its field, which the proxy
+#: takes only in the form Qdrant reports it (:data:`_FIELD_NAME_RE`), so no
+#: other spelling of the field passes for a field not being dropped. Kept in
+#: memory: other processes, and this one once restarted, do not know of these
+#: removals.
+_unconfirmed_removals: dict[str, set[str]] = {}
 
 #: Per account, the lock that serializes what checks and then changes its
 #: collections -- creating one, adding a payload index -- with how many
@@ -360,6 +405,11 @@ def _quoted(path: str) -> str:
 def _collection_url(base_url: str, scoped_name: str) -> str:
     """The URL of one collection, as the proxy's own requests to Qdrant name it."""
     return f"{base_url}/collections/{quote(scoped_name, safe='')}"
+
+
+def _index_url(base_url: str, scoped_name: str, field_name: str) -> str:
+    """The URL of one payload index of a collection, as the proxy's own requests name it."""
+    return f"{_collection_url(base_url, scoped_name)}/index/{quote(field_name, safe='')}"
 
 
 def _user_namespace(user_id: str) -> str:
@@ -1014,6 +1064,65 @@ _NO_ANSWER = (aiohttp.ClientError, TimeoutError)
 _NOT_SENT = (aiohttp.ClientConnectorError, aiohttp.ConnectionTimeoutError)
 
 
+def _removing(user_id: str, url: str) -> bool:
+    """Whether the proxy removed *url* for *user_id* and Qdrant has not confirmed it yet."""
+    return url in _unconfirmed_removals.get(user_id, ())
+
+
+def _forget_removals(user_id: str, url: str) -> None:
+    """Forget *user_id*'s unconfirmed removals of *url*, and of the payload indexes under it.
+
+    For when Qdrant has confirmed a later request for the same name, which it
+    applied after them; a collection takes its indexes with it.
+    """
+    pending = _unconfirmed_removals.get(user_id)
+    if not pending:
+        return
+    prefix = f"{url}/index/"
+    pending.difference_update(
+        [entry for entry in pending if entry == url or entry.startswith(prefix)]
+    )
+    if not pending:
+        del _unconfirmed_removals[user_id]
+
+
+def _note_removal(user_id: str, url: str, removed: bool | None) -> None:
+    """Remember a removal of *url* Qdrant may still apply (*removed* None); forget one it confirmed.
+
+    A removal Qdrant refused or never got changes nothing: it will not be
+    applied, and an earlier one that may still be is still remembered.
+    """
+    if removed is None:
+        _unconfirmed_removals.setdefault(user_id, set()).add(url)
+    elif removed:
+        _forget_removals(user_id, url)
+
+
+def _refuse_past_unconfirmed_removals(user_id: str, request_id: str) -> None:
+    """Refuse a create of a new name for an account with too many unconfirmed removals.
+
+    Bounds what :data:`_unconfirmed_removals` keeps for one account. The
+    account may still create the names being removed: a create of one that
+    Qdrant confirms, or the removal the proxy sends after one it does not, is
+    what lets the process forget it (for an index, so is one of its
+    collection). Neither waiting nor a delete the account sends does.
+    """
+    count = len(_unconfirmed_removals.get(user_id, ()))
+    if count < MAX_UNCONFIRMED_REMOVALS_PER_USER:
+        return
+    logger.warning(
+        "qdrant_proxy unconfirmed_removal_limit",
+        extra={"request_id": request_id, "user_id": user_id, "detail": str(count)},
+    )
+    raise HTTPException(
+        503,
+        f"Qdrant has yet to confirm the removal of {count} of this account's collections or "
+        "payload indexes. Until it confirms one, this gateway process takes no new name for "
+        "the account. Waiting does not lead to that, nor does deleting them; creating one of "
+        "them again can",
+    )
+
+
 async def _remove(client: Any, url: str, headers: Mapping[str, str]) -> tuple[bool | None, int]:
     """Send the proxy's own DELETE of *url*: whether Qdrant removed what it names, and the status.
 
@@ -1035,15 +1144,23 @@ async def _remove(client: Any, url: str, headers: Mapping[str, str]) -> tuple[bo
 
 
 async def _delete_collection(
-    client: Any, base_url: str, headers: Mapping[str, str], scoped_name: str, request_id: str
+    client: Any,
+    base_url: str,
+    headers: Mapping[str, str],
+    scoped_name: str,
+    user_id: str,
+    request_id: str,
 ) -> None:
     """Delete a collection the proxy created and cannot keep; log it unless Qdrant confirms it.
 
     A delete Qdrant refused, or never got, leaves the collection there:
     ``collection_not_removed``. One it did not answer in time, or answered
-    with a 5xx, may still be applied: ``unconfirmed_delete``.
+    with a 5xx, may still be applied: ``unconfirmed_delete``, and the process
+    remembers it (:data:`_unconfirmed_removals`).
     """
-    removed, status = await _remove(client, _collection_url(base_url, scoped_name), headers)
+    url = _collection_url(base_url, scoped_name)
+    removed, status = await _remove(client, url, headers)
+    _note_removal(user_id, url, removed)
     if removed:
         return
     extra = {"request_id": request_id, "collection": scoped_name, "upstream_status": status}
@@ -1087,6 +1204,8 @@ async def _check_unconfirmed_create(
     scoped_name: str,
     user_id: str,
     request_id: str,
+    *,
+    removing: bool,
 ) -> None:
     """Keep or delete what a create Qdrant neither confirmed nor refused may have made.
 
@@ -1096,20 +1215,27 @@ async def _check_unconfirmed_create(
     as Qdrant may still be applying its create. Qdrant applies the delete
     after that create -- one node takes a create and a delete of a collection
     in turn, and a cluster commits them in the order they were proposed -- so
-    a create it applies late is not left unchecked and uncounted. What was
+    a create it applies late is not left unchecked and uncounted.
+
+    When the proxy was still *removing* the name (:data:`_unconfirmed_removals`),
+    what a read finds there may be what Qdrant is about to delete, with this
+    create applied after it: the collection is deleted again, unread. What was
     done is logged.
     """
     outcome = "kept"
     try:
-        info = await _collection_info(client, base_url, headers, scoped_name)
-        if info is None:
-            outcome = "deleted: not there yet"
+        if removing:
+            outcome = "deleted: still being deleted"
         else:
-            refusal = await _why_not_kept(
-                client, base_url, headers, scoped_name, user_id, request_id, info
-            )
-            if refusal is not None:
-                outcome = "deleted: cannot be kept"
+            info = await _collection_info(client, base_url, headers, scoped_name)
+            if info is None:
+                outcome = "deleted: not there yet"
+            else:
+                refusal = await _why_not_kept(
+                    client, base_url, headers, scoped_name, user_id, request_id, info
+                )
+                if refusal is not None:
+                    outcome = "deleted: cannot be kept"
     except (HTTPException, *_NO_ANSWER):
         # Qdrant cannot be read: what it may have made is not kept unchecked.
         outcome = "deleted: cannot be read"
@@ -1120,7 +1246,7 @@ async def _check_unconfirmed_create(
     if outcome == "kept":
         _remember_bounded(_collection_url(base_url, scoped_name))
     else:
-        await _delete_collection(client, base_url, headers, scoped_name, request_id)
+        await _delete_collection(client, base_url, headers, scoped_name, user_id, request_id)
 
 
 async def _create_collection(
@@ -1136,7 +1262,11 @@ async def _create_collection(
 
     One create at a time per account in this process: the count read before
     it is the count it changes. A name the account keeps already is let past
-    a full share, for Qdrant to answer that it exists.
+    a full share, for Qdrant to answer that it exists. A name this process is
+    still deleting (:data:`_unconfirmed_removals`) is not one the account
+    keeps: Qdrant may apply this create after that delete. It is counted as a
+    new one, and refused at a full share; a new name is also refused while the
+    account has :data:`MAX_UNCONFIRMED_REMOVALS_PER_USER` such deletes.
 
     Only a 4xx says Qdrant made nothing, and it is answered as it is. Any other
     answer, or none, may come with the collection made: a distributed Qdrant
@@ -1151,27 +1281,39 @@ async def _create_collection(
     2xx the request is then refused; after an error the client gets that
     error, or a 502 for no answer, whatever the check found.
 
-    After an error, a collection that is not there yet is deleted as well
+    After an error, a collection that is not there yet is deleted as well, and
+    so is one of a name the process was still deleting, whether there or not
     (:func:`_check_unconfirmed_create`): Qdrant may still be applying the
-    create, and applies the delete after it. A delete Qdrant refuses or never
-    gets leaves such a create to be applied unchecked and uncounted, which can
-    take the account past its share while Qdrant is slow
-    (``collection_not_removed``); one it does not answer in time, or answers
-    with a 5xx, may still be applied, and leaves it only if it is not
-    (``unconfirmed_delete``). Both are logged (:func:`_delete_collection`).
+    create, and applies the delete after it. A 2xx says Qdrant applied the
+    create, and so every delete of the name sent before it: the process
+    forgets them. A delete Qdrant refuses or never gets leaves such a create to
+    be applied unchecked and uncounted, which can take the account past its
+    share while Qdrant is slow (``collection_not_removed``); one it does not
+    answer in time, or answers with a 5xx, leaves it only if Qdrant never
+    applies it (``unconfirmed_delete``). Both are logged
+    (:func:`_delete_collection`).
 
-    After an error for a name the account kept, nothing is checked: the
-    collection there is most likely the one it had. A delete of that name
-    racing the create (deletes do not take the account's lock) can let it make
-    a new collection unchecked; that one was sent with the proxy's strict mode
-    and takes the place of one the account had, so the account keeps no more
-    collections than before.
+    After an error for a name the account keeps, nothing is checked: a read
+    cannot tell the collection the account had, points and all, from one this
+    create made after a delete of it, and only the latter may be deleted. A
+    delete of that name racing the create (an account's deletes do not take
+    its lock) can thus let it make a new collection unchecked; it was sent
+    with the proxy's strict mode, and takes the place of one the account had.
+    Another gateway process does not know of this process's unconfirmed
+    deletes: a create there of a name deleted here is taken for one the
+    account keeps, and if Qdrant applies it after the delete, it makes the
+    collection again, unchecked and uncounted.
     """
+    url = _collection_url(base_url, scoped_name)
     async with _account_lock(user_id):
         owned = await _owned_collections(client, base_url, headers, user_id)
-        existed = scoped_name in owned
-        if not existed and len(owned) >= MAX_COLLECTIONS_PER_USER:
-            raise _collection_limit_reached()
+        removing = _removing(user_id, url)
+        existed = scoped_name in owned and not removing
+        if not existed:
+            if len(owned - {scoped_name}) >= MAX_COLLECTIONS_PER_USER:
+                raise _collection_limit_reached()
+            if not removing:
+                _refuse_past_unconfirmed_removals(user_id, request_id)
         # Whether this request may have made the collection: until Qdrant
         # says that it did (2xx) or that it did not (4xx), a create of a name
         # the account did not keep may have.
@@ -1183,7 +1325,13 @@ async def _create_collection(
                 # No answer is no refusal: kept or deleted there, not again below.
                 if made:
                     await _check_unconfirmed_create(
-                        client, base_url, headers, scoped_name, user_id, request_id
+                        client,
+                        base_url,
+                        headers,
+                        scoped_name,
+                        user_id,
+                        request_id,
+                        removing=removing,
                     )
                     made = False
                 raise
@@ -1194,10 +1342,18 @@ async def _create_collection(
                 # Neither made nor refused, as far as the answer says.
                 if made:
                     await _check_unconfirmed_create(
-                        client, base_url, headers, scoped_name, user_id, request_id
+                        client,
+                        base_url,
+                        headers,
+                        scoped_name,
+                        user_id,
+                        request_id,
+                        removing=removing,
                     )
                 return status, body, content_type
             made = True
+            # Applied, and so is every delete of the name sent before it.
+            _forget_removals(user_id, url)
             info = await _collection_info(client, base_url, headers, scoped_name)
             refusal = await _why_not_kept(
                 client, base_url, headers, scoped_name, user_id, request_id, info
@@ -1212,9 +1368,11 @@ async def _create_collection(
             # not make is left alone.
             if made:
                 with anyio.CancelScope(shield=True):
-                    await _delete_collection(client, base_url, headers, scoped_name, request_id)
+                    await _delete_collection(
+                        client, base_url, headers, scoped_name, user_id, request_id
+                    )
             raise
-        _remember_bounded(_collection_url(base_url, scoped_name))
+        _remember_bounded(url)
         return status, body, content_type
 
 
@@ -1261,6 +1419,7 @@ async def _drop_index(
     headers: Mapping[str, str],
     scoped_name: str,
     field_name: str,
+    user_id: str,
     request_id: str,
 ) -> None:
     """Drop a payload index the proxy created and cannot keep; log it unless Qdrant confirms it.
@@ -1268,10 +1427,12 @@ async def _drop_index(
     As for a collection (:func:`_delete_collection`): a drop Qdrant refused, or
     never got, leaves the index there (``payload_index_not_removed``); one it
     did not answer in time, or answered with a 5xx, may still be applied
-    (``unconfirmed_index_drop``).
+    (``unconfirmed_index_drop``), and the process remembers it
+    (:data:`_unconfirmed_removals`).
     """
-    url = f"{_collection_url(base_url, scoped_name)}/index/{quote(field_name, safe='')}"
+    url = _index_url(base_url, scoped_name, field_name)
     removed, status = await _remove(client, url, headers)
+    _note_removal(user_id, url, removed)
     if removed:
         return
     extra = {
@@ -1292,25 +1453,32 @@ async def _check_unconfirmed_index(
     headers: Mapping[str, str],
     scoped_name: str,
     field_name: str,
+    user_id: str,
     request_id: str,
+    *,
+    removing: bool,
 ) -> None:
     """Keep or drop the index a create Qdrant neither confirmed nor refused may have made.
 
     As for a collection (:func:`_check_unconfirmed_create`): an index that is
     there is kept if the collection is within its share with it. Any other is
-    dropped: one past the share or that cannot be checked, and one that is
-    not there yet, as Qdrant may still be applying its create. Qdrant applies
-    the drop after that create -- a cluster commits index changes in the order
-    they were proposed -- so a create it applies late is not left unchecked
-    and uncounted. What was done is logged.
+    dropped: one past the share or that cannot be checked, one that is not
+    there yet, as Qdrant may still be applying its create, and, unread, one
+    the proxy was still *removing*. Qdrant applies the drop after that create
+    -- a cluster commits index changes in the order they were proposed -- so a
+    create it applies late is not left unchecked and uncounted. What was done
+    is logged.
     """
     outcome = "kept"
     try:
-        indexed = await _payload_indexes(client, base_url, headers, scoped_name)
-        if indexed is None or field_name not in indexed:
-            outcome = "dropped: not there yet"
-        elif _past_index_limit(indexed, field_name, scoped_name, request_id):
-            outcome = "dropped: past the limit"
+        if removing:
+            outcome = "dropped: still being dropped"
+        else:
+            indexed = await _payload_indexes(client, base_url, headers, scoped_name)
+            if indexed is None or field_name not in indexed:
+                outcome = "dropped: not there yet"
+            elif _past_index_limit(indexed, field_name, scoped_name, request_id):
+                outcome = "dropped: past the limit"
     except (HTTPException, *_NO_ANSWER):
         # Qdrant cannot be read: what it may have made is not kept unchecked.
         outcome = "dropped: cannot be read"
@@ -1324,7 +1492,7 @@ async def _check_unconfirmed_index(
         },
     )
     if outcome != "kept":
-        await _drop_index(client, base_url, headers, scoped_name, field_name, request_id)
+        await _drop_index(client, base_url, headers, scoped_name, field_name, user_id, request_id)
 
 
 async def _create_payload_index(
@@ -1341,26 +1509,45 @@ async def _create_payload_index(
 
     One index create at a time per account in this process: the count read
     before it is the count it changes. A field indexed already is let past a
-    full share, for Qdrant to answer, as is a collection that does not exist.
+    full share, for Qdrant to answer, as is a collection that does not exist. A
+    field whose index this process is still dropping
+    (:data:`_unconfirmed_removals`) is taken for one with no index, as for a
+    collection (:func:`_create_collection`).
 
-    As for a collection (:func:`_create_collection`), only a 4xx says Qdrant
-    made nothing, and it is answered as it is. A distributed Qdrant creates an
-    index through consensus, and may answer one whose commit it stopped
-    waiting for with an error and apply it later; an answer can also come too
-    late. So whenever this request may have made the index -- after any other
-    answer, or none, for a field that had no index -- the proxy reads the
-    collection's indexes back, for creates racing in another process and for
-    those Qdrant applies late. After a 2xx, an index past the share is dropped
-    again and the request refused. After an error, or no answer, the index is
-    kept or dropped (:func:`_check_unconfirmed_index`), and the client gets
+    As for a collection, only a 4xx says Qdrant made nothing, and it is
+    answered as it is. A distributed Qdrant creates an index through
+    consensus, and may answer one whose commit it stopped waiting for with an
+    error and apply it later; an answer can also come too late. So whenever
+    this request may have made the index -- after any other answer, or none,
+    for a field that had no index, or one the process was still dropping --
+    the index is checked, for creates racing in another process and for those
+    Qdrant applies late. After a 2xx, the collection's indexes are read back,
+    and an index past the share is dropped again and the request refused.
+    After an error, or no answer, the index is kept or dropped
+    (:func:`_check_unconfirmed_index`): read back, it is dropped when the
+    collection is past its share or when it is not there yet, and one of a
+    field the process was still dropping is dropped unread; the client gets
     Qdrant's error, or a 502 for no answer. An index that cannot be read back,
     or whose create was cut short before it was checked, is dropped as well.
+
+    A create for a field indexed already is forwarded and not read back: the
+    field is counted already, and a read cannot tell the index it had from
+    one this create makes after a drop of it, which takes its place. Another
+    gateway process does not know of this process's unconfirmed drops, and
+    takes a create there of a field dropped here for one indexed already: if
+    Qdrant applies it after the drop, it makes the index again, unchecked and
+    uncounted.
     """
+    url = _index_url(base_url, scoped_name, field_name)
     async with _account_lock(user_id):
         indexed = await _payload_indexes(client, base_url, headers, scoped_name)
-        existed = indexed is not None and field_name in indexed
-        if indexed is not None and not existed and len(indexed) >= MAX_PAYLOAD_INDEXES:
-            raise _index_limit_reached()
+        removing = _removing(user_id, url)
+        existed = indexed is not None and field_name in indexed and not removing
+        if not existed:
+            if indexed is not None and len(indexed - {field_name}) >= MAX_PAYLOAD_INDEXES:
+                raise _index_limit_reached()
+            if not removing:
+                _refuse_past_unconfirmed_removals(user_id, request_id)
         # Whether this request may have made the index: until Qdrant says
         # that it did (2xx) or that it did not (4xx), a create for a field
         # that had no index may have.
@@ -1372,7 +1559,14 @@ async def _create_payload_index(
                 # No answer is no refusal: kept or dropped there, not again below.
                 if made:
                     await _check_unconfirmed_index(
-                        client, base_url, headers, scoped_name, field_name, request_id
+                        client,
+                        base_url,
+                        headers,
+                        scoped_name,
+                        field_name,
+                        user_id,
+                        request_id,
+                        removing=removing,
                     )
                     made = False
                 raise
@@ -1383,10 +1577,19 @@ async def _create_payload_index(
                 # Neither made nor refused, as far as the answer says.
                 if made:
                     await _check_unconfirmed_index(
-                        client, base_url, headers, scoped_name, field_name, request_id
+                        client,
+                        base_url,
+                        headers,
+                        scoped_name,
+                        field_name,
+                        user_id,
+                        request_id,
+                        removing=removing,
                     )
                 return status, body, content_type
             if made:
+                # Applied, and so is every drop of the index sent before it.
+                _forget_removals(user_id, url)
                 indexed = await _payload_indexes(client, base_url, headers, scoped_name)
                 # A collection gone since takes its indexes with it.
                 if indexed is not None and _past_index_limit(
@@ -1401,7 +1604,7 @@ async def _create_payload_index(
             if made:
                 with anyio.CancelScope(shield=True):
                     await _drop_index(
-                        client, base_url, headers, scoped_name, field_name, request_id
+                        client, base_url, headers, scoped_name, field_name, user_id, request_id
                     )
             raise
         return status, body, content_type

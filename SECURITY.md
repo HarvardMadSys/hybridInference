@@ -180,15 +180,12 @@ instance hold (the limits are constants in
   can answer a create with an error, or not in time, and still apply it
   later, so the same follows any answer but a refusal (4xx), and a collection
   not there yet is deleted too: Qdrant applies the delete after the create.
-  Nothing is checked after an error for a name the account already keeps, and
-  a client's `timeout` on a create is not forwarded. A delete Qdrant refused,
-  or never got, is logged as `qdrant_proxy collection_not_removed`: the
-  collection stays, and can take the account past its share. One it did not
-  answer in time, or answered with a 5xx, is logged as
-  `qdrant_proxy unconfirmed_delete`: Qdrant may still apply it, and the
-  collection stays if it does not. A write waits until Qdrant has applied it,
-  whatever the client asked, or until the proxy stops waiting after 30 seconds:
-  Qdrant may still be applying a write whose slot was given back;
+  Nothing is checked after an error for a name the account already keeps (a
+  read cannot tell its collection from one the create made after a delete of
+  it), and a client's `timeout` on a create is not forwarded. A write waits
+  until Qdrant has applied it, whatever the client asked, or until the proxy
+  stops waiting after 30 seconds: Qdrant may still be applying a write whose
+  slot was given back;
 - vectors of at most 4096 dimensions, at most 4 named vectors a collection, and
   no multivectors, sparse vectors or copy of another collection (`init_from`).
   Vectors, their HNSW graph and payloads are kept on disk, whatever the
@@ -218,15 +215,39 @@ instance hold (the limits are constants in
   Qdrant reads a field as a JSON path, in which a quoted key is the bare key
   and `[01]` is `[1]`, while the proxy counts, reads back and drops an index
   by the name it was sent, so any other spelling is refused. An index create
-  is checked as a collection create is: after any answer but a refusal (4xx),
-  the proxy reads the collection's indexes back, and drops the new index
-  again when the collection is past its share, when the indexes cannot be
-  read back or when the new one is not there yet. A drop Qdrant refused, or
-  never got, is logged as
-  `qdrant_proxy payload_index_not_removed`: the index stays, and can take the
-  collection past its share. One it did not answer in time, or answered with
-  a 5xx, is logged as `qdrant_proxy unconfirmed_index_drop`: Qdrant may still
-  apply it, and the index stays if it does not.
+  for a field with no index is checked as a collection create is: after any
+  answer but a refusal (4xx), the proxy reads the collection's indexes back,
+  and drops the new index again when the collection is past its share, when
+  the indexes cannot be read back or when the new one is not there yet. A
+  create for a field that has an index already is not read back: the field
+  is counted already.
+
+A delete or drop the proxy sends to undo a create can fail. One Qdrant
+refused, or never got (no connection was made), is logged as an error,
+`qdrant_proxy collection_not_removed` or
+`qdrant_proxy payload_index_not_removed`: the collection or index stays, and
+can take the account past its share. One Qdrant answered with a 5xx, or not
+in time, is logged as a warning, `qdrant_proxy unconfirmed_delete` or
+`qdrant_proxy unconfirmed_index_drop`: Qdrant may still apply it, and what it
+was to remove stays if Qdrant never does. Until Qdrant confirms a later
+create of that name through the same gateway process (a 2xx), or a removal the
+process sends after one (a 2xx or 404), the process counts a create of the
+name as one of a new name and refuses it at a full share, and after any answer
+but a refusal or a success it removes again, unread, what that create may have
+made. For an index, a create or removal of its collection confirms it too. A
+delete the account sends does not: the proxy does not hold it until the
+account's creates are done, so Qdrant may apply it before a removal still on
+its way. An account with 100 such removals unconfirmed in one process gets 503
+for a new name there (`qdrant_proxy unconfirmed_removal_limit`) until Qdrant
+confirms one, which waiting does not bring about, nor does deleting the names:
+only a create of one of them, or of an index's collection, leads to a request
+Qdrant can confirm one by. A process keeps these removals in memory and
+forgets them when it restarts: other gateway processes, and the process itself
+once restarted, do not know of them, and take a create of such a name for one
+of a name the account keeps. If Qdrant applies it after the removal, the
+collection or index is made again, unchecked and uncounted. The shipped Docker
+image and systemd unit run one gateway process unless `WEB_CONCURRENCY` asks
+for more. Alert on the warnings as well as the errors.
 
 The proxy reads strict mode back from Qdrant. A Qdrant that does not apply every
 limit (a version from before them) creates no collection through the proxy and
