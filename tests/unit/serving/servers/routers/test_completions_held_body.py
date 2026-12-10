@@ -26,6 +26,7 @@ from starlette.requests import Request
 
 from routing.routers import FixedRouter
 from serving.adapters.base import BaseAdapter, ModelConfig
+from serving.protocols.request_limits import MAX_RESPONSE_FORMAT_CHARS
 from serving.protocols.responses_translator import responses_input_to_messages
 from serving.servers.auth import verify_api_key
 from serving.servers.deps import AppServices
@@ -155,8 +156,8 @@ async def slow_to_start(monkeypatch: pytest.MonkeyPatch):
     await writer.stop(timeout=1)
 
 
-def _pads() -> int:
-    return sum(1 for value in gc.get_objects() if type(value) is list and len(value) == PAD)
+def _pads(length: int = PAD) -> int:
+    return sum(1 for value in gc.get_objects() if type(value) is list and len(value) == length)
 
 
 def _requests_holding_a_body() -> int:
@@ -414,6 +415,99 @@ async def test_a_request_waiting_for_its_upstream_keeps_no_copy_of_its_body(
     assert response.status_code == 200, response.text
     assert requests == 0
     assert pads == 0
+
+
+#: A pad past the size ``response_format`` may take: each zero counts five characters.
+_FORMAT_PAD = MAX_RESPONSE_FORMAT_CHARS // 4
+
+
+@pytest.mark.parametrize("stream", [True, False], ids=["streamed", "not-streamed"])
+@pytest.mark.parametrize(
+    ("path", "fields", "where", "refusal"),
+    [
+        # Options a route that does not take them drops: before they were
+        # bounded, a stream held each of these pads for its whole life.
+        (PATH, {"reasoning_effort": "low"}, "reasoning_effort", "reasoning_effort: String"),
+        (PATH, {"stop": ["\n"]}, "stop.0", "stop: A stop sequence"),
+        (PATH, {"thinking": {"type": "enabled"}}, "thinking.pad", "thinking: Value"),
+        (PATH, {"tool_choice": {"type": "function"}}, "tool_choice.pad", "tool_choice: Value"),
+        (PATH, {"tool_choice": "auto"}, "tool_choice", "tool_choice: Value"),
+        (
+            PATH,
+            {"response_format": {"type": "json_schema", "json_schema": {"name": "n"}}},
+            "response_format.json_schema.pad",
+            "response_format: Value",
+        ),
+        (
+            PATH,
+            {"response_format": {"type": "json_object", "schema": {"type": "object"}}},
+            "response_format.schema.pad",
+            "response_format: Value",
+        ),
+        # The same options as a Responses request names them.
+        (
+            RESPONSES,
+            {"reasoning": {"effort": "low"}},
+            "reasoning.effort",
+            "reasoning_effort: String",
+        ),
+        (
+            RESPONSES,
+            {"tool_choice": {"type": "allowed_tools"}},
+            "tool_choice.pad",
+            "tool_choice: Value",
+        ),
+        (
+            RESPONSES,
+            {"text": {"format": {"type": "json_schema", "name": "n", "schema": {}}}},
+            "text.format.schema.pad",
+            "response_format: Value",
+        ),
+    ],
+)
+async def test_an_option_past_its_bound_is_refused_before_it_is_served(
+    slow_to_start, path: str, fields: dict[str, Any], where: str, refusal: str, stream: bool
+) -> None:
+    """Refused with 400 before anything is dispatched, and nothing of the body is kept."""
+    app, adapter = slow_to_start
+    body = {"model": "held", "stream": stream, "store": False, **json.loads(json.dumps(fields))}
+    if "messages" not in body and path == PATH:
+        body["messages"] = [dict(HI[0])]
+    if path == RESPONSES:
+        body["input"] = "hi"
+    *steps, name = where.split(".")
+    node: Any = body
+    for step in steps:
+        node = node[int(step)] if isinstance(node, list) else node[step]
+    length = _FORMAT_PAD if "schema" in where else PAD
+    if isinstance(node, list):
+        node[int(name)] = "x" * length
+    elif name == "pad":
+        node[name] = [0] * length
+    else:
+        node[name] = "x" * length
+    content = json.dumps(body).encode()
+    body.clear()
+    node = None
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        posted = asyncio.create_task(
+            client.post(path, content=content, headers={"content-type": "application/json"})
+        )
+        deadline = time.monotonic() + 10
+        while not adapter.waiting and not posted.done():
+            assert time.monotonic() < deadline, "the request was neither refused nor served"
+            await asyncio.sleep(0.01)
+        dispatched = adapter.waiting
+        adapter.release.set()
+        response = await posted
+    gc.collect()
+
+    assert dispatched == 0
+    assert response.status_code == 400, response.text[:300]
+    assert refusal in response.json()["error"]["message"]
+    assert _pads(length) == 0
+    assert _requests_holding_a_body() == 0
 
 
 # --- a Responses turn's system text ------------------------------------------

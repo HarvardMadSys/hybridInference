@@ -1,10 +1,20 @@
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 from pydantic import ValidationError
 
+from serving.protocols.request_limits import (
+    MAX_EFFORT_CHARS,
+    MAX_OPTION_CHARS,
+    MAX_RESPONSE_FORMAT_CHARS,
+    MAX_STOP_CHARS,
+    json_chars_over,
+)
 from serving.schemas import ChatCompletionRequest, ChatCompletionResponse, ModelList
 from serving.schemas_admin import UpdateUserRequest
+from serving.utils.errors import summarize_validation_error
 
 
 @pytest.mark.unit
@@ -155,6 +165,105 @@ def test_chat_completion_request_invalid_ranges():
         ChatCompletionRequest.model_validate(
             {"model": "m", "messages": [{"role": "user", "content": "u"}], "top_p": 2}
         )
+
+
+def _padded(shape: dict[str, Any], limit: int) -> tuple[dict[str, Any], dict[str, Any]]:
+    """*shape* with a ``pad`` text that makes it take *limit* characters as JSON, and one more."""
+    low, high = 0, limit
+    while low < high:
+        middle = (low + high + 1) // 2
+        if json_chars_over({**shape, "pad": "a" * middle}, limit):
+            high = middle - 1
+        else:
+            low = middle
+    return {**shape, "pad": "a" * low}, {**shape, "pad": "a" * (low + 1)}
+
+
+def _refusal(body: dict[str, Any]) -> str | None:
+    try:
+        ChatCompletionRequest.model_validate(body)
+    except ValidationError as exc:
+        return summarize_validation_error(exc, body)
+    return None
+
+
+_HI = [{"role": "user", "content": "u"}]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("field", "shape", "limit"),
+    [
+        ("thinking", {"type": "enabled", "budget_tokens": 1024}, MAX_OPTION_CHARS),
+        ("tool_choice", {"type": "function", "function": {"name": "f"}}, MAX_OPTION_CHARS),
+        (
+            "response_format",
+            {"type": "json_schema", "json_schema": {"name": "n", "schema": {"type": "object"}}},
+            MAX_RESPONSE_FORMAT_CHARS,
+        ),
+    ],
+)
+def test_an_option_is_taken_up_to_its_size_and_refused_past_it(field, shape, limit):
+    """A route that does not take an option drops it, and the request holds it while served."""
+    at_limit, over = _padded(shape, limit)
+
+    assert _refusal({"model": "m", "messages": _HI, field: at_limit}) is None
+    assert _refusal({"model": "m", "messages": _HI, field: over}) == (
+        f"{field}: Value should take at most {limit} characters as JSON"
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("fields", "refusal"),
+    [
+        (
+            {"reasoning_effort": "x" * (MAX_EFFORT_CHARS + 1)},
+            f"reasoning_effort: String should have at most {MAX_EFFORT_CHARS} characters",
+        ),
+        (
+            {"stop": "x" * (MAX_STOP_CHARS + 1)},
+            f"stop: A stop sequence should have at most {MAX_STOP_CHARS} characters",
+        ),
+        (
+            {"stop": ["\n", "x" * (MAX_STOP_CHARS + 1)]},
+            f"stop: A stop sequence should have at most {MAX_STOP_CHARS} characters",
+        ),
+        (
+            {"tool_choice": "x" * MAX_OPTION_CHARS},
+            f"tool_choice: Value should take at most {MAX_OPTION_CHARS} characters as JSON",
+        ),
+        (
+            {"thinking": "x" * MAX_OPTION_CHARS},
+            f"thinking: Value should take at most {MAX_OPTION_CHARS} characters as JSON",
+        ),
+        (
+            {"thinking": {"type": "enabled", "pad": [0] * MAX_OPTION_CHARS}},
+            f"thinking: Value should take at most {MAX_OPTION_CHARS} characters as JSON",
+        ),
+    ],
+)
+def test_an_option_past_its_bound_is_refused_naming_it(fields, refusal):
+    assert _refusal({"model": "m", "messages": _HI, **fields}) == refusal
+
+
+@pytest.mark.unit
+def test_options_at_their_bounds_are_taken_as_sent():
+    request = ChatCompletionRequest.model_validate(
+        {
+            "model": "m",
+            "messages": _HI,
+            "reasoning_effort": "x" * MAX_EFFORT_CHARS,
+            "stop": ["\n", "x" * MAX_STOP_CHARS],
+            "tool_choice": "required",
+            "thinking": {"type": "disabled", "clear_thinking": False},
+        }
+    )
+
+    assert request.reasoning_effort == "x" * MAX_EFFORT_CHARS
+    assert request.stop == ["\n", "x" * MAX_STOP_CHARS]
+    assert request.tool_choice == "required"
+    assert request.thinking == {"type": "disabled", "clear_thinking": False}
 
 
 @pytest.mark.unit

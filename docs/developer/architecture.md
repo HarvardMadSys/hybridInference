@@ -180,6 +180,17 @@ an OpenAI-style upstream also holds the translated chat request, which joins a
 system prompt, or a message, sent as several text blocks into a new string: a
 second copy of that text while the request is served.
 
+The validated chat request also holds options that a route may drop: `thinking`
+and `reasoning_effort` reach only a route that declares them, and `tool_choice`
+only one that takes tools. So they are bounded in size, as are `response_format`
+and each stop sequence, and a request past a bound is refused with `400` before
+it is served: `reasoning_effort` holds at most 32 characters, a stop sequence at
+most 1,024, `thinking` and `tool_choice` at most 64 Ki characters of JSON each,
+and `response_format` at most 1 Mi
+(`apps/backend/serving/protocols/request_limits.py`). A Responses request's
+`reasoning.effort`, `tool_choice` and `text.format` become these options, and
+are bounded alike.
+
 The quota check reads the counter tables (`user_daily_cost`,
 `api_key_daily_cost`). The spend ledger (`apps/backend/serving/spend_ledger.py`)
 adds what they do not show yet:

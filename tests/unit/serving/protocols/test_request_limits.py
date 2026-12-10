@@ -16,9 +16,11 @@ from serving.protocols.request_limits import (
     MAX_MESSAGES,
     MAX_PARTS_PER_MESSAGE,
     MAX_PARTS_PER_REQUEST,
+    MAX_RESPONSE_FORMAT_CHARS,
     MAX_STOP_SEQUENCES,
     MAX_TOOLS,
     chat_limit_problem,
+    json_chars_over,
     messages_limit_problem,
     responses_limit_problem,
 )
@@ -467,3 +469,70 @@ def test_a_body_too_small_to_reach_the_bound_is_never_refused(byte):
 
     assert _values_problem(byte * containers) is None
     assert _values_problem(byte * (containers + 1)) is not None
+
+
+# --- the size of a request's options -----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "",
+        "text",
+        0,
+        12.5,
+        True,
+        None,
+        [],
+        {},
+        ["a", 1, None, [], {}],
+        {"type": "enabled", "budget_tokens": 1024},
+        {"type": "function", "function": {"name": "get_weather"}},
+        {"a": {"b": {"c": ["d", {"e": False}]}}},
+    ],
+)
+def test_an_option_is_counted_as_about_its_compact_json(value):
+    compact = len(json.dumps(value, separators=(",", ":")))
+    counted = next(limit for limit in range(10_000) if not json_chars_over(value, limit))
+
+    # A separator after each value, and four characters for any number.
+    assert compact <= counted <= 2 * compact + 3
+
+
+def test_a_value_just_over_its_limit_is_over():
+    value = {"type": "enabled", "note": "a" * 100}
+    fits = next(limit for limit in range(10_000) if not json_chars_over(value, limit))
+
+    assert json_chars_over(value, fits - 1)
+    assert json_chars_over({**value, "note": "a" * 101}, fits)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param(lambda: [0] * 3_000_000, id="a long list"),
+        pytest.param(lambda: {str(index): 0 for index in range(500_000)}, id="many keys"),
+        pytest.param(lambda: ["a"] * 3_000_000, id="many strings"),
+        pytest.param(lambda: [[[[0] * 3_000_000]]], id="a long list nested"),
+    ],
+)
+def test_a_large_option_is_refused_at_a_cost_its_limit_bounds(value):
+    large = value()
+
+    started = time.process_time()
+    over = json_chars_over(large, MAX_RESPONSE_FORMAT_CHARS)
+    elapsed = time.process_time() - started
+
+    assert over
+    assert elapsed < 0.05
+
+
+def test_an_option_nested_deeper_than_the_decoder_goes_is_counted_without_recursion():
+    deep: list = []
+    node = deep
+    for _ in range(200_000):
+        node.append([])
+        node = node[0]
+
+    assert not json_chars_over(deep, MAX_RESPONSE_FORMAT_CHARS)
+    assert json_chars_over(deep, 100_000)

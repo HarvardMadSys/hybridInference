@@ -440,14 +440,23 @@ async def test_an_undeclared_level_is_refused_before_the_upstream(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("surface", SURFACES)
-async def test_a_long_undeclared_level_is_refused_by_its_start(gateway, surface):
+@pytest.mark.parametrize(
+    ("surface", "refusal"),
+    [
+        # A chat request's level is a short token (serving.protocols.request_limits),
+        # and so is a Responses request's, which becomes one.
+        ("chat", "reasoning_effort: String should have at most 32 characters"),
+        ("responses", "reasoning_effort: String should have at most 32 characters"),
+        ("messages", "supported: low, high, max"),
+    ],
+)
+async def test_a_long_undeclared_level_is_refused_by_its_start(gateway, surface, refusal):
     path, body = _request(surface, "mapped", " " * 16_000, stream=False)
 
     response = await gateway.post(path, body)
 
     assert response.status_code == 400, response.text[:500]
-    assert "supported: low, high, max" in response.text
+    assert refusal in response.text
     assert len(response.text) < 1_000
     assert gateway.primary.bodies == []
 

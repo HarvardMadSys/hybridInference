@@ -33,6 +33,22 @@ error shape.
 Those counts are taken on the decoded body, and the JSON decoder builds every
 value a body holds first, so the body's values are bounded before it is
 decoded as well (:data:`MAX_BODY_VALUES`, :func:`body_values_problem`).
+
+The options of a Chat Completions request are bounded in size, where the
+request schema validates them (:class:`serving.schemas.ChatCompletionRequest`).
+They steer the request rather than carry its conversation. A request holds them
+for as long as it is served, for minutes if it streams, and a route that does
+not take one drops it: ``thinking`` and ``reasoning_effort`` travel only to a
+route that declares them, ``tool_choice`` only to one that takes tools.
+Unbounded, an option a route drops would hold a stream's memory for nothing.
+
+* :data:`MAX_EFFORT_CHARS`: a reasoning level is a short token.
+* :data:`MAX_STOP_CHARS`: a stop sequence is a delimiter, a few characters.
+* :data:`MAX_OPTION_CHARS`: ``thinking`` and ``tool_choice`` are a mode or a
+  small object; a choice of allowed tools names hundreds of tools in this.
+* :data:`MAX_RESPONSE_FORMAT_CHARS`: ``response_format`` carries a JSON schema,
+  which a route forwards or describes to the model; this holds thousands of
+  properties.
 """
 
 from __future__ import annotations
@@ -41,15 +57,20 @@ from typing import Any
 
 __all__ = [
     "MAX_BODY_VALUES",
+    "MAX_EFFORT_CHARS",
     "MAX_MESSAGES",
+    "MAX_OPTION_CHARS",
     "MAX_PARTS_PER_MESSAGE",
     "MAX_PARTS_PER_REQUEST",
+    "MAX_RESPONSE_FORMAT_CHARS",
+    "MAX_STOP_CHARS",
     "MAX_STOP_SEQUENCES",
     "MAX_TOOLS",
     "VALUES_ADVICE",
     "body_values_problem",
     "chat_limit_problem",
     "holds_too_many_values",
+    "json_chars_over",
     "messages_limit_problem",
     "responses_limit_problem",
 ]
@@ -59,6 +80,20 @@ MAX_PARTS_PER_MESSAGE = 10_000
 MAX_PARTS_PER_REQUEST = 100_000
 MAX_TOOLS = 2_000
 MAX_STOP_SEQUENCES = 64
+
+#: Longest ``reasoning_effort``: as long as the longest level a route's
+#: ``reasoning_effort_map`` may hold (``serving.adapters.reasoning_effort``).
+MAX_EFFORT_CHARS = 32
+
+#: Longest stop sequence.
+MAX_STOP_CHARS = 1_024
+
+#: Characters of JSON that ``thinking`` may take, and ``tool_choice``, as
+#: :func:`json_chars_over` counts them.
+MAX_OPTION_CHARS = 65_536
+
+#: Characters of JSON that ``response_format`` may take, its schema included.
+MAX_RESPONSE_FORMAT_CHARS = 1_048_576
 
 #: How many JSON values a request body may hold, as :func:`body_values_problem`
 #: weighs and counts them on its raw bytes.
@@ -140,6 +175,45 @@ def holds_too_many_values(raw: bytes) -> bool:
         + (_CONTAINER_WEIGHT - 1) * counted.count(b":")
     )
     return count > MAX_BODY_VALUES
+
+
+def json_chars_over(value: Any, limit: int) -> bool:
+    """Whether the decoded JSON *value* takes more than *limit* characters as JSON.
+
+    Counted as compact JSON is written, a string by its decoded characters: a
+    string's characters and its quotes, a key's with its quotes and colon, two
+    brackets for a list or an object, a separator after each value, and four
+    characters for a number, ``true``, ``false`` or ``null``. The walk keeps
+    its own stack, weighs a list by its length before it takes its items, and
+    stops once the count passes *limit*: its cost is bounded by *limit*, never
+    by the size or the depth of *value*.
+    """
+    left = limit
+    stack = [value]
+    while stack:
+        node = stack.pop()
+        # What each value takes, its separator included.
+        if isinstance(node, str):
+            left -= len(node) + 3
+        elif isinstance(node, dict):
+            left -= 3
+            for key in node:
+                left -= len(key) + 3 if isinstance(key, str) else 7
+                if left < 0:
+                    return True
+            stack.extend(node.values())
+        elif isinstance(node, list | tuple):
+            left -= 3
+            # Each item takes three characters at least, so a list longer
+            # than what is left is over before its items are put on the stack.
+            if 3 * len(node) > left:
+                return True
+            stack.extend(node)
+        else:
+            left -= 5
+        if left < 0:
+            return True
+    return False
 
 
 def chat_limit_problem(body: Any) -> str | None:

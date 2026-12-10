@@ -2,12 +2,17 @@
 
 The app is ``create_app()`` on the PostgreSQL test database, called with a free
 account's key; only the upstream is faked, and it holds each stream before its
-first chunk, as an upstream slow to start does, until the test lets it go.
-Each body carries a pad of 16 Mi ASCII characters and one astral character, so
-the decoded pad takes four bytes a character: 64 MiB that each held stream
-would keep if it kept the pad. A pad the route forwards is held once a
-stream, and no more: a Responses turn's system-level text, which the chat
-request joins into one new string, stored or not.
+first chunk, as an upstream slow to start does, until the test lets it go. The
+route declares no option beyond ``temperature`` and ``max_tokens``, as a route
+does by default, so it would drop ``thinking`` and ``reasoning_effort``, and it
+takes no tools, so it would drop ``tool_choice``. Each body carries a pad of 16
+Mi ASCII characters and one astral character, so the decoded pad takes four
+bytes a character: 64 MiB that each held stream would keep if it kept the pad.
+A pad that takes an option the chat request validates past the option's bound
+is refused before anything is served (``serving.protocols.request_limits``);
+one within the bound is served, and held. A pad the route forwards is held
+once a stream, and no more: a Responses turn's system-level text, which the
+chat request joins into one new string, stored or not.
 
 The test reads the process's resident memory before three streams start and
 while they are held, each time after collecting garbage and handing free heap
@@ -53,22 +58,38 @@ CHAT = "/v1/chat/completions"
 RESPONSES = "/v1/responses"
 MESSAGES = "/v1/messages"
 
-#: Where the pad goes, and the most three held streams may add, in MiB.
+#: A pad within the bound of an option it is put in (MAX_OPTION_CHARS).
+_SMALL_PAD = b'"' + b"a" * 60_000 + "\U0001f600".encode() + b'"'
+
+#: Where the pad goes, the status its requests get, and the most three of them
+#: may add while held, in MiB.
 CASES = [
     # A content field chat neither reads nor forwards.
-    (CHAT, "system", PAD_MIB),
+    (CHAT, "system", _PAD, 200, PAD_MIB),
     # Under a field chat reads, which ignores the rest of it.
-    (CHAT, "messages.0.pad", PAD_MIB),
+    (CHAT, "messages.0.pad", _PAD, 200, PAD_MIB),
+    # Options chat reads and this route drops: refused past their bounds ...
+    (CHAT, "reasoning_effort", _PAD, 400, PAD_MIB),
+    (CHAT, "thinking.pad", _PAD, 400, PAD_MIB),
+    (CHAT, "tool_choice.pad", _PAD, 400, PAD_MIB),
+    (CHAT, "response_format.json_schema.pad", _PAD, 400, PAD_MIB),
+    (CHAT, "stop.0", _PAD, 400, PAD_MIB),
+    # ... and held within them.
+    (CHAT, "thinking.pad", _SMALL_PAD, 200, PAD_MIB),
+    (CHAT, "tool_choice.pad", _SMALL_PAD, 200, PAD_MIB),
     # Under fields a Responses stream echoes: it echoes what the API defines.
-    (RESPONSES, "reasoning.pad", PAD_MIB),
-    (RESPONSES, "tools.0.pad", PAD_MIB),
+    (RESPONSES, "reasoning.pad", _PAD, 200, PAD_MIB),
+    (RESPONSES, "tools.0.pad", _PAD, 200, PAD_MIB),
+    # The level it asks for, which becomes the chat request's reasoning_effort.
+    (RESPONSES, "reasoning.effort", _PAD, 400, PAD_MIB),
     # Messages dispatches the body as it was decoded, so each stream holds its
     # pad once, and the snapshot its log row reads shares the text: a second
     # copy of the text would make six pads. (Not measured here: on a route
     # that translates the request for an OpenAI-style upstream, the
     # translation joins a system prompt of several text blocks, or a
     # message's text blocks, into a new string, a second copy of that text.)
-    (MESSAGES, "pad", STREAMS * PAD_MIB * 3 / 2),
+    (MESSAGES, "pad", _PAD, 200, STREAMS * PAD_MIB * 3 / 2),
+    (MESSAGES, "metadata.pad", _PAD, 200, STREAMS * PAD_MIB * 3 / 2),
 ]
 
 #: Responses turns whose system-level text the chat request joins into one new
@@ -180,24 +201,39 @@ def _body(route: str, where: str | None, pad: bytes = _PAD) -> bytes:
             "max_tokens": 16,
             "messages": [{"role": "user", "content": "hi"}],
         }
+    if route == CHAT:
+        body["thinking"] = {"type": "enabled"}
+        body["tool_choice"] = {"type": "function", "function": {"name": "f"}}
+        body["response_format"] = {"type": "json_schema", "json_schema": {"name": "n"}}
+        body["stop"] = ["\n\n"]
+    if route == MESSAGES:
+        body["metadata"] = {"user_id": "u"}
     if where is not None:
         *path, name = where.split(".")
         node: Any = body
         for step in path:
             node = node[int(step)] if isinstance(node, list) else node[step]
-        node[name] = _PLACEHOLDER
+        node[int(name) if isinstance(node, list) else name] = _PLACEHOLDER
     raw = json.dumps(body, separators=(",", ":")).encode()
     return raw.replace(json.dumps(_PLACEHOLDER).encode(), pad)
 
 
 async def _added_while_held(
-    app: Any, client: AsyncClient, upstream: _HeldStream, route: str, body: bytes, key: str
+    app: Any,
+    client: AsyncClient,
+    upstream: _HeldStream,
+    route: str,
+    body: bytes,
+    key: str,
+    status: int = 200,
 ) -> tuple[float, list[str]]:
     """Hold three streams of *body*, and return the MiB they add to the process's memory.
 
-    Returned with the streams' text. Once the streams end, it waits for their
-    log rows to be written, so that the next measurement does not start with
-    this one's requests still alive.
+    Returned with the streams' text. Each request must be answered *status*:
+    one refused is not held, and the memory it adds is what is left of it
+    once it is answered. Once the streams end, it waits for their log rows to
+    be written, so that the next measurement does not start with this one's
+    requests still alive.
     """
     upstream.release, upstream.streaming = asyncio.Event(), 0
     headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
@@ -209,9 +245,11 @@ async def _added_while_held(
     added = _live_mib() - before
     upstream.release.set()
     responses = await asyncio.gather(*posts)
-    assert [response.status_code for response in responses] == [200] * STREAMS, [
+    assert [response.status_code for response in responses] == [status] * STREAMS, [
         response.text[:300] for response in responses
     ]
+    if status != 200:
+        assert upstream.streaming == 0
     rows = app.state.services.completions_logger
     await _until(lambda: rows.pending()["finished"])
     return added, [response.text for response in responses]
@@ -262,10 +300,12 @@ async def test_held_streams_keep_no_pad_they_do_not_forward(
         # that what its first request sets up is not counted.
         for route in (CHAT, RESPONSES, MESSAGES):
             await _added_while_held(auth_app, client, upstream, route, _body(route, None), free_key)
-        for route, where, most in CASES:
-            body = _body(route, where)
-            mib, _ = await _added_while_held(auth_app, client, upstream, route, body, free_key)
-            added[f"{route} {where}"] = (round(mib), most)
+        for route, where, pad, status, most in CASES:
+            body = _body(route, where, pad)
+            mib, _ = await _added_while_held(
+                auth_app, client, upstream, route, body, free_key, status
+            )
+            added[f"{route} {where} {len(pad)} {status}"] = (round(mib), most)
         # Turns are stored as a deployment that keeps full content stores them.
         monkeypatch.setattr(auth_app.state.services.responses_store, "persist_enabled", True)
         for case, fields in JOINED.items():
