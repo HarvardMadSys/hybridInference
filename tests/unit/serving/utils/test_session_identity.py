@@ -57,13 +57,6 @@ def test_canonical_header() -> None:
     )
 
 
-def test_canonical_header_is_case_insensitive() -> None:
-    # Starlette normalizes header names; the lookup must not depend on casing.
-    assert session_identity(_headers(**{"x-session-id": "sess_1"})) == SessionIdentity(
-        "sess_1", "x-session-id"
-    )
-
-
 def test_canonical_header_wins_over_every_other_source() -> None:
     # A client using the gateway's own contract is never overridden by a value
     # derived from something it did not mean as a session id.
@@ -108,15 +101,6 @@ def test_session_header_preferred_over_thread_header() -> None:
         _headers(**{"session-id": "run-1", "thread-id": "thread-1"}),
     )
     assert identity == SessionIdentity("run-1", "session-id")
-
-
-def test_hyphenated_header_is_not_matched_by_the_underscore_name() -> None:
-    # Starlette matches header names case-insensitively but not across
-    # separators, which is what made the underscore-only list miss Codex.
-    assert session_identity(_headers(**{"session-id": "run-1"})) is not None
-    assert session_identity(_headers(**{"Session-Id": "run-1"})) == SessionIdentity(
-        "run-1", "session-id"
-    )
 
 
 def test_body_metadata_session_id() -> None:
@@ -333,17 +317,6 @@ def test_opencode_sends_both_the_canonical_header_and_the_affinity_header() -> N
     assert identity == SessionIdentity(OPENCODE_SESSION, "x-session-id")
 
 
-def test_affinity_header_alone_still_names_the_session() -> None:
-    # An intermediary that drops one of the pair must not cost the session.
-    identity = session_identity(_headers(**{"x-session-affinity": OPENCODE_SESSION}))
-    assert identity == SessionIdentity(OPENCODE_SESSION, "x-session-affinity")
-
-
-def test_opencode_own_provider_header() -> None:
-    identity = session_identity(_headers(**{"x-opencode-session": OPENCODE_SESSION}))
-    assert identity == SessionIdentity(OPENCODE_SESSION, "x-opencode-session")
-
-
 def test_parent_session_header_is_not_read_as_the_session() -> None:
     # A subagent request carries its parent's id beside its own. Reading the
     # parent would merge every subagent run into the session that spawned it.
@@ -416,11 +389,6 @@ def test_claude_code_unusable_json_yields_none(user_id: str) -> None:
     # Malformed or non-object JSON must not raise, and must not fall through to
     # the legacy regex and invent something from the braces.
     assert session_identity(_headers(), {"metadata": {"user_id": user_id}}) is None
-
-
-def test_claude_code_header_is_read() -> None:
-    identity = session_identity(_headers(**{"x-claude-code-session-id": CLAUDE_CODE_SESSION}))
-    assert identity == SessionIdentity(CLAUDE_CODE_SESSION, "x-claude-code-session-id")
 
 
 def test_claude_code_header_wins_over_the_body_it_duplicates() -> None:

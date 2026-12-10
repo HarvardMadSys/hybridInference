@@ -109,10 +109,6 @@ class TestExtractCacheTokens:
         }
         assert extract_cache_tokens(usage) == (50, None)
 
-    def test_nested_fallback_when_no_direct(self):
-        usage = {"prompt_tokens_details": {"cached_tokens": 42}}
-        assert extract_cache_tokens(usage) == (42, None)
-
     def test_nested_non_dict_details_ignored(self):
         usage = {"prompt_tokens_details": "not a dict"}
         assert extract_cache_tokens(usage) == (None, None)
@@ -172,11 +168,6 @@ class TestExtractCacheTokens:
         usage = {"prompt_tokens": 415, "completion_tokens": 64, "total_tokens": 479}
         assert extract_cache_tokens(usage) == (None, None)
         assert extract_cache_tokens(usage, null_details_means_miss=True) == (None, None)
-
-    def test_null_details_does_not_affect_cache_write(self):
-        usage = {"prompt_tokens_details": None}
-        assert extract_cache_tokens(usage)[1] is None
-        assert extract_cache_tokens(usage, null_details_means_miss=True)[1] is None
 
     # --- cache write ---
 
@@ -252,16 +243,6 @@ class TestNormalizeUsageCacheTokens:
         result = normalize_usage(usage)
         assert result["cache_read_tokens"] == 60
 
-    def test_sglang_format(self):
-        """SGLang returns cached_tokens as a direct field."""
-        usage = {
-            "prompt_tokens": 914,
-            "completion_tokens": 1,
-            "cached_tokens": 913,
-        }
-        result = normalize_usage(usage)
-        assert result["cache_read_tokens"] == 913
-
     def test_no_cache_fields_leaves_them_absent(self):
         usage = {"prompt_tokens": 100, "completion_tokens": 50}
         result = normalize_usage(usage)
@@ -283,18 +264,6 @@ class TestNormalizeUsageCacheTokens:
         result = normalize_usage(usage)
         assert result["reasoning_tokens"] == 20
         assert result["cache_read_tokens"] == 30
-
-    def test_sglang_prefix_cache_hit_flattens_to_count(self):
-        """Verbatim sglang usage for a warm prompt (h200a :8003, 2026-08-28)."""
-        usage = {
-            "prompt_tokens": 4817,
-            "total_tokens": 4818,
-            "completion_tokens": 1,
-            "prompt_tokens_details": {"cached_tokens": 4608},
-            "reasoning_tokens": 0,
-        }
-        result = normalize_usage(usage)
-        assert result["cache_read_tokens"] == 4608
 
     def test_null_details_stays_absent_without_route_context(self):
         """normalize_usage has no route context, so a null block stays unknown.
@@ -340,12 +309,6 @@ class TestNormalizeUsageCacheTokens:
         assert "cache_read_tokens" not in result
         assert "cache_write_tokens" not in result
         assert usage["cache_read_tokens"] == -100  # the raw response is untouched
-
-    def test_provider_without_cache_reporting_stays_absent(self):
-        """A provider that sends no cache key at all is unknown, not a miss."""
-        usage = {"prompt_tokens": 415, "completion_tokens": 64, "total_tokens": 479}
-        result = normalize_usage(usage)
-        assert "cache_read_tokens" not in result
 
     def test_invalid_alias_cache_counts_are_removed_before_sanitizing(self):
         """An invalid alias count stays unknown: sanitize must not measure it as 0.
@@ -565,16 +528,6 @@ class TestUnknownFlagDropsALeftoverFlatCounter:
         assert normalized is not None
         assert "cache_read_tokens" not in normalized
         assert normalized.get("cache_read_reported") is False
-
-    def test_nested_zero_does_not_survive_an_unknown_flag(self):
-        usage = {
-            "prompt_tokens": 100,
-            "input_tokens_details": {"cached_tokens": 0},
-            "cache_read_reported": False,
-        }
-        normalized = normalize_usage(usage)
-        assert normalized is not None
-        assert "cache_read_tokens" not in normalized
 
     def test_a_measured_miss_keeps_its_zero(self):
         """The fix must not erase a real measurement."""

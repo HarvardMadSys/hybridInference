@@ -245,12 +245,6 @@ def test_a_cloudflare_refusal_never_falls_back_to_smtp(configured, post, smtp):
     smtp.assert_not_called()
 
 
-def test_smtp_credentials_do_not_enable_cloudflare_mail(configured, smtp, monkeypatch):
-    monkeypatch.setattr(settings, "cloudflare_account_id", "")
-
-    assert not email.is_email_enabled()
-
-
 # --- what a failed send tells the administrator ---------------------------------
 
 

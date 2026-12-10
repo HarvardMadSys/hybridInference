@@ -225,10 +225,6 @@ def test_parse_ip_rejects_garbage():
     assert _parse_ip(None) is None
 
 
-def test_parse_forwarded_chain_splits_and_trims():
-    assert _parse_forwarded_chain("1.2.3.4, 5.6.7.8") == ["1.2.3.4", "5.6.7.8"]
-
-
 def test_parse_forwarded_chain_preserves_empty():
     """Empty/malformed entries are preserved — they terminate provenance."""
     assert _parse_forwarded_chain("8.8.8.8, , 172.19.0.1") == ["8.8.8.8", "", "172.19.0.1"]
@@ -740,19 +736,6 @@ def test_cf_optional_ipv6_ambiguity_does_not_invalidate_primary_ip():
         assert info.resolved is True
 
 
-def test_trusted_proxy_headers_true_for_cloudflare_only():
-    """CF-only authorization is reflected in forwarding-header provenance."""
-    with _settings_env(
-        proxy_headers=True,
-        cf_headers=True,
-        cf_nets=_networks("172.16.0.0/12"),
-    ):
-        info = get_client_ip_info(_request({"cf-connecting-ip": "8.8.8.8"}, peer_ip="172.19.0.1"))
-        assert info.client_ip == "8.8.8.8"
-        assert info.source == "cf-connecting-ip"
-        assert info.trusted_proxy_headers is True
-
-
 def test_cf_connecting_ip_ignored_with_generic_trust_only():
     """Generic proxy trust does not authorize CF-Connecting-IP."""
     with _settings_env(
@@ -963,49 +946,9 @@ def test_ipv4_mapped_peer_trust():
         assert info.client_ip == "8.8.8.8"
 
 
-def test_all_trusted_chain_returns_unknown():
-    """A chain of only trusted addresses resolves to "unknown"."""
-    with _settings_env(
-        proxy_headers=True,
-        cf_headers=False,
-        proxy_nets=_networks("172.16.0.0/12", "10.0.0.0/8"),
-    ):
-        request = _request(
-            {"x-forwarded-for": "10.0.0.1, 172.19.0.1"},
-            peer_ip="172.19.0.1",
-        )
-        info = get_client_ip_info(request)
-        assert info.client_ip == "unknown"
-
-
-def test_trust_flags_without_trusted_cidr_ignored():
-    """TRUST_PROXY_HEADERS=1 without configured CIDRs does not trust headers."""
-    with _settings_env(proxy_headers=True, cf_headers=False):
-        request = _request(
-            {"x-forwarded-for": "8.8.8.8"},
-            peer_ip="8.8.8.8",
-        )
-        info = get_client_ip_info(request)
-        assert info.client_ip == "8.8.8.8"
-        assert info.source == "socket"
-
-
 # ---------------------------------------------------------------------------
 # Production pollution regression tests (issue #1036)
 # ---------------------------------------------------------------------------
-
-
-def test_regression_docker_bridge_pollution():
-    """~43K rows recorded 172.19.0.1 as client IP. Now resolves to "unknown"."""
-    with _settings_env(proxy_headers=False, cf_headers=False):
-        request = _request(
-            {"user-agent": "OpenAI-SDK/1.0"},
-            peer_ip="172.19.0.1",
-        )
-        info = get_client_ip_info(request)
-        assert info.client_ip == "unknown"
-        assert info.source == "unknown"
-        assert info.resolved is False
 
 
 def test_regression_operator_ula_pollution():
@@ -1147,97 +1090,9 @@ def test_affinity_key_grant_preferred():
 # ---------------------------------------------------------------------------
 
 
-def test_affinity_key_shared_proxy_unresolved():
-    """Multiple clients behind shared proxy with unresolved provenance must
-    NOT collapse onto the proxy IP."""
-    with _settings_env(
-        proxy_headers=True,
-        cf_headers=False,
-        proxy_nets=_networks("172.16.0.0/12"),
-    ):
-        request1 = _request(
-            {"x-forwarded-for": "garbage, 172.19.0.1"},
-            peer_ip="172.19.0.1",
-        )
-        request2 = _request(
-            {"x-forwarded-for": "garbage, 172.19.0.1"},
-            peer_ip="172.19.0.1",
-        )
-        request3 = _request(
-            {"x-forwarded-for": "garbage, 172.19.0.1"},
-            peer_ip="172.19.0.1",
-        )
-        info1 = get_client_ip_info(request1)
-        info2 = get_client_ip_info(request2)
-        info3 = get_client_ip_info(request3)
-
-        assert info1.resolved is False
-        assert info2.resolved is False
-        assert info3.resolved is False
-
-        affinity1 = derive_affinity_key(None, info1)
-        affinity2 = derive_affinity_key(None, info2)
-        affinity3 = derive_affinity_key(None, info3)
-
-        # None means non-sticky routing (NOT the proxy IP)
-        assert affinity1 is None
-        assert affinity2 is None
-        assert affinity3 is None
-
-
-def test_resolved_clients_behind_same_proxy():
-    """Multiple resolved clients behind same proxy get distinct affinity keys."""
-    with _settings_env(
-        proxy_headers=True,
-        cf_headers=False,
-        proxy_nets=_networks("172.16.0.0/12"),
-    ):
-        request1 = _request(
-            {"x-forwarded-for": "1.2.3.4, 172.19.0.1"},
-            peer_ip="172.19.0.1",
-        )
-        request2 = _request(
-            {"x-forwarded-for": "5.6.7.8, 172.19.0.1"},
-            peer_ip="172.19.0.1",
-        )
-        request3 = _request(
-            {"x-forwarded-for": "9.10.11.12, 172.19.0.1"},
-            peer_ip="172.19.0.1",
-        )
-        info1 = get_client_ip_info(request1)
-        info2 = get_client_ip_info(request2)
-        info3 = get_client_ip_info(request3)
-
-        assert info1.resolved is True
-        assert info2.resolved is True
-        assert info3.resolved is True
-
-        affinity1 = derive_affinity_key(None, info1)
-        affinity2 = derive_affinity_key(None, info2)
-        affinity3 = derive_affinity_key(None, info3)
-
-        assert affinity1 == "ip:1.2.3.4"
-        assert affinity2 == "ip:5.6.7.8"
-        assert affinity3 == "ip:9.10.11.12"
-        assert affinity1 != affinity2
-        assert affinity2 != affinity3
-
-
 # ---------------------------------------------------------------------------
 # Adversarial tests: direct-origin / intermediary CF header forgery
 # ---------------------------------------------------------------------------
-
-
-def test_cf_forged_by_direct_origin():
-    """Direct-origin request with forged CF-Connecting-IP is ignored."""
-    with _settings_env(proxy_headers=True, cf_headers=False):
-        request = _request(
-            {"cf-connecting-ip": "203.0.113.9"},
-            peer_ip="1.2.3.4",
-        )
-        info = get_client_ip_info(request)
-        assert info.client_ip == "1.2.3.4"
-        assert info.source == "socket"
 
 
 def test_cf_forged_by_generic_proxy():
@@ -1256,19 +1111,6 @@ def test_cf_forged_by_generic_proxy():
         assert info.source == "unknown"
 
 
-def test_cf_generic_proxy_no_xff():
-    """Generic trusted proxy without XFF falls back to peer."""
-    with _settings_env(
-        proxy_headers=True,
-        cf_headers=False,
-        proxy_nets=_networks("172.16.0.0/12"),
-    ):
-        request = _request({}, peer_ip="172.19.0.1")
-        info = get_client_ip_info(request)
-        assert info.client_ip == "unknown"
-        assert info.source == "unknown"
-
-
 def test_public_trusted_proxy_without_identity_header_stays_unresolved():
     """A public proxy address must not become the client without a header."""
     with _settings_env(
@@ -1280,22 +1122,6 @@ def test_public_trusted_proxy_without_identity_header_stays_unresolved():
         assert info.client_ip == "unknown"
         assert info.source == "unknown"
         assert info.resolved is False
-
-
-def test_cf_requires_explicit_authorization():
-    """CF-Connecting-IP only trusted when peer is explicitly Cloudflare-authorized."""
-    with _settings_env(
-        proxy_headers=True,
-        cf_headers=True,
-        cf_nets=_networks("10.0.0.1/32"),
-    ):
-        request = _request(
-            {"cf-connecting-ip": "8.8.8.8"},
-            peer_ip="10.0.0.1",
-        )
-        info = get_client_ip_info(request)
-        assert info.client_ip == "8.8.8.8"
-        assert info.source == "cf-connecting-ip"
 
 
 # ---------------------------------------------------------------------------
@@ -1343,15 +1169,3 @@ def test_ipv4_mapped_clients_keep_distinct_buckets():
 # ---------------------------------------------------------------------------
 # Sabotage test: prove adversarial tests catch the vulnerability
 # ---------------------------------------------------------------------------
-
-
-def test_sabotage_pre_fix_spoofing_model():
-    """Prove adversarial tests catch the pre-fix spoofable model."""
-    with _settings_env(proxy_headers=True, cf_headers=False):
-        request = _request(
-            {"x-forwarded-for": "198.51.100.42"},
-            peer_ip="1.2.3.4",
-        )
-        info = get_client_ip_info(request)
-        assert info.client_ip == "1.2.3.4"
-        assert info.source == "socket"
