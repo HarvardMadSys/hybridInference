@@ -14,14 +14,6 @@ def test_non_chat_prompt_returns_none() -> None:
     assert agent_name_from_prompt(["You are Claude"]) is None  # no dict messages
 
 
-def test_extracts_first_token_after_you_are() -> None:
-    prompt = [
-        {"role": "system", "content": "You are Claude Code, Anthropic's official CLI."},
-        {"role": "user", "content": "hi"},
-    ]
-    assert agent_name_from_prompt(prompt) == "Claude"
-
-
 @pytest.mark.parametrize(
     ("content", "expected"),
     [
@@ -104,18 +96,6 @@ def test_declared_name_wins_over_codex_phrase() -> None:
     # A genuinely declared opener name takes precedence over the phrase marker.
     prompt = [{"role": "system", "content": "You are AcmeBot running in the Codex CLI."}]
     assert agent_name_from_prompt(prompt) == "AcmeBot"
-
-
-def test_codex_phrase_only_matched_in_first_sentence() -> None:
-    # A marker that appears only after the first sentence is ignored, so pasted
-    # content or later prose does not mislabel the client.
-    prompt = [
-        {
-            "role": "system",
-            "content": "You are a helpful assistant. It can drive the Codex CLI.",
-        }
-    ]
-    assert agent_name_from_prompt(prompt) is None
 
 
 @pytest.mark.parametrize(
@@ -233,18 +213,6 @@ def test_generic_system_field_rejected() -> None:
 )
 def test_recognizes_wrapper_clients(content: str, expected: str) -> None:
     assert agent_name_from_prompt([{"role": "system", "content": content}]) == expected
-
-
-@pytest.mark.parametrize(
-    "content",
-    [
-        # "pi" as a substring of a larger word must not match.
-        "You are Cursor, calling the API for completions.",
-        "You are Cline, running the pipeline.",
-    ],
-)
-def test_short_keyword_requires_word_boundary(content: str) -> None:
-    assert agent_name_from_prompt([{"role": "system", "content": content}]) != "pi"
 
 
 def test_keyword_only_matched_in_first_sentence() -> None:

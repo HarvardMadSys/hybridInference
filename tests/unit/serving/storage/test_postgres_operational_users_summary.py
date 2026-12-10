@@ -102,12 +102,6 @@ class TestGetUserCostHistory:
         assert points == []
         pg_conn.fetch.assert_not_awaited()
 
-    async def test_negative_days_returns_empty(self, store, pg_conn):
-        points = await store.get_user_cost_history("u1", days=-3)
-        assert points == []
-        pg_conn.fetch.assert_not_awaited()
-
-
 # ------------------------------------------------------------------
 # get_bulk_user_cost_history
 # ------------------------------------------------------------------

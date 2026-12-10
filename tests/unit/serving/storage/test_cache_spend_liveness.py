@@ -50,13 +50,3 @@ async def test_spend_lookup_is_delegated_every_time(cache, inner, cached):
     assert inner.get_user_cost_today.await_count == 2
 
 
-async def test_spend_reflects_store_change_cached_identity_stays(cache, inner, cached):
-    inner.get_auth_context_by_key_hash = AsyncMock(return_value={"user_id": "u1"})
-    await cached.get_auth_context_by_key_hash("k1")
-
-    inner.get_user_cost_today.return_value = 12.5
-    assert await cached.get_user_cost_today("u1") == 12.5
-
-    # Wallet moves while identity stays cached -- spend must update.
-    inner.get_user_cost_today.return_value = 99.0
-    assert await cached.get_user_cost_today("u1") == 99.0

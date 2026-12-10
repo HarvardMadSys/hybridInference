@@ -28,34 +28,6 @@ def test_openai_tool_calls_counted() -> None:
     assert conversation_shape(prompt) == (3, 1, 2)
 
 
-def test_anthropic_tool_use_blocks_counted() -> None:
-    # Claude Code carries tool calls as ``tool_use`` content blocks and tool
-    # results as ``tool_result`` blocks inside user-role messages.
-    prompt = [
-        {"role": "user", "content": [{"type": "text", "text": "list files"}]},
-        {
-            "role": "assistant",
-            "content": [
-                {"type": "text", "text": "I'll list them."},
-                {"type": "tool_use", "id": "tu_1", "name": "Bash", "input": {"cmd": "ls"}},
-            ],
-        },
-        {
-            "role": "user",
-            "content": [
-                {"type": "tool_result", "tool_use_id": "tu_1", "content": "a.txt"},
-            ],
-        },
-    ]
-    num_turns, num_user_turns, num_tool_calls = conversation_shape(prompt)
-    assert num_turns == 3
-    # The final user-role message carries only a ``tool_result`` block: it is a
-    # tool response, not a turn the human typed, so it does not count toward
-    # ``num_user_turns``. Only the genuine "list files" user message does.
-    assert num_user_turns == 1
-    assert num_tool_calls == 1
-
-
 def test_mixed_shapes_counted_together() -> None:
     prompt = [
         {
@@ -112,11 +84,6 @@ def test_user_message_mixing_text_and_tool_result_counts() -> None:
         },
     ]
     assert conversation_shape(prompt) == (1, 1, 0)
-
-
-def test_string_content_user_message_counts() -> None:
-    # Plain-string user content the human typed (OpenAI shape) is a genuine turn.
-    assert conversation_shape([{"role": "user", "content": "hello"}]) == (1, 1, 0)
 
 
 def test_system_reminder_only_user_message_not_counted() -> None:

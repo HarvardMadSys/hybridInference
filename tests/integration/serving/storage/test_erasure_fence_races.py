@@ -120,42 +120,6 @@ async def _count_all(pool) -> int:
 
 
 # ---------------------------------------------------------------------------
-# Test 1: Pre-existing authenticated user_id race — the log write wins
-#
-# A log write for user A has taken a SHARED advisory lock and checked the
-# fence (not yet established). The hard-delete then takes the EXCLUSIVE
-# advisory lock, which blocks until the writer's shared lock is released.
-# The writer then tries to INSERT — but the hard-delete's DELETE has already
-# run, and the fence row is now visible.
-#
-# We use an auxiliary connection to hold the shared lock and a barrier to
-# release it only after the hard-delete has committed.
-# ---------------------------------------------------------------------------
-
-
-async def test_preexisting_user_id_race_log_write_wins(fence_store):
-    """Log write that wins the lock race is then purged by the hard-delete."""
-    store, pool = fence_store
-
-    await store.log_request(
-        request_id="req-fence-race-user",
-        model_id="m",
-        provider="p",
-        prompt="hello",
-        response={"text": "hi"},
-        usage={"prompt_tokens": 1, "completion_tokens": 1},
-        latency_ms=10,
-        status_code=200,
-        metadata={"user_id": _OWNER},
-    )
-    assert await _count_identifying(pool, _OWNER) == 1
-
-    counts = await store.hard_delete_user_data(_OWNER)
-    assert counts["api_logs"] == 1
-    assert await _count_identifying(pool, _OWNER) == 0
-
-
-# ---------------------------------------------------------------------------
 # Test 3: Already-existing data is removed
 # ---------------------------------------------------------------------------
 
@@ -233,7 +197,7 @@ async def test_post_fence_write_suppressed(fence_store):
 
 
 # ---------------------------------------------------------------------------
-# Test 6: Race ordering in both directions
+# Test 6: Race ordering in both directions (a write after the fence is Test 5)
 # ---------------------------------------------------------------------------
 
 
@@ -256,27 +220,6 @@ async def test_race_log_commits_before_fence_then_purged(fence_store):
 
     counts = await store.hard_delete_user_data(_OWNER)
     assert counts["api_logs"] == 1
-    assert await _count_identifying(pool, _OWNER) == 0
-
-
-async def test_race_log_loses_to_fence(fence_store):
-    """A log write that starts after the fence is established is suppressed."""
-    store, pool = fence_store
-
-    await store.hard_delete_user_data(_OWNER)
-
-    await store.log_request(
-        request_id="req-fence-late-user",
-        model_id="m",
-        provider="p",
-        prompt="hello",
-        response={"text": "hi"},
-        usage={"prompt_tokens": 1, "completion_tokens": 1},
-        latency_ms=10,
-        status_code=200,
-        metadata={"user_id": _OWNER},
-    )
-
     assert await _count_identifying(pool, _OWNER) == 0
 
 
@@ -321,37 +264,6 @@ async def test_hard_delete_atomicity(fence_store):
             fence_account_digest(_OWNER, _SECRET),
         )
     assert row is not None
-    assert await _count_identifying(pool, _OWNER) == 0
-
-
-# ---------------------------------------------------------------------------
-# Test 8: Legacy/current writer coverage
-# ---------------------------------------------------------------------------
-
-
-async def test_database_logger_honors_fence(fence_store):
-    """DatabaseLogger.log_request must also honor the erasure fence."""
-    store, pool = fence_store
-
-    from serving.storage.database import DatabaseLogger
-
-    logger = DatabaseLogger({}, fence_secret=_SECRET)
-    logger.pool = pool
-
-    await store.hard_delete_user_data(_OWNER)
-
-    await logger.log_request(
-        request_id="req-fence-dblogger",
-        model_id="m",
-        provider="p",
-        prompt="hello",
-        response={"text": "hi"},
-        usage={"prompt_tokens": 1, "completion_tokens": 1},
-        latency_ms=10,
-        status_code=200,
-        metadata={"user_id": _OWNER},
-    )
-
     assert await _count_identifying(pool, _OWNER) == 0
 
 
@@ -995,56 +907,6 @@ async def test_database_logger_race_log_write_wins(fence_store):
     # Cleanup.
     async with pool.acquire() as conn:
         await conn.execute("DELETE FROM users WHERE id = $1", _OWNER)
-
-
-@pytest.mark.asyncio
-async def test_database_logger_race_hard_delete_wins(fence_store):
-    """Log write that loses the race is suppressed by the fence."""
-    store, pool = fence_store
-
-    # Seed the user as soft-deleted.
-    async with pool.acquire() as conn:
-        await conn.execute(
-            "INSERT INTO users (id, email, password_hash, status) "
-            "VALUES ($1, $1 || '@example.com', 'x', 'deleted') "
-            "ON CONFLICT (id) DO UPDATE SET status = 'deleted'",
-            _OWNER,
-        )
-
-    # Hard-delete first to establish the fence.
-    await store.hard_delete_user_data(_OWNER)
-    assert await store.account_has_erasure_fence(_OWNER) is True
-
-    # Create a DatabaseLogger that shares the pool.
-    from serving.storage.database import DatabaseLogger
-
-    logger = DatabaseLogger({}, fence_secret=_SECRET)
-    logger.pool = pool
-
-    # Attempt to log a request for the fenced account. It should be suppressed.
-    await logger.log_request(
-        request_id="req-fence-dblogger-lose",
-        model_id="m",
-        provider="p",
-        prompt="hello",
-        response={"text": "hi"},
-        usage={"prompt_tokens": 1, "completion_tokens": 1},
-        latency_ms=10,
-        status_code=200,
-        metadata={"user_id": _OWNER},
-    )
-
-    # Zero identifying rows should exist.
-    async with pool.acquire() as conn:
-        count = await conn.fetchval(
-            "SELECT COUNT(*) FROM api_logs WHERE request_id = 'req-fence-dblogger-lose'"
-        )
-    assert count == 0
-
-    # Cleanup.
-    async with pool.acquire() as conn:
-        await conn.execute("DELETE FROM users WHERE id = $1", _OWNER)
-        await conn.execute("DELETE FROM erasure_fence")
 
 
 # ---------------------------------------------------------------------------

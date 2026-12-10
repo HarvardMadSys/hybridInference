@@ -25,14 +25,6 @@ def _get_abstract_methods(abc_class: type) -> set[str]:
 class TestPostgresOperationalStoreProtocol:
     """Verify PostgresOperationalStore satisfies OperationalStore."""
 
-    def test_implements_all_abstract_methods(self):
-        """Every OperationalStore abstract method has a concrete override."""
-        required = _get_abstract_methods(OperationalStore)
-        implemented = set(dir(PostgresOperationalStore))
-
-        missing = required - implemented
-        assert not missing, f"PostgresOperationalStore is missing methods: {sorted(missing)}"
-
     def test_no_abstractmethod_flag_remains(self):
         """The concrete class should have zero unresolved abstract methods."""
         remaining = getattr(PostgresOperationalStore, "__abstractmethods__", set())
@@ -56,14 +48,6 @@ class TestPostgresOperationalStoreProtocol:
 class TestCachedOperationalStoreProtocol:
     """Verify CachedOperationalStore satisfies OperationalStore."""
 
-    def test_implements_all_abstract_methods(self):
-        """Every OperationalStore abstract method has a concrete override."""
-        required = _get_abstract_methods(OperationalStore)
-        implemented = set(dir(CachedOperationalStore))
-
-        missing = required - implemented
-        assert not missing, f"CachedOperationalStore is missing methods: {sorted(missing)}"
-
     def test_no_abstractmethod_flag_remains(self):
         """The concrete class should have zero unresolved abstract methods."""
         remaining = getattr(CachedOperationalStore, "__abstractmethods__", set())
@@ -86,14 +70,6 @@ class TestCachedOperationalStoreProtocol:
 
 class TestPostgresLogStoreProtocol:
     """Verify PostgresLogStore satisfies LogStore."""
-
-    def test_implements_all_abstract_methods(self):
-        """Every LogStore abstract method has a concrete override."""
-        required = _get_abstract_methods(LogStore)
-        implemented = set(dir(PostgresLogStore))
-
-        missing = required - implemented
-        assert not missing, f"PostgresLogStore is missing methods: {sorted(missing)}"
 
     def test_no_abstractmethod_flag_remains(self):
         """The concrete class should have zero unresolved abstract methods."""

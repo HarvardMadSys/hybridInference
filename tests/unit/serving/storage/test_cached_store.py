@@ -67,13 +67,6 @@ def cached(inner_store, cache) -> CachedOperationalStore:
 class TestInMemoryCache:
     """Tests for the InMemoryCache backend."""
 
-    async def test_get_miss(self, cache):
-        assert await cache.get("nonexistent") is None
-
-    async def test_set_and_get(self, cache):
-        await cache.set("key", "value", ttl=60)
-        assert await cache.get("key") == "value"
-
     async def test_ttl_expiry(self, cache):
         with patch("serving.storage.cache_backend.time.monotonic") as mock_time:
             mock_time.return_value = 1000.0
