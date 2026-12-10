@@ -123,7 +123,6 @@ DANGEROUS_ACTIONS: dict[str, str] = {
     "provider_definition.update": "changed a provider definition",
     "provider_definition.delete": "deleted a provider definition",
     # Where a model's requests, and the provider's keys with them, are sent.
-    "routing.provider_routes.update": "pointed a catalog route at a new target",
     "routing.provider_routes.candidate.create": "added a route to a model",
     # With its overrides, its required role among them.
     "routing.provider_routes.model.delete": "removed a model",
@@ -135,10 +134,12 @@ DANGEROUS_ACTIONS: dict[str, str] = {
 }
 
 #: Route saves that are dangerous when they send a model's requests somewhere:
-#: a new model's first route, and an edit that changed a route's target (its
-#: audit row says ``verified``, as the save checked the new target first).
+#: a new model's first route, and an edit that changed a route's target (a
+#: runtime route's audit row says ``verified``, as the save checked the new
+#: target first; a catalog route's says ``target_changed``).
 _MODEL_CREATE = "routing.provider_routes.model.create"
 _ROUTE_EDIT = "routing.provider_routes.candidate.update"
+_CATALOG_ROUTE_EDIT = "routing.provider_routes.update"
 
 #: Experiment saves and global setting changes, dangerous when they run more of
 #: users' requests in shadow (``serving.servers.routers.admin.experiments``).
@@ -311,6 +312,10 @@ def dangerous_description(action: str, details: Mapping[str, Any] | None) -> str
         return "created a model with a route to its target"
     if action == _ROUTE_EDIT and details.get("verified") is True:
         return "pointed a route at a new target"
+    # A row from before ``target_changed`` was recorded cannot tell a limit
+    # edit from a new target, so it is reported.
+    if action == _CATALOG_ROUTE_EDIT and details.get("target_changed") is not False:
+        return "pointed a catalog route at a new target"
     if action in _EXPERIMENT_SAVES:
         # A save that runs more of users' requests in shadow, or runs something
         # new; one that narrows an experiment, or edits a stopped one, is routine.

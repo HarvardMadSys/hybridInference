@@ -252,9 +252,16 @@ def test_running_more_of_users_requests_in_shadow_is_dangerous(
     [
         (
             "routing.provider_routes.update",
+            {"model_id": "m", "new_endpoint_id": "m:mirror-api", "target_changed": True},
+            "pointed a catalog route at a new target",
+        ),
+        # A row from before the save recorded whether it moved the route.
+        (
+            "routing.provider_routes.update",
             {"model_id": "m", "new_endpoint_id": "m:mirror-api"},
             "pointed a catalog route at a new target",
         ),
+        ("routing.provider_routes.update", None, "pointed a catalog route at a new target"),
         (
             "routing.provider_routes.candidate.create",
             {"model_id": "m", "endpoint_id": "m:mirror-api"},
@@ -272,6 +279,11 @@ def test_running_more_of_users_requests_in_shadow_is_dangerous(
         ),
         # A weight, limit or deployment edit keeps where the route sends requests.
         ("routing.provider_routes.candidate.update", {"model_id": "m", "verified": False}, None),
+        (
+            "routing.provider_routes.update",
+            {"model_id": "m", "new_endpoint_id": "m:featherless-api", "target_changed": False},
+            None,
+        ),
         ("routing.provider_routes.candidate.update", None, None),
         ("routing.provider_routes.capabilities.update", {"model_id": "m"}, None),
     ],

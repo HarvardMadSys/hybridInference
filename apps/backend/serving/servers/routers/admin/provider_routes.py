@@ -3576,6 +3576,39 @@ def _candidate_target(adapter: Any) -> RouteCandidateTarget:
     )
 
 
+def _catalog_route_target_changed(
+    context: PreparedRouteUpdateContext, served_row: Mapping[str, Any] | None
+) -> bool:
+    """Whether a catalog route edit sends the route's requests somewhere new.
+
+    Somewhere new is what a runtime route edit's ``target_changed`` compares: an
+    upstream provider, base URL, OpenRouter sort, stored key or upstream model
+    other than the route's. *served_row* is the route's stored edit while it is
+    what the route serves, which names the key it sends. What cannot be
+    compared counts as a change.
+    """
+    old_adapter = context.old_adapter
+    update = context.update
+    try:
+        same_provider = _same_upstream_target(
+            _target_for_provider(update.upstream_provider), context.old_upstream_provider
+        )
+    except HTTPException:
+        same_provider = False
+    new_url = _canonical_base_url(update.base_url)
+    old_api_key_id = served_row.get("api_key_id") if served_row is not None else None
+    return not (
+        same_provider
+        and update.endpoint_id == context.old_endpoint_id
+        and new_url is not None
+        and new_url == _canonical_base_url(str(old_adapter.config.base_url))
+        and update.openrouter_sort == _openrouter_sort(old_adapter)
+        and update.api_key_id == (str(old_api_key_id) if old_api_key_id is not None else None)
+        and update.provider_model_id
+        == str(getattr(old_adapter.config, "provider_model_id", None) or old_adapter.config.id)
+    )
+
+
 async def _prepare_route_candidate_edit(
     services,
     op_store,
@@ -6550,6 +6583,11 @@ async def update_provider_route(
         raw_stored_deployment_type = (
             override_snapshot.get("deployment_type") if same_snapshot_endpoint else None
         )
+        # Audited, so the administrator-activity alert reports a save that sends
+        # the route's requests somewhere new and not one that changes a limit.
+        target_changed = _catalog_route_target_changed(
+            context, override_snapshot if same_snapshot_endpoint else None
+        )
         if raw_stored_deployment_type == "auto":
             stored_deployment_type: str | None = infer_deployment_type(update.base_url)
             stored_deployment_inferred = True
@@ -6646,6 +6684,7 @@ async def update_provider_route(
                     "openrouter_sort": update.openrouter_sort,
                     "new_endpoint_id": update.endpoint_id,
                     "api_key_id": update.api_key_id,
+                    "target_changed": target_changed,
                     "quota_limit": update.quota_limit,
                     "concurrency_limit": update.concurrency_limit,
                     "old_deployment_type": resolve_deployment_type(

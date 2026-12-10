@@ -20,6 +20,7 @@ from routing.routewise.envelope import EnvelopeNotCalibratedError
 from routing.routewise.router import RouteWiseRouter
 from serving.adapters import ModelConfig, OpenAICompatAdapter, dynamic_keys, provider_registry
 from serving.adapters.provider_registry import RuntimeProviderDefinition
+from serving.admin.admin_activity_monitor import dangerous_description
 from serving.audit import AuditActor, AuditTarget
 from serving.config.batch_routes import BatchRouteResolver
 from serving.config.model_visibility import ModelVisibilityResolver
@@ -8022,6 +8023,101 @@ async def test_route_update_audit_records_deployment_type(admin_client):
     assert action == "routing.provider_routes.update"
     assert details["old_deployment_type"] == "provider_api"
     assert details["deployment_type"] == "self_hosted"
+
+
+#: The Featherless catalog route of minimax-fast, as the edit form sends it back.
+FEATHERLESS_AS_IT_IS = {
+    "upstream_provider": "featherless",
+    "base_url": "https://api.featherless.ai/v1",
+    "provider_model_id": "MiniMaxAI/MiniMax-M2.5",
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body", "target_changed"),
+    [
+        # Where the route sends requests stays: a limit, a deployment type, a spelling.
+        ({"concurrency_limit": 3}, False),
+        ({"deployment_type": "self_hosted"}, False),
+        ({"base_url": "https://API.featherless.ai/v1/"}, False),
+        # Somewhere new: another address, upstream model or stored key.
+        ({"base_url": "https://api.featherless.ai/v2"}, True),
+        ({"provider_model_id": "MiniMaxAI/MiniMax-M2.5-Lightning"}, True),
+        ({"api_key_id": "db-featherless"}, True),
+    ],
+    ids=["limit", "deployment", "spelling", "base-url", "upstream-model", "stored-key"],
+)
+async def test_a_catalog_route_edit_audits_whether_it_moved_the_route(
+    admin_client, body, target_changed
+):
+    """The administrator-activity alert reports a catalog route sent somewhere new, not a
+    save that changes a limit."""
+    client, op_store, _executor, _routewise, _verify_mock = admin_client
+    op_store.get_provider_key_full.return_value = ("featherless", "featherless-db-key-1234567890")
+
+    response = await client.put(
+        f"/admin/routing/provider-routes/{YAML_ROUTE_PATH}",
+        json={**FEATHERLESS_AS_IT_IS, **body},
+        headers=AUTH,
+    )
+
+    assert response.status_code == 200, response.text
+    [details] = [
+        call.kwargs["details"]
+        for call in provider_routes.log_admin_action.await_args_list
+        if call.kwargs["action"] == "routing.provider_routes.update"
+    ]
+    assert details["target_changed"] is target_changed
+    alert = dangerous_description("routing.provider_routes.update", details)
+    assert alert == ("pointed a catalog route at a new target" if target_changed else None)
+
+
+@pytest.mark.asyncio
+async def test_a_pinned_openrouter_route_sent_back_as_it_is_did_not_move(admin_client):
+    """A pinned route reports its bare pin; the form names it openrouter[pin]."""
+    client, _op_store, _executor, _routewise, _verify_mock = admin_client
+
+    response = await client.put(
+        "/admin/routing/provider-routes/minimax-fast/minimax-fast:openrouter[deepinfra]-api",
+        json={
+            "upstream_provider": "openrouter",
+            "openrouter_provider": "deepinfra",
+            "base_url": "https://openrouter.ai/api/v1",
+            "provider_model_id": "minimax/minimax-m2.5",
+        },
+        headers=AUTH,
+    )
+
+    assert response.status_code == 200, response.text
+    details = provider_routes.log_admin_action.await_args.kwargs["details"]
+    assert details["target_changed"] is False
+
+
+@pytest.mark.asyncio
+async def test_a_catalog_route_edit_that_keeps_its_stored_key_did_not_move(admin_client):
+    """The key a route's stored edit names is the one it sends; naming it again moves nothing."""
+    client, op_store, _executor, _routewise, _verify_mock = admin_client
+    op_store.get_provider_key_full.return_value = ("featherless", "featherless-db-key-1234567890")
+    keyed = {**FEATHERLESS_AS_IT_IS, "api_key_id": "db-featherless"}
+    first = await client.put(
+        f"/admin/routing/provider-routes/{YAML_ROUTE_PATH}", json=keyed, headers=AUTH
+    )
+    assert first.status_code == 200, first.text
+    op_store.list_provider_route_configs_for_model.return_value = [
+        _persisted_route_config(op_store)
+    ]
+    provider_routes.log_admin_action.reset_mock()
+
+    response = await client.put(
+        f"/admin/routing/provider-routes/{YAML_ROUTE_PATH}",
+        json={**keyed, "concurrency_limit": 2},
+        headers=AUTH,
+    )
+
+    assert response.status_code == 200, response.text
+    details = provider_routes.log_admin_action.await_args.kwargs["details"]
+    assert details["target_changed"] is False
 
 
 @pytest.mark.asyncio
