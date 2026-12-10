@@ -462,7 +462,7 @@ describe('ProviderOverviewTab', () => {
       expect(createProviderDefinition).toHaveBeenCalledTimes(1);
     });
 
-    it('says why a name was refused in the gateway\'s words, not as a sign-up conflict', async () => {
+    it("says why a name was refused in the gateway's words, not as a sign-up conflict", async () => {
       const reason =
         "The name deepseek is reserved for the gateway's built-in providers: a built-in " +
         "adapter or the deployment's environment keys use it. Choose another name.";
