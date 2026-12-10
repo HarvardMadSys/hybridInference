@@ -520,8 +520,8 @@ _TEXT_PLACEHOLDER = "TEXT-PAD"
 _PAD_TEXT_JSON = b'"' + b"a" * TEXT_PAD + b'"'
 
 
-def _texts(length: int = TEXT_PAD) -> int:
-    """How many strings of at least *length* characters something the collector sees holds.
+def _texts(length: int = TEXT_PAD) -> dict[int, str]:
+    """The strings of at least *length* characters that something the collector sees holds, by id.
 
     The collector does not track a string, nor a dict or tuple of nothing but
     strings and numbers, so each is found among what the tracked objects refer
@@ -534,14 +534,14 @@ def _texts(length: int = TEXT_PAD) -> int:
     reuse them, and a reference to one would free it twice.
     """
     gc.collect()
-    found: set[int] = set()
+    found: dict[int, str] = {}
     seen: set[int] = set()
     holders = [holder for holder in gc.get_objects() if not _unread(holder)]
     while holders:
         for value in gc.get_referents(holders.pop()):
             if type(value) is str:
                 if len(value) >= length:
-                    found.add(id(value))
+                    found[id(value)] = value
             elif (
                 type(value) in (dict, list, tuple)
                 and not gc.is_tracked(value)
@@ -549,7 +549,7 @@ def _texts(length: int = TEXT_PAD) -> int:
             ):
                 seen.add(id(value))
                 holders.append(value)
-    return len(found)
+    return found
 
 
 def _unread(holder: object) -> bool:
@@ -635,6 +635,9 @@ async def test_a_responses_request_holds_its_joined_system_text_once(
     turns = _StoredTurns(_PRIOR)
     app, _log_store, writer = _serving(adapter, responses_store=turns)
     content = _padded({"model": "held", "stream": stream, "store": store, **fields})
+    # Long strings that tests run earlier in this process left alive are not
+    # this request's. Held here, none of them is freed and its id reused.
+    before = _texts()
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         posted = asyncio.create_task(
@@ -644,7 +647,7 @@ async def test_a_responses_request_holds_its_joined_system_text_once(
         while not adapter.waiting and not posted.done():
             assert time.monotonic() < deadline, "the upstream was not called"
             await asyncio.sleep(0.01)
-        texts = _texts()
+        texts = len(_texts().keys() - before.keys())
         adapter.release.set()
         response = await posted
     await writer.stop(timeout=1)
