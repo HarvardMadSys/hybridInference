@@ -47,24 +47,29 @@ def test_forwarding_trust_flags_are_typed_settings():
     assert s.trust_x_real_ip is True
 
 
-def test_cloudflare_trust_requires_master_switch():
-    with pytest.raises(ValueError, match="TRUST_CLOUDFLARE_HEADERS requires TRUST_PROXY_HEADERS"):
-        Settings(
-            trust_cloudflare_headers=True,
-            trusted_cloudflare_networks="172.16.0.0/12",
-        )
-
-
-def test_cloudflare_trust_requires_authorized_networks():
-    with pytest.raises(
-        ValueError, match="TRUST_CLOUDFLARE_HEADERS requires TRUSTED_CLOUDFLARE_NETWORKS"
-    ):
-        Settings(trust_proxy_headers=True, trust_cloudflare_headers=True)
-
-
-def test_x_real_ip_trust_requires_master_switch():
-    with pytest.raises(ValueError, match="TRUST_X_REAL_IP requires TRUST_PROXY_HEADERS"):
-        Settings(trust_x_real_ip=True)
+@pytest.mark.parametrize(
+    ("flags", "match"),
+    [
+        pytest.param(
+            {"trust_cloudflare_headers": True, "trusted_cloudflare_networks": "172.16.0.0/12"},
+            "TRUST_CLOUDFLARE_HEADERS requires TRUST_PROXY_HEADERS",
+            id="cloudflare-requires-master-switch",
+        ),
+        pytest.param(
+            {"trust_proxy_headers": True, "trust_cloudflare_headers": True},
+            "TRUST_CLOUDFLARE_HEADERS requires TRUSTED_CLOUDFLARE_NETWORKS",
+            id="cloudflare-requires-authorized-networks",
+        ),
+        pytest.param(
+            {"trust_x_real_ip": True},
+            "TRUST_X_REAL_IP requires TRUST_PROXY_HEADERS",
+            id="x-real-ip-requires-master-switch",
+        ),
+    ],
+)
+def test_a_trust_flag_without_what_it_requires_fails(flags, match):
+    with pytest.raises(ValueError, match=match):
+        Settings(**flags)
 
 
 @pytest.mark.parametrize(
