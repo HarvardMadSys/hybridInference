@@ -32,10 +32,10 @@ def _app(user_ctx: dict, *, limiter: object | None, cap: int = 3) -> FastAPI:
     return app
 
 
-async def _get(app: FastAPI, headers: dict[str, str] | None = None) -> dict:
+async def _get(app: FastAPI) -> dict:
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
-        response = await client.get("/v1/key", headers=headers)
+        response = await client.get("/v1/key")
     assert response.status_code == 200
     return response.json()
 

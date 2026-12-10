@@ -179,8 +179,7 @@ the status of its other keys. A write that spans accounts (the per-role quota
 bulk apply) takes one all-accounts lock exclusively, and per-account writers
 hold it in shared mode before the account lock, so the two cannot deadlock. A
 single global lock is used because one lock per account could exhaust the
-shared lock table. The legacy regenerate picks its "only key" inside the same
-locked transaction.
+shared lock table.
 `tests/integration/serving/storage/test_postgres_api_keys.py` checks each interleaving.
 
 ## 7. Open points
@@ -194,19 +193,19 @@ locked transaction.
   regenerated key's unfinished batches fail. Binding batches to the key id
   would fix that, since the id now survives rotation.
 - **Key expiry.** Several store checks treat `status = 'active'` as live and
-  ignore `expires_at`: the key ceiling count, the legacy regenerate's "only
-  key" check, the listing and `get_active_key_by_account`. The auth lookup does
-  check expiry. Only an administrator can set `expires_at`, and a key added to
-  or rotated on the account takes the soonest expiry of its unrevoked keys
-  (section 1). Once that expiry has passed, none is: the key would be expired
-  from the start, listed as active while the auth lookup refuses it, so an
-  administrator extends or clears the expiry first. An expired key is still
-  `active`, and its owner may revoke any active key. Revoked keys keep no
-  expiry, so an owner who revokes every key that carries one can then add a
-  key without it. The cut-off an owner cannot undo is a suspension, of the
-  keys or of the account. If expiry becomes a product feature, those checks
-  need `status = 'active' AND (expires_at IS NULL OR expires_at > NOW())`, and
-  the account's expiry a record of its own, as its quota has.
+  ignore `expires_at`: the key ceiling count, the listing and
+  `get_active_key_by_account`. The auth lookup does check expiry. Only an
+  administrator can set `expires_at`, and a key added to or rotated on the
+  account takes the soonest expiry of its unrevoked keys (section 1). Once that
+  expiry has passed, none is: the key would be expired from the start, listed as
+  active while the auth lookup refuses it, so an administrator extends or clears
+  the expiry first. An expired key is still `active`, and its owner may revoke
+  any active key. Revoked keys keep no expiry, so an owner who revokes every key
+  that carries one can then add a key without it. The cut-off an owner cannot
+  undo is a suspension, of the keys or of the account. If expiry becomes a
+  product feature, those checks need `status = 'active' AND (expires_at IS NULL
+  OR expires_at > NOW())`, and the account's expiry a record of its own, as its
+  quota has.
 
 ## 8. P3: teams and project policies (draft)
 

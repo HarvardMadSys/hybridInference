@@ -433,7 +433,7 @@ _MAX_REPORTED_VALIDATION_FIELDS = 10
 
 
 def _validation_field_paths(errors: list[Any] | None) -> list[str]:
-    """Return the ``loc`` paths of a validation error, and nothing else.
+    r"""Return the ``loc`` paths of a validation error, and nothing else.
 
     Only ``loc`` is read. ``input`` (the caller's submitted value) and ``ctx``
     (which can embed that value in a custom validator's message) are never
@@ -445,7 +445,7 @@ def _validation_field_paths(errors: list[Any] | None) -> list[str]:
     ``dict[str, ...]`` field -- a key name, never a value -- which is why
     publishing ``loc`` does not reopen the echo that publishing ``input`` was.
 
-    A character UTF-8 cannot encode, a lone surrogate from a JSON ``\\ud800``
+    A character UTF-8 cannot encode, a lone surrogate from a JSON ``\ud800``
     escape in such a key, comes back as that escape: sent as it came, it would
     make the 422 impossible to render, and the caller would get a 500 instead.
     Pydantic already replaces one in the paths it builds; a validation error
