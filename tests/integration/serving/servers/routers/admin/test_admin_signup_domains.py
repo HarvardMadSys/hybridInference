@@ -175,26 +175,18 @@ async def test_admin_mutation_supersedes_inflight_allowlist_read(
 
 
 @pytest.mark.asyncio
-async def test_list_requires_admin(admin_client):
+@pytest.mark.parametrize(
+    ("method", "path", "body"),
+    [
+        pytest.param("GET", "/admin/signup-domains", None, id="list"),
+        pytest.param("POST", "/admin/signup-domains", {"domain": "acme.com"}, id="post"),
+        pytest.param("DELETE", "/admin/signup-domains/acme.com", None, id="delete"),
+    ],
+)
+async def test_signup_domain_routes_require_admin(admin_client, method, path, body):
     """Missing token → 401."""
     client, _op, _log, _audit = admin_client
-    response = await client.get("/admin/signup-domains")
-    assert response.status_code == 401
-
-
-@pytest.mark.asyncio
-async def test_post_requires_admin(admin_client):
-    """Missing token → 401 on POST."""
-    client, _op, _log, _audit = admin_client
-    response = await client.post("/admin/signup-domains", json={"domain": "acme.com"})
-    assert response.status_code == 401
-
-
-@pytest.mark.asyncio
-async def test_delete_requires_admin(admin_client):
-    """Missing token → 401 on DELETE."""
-    client, _op, _log, _audit = admin_client
-    response = await client.delete("/admin/signup-domains/acme.com")
+    response = await client.request(method, path, json=body)
     assert response.status_code == 401
 
 
