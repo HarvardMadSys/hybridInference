@@ -35,20 +35,31 @@ export const ORIGIN_WIDE_HEADERS: Readonly<Record<string, string>> = {
 };
 
 /**
- * An app's own `X-Frame-Options`, and the one the console relays in its place.
- * A browser enforces only `DENY` and `SAMEORIGIN`, in any case. It ignores any
- * other value, and some lists of several values, and lets any site frame a
- * response that sends one, so the console sends `SAMEORIGIN` instead.
+ * An app's own `X-Frame-Options`, the one the console relays in its place, and
+ * the Content-Security-Policy the console adds to match. A browser enforces
+ * only `DENY` and `SAMEORIGIN`, in any case. It ignores any other value, and
+ * some lists of several values, and lets any site frame a response that sends
+ * one, so the console sends `SAMEORIGIN` instead.
  */
-export const FRAMING: ReadonlyArray<readonly [sent: string, relayed: string]> = [
-  ['DENY', 'DENY'],
-  ['Deny', 'DENY'],
-  ['SAMEORIGIN', 'SAMEORIGIN'],
-  ['sameorigin', 'SAMEORIGIN'],
-  ['ALLOWALL', 'SAMEORIGIN'],
-  ['ALLOW-FROM https://partner.example', 'SAMEORIGIN'],
-  ['', 'SAMEORIGIN'],
-  ['ALLOW-FROM https://a.example, ALLOW-FROM https://b.example', 'SAMEORIGIN'],
+export const FRAMING: ReadonlyArray<readonly [sent: string, relayed: string, policy: string]> = [
+  ['DENY', 'DENY', "frame-ancestors 'none'"],
+  ['Deny', 'DENY', "frame-ancestors 'none'"],
+  ['SAMEORIGIN', 'SAMEORIGIN', "frame-ancestors 'self'"],
+  ['sameorigin', 'SAMEORIGIN', "frame-ancestors 'self'"],
+  ['ALLOWALL', 'SAMEORIGIN', "frame-ancestors 'self'"],
+  ['ALLOW-FROM https://partner.example', 'SAMEORIGIN', "frame-ancestors 'self'"],
+  ['', 'SAMEORIGIN', "frame-ancestors 'self'"],
+  [
+    'ALLOW-FROM https://a.example, ALLOW-FROM https://b.example',
+    'SAMEORIGIN',
+    "frame-ancestors 'self'",
+  ],
   // A browser keeps the no-break space, and so ignores the value as sent.
-  ['DENY\u00a0', 'DENY'],
+  ['DENY\u00a0', 'DENY', "frame-ancestors 'none'"],
 ];
+
+/**
+ * An app's own Content-Security-Policy that lets any site frame it. A browser
+ * obeys its `frame-ancestors` in place of `X-Frame-Options`.
+ */
+export const FRAMEABLE_POLICY = "default-src 'self'; frame-ancestors *";

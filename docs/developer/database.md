@@ -329,13 +329,15 @@ console's session. On every response they relay from an app they send
 `X-Content-Type-Options: nosniff`, in place of any value the app sent, so a
 file served without a type is not run as a page, and
 `X-Frame-Options: SAMEORIGIN` unless the app sent `DENY`, since a browser
-ignores any value but those two. They set
+ignores any value but those two. A `frame-ancestors` policy to match follows
+the app's own Content-Security-Policy, which a browser obeys in place of that
+header, so no app can let another site frame its pages. They set
 `Service-Worker-Allowed` themselves, which keeps a service worker an app serves
 under that app's prefix, away from the console's pages, and relay no header
 that acts on the whole origin, such as `Clear-Site-Data` or `NEL`. Only a
-separate origin removes the shared authority: serve the agent on
-its own hostname and point `AGENT_PUBLIC_URL` at it, with both proxy targets
-unset, as [The cloud agent proxy](public-path-table.md#the-cloud-agent-proxy)
+separate origin removes the shared authority: serve the agent on its own
+hostname and point `AGENT_PUBLIC_URL` at it, with both proxy targets unset, as
+[The cloud agent proxy](public-path-table.md#the-cloud-agent-proxy)
 recommends.
 ```
 

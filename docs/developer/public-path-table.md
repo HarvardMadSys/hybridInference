@@ -148,7 +148,10 @@ authority.
   since any other leaves MIME sniffing on. The agent's `X-Frame-Options` is
   kept only when it is `DENY` or `SAMEORIGIN`, the two values a browser
   enforces; any other value, which would let any site frame the response, or
-  none, becomes `SAMEORIGIN`.
+  none, becomes `SAMEORIGIN`. A `frame-ancestors` policy to match follows the
+  agent's own `Content-Security-Policy`: a browser obeys that directive in
+  place of `X-Frame-Options` and enforces every policy a response sends, so
+  the agent's own cannot let another site frame the response.
 - `Service-Worker-Allowed` is the proxy's own, never the agent's: the directory
   of the requested path, but never above `/agents/` (`/agents/api/` for the
   control plane). A browser lets a service worker claim no wider a scope, so one
@@ -259,7 +262,11 @@ choices apply to any authenticated proxy written as a route handler:
   since any other leaves MIME sniffing on. It keeps the app's
   `X-Frame-Options` only when it is one of the two values a browser enforces,
   `DENY` or `SAMEORIGIN` (pgAdmin's default); any other value, which would let
-  any site frame the response, or none, becomes `SAMEORIGIN`. It sets
+  any site frame the response, or none, becomes `SAMEORIGIN`. A
+  `frame-ancestors` policy to match follows the app's own
+  `Content-Security-Policy`, which a browser obeys in place of
+  `X-Frame-Options`; a browser enforces every policy a response sends, so the
+  app's own cannot let another site frame the response. It sets
   `Service-Worker-Allowed` itself, to the directory of the requested path but
   never above `/pgadmin/`: without it, a service worker served at the bare
   `/pgadmin` could claim `/` and answer for every console page. It relays no

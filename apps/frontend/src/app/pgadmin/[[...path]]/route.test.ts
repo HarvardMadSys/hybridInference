@@ -9,6 +9,7 @@ import { NextRequest } from 'next/server';
 import { describe, expect, it, vi } from 'vitest';
 
 import {
+  FRAMEABLE_POLICY,
   FRAMING,
   ORIGIN_WIDE_HEADERS,
   WORKER_SCRIPT,
@@ -264,19 +265,49 @@ describe('pgAdmin proxy — forwarding', () => {
   // A browser lets any site frame a response whose X-Frame-Options is neither
   // DENY nor SAMEORIGIN, so pgAdmin's own is relayed only when it is one of
   // those two -- its default SAMEORIGIN, which frames its own panels, among
-  // them -- and SAMEORIGIN is sent otherwise.
-  it.each(FRAMING)('relays pgAdmin’s X-Frame-Options "%s" as "%s"', async (sent, relayed) => {
+  // them -- and SAMEORIGIN is sent otherwise, with a frame-ancestors policy to
+  // match.
+  it.each(FRAMING)(
+    'relays pgAdmin’s X-Frame-Options "%s" as "%s"',
+    async (sent, relayed, policy) => {
+      stubFetch({
+        verify: () => new Response(null, { status: 200 }),
+        upstream: () =>
+          new Response('<html>pgadmin</html>', {
+            headers: { 'content-type': 'text/html; charset=utf-8', 'x-frame-options': sent },
+          }),
+      });
+
+      const response = await GET(request('/pgadmin/browser/', admin));
+
+      expect(response.headers.get('x-frame-options')).toBe(relayed);
+      expect(response.headers.get('content-security-policy')).toBe(policy);
+    },
+  );
+
+  // A browser obeys a frame-ancestors directive in place of X-Frame-Options,
+  // so pgAdmin's own policy could let any site frame it. It enforces every
+  // policy a response sends: the console's follows pgAdmin's, which is relayed
+  // as sent.
+  it.each([
+    ['SAMEORIGIN', "frame-ancestors 'self'"],
+    ['DENY', "frame-ancestors 'none'"],
+  ])('adds a frame-ancestors policy after pgAdmin’s own, with %s', async (framing, policy) => {
     stubFetch({
       verify: () => new Response(null, { status: 200 }),
       upstream: () =>
         new Response('<html>pgadmin</html>', {
-          headers: { 'content-type': 'text/html; charset=utf-8', 'x-frame-options': sent },
+          headers: {
+            'content-type': 'text/html; charset=utf-8',
+            'content-security-policy': FRAMEABLE_POLICY,
+            'x-frame-options': framing,
+          },
         }),
     });
 
     const response = await GET(request('/pgadmin/browser/', admin));
 
-    expect(response.headers.get('x-frame-options')).toBe(relayed);
+    expect(response.headers.get('content-security-policy')).toBe(`${FRAMEABLE_POLICY}, ${policy}`);
   });
 
   // `nosniff` is the header's only meaningful value. Any other pgAdmin sends
@@ -368,8 +399,9 @@ describe('pgAdmin proxy — forwarding', () => {
     for (const name of Object.keys(ORIGIN_WIDE_HEADERS)) {
       expect(response.headers.has(name), name).toBe(false);
     }
-    // One that acts on this response alone is pgAdmin's to set.
-    expect(response.headers.get('content-security-policy')).toBe(csp);
+    // One that acts on this response alone is pgAdmin's to set; the console's
+    // frame-ancestors policy follows it.
+    expect(response.headers.get('content-security-policy')).toBe(`${csp}, frame-ancestors 'self'`);
   });
 
   it('folds a redirect aimed at the container back to a path', async () => {

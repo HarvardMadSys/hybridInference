@@ -64,9 +64,14 @@ export function serviceWorkerScopeLimit(pathname: string, prefix: string): strin
  *   frame its own panels, sent none, or sent a value a browser does not
  *   enforce. A browser ignores `ALLOWALL`, `ALLOW-FROM`, an empty value and
  *   some lists of several values, and lets any site frame a response that
- *   sends one. A `frame-ancestors` directive in the app's own
- *   Content-Security-Policy, which a browser follows in place of this header,
- *   is relayed as the app sent it.
+ *   sends one.
+ * - A Content-Security-Policy of the console's own, `frame-ancestors 'none'`
+ *   with `DENY` and `frame-ancestors 'self'` otherwise, follows the app's. A
+ *   browser obeys a `frame-ancestors` directive in place of `X-Frame-Options`,
+ *   so the app's own -- `frame-ancestors *`, say -- would otherwise decide
+ *   alone; it enforces every policy a response sends, so the app's can narrow
+ *   this one but never widen it. The rest of the app's policy is relayed as
+ *   the app sent it.
  */
 export function guardProxiedAppHeaders(headers: Headers, pathname: string, prefix: string): void {
   for (const name of ORIGIN_WIDE_HEADERS) headers.delete(name);
@@ -74,8 +79,10 @@ export function guardProxiedAppHeaders(headers: Headers, pathname: string, prefi
   headers.set('x-content-type-options', 'nosniff');
   // Written out rather than relayed: trim() also strips characters a browser
   // keeps, such as U+00A0, and a browser ignores a value they surround.
-  const framing = headers.get('x-frame-options')?.trim().toLowerCase();
-  headers.set('x-frame-options', framing === 'deny' ? 'DENY' : 'SAMEORIGIN');
+  const deny = headers.get('x-frame-options')?.trim().toLowerCase() === 'deny';
+  headers.set('x-frame-options', deny ? 'DENY' : 'SAMEORIGIN');
+  // Appended, not set: a comma starts another policy, and each is enforced.
+  headers.append('content-security-policy', `frame-ancestors ${deny ? "'none'" : "'self'"}`);
 }
 
 /**
