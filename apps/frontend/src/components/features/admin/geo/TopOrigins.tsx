@@ -1,6 +1,7 @@
 'use client';
 
-import { atlasCountryName, type PreparedAtlas } from './GlobeCanvas';
+import type { PreparedAtlas } from '@/lib/geo/atlas';
+import { atlasCountryName } from './GlobeCanvas';
 import { ORIGIN_COLORS, type GeoMetric, type OriginSummary } from './geoMath';
 
 const MAX_ROWS = 8;
