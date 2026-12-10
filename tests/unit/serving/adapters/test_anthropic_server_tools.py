@@ -6,8 +6,8 @@ execution, tool search, the advisor, MCP connectors, Agent Skills -- run on the
 provider's servers and are billed per use on top of tokens, and none of it
 reached the gateway's billing, which reads only input and output tokens. Such a
 request is now a 400 before anything is sent. Tools the client runs itself
-(custom tools, bash, the text editor, memory, computer use) cost only tokens and
-pass as before.
+(custom tools, bash, the text editor, memory, computer use, browser use) cost
+only tokens and pass as before.
 """
 
 from __future__ import annotations
@@ -18,80 +18,21 @@ from typing import Any
 import aiohttp
 import pytest
 
-from serving.adapters.anthropic import AnthropicAdapter, ServerToolRefused, refuse_server_tools
-from serving.adapters.base import ModelConfig
+from serving.adapters.anthropic import ServerToolRefused, refuse_server_tools
 from serving.exceptions import scrub_error_for_user
-from serving.http import AsyncHTTPClient
+from tests.fixtures.anthropic_upstream import (
+    call_native as _call,
+    native_body as _body,
+    record_upstream,
+)
 
 pytestmark = pytest.mark.unit
-
-
-def _cfg() -> ModelConfig:
-    return ModelConfig(
-        id="claude-x",
-        name="Claude X",
-        provider="anthropic",
-        base_url="https://api.anthropic.com",
-        api_key="sk-ant-test",
-        provider_model_id="claude-x",
-    )
-
-
-def _body(**extra: Any) -> dict[str, Any]:
-    return {
-        "model": "claude-x",
-        "max_tokens": 100,
-        "messages": [{"role": "user", "content": "hi"}],
-        **extra,
-    }
 
 
 @pytest.fixture
 def upstream(monkeypatch):
     """Record every upstream call; answer each with a minimal message."""
-    sent: list[dict[str, Any]] = []
-
-    async def json_post_with_retry(self, url, json=None, headers=None, **_kw):
-        sent.append({"json": json, "headers": headers})
-        return {"type": "message", "content": [], "usage": {"input_tokens": 1, "output_tokens": 1}}
-
-    class _Content:
-        async def iter_any(self):
-            yield b'event: message_stop\ndata: {"type":"message_stop"}\n\n'
-
-    class _Resp:
-        status = 200
-        content = _Content()
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *_exc):
-            return None
-
-    class _Session:
-        def post(self, url, json=None, headers=None, timeout=None):
-            sent.append({"json": json, "headers": headers})
-            return _Resp()
-
-    async def ensure_session(self):
-        return _Session()
-
-    monkeypatch.setattr(AsyncHTTPClient, "json_post_with_retry", json_post_with_retry)
-    monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", ensure_session)
-    return sent
-
-
-async def _call(stream: bool, body: dict[str, Any], headers: dict[str, str] | None = None):
-    adapter = AnthropicAdapter(_cfg())
-    if stream:
-        return [
-            chunk
-            async for chunk in adapter.stream_messages(
-                {**body, "stream": True}, request_id="r", extra_headers=headers
-            )
-        ]
-    return await adapter.messages(body, request_id="r", extra_headers=headers)
+    return record_upstream(monkeypatch)
 
 
 SERVER_TOOLS = [
@@ -105,6 +46,10 @@ SERVER_TOOLS = [
     {"type": "mcp_toolset", "mcp_server_name": "docs"},
     # A server tool that does not exist yet is refused too.
     {"type": "browser_20990101", "name": "browser"},
+    # A client tool's type is matched whole: one that merely starts like it is another
+    # tool, unreviewed.
+    {"type": "computer_hosted_20990101", "name": "computer"},
+    {"type": "bash_20250124_sandboxed", "name": "bash"},
 ]
 
 
@@ -120,6 +65,78 @@ async def test_a_server_tool_is_refused_before_anything_is_sent(upstream, stream
     assert refused.value.status == 400
     assert f"tools.1: the server tool {tool['type']!r}" in refused.value.message
     assert upstream == []
+
+
+def _adding(*tools: dict[str, Any]) -> list[dict[str, Any]]:
+    """A conversation whose last message adds *tools* (``tool_addition`` blocks)."""
+    additions = [{"type": "tool_addition", "tool": tool} for tool in tools]
+    return [{"role": "user", "content": "hi"}, {"role": "system", "content": additions}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["messages", "stream_messages"])
+@pytest.mark.parametrize(
+    ("tool", "named"),
+    [
+        pytest.param(
+            {
+                "type": "tool_definition",
+                "definition": {"type": "web_search_20260318", "name": "web_search"},
+            },
+            "messages.1.content.0.tool.definition: the server tool 'web_search_20260318'",
+            id="defined-by-value",
+        ),
+        # An addition that neither names a tool nor defines one is refused too: what it
+        # adds cannot be checked, even when it carries a definition.
+        pytest.param(
+            {"type": "tool_bundle_20990101", "name": "everything"},
+            "messages.1.content.0.tool: a tool addition of type 'tool_bundle_20990101'",
+            id="unknown-addition",
+        ),
+        pytest.param(
+            {"definition": {"type": "web_search_20260318", "name": "web_search"}},
+            "messages.1.content.0.tool: a tool addition of type None",
+            id="addition-without-a-type",
+        ),
+        pytest.param(
+            {"type": "Tool_Definition", "definition": {"name": "t", "input_schema": {}}},
+            "messages.1.content.0.tool: a tool addition of type 'Tool_Definition'",
+            id="addition-of-another-spelling",
+        ),
+    ],
+)
+async def test_a_server_tool_a_message_adds_is_refused(upstream, stream, tool, named):
+    """A tool added mid-conversation (beta ``inline-tools-``) is checked as a ``tools`` entry is."""
+    body = _body(messages=_adding(tool))
+
+    with pytest.raises(ServerToolRefused) as refused:
+        await _call(stream, body, {"anthropic-beta": "inline-tools-2026-09-15"})
+
+    assert refused.value.status == 400
+    assert named in refused.value.message
+    assert upstream == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["messages", "stream_messages"])
+async def test_a_client_tool_a_message_adds_goes_through(upstream, stream):
+    lookup = {"name": "lookup", "description": "d", "input_schema": {"type": "object"}}
+    other = {"name": "other", "description": "d", "input_schema": {"type": "object"}}
+    messages = _adding(
+        {"type": "tool_reference", "name": "lookup"},
+        {"type": "tool_definition", "definition": other},
+    )
+    beta = "inline-tools-2026-09-15,mid-conversation-tool-changes-2026-07-01"
+
+    await _call(
+        stream,
+        _body(tools=[{**lookup, "defer_loading": True}], messages=messages),
+        {"anthropic-beta": beta},
+    )
+
+    (sent,) = upstream
+    assert sent["json"]["messages"] == messages
+    assert sent["headers"]["anthropic-beta"] == beta
 
 
 @pytest.mark.asyncio
@@ -171,6 +188,8 @@ async def test_client_tools_and_other_betas_go_through_unchanged(upstream, strea
         {"type": "memory_20250818", "name": "memory"},
         {"type": "computer_toolset_20260801"},
         {"type": "computer_20251124", "name": "computer", "display_width_px": 1024},
+        # Browser use drives a browser the caller runs: a client tool, as computer use is.
+        {"type": "browser_toolset_20260801"},
     ]
     beta = "claude-code-20250219,interleaved-thinking-2025-05-14,context-management-2025-06-27"
 

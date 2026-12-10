@@ -281,14 +281,22 @@ class _BetaRecorder(_NativeRecorder):
         )
 
 
+_BETA_1 = "interleaved-thinking-2025-05-14"
+_BETA_2 = "context-management-2025-06-27"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("headers", "forwarded"),
+    # Betas the native passthrough forwards, as it refuses the ones it cannot
+    # bill (serving.adapters.anthropic).
     [
-        pytest.param([("anthropic-beta", "b-1")], "b-1", id="lower"),
-        pytest.param([("Anthropic-Beta", "b-1")], "b-1", id="title"),
-        pytest.param([("ANTHROPIC-BETA", "b-1")], "b-1", id="upper"),
-        pytest.param([("Anthropic-Beta", "b-1"), ("anthropic-beta", "b-2")], "b-1", id="repeated"),
+        pytest.param([("anthropic-beta", _BETA_1)], _BETA_1, id="lower"),
+        pytest.param([("Anthropic-Beta", _BETA_1)], _BETA_1, id="title"),
+        pytest.param([("ANTHROPIC-BETA", _BETA_1)], _BETA_1, id="upper"),
+        pytest.param(
+            [("Anthropic-Beta", _BETA_1), ("anthropic-beta", _BETA_2)], _BETA_1, id="repeated"
+        ),
     ],
 )
 async def test_the_anthropic_beta_header_is_forwarded_in_any_case(

@@ -14,13 +14,15 @@ dropped on the way to a provider without the caller knowing:
 - ``chat`` and ``embeddings`` accept what the interactive endpoints accept.
 - ``messages`` accepts a fixed set of parameters, content blocks and tool kinds
   (:data:`_NATIVE_TOP_LEVEL`, :data:`_NATIVE_BLOCKS`): server tools, Files API
-  sources, containers, MCP servers and betas are refused until each is
-  accepted on its own. A route served through an OpenAI-compatible adapter only
-  translates a subset (:func:`openai_translation_problem`); a request outside
-  it needs a native Anthropic adapter on the route. The same rule filters the
-  candidates when the item runs (:class:`AdapterRequirement`): a fallback that
-  could not serve the item faithfully is never used, and the item fails rather
-  than degrades when no compatible candidate is left.
+  sources, containers, MCP servers, betas and a cache marker other than an
+  ``ephemeral`` one with the default five-minute lifetime are refused until
+  each is accepted on its own. A route
+  served through an OpenAI-compatible adapter only translates a subset
+  (:func:`openai_translation_problem`); a request outside it needs a native
+  Anthropic adapter on the route. The same rule filters the candidates when
+  the item runs (:class:`AdapterRequirement`): a fallback that could not serve
+  the item faithfully is never used, and the item fails rather than degrades
+  when no compatible candidate is left.
 - ``responses`` is restricted to independent, non-streaming, unstored
   requests: ``store`` must be omitted or false, and ``previous_response_id``,
   ``conversation``, ``background`` and ``stream`` are refused, as are hosted
@@ -37,6 +39,7 @@ from typing import TYPE_CHECKING, Any
 from pydantic import ValidationError
 
 from routing.model_selection import AUTO_MODEL_ID, AUTO_MODEL_PREFIX, is_auto_model_id
+from serving.adapters.anthropic import cache_marker_refusal, long_cache_lifetime
 from serving.adapters.anthropic_aliases import resolve_anthropic_alias
 from serving.adapters.reasoning_effort import declared_public_levels
 from serving.auto_mode import auto_mode_for
@@ -315,7 +318,20 @@ def native_messages_problem(body: dict[str, Any]) -> str | None:
     metadata = body.get("metadata")
     if metadata is not None and (not isinstance(metadata, dict) or set(metadata) - {"user_id"}):
         return "metadata: only user_id is accepted"
-    return None
+    # A route prices cache writes at the five-minute rate, and a one-hour write
+    # is billed above it: refused here as the native passthrough refuses it
+    # (serving.adapters.anthropic), when the batch is created rather than when
+    # the item runs.
+    lifetime = long_cache_lifetime(body)
+    if lifetime is not None:
+        path, ttl = lifetime
+        return (
+            f"{path}.ttl: a cache lifetime {_label(ttl)} is not supported in batches; "
+            "leave ttl out for the default 5 minutes"
+        )
+    # So is every other cache marker the passthrough refuses: one that is not
+    # an object, of a type other than ephemeral, or with another key or scope.
+    return cache_marker_refusal(body)
 
 
 def openai_translation_problem(body: dict[str, Any], adapter: Any = None) -> str | None:

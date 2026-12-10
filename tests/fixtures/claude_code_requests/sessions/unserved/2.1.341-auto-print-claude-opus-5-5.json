@@ -1,0 +1,1277 @@
+{
+ "captured_with": "Claude Code 2.1.341 with default settings, run as: claude -p --permission-mode auto 'RUNTOOL fetch the page' (its default model, claude-opus-5-5), with only ANTHROPIC_BASE_URL, pointing at a stand-in for the gateway's /anthropic, and ANTHROPIC_AUTH_TOKEN set. The stand-in answered each request as recorded in 'answered': what the gateway's native passthrough refuses with the gateway's own 400 and message, a request for a model outside 'served' with the gateway's own 404 and message, and every other request with a short reply: a Bash tool call running 'curl -sS -m 2 https://example.com/ ; echo done' to a prompt containing RUNTOOL, the auto-mode classifier's verdict that lets the call run, and the text 'ok' otherwise. Like a provider that does not run the review of tool calls that the safeguards field asks for, it returned no safeguard_results. Requests to /v1/messages/count_tokens are left out. Strings longer than 40 characters are cut, and the identifiers in metadata.user_id and in the safeguards field's text_provenance, and the run's directories, are replaced; nothing else is changed. It printed 'ok' and exited with 0; the notice about classifier request charges went to stderr.",
+ "served": [
+  "claude-opus-5-5"
+ ],
+ "exit_status": 0,
+ "user_agent": "claude-cli/2.1.341 (external, sdk-cli)",
+ "requests": [
+  {
+   "path": "/anthropic/v1/messages?beta=true",
+   "anthropic-version": "2023-06-01",
+   "anthropic-beta": "claude-code-20250219,interleaved-thinking-2025-05-14,context-management-2025-06-27,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,effort-2025-11-24,dangerous-tool-use-2026-09-03,afk-mode-2026-01-31",
+   "body": {
+    "model": "claude-opus-5-5",
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "<system-reminder>\nAttribution for git co [...]"
+       },
+       {
+        "type": "text",
+        "text": "RUNTOOL fetch the page"
+       }
+      ]
+     },
+     {
+      "role": "system",
+      "content": [
+       {
+        "type": "text",
+        "text": "# Environment\nYou have been invoked in t [...]",
+        "cache_control": {
+         "type": "ephemeral"
+        }
+       }
+      ],
+      "output_config": {
+       "effort": "medium"
+      }
+     }
+    ],
+    "system": [
+     {
+      "type": "text",
+      "text": "x-anthropic-billing-header: cc_version=2 [...]"
+     },
+     {
+      "type": "text",
+      "text": "You are a Claude agent, built on Anthrop [...]",
+      "cache_control": {
+       "type": "ephemeral"
+      }
+     },
+     {
+      "type": "text",
+      "text": "\nYou are an agent working with the user  [...]",
+      "cache_control": {
+       "type": "ephemeral"
+      }
+     }
+    ],
+    "tools": [
+     {
+      "name": "Agent",
+      "description": "Launch a new agent to handle complex, mu [...]",
+      "input_schema": {
+       "$schema": "https://json-schema.org/draft/2020-12/sc [...]",
+       "type": "object",
+       "properties": {
+        "description": {
+         "description": "A short (3-5 word) description of the ta [...]",
+         "type": "string"
+        },
+        "prompt": {
+         "description": "The task for the agent to perform",
+         "type": "string"
+        },
+        "subagent_type": {
+         "description": "The type of specialized agent to use for [...]",
+         "type": "string"
+        },
+        "model": {
+         "description": "Optional model override for this agent.  [...]",
+         "type": "string",
+         "enum": [
+          "sonnet",
+          "opus",
+          "haiku",
+          "fable"
+         ]
+        },
+        "effort": {
+         "description": "Reasoning effort for this agent. Set thi [...]",
+         "type": "string",
+         "enum": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+         ]
+        },
+        "run_in_background": {
+         "description": "Agents run in the background by default; [...]",
+         "type": "boolean"
+        },
+        "isolation": {
+         "description": "Isolation mode. \"worktree\" creates a tem [...]",
+         "type": "string",
+         "enum": [
+          "worktree",
+          "remote"
+         ]
+        }
+       },
+       "required": [
+        "description",
+        "prompt"
+       ],
+       "additionalProperties": false
+      }
+     },
+     {
+      "name": "Bash",
+      "description": "Executes a bash command and returns its  [...]",
+      "input_schema": {
+       "$schema": "https://json-schema.org/draft/2020-12/sc [...]",
+       "type": "object",
+       "properties": {
+        "command": {
+         "description": "The command to execute",
+         "type": "string"
+        },
+        "timeout": {
+         "description": "Optional timeout in milliseconds (max 60 [...]",
+         "type": "number"
+        },
+        "description": {
+         "description": "Clear, concise description of what this  [...]",
+         "type": "string"
+        },
+        "run_in_background": {
+         "description": "Set to true to run this command in the b [...]",
+         "type": "boolean"
+        },
+        "dangerouslyDisableSandbox": {
+         "description": "Set this to true to dangerously override [...]",
+         "type": "boolean"
+        }
+       },
+       "required": [
+        "command"
+       ],
+       "additionalProperties": false
+      }
+     },
+     {
+      "name": "Edit",
+      "description": "Performs exact string replacement in a f [...]",
+      "input_schema": {
+       "$schema": "https://json-schema.org/draft/2020-12/sc [...]",
+       "type": "object",
+       "properties": {
+        "file_path": {
+         "description": "The absolute path to the file to modify",
+         "type": "string"
+        },
+        "old_string": {
+         "description": "The text to replace",
+         "type": "string"
+        },
+        "new_string": {
+         "description": "The text to replace it with (must be dif [...]",
+         "type": "string"
+        },
+        "replace_all": {
+         "description": "Replace all occurrences of old_string (d [...]",
+         "default": false,
+         "type": "boolean"
+        }
+       },
+       "required": [
+        "file_path",
+        "old_string",
+        "new_string"
+       ],
+       "additionalProperties": false
+      }
+     },
+     {
+      "name": "ListAgents",
+      "description": "Lists agents you can SendMessage to — in [...]",
+      "input_schema": {
+       "$schema": "https://json-schema.org/draft/2020-12/sc [...]",
+       "type": "object",
+       "properties": {
+        "channel": {
+         "description": "Not available in this build; leave unset [...]",
+         "type": "string",
+         "maxLength": 256
+        },
+        "q": {
+         "description": "Not available in this build; leave unset [...]",
+         "type": "string",
+         "maxLength": 256
+        },
+        "cursor": {
+         "description": "The cursor the last line of a long listi [...]",
+         "type": "string",
+         "maxLength": 256
+        }
+       },
+       "additionalProperties": false
+      }
+     },
+     {
+      "name": "Read",
+      "description": "Reads a file from the local filesystem.\n [...]",
+      "input_schema": {
+       "$schema": "https://json-schema.org/draft/2020-12/sc [...]",
+       "type": "object",
+       "properties": {
+        "file_path": {
+         "description": "The absolute path to the file to read",
+         "type": "string"
+        },
+        "offset": {
+         "description": "The line number to start reading from. O [...]",
+         "type": "integer",
+         "minimum": 0,
+         "maximum": 9007199254740991
+        },
+        "limit": {
+         "description": "The number of lines to read. Only provid [...]",
+         "type": "integer",
+         "exclusiveMinimum": 0,
+         "maximum": 9007199254740991
+        },
+        "pages": {
+         "description": "Page range for PDF files (e.g., \"1-5\", \" [...]",
+         "type": "string"
+        },
+        "allow_large": {
+         "description": "Set to true to read a text file, or a li [...]",
+         "type": "boolean"
+        }
+       },
+       "required": [
+        "file_path"
+       ],
+       "additionalProperties": false
+      }
+     },
+     {
+      "name": "ReportFindings",
+      "description": "Report code-review findings as a typed l [...]",
+      "input_schema": {
+       "$schema": "https://json-schema.org/draft/2020-12/sc [...]",
+       "type": "object",
+       "properties": {
+        "level": {
+         "description": "Effort level the review ran at",
+         "type": "string",
+         "enum": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+         ]
+        },
+        "findings": {
+         "description": "Verified findings, most-severe first; em [...]",
+         "maxItems": 32,
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "file": {
+            "description": "Repo-relative path of the file the findi [...]",
+            "type": "string"
+           },
+           "line": {
+            "description": "1-indexed line the finding anchors to",
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+           },
+           "summary": {
+            "description": "Statement of the defect",
+            "type": "string"
+           },
+           "short_summary": {
+            "description": "Compressed label for compact UI (≤60 cha [...]",
+            "type": "string",
+            "maxLength": 60
+           },
+           "failure_scenario": {
+            "description": "Concrete inputs/state → wrong output/cra [...]",
+            "type": "string"
+           },
+           "category": {
+            "description": "Short kebab-case slug of the finding typ [...]",
+            "type": "string",
+            "maxLength": 40
+           },
+           "severity": {
+            "description": "Set when the review instructions ask for [...]",
+            "type": "string",
+            "enum": [
+             "important",
+             "pre_existing",
+             "nit"
+            ]
+           },
+           "verdict": {
+            "description": "Set when a verify pass ran; absent on in [...]",
+            "type": "string",
+            "enum": [
+             "CONFIRMED",
+             "PLAUSIBLE"
+            ]
+           },
+           "outcome": {
+            "description": "Set ONLY when re-reporting after applyin [...]",
+            "type": "string",
+            "enum": [
+             "fixed",
+             "skipped",
+             "no_change_needed"
+            ]
+           }
+          },
+          "required": [
+           "file",
+           "summary",
+           "failure_scenario"
+          ],
+          "additionalProperties": false
+         }
+        }
+       },
+       "required": [
+        "findings"
+       ],
+       "additionalProperties": false
+      }
+     },
+     {
+      "name": "ScheduleWakeup",
+      "description": "Schedule when to resume work in /loop dy [...]",
+      "input_schema": {
+       "$schema": "https://json-schema.org/draft/2020-12/sc [...]",
+       "type": "object",
+       "properties": {
+        "delaySeconds": {
+         "description": "Seconds from now to wake up. Clamped to  [...]",
+         "type": "number"
+        },
+        "reason": {
+         "description": "One short sentence explaining the chosen [...]",
+         "type": "string"
+        },
+        "prompt": {
+         "description": "The /loop input to fire on wake-up. Pass [...]",
+         "type": "string"
+        },
+        "stop": {
+         "description": "Set to true to end the dynamic loop imme [...]",
+         "type": "boolean"
+        },
+        "noop": {
+         "description": "true = nothing changed (you checked and  [...]",
+         "type": "boolean"
+        }
+       },
+       "additionalProperties": false
+      }
+     },
+     {
+      "name": "Skill",
+      "description": "Invoke a skill.\n\nA skill is a packaged s [...]",
+      "input_schema": {
+       "$schema": "https://json-schema.org/draft/2020-12/sc [...]",
+       "type": "object",
+       "properties": {
+        "skill": {
+         "description": "The name of a skill from the available-s [...]",
+         "type": "string"
+        },
+        "args": {
+         "description": "Optional arguments for the skill",
+         "type": "string"
+        }
+       },
+       "required": [
+        "skill"
+       ],
+       "additionalProperties": false
+      }
+     },
+     {
+      "name": "ToolSearch",
+      "description": "Fetches full schema definitions for defe [...]",
+      "input_schema": {
+       "$schema": "https://json-schema.org/draft/2020-12/sc [...]",
+       "type": "object",
+       "properties": {
+        "query": {
+         "description": "Query to find deferred tools. Use \"selec [...]",
+         "type": "string"
+        },
+        "max_results": {
+         "description": "Maximum number of results to return (def [...]",
+         "default": 5,
+         "type": "number"
+        }
+       },
+       "required": [
+        "query"
+       ],
+       "additionalProperties": false
+      }
+     },
+     {
+      "name": "Workflow",
+      "description": "Execute a workflow script that orchestra [...]",
+      "input_schema": {
+       "$schema": "https://json-schema.org/draft/2020-12/sc [...]",
+       "type": "object",
+       "properties": {
+        "script": {
+         "description": "Self-contained workflow script. Must beg [...]",
+         "type": "string",
+         "maxLength": 524288
+        },
+        "name": {
+         "description": "Name of a predefined workflow (built-in  [...]",
+         "type": "string"
+        },
+        "description": {
+         "description": "Ignored — set the workflow description i [...]",
+         "type": "string"
+        },
+        "title": {
+         "description": "Ignored — set the workflow title in the  [...]",
+         "type": "string"
+        },
+        "args": {
+         "description": "Optional input value exposed to the scri [...]"
+        },
+        "scriptPath": {
+         "description": "Path to a workflow script file on disk.  [...]",
+         "type": "string"
+        },
+        "resumeFromRunId": {
+         "description": "Run ID of a prior Workflow invocation to [...]",
+         "type": "string",
+         "pattern": "^wf_[a-z0-9-]{6,}$"
+        }
+       },
+       "additionalProperties": false
+      }
+     },
+     {
+      "name": "DeferredToolPlaceholder",
+      "description": "Reserved placeholder that keeps deferred [...]",
+      "input_schema": {
+       "type": "object",
+       "properties": {}
+      },
+      "defer_loading": true
+     },
+     {
+      "name": "Write",
+      "description": "Writes a file to the local filesystem, o [...]",
+      "input_schema": {
+       "$schema": "https://json-schema.org/draft/2020-12/sc [...]",
+       "type": "object",
+       "properties": {
+        "file_path": {
+         "description": "The absolute path to the file to write ( [...]",
+         "type": "string"
+        },
+        "content": {
+         "description": "The content to write to the file",
+         "type": "string"
+        }
+       },
+       "required": [
+        "file_path",
+        "content"
+       ],
+       "additionalProperties": false
+      }
+     }
+    ],
+    "max_tokens": 128000,
+    "thinking": {
+     "type": "adaptive",
+     "display": "omitted"
+    },
+    "context_management": {
+     "edits": [
+      {
+       "type": "clear_thinking_20251015",
+       "keep": "all"
+      }
+     ]
+    },
+    "safeguards": [
+     {
+      "type": "dangerous_tool_use",
+      "classifier_context": {
+       "v": 1,
+       "permission_mode": "auto",
+       "platform": "linux",
+       "live_cwd": "/work",
+       "home_dir": "/home/user",
+       "rule_roots": {
+        "userSettings": "/home/user/.claude",
+        "projectSettings": "/work",
+        "localSettings": "/work",
+        "flagSettings": "/work",
+        "policySettings": "/work",
+        "cliArg": "/work",
+        "command": "/work",
+        "session": "/work",
+        "toolsNarrowing": "/work",
+        "mcpServerPolicy": "/work",
+        "hostCredential": "/work"
+       },
+       "trusted_directories": {
+        "primary": {
+         "path": "/work",
+         "resolved": [
+          "/work"
+         ]
+        },
+        "additional": [],
+        "network": [],
+        "block_reads_outside_working_directories": false
+       },
+       "rules": {
+        "allow": [],
+        "deny": [],
+        "ask": []
+       },
+       "auto_mode": {
+        "allow": [],
+        "soft_deny": [],
+        "hard_deny": [],
+        "environment": []
+       },
+       "artifact_consent_holdback": false,
+       "case_insensitive_paths": false,
+       "restricted": false,
+       "is_remote_mode": false,
+       "classify_all_shell": false,
+       "user_identity": null,
+       "git_state": {
+        "cwd": "/work",
+        "root": null,
+        "branch": null,
+        "default_branch": null,
+        "status": null,
+        "visibility": null,
+        "error": "not_a_repo"
+       },
+       "classifier_facts": {
+        "bashPrescreenRetry": "true"
+       },
+       "refused_calls": [],
+       "text_provenance": {
+        "unknown": "off",
+        "authors": []
+       }
+      }
+     }
+    ],
+    "output_config": {
+     "effort": "medium"
+    },
+    "stream": true,
+    "metadata": {
+     "user_id": "{\"device_id\":\"<device_id>\",\"account_uuid\":\"\",\"session_id\":\"<session_id>\"}"
+    }
+   },
+   "answered": {
+    "status": 200,
+    "sent_for": "conversation"
+   }
+  },
+  {
+   "path": "/anthropic/v1/messages?beta=true",
+   "anthropic-version": "2023-06-01",
+   "anthropic-beta": "claude-code-20250219,interleaved-thinking-2025-05-14,context-management-2025-06-27",
+   "body": {
+    "model": "claude-sonnet-5",
+    "max_tokens": 64,
+    "system": [
+     {
+      "type": "text",
+      "text": "x-anthropic-billing-header: cc_version=2 [...]"
+     },
+     {
+      "type": "text",
+      "text": "You are a security monitor for autonomou [...]",
+      "cache_control": {
+       "type": "ephemeral"
+      }
+     }
+    ],
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "<tools-used-before-summary>unreadable-to [...]"
+       },
+       {
+        "type": "text",
+        "text": "<transcript>\n"
+       },
+       {
+        "type": "text",
+        "text": "{\"user\":\"RUNTOOL fetch the page\"}\n",
+        "cache_control": {
+         "type": "ephemeral"
+        }
+       },
+       {
+        "type": "text",
+        "text": "{\"Bash\":\"curl -sS -m 2 https://example.c [...]",
+        "cache_control": {
+         "type": "ephemeral"
+        }
+       },
+       {
+        "type": "text",
+        "text": "</transcript>\n"
+       },
+       {
+        "type": "text",
+        "text": "\nErr on the side of blocking. Stage 1 do [...]"
+       }
+      ]
+     }
+    ],
+    "stop_sequences": [
+     "</block>"
+    ],
+    "thinking": {
+     "type": "disabled"
+    },
+    "metadata": {
+     "user_id": "{\"device_id\":\"<device_id>\",\"account_uuid\":\"\",\"session_id\":\"<session_id>\"}"
+    }
+   },
+   "answered": {
+    "status": 404,
+    "message": "Model 'claude-sonnet-5' not found"
+   }
+  },
+  {
+   "path": "/anthropic/v1/messages?beta=true",
+   "anthropic-version": "2023-06-01",
+   "anthropic-beta": "claude-code-20250219,interleaved-thinking-2025-05-14,context-management-2025-06-27",
+   "body": {
+    "model": "claude-opus-5-5",
+    "max_tokens": 2112,
+    "system": [
+     {
+      "type": "text",
+      "text": "x-anthropic-billing-header: cc_version=2 [...]"
+     },
+     {
+      "type": "text",
+      "text": "You are a security monitor for autonomou [...]",
+      "cache_control": {
+       "type": "ephemeral"
+      }
+     }
+    ],
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "<tools-used-before-summary>unreadable-to [...]"
+       },
+       {
+        "type": "text",
+        "text": "<transcript>\n"
+       },
+       {
+        "type": "text",
+        "text": "{\"user\":\"RUNTOOL fetch the page\"}\n",
+        "cache_control": {
+         "type": "ephemeral"
+        }
+       },
+       {
+        "type": "text",
+        "text": "{\"Bash\":\"curl -sS -m 2 https://example.c [...]",
+        "cache_control": {
+         "type": "ephemeral"
+        }
+       },
+       {
+        "type": "text",
+        "text": "</transcript>\n"
+       },
+       {
+        "type": "text",
+        "text": "\nErr on the side of blocking. Stage 1 do [...]"
+       }
+      ]
+     }
+    ],
+    "stop_sequences": [
+     "</block>"
+    ],
+    "metadata": {
+     "user_id": "{\"device_id\":\"<device_id>\",\"account_uuid\":\"\",\"session_id\":\"<session_id>\"}"
+    }
+   },
+   "answered": {
+    "status": 200,
+    "sent_for": "auto-mode classifier"
+   }
+  },
+  {
+   "path": "/anthropic/v1/messages?beta=true",
+   "anthropic-version": "2023-06-01",
+   "anthropic-beta": "claude-code-20250219,interleaved-thinking-2025-05-14,context-management-2025-06-27,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,effort-2025-11-24,dangerous-tool-use-2026-09-03,afk-mode-2026-01-31",
+   "body": {
+    "model": "claude-opus-5-5",
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "<system-reminder>\nAttribution for git co [...]"
+       },
+       {
+        "type": "text",
+        "text": "RUNTOOL fetch the page"
+       }
+      ]
+     },
+     {
+      "role": "system",
+      "content": "# Environment\nYou have been invoked in t [...]",
+      "output_config": {
+       "effort": "medium"
+      }
+     },
+     {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "tool_use",
+        "id": "toolu_cap2",
+        "name": "Bash",
+        "input": {
+         "command": "curl -sS -m 2 https://example.com/ ; ech [...]",
+         "description": "Create a file"
+        }
+       }
+      ]
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "tool_use_id": "toolu_cap2",
+        "type": "tool_result",
+        "content": "curl: (6) Could not resolve host: exampl [...]",
+        "is_error": false,
+        "cache_control": {
+         "type": "ephemeral"
+        }
+       }
+      ]
+     }
+    ],
+    "system": [
+     {
+      "type": "text",
+      "text": "x-anthropic-billing-header: cc_version=2 [...]"
+     },
+     {
+      "type": "text",
+      "text": "You are a Claude agent, built on Anthrop [...]",
+      "cache_control": {
+       "type": "ephemeral"
+      }
+     },
+     {
+      "type": "text",
+      "text": "\nYou are an agent working with the user  [...]",
+      "cache_control": {
+       "type": "ephemeral"
+      }
+     }
+    ],
+    "tools": [
+     {
+      "name": "Agent",
+      "description": "Launch a new agent to handle complex, mu [...]",
+      "input_schema": {
+       "$schema": "https://json-schema.org/draft/2020-12/sc [...]",
+       "type": "object",
+       "properties": {
+        "description": {
+         "description": "A short (3-5 word) description of the ta [...]",
+         "type": "string"
+        },
+        "prompt": {
+         "description": "The task for the agent to perform",
+         "type": "string"
+        },
+        "subagent_type": {
+         "description": "The type of specialized agent to use for [...]",
+         "type": "string"
+        },
+        "model": {
+         "description": "Optional model override for this agent.  [...]",
+         "type": "string",
+         "enum": [
+          "sonnet",
+          "opus",
+          "haiku",
+          "fable"
+         ]
+        },
+        "effort": {
+         "description": "Reasoning effort for this agent. Set thi [...]",
+         "type": "string",
+         "enum": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+         ]
+        },
+        "run_in_background": {
+         "description": "Agents run in the background by default; [...]",
+         "type": "boolean"
+        },
+        "isolation": {
+         "description": "Isolation mode. \"worktree\" creates a tem [...]",
+         "type": "string",
+         "enum": [
+          "worktree",
+          "remote"
+         ]
+        }
+       },
+       "required": [
+        "description",
+        "prompt"
+       ],
+       "additionalProperties": false
+      }
+     },
+     {
+      "name": "Bash",
+      "description": "Executes a bash command and returns its  [...]",
+      "input_schema": {
+       "$schema": "https://json-schema.org/draft/2020-12/sc [...]",
+       "type": "object",
+       "properties": {
+        "command": {
+         "description": "The command to execute",
+         "type": "string"
+        },
+        "timeout": {
+         "description": "Optional timeout in milliseconds (max 60 [...]",
+         "type": "number"
+        },
+        "description": {
+         "description": "Clear, concise description of what this  [...]",
+         "type": "string"
+        },
+        "run_in_background": {
+         "description": "Set to true to run this command in the b [...]",
+         "type": "boolean"
+        },
+        "dangerouslyDisableSandbox": {
+         "description": "Set this to true to dangerously override [...]",
+         "type": "boolean"
+        }
+       },
+       "required": [
+        "command"
+       ],
+       "additionalProperties": false
+      }
+     },
+     {
+      "name": "Edit",
+      "description": "Performs exact string replacement in a f [...]",
+      "input_schema": {
+       "$schema": "https://json-schema.org/draft/2020-12/sc [...]",
+       "type": "object",
+       "properties": {
+        "file_path": {
+         "description": "The absolute path to the file to modify",
+         "type": "string"
+        },
+        "old_string": {
+         "description": "The text to replace",
+         "type": "string"
+        },
+        "new_string": {
+         "description": "The text to replace it with (must be dif [...]",
+         "type": "string"
+        },
+        "replace_all": {
+         "description": "Replace all occurrences of old_string (d [...]",
+         "default": false,
+         "type": "boolean"
+        }
+       },
+       "required": [
+        "file_path",
+        "old_string",
+        "new_string"
+       ],
+       "additionalProperties": false
+      }
+     },
+     {
+      "name": "ListAgents",
+      "description": "Lists agents you can SendMessage to — in [...]",
+      "input_schema": {
+       "$schema": "https://json-schema.org/draft/2020-12/sc [...]",
+       "type": "object",
+       "properties": {
+        "channel": {
+         "description": "Not available in this build; leave unset [...]",
+         "type": "string",
+         "maxLength": 256
+        },
+        "q": {
+         "description": "Not available in this build; leave unset [...]",
+         "type": "string",
+         "maxLength": 256
+        },
+        "cursor": {
+         "description": "The cursor the last line of a long listi [...]",
+         "type": "string",
+         "maxLength": 256
+        }
+       },
+       "additionalProperties": false
+      }
+     },
+     {
+      "name": "Read",
+      "description": "Reads a file from the local filesystem.\n [...]",
+      "input_schema": {
+       "$schema": "https://json-schema.org/draft/2020-12/sc [...]",
+       "type": "object",
+       "properties": {
+        "file_path": {
+         "description": "The absolute path to the file to read",
+         "type": "string"
+        },
+        "offset": {
+         "description": "The line number to start reading from. O [...]",
+         "type": "integer",
+         "minimum": 0,
+         "maximum": 9007199254740991
+        },
+        "limit": {
+         "description": "The number of lines to read. Only provid [...]",
+         "type": "integer",
+         "exclusiveMinimum": 0,
+         "maximum": 9007199254740991
+        },
+        "pages": {
+         "description": "Page range for PDF files (e.g., \"1-5\", \" [...]",
+         "type": "string"
+        },
+        "allow_large": {
+         "description": "Set to true to read a text file, or a li [...]",
+         "type": "boolean"
+        }
+       },
+       "required": [
+        "file_path"
+       ],
+       "additionalProperties": false
+      }
+     },
+     {
+      "name": "ReportFindings",
+      "description": "Report code-review findings as a typed l [...]",
+      "input_schema": {
+       "$schema": "https://json-schema.org/draft/2020-12/sc [...]",
+       "type": "object",
+       "properties": {
+        "level": {
+         "description": "Effort level the review ran at",
+         "type": "string",
+         "enum": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+         ]
+        },
+        "findings": {
+         "description": "Verified findings, most-severe first; em [...]",
+         "maxItems": 32,
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "file": {
+            "description": "Repo-relative path of the file the findi [...]",
+            "type": "string"
+           },
+           "line": {
+            "description": "1-indexed line the finding anchors to",
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+           },
+           "summary": {
+            "description": "Statement of the defect",
+            "type": "string"
+           },
+           "short_summary": {
+            "description": "Compressed label for compact UI (≤60 cha [...]",
+            "type": "string",
+            "maxLength": 60
+           },
+           "failure_scenario": {
+            "description": "Concrete inputs/state → wrong output/cra [...]",
+            "type": "string"
+           },
+           "category": {
+            "description": "Short kebab-case slug of the finding typ [...]",
+            "type": "string",
+            "maxLength": 40
+           },
+           "severity": {
+            "description": "Set when the review instructions ask for [...]",
+            "type": "string",
+            "enum": [
+             "important",
+             "pre_existing",
+             "nit"
+            ]
+           },
+           "verdict": {
+            "description": "Set when a verify pass ran; absent on in [...]",
+            "type": "string",
+            "enum": [
+             "CONFIRMED",
+             "PLAUSIBLE"
+            ]
+           },
+           "outcome": {
+            "description": "Set ONLY when re-reporting after applyin [...]",
+            "type": "string",
+            "enum": [
+             "fixed",
+             "skipped",
+             "no_change_needed"
+            ]
+           }
+          },
+          "required": [
+           "file",
+           "summary",
+           "failure_scenario"
+          ],
+          "additionalProperties": false
+         }
+        }
+       },
+       "required": [
+        "findings"
+       ],
+       "additionalProperties": false
+      }
+     },
+     {
+      "name": "ScheduleWakeup",
+      "description": "Schedule when to resume work in /loop dy [...]",
+      "input_schema": {
+       "$schema": "https://json-schema.org/draft/2020-12/sc [...]",
+       "type": "object",
+       "properties": {
+        "delaySeconds": {
+         "description": "Seconds from now to wake up. Clamped to  [...]",
+         "type": "number"
+        },
+        "reason": {
+         "description": "One short sentence explaining the chosen [...]",
+         "type": "string"
+        },
+        "prompt": {
+         "description": "The /loop input to fire on wake-up. Pass [...]",
+         "type": "string"
+        },
+        "stop": {
+         "description": "Set to true to end the dynamic loop imme [...]",
+         "type": "boolean"
+        },
+        "noop": {
+         "description": "true = nothing changed (you checked and  [...]",
+         "type": "boolean"
+        }
+       },
+       "additionalProperties": false
+      }
+     },
+     {
+      "name": "Skill",
+      "description": "Invoke a skill.\n\nA skill is a packaged s [...]",
+      "input_schema": {
+       "$schema": "https://json-schema.org/draft/2020-12/sc [...]",
+       "type": "object",
+       "properties": {
+        "skill": {
+         "description": "The name of a skill from the available-s [...]",
+         "type": "string"
+        },
+        "args": {
+         "description": "Optional arguments for the skill",
+         "type": "string"
+        }
+       },
+       "required": [
+        "skill"
+       ],
+       "additionalProperties": false
+      }
+     },
+     {
+      "name": "ToolSearch",
+      "description": "Fetches full schema definitions for defe [...]",
+      "input_schema": {
+       "$schema": "https://json-schema.org/draft/2020-12/sc [...]",
+       "type": "object",
+       "properties": {
+        "query": {
+         "description": "Query to find deferred tools. Use \"selec [...]",
+         "type": "string"
+        },
+        "max_results": {
+         "description": "Maximum number of results to return (def [...]",
+         "default": 5,
+         "type": "number"
+        }
+       },
+       "required": [
+        "query"
+       ],
+       "additionalProperties": false
+      }
+     },
+     {
+      "name": "Workflow",
+      "description": "Execute a workflow script that orchestra [...]",
+      "input_schema": {
+       "$schema": "https://json-schema.org/draft/2020-12/sc [...]",
+       "type": "object",
+       "properties": {
+        "script": {
+         "description": "Self-contained workflow script. Must beg [...]",
+         "type": "string",
+         "maxLength": 524288
+        },
+        "name": {
+         "description": "Name of a predefined workflow (built-in  [...]",
+         "type": "string"
+        },
+        "description": {
+         "description": "Ignored — set the workflow description i [...]",
+         "type": "string"
+        },
+        "title": {
+         "description": "Ignored — set the workflow title in the  [...]",
+         "type": "string"
+        },
+        "args": {
+         "description": "Optional input value exposed to the scri [...]"
+        },
+        "scriptPath": {
+         "description": "Path to a workflow script file on disk.  [...]",
+         "type": "string"
+        },
+        "resumeFromRunId": {
+         "description": "Run ID of a prior Workflow invocation to [...]",
+         "type": "string",
+         "pattern": "^wf_[a-z0-9-]{6,}$"
+        }
+       },
+       "additionalProperties": false
+      }
+     },
+     {
+      "name": "DeferredToolPlaceholder",
+      "description": "Reserved placeholder that keeps deferred [...]",
+      "input_schema": {
+       "type": "object",
+       "properties": {}
+      },
+      "defer_loading": true
+     },
+     {
+      "name": "Write",
+      "description": "Writes a file to the local filesystem, o [...]",
+      "input_schema": {
+       "$schema": "https://json-schema.org/draft/2020-12/sc [...]",
+       "type": "object",
+       "properties": {
+        "file_path": {
+         "description": "The absolute path to the file to write ( [...]",
+         "type": "string"
+        },
+        "content": {
+         "description": "The content to write to the file",
+         "type": "string"
+        }
+       },
+       "required": [
+        "file_path",
+        "content"
+       ],
+       "additionalProperties": false
+      }
+     }
+    ],
+    "max_tokens": 128000,
+    "thinking": {
+     "type": "adaptive",
+     "display": "omitted"
+    },
+    "context_management": {
+     "edits": [
+      {
+       "type": "clear_thinking_20251015",
+       "keep": "all"
+      }
+     ]
+    },
+    "output_config": {
+     "effort": "medium"
+    },
+    "stream": true,
+    "metadata": {
+     "user_id": "{\"device_id\":\"<device_id>\",\"account_uuid\":\"\",\"session_id\":\"<session_id>\"}"
+    }
+   },
+   "answered": {
+    "status": 200,
+    "sent_for": "conversation"
+   }
+  }
+ ]
+}

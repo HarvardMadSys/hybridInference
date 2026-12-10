@@ -48,6 +48,7 @@ from routing.routers import (
 from routing.telemetry import http_status_of, is_uncharged_failure
 from serving.accounting import Money, get_accounting_policy
 from serving.adapters import dispatch_watch
+from serving.adapters.anthropic import unbilled_work_refusal
 from serving.adapters.anthropic_aliases import resolve_anthropic_alias
 from serving.adapters.anthropic_translator import (
     ATTEMPT_START_SINK_KEY,
@@ -3356,6 +3357,26 @@ async def execute_messages(
             refused := _undeclared_mapped_effort(body, adapter)
         ):
             return _messages_error(400, refused.message)
+        # The native passthrough forwards this body and the beta header as sent,
+        # and refuses work it cannot bill (serving.adapters.anthropic). Asked
+        # here too, before the claim, so that a streamed request is answered
+        # with a 400 rather than inside a stream that already said 200.
+        if adapter.native_format == "anthropic" and (
+            unbillable := unbilled_work_refusal(body, forwarded_headers)
+        ):
+            logger.warning(f"[{request_id}] Refused before dispatch: {unbillable}")
+            if carry is None:
+                _log_rejection(  # its row is written after the 4xx is sent
+                    ctx,
+                    services,
+                    status_code=400,
+                    error_code="invalid_request",
+                    reason=unbillable,
+                    user=user_ctx,
+                    model_id=model_id,
+                    prompt=body.get("messages") or "",
+                )
+            return _messages_error(400, unbillable)
         dispatch_claim = health_registry.begin_dispatch(dispatch_endpoint_id)
         if dispatch_claim is None:
             return _messages_error(

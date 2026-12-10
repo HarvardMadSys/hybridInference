@@ -346,6 +346,136 @@ def test_messages_batch_requests_refuse_what_is_not_accepted_yet(body):
     assert targets.native_messages_problem(full) is not None
 
 
+_HOUR = {"type": "ephemeral", "ttl": "1h"}
+
+
+@pytest.mark.parametrize(
+    ("extra", "path"),
+    [
+        ({"system": [{"type": "text", "text": "s", "cache_control": _HOUR}]}, "system.0"),
+        ({"tools": [{"name": "t", "input_schema": {}, "cache_control": _HOUR}]}, "tools.0"),
+        (
+            {
+                "messages": [
+                    {"role": "user", "content": [{"type": "text", "text": "hi"}]},
+                    {"role": "assistant", "content": "ok"},
+                    {
+                        "role": "user",
+                        "content": [{"type": "text", "text": "x", "cache_control": _HOUR}],
+                    },
+                ]
+            },
+            "messages.2.content.0",
+        ),
+        (
+            {
+                "messages": [
+                    {"role": "user", "content": "run it"},
+                    {
+                        "role": "assistant",
+                        "content": [{"type": "tool_use", "id": "t1", "name": "t", "input": {}}],
+                    },
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": "t1",
+                                "content": [{"type": "text", "text": "r", "cache_control": _HOUR}],
+                            }
+                        ],
+                    },
+                ]
+            },
+            "messages.2.content.0.content.0",
+        ),
+    ],
+    ids=["system", "tool", "message", "tool-result"],
+)
+def test_messages_batch_requests_refuse_a_cache_lifetime_above_five_minutes(extra, path):
+    """A route prices cache writes at the five-minute rate; a one-hour write is billed above it."""
+    body = {
+        "model": "m",
+        "max_tokens": 10,
+        "messages": [{"role": "user", "content": "hi"}],
+        **extra,
+    }
+
+    assert targets.native_messages_problem(body) == (
+        f"{path}.cache_control.ttl: a cache lifetime '1h' is not supported in batches; "
+        "leave ttl out for the default 5 minutes"
+    )
+    five_minutes = json.loads(json.dumps(body).replace('"1h"', '"5m"'))
+    assert targets.native_messages_problem(five_minutes) is None
+
+
+@pytest.mark.parametrize(
+    ("marker", "refusal"),
+    [
+        (
+            "ephemeral",
+            "`system.0.cache_control` must be an object, not a string: this gateway checks "
+            "every cache marker before it forwards a request.",
+        ),
+        (
+            {"type": "persistent"},
+            "`system.0.cache_control.type` 'persistent' is not available through this "
+            "gateway, which forwards only `ephemeral` cache markers.",
+        ),
+        (
+            {"type": "ephemeral", "pin": True},
+            "`system.0.cache_control.pin` is not available through this gateway, which "
+            "forwards only a cache marker's `type`, `ttl` and `scope`.",
+        ),
+        (
+            {"type": "ephemeral", "scope": "organization"},
+            "`system.0.cache_control.scope` 'organization' is not available through this "
+            "gateway, which forwards only the `global` scope.",
+        ),
+    ],
+    ids=["not-an-object", "another-type", "another-key", "another-scope"],
+)
+def test_messages_batch_requests_refuse_a_cache_marker_the_passthrough_refuses(marker, refusal):
+    """Refused when the batch is created, not only when the item runs."""
+    body = {
+        "model": "m",
+        "max_tokens": 10,
+        "messages": [{"role": "user", "content": "hi"}],
+        "system": [{"type": "text", "text": "s", "cache_control": marker}],
+    }
+
+    assert targets.native_messages_problem(body) == refusal
+    global_scope = {"type": "ephemeral", "ttl": "5m", "scope": "global"}
+    body["system"][0]["cache_control"] = global_scope
+    assert targets.native_messages_problem(body) is None
+
+
+@pytest.mark.parametrize(
+    ("ttl", "named"),
+    [
+        ({"hours": 1}, "a cache lifetime of JSON type dict"),
+        (3600, "a cache lifetime of JSON type int"),
+        ("1h\n[ERROR] forged", "a cache lifetime '1h\\n[ERROR] forged'"),
+    ],
+    ids=["object", "number", "control-characters"],
+)
+def test_a_cache_lifetime_in_a_batch_is_named_once_whatever_its_type(ttl, named):
+    """A lifetime that is not a string is named by its JSON type; a string, escaped."""
+    body = {
+        "model": "m",
+        "max_tokens": 10,
+        "messages": [{"role": "user", "content": "hi"}],
+        "system": [
+            {"type": "text", "text": "s", "cache_control": {"type": "ephemeral", "ttl": ttl}}
+        ],
+    }
+
+    assert targets.native_messages_problem(body) == (
+        f"system.0.cache_control.ttl: {named} is not supported in batches; "
+        "leave ttl out for the default 5 minutes"
+    )
+
+
 async def _admit_responses(body: dict[str, Any]) -> None:
     ctx = SimpleNamespace(
         _models={}, routes={}, services=None, user_ctx={}, visibility_resolver=None

@@ -81,6 +81,16 @@ Most fields can also be set on a route, where the route's value wins. `id` and
 | `pricing_schedule` | dict | | Price windows by time of day; see [Calendar-aware prices](#calendar-aware-prices) |
 | `pricing_source` | dict | | Follow a provider's published prices; see [Automatic DeepSeek prices](#automatic-deepseek-prices). `null` on a route keeps that route's own prices |
 
+A request is charged its route's `pricing`, one price for each kind of token
+whatever the request asks for: `input_cache_writes` is the price of a
+five-minute cache write, and no price depends on the prompt's length. On a
+route served by the native Anthropic adapter, the gateway refuses what
+Anthropic bills above these prices, such as a one-hour cache or fast mode (see
+[What the Gateway Refuses](claude-code-setup.md#what-the-gateway-refuses)). A
+request to a provider that bills long prompts at a higher rate is still charged
+at these prices: give such a model the prices of its long-prompt rate, or a
+long prompt costs the operator more than the gateway charges for it.
+
 A model also takes `route` (below), `router` and `router_params` (see
 [Choosing a router per model](routing.md#choosing-a-router-per-model)), and
 `required_role`, the lowest user role that can see and call the model.
