@@ -49,7 +49,10 @@ SCRUB_BUDGET_S = 0.05
 #: provider-key probe scrubs everything it read).
 BODY_BUDGET_S = 0.25
 
-#: Runs that made a pattern quadratic, or would have, each repeated to fill the text.
+#: Runs that made a pattern quadratic, or would have, each repeated to fill the
+#: text; and the two that cost the linear patterns most, the last two, each of
+#: whose repeats has the shape of an IP literal that ``ipaddress`` refuses only
+#: by raising.
 RUNS = {
     "spaces": " ",
     "tabs and newlines": "\t\n",
@@ -64,6 +67,8 @@ RUNS = {
     "commas": ", ",
     "closing brackets": " ]",
     "full stops": " .",
+    "bracketed numbers": "[1]",
+    "colon-separated numbers": ":1: ",
 }
 _RUN_PARAMS = [pytest.param(run, id=name) for name, run in RUNS.items()]
 

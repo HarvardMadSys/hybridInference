@@ -184,14 +184,16 @@ async def test_a_page_of_long_errors_does_not_hold_the_loop(pool, monkeypatch):
     Each row's error is scrubbed on the event loop as the page is built. The
     patterns that took time quadratic in a run of spaces or of dotted labels
     spent about a quarter of a second on one 4096-character row, so a page of
-    200 held the gateway's only event loop for most of a minute.
+    200 held the gateway's only event loop for most of a minute. A run of
+    bracketed numbers costs the linear ones most, as each has the shape of an
+    IP literal that ``ipaddress`` refuses by raising.
     """
     pool, users = pool
     monkeypatch.setattr(user_routes, "RECENT_REQUESTS_WINDOW", 1000)
     user = f"u-recent-{uuid.uuid4().hex[:10]}"
     users.append(user)
     now = datetime.now(UTC)
-    runs = [" ", "a.", "a-", "1.", "a.b-", "\t\n"]
+    runs = [" ", "a.", "a-", "1.", "a.b-", "\t\n", "[1]"]
     width = LOGGED_ERROR_MAX_CHARS - len("Model 'ab' not found")
     async with pool.acquire() as conn:
         await conn.executemany(
