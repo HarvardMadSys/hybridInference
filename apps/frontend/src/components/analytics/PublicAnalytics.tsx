@@ -41,28 +41,53 @@ let counterStarted = false;
 const RESTORE_EVENTS = ['resume', 'visibilitychange', 'pageshow'] as const;
 
 /**
- * Drop the token and the history password again whenever the browser shows
- * this document from its back-forward cache, the counter still in it: the
- * pages the tab showed meanwhile shared its sessionStorage, and one may have
- * signed in or been given the password.
+ * Keep the token and the history password from the counter's handlers when
+ * the browser shows this document again from its back-forward cache, the
+ * counter still in it: the pages the tab showed meanwhile shared its
+ * sessionStorage, and one may have signed in or been given the password.
  *
- * Waiting for `pageshow` would be too late: Chrome fires `resume` and
- * `visibilitychange` first, and a handler the counter added for either would
- * read both values. These listeners are added on window in the capture phase,
- * before the counter can be added: an event fired at the document reaches them
- * before any listener on it, and any listener the counter adds on window comes
- * after them. They drop both values on every such event -- a counted document
- * never keeps either itself, so a needless drop costs nothing -- and last as
- * long as the document, as the counter does once added.
+ * Both values are dropped again. Waiting for `pageshow` would be too late:
+ * Chrome fires `resume` and `visibilitychange` first, and a handler the counter
+ * added for either would read both. These listeners are added on window in the
+ * capture phase, before the counter can be added: an event fired at the
+ * document reaches them before any listener on it, and any listener the counter
+ * adds on window comes after them. They drop both values on every such event --
+ * a counted document never keeps either itself, so a needless drop costs
+ * nothing.
  *
- * Nothing here holds back a timer or other task the counter scheduled before
- * the page was cached. Chrome runs those only after all three events, so they
- * find nothing either; but that order is the browser's, not this page's.
+ * Dropping them is not enough. After `pageshow` Chrome delivers the `storage`
+ * events the tab's sessionStorage raised while the page was cached, and each
+ * carries the value a later page wrote, whatever the storage holds by then. A
+ * `storage` event is fired at the window and goes no further, and a capturing
+ * listener there, added before the counter can be, stops every one for
+ * sessionStorage before any listener the counter adds on window, or as
+ * `onstorage`, sees it. A counted document has no use for them. Those for
+ * localStorage, which carry the theme between tabs, pass.
+ *
+ * All of these last as long as the document, as the counter does once added.
+ * They reach listeners on this window and its document only: a same-origin
+ * frame the counter creates gets its own copy of every `storage` event, which
+ * this page cannot stop. A timer or other task the counter scheduled before
+ * the page was cached runs when the browser chooses -- Chrome runs those after
+ * all three events, but that order is the browser's, not this page's -- and a
+ * counter that tampers with the page can undo all of it. So this is a
+ * backstop. By default Chrome restores no page served `no-store`, as the
+ * console's are, and it evicts a cached page that a message on the accounts
+ * channel reaches (src/lib/auth/accountSync.ts): every sign-in sends one.
+ * Keeping the history password sends none.
  */
 function keepSignedOutOnRestore(): void {
   for (const type of RESTORE_EVENTS) {
     window.addEventListener(type, () => keepDocumentSignedOut(), { capture: true });
   }
+  const tabStorage = window.sessionStorage;
+  window.addEventListener(
+    'storage',
+    (event) => {
+      if (event.storageArea === tabStorage) event.stopImmediatePropagation();
+    },
+    { capture: true },
+  );
 }
 
 function decideDocument(signedOut: boolean, pathname: string | null): boolean {
@@ -133,11 +158,12 @@ function startCounter(project: number, securityKey: string, nonce: string | unde
  * that document never becomes a signed-in one (`keepDocumentSignedOut`):
  *
  * - it drops the token and the OpenInfra history password an earlier page in
- *   the tab may have left in `sessionStorage`, and drops them again whenever
- *   the browser shows it from its back-forward cache, since a later page in
- *   the tab may have left them there meanwhile, before any handler the counter
- *   added for `resume`, `visibilitychange` or `pageshow` runs
- *   (keepSignedOutOnRestore);
+ *   the tab may have left in `sessionStorage`. A later page in the tab may
+ *   leave them there again while the browser keeps this document in its
+ *   back-forward cache, so when the browser shows it again the document drops
+ *   them before any handler the counter added on its window or document for
+ *   `resume`, `visibilitychange` or `pageshow` runs, and keeps from such
+ *   handlers the `storage` events that carry them (keepSignedOutOnRestore);
  * - it mints no token and installs none: a sign-in answered anyway, or a
  *   session signed in from another tab, is taken up by reloading the page;
  * - leaving the public pages -- for the sign-in form, say -- reloads it too,

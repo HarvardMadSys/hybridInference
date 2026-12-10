@@ -108,6 +108,60 @@ function listenForRestore(): string[] {
   return seen;
 }
 
+/**
+ * What Chrome delivers to a page it restores once `pageshow` has run: a
+ * `storage` event, fired at the window, for each change the tab's
+ * sessionStorage saw while the page was cached, carrying the value the later
+ * page wrote. And here one for localStorage: another tab's choice of theme.
+ */
+function storageChanges(): [Storage, string, string][] {
+  return [
+    [sessionStorage, 'access_token', 'token-from-a-later-page'],
+    [sessionStorage, 'openinfra.history_password', 'shared-secret'],
+    [localStorage, 'hybridinference-theme', 'dark'],
+  ];
+}
+
+function deliverStorageEvents(): void {
+  for (const [storageArea, key, newValue] of storageChanges()) {
+    window.dispatchEvent(new StorageEvent('storage', { storageArea, key, newValue }));
+  }
+}
+
+/** Every handler `listenForStorage` adds that a `storage` event runs, in the order it runs them. */
+const STORAGE_HANDLERS = ['window, capturing', 'onstorage', 'window'];
+
+/** What each of those handlers records of the change `[storageArea, key, newValue]`. */
+function heard([storageArea, key, newValue]: [Storage, string, string]): string[] {
+  const area = storageArea === sessionStorage ? 'session' : 'local';
+  return STORAGE_HANDLERS.map((handler) => `${handler}: ${area} ${key}=${newValue}`);
+}
+
+/**
+ * Listen, as a script added after the page mounted could, for `storage`
+ * events: as the window's `onstorage`, on the window, capturing and not, and on
+ * the document, which never hears one -- they are fired at the window. Each
+ * handler records the event's storage area, key and new value.
+ */
+function listenForStorage(): string[] {
+  const seen: string[] = [];
+  const record = (handler: string) => (event: Event) => {
+    const { storageArea, key, newValue } = event as StorageEvent;
+    const area = storageArea === sessionStorage ? 'session' : 'local';
+    seen.push(`${handler}: ${area} ${key}=${newValue}`);
+  };
+  // The body's `onstorage` is the window's, as in a browser; this environment
+  // wires only the body's to the window. Set first: jsdom keeps the listener
+  // behind it where the first test put it, so it runs before those below.
+  (document.body as HTMLBodyElement).onstorage = record('onstorage');
+  const { signal } = testListeners;
+  window.addEventListener('storage', record('window, capturing'), { capture: true, signal });
+  window.addEventListener('storage', record('window'), { signal });
+  document.addEventListener('storage', record('document, capturing'), { capture: true, signal });
+  document.addEventListener('storage', record('document'), { signal });
+  return seen;
+}
+
 beforeEach(async () => {
   // What a document decides, and the session it holds, are module state: a
   // fresh pair of modules is a fresh document.
@@ -131,6 +185,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
   for (const script of document.querySelectorAll('script')) script.remove();
   testListeners.abort();
+  (document.body as HTMLBodyElement).onstorage = null;
   for (const [type, listener, options] of windowListeners.mock.calls) {
     window.removeEventListener(type, listener, options);
   }
@@ -383,6 +438,41 @@ describe('a document that runs the counter', () => {
       expect(sessionStorage.getItem('openinfra.history_password')).toBe('shared-secret');
       expect(client.getAccessToken()).not.toBeNull();
       expect(client.isDocumentKeptSignedOut()).toBe(false);
+    },
+  );
+
+  // After pageshow Chrome delivers the storage events the tab's sessionStorage
+  // raised while the page was cached, each with the value a later page wrote:
+  // dropping the values does not take them off the events. A handler the
+  // counter added must hear none of them; the theme's, in localStorage, it may.
+  it('keeps the sessionStorage events a restore delivers from any handler added after it mounted', async () => {
+    render(analytics());
+    await settle();
+    expect(counter()).not.toBeNull();
+    const seen = listenForStorage();
+
+    restoreFromCache();
+    deliverStorageEvents();
+
+    const [, , theme] = storageChanges();
+    expect(seen).toEqual(heard(theme));
+  });
+
+  it.each([
+    ['a visitor with a session', '/', false],
+    ['the OpenInfra page', '/openinfra', true],
+  ])(
+    'leaves the storage events alone in a document that does not run it: %s',
+    (_, path, signedOut) => {
+      nav.pathname = path;
+      address.pathname = path;
+      render(analytics(signedOut));
+      const seen = listenForStorage();
+
+      restoreFromCache();
+      deliverStorageEvents();
+
+      expect(seen).toEqual(storageChanges().flatMap(heard));
     },
   );
 
