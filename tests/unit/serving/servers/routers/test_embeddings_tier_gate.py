@@ -413,38 +413,20 @@ async def test_router_without_gate_fails_closed():
 
 
 @pytest.mark.asyncio
-async def test_adapter_without_gate_record_fails_closed_and_skips_dispatch():
-    """Adapter registered, access policy missing → 404, no adapter call.
-
-    This is the fail-closed invariant: normal YAML registration populates
-    both tables, so the mismatch can only come from dynamic registration,
-    a partial rebuild, or a future refactor — the one state the surface
-    must never serve through.
-    """
-
-    class _CountingAdapter(_FakeAdapter):
-        def __init__(self) -> None:
-            super().__init__()
-            self.calls = 0
-
-        async def embeddings(self, input_data, **params):
-            self.calls += 1
-            return await super().embeddings(input_data, **params)
-
-    adapter = _CountingAdapter()
-    exe = FixedRouter()  # no embedding_routes entry for emb-pro
-    app = _build_app(exe, _CapturingLogger(), user_role="pro")
-    app.dependency_overrides[get_embedding_adapters] = lambda: {"emb-pro": adapter}
-
-    resp = await _post(app, "emb-pro")
-
-    assert resp.status_code == 404
-    assert adapter.calls == 0
-
-
-@pytest.mark.asyncio
-async def test_alias_without_gate_record_fails_closed():
-    """An alias present in the adapter table but not the gate table refuses."""
+@pytest.mark.parametrize(
+    ("gated", "model"),
+    [
+        # Normal YAML registration populates both tables, so the mismatch can
+        # only come from dynamic registration, a partial rebuild, or a future
+        # refactor: the one state the surface must never serve through.
+        pytest.param([], "emb-pro", id="model"),
+        # The canonical model has a gate record; the alias was added to the
+        # adapter table without one (e.g. dynamic registration).
+        pytest.param(["emb-pro"], "emb-pro-alias", id="alias"),
+    ],
+)
+async def test_an_adapter_without_gate_record_fails_closed_and_skips_dispatch(gated, model):
+    """Adapter registered, access policy missing → 404, no adapter call."""
 
     class _CountingAdapter(_FakeAdapter):
         def __init__(self) -> None:
@@ -457,16 +439,15 @@ async def test_alias_without_gate_record_fails_closed():
 
     adapter = _CountingAdapter()
     exe = FixedRouter()
-    # Gate record exists for the canonical model only — the alias was added
-    # to the adapter table without one (e.g. dynamic registration).
-    exe.register_embedding_route("emb-pro", [(_FakeAdapter(), 1.0)], required_role="pro")
+    for gated_model in gated:
+        exe.register_embedding_route(gated_model, [(_FakeAdapter(), 1.0)], required_role="pro")
     app = _build_app(exe, _CapturingLogger(), user_role="pro")
     app.dependency_overrides[get_embedding_adapters] = lambda: {
         "emb-pro": _FakeAdapter(),
-        "emb-pro-alias": adapter,
+        model: adapter,
     }
 
-    resp = await _post(app, "emb-pro-alias")
+    resp = await _post(app, model)
 
     assert resp.status_code == 404
     assert adapter.calls == 0
