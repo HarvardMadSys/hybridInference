@@ -349,6 +349,32 @@ async def test_an_environment_catalog_holding_a_cookie_inline_applies_without_be
     assert COOKIE not in entry["value"]
 
 
+async def test_restoring_an_edited_full_backup_shows_the_document_again():
+    """A backup marks the catalog secret to withhold its cookie, not because it is one.
+
+    Edited to reference the cookie, it is restored as any document: on the
+    Settings tab and in ordinary backups. A row's secret flag is one-way, so
+    the backup's mark carried over would have hidden the catalog for good.
+    """
+    store = await load([row("MODEL_CATALOG", COOKIE_CATALOG)])
+    full = await app_config.export_rows(include_secret_values=True)
+    [catalog] = [item for item in full if item["key"] == "MODEL_CATALOG"]
+    assert (catalog["secret"], catalog["value"]) == (True, COOKIE_CATALOG)
+
+    catalog["value"] = REFERENCED_CATALOG
+    moved = {"key": "CHAT_COOKIE", "value": COOKIE, "secret": True, "source": "admin"}
+    await app_config.restore_rows([*full, moved], updated_by="restore")
+
+    assert store.rows["MODEL_CATALOG"].value == REFERENCED_CATALOG
+    assert store.rows["MODEL_CATALOG"].secret is False
+    entry = _described("MODEL_CATALOG")
+    assert (entry["secret"], entry["value"]) == (False, REFERENCED_CATALOG)
+    exported = await app_config.export_rows()
+    [after] = [item for item in exported if item["key"] == "MODEL_CATALOG"]
+    assert (after["secret"], after["value"]) == (False, REFERENCED_CATALOG)
+    assert COOKIE not in json.dumps(exported)
+
+
 # --- the site configuration keeps the rule it had --------------------------------
 
 #: Its ``site`` section keeps a cookie policy under a key the schema ignores,

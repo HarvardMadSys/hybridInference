@@ -2547,6 +2547,8 @@ def _plan_restore(
             leave the configuration in force worse; 403 for an
             environment-only name.
     """
+    from serving.config.documents import KEY_KINDS
+
     preserved_immutable: set[str] = set()
     not_restored: set[str] = set()
     seen_keys: set[str] = set()
@@ -2584,6 +2586,14 @@ def _plan_restore(
                 not_restored.add(key)
             continue
         raw = "" if raw_val is None else str(raw_val)
+        if key in KEY_KINDS:
+            # A backup marks a document secret only to withhold a credential
+            # it held inline (_is_secret_row): no document is a secret setting.
+            # The value restored here holds none, or the check below refuses
+            # it, and a row's flag is one-way: carried over, the mark would keep
+            # the document off the Settings tab and every later ordinary backup
+            # for good. A row already marked here stays marked.
+            secret_flag = False
         prior_secret = (key in current_rows and current_rows[key].secret) or (
             key in current_resets and current_resets[key].secret
         )
