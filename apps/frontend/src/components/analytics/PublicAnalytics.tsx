@@ -35,25 +35,36 @@ let analyticsDocument: boolean | undefined;
 let counterStarted = false;
 
 /**
- * What Chrome fires at a page it shows again from its back-forward cache, in
- * this order. Only Chromium browsers fire `resume`.
+ * What a browser fires at a page it shows in the tab after keeping it hidden:
+ * one it restores from its back-forward cache gets `resume` (Chromium browsers
+ * only), `visibilitychange` and `pageshow`, in this order; one Chrome
+ * prerendered gets `visibilitychange` and then `prerenderingchange` when it is
+ * activated. `pagereveal` follows either, when the page is next rendered.
  */
-const RESTORE_EVENTS = ['resume', 'visibilitychange', 'pageshow'] as const;
+const SHOWN_EVENTS = ['resume', 'visibilitychange', 'pageshow', 'prerenderingchange'] as const;
 
 /**
  * Keep the token and the history password from the counter's handlers when
- * the browser shows this document again from its back-forward cache, the
- * counter still in it: the pages the tab showed meanwhile shared its
- * sessionStorage, and one may have signed in or been given the password.
+ * the browser shows this document after keeping it hidden, the counter perhaps
+ * in it already:
  *
- * Both values are dropped again. Waiting for `pageshow` would be too late:
- * Chrome fires `resume` and `visibilitychange` first, and a handler the counter
- * added for either would read both. These listeners are added on window in the
- * capture phase, before the counter can be added: an event fired at the
- * document reaches them before any listener on it, and any listener the counter
- * adds on window comes after them. They drop both values on every such event --
- * a counted document never keeps either itself, so a needless drop costs
- * nothing.
+ * - from its back-forward cache. The pages the tab showed meanwhile shared its
+ *   sessionStorage, and one may have signed in or been given the password.
+ * - once Chrome activates it after prerendering it. Until then the page ran
+ *   against a copy of the tab's sessionStorage, which its first render emptied
+ *   of both; just before `prerenderingchange` Chrome puts the tab's own in that
+ *   copy's place, with whatever the tab kept there.
+ *
+ * Both values are dropped again, on each of SHOWN_EVENTS. Waiting for
+ * `pageshow` would be too late: Chrome fires `resume` and `visibilitychange`
+ * first, and a handler the counter added for either would read both. On
+ * activation both arrive after `visibilitychange`, just before
+ * `prerenderingchange`. These listeners are added on window in the capture
+ * phase, before the counter can be added: an event fired at the document
+ * reaches them before any listener on it, and any listener the counter adds on
+ * window comes after them, as does `pagereveal`. They drop both values on every
+ * such event -- a counted document never keeps either itself, so a needless
+ * drop costs nothing.
  *
  * Dropping them is not enough. After `pageshow` Chrome delivers the `storage`
  * events the tab's sessionStorage raised while the page was cached, and each
@@ -68,16 +79,17 @@ const RESTORE_EVENTS = ['resume', 'visibilitychange', 'pageshow'] as const;
  * They reach listeners on this window and its document only: a same-origin
  * frame the counter creates gets its own copy of every `storage` event, which
  * this page cannot stop. A timer or other task the counter scheduled before
- * the page was cached runs when the browser chooses -- Chrome runs those after
- * all three events, but that order is the browser's, not this page's -- and a
- * counter that tampers with the page can undo all of it. So this is a
- * backstop. By default Chrome restores no page served `no-store`, as the
- * console's are, and it evicts a cached page that a message on the accounts
+ * the page was cached or activated runs when the browser chooses -- Chrome runs
+ * one set as the page was hidden or frozen only after `resume`,
+ * `visibilitychange` and `pageshow`, but that order is the browser's, not this
+ * page's -- and a counter that tampers with the page can undo all of it. So
+ * this is a backstop. By default Chrome restores no page served `no-store`, as
+ * the console's are, and it evicts a cached page that a message on the accounts
  * channel reaches (src/lib/auth/accountSync.ts): every sign-in sends one.
  * Keeping the history password sends none.
  */
-function keepSignedOutOnRestore(): void {
-  for (const type of RESTORE_EVENTS) {
+function keepSignedOutWhenShown(): void {
+  for (const type of SHOWN_EVENTS) {
     window.addEventListener(type, () => keepDocumentSignedOut(), { capture: true });
   }
   const tabStorage = window.sessionStorage;
@@ -100,7 +112,7 @@ function decideDocument(signedOut: boolean, pathname: string | null): boolean {
     // the counter can be added.
     if (eligible) {
       keepDocumentSignedOut();
-      keepSignedOutOnRestore();
+      keepSignedOutWhenShown();
     }
   }
   return analyticsDocument;
@@ -160,10 +172,12 @@ function startCounter(project: number, securityKey: string, nonce: string | unde
  * - it drops the token and the OpenInfra history password an earlier page in
  *   the tab may have left in `sessionStorage`. A later page in the tab may
  *   leave them there again while the browser keeps this document in its
- *   back-forward cache, so when the browser shows it again the document drops
- *   them before any handler the counter added on its window or document for
- *   `resume`, `visibilitychange` or `pageshow` runs, and keeps from such
- *   handlers the `storage` events that carry them (keepSignedOutOnRestore);
+ *   back-forward cache, and a document Chrome prerendered meets them only once
+ *   it is activated, when the tab's sessionStorage takes the place of its copy.
+ *   So when the browser shows it, the document drops them before any handler
+ *   the counter added on its window or document for `resume`,
+ *   `visibilitychange`, `pageshow` or `prerenderingchange` runs, and keeps from
+ *   such handlers the `storage` events that carry them (keepSignedOutWhenShown);
  * - it mints no token and installs none: a sign-in answered anyway, or a
  *   session signed in from another tab, is taken up by reloading the page;
  * - leaving the public pages -- for the sign-in form, say -- reloads it too,

@@ -54,38 +54,79 @@ function token(sub: string): string {
 }
 
 /**
- * What Chrome fires at a page it shows again from its back-forward cache, in
- * its order: `resume`, then `visibilitychange`, at the document, which reach
- * the window's capturing listeners first; then `pageshow` at the window.
+ * Fire `type` as a browser fires it at a page it shows after keeping it
+ * hidden: `pageshow` and `pagereveal` at the window, the others at the
+ * document, which reach the window's capturing listeners first. Of those only
+ * `visibilitychange` bubbles on to the window.
  */
-function restoreFromCache(): void {
-  document.dispatchEvent(new Event('resume'));
-  document.dispatchEvent(new Event('visibilitychange', { bubbles: true }));
-  window.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }));
+function fire(type: string): void {
+  if (type === 'pageshow') {
+    window.dispatchEvent(Object.assign(new Event(type), { persisted: true }));
+  } else if (type === 'pagereveal') {
+    window.dispatchEvent(new Event(type));
+  } else {
+    document.dispatchEvent(new Event(type, { bubbles: type === 'visibilitychange' }));
+  }
 }
 
-/** Every handler `listenForRestore` adds that a restore runs, in the order it runs them. */
-const RESTORE_HANDLERS = [
-  'resume on window, capturing',
-  'resume on document, capturing',
-  'resume on document',
-  'visibilitychange on window, capturing',
-  'visibilitychange on document, capturing',
-  'visibilitychange on document',
-  'visibilitychange on window',
-  'pageshow on window, capturing',
-  'pageshow on window',
-];
+/**
+ * What Chrome fires at a page it shows again from its back-forward cache, in
+ * its order. `pagereveal` comes when the page is next rendered.
+ */
+const RESTORE = ['resume', 'visibilitychange', 'pageshow', 'pagereveal'];
+
+function restoreFromCache(): void {
+  for (const type of RESTORE) fire(type);
+}
+
+/** What Chrome fires at a page it prerendered when it activates it, in its order. */
+const ACTIVATION = ['visibilitychange', 'prerenderingchange', 'pagereveal'];
 
 /**
- * Listen, as a script added after the page mounted could, for each event a
- * restore fires: on the window and on the document, capturing and not. Each
- * handler records whether the tab's sessionStorage held a token and the
- * history password when it ran.
+ * What Chrome does when it activates a page it prerendered: it fires
+ * `visibilitychange`, then puts the tab's own sessionStorage, holding `kept`,
+ * in place of the copy the page ran against and fires `prerenderingchange`.
+ * `pagereveal` comes when the page is next rendered.
  */
-function listenForRestore(): string[] {
+function activatePrerender(kept: Record<string, string>): void {
+  fire('visibilitychange');
+  for (const [key, value] of Object.entries(kept)) sessionStorage.setItem(key, value);
+  fire('prerenderingchange');
+  fire('pagereveal');
+}
+
+/** For each event, every handler `listenFor` adds that `fire` runs, in the order it runs them. */
+const HANDLERS: Readonly<Record<string, readonly string[]>> = {
+  resume: ['resume on window, capturing', 'resume on document, capturing', 'resume on document'],
+  visibilitychange: [
+    'visibilitychange on window, capturing',
+    'visibilitychange on document, capturing',
+    'visibilitychange on document',
+    'visibilitychange on window',
+  ],
+  pageshow: ['pageshow on window, capturing', 'pageshow on window'],
+  prerenderingchange: [
+    'prerenderingchange on window, capturing',
+    'prerenderingchange on document, capturing',
+    'prerenderingchange on document',
+  ],
+  pagereveal: ['pagereveal on window, capturing', 'pagereveal on window'],
+};
+
+/** What the handlers `listenFor` adds record as `events` are fired, each finding `held`. */
+function recorded(events: readonly string[], held: string): string[] {
+  return events.flatMap((type) => HANDLERS[type]).map((handler) => `${handler}: ${held}`);
+}
+
+/**
+ * Listen, as a script added after the page mounted could, for each of
+ * `events`: on the window and on the document, capturing and not. Each handler
+ * records whether the tab's sessionStorage held a token and the history
+ * password when it ran.
+ */
+function listenFor(events: readonly string[]): string[] {
   const seen: string[] = [];
-  for (const type of ['resume', 'visibilitychange', 'pageshow']) {
+  for (const type of events) {
     for (const [name, target] of [
       ['window', window],
       ['document', document],
@@ -402,19 +443,45 @@ describe('a document that runs the counter', () => {
   });
 
   // Chrome fires resume and visibilitychange at a page it restores, before
-  // pageshow. A handler the counter added for any of them -- capturing or not,
-  // on the window or the document -- must find neither value.
+  // pageshow, and pagereveal after. A handler the counter added for any of
+  // them -- capturing or not, on the window or the document -- must find
+  // neither value.
   it('drops them before any handler added after it mounted can read them', async () => {
     render(analytics());
     await settle();
     expect(counter()).not.toBeNull();
-    const seen = listenForRestore();
+    const seen = listenFor(RESTORE);
     sessionStorage.setItem('access_token', token('user-a'));
     sessionStorage.setItem('openinfra.history_password', 'shared-secret');
 
     restoreFromCache();
 
-    expect(seen).toEqual(RESTORE_HANDLERS.map((handler) => `${handler}: no token, no password`));
+    expect(seen).toEqual(recorded(RESTORE, 'no token, no password'));
+    expect(client.getAccessToken()).toBeNull();
+  });
+
+  // Chrome can prerender a counted page -- load and run it, hidden, before the
+  // visitor asks for it -- against a copy of the tab's sessionStorage, which
+  // its first render empties; the counter can be added meanwhile. Activating
+  // the page puts the tab's own sessionStorage in that copy's place, with
+  // whatever the tab kept there, after visibilitychange and just before
+  // prerenderingchange. A handler the counter added for that, or for the
+  // pagereveal that follows, must find neither value, and so must anything
+  // that reads them later.
+  it('drops them again when Chrome activates it after prerendering it', async () => {
+    render(analytics());
+    await settle();
+    expect(counter()).not.toBeNull();
+    const seen = listenFor(ACTIVATION);
+
+    activatePrerender({
+      access_token: token('user-a'),
+      'openinfra.history_password': 'shared-secret',
+    });
+
+    expect(seen).toEqual(recorded(ACTIVATION, 'no token, no password'));
+    expect(sessionStorage.getItem('access_token')).toBeNull();
+    expect(sessionStorage.getItem('openinfra.history_password')).toBeNull();
     expect(client.getAccessToken()).toBeNull();
   });
 
@@ -427,13 +494,13 @@ describe('a document that runs the counter', () => {
       nav.pathname = path;
       address.pathname = path;
       render(analytics(signedOut));
-      const seen = listenForRestore();
+      const seen = listenFor(RESTORE);
       sessionStorage.setItem('access_token', token('user-a'));
       sessionStorage.setItem('openinfra.history_password', 'shared-secret');
 
       restoreFromCache();
 
-      expect(seen).toEqual(RESTORE_HANDLERS.map((handler) => `${handler}: token, password`));
+      expect(seen).toEqual(recorded(RESTORE, 'token, password'));
       expect(sessionStorage.getItem('access_token')).not.toBeNull();
       expect(sessionStorage.getItem('openinfra.history_password')).toBe('shared-secret');
       expect(client.getAccessToken()).not.toBeNull();
