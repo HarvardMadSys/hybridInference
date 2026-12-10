@@ -83,67 +83,57 @@ def test_embedding_model_records_required_role_gate(tmp_path):
     assert "emb-x-alias" not in exe.routes
 
 
-@pytest.mark.unit
-def test_embedding_model_without_role_shares_the_chat_cost_default(tmp_path):
-    """An omitted required_role reads as the same default on both surfaces.
-
-    The cross-PR consistency requirement: the chat branch derives the tier
-    from cost (a paid or unknown-cost model publishes as pro), and the
-    embedding branch must not silently keep those models free-tier. The
-    fixture's route is a remote openai_compat endpoint with no pricing
-    metadata — the exact shape that must not fall through to free.
-    """
-    p = _write_models_yaml(tmp_path, _embedding_yaml(role=None))
-
-    exe = FixedRouter()
-    register_from_models_yaml(exe, p, {})
-
-    assert exe.embedding_routes["emb-x"].required_role == "pro"
-
-
-@pytest.mark.unit
-def test_embedding_admin_only_without_role_defaults_to_admin(tmp_path):
-    body = _embedding_yaml(role=None).replace(
+def _admin_only_embedding_yaml(role: str | None) -> str:
+    return _embedding_yaml(role=role).replace(
         "    model_type: embedding\n", "    model_type: embedding\n    admin_only: true\n"
     )
+
+
+def _local_engine_embedding_yaml() -> str:
+    return _embedding_yaml(role=None).replace(
+        "      - kind: openai_compat\n        base_url: https://gateway.example/api/v2/",
+        "      - kind: sglang\n        base_url: http://localhost:12003/v1",
+    )
+
+
+def _zero_priced_embedding_yaml() -> str:
+    return _embedding_yaml(role=None).replace(
+        "    route:",
+        '    pricing:\n      prompt: "0"\n      completion: "0"\n    route:',
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("body", "required_role", "admin_only"),
+    [
+        # An omitted role reads as the chat surface's cost default: a remote
+        # endpoint with no pricing is unknown-cost, so pro, never free.
+        pytest.param(
+            _embedding_yaml(role=None), "pro", False, id="no-role-shares-the-chat-default"
+        ),
+        # A locally served engine is the one free-by-construction shape.
+        pytest.param(_local_engine_embedding_yaml(), "free", False, id="local-engine-stays-free"),
+        # Zero user-facing prices do not prove that a remote provider is free.
+        pytest.param(_zero_priced_embedding_yaml(), "pro", False, id="zero-user-pricing-stays-pro"),
+        pytest.param(_embedding_yaml(role="god"), "admin", False, id="invalid-role-fails-closed"),
+        pytest.param(_admin_only_embedding_yaml(None), "admin", True, id="admin-only-without-role"),
+        # The legacy contradictory pair stays admin-only, as on the chat surface.
+        pytest.param(
+            _admin_only_embedding_yaml("free"), "admin", True, id="admin-only-with-free-role"
+        ),
+        pytest.param(_admin_only_embedding_yaml("pro"), "pro", True, id="admin-only-with-pro-role"),
+    ],
+)
+def test_embedding_model_records_the_gates_role(tmp_path, body, required_role, admin_only):
     p = _write_models_yaml(tmp_path, body)
 
     exe = FixedRouter()
     register_from_models_yaml(exe, p, {})
 
     gate = exe.embedding_routes["emb-x"]
-    assert gate.required_role == "admin"
-
-
-def _admin_only_embedding_yaml(role: str) -> str:
-    return _embedding_yaml(role=role).replace(
-        "    model_type: embedding\n", "    model_type: embedding\n    admin_only: true\n"
-    )
-
-
-@pytest.mark.unit
-def test_embedding_admin_only_with_explicit_free_role_stays_admin(tmp_path):
-    """The legacy contradictory pair stays admin-only, as on the chat surface."""
-    p = _write_models_yaml(tmp_path, _admin_only_embedding_yaml("free"))
-
-    exe = FixedRouter()
-    register_from_models_yaml(exe, p, {})
-
-    gate = exe.embedding_routes["emb-x"]
-    assert gate.required_role == "admin"
-    assert gate.admin_only is True
-
-
-@pytest.mark.unit
-def test_embedding_admin_only_with_explicit_pro_role_is_pro(tmp_path):
-    p = _write_models_yaml(tmp_path, _admin_only_embedding_yaml("pro"))
-
-    exe = FixedRouter()
-    register_from_models_yaml(exe, p, {})
-
-    gate = exe.embedding_routes["emb-x"]
-    assert gate.required_role == "pro"
-    assert gate.admin_only is True
+    assert gate.required_role == required_role
+    assert gate.admin_only is admin_only
 
 
 @pytest.mark.unit
@@ -197,48 +187,6 @@ def test_embedding_with_only_unconfigured_optional_routes_is_skipped(tmp_path, m
     assert count == 0
     assert adapters == {}
     assert exe.embedding_routes == {}
-
-
-@pytest.mark.unit
-def test_embedding_model_on_a_local_engine_keeps_the_free_default(tmp_path):
-    # The cost-derived default reaches embeddings too: a locally-served
-    # engine route (the one free-by-construction shape) with no role and no
-    # pricing stays free, same as chat would classify it.
-    body = _embedding_yaml(role=None).replace(
-        "      - kind: openai_compat\n        base_url: https://gateway.example/api/v2/",
-        "      - kind: sglang\n        base_url: http://localhost:12003/v1",
-    )
-    p = _write_models_yaml(tmp_path, body)
-
-    exe = FixedRouter()
-    register_from_models_yaml(exe, p, {})
-
-    assert exe.embedding_routes["emb-x"].required_role == "free"
-
-
-@pytest.mark.unit
-def test_embedding_model_with_zero_user_pricing_keeps_remote_cost_gate(tmp_path):
-    # Zero user-facing prices do not prove that a remote provider is free.
-    body = _embedding_yaml(role=None).replace(
-        "    route:",
-        '    pricing:\n      prompt: "0"\n      completion: "0"\n    route:',
-    )
-    p = _write_models_yaml(tmp_path, body)
-
-    exe = FixedRouter()
-    register_from_models_yaml(exe, p, {})
-
-    assert exe.embedding_routes["emb-x"].required_role == "pro"
-
-
-@pytest.mark.unit
-def test_embedding_model_invalid_role_fails_closed(tmp_path):
-    p = _write_models_yaml(tmp_path, _embedding_yaml(role="god"))
-
-    exe = FixedRouter()
-    register_from_models_yaml(exe, p, {})
-
-    assert exe.embedding_routes["emb-x"].required_role == "admin"
 
 
 @pytest.mark.unit
@@ -546,35 +494,27 @@ async def test_visibility_override_can_raise_required_role():
 
 
 @pytest.mark.asyncio
-async def test_grant_excluding_embedding_model_denied():
+@pytest.mark.parametrize(
+    ("allowed_models", "status"),
+    [
+        pytest.param(["some-other-model"], 404, id="excluding-the-model-is-denied"),
+        pytest.param(["emb-pro"], 200, id="including-the-model-is-admitted"),
+    ],
+)
+async def test_an_inference_grant_admits_only_its_models(allowed_models, status):
     """An inference grant whose model list omits the model → 404."""
     app = _build_app(_gated_router("pro"), _CapturingLogger(), user_role="pro")
-    # Auth dependency returns a grant ctx whose allowed list names another model.
+    # Auth dependency returns a grant ctx with its own allowed list.
     app.dependency_overrides[verify_api_key] = lambda: {
         "user_id": "grant-user",
         "role": "pro",
         "authenticated": True,
-        "agent_allowed_models": ["some-other-model"],
+        "agent_allowed_models": allowed_models,
     }
 
     resp = await _post(app, "emb-pro")
 
-    assert resp.status_code == 404
-
-
-@pytest.mark.asyncio
-async def test_grant_including_embedding_model_admitted():
-    app = _build_app(_gated_router("pro"), _CapturingLogger(), user_role="pro")
-    app.dependency_overrides[verify_api_key] = lambda: {
-        "user_id": "grant-user",
-        "role": "pro",
-        "authenticated": True,
-        "agent_allowed_models": ["emb-pro"],
-    }
-
-    resp = await _post(app, "emb-pro")
-
-    assert resp.status_code == 200
+    assert resp.status_code == status
 
 
 @pytest.mark.asyncio
