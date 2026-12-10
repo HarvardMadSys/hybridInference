@@ -434,12 +434,19 @@ def _validation_field_paths(errors: list[Any] | None) -> list[str]:
     caller-derived segment that can appear is a mapping *key* on a
     ``dict[str, ...]`` field -- a key name, never a value -- which is why
     publishing ``loc`` does not reopen the echo that publishing ``input`` was.
+
+    A character UTF-8 cannot encode, a lone surrogate from a JSON ``\\ud800``
+    escape in such a key, comes back as that escape: sent as it came, it would
+    make the 422 impossible to render, and the caller would get a 500 instead.
+    Pydantic already replaces one in the paths it builds; a validation error
+    raised by hand carries whatever it was given.
     """
     paths: list[str] = []
     for err in errors or []:
         if not isinstance(err, dict):
             continue
         path = ".".join(str(part) for part in (err.get("loc") or ()))
+        path = path.encode("utf-8", "backslashreplace").decode("utf-8")
         if path and path not in paths:
             paths.append(path)
         if len(paths) >= _MAX_REPORTED_VALIDATION_FIELDS:
