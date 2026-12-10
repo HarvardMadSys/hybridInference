@@ -248,41 +248,72 @@ def test_export_no_db_returns_500():
     assert resp.status_code == 500
 
 
-def test_export_applies_user_id_filter():
-    """user_id filter is passed through to the SQL query."""
+@pytest.mark.parametrize(
+    ("name", "value", "predicates"),
+    [
+        # A substring match across user id, name, email and login name, as on
+        # /admin/recent-requests, so the export matches what the admin filtered
+        # in the Requests tab.
+        pytest.param(
+            "user_id",
+            "user-1",
+            [
+                f"{column} ILIKE '%' || $3 || '%' ESCAPE '\\'"
+                for column in ("l.user_id", "u.user_name", "u.email", "u.login_name")
+            ],
+            id="user-id",
+        ),
+        pytest.param(
+            "model_id", "gpt-4o", ["l.model_id ILIKE '%' || $3 || '%' ESCAPE '\\'"], id="model-id"
+        ),
+        pytest.param("errors_only", True, ["l.error IS NOT NULL"], id="errors-only"),
+        # The error predicate with the disconnects held back: status and terminal
+        # state together, under IS NOT TRUE so a NULL-status failure stays in.
+        pytest.param(
+            "outcome",
+            "errors_excluding_disconnects",
+            [
+                "l.error IS NOT NULL",
+                "l.metadata->>'terminal_state' = 'client_disconnect') IS NOT TRUE",
+            ],
+            id="errors-excluding-disconnects",
+        ),
+        pytest.param(
+            "request_type",
+            "embedding",
+            ["(l.metadata->>'request_type') = 'embedding'"],
+            id="request-type",
+        ),
+    ],
+)
+def test_export_applies_a_filter_and_audits_it(name, value, predicates):
+    """Each filter reaches the SQL query, and the audit row records it."""
     from serving.servers.app import app
     from serving.servers.deps import get_admin_audit_actor, get_db_logger
 
-    row = _make_mock_row(user_id="user-1")
-    db = _make_mock_db([[row], []])
+    db = _make_mock_db([[_make_mock_row()], []])
     app.dependency_overrides[get_admin_audit_actor] = lambda: ADMIN_ACTOR
     app.dependency_overrides[get_db_logger] = lambda: db
     try:
         client = TestClient(app)
         resp = client.get(
-            "/admin/export/requests"
-            "?start_time=2024-01-01T00:00:00Z&end_time=2024-12-31T23:59:59Z"
-            "&user_id=user-1",
+            "/admin/export/requests",
+            params={
+                "start_time": "2024-01-01T00:00:00Z",
+                "end_time": "2024-12-31T23:59:59Z",
+                name: value,
+            },
         )
     finally:
         app.dependency_overrides.clear()
 
     assert resp.status_code == 200
-    lines = [line for line in resp.text.strip().split("\n") if line]
-    assert len(lines) == 1
-    record = json.loads(lines[0])
-    assert record["user_id"] == "user-1"
-    # Verify mock was actually called (filter was applied)
-    mock_conn = db.pool.acquire.return_value.__aenter__.return_value
-    call_args = mock_conn.fetch.call_args
-    assert call_args is not None
-    query = call_args[0][0]
-    # Substring match across user id/name/email, mirroring /admin/recent-requests
-    # so the export matches what the admin filtered in the Requests tab.
-    assert "l.user_id ILIKE '%' || $3 || '%' ESCAPE '\\'" in query
-    assert "u.user_name ILIKE '%' || $3 || '%' ESCAPE '\\'" in query
-    assert "u.email ILIKE '%' || $3 || '%' ESCAPE '\\'" in query
-    assert "u.login_name ILIKE '%' || $3 || '%' ESCAPE '\\'" in query
+    assert len([line for line in resp.text.strip().split("\n") if line]) == 1
+    query = db.pool.acquire.return_value.__aenter__.return_value.fetch.call_args[0][0]
+    for predicate in predicates:
+        assert predicate in query
+    db.log_admin_action.assert_awaited_once()
+    assert db.log_admin_action.await_args.kwargs["details"][name] == value
 
 
 def test_export_applies_session_id_filter():
@@ -329,68 +360,6 @@ def test_export_applies_session_id_filter():
     assert audit_kwargs["actor"] is ADMIN_ACTOR
     assert audit_kwargs.get("target") is None
     assert audit_kwargs.get("target_user_id") is None
-
-
-def test_export_applies_model_id_filter():
-    """model_id filter is passed through to the SQL query."""
-    from serving.servers.app import app
-    from serving.servers.deps import get_admin_audit_actor, get_db_logger
-
-    row = _make_mock_row(model_id="gpt-4o")
-    db = _make_mock_db([[row], []])
-    app.dependency_overrides[get_admin_audit_actor] = lambda: ADMIN_ACTOR
-    app.dependency_overrides[get_db_logger] = lambda: db
-    try:
-        client = TestClient(app)
-        resp = client.get(
-            "/admin/export/requests"
-            "?start_time=2024-01-01T00:00:00Z&end_time=2024-12-31T23:59:59Z"
-            "&model_id=gpt-4o",
-        )
-    finally:
-        app.dependency_overrides.clear()
-
-    assert resp.status_code == 200
-    lines = [line for line in resp.text.strip().split("\n") if line]
-    assert len(lines) == 1
-    record = json.loads(lines[0])
-    assert record["model_id"] == "gpt-4o"
-    # Verify mock was actually called (filter was applied)
-    mock_conn = db.pool.acquire.return_value.__aenter__.return_value
-    call_args = mock_conn.fetch.call_args
-    assert call_args is not None
-    query = call_args[0][0]
-    assert "l.model_id ILIKE '%' || $3 || '%' ESCAPE '\\'" in query
-
-
-def test_export_applies_errors_only_filter():
-    """errors_only filter adds an error/status predicate to the SQL query."""
-    from serving.servers.app import app
-    from serving.servers.deps import get_admin_audit_actor, get_db_logger
-
-    row = _make_mock_row(error="boom", status_code=500)
-    db = _make_mock_db([[row], []])
-    app.dependency_overrides[get_admin_audit_actor] = lambda: ADMIN_ACTOR
-    app.dependency_overrides[get_db_logger] = lambda: db
-    try:
-        client = TestClient(app)
-        resp = client.get(
-            "/admin/export/requests"
-            "?start_time=2024-01-01T00:00:00Z&end_time=2024-12-31T23:59:59Z"
-            "&errors_only=true",
-        )
-    finally:
-        app.dependency_overrides.clear()
-
-    assert resp.status_code == 200
-    lines = [line for line in resp.text.strip().split("\n") if line]
-    assert len(lines) == 1
-    # Verify mock was actually called (filter was applied)
-    mock_conn = db.pool.acquire.return_value.__aenter__.return_value
-    call_args = mock_conn.fetch.call_args
-    assert call_args is not None
-    query = call_args[0][0]
-    assert "l.error IS NOT NULL" in query
 
 
 def test_export_outcome_isolates_client_disconnects_and_is_audited():
@@ -464,34 +433,6 @@ def test_a_research_export_takes_only_requests_sent_after_consent(research_conse
     assert details["research_consent"] is research_consent
 
 
-def test_export_outcome_can_hold_back_disconnects():
-    """errors_excluding_disconnects keeps the error predicate but drops the 499s."""
-    from serving.servers.app import app
-    from serving.servers.deps import get_admin_audit_actor, get_db_logger
-
-    row = _make_mock_row(error="boom", status_code=500)
-    db = _make_mock_db([[row], []])
-    app.dependency_overrides[get_admin_audit_actor] = lambda: ADMIN_ACTOR
-    app.dependency_overrides[get_db_logger] = lambda: db
-    try:
-        client = TestClient(app)
-        resp = client.get(
-            "/admin/export/requests"
-            "?start_time=2024-01-01T00:00:00Z&end_time=2024-12-31T23:59:59Z"
-            "&outcome=errors_excluding_disconnects",
-        )
-    finally:
-        app.dependency_overrides.clear()
-
-    assert resp.status_code == 200
-    mock_conn = db.pool.acquire.return_value.__aenter__.return_value
-    query = mock_conn.fetch.call_args[0][0]
-    assert "l.error IS NOT NULL" in query
-    # The disconnect test is the conjunction of status and terminal state, held
-    # back with IS NOT TRUE so a NULL-status failure stays in the export.
-    assert "l.metadata->>'terminal_state' = 'client_disconnect') IS NOT TRUE" in query
-
-
 def test_export_rejects_unknown_outcome():
     """A mistyped outcome must not silently stream the unfiltered range."""
     from serving.servers.app import app
@@ -513,36 +454,6 @@ def test_export_rejects_unknown_outcome():
     assert resp.status_code == 422
     mock_conn = db.pool.acquire.return_value.__aenter__.return_value
     mock_conn.fetch.assert_not_called()
-
-
-def test_export_request_type_filters_and_is_audited():
-    """request_type adds the embedding predicate and is recorded in the audit log."""
-    from serving.servers.app import app
-    from serving.servers.deps import get_admin_audit_actor, get_db_logger
-
-    row = _make_mock_row()
-    db = _make_mock_db([[row], []])
-    app.dependency_overrides[get_admin_audit_actor] = lambda: ADMIN_ACTOR
-    app.dependency_overrides[get_db_logger] = lambda: db
-    try:
-        client = TestClient(app)
-        resp = client.get(
-            "/admin/export/requests"
-            "?start_time=2024-01-01T00:00:00Z&end_time=2024-12-31T23:59:59Z"
-            "&request_type=embedding",
-        )
-    finally:
-        app.dependency_overrides.clear()
-
-    assert resp.status_code == 200
-    # SQL predicate applied.
-    mock_conn = db.pool.acquire.return_value.__aenter__.return_value
-    query = mock_conn.fetch.call_args[0][0]
-    assert "(l.metadata->>'request_type') = 'embedding'" in query
-    # Audit-log details record the filter for compliance.
-    db.log_admin_action.assert_awaited_once()
-    details = db.log_admin_action.await_args.kwargs["details"]
-    assert details["request_type"] == "embedding"
 
 
 def test_export_is_audited_before_any_row_is_streamed():
