@@ -186,11 +186,13 @@ msgid ""
 "requests on messages, content parts, tools and stop sequences, and every "
 "JSON number must be finite, including numbers inside tool arguments and "
 "schemas. The create call's body, and each line of an input file, may nest "
-"arrays and objects at most 128 levels deep."
+"arrays and objects at most 128 levels deep, and may hold no more JSON "
+"values than an interactive request body. A batch of more goes in an input "
+"file, which is read a line at a time."
 msgstr ""
 "创建批次只会保存其请求，不运行任何东西。每个请求都会先经过检查：直接提交的请求在创建调用返回之前检查，文件则在后台检查。只要有一个请求无效，整个批次都会被拒绝，此时不会发出任何推理调用。检查对消息、内容块、工具和停止序列应用与交互式请求相同的单请求限制，所有"
 " JSON 数字都必须是有限值，包括工具参数和 schema 中的数字。创建调用的请求体和输入文件的每一行中，数组与对象最多嵌套"
-" 128 层。"
+" 128 层，所含的 JSON 值也不能多于交互式请求的请求体。超过这个数量的批次要放进输入文件，输入文件会逐行读取。"
 
 #: ../developer/batches.md:31
 msgid ""
@@ -1502,6 +1504,20 @@ msgid "`BATCH_MAX_REQUESTS`"
 msgstr ""
 
 #: ../developer/batches.md:23
+msgid "JSON values in a create request's body, and in one line of an input file"
+msgstr "创建请求体中的 JSON 值数量，以及输入文件每一行中的 JSON 值数量"
+
+#: ../developer/batches.md:23
+msgid ""
+"1.5 million, counted as for an interactive request body (`413` above it "
+"for a body)"
+msgstr "150 万，计数方式与交互式请求的请求体相同（请求体超过时返回 `413`）"
+
+#: ../developer/batches.md:23
+msgid "Not configurable"
+msgstr "不可配置"
+
+#: ../developer/batches.md:23
 msgid ""
 "Unfinished batches per user (`validating`, `in_progress`, `finalizing` or"
 " `cancelling`)"
@@ -1716,8 +1732,11 @@ msgid "`413`"
 msgstr ""
 
 #: ../developer/batches.md:23
-msgid "The body is larger than the size limit"
-msgstr "请求体超过大小限制"
+msgid ""
+"The body is larger than the size limit, or holds more JSON values than an"
+" interactive request body may: split the requests into several batches, "
+"or upload them as an input file"
+msgstr "请求体超过大小限制，或所含的 JSON 值多于交互式请求的请求体所允许的数量：请把请求拆分到多个批次，或作为输入文件上传"
 
 #: ../developer/batches.md:23
 msgid "`429`"

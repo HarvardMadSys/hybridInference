@@ -26,7 +26,7 @@ By default only `internal` users and administrators can create batches; the oper
 
 ## How it works
 
-Creating a batch stores its requests and runs nothing. Every request is checked first: direct requests before the create call answers, a file in the background. One invalid request refuses the whole batch, before any inference call. Checks apply the same per-request limits as interactive requests on messages, content parts, tools and stop sequences, and every JSON number must be finite, including numbers inside tool arguments and schemas. The create call's body, and each line of an input file, may nest arrays and objects at most 128 levels deep.
+Creating a batch stores its requests and runs nothing. Every request is checked first: direct requests before the create call answers, a file in the background. One invalid request refuses the whole batch, before any inference call. Checks apply the same per-request limits as interactive requests on messages, content parts, tools and stop sequences, and every JSON number must be finite, including numbers inside tool arguments and schemas. The create call's body, and each line of an input file, may nest arrays and objects at most 128 levels deep, and may hold no more JSON values than an interactive request body. A batch of more goes in an input file, which is read a line at a time.
 
 The gateway's worker then starts requests as their models have room, in no particular order. Each runs as if you had sent it to its endpoint yourself: the same models, fallback and price, logged under your account and counted toward your daily cost quota. By default it runs only on routes the gateway hosts itself (see [Which routes batch work may use](#which-routes-batch-work-may-use)). It takes no slot of your concurrent-request limit, because batch work has its own per-role quota, and a model runs fewer batch requests while interactive requests are in flight on it, so a batch slows down when interactive traffic is heavy.
 
@@ -465,6 +465,7 @@ Defaults; the operator may change any of them on the admin **Settings** tab. Spl
 |---|---|---|
 | Size of a create request's body, and of an uploaded input file | 32 MiB (`413` above it) | `BATCH_MAX_BODY_MB` |
 | Requests per batch | 50,000 | `BATCH_MAX_REQUESTS` |
+| JSON values in a create request's body, and in one line of an input file | 1.5 million, counted as for an interactive request body (`413` above it for a body) | Not configurable |
 | Unfinished batches per user (`validating`, `in_progress`, `finalizing` or `cancelling`) | 10 (`429` above it) | `BATCH_MAX_ACTIVE_PER_USER` |
 | Unfinished requests per user, across batches | 100,000 (`429` above it) | `BATCH_MAX_QUEUED_REQUESTS_PER_USER` |
 | Batches a user may create in any hour, finished and cancelled ones included | 60 (`429` above it) | `BATCH_MAX_CREATES_PER_HOUR` |
@@ -489,7 +490,7 @@ A batch keeps the window and retention it was created with.
 | `404` | Batch inference is not available on this gateway |
 | `409` | The `Idempotency-Key` was already used with a different request |
 | `410` | The `Idempotency-Key`'s batch has been deleted |
-| `413` | The body is larger than the size limit |
+| `413` | The body is larger than the size limit, or holds more JSON values than an interactive request body may: split the requests into several batches, or upload them as an input file |
 | `429` | You have the most unfinished batches allowed, you created the most batches allowed in the last hour (`Retry-After` then gives the seconds until you may create another), the batch would take your unfinished requests over their limit, your daily or monthly quota is used up, or the key has spent its own budget |
 
 A file batch is counted against the limit on unfinished requests while its file is read, after the create call has answered; over the limit, it is `failed` with `queued_request_limit` in `errors`.

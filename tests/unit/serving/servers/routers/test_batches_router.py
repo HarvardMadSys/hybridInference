@@ -24,6 +24,7 @@ from httpx import ASGITransport, AsyncClient
 from routing.routers import FixedRouter
 from serving.adapters.base import BaseAdapter, ModelConfig
 from serving.batch import admission, config as batch_config_module, targets
+from serving.protocols.request_limits import MAX_BODY_VALUES
 from serving.servers.auth import verify_api_key, verify_batch_management_identity
 from serving.servers.deps import AppServices, get_operational_store
 from serving.servers.middleware.error import install_error_handlers
@@ -34,6 +35,7 @@ from serving.storage.batch_store import (
     BatchLimitExceeded,
     BatchOwnerUnavailable,
 )
+from tests.fixtures.request_bodies import with_too_many_values
 
 MODEL = "glm-4.7"
 ADMIN_MODEL = "admin-model"
@@ -784,6 +786,39 @@ def _nested_create(levels: int) -> bytes:
     lists = levels - 4  # the body, its requests, the request and the request's body
     request = json.dumps(_request("req-0", _chat(metadata="DEEP")))
     return ('{"requests": [' + request.replace('"DEEP"', "[" * lists + "]" * lists) + "]}").encode()
+
+
+class _Decodes:
+    """``json`` for the batches router, recording the length of each body it decodes."""
+
+    def __init__(self) -> None:
+        self.decoded: list[int] = []
+
+    def loads(self, text: Any, **kwargs: Any) -> Any:
+        self.decoded.append(len(text))
+        return json.loads(text, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(json, name)
+
+
+async def test_a_body_of_too_many_values_is_413_before_it_is_decoded(client, store, monkeypatch):
+    """Decoded whole, on the event loop: held to what any request body may hold."""
+    decodes = _Decodes()
+    monkeypatch.setattr(batches, "json", decodes)
+
+    response = await client.post(
+        "/v1/batches", content=with_too_many_values(_body(2)), headers=_auth()
+    )
+
+    assert response.status_code == 413
+    assert _message(response) == (
+        f"Request body holds too many JSON values: more than {MAX_BODY_VALUES}, as any request"
+        " body may hold; split the requests into several batches, or upload them as a JSONL"
+        " file and create the batch with its input_file_id"
+    )
+    assert decodes.decoded == []
+    assert store.created == []
 
 
 async def test_a_body_nested_to_the_depth_limit_is_accepted(client, store):
