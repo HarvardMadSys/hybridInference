@@ -143,8 +143,9 @@ authority.
   console's session cookie is never forwarded to it. A cookie the agent sets
   under one of the console's names is dropped, and the rest are confined to
   `/agents` (a `__Host-` cookie keeps the `Path=/` that browsers require of it).
-- A response that sets no `X-Content-Type-Options` gets `nosniff`, and one that
-  sets no `X-Frame-Options` gets `SAMEORIGIN`; the agent's own values are kept.
+- Every response gets `X-Content-Type-Options: nosniff`, in place of any value
+  the agent sent, since any other leaves MIME sniffing on. One that sets no
+  `X-Frame-Options` gets `SAMEORIGIN`; the agent's own framing is kept.
 - `Service-Worker-Allowed` is the proxy's own, never the agent's: the directory
   of the requested path, but never above `/agents/` (`/agents/api/` for the
   control plane). A browser lets a service worker claim no wider a scope, so one
@@ -250,13 +251,14 @@ choices apply to any authenticated proxy written as a route handler:
   `scopeProxiedSetCookie()` drops a cookie named like the console's and
   confines the rest to `/pgadmin`, without a `Domain`.
 - **Fill in the app's headers, and keep them to its paths.** What pgAdmin serves
-  runs with the console session's authority. `guardProxiedAppHeaders()` adds
-  `X-Content-Type-Options: nosniff` and `X-Frame-Options: SAMEORIGIN` wherever
-  the app's response sets no value of its own. It sets `Service-Worker-Allowed`
-  itself, to the directory of the requested path but never above `/pgadmin/`:
-  without it, a service worker served at the bare `/pgadmin` could claim `/` and
-  answer for every console page. It relays no header that acts on the whole
-  origin, such as `Clear-Site-Data` or `NEL`.
+  runs with the console session's authority. `guardProxiedAppHeaders()` always
+  sets `X-Content-Type-Options: nosniff`, in place of any value the app sent,
+  since any other leaves MIME sniffing on, and adds
+  `X-Frame-Options: SAMEORIGIN` wherever the app's response sets none. It sets
+  `Service-Worker-Allowed` itself, to the directory of the requested path but
+  never above `/pgadmin/`: without it, a service worker served at the bare
+  `/pgadmin` could claim `/` and answer for every console page. It relays no
+  header that acts on the whole origin, such as `Clear-Site-Data` or `NEL`.
 - **Fold upstream-absolute redirects back to paths.** Werkzeug builds absolute
   redirects from the internal container name, which no browser can resolve;
   `foldUpstreamRedirect()` rewrites them to paths, matching on the hostname. A

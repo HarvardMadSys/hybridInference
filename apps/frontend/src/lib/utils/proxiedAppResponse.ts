@@ -7,9 +7,10 @@
  * mint the console's access tokens. Each app sets its own security headers and
  * keeps them -- pgAdmin, for one, frames its own panels -- in place of the ones
  * next.config.js gives the console's pages. This closes the gaps an app may
- * leave, and keeps to the console the headers that would reach past the app's
- * own paths. Only a separate origin removes the shared authority, which is why
- * the agent is best served on its own hostname (`AGENT_PUBLIC_URL`).
+ * leave, keeps MIME sniffing off whatever the app sends, and keeps to the
+ * console the headers that would reach past the app's own paths. Only a
+ * separate origin removes the shared authority, which is why the agent is best
+ * served on its own hostname (`AGENT_PUBLIC_URL`).
  */
 
 /**
@@ -53,15 +54,18 @@ export function serviceWorkerScopeLimit(pathname: string, prefix: string): strin
  *   place of the script's directory, so no service worker the app serves, not
  *   even one at the bare prefix, can claim a page outside the prefix.
  * - The headers in ORIGIN_WIDE_HEADERS are not relayed.
- * - A response that sets no `X-Content-Type-Options` gets `nosniff`, so a file
- *   served with no type, or a wrong one, is never sniffed into a page; one that
- *   sets no `X-Frame-Options` gets `SAMEORIGIN`, so only this origin may frame
- *   it. An app that sets either keeps its own.
+ * - `X-Content-Type-Options` is always `nosniff`, in place of whatever the app
+ *   sent, so a file served with no type, or a wrong one, is never sniffed into
+ *   a page. `nosniff` is the header's only meaningful value: any other the app
+ *   sends -- `none`, say, or `none, nosniff`, of which a browser reads the
+ *   first -- leaves sniffing on.
+ * - A response that sets no `X-Frame-Options` gets `SAMEORIGIN`, so only this
+ *   origin may frame it. An app that sets its own keeps it.
  */
 export function guardProxiedAppHeaders(headers: Headers, pathname: string, prefix: string): void {
   for (const name of ORIGIN_WIDE_HEADERS) headers.delete(name);
   headers.set('service-worker-allowed', serviceWorkerScopeLimit(pathname, prefix));
-  if (!headers.has('x-content-type-options')) headers.set('x-content-type-options', 'nosniff');
+  headers.set('x-content-type-options', 'nosniff');
   if (!headers.has('x-frame-options')) headers.set('x-frame-options', 'SAMEORIGIN');
 }
 

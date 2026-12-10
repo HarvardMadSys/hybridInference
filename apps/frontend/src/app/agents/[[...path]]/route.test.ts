@@ -240,7 +240,8 @@ describe('/agents runtime proxy', () => {
 
   // The agent is served on the console's origin, so a file it serves back with
   // no type, sniffed into a page, would run as the console. It sets its own
-  // headers; the proxy fills in only the ones it leaves out.
+  // headers; the proxy always turns sniffing off, and fills in framing where
+  // the agent leaves it out.
   it.each(['/agents/jobs/job-1/output', '/agents/api/v1/files/upload-1'])(
     'adds nosniff and same-origin framing to %s when the agent sets neither',
     async (path) => {
@@ -254,7 +255,7 @@ describe('/agents runtime proxy', () => {
     },
   );
 
-  it('keeps the agent’s own X-Content-Type-Options and X-Frame-Options', async () => {
+  it('keeps the agent’s own X-Frame-Options', async () => {
     stubFetch(
       () =>
         new Response('<html></html>', {
@@ -272,7 +273,27 @@ describe('/agents runtime proxy', () => {
     expect(response.headers.get('x-frame-options')).toBe('DENY');
   });
 
-  // Each is filled in on its own: an agent that sets one still gets the other.
+  // `nosniff` is the header's only meaningful value. Any other the agent sends
+  // leaves sniffing on -- of several, a browser reads the first -- so it is
+  // replaced, whatever it says.
+  it.each(['none', '', 'none, nosniff'])(
+    'sends nosniff in place of the agent’s own X-Content-Type-Options "%s"',
+    async (value) => {
+      stubFetch(
+        () =>
+          new Response(new TextEncoder().encode('<script>steal()</script>'), {
+            headers: { 'x-content-type-options': value, 'x-frame-options': 'DENY' },
+          }),
+      );
+
+      const response = await GET(request('/agents/api/v1/files/upload-1'));
+
+      expect(response.headers.get('x-content-type-options')).toBe('nosniff');
+      expect(response.headers.get('x-frame-options')).toBe('DENY');
+    },
+  );
+
+  // An agent that sets its own framing still gets nosniff.
   it('adds nosniff to a response that sets only its own framing', async () => {
     stubFetch(
       () =>

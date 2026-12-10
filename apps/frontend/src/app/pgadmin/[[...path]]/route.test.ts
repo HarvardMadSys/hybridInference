@@ -222,7 +222,8 @@ describe('pgAdmin proxy — forwarding', () => {
 
   // pgAdmin is served on the console's origin, so a file it serves back with no
   // type, sniffed into a page, would run as the console. It sets its own
-  // headers; the proxy fills in only the ones it leaves out.
+  // headers; the proxy always turns sniffing off, and fills in framing where
+  // pgAdmin leaves it out.
   it('adds nosniff and same-origin framing when pgAdmin sets neither', async () => {
     stubFetch({
       verify: () => new Response(null, { status: 200 }),
@@ -236,7 +237,7 @@ describe('pgAdmin proxy — forwarding', () => {
     expect(response.headers.get('x-frame-options')).toBe('SAMEORIGIN');
   });
 
-  it('keeps pgAdmin’s own X-Content-Type-Options and X-Frame-Options', async () => {
+  it('keeps pgAdmin’s own X-Frame-Options', async () => {
     stubFetch({
       verify: () => new Response(null, { status: 200 }),
       upstream: () =>
@@ -255,7 +256,28 @@ describe('pgAdmin proxy — forwarding', () => {
     expect(response.headers.get('x-frame-options')).toBe('DENY');
   });
 
-  // Each is filled in on its own: pgAdmin setting one still gets the other.
+  // `nosniff` is the header's only meaningful value. Any other pgAdmin sends
+  // leaves sniffing on -- of several, a browser reads the first -- so it is
+  // replaced, whatever it says.
+  it.each(['none', '', 'none, nosniff'])(
+    'sends nosniff in place of pgAdmin’s own X-Content-Type-Options "%s"',
+    async (value) => {
+      stubFetch({
+        verify: () => new Response(null, { status: 200 }),
+        upstream: () =>
+          new Response(new TextEncoder().encode('<script>steal()</script>'), {
+            headers: { 'x-content-type-options': value, 'x-frame-options': 'DENY' },
+          }),
+      });
+
+      const response = await GET(request('/pgadmin/browser/', admin));
+
+      expect(response.headers.get('x-content-type-options')).toBe('nosniff');
+      expect(response.headers.get('x-frame-options')).toBe('DENY');
+    },
+  );
+
+  // pgAdmin setting nosniff itself still gets same-origin framing.
   it('adds same-origin framing to a response that sets only nosniff', async () => {
     stubFetch({
       verify: () => new Response(null, { status: 200 }),
