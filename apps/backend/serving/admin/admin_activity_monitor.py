@@ -42,10 +42,12 @@ so the credential they watch can at most delay them, never silence them.
 ago that was. It lists the findings of the last :data:`MAX_ITEMIZED` of its
 window; a longer backlog (cards refused for more than a week, the monitor off
 or without a channel) has its earlier part counted instead: the card's first
-line says how many administrator actions, and for new addresses sign-ins,
-were not itemized, and from when to when. The first run ever covers the last
-hour, and records that it started there (an ``admin_activity.started`` row), so
-every later run in any process starts from a recorded point.
+line says how many administrator actions were not itemized, and from when to
+when, and also how many sign-ins (for new addresses) or grants of the admin
+role by ``ADMIN_EMAILS`` (for dangerous actions). The first run ever covers
+the last hour, and records that it started there (an
+``admin_activity.started`` row), so every later run in any process starts
+from a recorded point.
 
 The monitor reads nothing while no alert channel is configured, and is off
 when the alert rules set ``admin_activity.enabled: false``. It needs the
@@ -442,9 +444,20 @@ _SIGN_INS_SQL = """
       AND e.created_at > $1 AND e.created_at <= $2
 """
 
-#: Audited actions in the window by an administrator's session -- on an admin
-#: route (``admin``) or on its own account's routes (``user``) -- or the token,
-#: and ``ADMIN_EMAILS`` giving an account the admin role (by the ``system``).
+#: Which audited actions the cards read, as conditions on ``admin_audit_log a``
+#: beside the acting account (``actor``). The read and the count of a backlog
+#: share them, so that the two cannot drift apart. An administrator's
+#: session's -- on an admin route (``admin``) or on its own account's routes
+#: (``user``) -- and the token's, which both cards read ...
+_BY_ADMINISTRATORS = (
+    "(a.actor_type IN ('admin', 'admin_token') OR (a.actor_type = 'user' AND actor.role = 'admin'))"
+)
+#: ... and ``ADMIN_EMAILS`` giving an account the admin role (by the
+#: ``system``), which only the dangerous-action card reports: it came from no
+#: address, so it is never new.
+_BY_ADMIN_EMAILS = f"(a.actor_type = 'system' AND a.action = '{ADMIN_EMAILS_PROMOTION}')"
+
+#: The audited actions in the window that the cards read.
 _ACTIONS_SQL = f"""
     SELECT a.timestamp AS at, a.action, a.actor_type, a.actor_id, a.source_ip AS ip,
            a.success, a.details, a.target_type, a.target_id,
@@ -455,9 +468,7 @@ _ACTIONS_SQL = f"""
     LEFT JOIN users actor ON actor.id = a.actor_id
     LEFT JOIN users target ON target.id = a.target_user_id
     WHERE a.timestamp > $1 AND a.timestamp <= $2
-      AND (a.actor_type IN ('admin', 'admin_token')
-           OR (a.actor_type = 'user' AND actor.role = 'admin')
-           OR (a.actor_type = 'system' AND a.action = '{ADMIN_EMAILS_PROMOTION}'))
+      AND ({_BY_ADMINISTRATORS} OR {_BY_ADMIN_EMAILS})
 """
 
 #: The addresses each administrator, and the token, used in the lookback:
@@ -479,14 +490,15 @@ _KNOWN_SQL = """
 """
 
 #: How many of the actions :data:`_ACTIONS_SQL` reads fell in a stretch the
-#: run does not itemize, and how many of the sign-ins :data:`_SIGN_INS_SQL` reads.
-_ACTIONS_COUNT_SQL = """
-    SELECT count(*)
+#: run does not itemize, each kind apart, and how many of the sign-ins
+#: :data:`_SIGN_INS_SQL` reads.
+_ACTIONS_COUNT_SQL = f"""
+    SELECT count(*) FILTER (WHERE {_BY_ADMINISTRATORS}) AS administrators,
+           count(*) FILTER (WHERE {_BY_ADMIN_EMAILS}) AS admin_emails
     FROM admin_audit_log a
     LEFT JOIN users actor ON actor.id = a.actor_id
     WHERE a.timestamp > $1 AND a.timestamp <= $2
-      AND (a.actor_type IN ('admin', 'admin_token')
-           OR (a.actor_type = 'user' AND actor.role = 'admin'))
+      AND ({_BY_ADMINISTRATORS} OR {_BY_ADMIN_EMAILS})
 """
 _SIGN_INS_COUNT_SQL = """
     SELECT count(*)
@@ -592,18 +604,26 @@ async def _unitemized(
 ) -> Finding | None:
     """The line that counts what a run did not itemize, from *since* to *until*.
 
-    The administrators' and the token's audited actions there, and for new
-    addresses the administrators' sign-ins too; None when there were none.
+    What the card reads there: the administrators' and the token's audited
+    actions; for dangerous actions, also ``ADMIN_EMAILS`` giving an account
+    the admin role, counted apart, as no administrator did it; for new
+    addresses, also the administrators' sign-ins. None when there were none.
     """
-    actions = await conn.fetchval(_ACTIONS_COUNT_SQL, since, until)
+    actions = await conn.fetchrow(_ACTIONS_COUNT_SQL, since, until)
+    promotions = actions["admin_emails"] if alert_type == DANGEROUS_ACTION_ALERT else 0
     sign_ins = 0
     where = "the admin audit log"
     if alert_type == NEW_ADDRESS_ALERT:
         sign_ins = await conn.fetchval(_SIGN_INS_COUNT_SQL, since, until)
         where = "the sign-in records and the admin audit log"
+    granted = f"the admin role by {ADMIN_EMAILS_LABEL}"
     counted = [
-        _plural(count, noun)
-        for count, noun in ((sign_ins, "administrator sign-in"), (actions, "administrator action"))
+        _plural(count, one, many)
+        for count, one, many in (
+            (sign_ins, "administrator sign-in", None),
+            (actions["administrators"], "administrator action", None),
+            (promotions, f"grant of {granted}", f"grants of {granted}"),
+        )
         if count
     ]
     if not counted:

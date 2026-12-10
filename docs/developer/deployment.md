@@ -645,8 +645,9 @@ takes at most 24 hours and the signed-in administrator's confirmation, which
 `ADMIN_TOKEN` cannot give; snoozing all alerts does not hold these cards.
 However long a card waits, nothing is skipped: a check lists the findings of
 the last seven days, and its card's first line counts the administrators'
-actions before that (and, for new addresses, their sign-ins). The first check
-covers the hour before it and records an `admin_activity.started` row.
+actions before that (and, for new addresses, their sign-ins; for dangerous
+actions, the times `ADMIN_EMAILS` made an account an administrator). The first
+check covers the hour before it and records an `admin_activity.started` row.
 
 The check reads nothing while no notification channel is set. It needs the
 backend to know client addresses (see
