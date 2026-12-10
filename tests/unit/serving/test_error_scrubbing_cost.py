@@ -108,15 +108,28 @@ ONCE_CUT = {
     "a quota phrase": ("You exceeded your current quo", "ta, please check your plan.", None),
 }
 _ONCE_CUT_PARAMS = [pytest.param(*case, id=name) for name, case in ONCE_CUT.items()]
+#: Host names as long as a name can be, 253 characters in labels of up to 63.
+#: What a cut leaves of one is shown unless the cut drops all of it, with the
+#: words after it that decide whether it goes. Only the ``timed out`` after it
+#: gets the first removed; the second ends in a suffix only an internal
+#: resolver answers.
+_LONG_LABELS = ("gpu-node-7-" + "a" * 52, "rack-" + "b" * 58, "zone-" + "d" * 58)
+LONG_NAME = ".".join([*_LONG_LABELS, "pool-" + "e" * 56])
+LONG_HOST = ".".join([*_LONG_LABELS, "pool-" + "e" * 47, "internal"])
 #: Names, addresses and keys a cut can fall in, with the words around them, and
 #: what of each a user must never be shown.
 CUT_IN = {
     "a host a timeout names": ("Connection to engine-a timed out (connect timeout=10)", "engine"),
+    "a long host a timeout names": (
+        f"Connection to {LONG_NAME} timed out (connect timeout=10)",
+        "gpu",
+    ),
     "a host a socket address names": ("Connect call failed ('gpu-node-7', 8000, 0, 0) end", "gpu"),
     "an internal host in a long word": (
         "x" * 300 + ",host=gpu-node-7.cluster.internal, end",
         "gpu",
     ),
+    "a long internal host in a long word": ("x" * 300 + f",host={LONG_HOST}, end", "gpu"),
     "a vendor in a long word": ("y" * 300 + "/openai/ end", "/o"),
     "a key in a long word": ("z" * 300 + ":sk-proj-abcdefghijklmnop end", "sk-"),
     "a public host in a long word": ("w" * 300 + "@api.example.com end", "api."),
@@ -303,6 +316,18 @@ def test_a_row_its_writer_cut_in_a_quota_marker_shows_none_of_the_marker(phrase,
         assert shown is not None and (LEAD + phrase[: -len(marker)]).startswith(shown)
 
 
+def test_a_row_its_writer_cut_loses_characters_of_its_own_text():
+    """What a cut row loses is counted in its own text, not in the writer's mark.
+
+    A row whose last four words are longer than 512 characters loses its last
+    512. Counting the 14 characters of the mark among them would keep 14 more
+    of what the cut leaves in doubt.
+    """
+    _, row = _cut_by_the_writer("y" * 600, back=1)
+
+    assert user_safe_error_for_log(row, 502) == LEAD + "y" * (599 - 512)
+
+
 @pytest.mark.parametrize("cut", [2000, LOGGED_ERROR_MAX_CHARS])
 @pytest.mark.parametrize(("text", "secret"), _CUT_IN_PARAMS)
 def test_a_user_sees_the_start_of_what_scrubbing_all_of_a_message_shows(cut, text, secret):
@@ -321,6 +346,23 @@ def test_a_user_sees_the_start_of_what_scrubbing_all_of_a_message_shows(cut, tex
 
         assert shown is not None and secret not in shown
         assert whole.startswith(shown)
+
+
+@pytest.mark.parametrize(("phrase", "marker"), _QUOTA_PARAMS)
+def test_a_quota_marker_a_cut_splits_is_found_whole(phrase, marker):
+    """A message cut inside a quota marker shows nothing, as all of it does.
+
+    The quota check reads past the cut as far as the longest marker reaches,
+    so it finds a marker the cut splits. Were it to stop at the cut, what is
+    left of the marker would go with the last four words, and the start of a
+    message that names a quota would be shown.
+    """
+    assert user_safe_upstream_error(LEAD + phrase + AFTER) is None
+
+    for back in range(1, len(marker)):
+        raw = _padded(phrase, end=LOGGED_ERROR_MAX_CHARS + back) + AFTER
+
+        assert user_safe_upstream_error(raw) is None
 
 
 @pytest.mark.parametrize("cut", [2000, OPERATOR_CUT])
