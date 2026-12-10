@@ -27,13 +27,20 @@ from serving.protocols.structured_output import (
     with_instruction,
 )
 from tests.fixtures.structured_output import (
+    AMPLIFIED_REPLIES,
+    DEEP_REPLIES,
+    DESCRIBED_TWICE,
     MOST_CHECK_SECONDS,
+    ORG_CHART_SCHEMA,
     chain_of,
     chain_under_items,
     exponential_schema,
     nested_any_of,
+    nested_too_deep,
+    org_chart,
     production_limits,
     time_checks,
+    unchecked_reasons,
 )
 
 SCHEMA = {
@@ -563,6 +570,129 @@ def test_a_schema_at_the_limits_is_still_applied(schema, miss):
     assert "schema" in check_reply(miss, _schema(schema)).reason
 
 
+# --- check_reply: the limit on how deeply a reply held to its schema nests -------------------
+
+
+def _arrays(depth: int) -> str:
+    return "[" * depth + "]" * depth
+
+
+def _objects(depth: int) -> str:
+    return '{"a": ' * (depth - 1) + "{}" + "}" * (depth - 1)
+
+
+def _mixed(depth: int) -> str:
+    """Objects and arrays in turn, *depth* in all."""
+    text = "[]"
+    for level in range(depth - 1):
+        text = f"[{text}]" if level % 2 else f'{{"a": {text}}}'
+    return text
+
+
+def _wide(depth: int) -> str:
+    """3,000 arrays inside 63 nested ones, the last nested deeper to make *depth* in all.
+
+    The members of those 3,000 arrays are read in three batches, the one
+    nested deeper in the last.
+    """
+    last = "[" * (depth - 63) + "0" + "]" * (depth - 63)
+    return "[" * 63 + ",".join(["[0]"] * 2_999 + [last]) + "]" * 63
+
+
+def _brackets_in_a_string(depth: int) -> str:
+    """*depth* arrays around a string of brackets, which add to the text's but not to the depth."""
+    return "[" * depth + json.dumps("[{" * 100) + "]" * depth
+
+
+#: Replies of each shape *depth* deep, at the limit or one past it.
+NESTED = {
+    "arrays": _arrays,
+    "objects": _objects,
+    "mixed": _mixed,
+    "wide": _wide,
+    "brackets-in-a-string": _brackets_in_a_string,
+}
+
+
+@pytest.mark.parametrize("nested", NESTED.values(), ids=NESTED)
+def test_a_reply_64_deep_is_held_to_its_schema_and_one_deeper_only_to_being_json(caplog, nested):
+    caplog.set_level(logging.INFO, logger=structured_output.__name__)
+    wanted = _schema({"type": "string"})
+
+    assert "schema" in check_reply(nested(64), wanted).reason
+    assert unchecked_reasons(caplog.records) == []
+    assert check_reply(nested(65), wanted).ok
+    assert unchecked_reasons(caplog.records) == ["reply nested more than 64 deep for its length"]
+
+
+def _deep_string(depth: int, length: int, filler: str, end: str = "") -> str:
+    """JSON text of *length* characters: a string of *filler* characters and *end*, *depth* arrays deep."""
+    inside = length - 2 * depth - 2 - len(end)
+    return "[" * depth + '"' + filler * inside + end + '"' + "]" * depth
+
+
+#: Kinds of reply text, each as the filler and end of :func:`_deep_string`,
+#: with the bytes a character of it can take in a description: four characters
+#: of one byte in ASCII text, of four once a ``\u`` escape can make any
+#: character, six of two within U+FFFF, and ten of four once the text holds a
+#: character past it.
+TEXTS = {
+    "ascii": ("a", "", 4),
+    "ascii-with-an-escape": ("a", "\\u00e9", 16),
+    "within-u+ffff": ("\u4e2d", "", 12),
+    "one-character-past-u+ffff": ("a", "\U0001f600", 40),
+}
+
+
+@pytest.mark.parametrize(("filler", "end", "width"), TEXTS.values(), ids=TEXTS)
+def test_a_longer_reply_is_held_to_its_schema_only_nested_less_deeply(caplog, filler, end, width):
+    caplog.set_level(logging.INFO, logger=structured_output.__name__)
+    wanted = _schema({"type": "string"})
+    # The longest text whose characters, copied at each of 16 levels, come to
+    # 4 MiB at most.
+    longest = 4 * 1024 * 1024 // (16 * width)
+
+    assert "schema" in check_reply(_deep_string(16, longest, filler, end), wanted).reason
+    assert unchecked_reasons(caplog.records) == []
+    assert check_reply(_deep_string(16, longest + 1, filler, end), wanted).ok
+    assert check_reply(_deep_string(17, longest, filler, end), wanted).ok
+    assert unchecked_reasons(caplog.records) == [
+        "reply nested more than 15 deep for its length",
+        "reply nested more than 16 deep for its length",
+    ]
+
+
+def test_without_its_text_a_reply_is_held_to_its_schema_as_deeply_as_its_own_json_allows(caplog):
+    caplog.set_level(logging.INFO, logger=structured_output.__name__)
+    wanted = _schema({"type": "string"})
+
+    def mismatch(text: str) -> str | None:
+        return structured_output._schema_mismatch(json.loads(text), wanted, CheckBudget())
+
+    assert mismatch(_deep_string(16, 65_536, "a"))
+    assert mismatch(_deep_string(16, 65_537, "a")) is None
+    # Written out with every character past ASCII escaped, six characters
+    # each: held to its schema with its text, only to being JSON without.
+    within = _deep_string(16, 21_845, "\u4e2d")
+    assert "schema" in check_reply(within, wanted).reason
+    assert mismatch(within) is None
+    assert unchecked_reasons(caplog.records) == [
+        "reply nested more than 15 deep for its length",
+        "reply nested more than 2 deep for its length",
+    ]
+
+
+def test_an_array_of_objects_is_held_to_its_schema_however_long(caplog):
+    caplog.set_level(logging.INFO, logger=structured_output.__name__)
+    wanted = _schema({"type": "string"})
+    objects = ",".join(['{"a": 1}'] * 100_000)
+
+    assert "schema" in check_reply(f"[{objects}]", wanted).reason
+    assert unchecked_reasons(caplog.records) == []
+    assert check_reply(f"[[{objects}]]", wanted).ok
+    assert unchecked_reasons(caplog.records) == ["reply nested more than 2 deep for its length"]
+
+
 ADDRESS = {
     "type": "object",
     "properties": {"street": {"type": "string"}, "city": {"type": "string"}},
@@ -888,6 +1018,53 @@ async def test_a_reply_another_attempt_cannot_fix_is_not_retried(first):
     assert summary["conforms"] is False
 
 
+@pytest.mark.asyncio
+async def test_a_miss_64_deep_is_asked_again_and_a_reply_nested_deeper_counts_as_conforming(
+    caplog,
+):
+    caplog.set_level(logging.INFO, logger=structured_output.__name__)
+    retry = Retry(_reply('{"answer": "B"}'))
+
+    response, summary = await conform_reply(_reply(_objects(64)), STRICT, retry, USER)
+
+    assert summary == {"attempts": 2, "conforms": True}
+    assert response["choices"][0]["message"]["content"] == '{"answer": "B"}'
+
+    retry = Retry()
+
+    response, summary = await conform_reply(_reply(_objects(65)), STRICT, retry, USER)
+
+    # Held only to being JSON: not asked again, and counted as conforming.
+    assert retry.calls == []
+    assert summary == {"attempts": 1, "conforms": True}
+    assert response["choices"][0]["message"]["content"] == _objects(65)
+    assert unchecked_reasons(caplog.records) == ["reply nested more than 64 deep for its length"]
+
+
+#: Organization charts nested 9 deep, of some 6,500 and 21,500 characters, in
+#: ASCII and in Chinese.
+ORG_CHARTS = {
+    f"{size}-{script}": (name, count)
+    for script, name in [("ascii", "Acme"), ("chinese", "\u7814\u53d1\u90e8")]
+    for size, count in [("6-kb", 4), ("21-kb", 6)]
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("name", "count"), ORG_CHARTS.values(), ids=ORG_CHARTS)
+async def test_an_ordinary_reply_nested_9_deep_is_held_to_its_schema(caplog, name, count):
+    caplog.set_level(logging.INFO, logger=structured_output.__name__)
+    retry = Retry(_reply(org_chart(name, count)))
+    miss = org_chart(name, count, miss=True)
+
+    response, summary = await conform_reply(_reply(miss), _schema(ORG_CHART_SCHEMA), retry, USER)
+
+    assert len(retry.calls) == 1
+    assert summary == {"attempts": 2, "conforms": True}
+    assert response["choices"][0]["message"]["content"] == org_chart(name, count)
+    assert unchecked_reasons(caplog.records) == []
+
+
 # --- conform_reply: one request's checks share a few milliseconds ---------------------------
 
 
@@ -996,6 +1173,36 @@ async def test_a_long_array_takes_a_few_milliseconds_where_no_keyword_is_applied
     reply = json.dumps([0] * 300_000)
     await _request(check_times, schema, reply, reply, reply)
 
+    assert sum(check_times) < MOST_CHECK_SECONDS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("reply", "depth"), DEEP_REPLIES.values(), ids=DEEP_REPLIES)
+async def test_a_deeply_nested_reply_described_in_an_error_takes_a_few_milliseconds(
+    caplog, check_times, reply, depth
+):
+    # The schema describes the reply twice in one step, where the time was not
+    # checked, in time in proportion to the reply's length times its depth.
+    caplog.set_level(logging.INFO, logger=structured_output.__name__)
+
+    await _request(check_times, DESCRIBED_TWICE, reply, reply, reply)
+
+    assert unchecked_reasons(caplog.records) == nested_too_deep(reply, depth)
+    assert sum(check_times) < MOST_CHECK_SECONDS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("reply", "depth"), AMPLIFIED_REPLIES.values(), ids=AMPLIFIED_REPLIES)
+async def test_a_long_reply_nested_63_deep_described_twice_takes_a_few_milliseconds(
+    caplog, check_times, reply, depth
+):
+    caplog.set_level(logging.INFO, logger=structured_output.__name__)
+
+    await _request(check_times, DESCRIBED_TWICE, reply, reply, reply)
+
+    assert unchecked_reasons(caplog.records) == [
+        f"reply nested more than {depth} deep for its length"
+    ]
     assert sum(check_times) < MOST_CHECK_SECONDS
 
 

@@ -6,7 +6,8 @@ route took it: the chat and legacy completion routes and ``/v1/responses`` all
 serve it through the chat execution, as batch items do. The checks of one
 request share a few milliseconds, and nothing of one request's checks carries
 over to another's. A schema the check cannot use, however deeply it nests,
-holds the reply only to being JSON and never fails the request. The gateway
+holds the reply only to being JSON and never fails the request, and a reply
+nested past the check's limit is held only to being JSON too. The gateway
 runs in process with its real routes; only the upstream is a stand-in,
 answering what each test gives it.
 """
@@ -15,6 +16,7 @@ from __future__ import annotations
 
 import gc
 import json
+import logging
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -29,13 +31,20 @@ from serving.servers.deps import AppServices
 from serving.servers.middleware.error import install_error_handlers
 from serving.servers.routers import compat, completions, responses
 from tests.fixtures.structured_output import (
+    AMPLIFIED_REPLIES,
+    DEEP_REPLIES,
+    DESCRIBED_TWICE,
     MOST_CHECK_SECONDS,
+    ORG_CHART_SCHEMA,
     chain_of,
     chain_under_items,
     exponential_schema,
     lift_limits,
+    nested_too_deep,
+    org_chart,
     production_limits,
     time_checks,
+    unchecked_reasons,
 )
 
 if TYPE_CHECKING:
@@ -196,6 +205,69 @@ async def test_a_long_reply_described_at_each_level_on_the_way_back_takes_a_few_
 
     assert await _ask(app, route, chain_of(keyword)) == reply
     assert sum(taken) < MOST_CHECK_SECONDS
+
+
+@pytest.mark.parametrize("route", ROUTES)
+@pytest.mark.parametrize(
+    ("reply", "depth"),
+    [*DEEP_REPLIES.values(), *AMPLIFIED_REPLIES.values()],
+    ids=[*DEEP_REPLIES, *AMPLIFIED_REPLIES],
+)
+async def test_a_deeply_nested_reply_described_in_an_error_takes_a_few_milliseconds(
+    monkeypatch, caplog, route, reply, depth
+):
+    caplog.set_level(logging.INFO, logger=structured_output.__name__)
+    production_limits(monkeypatch)
+    upstream = _Upstream()
+    app = _app(monkeypatch, upstream)
+    taken = time_checks(monkeypatch)
+    # The schema describes the reply twice in one step, where the time was not
+    # checked, in time in proportion to its length times its depth: up to
+    # some 290 ms a request.
+    upstream.answer(reply)
+    gc.collect()
+
+    assert await _ask(app, route, DESCRIBED_TWICE) == reply
+    assert unchecked_reasons(caplog.records) == nested_too_deep(reply, depth)
+    assert sum(taken) < MOST_CHECK_SECONDS
+
+
+@pytest.mark.parametrize("route", ROUTES)
+async def test_a_miss_64_deep_is_asked_again_and_a_reply_nested_deeper_is_returned_as_it_is(
+    monkeypatch, caplog, route
+):
+    caplog.set_level(logging.INFO, logger=structured_output.__name__)
+    upstream = _Upstream()
+    app = _app(monkeypatch, upstream)
+    at_the_limit, past_it = ('{"a": ' * (n - 1) + "{}" + "}" * (n - 1) for n in (64, 65))
+
+    upstream.answer(at_the_limit, '"ok"')
+
+    assert await _ask(app, route, {"type": "string"}) == '"ok"'
+    assert upstream.calls == 2
+    assert unchecked_reasons(caplog.records) == []
+
+    upstream.answer(past_it)
+
+    assert await _ask(app, route, {"type": "string"}) == past_it
+    assert upstream.calls == 1
+    assert unchecked_reasons(caplog.records) == ["reply nested more than 64 deep for its length"]
+
+
+@pytest.mark.parametrize("route", ROUTES)
+async def test_an_ordinary_reply_nested_9_deep_in_chinese_is_asked_again_when_it_misses(
+    monkeypatch, caplog, route
+):
+    caplog.set_level(logging.INFO, logger=structured_output.__name__)
+    upstream = _Upstream()
+    app = _app(monkeypatch, upstream)
+    # Some 21,000 characters, nested 9 deep.
+    name = "\u7814\u53d1\u90e8"
+    upstream.answer(org_chart(name, 6, miss=True), org_chart(name, 6))
+
+    assert await _ask(app, route, ORG_CHART_SCHEMA) == org_chart(name, 6)
+    assert upstream.calls == 2
+    assert unchecked_reasons(caplog.records) == []
 
 
 @pytest.mark.parametrize("route", ROUTES)

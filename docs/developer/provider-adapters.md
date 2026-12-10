@@ -382,21 +382,37 @@ self.http         # AsyncHTTPClient (apps/backend/serving/http.py), shared
   `const` values, nor one with a `$ref` other than a JSON pointer into the
   schema of up to 32 segments and 512 characters, a dynamic or recursive
   reference or anchor, an `$id` or `$schema` below its root, or `true` or
-  `false` among the branches of an `anyOf` or `oneOf`. The checks of one
-  request, its retries' included, stop at their next step once they have taken
-  5 ms of processor time or 10 ms of wall-clock time in all. The step under way
-  still finishes, and can take time in proportion to the schema, within the
-  limits above, or to the reply: one that describes the reply in an error can
-  take a few times as long as parsing it. Building the check for a schema text
-  not checked recently can take a few milliseconds more, outside that budget. A
-  reply that is not checked against its schema is held only to being JSON, and
-  `metadata.structured_output` counts it as conforming. The log records
-  `structured_output_unchecked` with the reason; a schema refused when its
-  check is built is logged then, not with each reply. The time limit leaves
-  larger replies unchecked. How large depends on the machine and on the reply's
-  shape: of the order of a few hundred small objects or a thousand integers,
-  but only some ten items under a 20-way `anyOf` when each matches one of its
-  last branches. An upstream that enforces the schema still does.
+  `false` among the branches of an `anyOf` or `oneOf`. Nor does it apply any
+  schema to a reply nested more deeply than its length allows. An error
+  describes the part of the reply it is about and copies what is nested once for
+  each level, so the reply's arrays and objects may nest only as deeply as keeps
+  those copies within 4 MiB, and no more than 64 levels. A character takes up to
+  4 bytes in them in an ASCII reply, 12 in one with other characters within
+  U+FFFF and 40 in one with a character past it, such as an emoji. A `\u` escape
+  can stand for any character: with one, a character takes up to 16 bytes in an
+  ASCII reply and 40 in any other. An ASCII reply may nest 64 levels deep up to
+  16 KiB and 8 at 128 KiB, a reply in Chinese 64 up to some 5,400 characters and
+  16 at some 21,800, and a reply with an emoji 64 up to some 1,600 characters
+  and 16 at some 6,500; a longer or deeper reply, such as one of 128 KiB nested
+  9 levels deep, is held only to being JSON. Any reply may nest 2 levels, as an
+  array of objects does. The checks of one request, its retries' included, stop
+  at their next step once they have taken 5 ms of processor time or 10 ms of
+  wall-clock time in all, finding how deeply each reply nests included. The step
+  under way still finishes, and can take time in proportion to the schema,
+  within the limits above, or to the reply's length: a step can describe the
+  whole reply twice in errors. A description takes up to some 100 ns a
+  character, and its copies up to some 2 ms more, or some 40 ns a character in a
+  reply too long for 4 MiB at 2 levels: such a step took up to some 25 ms for a
+  reply of 128 KB. Building the check for a schema text not checked recently can
+  take a few milliseconds more, outside that budget. A reply that is not checked
+  against its schema, such as one nested too deep, is held only to being JSON,
+  and `metadata.structured_output` counts it as conforming. The log records
+  `structured_output_unchecked` with the reason; a schema refused when its check
+  is built is logged then, not with each reply. The time limit leaves larger
+  replies unchecked. How large depends on the machine and on the reply's shape:
+  of the order of a few hundred small objects or a thousand integers, but only
+  some ten items under a 20-way `anyOf` when each matches one of its last
+  branches. An upstream that enforces the schema still does.
 - **Concurrency.** Do not add a limiter. The gateway caps open requests per
   provider key and lowers the cap on 429 (see
   [Outbound concurrency](routing.md#outbound-concurrency)); wrap your upstream

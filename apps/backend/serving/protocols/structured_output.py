@@ -14,9 +14,10 @@ tolerates the ones that do not:
   does not parse, or does not match the schema, counts as a miss. The schema
   is the caller's and the check runs on the event loop, so it is bounded: the
   caller's regexes are not run, a schema past the limits of
-  ``_schema_past_limits`` is not applied, and the checks of one request share
-  a few milliseconds (``_CHECK_PROCESSOR_SECONDS``). A reply that cannot be
-  checked within them is held only to being JSON;
+  ``_schema_past_limits`` is not applied, nor any schema to a reply nested
+  deeper than its length allows (``_reply_depth_limit``), and the checks of
+  one request share a few milliseconds (``_CHECK_PROCESSOR_SECONDS``). A reply
+  that cannot be checked within them is held only to being JSON;
 * a miss is asked again, with the schema in the prompt
   (``with_instruction``), a bounded number of times before the last reply is
   returned as it is.
@@ -32,7 +33,8 @@ import re
 import time
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from itertools import islice
+from itertools import chain, compress, islice, repeat
+from operator import is_
 from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote
 
@@ -67,15 +69,23 @@ MAX_CHECKED_SCHEMA_CHARS = 64 * 1024
 #: loop's waits for the GIL or a processor. A schema can make jsonschema's
 #: work grow exponentially (an ``allOf`` of two ``$ref`` to the next level,
 #: thirty levels deep, is 2**30 steps), so a check that runs out stops at its
-#: next step -- a schema object, keyword, error a keyword gives or
-#: ``contains`` item -- and holds its reply only to being JSON, as it does the
+#: next step -- a schema object, keyword, error a keyword gives, ``contains``
+#: or ``uniqueItems`` item, or batch of members read to find how deeply the
+#: reply nests -- and holds its reply only to being JSON, as it does the
 #: request's later replies. The step under way when the time runs out
 #: finishes, so the checks can take one step longer than their limits. One
 #: step may take time in proportion to the schema, which
-#: :func:`_schema_past_limits` bounds, or to the reply: an error describes the
-#: part of the reply it is about, which can take up to a few times as long as
-#: parsing that part. The limits are of the order of what the rest of an
-#: ordinary request takes of the loop, some 6 ms.
+#: :func:`_schema_past_limits` bounds, or to the reply's length: an error
+#: describes the part of the reply it is about, and a step can describe the
+#: whole reply twice, as when ``false`` under ``if``, ``not`` or ``contains``
+#: describes it in an error that is dropped. A description takes up to some
+#: 100 ns a character -- for numbers, which it turns back into text; most
+#: text takes a fraction of that -- and the copies nesting adds, some 0.5 ns a
+#: byte at up to 40 bytes a character for each level the character is nested
+#: in, which :func:`_reply_depth_limit` keeps to some 2 ms, or to two levels
+#: for a reply too long for that: up to some 40 ns a character. Such a step
+#: took up to some 25 ms for a reply of 128 KB. The limits are of the order of
+#: what the rest of an ordinary request takes of the loop, some 6 ms.
 #: The cost of the bound: a reply whose check needs more is held only to being
 #: JSON, whether it conforms or not. How large such a reply is depends on the
 #: machine and on its shape: of the order of a few hundred small objects or a
@@ -238,7 +248,7 @@ def check_reply(
         return ReplyCheck(ok=False, reason="reply is not JSON")
     if wanted.kind == "json_object" and not isinstance(value, dict):
         return ReplyCheck(ok=False, reason="reply is not a JSON object")
-    mismatch = _schema_mismatch(value, wanted, budget or CheckBudget())
+    mismatch = _schema_mismatch(value, wanted, budget or CheckBudget(), content)
     if mismatch is not None:
         return ReplyCheck(ok=False, reason=f"reply does not match the schema: {mismatch}")
     if _is_plain_json(content):
@@ -267,14 +277,18 @@ def _json_text(value: Any) -> str:
     return text
 
 
-def _schema_mismatch(value: Any, wanted: RequestedFormat, budget: CheckBudget) -> str | None:
-    """Describe how *value* misses the requested schema, or return None.
+def _schema_mismatch(
+    value: Any, wanted: RequestedFormat, budget: CheckBudget, text: str | None = None
+) -> str | None:
+    """Describe how *value*, the reply's JSON, misses the requested schema, or return None.
 
     None as well when the reply cannot be held to the schema: there is none,
     it is too long, invalid or past the limits of :func:`_schema_past_limits`,
-    building the check fails, or applying it fails or runs out of the
-    request's time. None of that is the reply's fault, so the reply is then
-    held only to being JSON.
+    building the check fails, the reply nests deeper than its length allows
+    (:func:`_reply_past_depth_limit`), or applying the schema fails or runs
+    out of the request's time. None of that makes the reply a miss, so it is
+    then held only to being JSON. *text*, the reply's text, sets how deeply it
+    may nest; without it, the value's own JSON text does.
     """
     try:
         validator = wanted._checked_validator
@@ -297,10 +311,13 @@ def _schema_mismatch(value: Any, wanted: RequestedFormat, budget: CheckBudget) -
         )
     )
     try:
+        if reason := _reply_past_depth_limit(value, text):
+            raise _Unchecked(reason)
         error = next(iter(validator.iter_errors(value)), None)
     except Exception as exc:
         # The schema is the caller's: whatever applying it does -- run out of
         # time, recurse too deep, point at nothing -- is not the reply's fault.
+        # Nor is a reply nested too deep to describe in an error in time.
         _unchecked(str(exc) if isinstance(exc, _Unchecked) else type(exc).__name__)
         return None
     finally:
@@ -694,6 +711,125 @@ def _keyword_past_limits(key: str, value: Any) -> str | None:
             return f"schema with true or false among the branches of {key}"
         return None
     return f"schema with {key}"
+
+
+#: How deeply a reply's arrays and objects may nest for it to be held to its
+#: schema, at most: as for a schema, far past what structured output needs. A
+#: long reply may nest less deeply (:func:`_reply_depth_limit`). An error
+#: describes the part of the reply it is about with ``repr``, inside the
+#: keyword, where no time check can stop it, and CPython's ``repr`` of an
+#: array or object copies the ``repr`` of everything in it: what is nested d
+#: levels deep is copied d times. Nor is a ``repr`` as short as the JSON text
+#: it describes: a character past U+FFFF that is not printable is written
+#: ``\U000e0001``, ten characters, and one that is printable makes the whole
+#: description four bytes a character. A string of 128,000 such characters,
+#: 63 arrays deep, took 70-80 ms to describe once. A reply nested deeper than
+#: its length allows is held only to being JSON, as a reply to a schema past
+#: the limits is.
+_MAX_REPLY_DEPTH = 64
+
+#: How deeply a reply of any length may nest and still be held to its schema,
+#: so that a long array of objects is: describing it copies its text twice at
+#: most, in time in proportion to its length.
+_MIN_REPLY_DEPTH = 2
+
+#: How many bytes the copies that nesting adds to a description of a reply may
+#: come to (:func:`_reply_depth_limit`): some 2 ms, at some 0.5 ns a byte.
+_MAX_DESCRIPTION_BYTES = 4 * 1024 * 1024
+
+#: How many members of a reply :func:`_reply_past_depth_limit` reads between
+#: two time checks: some tenths of a millisecond.
+_DEPTH_WALK_BATCH = 1_024
+_CONTAINER_TYPES = frozenset(_CONTAINERS)
+
+
+def _reply_depth_limit(text: str) -> int:
+    """How deeply a reply whose text is *text* may nest for it to be held to its schema.
+
+    As deeply as keeps the copies that nesting adds to a description of it
+    within :data:`_MAX_DESCRIPTION_BYTES`, each character of the text copied
+    once for each level it is nested in at up to :func:`_description_width`
+    bytes; but no deeper than :data:`_MAX_REPLY_DEPTH`, and at least
+    :data:`_MIN_REPLY_DEPTH` deep. ASCII text may nest 64 levels deep up to
+    16 KiB and 8 deep at 128 KiB; text that holds a character past U+FFFF,
+    64 deep up to some 1,600 characters and 16 deep at some 6,500.
+    """
+    room = _MAX_DESCRIPTION_BYTES // max(len(text), 1)
+    if room // 4 <= _MIN_REPLY_DEPTH:
+        # Four bytes a character, the least width, allow no more: a text this
+        # long is not read for its width.
+        return _MIN_REPLY_DEPTH
+    return max(_MIN_REPLY_DEPTH, min(_MAX_REPLY_DEPTH, room // _description_width(text)))
+
+
+def _description_width(text: str) -> int:
+    r"""How many bytes a character of *text* can take, at most, in a description of the JSON it holds.
+
+    Four characters for one of ASCII text -- ``1e15,`` is described as
+    ``1000000000000000.0,`` and a space -- six for one of other text within
+    U+FFFF (``\u200b``) and ten past it (``\U000e0001``), at one, two and
+    four bytes a character. A ``\u`` escape can make any character, so text
+    that holds one counts as past U+FFFF, or as four characters of four bytes
+    when it is ASCII.
+    """
+    escaped = "\\u" in text
+    if text.isascii():
+        return 16 if escaped else 4
+    if escaped or len(text.encode("utf-16-le", "surrogatepass")) > 2 * len(text):
+        return 40
+    return 12
+
+
+def _reply_past_depth_limit(value: Any, text: str | None = None) -> str | None:
+    """Return why *value*, a reply as ``json`` decodes it, nests too deep to be held to its schema, or None.
+
+    How deeply it may nest depends on *text*, the reply's text
+    (:func:`_reply_depth_limit`), or without one on the value's own JSON text.
+    A text that holds no more ``[`` and ``{`` in all than that depth holds no
+    more arrays and objects, and is not walked. The walk reads one level at a
+    time, in C, and drops an empty array or object, which nests no deeper:
+    each batch of members it reads between two time checks then comes from at
+    most as many arrays and objects. A loop in Python over each array and
+    object took 19 ms for 42,000 empty objects, 128 KB, without a time check.
+
+    Its time is the request's: some 100 ns for each array, object and member
+    it reads, a few percent of what applying even a simple schema to them
+    takes, but most of a check whose schema decides at the reply's first
+    item. Two stretches of it have no time check: reading the text before the
+    walk, some 2 ns a character, and letting go of the arrays and objects of
+    a level it has read, some 8 ns each. Both take time in proportion to the
+    reply's length, of the order of parsing it: under a millisecond for a
+    reply of 256 KB, and up to some 8 ms for one of 4 MB, a million arrays
+    that took over 80 ms to parse. A caller that passes no *text* adds a
+    third, writing the value's JSON text, which can take a few times as long
+    as parsing it.
+
+    Raises:
+        _Unchecked: The check's time is up.
+    """
+    if text is None:
+        text = json.dumps(value)
+    limit = _reply_depth_limit(text)
+    if text.count("[") + text.count("{") <= limit:
+        return None
+    # The arrays and the objects at the depth reached that have members.
+    lists = [value] if type(value) is list and value else []
+    dicts = [value] if type(value) is dict and value else []
+    depth = 1
+    while lists or dicts:
+        depth += 1
+        members = chain(chain.from_iterable(lists), chain.from_iterable(map(dict.values, dicts)))
+        lists, dicts = [], []
+        while batch := list(islice(members, _DEPTH_WALK_BATCH)):
+            _require_time_left()
+            types = list(map(type, batch))
+            if _CONTAINER_TYPES.isdisjoint(types):
+                continue
+            if depth > limit:
+                return f"reply nested more than {limit} deep for its length"
+            lists += filter(None, compress(batch, map(is_, types, repeat(list))))
+            dicts += filter(None, compress(batch, map(is_, types, repeat(dict))))
+    return None
 
 
 @functools.lru_cache(maxsize=64)
