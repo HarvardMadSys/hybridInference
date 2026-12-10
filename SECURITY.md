@@ -73,11 +73,15 @@ API keys and sign administrator tokens, so protect database access and backups.
   `ADMIN_TOKEN` cannot confirm, so it can do none of these: suspending or
   demoting a compromised administrator takes another administrator who
   confirms, or access to the host. It can still suspend, demote or delete any
-  other account at once. The administrator-activity alerts are muted for at
-  most 24 hours, and what they find while muted is reported when the mute
-  ends. Snoozing all alerts does not hold them, and no report skips what
-  happened since the last one: past a week, a card counts the older actions
-  instead of listing them. On the host,
+  other account at once. An account whose address is in `ADMIN_EMAILS` cannot
+  be lowered to `free` at all: `ADMIN_EMAILS` would make it an administrator
+  again at its next sign-in or token refresh. To contain such an
+  administrator, suspend the account, which revokes its sessions, or remove
+  the address from `ADMIN_EMAILS` before taking the role away. The
+  administrator-activity alerts are muted for at most 24 hours, and what they
+  find while muted is reported when the mute ends. Snoozing all alerts does
+  not hold them, and no report skips what happened since the last one: past a
+  week, a card counts the older actions instead of listing them. On the host,
   `python -m serving.config.manage` can still change any setting. Give it a
   secret on standard input (`set KEY --value-file -`): a value passed as an
   argument is visible in the process list and stays in shell history.

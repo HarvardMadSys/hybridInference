@@ -8,9 +8,10 @@ cannot demote, suspend, delete, reject, reactivate, resume or approve an
 administrator, nor reactivate, resume or approve an account with any other
 role above free or an address in ADMIN_EMAILS; a console session can, once its
 administrator confirms; a batch approval leaves such an account pending; the
-audit rows record the role, as the administrator-activity alerts read it; and
+audit rows record the role, as the administrator-activity alerts read it;
 erasing an account keeps who made it an administrator, an administrator or
-ADMIN_EMAILS.
+ADMIN_EMAILS; and nobody lowers an account in ADMIN_EMAILS to free, which
+ADMIN_EMAILS would undo at its next token.
 """
 
 from __future__ import annotations
@@ -35,6 +36,7 @@ from serving.servers.routers import admin as admin_router, auth_routes
 from serving.storage.base import ADMIN_EMAILS_PROMOTION
 from serving.storage.postgres_log import PostgresLogStore
 from serving.utils import login_rate_limit
+from serving.utils.jwt import verify_access_token
 from tests.fixtures import postgres
 from tests.fixtures.auth_helpers import seed_test_user
 
@@ -439,3 +441,145 @@ async def test_erasing_an_account_keeps_that_admin_emails_gave_it_the_admin_role
         None,
     )
     assert (promotion["target_type"], promotion["target_id"]) == ("user", listed["id"])
+
+
+def _list_in_admin_emails(monkeypatch: pytest.MonkeyPatch, addresses: str) -> None:
+    """Make *addresses* the ADMIN_EMAILS setting, wherever it is read.
+
+    Administrators need no authenticator here, so a listed account at free
+    is raised at its next sign-in or token.
+    """
+    for settings in {id(s): s for s in (get_settings(), settings_module.settings)}.values():
+        monkeypatch.setattr(settings, "admin_emails", addresses)
+        monkeypatch.setattr(settings, "admin_two_factor_required", False)
+
+
+async def _token_role(signed_in_browser: Any) -> str:
+    """The role in the token a refresh issues to *signed_in_browser*'s account."""
+    refreshed = await signed_in_browser.post("/auth/refresh")
+    assert refreshed.status_code == 200, refreshed.text
+    return verify_access_token(refreshed.json()["access_token"])["role"]
+
+
+async def test_nobody_lowers_an_administrator_in_admin_emails_to_free(gateway, monkeypatch):
+    """ADMIN_EMAILS would make it an administrator again at its next token.
+
+    So the change is refused before anything is asked or checked, with or
+    without the confirmation and by the admin token too, and nothing is
+    written: the account keeps its role and its sessions, as it would have
+    a moment later anyway. A suspension contains it at once.
+    """
+    client, browser, store, pool = gateway
+    responder = await _account(store, role="admin")
+    console = await _sign_in(browser, responder)
+    listed = await _account(store)
+    _list_in_admin_emails(monkeypatch, f"someone@example.com, {listed['email'].upper()}")
+    target = f"/admin/users/{listed['id']}"
+    promoted = [(ADMIN_EMAILS_PROMOTION, {"email": listed["email"], "trigger": "sign_in"})]
+
+    async with browser() as listed_browser:
+        signed_in = await listed_browser.post(
+            "/auth/login", json={"email": listed["email"], "password": listed["password"]}
+        )
+        assert signed_in.status_code == 200, signed_in.text
+        assert signed_in.json()["user"]["role"] == "admin"
+
+        for headers, sent in (
+            (console, {"role": "free"}),
+            (console, {"role": "free", "password": responder["password"]}),
+            (console, {"role": "free", "password": "not the password"}),
+            (console, {"role": "free", "status": "suspended", "password": responder["password"]}),
+            (TOKEN_AUTH, {"role": "free"}),
+            (TOKEN_AUTH, {"role": "free", "password": "anything"}),
+        ):
+            refused = await client.patch(target, headers=headers, json=sent)
+            assert refused.status_code == 409, (sent, refused.text)
+            detail = refused.json()["detail"]
+            assert detail.startswith(
+                f"{listed['email']} is in ADMIN_EMAILS, which would give the account the "
+                "admin role back at its next sign-in or token refresh."
+            ), detail
+            assert "or suspend the account, which revokes its sessions" in detail
+
+        assert await _row(pool, listed["id"]) == {"role": "admin", "status": "active"}
+        assert await _audit(pool, listed["id"]) == promoted
+        assert await _token_role(listed_browser) == "admin"
+
+        suspended = await client.patch(
+            target, headers=console, json={"status": "suspended", "password": responder["password"]}
+        )
+        assert suspended.status_code == 200, suspended.text
+        assert (await listed_browser.post("/auth/refresh")).status_code == 401
+
+    # Nor does it come back at free.
+    refused = await client.patch(
+        target,
+        headers=console,
+        json={"role": "free", "status": "active", "password": responder["password"]},
+    )
+    assert refused.status_code == 409, refused.text
+    assert await _row(pool, listed["id"]) == {"role": "admin", "status": "suspended"}
+    assert [dangerous_description(*row) for row in await _audit(pool, listed["id"])] == [
+        "gave an account the admin role",
+        "suspended an administrator account",
+    ]
+
+
+async def test_an_account_in_admin_emails_keeps_any_other_role_and_free_once_unlisted(
+    gateway, monkeypatch
+):
+    """ADMIN_EMAILS raises only an account at free, so any other role stays.
+
+    An administrator lowered to pro stays pro across its refresh and its next
+    sign-in, and the admin token cannot lower it to free either, which would
+    make it an administrator again. Once its address is out of the setting,
+    free stays too.
+    """
+    client, browser, store, pool = gateway
+    responder = await _account(store, role="admin")
+    console = await _sign_in(browser, responder)
+    listed = await _account(store)
+    _list_in_admin_emails(monkeypatch, listed["email"])
+    target = f"/admin/users/{listed['id']}"
+
+    async with browser() as listed_browser:
+        signed_in = await listed_browser.post(
+            "/auth/login", json={"email": listed["email"], "password": listed["password"]}
+        )
+        assert signed_in.status_code == 200, signed_in.text
+        assert signed_in.json()["user"]["role"] == "admin"
+
+        lowered = await client.patch(
+            target, headers=console, json={"role": "pro", "password": responder["password"]}
+        )
+        assert lowered.status_code == 200, lowered.text
+        assert await _token_role(listed_browser) == "pro"
+
+        refused = await client.patch(target, headers=TOKEN_AUTH, json={"role": "free"})
+        assert refused.status_code == 409, refused.text
+        assert refused.json()["detail"].startswith(
+            f"{listed['email']} is in ADMIN_EMAILS, which would give the account the "
+            "admin role at its next sign-in or token refresh."
+        )
+        assert await _token_role(listed_browser) == "pro"
+        await _sign_in(browser, listed)
+        assert await _row(pool, listed["id"]) == {"role": "pro", "status": "active"}
+
+        _list_in_admin_emails(monkeypatch, "someone@example.com")
+        freed = await client.patch(target, headers=TOKEN_AUTH, json={"role": "free"})
+        assert freed.status_code == 200, freed.text
+        assert await _token_role(listed_browser) == "free"
+    await _sign_in(browser, listed)
+    assert await _row(pool, listed["id"]) == {"role": "free", "status": "active"}
+    # One promotion, at the first sign-in, and the two changes an administrator made.
+    assert await _audit(pool, listed["id"]) == [
+        (ADMIN_EMAILS_PROMOTION, {"email": listed["email"], "trigger": "sign_in"}),
+        (
+            "update_user",
+            {"updated_fields": ["role"], "values": {"role": "pro"}, "previous_role": "admin"},
+        ),
+        (
+            "update_user",
+            {"updated_fields": ["role"], "values": {"role": "free"}, "previous_role": "pro"},
+        ),
+    ]

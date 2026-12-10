@@ -167,6 +167,41 @@ def _role_given_back(user_row: dict, role: str | None = None) -> str:
     return given
 
 
+def _raised_again_by_admin_emails(user_row: dict, role: str | None) -> bool:
+    """Whether giving *user_row* *role* leaves it for ``ADMIN_EMAILS`` to raise again.
+
+    ``ADMIN_EMAILS`` makes an account with a listed address an administrator
+    while it is at ``free`` (:mod:`serving.auth.admin_emails`): at its next
+    sign-in, the next token it is issued and the gateway's next start, once its
+    address is verified and, where administrators need one, it has an
+    authenticator. Lowered to ``free``, such an account would hold that role
+    only until then, so :func:`update_user` refuses it. Any other role stays,
+    and so does ``free`` sent for an account that already has it.
+    """
+    return (
+        role == "free"
+        and (user_row.get("role") or "free") != "free"
+        and is_admin_email(user_row.get("email"))
+    )
+
+
+def _raised_again_refusal(user_row: dict) -> str:
+    """The 409 that refuses to lower *user_row* to ``free`` (:func:`_raised_again_by_admin_emails`).
+
+    ``ADMIN_EMAILS`` is a setting administrators change in Admin (stored in the
+    database once set: the environment only seeds it), so that is where the
+    address goes first. A suspension contains the account at once instead: it
+    keeps the role but revokes every session and key.
+    """
+    back = " back" if _is_administrator(user_row) else ""
+    return (
+        f"{_user_label(user_row)} is in ADMIN_EMAILS, which would give the account the "
+        f"admin role{back} at its next sign-in or token refresh. Remove the address from "
+        "ADMIN_EMAILS (Admin → Settings → Sign-in & security) first, or suspend the "
+        "account, which revokes its sessions. A role other than free stays."
+    )
+
+
 def _restoring(verb: str, user_row: dict, role: str | None = None) -> str | None:
     """What making *user_row* active again gives it, as the start of a sentence.
 
@@ -1497,6 +1532,12 @@ async def update_user(
     reactivating an account that comes back with a role above ``free``
     (:func:`_confirm_restoring`), which gives it that role.
 
+    An account whose address is in ``ADMIN_EMAILS`` is not lowered to
+    ``free`` at all (409, before anything is asked or written): it would be
+    made an administrator again at its next sign-in or token
+    (:func:`_raised_again_by_admin_emails`). The address comes out of the
+    setting first; a suspension contains such an account at once.
+
     Requires: Admin authentication (JWT or ADMIN_TOKEN)
     """
     if not op_store:
@@ -1519,11 +1560,18 @@ async def update_user(
     # Validate role. Compare account ids: the admin identity string is an
     # email, a login name or (for ADMIN_TOKEN) an IP, none of which is a
     # reliable key for "this is my own account".
+    current_role = user_row.get("role") or "free"
     new_role: str | None = None
     if "role" in payload_dict:
         new_role = payload_dict["role"]
         if user_id == get_admin_user_id(request) and new_role != "admin":
             raise HTTPException(409, "Cannot demote your own admin role.")
+        # Before any confirmation is asked for or checked: ADMIN_EMAILS would
+        # make the account an administrator at its next token, so no
+        # confirmation could make this change hold, and a demotion that seemed
+        # to would leave a compromised administrator its access.
+        if _raised_again_by_admin_emails(user_row, new_role):
+            raise HTTPException(409, _raised_again_refusal(user_row))
 
     # Validate status transition
     new_status: str | None = None
@@ -1567,7 +1615,6 @@ async def update_user(
     # sign-in attempt. A higher role reaches more models, reserved provider
     # keys and, as admin, everything: an account whose password a caller knows,
     # raised by a stolen session or the admin token, would otherwise keep it.
-    current_role = user_row.get("role") or "free"
     # Administrator access here needs a second factor, so an account is given
     # the role only once it has one: otherwise the role would be waiting for
     # whoever signs in to that account and adds a device first.

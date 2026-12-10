@@ -3321,3 +3321,115 @@ async def test_a_confirmed_return_records_the_role_the_account_came_back_with(as
         "note": None,
         "role": "internal",
     }
+
+
+# ========================================================================
+# An account whose address is in ADMIN_EMAILS, lowered to free
+# ========================================================================
+
+#: Each request that would lower a listed account to free, as (the account's
+#: role, its status, the body).
+LOWERED_TO_FREE = [
+    pytest.param("admin", "active", {"role": "free"}, id="administrator"),
+    pytest.param(
+        "admin", "active", {"role": "free", "admin_note": "stepped down"}, id="with-a-note"
+    ),
+    pytest.param(
+        "admin", "active", {"role": "free", "status": "suspended"}, id="suspended-as-well"
+    ),
+    pytest.param(
+        "admin", "suspended", {"role": "free", "status": "active"}, id="reactivated-at-free"
+    ),
+    pytest.param("internal", "active", {"role": "free"}, id="internal"),
+    pytest.param("pro", "active", {"role": "free"}, id="pro"),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("role", "status", "body"), LOWERED_TO_FREE)
+async def test_a_listed_account_is_not_lowered_to_free(
+    asks_to_confirm, listed_in_admin_emails, monkeypatch, role, status, body
+):
+    """ADMIN_EMAILS would raise it again at its next token, whatever confirmed the change.
+
+    Refused for the console and the admin token alike, before anything is
+    asked or checked: with no password, the right one or a wrong one, no
+    sign-in attempt is spent, and nothing is written or audited. Once the
+    address is no longer listed, the same request goes through.
+    """
+    client, op_store, log_action, accounts = asks_to_confirm
+    listed_in_admin_emails("someone@example.com, Alice@Example.com")
+    accounts["u1"] = _user_row(status=status, role=role)
+    checked: list[str] = []
+    real_check = password_utils.verify_password
+
+    def spy(plain: str, hashed: str) -> bool:
+        checked.append(plain)
+        return real_check(plain, hashed)
+
+    monkeypatch.setattr(password_utils, "verify_password", spy)
+    app = client._transport.app
+    console = app.dependency_overrides[verify_admin_access]
+    back = " back" if role == "admin" else ""
+
+    for caller in ("console", "admin token"):
+        if caller == "admin token":
+            del app.dependency_overrides[verify_admin_access]
+        for sent in (body, {**body, "password": ADMIN_PASSWORD}, {**body, "password": "guess"}):
+            response = await client.patch("/admin/users/u1", headers=AUTH, json=sent)
+
+            assert response.status_code == 409, (caller, sent, response.text)
+            detail = response.json()["detail"]
+            assert detail.startswith(
+                f"alice@example.com is in ADMIN_EMAILS, which would give the account the "
+                f"admin role{back} at its next sign-in or token refresh."
+            ), detail
+            assert "Remove the address from ADMIN_EMAILS" in detail
+            assert "or suspend the account, which revokes its sessions" in detail
+    assert checked == []
+    op_store.update_user_fields.assert_not_awaited()
+    op_store.suspend_user.assert_not_awaited()
+    log_action.assert_not_awaited()
+
+    listed_in_admin_emails("someone@example.com")
+    app.dependency_overrides[verify_admin_access] = console
+    response = await client.patch(
+        "/admin/users/u1", headers=AUTH, json={**body, "password": ADMIN_PASSWORD}
+    )
+
+    assert response.status_code == 200, response.text
+    write = (
+        op_store.suspend_user if body.get("status") == "suspended" else op_store.update_user_fields
+    )
+    write.assert_awaited_once()
+    # Taking an administrator's role is confirmed then, and only then.
+    assert checked == ([ADMIN_PASSWORD] if role == "admin" else [])
+
+
+@pytest.mark.asyncio
+async def test_only_a_change_to_free_is_refused_for_a_listed_account(
+    asks_to_confirm, listed_in_admin_emails
+):
+    """Free sent again for an account at free changes no role, and any other role stays."""
+    client, op_store, _log_action, accounts = asks_to_confirm
+    listed_in_admin_emails("alice@example.com")
+    accounts["u1"] = _user_row(role="pro")
+
+    lowered = await client.patch("/admin/users/u1", headers=AUTH, json={"role": "free"})
+    assert lowered.status_code == 409, lowered.text
+
+    # A save that sends the role an account at free has already: nothing to raise again.
+    accounts["u1"] = _user_row(role="free")
+    resent = await client.patch(
+        "/admin/users/u1", headers=AUTH, json={"role": "free", "admin_note": "listed"}
+    )
+    assert resent.status_code == 200, resent.text
+    op_store.update_user_fields.assert_awaited_once_with("u1", role="free", admin_note="listed")
+
+    # An administrator demoted to any other role keeps it: ADMIN_EMAILS raises free alone.
+    accounts["u1"] = _user_row(role="admin")
+    demoted = await client.patch(
+        "/admin/users/u1", headers=AUTH, json={"role": "internal", "password": ADMIN_PASSWORD}
+    )
+    assert demoted.status_code == 200, demoted.text
+    op_store.update_user_fields.assert_awaited_with("u1", role="internal")

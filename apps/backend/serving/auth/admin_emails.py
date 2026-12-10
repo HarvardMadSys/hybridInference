@@ -2,7 +2,7 @@
 
 ``ADMIN_EMAILS`` names addresses whose accounts become administrators without
 anyone giving them the role. It is a seed, not a grant: it raises only an
-account still at the default role ``free``, so a role given or taken away in
+account still at the default role ``free``, so a role given in
 **Admin → Users** stays as it was. And it raises one only once its address is
 verified (``email_verified``): the role is for the owner of the address, and
 an address nobody proved is only what someone typed at sign-up. It runs
@@ -19,6 +19,14 @@ meantime is never overwritten, and with an audit row in the same transaction
 (``admin_emails.promote``, by the system, the account its target), which the
 administrator-activity monitor reports
 (``serving.admin.admin_activity_monitor``).
+
+Taking the role away is the exception: a listed account lowered to ``free``
+would be raised again at its next sign-in or token. So **Admin → Users**
+refuses to give a listed account ``free`` (409, before it asks for a
+confirmation or writes anything: ``serving.servers.routers.admin.users``).
+The address comes out of ``ADMIN_EMAILS`` first, or the account is
+suspended, which revokes its sessions. Any other role an administrator gives
+it stays.
 
 While ``ADMIN_TWO_FACTOR_REQUIRED`` is on, an account is raised only once it
 has a confirmed authenticator, as **Admin → Users** gives the role only then

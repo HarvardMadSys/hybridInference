@@ -1989,6 +1989,23 @@ msgstr ""
 "记录，由系统写入，以该账号为目标，详情中包含地址以及触发它的时机：`sign_in`、`token`（刷新令牌或切换账号）或 "
 "`startup`。[管理员活动检查](#administrator-activity)会把它作为危险操作报告。永久删除该账号时会保留这条记录，只留下触发它的时机，不保留地址。"
 
+#: ../developer/deployment.md:717
+msgid ""
+"While its address is listed, an account cannot be given the `free` role: "
+"it would be made an administrator again at its next sign-in or token "
+"refresh. **Admin → Users** refuses the change with a 409 that says so, "
+"before it asks you to confirm anything. To take the admin role away for "
+"good, remove the address from `ADMIN_EMAILS` first, then change the role "
+"once the setting has applied, within about ten seconds. To contain a "
+"compromised administrator at once, suspend the account, which revokes its "
+"sessions and API keys. Any role other than `free` stays as you give it."
+msgstr ""
+"地址仍在列表中时，账号不能被设为 `free` "
+"角色：否则它会在下次登录或刷新令牌时再次成为管理员。**Admin → Users** "
+"会在请你确认任何内容之前以 409 拒绝这一修改，并说明原因。要永久收回 admin 角色，请先从 `ADMIN_EMAILS` "
+"中删除该地址，等设置生效后（大约十秒内）再修改角色。要立即控制已被攻破的管理员，请暂停该账号，这会撤销它的会话和 API "
+"密钥。`free` 以外的角色会保持你设定的样子。"
+
 #: ../developer/deployment.md:706
 msgid ""
 "An address is verified once its owner opens a verification link mailed to "
