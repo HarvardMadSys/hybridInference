@@ -42,36 +42,36 @@ async def store():
         pytest.param(
             [("acme.com", False)],
             {"alice@ACME.com": True, "alice@  acme.com  ": True},
-            id="test_exact_match_case_insensitive",
+            id="exact-match-ignores-case",
         ),
         pytest.param(
             [("acme.com", True)],
             {"alice@a.acme.com": True, "alice@a.b.acme.com": True},
-            id="test_wildcard_matches_one_and_many_levels",
+            id="wildcard-matches-one-and-many-levels",
         ),
         # *.acme.com leaves acme.com itself to an exact row an admin adds.
         pytest.param(
             [("acme.com", True)],
             {"alice@acme.com": False},
-            id="test_wildcard_does_not_match_bare_suffix",
+            id="wildcard-does-not-match-the-bare-suffix",
         ),
         pytest.param(
             [("acme.com", False), ("foo.io", True)],
             {"alice@evil.example": False, "alice@notacme.com": False},
-            id="test_no_match_returns_false",
+            id="no-match",
         ),
         # Nothing matches here; the signup policy treats an empty list as open.
-        pytest.param([], {"alice@anything.com": False}, id="test_empty_list_returns_false"),
+        pytest.param([], {"alice@anything.com": False}, id="empty-list"),
         # Only the domain counts, so "@acme.com" matches.
         pytest.param(
             [("acme.com", False)],
             {"not-an-email": False, "alice@": False, "@acme.com": True, "": False},
-            id="test_malformed_email_returns_false",
+            id="malformed-email",
         ),
         pytest.param(
             [("acme.com", False), ("acme.com", True)],
             {"alice@acme.com": True, "alice@x.acme.com": True},
-            id="test_exact_and_wildcard_coexist",
+            id="exact-and-wildcard-coexist",
         ),
     ],
 )
