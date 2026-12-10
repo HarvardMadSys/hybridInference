@@ -31,23 +31,24 @@ Some requests never go to the process (:func:`unsupported_locally`): what its
 route cannot serve as asked goes to the cloud at once.
 
 This gateway keeps no queue for these engines: the process holds the engine's
-line. Both pools wrap the shared ``FixedRouter``, scoped to the model's
-declared routes and to the rest, so selection, health,
-affinity, execution and accounting are its own, and each step runs through
+line. The local pool uses the shared ``FixedRouter``. A cloud-scoped RouteWise
+router selects and accounts for each offloaded request. Each step runs through
 :mod:`routing.pool_attempts`. The design is
 ``docs/agents/specs/2026-11-26-nimbus-admission-design.zh.md``.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 from collections.abc import Mapping
 from contextlib import aclosing
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, NoReturn
+from typing import TYPE_CHECKING, Any, NoReturn, cast
 
-from routing.backends import FixedCloudBackend, LocalBackend
+from routing.backends import LocalBackend, RouteWiseCloudBackend
+from routing.dependencies import RouterBuildDependencies
 from routing.endpoints import endpoint_id_for_adapter
 from routing.hybrid_attempt_history import merge_attempt_history, tag_backend
 from routing.offload import OFFLOAD_LAST_RESORT
@@ -60,6 +61,7 @@ from routing.pool_attempts import (
 )
 from routing.prefill_load import estimate_prefill_tokens
 from routing.protocols import RoutingRequestOptions
+from routing.route_scope import CanonicalEndpointIds
 from routing.routers import (
     AllCircuitsOpenError,
     _configured_context_window,
@@ -79,6 +81,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Collection
 
     from routing.routers import FixedRouter, RoutingObservation
+    from routing.routewise.router import RouteWiseRouter
     from routing.strategies.nimbus import CloudTtft, NimbusParams
 
 logger = get_logger(__name__)
@@ -125,16 +128,21 @@ def cloud_ttft_ms(cloud_ttft: CloudTtft, prompt_tokens: int) -> float:
 def unsupported_locally(params: Mapping[str, Any]) -> str | None:
     """Return what in a request the admission process's route cannot serve as asked, or None.
 
-    The process sends the engine token ids and the sampling parameters alone and
-    reads tool calls from the reply itself, so it refuses a call it would have to
-    force or keep single and the legacy function fields, and cannot constrain a
-    reply's format. Sent anyway, each would come back as a 400 and spend one of
-    the request's two refusals before the cloud was asked; this names them first.
-    The list is the process's own (its ``unsupported``), restated here: one it
-    grows is still served, by that refusal and the cloud.
+    The process refuses a call it would have to force or keep single, the legacy
+    function fields, and a reply format other than text and JSON. A JSON format
+    it passes on only where its engine holds the reply to it, which the route
+    declares (:func:`_asks_for_json`, :meth:`NimbusRouter.surface_plan`). Sent
+    anyway, each would come back as a 400 and spend one of the request's two
+    refusals before the cloud was asked; this names them first. The list is the
+    process's own (its ``unsupported``), restated here: one it grows is still
+    served, by that refusal and the cloud.
     """
     form = params.get("response_format")
-    if form is not None and not (isinstance(form, Mapping) and form.get("type") == "text"):
+    if (
+        form is not None
+        and not (isinstance(form, Mapping) and form.get("type") == "text")
+        and not _asks_for_json(params)
+    ):
         return "response_format"
     if params.get("tool_choice") not in (None, "auto", "none"):
         return "tool_choice"
@@ -152,6 +160,29 @@ def _declined(exc: BaseException) -> bool:
 
 def _asks_for_tools(params: Mapping[str, Any]) -> bool:
     return bool(params.get("tools")) and params.get("tool_choice") != "none"
+
+
+def _asks_for_json(params: Mapping[str, Any]) -> bool:
+    """Whether the request asks for a JSON reply the process can pass on to its engine.
+
+    ``json_object``, or ``json_schema`` with the ``name`` and ``schema`` the
+    engine needs: the process refuses a schema without them even where it passes
+    formats on. It passes them on where its engine holds the reply to the
+    format, which Nimbus reports as ``json_formats`` in its ``/router/state``,
+    and the route declares as ``admission_json_formats``.
+    """
+    form = params.get("response_format")
+    if not isinstance(form, Mapping):
+        return False
+    if form.get("type") == "json_object":
+        return True
+    spec = form.get("json_schema")
+    return (
+        form.get("type") == "json_schema"
+        and isinstance(spec, Mapping)
+        and isinstance(spec.get("name"), str)
+        and isinstance(spec.get("schema"), Mapping)
+    )
 
 
 def _fits_window(adapter: Any, prompt_tokens: int) -> bool:
@@ -181,7 +212,7 @@ def _caller_owns_dispatch(options: RoutingRequestOptions | None) -> bool:
 
 
 def _in_range(
-    pool: LocalBackend | FixedCloudBackend,
+    pool: LocalBackend | RouteWiseCloudBackend,
     imposed: frozenset[str] | None,
     model_id: str,
 ) -> frozenset[str]:
@@ -202,28 +233,33 @@ def _in_range(
     return own & pool.scope_endpoints(imposed, model_id)
 
 
-def _cloud_takes(
+def _eligible_cloud_endpoints(
     fixed: FixedRouter,
     model_id: str,
     cloud: frozenset[str],
-    routing_options: RoutingRequestOptions | None,
-) -> bool:
-    """Return whether a cloud route could serve this request right now.
+    required_modalities: frozenset[str],
+    routewise: RouteWiseRouter,
+    prompt_tokens: int,
+) -> frozenset[str]:
+    """Return the eligible endpoints when the cloud pool can serve this request.
 
     Asked of the shared router's own candidate query (``eligible_adapters``:
     weight and circuit) over a range already fitted to the prompt, narrowed by
     the request's media and the caller's keys. A request no cloud route can take
     is sent to the process with no cloud time: declining it would only fail it.
     """
-    modalities = routing_options.required_modalities if routing_options is not None else None
     try:
         candidates = fixed.eligible_adapters(model_id, endpoint_scope=cloud)
     except Exception:  # the route can vanish between the plan and the read
-        return False
-    return any(
-        adapter_supports_modalities(adapter, modalities) and _serves_caller(adapter)
+        return frozenset()
+    eligible = CanonicalEndpointIds(
+        endpoint_id_for_adapter(adapter)
         for adapter, _weight in candidates
+        if adapter_supports_modalities(adapter, required_modalities)
     )
+    if not eligible:
+        return frozenset()
+    return routewise.feasible_endpoints(model_id, eligible, prompt_tokens=prompt_tokens)
 
 
 def _frame(routing: dict[str, Any]) -> str:
@@ -356,23 +392,23 @@ class NimbusRouter:
 
     Built by the strategy registry (``build_router``) with its parameters, then
     handed the shared ``FixedRouter`` by ``ModelRouterRegistry`` through
-    :meth:`attach_route_table`, scoped to its one model. A ``ManagedRouter`` with
-    nothing of its own to start.
+    :meth:`attach_route_table`, scoped to its one model. This router manages
+    its cloud backend's lifecycle.
 
     Args:
         params: The model's validated ``router_params``.
-        health_registry: Accepted for the registry's dependency injection; the
-            shared router carries the endpoint health this router's pools use.
+        health_registry: Process-wide endpoint health shared with the cloud router.
     """
 
     def __init__(self, *, params: NimbusParams, health_registry: Any = None) -> None:
-        del health_registry
+        self._health_registry = health_registry
         self._params = params
         self._fixed: FixedRouter | None = None
         self._model_id: str | None = None
         self._local: LocalBackend | None = None
-        self._cloud: FixedCloudBackend | None = None
+        self._cloud: RouteWiseCloudBackend | None = None
         self._started = False
+        self._lifecycle_lock = asyncio.Lock()
 
     # ------------------------------------------------------------------
     # Composition
@@ -387,6 +423,11 @@ class NimbusRouter:
     def model_id(self) -> str | None:
         """Return the one model this router serves, once attached."""
         return self._model_id
+
+    @property
+    def cloud_routewise_router(self) -> Any | None:
+        """Return the attached cloud RouteWise router for settings and probes."""
+        return self._cloud.router if self._cloud is not None else None
 
     def attach_route_table(
         self,
@@ -421,8 +462,24 @@ class NimbusRouter:
         self._local = LocalBackend(
             route_table, endpoint_scope=self._local_scope, model_scope={model_id}
         )
-        self._cloud = FixedCloudBackend(
-            route_table, endpoint_scope=self._cloud_scope, model_scope={model_id}
+        from routing.strategies import build_router
+
+        dependencies = (
+            RouterBuildDependencies(health_registry=self._health_registry)
+            if self._health_registry is not None
+            else None
+        )
+        router = cast(
+            "RouteWiseRouter",
+            build_router("routewise", self._params.routewise, dependencies=dependencies),
+        )
+        router.set_allow_uncalibrated_quota_only(True)
+        self._cloud = RouteWiseCloudBackend(
+            router,
+            table=route_table,
+            endpoint_scope=self._cloud_scope,
+            model_scope={model_id},
+            manage_lifecycle=True,
         )
 
     def _adapters(self) -> list[Any]:
@@ -488,6 +545,12 @@ class NimbusRouter:
                     f"route {endpoint} declares admission and input other than text "
                     f"({sorted(modalities - {'text'})}), which the process does not serve"
                 )
+            provider_type = getattr(adapter.config, "provider_type", "on_demand") or "on_demand"
+            if provider_type in ("quota", "concurrency"):
+                problems.append(
+                    f"route {endpoint} declares admission and provider_type {provider_type!r}: "
+                    "Nimbus admission routes cannot use quota or concurrency"
+                )
         for adapter in others:
             endpoint = endpoint_id_for_adapter(adapter)
             if engine_address(getattr(adapter.config, "base_url", None)) in addresses:
@@ -507,7 +570,9 @@ class NimbusRouter:
 
     def _local_scope(self) -> frozenset[str]:
         """Return the model's declared endpoints, read from the live table."""
-        return frozenset(endpoint_id_for_adapter(adapter) for adapter in self._declared_adapters())
+        return CanonicalEndpointIds(
+            endpoint_id_for_adapter(adapter) for adapter in self._declared_adapters()
+        )
 
     def _cloud_scope(self) -> frozenset[str]:
         """Return the model's cloud endpoints, read from the live table.
@@ -516,13 +581,13 @@ class NimbusRouter:
         into a bare engine since this router was attached gets none of its
         requests, since nothing would queue for it.
         """
-        return frozenset(
+        return CanonicalEndpointIds(
             endpoint_id_for_adapter(adapter)
             for adapter in self._adapters()
             if not self._declares(adapter) and not self._self_hosted(adapter)
         )
 
-    def _require_attached(self) -> tuple[FixedRouter, LocalBackend, FixedCloudBackend]:
+    def _require_attached(self) -> tuple[FixedRouter, LocalBackend, RouteWiseCloudBackend]:
         if self._fixed is None or self._local is None or self._cloud is None:
             raise NimbusRoutingError("router: nimbus was used before its route table was attached")
         return self._fixed, self._local, self._cloud
@@ -532,17 +597,24 @@ class NimbusRouter:
     # ------------------------------------------------------------------
 
     async def start(self) -> bool:
-        """Start the router; True when this call did it. It holds nothing to start."""
-        if self._started:
-            return False
-        self._started = True
-        return True
+        """Start this router and its cloud backend once."""
+        async with self._lifecycle_lock:
+            if self._started:
+                return False
+            if self._cloud is not None:
+                await self._cloud.start()
+            self._started = True
+            return True
 
     async def stop(self) -> bool:
-        """Stop the router; True when it was started."""
-        was_started = self._started
-        self._started = False
-        return was_started
+        """Stop this router and its owned cloud work once."""
+        async with self._lifecycle_lock:
+            if not self._started:
+                return False
+            if self._cloud is not None:
+                await self._cloud.stop()
+            self._started = False
+            return True
 
     def refresh_route_table(self) -> None:
         """Follow a route edit: the pools re-derive their range.
@@ -635,7 +707,7 @@ class NimbusRouter:
         range, and ``required_modalities`` the media it carries, which a cloud
         route must accept for the process to be told a cloud time at all.
         """
-        fixed, local_pool, _cloud_pool = self._require_attached()
+        _fixed, local_pool, _cloud_pool = self._require_attached()
         asks = asks or {}
         unsupported = unsupported_locally(asks)
         local: frozenset[str] = frozenset()
@@ -643,44 +715,52 @@ class NimbusRouter:
         if unsupported is None:
             in_range = _in_range(local_pool, imposed, model_id)
             if in_range and _asks_for_tools(asks):
-                reads_tools = self._reading_tools(in_range)
+                reads_tools = self._declaring(in_range, "supports_tools")
                 if not reads_tools:
                     unsupported = "tools"
                 in_range = reads_tools
+            if in_range and _asks_for_json(asks):
+                # The process passes the format on, and the adapter sends it one.
+                formats = self._declaring(
+                    in_range, "admission_json_formats", "supports_structured_output"
+                )
+                if not formats:
+                    unsupported = "response_format"
+                in_range = formats
             local, too_long_local = self._fitting(model_id, in_range, prompt_tokens)
-        cloud, too_long_cloud, capped = self._cloud_range(model_id, imposed, prompt_tokens)
-        media = (
-            RoutingRequestOptions(required_modalities=required_modalities)
-            if required_modalities
-            else None
+        cloud, too_long_cloud, capped = self._cloud_range(
+            model_id, imposed, prompt_tokens, required_modalities
         )
-        takes = bool(cloud) and _cloud_takes(fixed, model_id, cloud, media)
         line = self._params.cloud_ttft
         return AdmissionSurfacePlan(
             local=local,
             cloud=cloud,
             terms=AdmissionTerms(
-                remote_ttft_ms=cloud_ttft_ms(line, prompt_tokens) if takes else math.inf,
+                remote_ttft_ms=cloud_ttft_ms(line, prompt_tokens) if cloud else math.inf,
                 session_id=session_id,
                 request_id=request_id,
                 prompt_tokens=prompt_tokens,
                 # The line itself, for the process to count at its exact tokens;
                 # none when no cloud route takes the request.
-                remote_ttft_fixed_ms=line.fixed_ms if takes else None,
-                remote_ttft_per_token_ms=line.per_input_token_ms if takes else None,
+                remote_ttft_fixed_ms=line.fixed_ms if cloud else None,
+                remote_ttft_per_token_ms=line.per_input_token_ms if cloud else None,
             ),
             unsupported=unsupported,
             capped=capped,
             too_long=too_long_local | too_long_cloud,
         )
 
-    def _reading_tools(self, endpoints: frozenset[str]) -> frozenset[str]:
-        """Return the endpoints among ``endpoints`` whose route takes tools."""
+    def _declaring(self, endpoints: frozenset[str], *capabilities: str) -> frozenset[str]:
+        """Return the endpoints among ``endpoints`` whose route declares all ``capabilities``.
+
+        ``supports_tools`` for a request with tools, and ``admission_json_formats``
+        with ``supports_structured_output`` for one with a JSON reply format.
+        """
         return frozenset(
             endpoint_id_for_adapter(adapter)
             for adapter in self._declared_adapters()
             if endpoint_id_for_adapter(adapter) in endpoints
-            and getattr(adapter.config, "supports_tools", False)
+            and all(getattr(adapter.config, capability, False) for capability in capabilities)
         )
 
     def _fitting(
@@ -693,22 +773,39 @@ class NimbusRouter:
             for endpoint in endpoints
             if endpoint in adapters and not _fits_window(adapters[endpoint], prompt_tokens)
         )
-        return endpoints - too_long, too_long
+        return CanonicalEndpointIds(endpoints - too_long), too_long
 
     def _cloud_range(
-        self, model_id: str, imposed: frozenset[str] | None, prompt_tokens: int
+        self,
+        model_id: str,
+        imposed: frozenset[str] | None,
+        prompt_tokens: int,
+        required_modalities: frozenset[str],
     ) -> tuple[frozenset[str], frozenset[str], bool]:
         """Return the cloud endpoints a step may use now, those too small, and whether the cap cut it."""
-        _fixed, _local_pool, cloud_pool = self._require_attached()
+        fixed, _local_pool, cloud_pool = self._require_attached()
         cloud = _in_range(cloud_pool, imposed, model_id) & self._cloud_scope()
+        # Limit the cloud solve to endpoints whose keys can serve this caller.
+        cloud = frozenset(
+            endpoint
+            for adapter in self._adapters()
+            if (endpoint := endpoint_id_for_adapter(adapter)) in cloud and _serves_caller(adapter)
+        )
         cloud, too_long = self._fitting(model_id, cloud, prompt_tokens)
         cap = self._params.cloud_max_input_tokens
         capped = bool(cloud) and cap is not None and prompt_tokens > cap
-        return (frozenset() if capped else cloud), too_long, capped
+        if not cloud or capped:
+            return frozenset(), too_long, capped
+        eligible = _eligible_cloud_endpoints(
+            fixed, model_id, cloud, required_modalities, cloud_pool.router, prompt_tokens
+        )
+        return eligible, too_long, False
 
     def _cloud_options(self, model_id: str, plan: _Plan) -> RoutingRequestOptions | None:
         """Return the cloud step's options with its range worked out now, or None for none."""
-        cloud, _too_long, _capped = self._cloud_range(model_id, plan.imposed, plan.prompt_tokens)
+        cloud, _too_long, _capped = self._cloud_range(
+            model_id, plan.imposed, plan.prompt_tokens, plan.base.required_modalities
+        )
         return replace(plan.base, endpoint_scope=cloud) if cloud else None
 
     @staticmethod
@@ -998,8 +1095,34 @@ class NimbusRouter:
     # ------------------------------------------------------------------
 
     def record_observation(self, obs: RoutingObservation) -> None:
-        """Hand feedback to the shared router, which both pools wrap and which ran it."""
-        if self._fixed is not None:
+        """Keep terminal feedback with the cloud decision that served the request."""
+        # A live route edit can remove the winner before its observation arrives.
+        decision = obs.strategy_metadata.get("routewise")
+        cloud_endpoints = (
+            {
+                endpoint
+                for endpoint in (
+                    decision.get("final_endpoint"),
+                    decision.get("backup_provider"),
+                )
+                if isinstance(endpoint, str)
+            }
+            if isinstance(decision, dict)
+            else set()
+        )
+        cloud_decision = (
+            obs.terminal
+            and obs.request_id is not None
+            and isinstance(decision, dict)
+            and decision.get("request_id") == obs.request_id
+            and obs.endpoint_id in cloud_endpoints
+        )
+        if self._cloud is not None and (
+            self._cloud.owns_observation(obs)
+            or (cloud_decision and self._cloud.owns_model(obs.model_id))
+        ):
+            self._cloud.record_observation(obs)
+        elif self._fixed is not None:
             self._fixed.record_observation(obs)
 
     def get_provider_status(self) -> dict[str, dict[str, Any]]:

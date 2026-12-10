@@ -1736,7 +1736,7 @@ def sglang_targets(args: argparse.Namespace) -> list[dict[str, Any]]:
                     "url": url,
                     "id": f"{args.node_id}:{host}:{urlparse(url).port or i}",
                     "name": f"sglang-{i}",
-                    "endpoint": url.rsplit("/", 1)[0],
+                    "endpoint": "",
                 }
             )
         return out
@@ -1746,6 +1746,7 @@ def sglang_targets(args: argparse.Namespace) -> list[dict[str, Any]]:
 DCGM_FIELDS = {
     "DCGM_FI_PROF_PIPE_TENSOR_ACTIVE": "tensor_active",
     "DCGM_FI_PROF_DRAM_ACTIVE": "dram_active",
+    "DCGM_FI_PROF_SM_OCCUPANCY": "sm_occupancy",
     "DCGM_FI_PROF_PCIE_TX_BYTES": "pcie_tx_bps",
     "DCGM_FI_PROF_PCIE_RX_BYTES": "pcie_rx_bps",
     "DCGM_FI_PROF_NVLINK_TX_BYTES": "nvlink_tx_bps",
@@ -1869,7 +1870,7 @@ PCIE_MONITOR = PcieMonitor()
 
 
 def scrape_dcgm(url: str = "http://127.0.0.1:9400/metrics") -> dict[int, dict[str, float]]:
-    """Tensor, DRAM, PCIe and NVLink activity per GPU index, from DCGM's exporter."""
+    """Tensor, DRAM, warp occupancy, PCIe and NVLink activity per GPU index, from DCGM's exporter."""
     body = fetch(url)
     by_gpu: dict[int, dict[str, float]] = defaultdict(dict)
     for line in body.splitlines():
@@ -2127,6 +2128,11 @@ def snapshot_sglang(
             last_m.get(f"{prefix}_count"),
         )
         metrics[dest] = round(win, 6) if win is not None else None
+        if prefix == "ttft" and win is not None:
+            # How many requests began answering in the window, which its
+            # average is over: the gateway weighs the sample by them, so a
+            # second in which many did counts for as many requests.
+            metrics["ttft_n"] = round(last_m["ttft_count"] - src_first["ttft_count"])
     if (
         "prefill_avg_s" not in measured
         and metrics.get("prefill_avg_s") is None
@@ -2468,13 +2474,18 @@ def _fillable(metrics: dict[str, Any], measured: frozenset[str], key: str, *empt
 def engine_identity(
     args: argparse.Namespace, target: dict[str, Any], sid: str, metrics: dict[str, Any]
 ) -> dict[str, Any]:
-    """The ``server`` part of an engine's body: which engine it is, where, on which GPUs."""
+    """The ``server`` part of an engine's body: which engine it is, where, on which GPUs.
+
+    ``endpoint`` is the address the node configuration gives, or ``None``: never
+    the scrape ``url``, an address on the host's own network that the gateway
+    has no reason to keep.
+    """
     gpu_indexes = target.get("gpu_indexes") or []
     return {
         "id": target.get("id") or sid,
         "node_id": args.node_id,
         "name": target.get("name") or target.get("id"),
-        "endpoint": target.get("endpoint") or target.get("url"),
+        "endpoint": target.get("endpoint") or None,
         "model_name": metrics.get("model_name")
         or target.get("model_name")
         or target.get("name")
@@ -2664,6 +2675,7 @@ def flush(
                     metrics["ttft_avg_s"] = None
         if metrics.get("ttft_avg_s") == 0:
             metrics["ttft_avg_s"] = None
+            metrics.pop("ttft_n", None)
         if hold is not None:
             if include_requests:
                 hold["values"] = {k: metrics[k] for k in held if metrics.get(k) is not None}

@@ -34,7 +34,12 @@ from typing import TYPE_CHECKING, Any
 from routing.endpoint_health import http_status_of
 from routing.routers import AllCircuitsOpenError, TargetUnavailableError
 from routing.telemetry import is_uncharged_failure
-from serving.adapters.dispatch_watch import DispatchRecord
+from serving.adapters.dispatch_watch import (
+    NO_FLOOR,
+    DispatchRecord,
+    OutputFloor,
+    hidden_reasoning_rate,
+)
 from serving.adapters.key_pool import KeyPoolExhausted
 from serving.adapters.upstream_limiter import EngineDeclined
 from serving.exceptions import UpstreamModelQueued, scrub_error_for_user
@@ -62,6 +67,7 @@ from serving.utils.token_utils import (
     normalize_usage,
     optional_token_count,
     sanitize_usage,
+    with_completion_at_least,
 )
 from serving.utils.tokens import (
     INLINE_ESTIMATE_MAX_CHARS,
@@ -450,6 +456,10 @@ class StreamSession:
         # announces an attempt before the adapter fetches remote media, waits
         # for a slot or sends anything.
         self._dispatch = DispatchRecord()
+        # The floor a cut-off stream's output was billed at, when its hidden
+        # reasoning set the count (``_hidden_reasoning_floor``); NO_FLOOR when
+        # the stream was billed for its output without one.
+        self._output_floor: OutputFloor = NO_FLOOR
         self._provider_from_ctx: str | None = None
         # Upstream label resolved on the failure path, exposed for the caller
         # (see ``error_provider``). ``None`` until this stream fails.
@@ -651,19 +661,39 @@ class StreamSession:
                                     f"{self._chunk_count}: {self._usage_data}"
                                 )
                             if result.routing_info:
-                                # A fallback-flagged block opens a new upstream
-                                # attempt (see the TTFT restart below), so it
-                                # replaces the last attempt's keys; any later
-                                # block in the same attempt merges on top.
-                                self._adapter_routing = (
+                                # A fallback-flagged block that names a new target
+                                # opens a new upstream attempt (see the TTFT restart
+                                # below), so it replaces the last attempt's keys;
+                                # trailing strategy summary chunks (such as RouteWise's
+                                # decision block, which repeats fallback=True without
+                                # provider/endpoint_id) merge onto the current attempt.
+                                opens_new_attempt = bool(
+                                    result.routing_info.get("fallback")
+                                    and (
+                                        "provider" in result.routing_info
+                                        or "endpoint_id" in result.routing_info
+                                    )
+                                )
+                                incoming_ep = result.routing_info.get("endpoint_id")
+                                prev_ep = (self._adapter_routing or {}).get("endpoint_id")
+                                merged_adapter_routing = (
                                     dict(result.routing_info)
-                                    if result.routing_info.get("fallback")
+                                    if opens_new_attempt
                                     else {**(self._adapter_routing or {}), **result.routing_info}
                                 )
+                                if (
+                                    not opens_new_attempt
+                                    and incoming_ep is not None
+                                    and prev_ep is not None
+                                    and incoming_ep != prev_ep
+                                    and "pricing" not in result.routing_info
+                                ):
+                                    merged_adapter_routing.pop("pricing", None)
+                                self._adapter_routing = merged_adapter_routing
                                 self._routing = merge_adapter_routing(
                                     self._routing, result.routing_info
                                 )
-                                if result.routing_info.get("fallback"):
+                                if opens_new_attempt:
                                     # A fallback-flagged routing chunk marks the
                                     # start of a new upstream attempt: restart the
                                     # TTFT clock so ttft_ms measures this attempt
@@ -1104,9 +1134,9 @@ class StreamSession:
             logger.debug(f"Using provider from context for DB logging: {provider}")
 
         # Increment daily cost counter for billed requests via the
-        # CostTracker (same fire-and-forget semantics as before; the
-        # tracker also populates self._routing.upstream_cost_usd so the
-        # subsequent log-payload assembly sees the new value).
+        # CostTracker (same fire-and-forget semantics as before; populates
+        # ``self._routing.charged`` while preserving any upstream-reported
+        # ``self._routing.upstream_cost_usd``).
         # Unconditional w.r.t. the probe flag: the ``x-probe`` header may
         # affect log noise but never cost/quota (mirrors embeddings.py).
         # The usage chunk already told the client this charge
@@ -1263,36 +1293,100 @@ class StreamSession:
     def _cancelled_usage(self) -> tuple[dict[str, Any], bool]:
         """Return ``(usage, estimated)`` for a stream cut off before its end.
 
-        Usage the upstream already reported is used as reported. Without it
-        the counts are estimated, as ``/v1/messages`` estimates them for the
-        same case (``_resolve_stream_usage``): the prompt from the request
-        (messages, plus the tool definitions sent with them), the output from
-        what the stream produced before it stopped (content, reasoning and
-        tool calls). Both use the bounded estimators, so the cost stays a few
-        milliseconds whatever the size of the conversation.
+        A usage chunk the upstream sent is used as reported. The counts an
+        adapter read mid-stream and reported to the dispatch record
+        (``dispatch_watch.report_usage``: Gemini's usage metadata) are the
+        upstream's too, but their completion count can trail what the stream
+        relayed, or be missing, so the completion is at least an estimate of the
+        relayed output (``token_utils.with_completion_at_least``; estimated when
+        that raised it). Without either the counts are estimated, as
+        ``/v1/messages`` estimates them for the same case
+        (``_resolve_stream_usage``): the prompt from the request (messages, plus
+        the tool definitions sent with them), the output from what the stream
+        produced before it stopped (content, reasoning, tool calls, and text a
+        processor withheld). Both use the bounded estimators, so the cost stays
+        a few milliseconds whatever the size of the conversation. When the
+        stream's reasoning was hidden, the output is at least the floor the
+        dispatch record sets for it (:meth:`_hidden_reasoning_floor`), recorded
+        in ``_output_floor`` when it is what the output is billed at. A floor
+        that fails is logged and left out: the stream is still billed its
+        estimate, never nothing.
         """
         if self._usage_data:
             normalized = normalize_usage(self._usage_data)
             return (normalized if normalized is not None else dict(self._usage_data)), False
+        reported = self._dispatch.reported_usage
+        if reported:
+            normalized = normalize_usage(reported)
+            usage = normalized if normalized is not None else dict(reported)
+            # Reasoning text is the reported reasoning count's, when there is one.
+            relayed = self._relayed_output_tokens(reasoning=not usage.get("reasoning_tokens"))
+            return with_completion_at_least(usage, relayed)
         tool_texts: tuple[str, ...] = ()
         tools = self._params.get("tools")
         if isinstance(tools, list) and tools:
             with suppress(TypeError, ValueError):
                 tool_texts = (json.dumps(tools),)
         prompt_tokens = estimate_prompt_tokens_bounded(self._messages, extra_texts=tool_texts)
-        output_texts = [self._final_text, self._final_reasoning]
-        for tool_call in self._tool_calls.to_list():
-            function = tool_call.get("function") or {}
-            output_texts.append(function.get("name") or "")
-            output_texts.append(function.get("arguments") or "")
-        completion_tokens = estimate_texts_tokens_bounded(
-            output_texts, max_chars=INLINE_ESTIMATE_MAX_CHARS
-        )
+        relayed = self._relayed_output_tokens()
+        try:
+            floor = self._hidden_reasoning_floor()
+        except Exception:
+            # Billed without the floor rather than not at all, as /v1/messages is.
+            logger.warning(
+                f"Hidden-reasoning floor failed, billed without it: model={self._model}, "
+                f"request_id={self._request_id}",
+                exc_info=True,
+            )
+            floor = NO_FLOOR
+        if floor.tokens and floor.tokens >= relayed:
+            # The floor is what the output is billed at.
+            self._output_floor = floor
+        completion_tokens = max(relayed, floor.tokens)
         return {
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
             "total_tokens": prompt_tokens + completion_tokens,
         }, True
+
+    def _relayed_output_tokens(self, *, reasoning: bool = True) -> int:
+        """Estimate the output the stream produced: content, tool calls and, optionally, reasoning.
+
+        Reasoning is the reasoning text relayed and the text a processor kept
+        from the client (``DispatchRecord.withheld_output``, a stripped
+        ``<think>`` block), which the upstream counts as reasoning too.
+        """
+        output_texts = [self._final_text]
+        if reasoning:
+            output_texts.append(self._final_reasoning)
+            output_texts.append(self._dispatch.withheld_output)
+        for tool_call in self._tool_calls.to_list():
+            function = tool_call.get("function") or {}
+            output_texts.append(function.get("name") or "")
+            output_texts.append(function.get("arguments") or "")
+        return estimate_texts_tokens_bounded(output_texts, max_chars=INLINE_ESTIMATE_MAX_CHARS)
+
+    def _hidden_reasoning_floor(self) -> OutputFloor:
+        """The least output a cut-off stream is billed when it reasoned out of sight.
+
+        An adapter reports reasoning its stream does not show, with the most
+        output the request it sent lets the upstream generate: Claude's
+        thinking, which the chat format drops, or an answer with no reasoning
+        text before it from a route asked to reason, or that reasons unasked
+        (``hides_reasoning``). The upstream bills those tokens as output and
+        counts them only in the usage at the end, so the relayed text says
+        nothing of them. Once the stream relayed part of the answer, it is
+        billed at least what the relayed attempt can have generated
+        (``DispatchRecord.output_floor``): the ``max_tokens`` the adapter sent
+        -- the client's, clamped to the route's ``max_output_length`` -- or that
+        limit when it sent none, or, when less, the seconds since it was sent
+        times ``HIDDEN_REASONING_TOKENS_PER_SECOND``. Never a field of the
+        client's body that no upstream saw. :data:`NO_FLOOR` for any other
+        stream, which keeps its estimate.
+        """
+        if not (self._final_text or self._final_reasoning or self._tool_calls):
+            return NO_FLOOR
+        return self._dispatch.output_floor(hidden_reasoning_rate())
 
     def _bill_cancelled(self) -> tuple[dict[str, Any] | None, bool]:
         """Charge a cut-off stream for what it used; return ``(usage, estimated)``.
@@ -1335,7 +1429,11 @@ class StreamSession:
         - bills what the upstream already did: the usage it reported, or else
           an estimate of the prompt and of the output produced so far
           (``metadata.usage_estimated`` marks the estimate), as the success
-          path and ``/v1/messages`` bill it. A stream the client closes early
+          path and ``/v1/messages`` bill it; after reasoning the stream did not
+          show, at least what the upstream can have generated, by the output
+          cap the request was sent with and the time it ran
+          (``metadata.usage_output_floor``, with the bound that set it in
+          ``metadata.usage_output_floor_bound``). A stream the client closes early
           is otherwise free, and its quota never moves. A gateway timeout is
           billed the same way: ``/v1/messages`` cannot tell the two apart and
           bills both, and in both the upstream did the work. (A mid-stream
@@ -1392,6 +1490,9 @@ class StreamSession:
         self._ttft.annotate(metadata_for_log)
         if usage_estimated:
             metadata_for_log["usage_estimated"] = True
+            if self._output_floor.tokens:
+                metadata_for_log["usage_output_floor"] = self._output_floor.tokens
+                metadata_for_log["usage_output_floor_bound"] = self._output_floor.bound
 
         response_for_db = self._build_response_for_db()
         usage_for_log = billed_usage

@@ -10,9 +10,11 @@ from typing import Any
 import aiohttp
 
 from serving.stream import new_completion_id
+from serving.utils.token_utils import optional_token_count
 from serving.utils.tokens import estimate_prompt_tokens_bounded, estimate_text_tokens
 
 from .base import BaseAdapter, UsageInfo
+from .dispatch_watch import report_usage
 from .openai_compat import (
     _INCOMPLETE_STREAM_ERROR,
     UpstreamStreamError,
@@ -22,6 +24,39 @@ from .openai_compat import (
     completion_timeout_s,
 )
 from .upstream_limiter import UpstreamSlot, acquire_upstream_slot, outcome_status, upstream_slot
+
+
+def _usage_so_far(
+    *,
+    prompt_tokens: Any,
+    completion_tokens: Any,
+    total_tokens: Any,
+    reasoning_tokens: Any,
+    cached_tokens: Any,
+) -> dict[str, int] | None:
+    """A stream's usage metadata so far, OpenAI-shaped; None before it counts the prompt.
+
+    Only the counts the upstream reported, never raising on a malformed one.
+    ``thoughtsTokenCount`` is ``reasoning_tokens``, apart from the answer's
+    ``candidatesTokenCount``: billing adds the two unless the total says the
+    completion already includes it (``storage.utils.billable_output_tokens``).
+    """
+    prompt = optional_token_count(prompt_tokens)
+    if not prompt:
+        return None
+    usage = {
+        "prompt_tokens": prompt,
+        "completion_tokens": optional_token_count(completion_tokens) or 0,
+    }
+    for key, value in (
+        ("total_tokens", total_tokens),
+        ("reasoning_tokens", reasoning_tokens),
+        ("cache_read_tokens", cached_tokens),
+    ):
+        count = optional_token_count(value)
+        if count is not None and (count or key != "total_tokens"):
+            usage[key] = count
+    return usage
 
 
 class GeminiAdapter(BaseAdapter):
@@ -598,6 +633,39 @@ class GeminiAdapter(BaseAdapter):
                     ):
                         saw_end = True
 
+                    # Every frame's usage metadata counts everything so far,
+                    # the thinking the answer never shows included. Read before
+                    # the frame's output is yielded, and reported then, so a
+                    # stream the client leaves after this frame is billed these
+                    # counts (dispatch_watch.report_usage); the final usage
+                    # chunk below carries the last of them.
+                    if "usageMetadata" in data:
+                        usage_meta = data["usageMetadata"]
+                        prompt_tokens = usage_meta.get("promptTokenCount", prompt_tokens)
+                        reasoning_tokens = usage_meta.get("thoughtsTokenCount", reasoning_tokens)
+                        reasoning_reported = (
+                            reasoning_reported or "thoughtsTokenCount" in usage_meta
+                        )
+                        cached_tokens = usage_meta.get("cachedContentTokenCount", cached_tokens)
+                        cache_read_reported = (
+                            cache_read_reported or "cachedContentTokenCount" in usage_meta
+                        )
+                        completion_tokens_upstream = usage_meta.get(
+                            "candidatesTokenCount", completion_tokens_upstream
+                        )
+                        total_tokens_upstream = usage_meta.get(
+                            "totalTokenCount", total_tokens_upstream
+                        )
+                        usage_so_far = _usage_so_far(
+                            prompt_tokens=prompt_tokens,
+                            completion_tokens=completion_tokens_upstream,
+                            total_tokens=total_tokens_upstream,
+                            reasoning_tokens=reasoning_tokens if reasoning_reported else None,
+                            cached_tokens=cached_tokens if cache_read_reported else None,
+                        )
+                        if usage_so_far is not None:
+                            report_usage(usage_so_far)
+
                     emitted_any = False
                     # Reset per-frame: not every frame carries a candidate (blocked
                     # prompts, usage-only, or in-band error frames), and a stale value
@@ -696,25 +764,6 @@ class GeminiAdapter(BaseAdapter):
                             "", self.config.id, completion_id=completion_id
                         )
                         emitted_any = True
-
-                    # Extract all usage metadata from each chunk
-                    if "usageMetadata" in data:
-                        usage_meta = data["usageMetadata"]
-                        prompt_tokens = usage_meta.get("promptTokenCount", prompt_tokens)
-                        reasoning_tokens = usage_meta.get("thoughtsTokenCount", reasoning_tokens)
-                        reasoning_reported = (
-                            reasoning_reported or "thoughtsTokenCount" in usage_meta
-                        )
-                        cached_tokens = usage_meta.get("cachedContentTokenCount", cached_tokens)
-                        cache_read_reported = (
-                            cache_read_reported or "cachedContentTokenCount" in usage_meta
-                        )
-                        completion_tokens_upstream = usage_meta.get(
-                            "candidatesTokenCount", completion_tokens_upstream
-                        )
-                        total_tokens_upstream = usage_meta.get(
-                            "totalTokenCount", total_tokens_upstream
-                        )
 
                 except json.JSONDecodeError:
                     continue

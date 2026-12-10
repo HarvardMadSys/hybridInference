@@ -20,15 +20,12 @@ from __future__ import annotations
 import inspect
 from typing import TYPE_CHECKING, Any
 
-from routing.strategies.weight import FixedRatioStrategy
-
 if TYPE_CHECKING:
     from routing.dependencies import RouterBuildDependencies
     from routing.protocols import RouterProtocol
 
 
 __all__ = [
-    "FixedRatioStrategy",
     "build_router",
     "register_missing_strategy",
     "register_strategy",
@@ -200,10 +197,7 @@ def build_router(
 # Trigger registration of built-in strategies via import side effects.
 # Imports are at the bottom to avoid circular imports: the strategy modules
 # import from routing.routers / routing.routewise at their top.
-from routing.strategies import (
-    fixed,  # noqa: F401
-    nimbus,  # noqa: F401
-)
+from routing.strategies import fixed  # noqa: F401
 
 try:
     from routing.strategies import routewise  # noqa: F401
@@ -211,9 +205,12 @@ except ImportError:  # pragma: no cover - exercised by the absent-package test
     # RouteWise is a required dependency, but a partial install must not break
     # backend import. Keep the registry importable and surface the gap at
     # configuration validation time instead.
-    register_missing_strategy(
-        "routewise",
-        "router strategy 'routewise' is configured but the RouteWise package "
-        "is not installed; reinstall dependencies (uv sync) to restore "
-        "'llm-routewise', or select a different router in models.yaml",
-    )
+    for name in ("routewise", "nimbus"):
+        register_missing_strategy(
+            name,
+            f"router strategy {name!r} is configured but the RouteWise package "
+            "is not installed; reinstall dependencies (uv sync) to restore "
+            "'llm-routewise', or select a different router in MODEL_CATALOG",
+        )
+else:
+    from routing.strategies import nimbus  # noqa: F401

@@ -1,7 +1,7 @@
 'use client';
 
 import Link from 'next/link';
-import { FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
+import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useAccountToast } from '@/lib/hooks/useAccountToast';
 import type {
   ProviderDefinitionItem,
@@ -16,12 +16,19 @@ import {
   probeProviderDefinition,
   updateProviderDefinition,
 } from '@/lib/api/admin';
-import { getErrorMessage } from '@/lib/utils/errors';
+import { conflictMessage, getErrorMessage } from '@/lib/utils/errors';
 import { diffFields } from '@/components/features/admin/confirm/ChangeList';
 import { EditBar } from '@/components/features/admin/confirm/EditBar';
+import {
+  ReauthPassword,
+  useConfirmsWithoutPassword,
+} from '@/components/features/admin/confirm/ReauthPassword';
+import { useSpendAdminSso } from '@/components/features/admin/confirm/adminSsoReauth';
 import { useConfirmAction } from '@/components/features/admin/confirm/useConfirmAction';
 import { withoutSecret } from '@/components/features/admin/confirm/withoutSecret';
 import { ProviderToggle } from '@/components/features/admin/ProviderToggle';
+import { useNarrow } from '@/components/features/admin/useNarrow';
+import { BUTTON_PRIMARY, BUTTON_SECONDARY } from '@/components/features/admin/adminStyles';
 import { ADMIN_ROUTING_PATH } from '@/components/features/configuration/paths';
 
 function slugify(value: string): string {
@@ -58,11 +65,11 @@ function ProviderUsageCell({ keys, models }: { keys: number; models: number }) {
     <div className="flex justify-end gap-2">
       <div className="min-w-[58px] rounded-md border border-gray-100 bg-gray-50 px-2 py-1 text-right">
         <div className="text-[13px] font-semibold tabular-nums text-gray-900">{keys}</div>
-        <div className="text-[10px] font-medium uppercase tracking-wide text-gray-400">Keys</div>
+        <div className="text-[10px] font-medium uppercase tracking-wide text-gray-500">Keys</div>
       </div>
       <div className="min-w-[58px] rounded-md border border-gray-100 bg-gray-50 px-2 py-1 text-right">
         <div className="text-[13px] font-semibold tabular-nums text-gray-900">{models}</div>
-        <div className="text-[10px] font-medium uppercase tracking-wide text-gray-400">Models</div>
+        <div className="text-[10px] font-medium uppercase tracking-wide text-gray-500">Models</div>
       </div>
     </div>
   );
@@ -85,7 +92,7 @@ function RoutingCell({
 }) {
   if (!loaded) return <div className="text-right text-[12px] text-gray-300">—</div>;
   if (!entry) {
-    return <div className="text-right text-[11px] text-gray-400">No routes</div>;
+    return <div className="text-right text-[11px] text-gray-500">No routes</div>;
   }
   return (
     <div className="flex items-center justify-end gap-2.5">
@@ -101,7 +108,7 @@ function RoutingCell({
         >
           {entry.disabled ? 'Disabled' : 'Active'}
         </div>
-        <div className="text-[11px] tabular-nums text-gray-400">
+        <div className="text-[11px] tabular-nums text-gray-500">
           {formatCount(entry.endpoint_count, 'endpoint')}
         </div>
       </div>
@@ -124,6 +131,10 @@ interface AddProviderModalProps {
 function AddProviderModal({ open, onClose, onCreated }: AddProviderModalProps) {
   const toast = useAccountToast();
   const writes = useConfirmAction();
+  // The new provider's Base URL receives requests and its key: the administrator confirms it.
+  const password = useRef('');
+  const withoutPassword = useConfirmsWithoutPassword();
+  const spendSso = useSpendAdminSso();
   const [displayName, setDisplayName] = useState('');
   const [provider, setProvider] = useState('');
   const [providerTouched, setProviderTouched] = useState(false);
@@ -161,6 +172,7 @@ function AddProviderModal({ open, onClose, onCreated }: AddProviderModalProps) {
     setProbeModelId('');
     resetProbe();
     setSaveError(null);
+    password.current = '';
   }, []);
 
   useEffect(() => {
@@ -198,11 +210,16 @@ function AddProviderModal({ open, onClose, onCreated }: AddProviderModalProps) {
     }
   };
 
-  // The probe has checked the form, so Add provider writes it at once; a failure
-  // stays in the form with the typed key masked out.
+  // The probe has checked the form, so Add provider writes it at once, with the
+  // confirmation; a failure stays in the form with the typed key masked out.
   const onSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!canSave) return;
+    const given = password.current;
+    if (!given && !withoutPassword) {
+      setSaveError('Enter your password to add this provider.');
+      return;
+    }
     const payload = {
       provider: provider.trim(),
       display_name: displayName.trim(),
@@ -211,13 +228,19 @@ function AddProviderModal({ open, onClose, onCreated }: AddProviderModalProps) {
       api_key: apiKey.trim(),
       api_key_label: apiKeyLabel.trim() || null,
       probe_model_id: probeModelId.trim(),
+      // Sent with the provider, so the gateway need not ask: '' when a code or a
+      // fresh single sign-on confirms instead of the password.
+      password: withoutPassword ? '' : given,
     };
     setSaveError(null);
     const failure = await writes.perform({
       run: async () => {
-        await createProviderDefinition(payload).catch((err: unknown) => {
-          throw new Error(withoutSecret(getErrorMessage(err), payload.api_key));
+        await spendSso(() => createProviderDefinition(payload)).catch((err: unknown) => {
+          // A refused name says why in the gateway's own words.
+          const reason = conflictMessage(err) ?? getErrorMessage(err);
+          throw new Error(withoutSecret(reason, payload.api_key));
         });
+        password.current = '';
         toast.success('Provider added');
         await onCreated();
         onClose();
@@ -227,7 +250,7 @@ function AddProviderModal({ open, onClose, onCreated }: AddProviderModalProps) {
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 px-4">
+    <div className="fixed inset-0 !m-0 z-50 flex items-center justify-center bg-black/30 px-4">
       <div className="w-full max-w-2xl rounded-lg bg-white shadow-xl">
         <form onSubmit={(event) => void onSubmit(event)}>
           <div className="border-b border-gray-100 px-5 py-4">
@@ -293,7 +316,7 @@ function AddProviderModal({ open, onClose, onCreated }: AddProviderModalProps) {
                 className="mt-1 w-full rounded-lg border border-gray-200 bg-white px-3 py-2 font-mono text-[13px] focus:border-gray-400 focus:outline-none"
                 required
               />
-              <p id="provider-base-url-help" className="mt-1 text-[11px] leading-5 text-gray-400">
+              <p id="provider-base-url-help" className="mt-1 text-[11px] leading-5 text-gray-500">
                 The provider&apos;s OpenAI-compatible API.
               </p>
             </div>
@@ -372,6 +395,13 @@ function AddProviderModal({ open, onClose, onCreated }: AddProviderModalProps) {
                 )}
               </div>
             )}
+            <div className="space-y-1">
+              <p className="text-[12px] text-gray-700">
+                Requests routed to this provider, and the API key stored for it, go to its Base URL.
+                {withoutPassword ? null : ' Confirm adding it with your password.'}
+              </p>
+              <ReauthPassword valueRef={password} label="Your password" />
+            </div>
             {saveError ? (
               <p
                 className="rounded-lg bg-red-50 px-3 py-2 text-[12px] text-red-600 [overflow-wrap:anywhere]"
@@ -404,7 +434,7 @@ function AddProviderModal({ open, onClose, onCreated }: AddProviderModalProps) {
               aria-busy={saving || undefined}
               className="rounded-md bg-gray-900 px-4 py-2 text-[13px] font-medium text-white hover:bg-gray-700 disabled:cursor-not-allowed disabled:opacity-40"
             >
-              {saving ? 'Adding…' : 'Add provider'}
+              {saving ? 'Adding…' : 'Add'}
             </button>
           </div>
         </form>
@@ -422,6 +452,10 @@ interface EditProviderModalProps {
 function EditProviderModal({ provider, onClose, onUpdated }: EditProviderModalProps) {
   const toast = useAccountToast();
   const writes = useConfirmAction();
+  // A new Base URL receives the provider's stored keys: the administrator confirms it.
+  const password = useRef('');
+  const withoutPassword = useConfirmsWithoutPassword();
+  const spendSso = useSpendAdminSso();
   const [displayName, setDisplayName] = useState('');
   const [baseUrl, setBaseUrl] = useState('');
   const [apiKey, setApiKey] = useState('');
@@ -440,6 +474,7 @@ function EditProviderModal({ provider, onClose, onUpdated }: EditProviderModalPr
     setProbeResult(null);
     setVerifiedSignature(null);
     setSaveError(null);
+    password.current = '';
   }, [provider]);
 
   const resetProbe = () => {
@@ -513,6 +548,11 @@ function EditProviderModal({ provider, onClose, onUpdated }: EditProviderModalPr
       setSaveError('Probe the new Base URL with an API key and probe model before saving.');
       return;
     }
+    const given = password.current;
+    if (baseUrlChanged && !given && !withoutPassword) {
+      setSaveError('Enter your password to change the Base URL.');
+      return;
+    }
     setSaveError(null);
     const payload: UpdateProviderDefinitionPayload = {
       display_name: displayName.trim(),
@@ -521,12 +561,18 @@ function EditProviderModal({ provider, onClose, onUpdated }: EditProviderModalPr
       payload.default_base_url = baseUrl.trim();
       payload.api_key = apiKey.trim();
       payload.probe_model_id = probeModelId.trim();
+      // Sent with the change, so the gateway need not ask: '' when a code or a
+      // fresh single sign-on confirms instead of the password.
+      payload.password = withoutPassword ? '' : given;
     }
     const failure = await writes.perform({
       run: async () => {
-        await updateProviderDefinition(provider.provider, payload).catch((err: unknown) => {
-          throw new Error(withoutSecret(getErrorMessage(err), payload.api_key ?? ''));
-        });
+        await spendSso(() => updateProviderDefinition(provider.provider, payload)).catch(
+          (err: unknown) => {
+            throw new Error(withoutSecret(getErrorMessage(err), payload.api_key ?? ''));
+          },
+        );
+        password.current = '';
         toast.success('Provider updated');
         await onUpdated();
         onClose();
@@ -536,7 +582,7 @@ function EditProviderModal({ provider, onClose, onUpdated }: EditProviderModalPr
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 px-4">
+    <div className="fixed inset-0 !m-0 z-50 flex items-center justify-center bg-black/30 px-4">
       <div className="w-full max-w-2xl rounded-lg bg-white shadow-xl">
         <form
           onSubmit={(event) => void onSubmit(event)}
@@ -610,7 +656,7 @@ function EditProviderModal({ provider, onClose, onUpdated }: EditProviderModalPr
                   />
                   <p
                     id="edit-provider-base-url-help"
-                    className="mt-1 text-[11px] leading-5 text-gray-400"
+                    className="mt-1 text-[11px] leading-5 text-gray-500"
                   >
                     A built-in provider&apos;s routes each set their own Base URL. Change one on its
                     route in{' '}
@@ -672,9 +718,16 @@ function EditProviderModal({ provider, onClose, onUpdated }: EditProviderModalPr
                     />
                   </div>
                 </div>
-                <p className="text-[11px] leading-5 text-gray-400">
+                <p className="text-[11px] leading-5 text-gray-500">
                   The new Base URL is probed with this key and model; neither is stored.
                 </p>
+                <div className="space-y-1">
+                  <p className="text-[12px] text-gray-700">
+                    Requests with the provider&apos;s stored API keys go to the new Base URL.
+                    {withoutPassword ? null : ' Confirm the change with your password.'}
+                  </p>
+                  <ReauthPassword valueRef={password} label="Your password" />
+                </div>
                 <div className="flex justify-end">
                   <button
                     type="button"
@@ -750,7 +803,13 @@ export function ProviderOverviewTab({
   onRegistryChange,
 }: ProviderOverviewTabProps) {
   const toast = useAccountToast();
+  // The table needs ~980px plus the page gutters; narrower windows get cards.
+  const narrow = useNarrow(1099);
   const confirmation = useConfirmAction();
+  // Deleting a built-in provider rewrites the model catalog: the administrator confirms it.
+  const deletePassword = useRef('');
+  const withoutPassword = useConfirmsWithoutPassword();
+  const spendSso = useSpendAdminSso();
   const [providers, setProviders] = useState<ProviderDefinitionItem[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -805,29 +864,46 @@ export function ProviderOverviewTab({
   }, [loaded, providers, routingProviders]);
 
   const requestDelete = (provider: ProviderDefinitionItem) => {
+    const custom = provider.source === 'custom';
+    deletePassword.current = '';
     confirmation.request({
       title: `Delete provider “${provider.display_name}”?`,
       confirmLabel: 'Delete provider',
       busyLabel: 'Deleting…',
       tone: 'danger',
       requireText: provider.provider,
-      body:
-        provider.source === 'custom' ? (
-          <p>
-            This removes the custom provider definition {provider.provider} and its stored provider
-            keys ({formatCount(provider.keys_count, 'key')}). This cannot be undone.
-          </p>
-        ) : (
+      body: custom ? (
+        <p>
+          This removes the custom provider definition {provider.provider} and its stored provider
+          keys ({formatCount(provider.keys_count, 'key')}). This cannot be undone.
+        </p>
+      ) : (
+        <div className="space-y-2">
           <p>
             This removes the built-in provider {provider.provider} from the model catalog: its
             routes are deleted, models left without a route are removed, and its stored provider
             keys ({formatCount(provider.keys_count, 'key')}) are deleted. It stops serving
             immediately, and its catalog routes are not registered again after the next restart.
             This cannot be undone.
+            {withoutPassword ? null : ' Confirm with your password.'}
           </p>
-        ),
+          <ReauthPassword valueRef={deletePassword} label="Your password" />
+        </div>
+      ),
       run: async () => {
-        await deleteProviderDefinition(provider.provider);
+        if (custom) {
+          await deleteProviderDefinition(provider.provider);
+        } else {
+          const given = deletePassword.current;
+          if (!given && !withoutPassword) {
+            throw new Error('Enter your password to delete this provider.');
+          }
+          // An empty password: a code or a fresh single sign-on confirms instead.
+          await spendSso(() =>
+            deleteProviderDefinition(provider.provider, withoutPassword ? '' : given),
+          );
+          deletePassword.current = '';
+        }
         toast.success('Provider deleted');
         await registryChanged();
       },
@@ -874,16 +950,16 @@ export function ProviderOverviewTab({
               routing?.reload();
             }}
             disabled={loading}
-            className="rounded-lg border border-gray-200 bg-white px-3 py-2 text-[13px] text-gray-600 hover:bg-gray-50 disabled:opacity-50"
+            className={`${BUTTON_SECONDARY} whitespace-nowrap`}
           >
             Refresh
           </button>
           <button
             type="button"
             onClick={() => setAddOpen(true)}
-            className="rounded-lg bg-gray-900 px-4 py-2 text-[13px] font-medium text-white hover:bg-gray-700"
+            className={`${BUTTON_PRIMARY} whitespace-nowrap`}
           >
-            Add Provider
+            Add provider
           </button>
         </div>
       </div>
@@ -894,8 +970,88 @@ export function ProviderOverviewTab({
         </div>
       ) : providers.length === 0 ? (
         <div className="py-24 text-center">
-          <p className="text-[13px] text-gray-400">No provider data.</p>
+          <p className="text-[13px] text-gray-500">No provider data.</p>
         </div>
+      ) : narrow ? (
+        <ul className="divide-y divide-gray-100 overflow-hidden rounded-lg border border-gray-200 bg-white shadow-sm">
+          {providers.map((provider) => {
+            const custom = provider.source === 'custom';
+            const hasLinkedModels = provider.models_count > 0;
+            const deleteReasonId = `provider-delete-reason-m-${provider.provider}`;
+            const route = routable.get(provider.provider);
+            return (
+              <li
+                key={provider.provider}
+                className={`space-y-2 p-4 text-[13px] ${
+                  route?.disabled ? 'bg-gray-50' : 'bg-white'
+                }`}
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <p className="font-medium text-gray-900">{provider.display_name}</p>
+                    <p className="mt-1 truncate font-mono text-[12px] text-gray-500">
+                      {provider.provider}
+                    </p>
+                  </div>
+                  {routing && (
+                    <RoutingCell
+                      entry={route}
+                      loaded={routing.providers !== null}
+                      busy={routing.busy}
+                      onToggle={routing.onToggle}
+                    />
+                  )}
+                </div>
+                <div className="min-w-0">
+                  <p
+                    className="truncate font-mono text-[12px] text-gray-700"
+                    title={provider.default_base_url || undefined}
+                  >
+                    {formatBaseUrl(provider.default_base_url)}
+                  </p>
+                  <p className="mt-1 text-[11px] text-gray-500">
+                    {provider.adapter_kind === 'openai_compat'
+                      ? 'OpenAI-compatible'
+                      : provider.adapter_kind}
+                  </p>
+                </div>
+                <ProviderUsageCell keys={provider.keys_count} models={provider.models_count} />
+                <div className="flex flex-wrap justify-end gap-2 border-t border-gray-100 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => onManageKeys(provider.provider)}
+                    className="rounded-md px-2.5 py-1.5 text-[12px] font-medium text-gray-700 hover:bg-gray-100"
+                  >
+                    Manage keys
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEditTarget(provider)}
+                    aria-label={`Edit ${provider.display_name}`}
+                    className="rounded-md px-2.5 py-1.5 text-[12px] font-medium text-gray-700 hover:bg-gray-100"
+                  >
+                    Edit
+                  </button>
+                  <button
+                    type="button"
+                    disabled={custom && hasLinkedModels}
+                    aria-describedby={custom && hasLinkedModels ? deleteReasonId : undefined}
+                    onClick={() => requestDelete(provider)}
+                    aria-label={`Delete ${provider.display_name}`}
+                    className="rounded-md px-2.5 py-1.5 text-[12px] font-medium text-red-600 hover:bg-red-50 disabled:cursor-not-allowed disabled:text-gray-500 disabled:hover:bg-transparent"
+                  >
+                    Delete
+                  </button>
+                </div>
+                {custom && hasLinkedModels && (
+                  <p id={deleteReasonId} className="text-[11px] text-gray-500">
+                    Remove linked model routes before deleting.
+                  </p>
+                )}
+              </li>
+            );
+          })}
+        </ul>
       ) : (
         <div className="overflow-hidden rounded-lg border border-gray-200 bg-white shadow-sm">
           <div className="overflow-x-auto">
@@ -924,7 +1080,7 @@ export function ProviderOverviewTab({
                     >
                       <td className="px-4 py-3.5">
                         <div className="font-medium text-gray-900">{provider.display_name}</div>
-                        <div className="mt-1 font-mono text-[12px] text-gray-400">
+                        <div className="mt-1 font-mono text-[12px] text-gray-500">
                           {provider.provider}
                         </div>
                       </td>
@@ -935,7 +1091,7 @@ export function ProviderOverviewTab({
                         >
                           {formatBaseUrl(provider.default_base_url)}
                         </div>
-                        <div className="mt-1 text-[11px] text-gray-400">
+                        <div className="mt-1 text-[11px] text-gray-500">
                           {provider.adapter_kind === 'openai_compat'
                             ? 'OpenAI-compatible'
                             : provider.adapter_kind}
@@ -982,7 +1138,7 @@ export function ProviderOverviewTab({
                             }
                             onClick={() => requestDelete(provider)}
                             aria-label={`Delete ${provider.display_name}`}
-                            className="rounded-md px-2.5 py-1.5 text-[12px] font-medium text-red-600 hover:bg-red-50 disabled:cursor-not-allowed disabled:text-gray-400 disabled:hover:bg-transparent"
+                            className="rounded-md px-2.5 py-1.5 text-[12px] font-medium text-red-600 hover:bg-red-50 disabled:cursor-not-allowed disabled:text-gray-500 disabled:hover:bg-transparent"
                           >
                             Delete
                           </button>
@@ -1022,7 +1178,7 @@ export function ProviderOverviewTab({
                 <div className="min-w-0">
                   <span className="font-medium text-gray-900">{entry.display_name}</span>
                   {entry.display_name !== entry.provider && (
-                    <span className="ml-2 font-mono text-[12px] text-gray-400">
+                    <span className="ml-2 font-mono text-[12px] text-gray-500">
                       {entry.provider}
                     </span>
                   )}

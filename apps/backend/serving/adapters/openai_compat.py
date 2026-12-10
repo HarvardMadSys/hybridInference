@@ -24,10 +24,14 @@ from serving.utils.messages import (
     merge_leading_system_messages,
     move_tool_media,
 )
-from serving.utils.tokens import estimate_prompt_tokens_bounded, estimate_text_tokens
+from serving.utils.tokens import (
+    dispatched_output_cap,
+    estimate_prompt_tokens_bounded,
+    estimate_text_tokens,
+)
 
 from .base import BaseAdapter, UsageInfo
-from .dispatch_watch import report_first_token
+from .dispatch_watch import report_first_token, report_hidden_reasoning, report_withheld_output
 from .engine_admission import admission_headers
 from .key_pool import KeyPool, KeyPoolExhausted, KeyPoolRoleRestricted, ReleaseOutcome
 from .processors import get_processor
@@ -55,7 +59,7 @@ from .upstream_limiter import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, AsyncIterator
+    from collections.abc import AsyncGenerator, AsyncIterator, Mapping
 
 logger = get_logger(__name__)
 
@@ -194,6 +198,52 @@ def _frame_has_output(choices: Any) -> bool:
         if delta.get("tool_calls") or delta.get("function_call"):
             return True
     return False
+
+
+def _reasoning_control(payload: Mapping[str, Any]) -> bool | None:
+    """Whether a request body turns the upstream's reasoning on or off; None when it says neither.
+
+    Read from the body as sent, the route's ``extra_body`` included:
+    ``reasoning_effort`` (OpenAI and most compatible APIs) is on unless it is
+    ``"none"``; a ``reasoning`` object (OpenRouter's) is on unless it says
+    ``"enabled": false`` or ``"effort": "none"``, ``"exclude": true`` among
+    the ways to say on; a ``thinking`` object is on unless its ``type`` is
+    ``"disabled"``. A control that turns reasoning on wins over one that turns
+    it off.
+    """
+    said_off = False
+    effort = payload.get(EFFORT_PARAM)
+    if isinstance(effort, str):
+        if effort.strip().lower() != "none":
+            return True
+        said_off = True
+    reasoning = payload.get("reasoning")
+    if isinstance(reasoning, dict):
+        effort = reasoning.get("effort")
+        if reasoning.get("enabled") is False or (
+            isinstance(effort, str) and effort.strip().lower() == "none"
+        ):
+            said_off = True
+        else:
+            return True
+    thinking = payload.get("thinking")
+    if isinstance(thinking, dict):
+        kind = thinking.get("type")
+        if isinstance(kind, str) and kind.strip().lower() == "disabled":
+            said_off = True
+        else:
+            return True
+    return False if said_off else None
+
+
+def asks_for_reasoning(payload: Mapping[str, Any], *, by_default: bool = False) -> bool:
+    """Whether the upstream reasons for a request body as sent (:func:`_reasoning_control`).
+
+    A body that says neither leaves it to the route: *by_default* is a route's
+    ``hides_reasoning``, an upstream that reasons unless told not to.
+    """
+    control = _reasoning_control(payload)
+    return by_default if control is None else control
 
 
 # Total timeout (seconds) for a non-streaming upstream completion POST. The old
@@ -555,6 +605,22 @@ def unpack_first_choice(
             return choice, {"content": text}
         raise ValueError(f"{provider} returned a choice with no message object")
     return choice, message
+
+
+def extract_reasoning_text(message_or_delta: Mapping[str, Any]) -> str | None:
+    """Return the first non-empty reasoning string from a message or delta dict.
+
+    OpenAI-compatible upstreams disagree on the field name for chain-of-thought
+    output: DeepSeek and vLLM emit ``reasoning_content``, OpenRouter emits
+    ``reasoning``, and several providers emit ``thinking``. Non-string values
+    (such as structured reasoning arrays/objects) are ignored so callers always
+    receive ``str | None``.
+    """
+    for key in ("reasoning_content", "reasoning", "thinking"):
+        value = message_or_delta.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return None
 
 
 class OpenAICompatAdapter(BaseAdapter):
@@ -1604,6 +1670,13 @@ class OpenAICompatAdapter(BaseAdapter):
                 payload["tool_choice"] = tool_choice
 
         self._apply_supported_passthrough_params(payload, params, effort=effort)
+        # Whether the upstream reasons for this request: a reasoning control
+        # the body sends, the route's extra_body included, or a route that
+        # reasons unless told not to (hides_reasoning). Then an answer with no
+        # reasoning text before it was reasoned out of sight (format_and_yield).
+        reasoning_asked = asks_for_reasoning(
+            payload, by_default=getattr(self.config, "hides_reasoning", False) is True
+        )
 
         self._apply_response_format(payload, params, stream=True)
         if getattr(self.config, "include_usage_in_stream", False):
@@ -1611,6 +1684,14 @@ class OpenAICompatAdapter(BaseAdapter):
             payload["stream_options"] = {**existing_options, "include_usage": True}
         self._apply_upstream_priority(payload)
         payload = self._augment_payload(payload, stream=True)
+        # What reasoning out of sight may cost: the output limit as sent, read
+        # from the payload that goes upstream, never from the client's body.
+        output_cap = dispatched_output_cap(
+            payload,
+            "max_tokens",
+            "max_completion_tokens",
+            route_limit=self.config.max_output_length,
+        )
 
         url = self._build_url()
         # NOTE: headers are built per-attempt inside _open_stream_with_pool
@@ -1619,24 +1700,31 @@ class OpenAICompatAdapter(BaseAdapter):
         processor = get_processor(self._processor_model_id, override=self._processor_override)
 
         # The output so far, for the usage estimate when the upstream reports
-        # none: content and reasoning, and tool-call names and arguments. Kept
-        # as ``StreamText``, read once at the end -- appending to a string the
+        # none: content and reasoning, the text the processor withheld (a
+        # stripped <think> block), and tool-call names and arguments. Kept as
+        # ``StreamText``, read once at the end -- appending to a string the
         # closure below rebinds copies all of it on every token, quadratic in
         # the answer.
         content_text = StreamText()
         tool_text = StreamText()
         finish_reason = "stop"
         upstream_usage: dict[str, Any] | None = None
+        upstream_provider_name: str | None = None
         prompt_tokens_override: int | None = None
         saw_tool_calls = False
         saw_done = False
         saw_terminal_finish_reason = False
         # One id for every chunk this stream builds, not a uuid4 per frame.
         completion_id = new_completion_id()
+        # Whether reasoning text came before the answer, and whether the answer
+        # was reported as reasoned out of sight (dispatch_watch).
+        saw_reasoning = False
+        hidden_reported = False
 
         # Helper to yield formatted chunks from processed data
         def format_and_yield(processed_chunk: dict[str, Any]) -> str | None:
             nonlocal finish_reason, upstream_usage, prompt_tokens_override, saw_tool_calls
+            nonlocal saw_reasoning, hidden_reported
 
             choices = processed_chunk.get("choices") or []
 
@@ -1676,6 +1764,20 @@ class OpenAICompatAdapter(BaseAdapter):
             has_tool_calls = isinstance(delta.get("tool_calls"), list) and bool(
                 delta.get("tool_calls")
             )
+
+            if has_reasoning:
+                saw_reasoning = True
+            elif (
+                reasoning_asked
+                and not saw_reasoning
+                and not hidden_reported
+                and (has_tool_calls or (isinstance(content, str) and bool(content)))
+            ):
+                # The upstream was asked to reason and answers with no reasoning
+                # text before it: its reasoning tokens come only with the usage
+                # at the end of the stream, which a cut-off stream never gets.
+                hidden_reported = True
+                report_hidden_reasoning(output_cap)
 
             if has_reasoning or has_tool_calls:
                 if has_tool_calls:
@@ -1792,6 +1894,11 @@ class OpenAICompatAdapter(BaseAdapter):
                     try:
                         data = json.loads(data_str)
 
+                        if isinstance(data, dict):
+                            raw_provider = data.get("provider")
+                            if isinstance(raw_provider, str) and raw_provider.strip():
+                                upstream_provider_name = raw_provider.strip()
+
                         raw_choices = data.get("choices") if isinstance(data, dict) else None
 
                         # An error frame ends the stream: the upstream is
@@ -1840,6 +1947,13 @@ class OpenAICompatAdapter(BaseAdapter):
 
                         # Process output format (returns a list of chunks)
                         processed_chunks = processor.process_stream_chunk(data)
+                        # Generated and billed upstream, but never relayed: told
+                        # before this frame's output goes on, so a stream cut
+                        # off after it is billed for it too.
+                        withheld = processor.take_withheld()
+                        if withheld:
+                            content_text.append(withheld)
+                            report_withheld_output(withheld)
 
                         for p_chunk in processed_chunks:
                             formatted = format_and_yield(p_chunk)
@@ -1932,6 +2046,10 @@ class OpenAICompatAdapter(BaseAdapter):
         # Flush processor buffer at end of stream
         # This is crucial for buffered tool calls (e.g. GLM XML, Qwen XML)
         final_chunks = processor.flush()
+        withheld = processor.take_withheld()
+        if withheld:
+            content_text.append(withheld)
+            report_withheld_output(withheld)
         for p_chunk in final_chunks:
             formatted = format_and_yield(p_chunk)
             if formatted:
@@ -1959,6 +2077,7 @@ class OpenAICompatAdapter(BaseAdapter):
             usage=final_usage,
             finish_reason=finish_reason,
             usage_info=usage_info,
+            upstream_provider=upstream_provider_name,
         )
         yield final_chunk_str
         yield done_sentinel()
@@ -2017,6 +2136,7 @@ class OpenAICompatAdapter(BaseAdapter):
         calls: dict[int, dict[str, Any]] = {}
         finish_reason = "stop"
         usage: dict[str, Any] | None = None
+        stream_routing: dict[str, Any] | None = None
         stream = self.stream_chat_completion(messages, **{**params, "stream": True})
         async with aclosing(stream) as chunks:
             async for chunk in chunks:
@@ -2025,14 +2145,16 @@ class OpenAICompatAdapter(BaseAdapter):
                     continue
                 if isinstance(payload.get("usage"), dict) and payload["usage"]:
                     usage = payload["usage"]
+                if isinstance(payload.get("_routing"), dict):
+                    stream_routing = {**(stream_routing or {}), **payload["_routing"]}
                 for choice in payload.get("choices") or ():
                     if not isinstance(choice, dict):
                         continue
                     delta = choice.get("delta") or {}
                     if isinstance(delta.get("content"), str):
                         text.append(delta["content"])
-                    thought = delta.get("reasoning_content") or delta.get("reasoning")
-                    if isinstance(thought, str):
+                    thought = extract_reasoning_text(delta)
+                    if thought:
                         reasoning.append(thought)
                     for call in delta.get("tool_calls") or ():
                         _merge_tool_call(calls, call)
@@ -2048,6 +2170,8 @@ class OpenAICompatAdapter(BaseAdapter):
         )
         if usage is not None:
             response["usage"] = usage
+        if stream_routing and (set(stream_routing) - {"provider", "base_url", "endpoint_id"}):
+            response["_routing"] = stream_routing
         return response
 
     def _parse_completion_response(self, response: dict[str, Any]) -> dict[str, Any]:
@@ -2064,7 +2188,7 @@ class OpenAICompatAdapter(BaseAdapter):
             model=self.config.id,
             usage=usage,
             tool_calls=tool_calls,
-            reasoning_content=message.get("reasoning_content"),
+            reasoning_content=extract_reasoning_text(message),
             finish_reason=choice.get("finish_reason", "stop"),
         )
         if choice.get("logprobs") is not None:
@@ -2102,12 +2226,22 @@ class OpenAICompatAdapter(BaseAdapter):
             "total_tokens": prompt_tokens + completion_tokens,
         }
 
+    def _augment_routing(
+        self,
+        routing: dict[str, Any],
+        *,
+        upstream_provider: str | None = None,
+    ) -> None:
+        """Attach adapter-specific metadata onto an internal ``_routing`` dict."""
+        del routing, upstream_provider
+
     def _build_final_chunk(
         self,
         *,
         usage: dict[str, Any],
         finish_reason: str,
         usage_info: UsageInfo | None = None,
+        upstream_provider: str | None = None,
     ) -> str:
         routing: dict[str, Any] = {
             "provider": self.config.provider,
@@ -2116,6 +2250,7 @@ class OpenAICompatAdapter(BaseAdapter):
         }
         if usage_info is not None and usage_info.upstream_cost_usd is not None:
             routing["upstream_cost_usd"] = usage_info.upstream_cost_usd
+        self._augment_routing(routing, upstream_provider=upstream_provider)
 
         chunk = {
             "id": f"chatcmpl-{uuid.uuid4().hex[:24]}",

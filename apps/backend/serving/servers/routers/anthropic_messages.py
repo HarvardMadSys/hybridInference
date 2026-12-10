@@ -19,11 +19,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import copy
+import gc
 import json
 import time
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 import aiohttp
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -39,12 +39,34 @@ from routing.prefill_load import (
     priority_for_prefill,
     prompt_anchor,
 )
-from routing.routers import adapter_supports_modalities
+from routing.protocols import RoutingRequestOptions
+from routing.routers import (
+    AllCircuitsOpenError,
+    TargetUnavailableError,
+    adapter_supports_modalities,
+)
+from routing.telemetry import http_status_of, is_uncharged_failure
 from serving.accounting import Money, get_accounting_policy
 from serving.adapters import dispatch_watch
+from serving.adapters.anthropic import unbilled_work_refusal
 from serving.adapters.anthropic_aliases import resolve_anthropic_alias
-from serving.adapters.anthropic_translator import OPENAI_USAGE_SINK_KEY, normalize_inline_system
-from serving.adapters.dispatch_watch import DispatchRecord
+from serving.adapters.anthropic_translator import (
+    ATTEMPT_START_SINK_KEY,
+    INPUT_SEED_SINK_KEY,
+    OPENAI_USAGE_SINK_KEY,
+    ROUTING_SINK_KEY,
+    OpenAIToAnthropicStreamTranslator,
+    merge_stream_routing_chunk,
+    normalize_inline_system,
+    openai_response_to_anthropic,
+    openai_usage_record,
+)
+from serving.adapters.dispatch_watch import (
+    NO_FLOOR,
+    DispatchRecord,
+    OutputFloor,
+    hidden_reasoning_rate,
+)
 from serving.adapters.engine_admission import admission_context
 from serving.adapters.key_pool import KeyPool, KeyPoolExhausted
 from serving.adapters.reasoning_effort import (
@@ -66,10 +88,18 @@ from serving.auto_mode import (
     session_key,
     strip_foreign_thinking,
 )
+from serving.batch.admission import MAX_JSON_DEPTH
 from serving.batch.attempts import note_request_id, observe_billing
 from serving.batch.targets import AdapterRequirement
 from serving.config.app_config import config_value, on_change
-from serving.config.batch_routes import batch_endpoint_scope, batch_route_refusal
+from serving.config.batch_routes import (
+    BatchRoutesPaused,
+    batch_endpoint_scope,
+    batch_lab_routes,
+    batch_route_paused_message,
+    batch_route_refusal,
+    batch_scope_paused,
+)
 from serving.exceptions import (
     UpstreamModelQueued,
     conceal_served_model,
@@ -79,6 +109,7 @@ from serving.exceptions import (
     safe_detail_text,
     scrub_error_for_user,
 )
+from serving.experiments.edge import capture_for, note_error_answer
 from serving.grant_auth import ledger_attribution
 from serving.model_access import model_access_denial, route_canonical_model_id
 from serving.observability import detached_tasks
@@ -94,6 +125,7 @@ from serving.servers.auth import (
 from serving.servers.concurrency import (
     enforce_count_tokens_concurrency,
     enforce_user_concurrency,
+    estimated_as,
 )
 from serving.servers.deps import (
     get_completions_logger,
@@ -103,18 +135,25 @@ from serving.servers.deps import (
     get_router,
 )
 from serving.servers.model_availability import model_not_found_detail
+from serving.servers.request_body import decode_json_body, take_json_body
+from serving.servers.routers.routing_info import RoutingInfo, merge_adapter_routing
+from serving.servers.routewise_compat import RouteWiseRouter
 from serving.servers.surface_http import client_origin, timeout_probe
 from serving.spend_ledger import ledger_for
 from serving.storage.bounded_log import bound_rejected_log_payload
-from serving.storage.utils import calculate_cost
+from serving.storage.utils import calculate_cost, json_safe
 from serving.stream import StreamQueue, StreamText, pump_stream
 from serving.surfaces.context import ExecutionContext, admission_from, read_only
 from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
 from serving.utils.request_ip import derive_affinity_key
 from serving.utils.session_identity import consume_session_fields, session_identity
-from serving.utils.synthetic_probe import probe_marker_in
-from serving.utils.token_utils import optional_token_count, usage_count
+from serving.utils.synthetic_probe import is_trusted_probe_headers, probe_marker_in
+from serving.utils.token_utils import (
+    optional_token_count,
+    usage_count,
+    with_completion_at_least,
+)
 from serving.utils.tokens import (
     estimate_prompt_tokens_bounded,
     estimate_text_tokens,
@@ -122,7 +161,14 @@ from serving.utils.tokens import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
+    from collections.abc import (
+        AsyncGenerator,
+        AsyncIterator,
+        Awaitable,
+        Callable,
+        Iterable,
+        Mapping,
+    )
 
     from fastapi.exceptions import RequestValidationError
     from fastapi.responses import StreamingResponse
@@ -204,6 +250,7 @@ _ERROR_TYPE_BY_STATUS = {
     401: "authentication_error",
     403: "permission_error",
     404: "not_found_error",
+    413: "request_too_large",
     429: "rate_limit_error",
     500: "api_error",
     502: "api_error",
@@ -384,12 +431,51 @@ async def anthropic_aware_http_exception_handler(request: Request, exc: HTTPExce
 #: How many ``loc`` paths a 422 body will name. A caller controls how many
 #: validation errors one request produces -- a 500-element array of malformed
 #: objects yields 500 entries -- so the field list is capped to keep the
-#: response bounded. The log line below carries the full set either way.
+#: response bounded. The log line below carries more of them.
 _MAX_REPORTED_VALIDATION_FIELDS = 10
+
+#: How many validation errors the log line renders. It keeps 2,000 characters,
+#: which a few dozen fill, and a body can fail once per element it holds:
+#: rendering every one cost as much as the body held, to be cut to that.
+_MAX_LOGGED_VALIDATION_ERRORS = 64
+
+#: Most characters of one ``loc`` segment, or of an error's type or message,
+#: that the log line or the 422 renders, and most segments of a ``loc``. A
+#: ``dict[str, ...]`` field's key is a segment, and the caller's, of any length.
+_MAX_VALIDATION_TEXT_CHARS = 256
+_MAX_VALIDATION_LOC_PARTS = 32
+
+
+def _short(value: Any) -> Any:
+    """*value*, cut to :data:`_MAX_VALIDATION_TEXT_CHARS` if it is longer text."""
+    if isinstance(value, str) and len(value) > _MAX_VALIDATION_TEXT_CHARS:
+        return value[:_MAX_VALIDATION_TEXT_CHARS] + "…"
+    return value
+
+
+def _bounded_loc(loc: Any) -> Any:
+    """*loc* itself, or its first segments each cut short when it is longer than that."""
+    if not isinstance(loc, tuple | list):
+        return _short(loc)
+    if len(loc) <= _MAX_VALIDATION_LOC_PARTS and not any(
+        isinstance(part, str) and len(part) > _MAX_VALIDATION_TEXT_CHARS for part in loc
+    ):
+        return loc
+    return tuple(_short(part) for part in loc[:_MAX_VALIDATION_LOC_PARTS])
+
+
+def _logged_validation_error(error: Any) -> Any:
+    """The type, ``loc`` and message of one validation error, each bounded, for the log line."""
+    if not isinstance(error, dict):
+        return "<error>"
+    logged = {key: _short(error[key]) for key in ("type", "loc", "msg") if key in error}
+    if "loc" in logged:
+        logged["loc"] = _bounded_loc(error["loc"])
+    return logged
 
 
 def _validation_field_paths(errors: list[Any] | None) -> list[str]:
-    """Return the ``loc`` paths of a validation error, and nothing else.
+    r"""Return the ``loc`` paths of a validation error, and nothing else.
 
     Only ``loc`` is read. ``input`` (the caller's submitted value) and ``ctx``
     (which can embed that value in a custom validator's message) are never
@@ -400,12 +486,22 @@ def _validation_field_paths(errors: list[Any] | None) -> list[str]:
     caller-derived segment that can appear is a mapping *key* on a
     ``dict[str, ...]`` field -- a key name, never a value -- which is why
     publishing ``loc`` does not reopen the echo that publishing ``input`` was.
+
+    A character UTF-8 cannot encode, a lone surrogate from a JSON ``\ud800``
+    escape in such a key, comes back as that escape: sent as it came, it would
+    make the 422 impossible to render, and the caller would get a 500 instead.
+    Pydantic already replaces one in the paths it builds; a validation error
+    raised by hand carries whatever it was given.
     """
     paths: list[str] = []
-    for err in errors or []:
+    # The first errors only: errors that share their paths would be read to
+    # the end of a list as long as the body.
+    for err in (errors or [])[:_MAX_LOGGED_VALIDATION_ERRORS]:
         if not isinstance(err, dict):
             continue
-        path = ".".join(str(part) for part in (err.get("loc") or ()))
+        loc = _bounded_loc(err.get("loc") or ())
+        path = ".".join(str(part) for part in (loc if isinstance(loc, tuple | list) else (loc,)))
+        path = path.encode("utf-8", "backslashreplace").decode("utf-8")
         if path and path not in paths:
             paths.append(path)
         if len(paths) >= _MAX_REPORTED_VALIDATION_FIELDS:
@@ -500,12 +596,7 @@ async def anthropic_aware_validation_exception_handler(
     # on route names to identify credentials: mounts and future endpoints
     # must receive the same protection. ``ctx`` can carry submitted values too.
     detail = (
-        str(
-            [
-                {key: error[key] for key in ("type", "loc", "msg") if key in error}
-                for error in errors
-            ]
-        )
+        str([_logged_validation_error(error) for error in errors[:_MAX_LOGGED_VALIDATION_ERRORS]])
         if errors is not None
         else _unrenderable_validation_detail(exc, errors_failure)
     )
@@ -535,7 +626,7 @@ async def anthropic_aware_validation_exception_handler(
     )
 
 
-def _prefill_inputs(body: dict[str, Any]) -> tuple[list[dict[str, Any]], Any]:
+def prefill_inputs(body: dict[str, Any]) -> tuple[list[dict[str, Any]], Any]:
     """Return (messages, tools) for prefill accounting on an Anthropic body.
 
     Anthropic carries the system prompt beside ``messages`` rather than inside
@@ -555,12 +646,12 @@ def _prefill_inputs(body: dict[str, Any]) -> tuple[list[dict[str, Any]], Any]:
 def _prompt_tokens(body: dict[str, Any], adapter) -> int:
     """Return the estimated prompt tokens ``adapter`` would be sent for an Anthropic body.
 
-    The inputs prefill accounting sizes (``_prefill_inputs``), plus the
+    The inputs prefill accounting sizes (``prefill_inputs``), plus the
     structured-output schema in ``output_config.format`` for a native Anthropic
     adapter, which is forwarded the body as it is. An OpenAI-backed one never
     sees the schema: ``_sanitize_for_openai_backend`` drops ``output_config``.
     """
-    messages, tools = _prefill_inputs(body)
+    messages, tools = prefill_inputs(body)
     output_format = None
     output_config = body.get("output_config")
     if adapter.native_format != "openai" and isinstance(output_config, dict):
@@ -608,7 +699,7 @@ class _SpillCarry:
     dispatched: bool = False
 
 
-def _message_modalities(body: dict[str, Any]) -> frozenset[str]:
+def message_modalities(body: dict[str, Any]) -> frozenset[str]:
     """Return the non-text media a Messages body carries, by the gateway's one vocabulary.
 
     The block types ``CONTENT_BLOCK_MODALITY`` names (an ``image`` block), in a
@@ -646,6 +737,180 @@ def _nimbus_router(services: MessagesServices, canonical: str) -> NimbusRouter |
     except Exception:  # pragma: no cover - a model the registry cannot build is not nimbus
         return None
     return router if isinstance(router, NimbusRouter) else None
+
+
+def _routewise_router(services: MessagesServices, canonical: str) -> RouteWiseRouter | None:
+    """Return the router of ``canonical`` when it is a top-level RouteWise router."""
+    registry = getattr(services.app_services, "model_router_registry", None)
+    if registry is None:
+        return None
+    try:
+        router = registry.get_router(canonical)
+    except Exception:  # pragma: no cover
+        return None
+    return router if isinstance(router, RouteWiseRouter) else None
+
+
+class _RouteWiseMessagesDispatcher:
+    """Translate ``/v1/messages`` calls onto a :class:`RouteWiseRouter`.
+
+    Used for online ``router: routewise`` models and ``NimbusRouter`` cloud
+    offloads when every candidate route in scope speaks the OpenAI protocol
+    (``native_format == "openai"``). RouteWise owns per-attempt health claims,
+    circuit-breaker recording, reservations, hedging, and pre-first-token
+    re-solve fallback internally; this wrapper supplies the Anthropic<->OpenAI
+    envelope and records the resulting ``_routing`` metadata into ``usage_sink``.
+    """
+
+    native_format = "openai"
+
+    def __init__(
+        self,
+        *,
+        router: RouteWiseRouter,
+        canonical: str,
+        representative_adapter: Any,
+        modalities: frozenset[str],
+        endpoint_scope: frozenset[str] | None = None,
+        session_id: str | None = None,
+    ) -> None:
+        """Bind *router* to one ``/v1/messages`` request context."""
+        self.router = router
+        self.canonical = canonical
+        self.config = representative_adapter.config
+        self._representative = representative_adapter
+        self.modalities = modalities
+        self.endpoint_scope = endpoint_scope
+        self.session_id = session_id
+
+    def _prepare_openai_call(
+        self,
+        body: dict[str, Any],
+        *,
+        request_id: str,
+        stream: bool,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        oai_messages, oai_params = self._representative._anthropic_to_openai(body)
+        oai_params["request_id"] = request_id
+        if self.session_id:
+            oai_params["session_id"] = self.session_id
+        if stream:
+            oai_params["stream"] = True
+        oai_params["routing_options"] = RoutingRequestOptions(
+            required_modalities=self.modalities,
+            endpoint_scope=self.endpoint_scope,
+        )
+        return oai_messages, oai_params
+
+    async def messages(
+        self,
+        body: dict[str, Any],
+        *,
+        request_id: str,
+        usage_sink: dict[str, Any] | None = None,
+        extra_headers: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Dispatch a non-streaming Messages call through ``RouteWiseRouter``."""
+        del extra_headers
+        oai_messages, oai_params = self._prepare_openai_call(
+            body, request_id=request_id, stream=False
+        )
+        try:
+            oai_resp = await self.router.chat_completion(self.canonical, oai_messages, **oai_params)
+        except BaseException as exc:
+            exc_routing = getattr(exc, "_routing", None)
+            if usage_sink is not None and isinstance(exc_routing, dict) and exc_routing:
+                usage_sink[ROUTING_SINK_KEY] = dict(exc_routing)
+            raise
+        resp = openai_response_to_anthropic(oai_resp, model=body.get("model", ""))
+        if usage_sink is not None and isinstance(oai_resp, dict):
+            upstream_usage = oai_resp.get("usage")
+            if isinstance(upstream_usage, dict) and upstream_usage:
+                usage_sink[OPENAI_USAGE_SINK_KEY] = openai_usage_record(upstream_usage)
+            upstream_routing = oai_resp.get("_routing")
+            if isinstance(upstream_routing, dict) and upstream_routing:
+                usage_sink[ROUTING_SINK_KEY] = dict(upstream_routing)
+        return resp
+
+    async def stream_messages(
+        self,
+        body: dict[str, Any],
+        *,
+        request_id: str,
+        usage_sink: dict[str, Any] | None = None,
+        extra_headers: dict[str, str] | None = None,
+    ) -> AsyncGenerator[bytes, None]:
+        """Dispatch a streaming Messages call through ``RouteWiseRouter``."""
+        del extra_headers
+        oai_messages, oai_params = self._prepare_openai_call(
+            body, request_id=request_id, stream=True
+        )
+        tools = oai_params.get("tools")
+        try:
+            input_estimate = estimate_prompt_tokens_bounded(
+                oai_messages, extra_texts=(json.dumps(tools),) if tools else ()
+            )
+        except Exception:
+            input_estimate = 0
+        if usage_sink is not None:
+            usage_sink[INPUT_SEED_SINK_KEY] = input_estimate
+        translator = OpenAIToAnthropicStreamTranslator(
+            model=body.get("model", ""), input_tokens_estimate=input_estimate
+        )
+        upstream = self.router.stream_chat_completion(self.canonical, oai_messages, **oai_params)
+        async with contextlib.aclosing(upstream) as upstream_iter:
+            try:
+                async for openai_chunk in upstream_iter:
+                    data = (
+                        openai_chunk.encode("utf-8")
+                        if isinstance(openai_chunk, str)
+                        else openai_chunk
+                    )
+                    frames = list(translator.feed(data))
+                    if usage_sink is not None:
+                        if translator.routing is not None:
+                            usage_sink[ROUTING_SINK_KEY] = translator.routing
+                        if translator.attempt_started_at is not None:
+                            usage_sink[ATTEMPT_START_SINK_KEY] = translator.attempt_started_at
+                    for ant in frames:
+                        yield ant
+            except Exception as exc:
+                if usage_sink is not None:
+                    merged_routing = translator.routing
+                    exc_routing = getattr(exc, "_routing", None)
+                    if isinstance(exc_routing, dict) and exc_routing:
+                        merged_routing, _ = merge_stream_routing_chunk(merged_routing, exc_routing)
+                    if merged_routing is not None:
+                        usage_sink[ROUTING_SINK_KEY] = merged_routing
+                for ant in translator.abort():
+                    yield ant
+                raise
+            except BaseException as exc:
+                if usage_sink is not None:
+                    merged_routing = translator.routing
+                    exc_routing = getattr(exc, "_routing", None)
+                    if isinstance(exc_routing, dict) and exc_routing:
+                        merged_routing, _ = merge_stream_routing_chunk(merged_routing, exc_routing)
+                    if merged_routing is not None:
+                        usage_sink[ROUTING_SINK_KEY] = merged_routing
+                raise
+        translator_usage = translator.usage
+        final_usage: dict[str, Any] = {
+            "input_tokens": translator_usage.get("input_tokens", 0),
+            "output_tokens": translator_usage.get("output_tokens", 0),
+        }
+        for key in ("cache_creation_input_tokens", "cache_read_input_tokens"):
+            if key in translator_usage:
+                final_usage[key] = translator_usage[key]
+        openai_usage = translator.openai_usage
+        if openai_usage is not None:
+            final_usage[OPENAI_USAGE_SINK_KEY] = openai_usage
+        if usage_sink is not None:
+            if translator.routing is not None:
+                final_usage[ROUTING_SINK_KEY] = translator.routing
+            usage_sink.update(final_usage)
+        for ant in translator.finalize():
+            yield ant
 
 
 def _admission_asks(body: dict[str, Any]) -> dict[str, Any]:
@@ -737,6 +1002,7 @@ def _pick_dispatch_adapter(
     *,
     requirement: AdapterRequirement | None = None,
     batch_routes_only: bool = False,
+    lab_routes: bool = False,
 ):
     """Return the route adapter this request may actually be dispatched to.
 
@@ -769,13 +1035,25 @@ def _pick_dispatch_adapter(
     ``requirement`` narrows the candidates of a batch item to the adapters that
     serve it as written (:class:`MessagesConstraints`); None for online traffic.
     ``batch_routes_only`` narrows them to the routes batch work may use
-    (``serving.config.batch_routes``); a model with none refuses the item.
+    (``serving.config.batch_routes``); a model with none refuses the item, and
+    one whose only batch routes are lab routes switched off answers 503 caused
+    by ``BatchRoutesPaused``, so the batch worker gives the item back.
+    ``lab_routes`` lets a batch item's lab routes in (``batch_lab_routes``).
     """
-    scope = batch_endpoint_scope(router_exec, canonical) if batch_routes_only else None
+    lab_routes = lab_routes and batch_routes_only
+    scope = (
+        batch_endpoint_scope(router_exec, canonical, lab_routes=lab_routes)
+        if batch_routes_only
+        else None
+    )
     if scope is not None and not scope:
+        if batch_scope_paused(router_exec, canonical, lab_routes=lab_routes):
+            raise HTTPException(503, batch_route_paused_message(model_id)) from BatchRoutesPaused(
+                model_id
+            )
         raise HTTPException(400, batch_route_refusal(model_id))
     eligible = router_exec.eligible_adapters(
-        canonical, size_prompt=size_prompt, endpoint_scope=scope
+        canonical, size_prompt=size_prompt, endpoint_scope=scope, batch=lab_routes
     )
     if requirement is not None and eligible:
         # A batch item may only go to an adapter that serves it as written
@@ -814,6 +1092,8 @@ async def _resolve(
     size_prompt: Callable[[Any], int] | None = None,
     requirement: AdapterRequirement | None = None,
     batch_routes_only: bool = False,
+    lab_routes: bool = False,
+    dispatch: MessagesDispatch | None = None,
 ):
     """Return (canonical_model_id, route, adapter).
 
@@ -824,8 +1104,10 @@ async def _resolve(
     and never reaches an upstream, so a provider outage must not stop it.
     ``size_prompt`` returns the request's estimated prompt tokens as a given
     adapter would be sent them, for an offload route with a max input
-    (``_pick_dispatch_adapter``). ``requirement`` and ``batch_routes_only``
-    narrow the candidates of a batch item (``_pick_dispatch_adapter``).
+    (``_pick_dispatch_adapter``). ``requirement``, ``batch_routes_only`` and
+    ``lab_routes`` narrow the candidates of a batch item (``_pick_dispatch_adapter``).
+    An experiment's shadow is sent to its ``dispatch``'s adapter, after the same
+    checks of the model it asked for, and none of the route's is picked.
     """
     canonical = resolve_anthropic_alias(model_id)
     route = router_exec.routes.get(canonical)
@@ -850,16 +1132,20 @@ async def _resolve(
     if not for_dispatch:
         adapter, _ = route.adapters[0]
         return canonical, route, adapter
-    user_role = (user_ctx or {}).get("role", "free")
-    adapter = _pick_dispatch_adapter(
-        model_id,
-        canonical,
-        router_exec,
-        user_role,
-        size_prompt,
-        requirement=requirement,
-        batch_routes_only=batch_routes_only,
-    )
+    if dispatch is not None:
+        adapter = dispatch.adapter
+    else:
+        user_role = (user_ctx or {}).get("role", "free")
+        adapter = _pick_dispatch_adapter(
+            model_id,
+            canonical,
+            router_exec,
+            user_role,
+            size_prompt,
+            requirement=requirement,
+            batch_routes_only=batch_routes_only,
+            lab_routes=lab_routes,
+        )
     require_source_pricing(adapter.config)
     return (
         canonical,
@@ -1006,6 +1292,46 @@ def _is_tool_safety_check(body: dict[str, Any]) -> bool:
     return any(sig in blob for sig in _TOOL_SAFETY_SIGNATURES)
 
 
+def _small_reasoning_call(canonical: str, adapters: Iterable[Any], body: Mapping[str, Any]) -> bool:
+    """Whether the reroute's in-memory gates take a call aimed at one of *adapters*.
+
+    A budget of at most :data:`_SMALL_MAXTOK_THRESHOLD` tokens, on a model
+    other than the reroute's target, served by a reasoning model, and not a
+    tool-safety check.
+    """
+    max_tokens = body.get("max_tokens")
+    return (
+        _SMALL_MAXTOK_THRESHOLD > 0
+        and isinstance(max_tokens, int)
+        and max_tokens <= _SMALL_MAXTOK_THRESHOLD
+        and canonical != _SMALL_MAXTOK_REROUTE_TARGET
+        and any(_is_reasoning_model(adapter) for adapter in adapters)
+        and not _is_tool_safety_check(body)
+    )
+
+
+async def may_reroute_small_call(canonical: str, route: Any, body: Mapping[str, Any]) -> bool:
+    """Whether the small-budget reroute could serve this request on another model.
+
+    For an experiment's copy point (``serving.experiments``), whose shadow
+    would not serve the model the user's request ended up on. Read before the
+    request picks its adapter, so any reasoning model among the route's
+    adapters counts, and only while the reroute is switched on. Whether the
+    target is configured and open to the caller is not read, so this can say
+    yes for a request the reroute then leaves alone.
+
+    Args:
+        canonical: The model the request names, aliases resolved
+            (``resolve_anthropic_alias``).
+        route: That model's route.
+        body: The request body; not changed.
+    """
+    adapters = [entry[0] for entry in getattr(route, "adapters", None) or ()]
+    if not _small_reasoning_call(canonical, adapters, body):
+        return False
+    return await _reroute_enabled()
+
+
 async def _maybe_reroute_small_reasoning_call(
     canonical: str,
     route,
@@ -1023,7 +1349,7 @@ async def _maybe_reroute_small_reasoning_call(
     Returns a possibly-updated ``(canonical, route, adapter)``. When a reroute
     applies, ``body["model"]`` and ``body["max_tokens"]`` are mutated in place.
     Any failure to resolve the target leaves everything unchanged. ``pin_model``
-    (a batch item) leaves the request on its model.
+    (a batch item, or an experiment's shadow) leaves the request on its model.
     """
     max_tokens = body.get("max_tokens")
     if pin_model:
@@ -1032,14 +1358,7 @@ async def _maybe_reroute_small_reasoning_call(
     # Cheap, in-memory gates first (so ordinary traffic never reads the toggle):
     # only tiny budgets, aimed at a reasoning model, that are NOT tool-safety
     # checks. Safety verdicts are always left on the caller's chosen model.
-    if (
-        _SMALL_MAXTOK_THRESHOLD <= 0
-        or not isinstance(max_tokens, int)
-        or max_tokens > _SMALL_MAXTOK_THRESHOLD
-        or canonical == _SMALL_MAXTOK_REROUTE_TARGET
-        or not _is_reasoning_model(adapter)
-        or _is_tool_safety_check(body)
-    ):
+    if not _small_reasoning_call(canonical, (adapter,), body):
         return canonical, route, adapter
     # Master switch (admin runtime toggle), checked only once the cheap gates pass.
     if not await _reroute_enabled():
@@ -1296,6 +1615,7 @@ def _schedule_log_store_task(
     response: dict[str, Any] | str | None = None,
     request_payload: dict[str, Any] | None = None,
     ttft_ms: int | None = None,
+    upstream_cost_usd: float | None = None,
     error: str | None = None,
     operator_error: str | None = None,
     op_store: Any = None,
@@ -1375,7 +1695,7 @@ def _schedule_log_store_task(
             if value is not None or key == "total_tokens"
         }
 
-    log_payload = {
+    log_payload: dict[str, Any] = {
         "request_id": request_id,
         "model_id": model_id,
         "provider": provider,
@@ -1391,6 +1711,8 @@ def _schedule_log_store_task(
         "error": error,
         "request_payload": request_payload,
     }
+    if upstream_cost_usd is not None:
+        log_payload["upstream_cost_usd"] = upstream_cost_usd
     if completions_logger is not None:
         # Same bounded, shutdown-drained queue as every other api_logs surface.
         # The quota-authoritative cost increment remains separate below.
@@ -1659,11 +1981,14 @@ def _estimate_request_input_tokens(request_payload: dict[str, Any] | None) -> in
     return estimate_prompt_tokens_bounded(est_messages, extra_texts=tool_texts)
 
 
-def _accumulated_output_text(response_acc: dict | None) -> str:
-    """Concatenate assistant text/thinking/tool-call JSON from the accumulated response.
+def _accumulated_output_text(response_acc: dict | None, *, thinking: bool = True) -> str:
+    """Concatenate assistant text, thinking and tool calls from the accumulated response.
 
     Used for an output-token estimate when the upstream omitted usage. Expects a
-    finalized accumulator (tool_use ``input`` already resolved).
+    finalized accumulator (tool_use ``input`` already resolved). A tool call
+    counts its name as well as its arguments, as the chat surface counts it:
+    the model generated both, and a call with no arguments is still an answer.
+    Thinking text is left out when *thinking* is false.
     """
     if not isinstance(response_acc, dict):
         return ""
@@ -1674,9 +1999,12 @@ def _accumulated_output_text(response_acc: dict | None) -> str:
         btype = block.get("type")
         if btype == "text" and isinstance(block.get("text"), str):
             parts.append(block["text"])
-        elif btype == "thinking" and isinstance(block.get("thinking"), str):
+        elif btype == "thinking" and thinking and isinstance(block.get("thinking"), str):
             parts.append(block["thinking"])
         elif btype == "tool_use":
+            name = block.get("name")
+            if isinstance(name, str):
+                parts.append(name)
             inp = block.get("input")
             if isinstance(inp, str):
                 parts.append(inp)
@@ -1686,10 +2014,27 @@ def _accumulated_output_text(response_acc: dict | None) -> str:
     return "".join(parts)
 
 
+def _relayed_output(response_acc: dict | None) -> bool:
+    """Whether the stream relayed anything generated: text, thinking text or a tool call.
+
+    A tool call counts from the block that opens it, before any argument has
+    arrived: its name alone can be the answer (one tool per choice).
+    """
+    if not isinstance(response_acc, dict):
+        return False
+    return any(
+        isinstance(block, dict) and block.get("type") == "tool_use"
+        for block in response_acc.get("content") or []
+    ) or bool(_accumulated_output_text(response_acc))
+
+
 def _resolve_stream_usage(
     request_usage: dict[str, Any],
     response_acc: dict | None,
     request_payload: dict[str, Any] | None,
+    *,
+    output_floor: int = 0,
+    withheld_text: str = "",
 ) -> tuple[dict[str, Any], bool]:
     """Resolve the usage to log for a streaming request, recovering lost counts.
 
@@ -1713,7 +2058,11 @@ def _resolve_stream_usage(
       2. Estimate input tokens from the request payload (messages, system and
          tool definitions).
       3. Output: the larger of any observed count and an estimate from the
-         accumulated assistant content.
+         accumulated assistant content and *withheld_text* (generated text a
+         processor kept from the client, ``DispatchRecord.withheld_output``),
+         and at least *output_floor*: the floor a stream cut off after
+         reasoning it did not show is billed (:func:`_hidden_reasoning_floor`),
+         0 for any other.
 
     Returns ``(usage, estimated)`` where ``usage`` is the Anthropic-shaped dict
     and ``estimated`` is True when any field was filled by estimation.
@@ -1782,12 +2131,188 @@ def _resolve_stream_usage(
         value = acc_usage.get("output_tokens")
         if isinstance(value, int) and value > 0:
             observed_output = value
-    est_out = _bounded_text_tokens(_accumulated_output_text(response_acc))
+    est_out = max(
+        _bounded_text_tokens(_accumulated_output_text(response_acc) + withheld_text),
+        output_floor,
+    )
     base["output_tokens"] = max(observed_output, est_out)
     if est_out > observed_output:
         estimated = True
 
     return base, estimated
+
+
+def _hidden_reasoning_floor(response_acc: dict | None, dispatch: DispatchRecord) -> OutputFloor:
+    """The least output a stream cut off before its usage is billed, when it reasoned out of sight.
+
+    Anthropic bills thinking as output whether its text is omitted or
+    summarized, and counts it only in the terminal ``message_delta``; an
+    OpenAI-compatible upstream that reasons, asked or by default
+    (``hides_reasoning``), counts what it reasoned only in its final usage. A
+    stream cut off after part of the answer would otherwise be billed for its
+    relayed text alone. The adapter that read such reasoning reports it with
+    the most output its request let the upstream generate, as sent: the
+    ``max_tokens`` the native passthrough forwarded as the client wrote it, the
+    one a translated route sent after clamping it, or the route's
+    ``max_output_length`` when it sent none. Never a field of the client's body
+    that no upstream saw. Once anything generated -- answer, tool call or
+    thinking summary -- was relayed, the floor is that cap or, when less, what
+    the relayed attempt can have generated since it was sent at
+    ``HIDDEN_REASONING_TOKENS_PER_SECOND`` (``DispatchRecord.output_floor``);
+    :data:`NO_FLOOR` before then, and when no adapter reported hidden reasoning.
+    """
+    if not _relayed_output(response_acc):
+        return NO_FLOOR
+    return dispatch.output_floor(hidden_reasoning_rate())
+
+
+def _with_reported_usage(
+    request_usage: dict[str, Any],
+    reported: dict[str, Any] | None,
+    response_acc: dict | None,
+    *,
+    withheld_text: str = "",
+) -> tuple[dict[str, Any], bool]:
+    """*request_usage*, or the usage an adapter reported mid-stream when it flushed none.
+
+    A translated stream's adapter flushes the upstream's usage into the sink
+    only once the upstream finished. One that read the usage as it arrived
+    (``dispatch_watch.report_usage``: Gemini's usage metadata) has the counts so
+    far for a stream cut off before then. They are the upstream's, but its
+    completion count can trail what the stream relayed, or be missing, so the
+    completion is at least an estimate of the relayed output
+    (``token_utils.with_completion_at_least``): text and tool calls, and
+    thinking text and *withheld_text* (generated text a processor kept from
+    the client) unless a reasoning count was reported, which counts them.
+    Returns the usage and whether that estimate raised it.
+    """
+    if (
+        not reported
+        or OPENAI_USAGE_SINK_KEY in request_usage
+        or request_usage.get("input_tokens")
+        or request_usage.get("output_tokens")
+    ):
+        return request_usage, False
+    record = openai_usage_record(reported)
+    reasoning_counted = bool(record.get("reasoning_tokens"))
+    relayed = _accumulated_output_text(response_acc, thinking=not reasoning_counted)
+    if not reasoning_counted:
+        relayed += withheld_text
+    record, raised = with_completion_at_least(record, _bounded_text_tokens(relayed))
+    return {**request_usage, OPENAI_USAGE_SINK_KEY: record}, raised
+
+
+def _resolve_messages_log_routing(
+    *,
+    base_metadata: dict[str, Any],
+    raw_routing: Any,
+    fallback_adapter: Any,
+    router_exec: Any,
+    canonical: str,
+    request_id: str,
+    routewise_dispatched: bool,
+) -> tuple[str, dict[str, str], dict[str, Any], float | None, RoutingInfo | None]:
+    """Resolve ``(provider, pricing, metadata, upstream_cost_usd, routing_info)`` for logging."""
+    if isinstance(raw_routing, dict) and raw_routing:
+        routing_info = merge_adapter_routing(
+            RoutingInfo(request_id=request_id, model=canonical),
+            raw_routing,
+        )
+        provider = routing_info.provider or (
+            fallback_adapter.config.provider
+            if not routewise_dispatched and fallback_adapter is not None
+            else "router"
+        )
+        pricing: dict[str, str] | None = None
+        embedded_pricing = raw_routing.get("pricing")
+        if isinstance(embedded_pricing, dict):
+            pricing = embedded_pricing
+        else:
+            route_cfg = getattr(router_exec, "routes", {}).get(canonical)
+            if route_cfg is not None and routing_info.endpoint_id:
+                for cand_adapter, _weight in route_cfg.adapters:
+                    if endpoint_id_for_adapter(cand_adapter) == routing_info.endpoint_id:
+                        pricing = effective_pricing(cand_adapter.config)
+                        break
+            if pricing is None and not routewise_dispatched and fallback_adapter is not None:
+                pricing = effective_pricing(fallback_adapter.config)
+        raw_cost = raw_routing.get("upstream_cost_usd")
+        upstream_cost_usd = (
+            float(raw_cost)
+            if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool)
+            else None
+        )
+        merged_metadata = {
+            **base_metadata,
+            **json_safe({k: v for k, v in raw_routing.items() if k != "upstream_cost_usd"}),
+        }
+        return provider, pricing or {}, merged_metadata, upstream_cost_usd, routing_info
+
+    if routewise_dispatched:
+        stripped_metadata = {k: v for k, v in base_metadata.items() if k != "endpoint_id"}
+        return "router", {}, stripped_metadata, None, None
+    return (
+        fallback_adapter.config.provider,
+        effective_pricing(fallback_adapter.config) or {},
+        base_metadata,
+        None,
+        None,
+    )
+
+
+def _record_messages_routewise_observation(
+    *,
+    completions_logger: Any,
+    routewise_router: RouteWiseRouter,
+    canonical: str,
+    routing: RoutingInfo | dict[str, Any] | None,
+    request_id: str,
+    ttft_ms: int | None,
+    total_latency_ms: float,
+    usage_source: dict[str, Any] | None,
+    success: bool,
+    response_body: Any = None,
+    exc: BaseException | None = None,
+) -> None:
+    """Forward a ``/v1/messages`` outcome to ``RouteWiseRouter.record_observation``."""
+    if completions_logger is None:
+        return
+    prompt_tokens = 0
+    completion_tokens = 0
+    cached_tokens: int | None = None
+    if isinstance(usage_source, dict):
+        openai_usage = usage_source.get(OPENAI_USAGE_SINK_KEY)
+        if isinstance(openai_usage, dict):
+            prompt_tokens = int(openai_usage.get("prompt_tokens", 0) or 0)
+            completion_tokens = int(openai_usage.get("completion_tokens", 0) or 0)
+            cached_tokens = optional_token_count(openai_usage.get("cache_read_tokens"))
+        else:
+            input_toks = int(usage_source.get("input_tokens", 0) or 0)
+            cache_read = optional_token_count(usage_source.get("cache_read_input_tokens"))
+            cache_write = optional_token_count(usage_source.get("cache_creation_input_tokens"))
+            prompt_tokens = input_toks + (cache_read or 0) + (cache_write or 0)
+            completion_tokens = int(usage_source.get("output_tokens", 0) or 0)
+            cached_tokens = cache_read
+    try:
+        completions_logger.record_routing_observation(
+            routewise_router,
+            canonical,
+            routing,
+            request_id=request_id,
+            ttft_ms=float(ttft_ms) if ttft_ms is not None else None,
+            total_latency_ms=total_latency_ms,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            success=success,
+            cached_tokens=cached_tokens,
+            response_body=response_body,
+            status_code=http_status_of(exc) if exc is not None else None,
+            uncharged=is_uncharged_failure(exc) if exc is not None else False,
+        )
+    except Exception:
+        logger.exception(
+            "record_routing_observation failed on /v1/messages; continuing without aborting log"
+        )
 
 
 def _log_failure(
@@ -1805,6 +2330,8 @@ def _log_failure(
     error_message: str,
     operator_error: str | None = None,
     completions_logger=None,
+    provider: str | None = None,
+    pricing: dict[str, str] | None = None,
 ) -> None:
     latency_ms = int((time.time() - start) * 1000)
     if log_store:
@@ -1812,11 +2339,11 @@ def _log_failure(
             log_store,
             request_id=request_id,
             model_id=canonical,
-            provider=adapter.config.provider,
+            provider=provider if provider is not None else adapter.config.provider,
             usage={},
             latency_ms=latency_ms,
             status_code=status_code,
-            pricing=effective_pricing(adapter.config) or {},
+            pricing=pricing if pricing is not None else (effective_pricing(adapter.config) or {}),
             metadata=metadata,
             params=params_for_log,
             prompt=messages_for_log,
@@ -1844,6 +2371,8 @@ def _finalize_cancelled_message(
     op_store: Any,
     user_id: str | None,
     completions_logger=None,
+    provider_override: str | None = None,
+    pricing_override: dict[str, str] | None = None,
 ) -> None:
     """Bill and log a non-streaming request a cancellation cut off before it answered.
 
@@ -1869,7 +2398,11 @@ def _finalize_cancelled_message(
     log_metadata: dict[str, Any] = {**metadata, "terminal_state": terminal_state}
     pricing: dict[str, str] = {}
     try:
-        pricing = effective_pricing(adapter.config) or {}
+        pricing = (
+            pricing_override
+            if pricing_override is not None
+            else (effective_pricing(adapter.config) or {})
+        )
         if sent:
             input_tokens = _estimate_request_input_tokens(request_payload)
             usage = {"input_tokens": input_tokens, "output_tokens": 0}
@@ -1894,7 +2427,9 @@ def _finalize_cancelled_message(
             log_store,
             request_id=request_id,
             model_id=canonical,
-            provider=adapter.config.provider,
+            provider=provider_override
+            if provider_override is not None
+            else adapter.config.provider,
             usage=usage,
             latency_ms=int((time.time() - start) * 1000),
             status_code=status_code,
@@ -2029,17 +2564,58 @@ _NESTED_TOO_DEEPLY = "Request body is nested too deeply"
 
 
 def _copy_of(body: dict[str, Any]) -> dict[str, Any] | None:
-    """Return a deep copy of *body*, or None when it is nested too deeply to copy.
+    """Return a copy of *body*'s objects and arrays, or None when it is nested too deeply.
 
-    ``copy.deepcopy`` recurses for every level of nesting, and past about 500
-    levels it reaches the interpreter's recursion limit: a client's own
-    nesting raised ``RecursionError``, answered 500, which the 5xx-rate alert
-    counts against the gateway. The caller answers None with a 400.
+    Dispatch may rewrite a body's objects and arrays in place; its text and
+    numbers cannot change, so the copy shares them with *body*, as
+    ``copy.deepcopy`` did, and a body of long text costs it only its
+    containers. Each container is copied in C (``dict``, ``list``) by a walk
+    that keeps its own stacks, as
+    :func:`~serving.batch.admission.nests_too_deeply` does: unlike
+    ``copy.deepcopy``, it does not recurse, call itself for every string and
+    number, or keep a memo of everything it copied. A body nested more than
+    :data:`~serving.batch.admission.MAX_JSON_DEPTH` levels is not copied, as
+    the batch path refuses one at admission, and the caller answers None with
+    a 400.
+
+    The garbage collector is paused while the walk runs. The copy makes no
+    reference cycle, so a collection could free nothing it made, and the
+    collections its containers set off would cost several times the copy: at
+    the value bound, 0.4 s of CPU for a body of lists nested fifty deep
+    instead of 0.15 s, the young collections it leaves for later included.
     """
+    collecting = gc.isenabled()
+    gc.disable()
     try:
-        return copy.deepcopy(body)
-    except RecursionError:
-        return None
+        return _copied_containers(body)
+    finally:
+        if collecting:
+            gc.enable()
+
+
+def _copied_containers(body: dict[str, Any]) -> dict[str, Any] | None:
+    """The walk of :func:`_copy_of`, which pauses the collector for it."""
+    root = dict(body)
+    containers: list[Any] = [root]
+    depths = [1]
+    while containers:
+        container = containers.pop()
+        depth = depths.pop()
+        children = container.items() if isinstance(container, dict) else enumerate(container)
+        for place, child in children:
+            if isinstance(child, dict):
+                child = dict(child)
+            elif isinstance(child, list):
+                child = list(child)
+            else:
+                continue
+            if depth >= MAX_JSON_DEPTH:
+                return None
+            # A value replaced in place: the container keeps its size.
+            container[place] = child
+            containers.append(child)
+            depths.append(depth + 1)
+    return root
 
 
 # --- Protocol execution, shared with the batch worker (issue #1690) ----------
@@ -2088,6 +2664,46 @@ class MessagesConstraints:
         )
 
 
+class MessagesDispatch(Protocol):
+    """Where a request is sent in place of its model's routes, and what records its dispatch.
+
+    Given only to an experiment's shadow (``serving.experiments``), which must
+    not reach the user's routing state. This surface picks its own adapter,
+    claims and reports the endpoint's health, charges its prefill and plans an
+    admission process's terms, all against the router's shared state; with a
+    dispatch, :func:`execute_messages` takes each from it instead. The shadow
+    is never rerouted to a small model and never makes a second pass to the
+    cloud when an admission process declines it. Everything else is the
+    request's own: its validation, the caller's access to the model it asked
+    for, its translation, and the row it builds.
+    """
+
+    #: The adapter the request is sent to.
+    adapter: Any
+    #: The endpoint health records the dispatch is claimed on and reported to,
+    #: with ``EndpointHealthRegistry``'s methods.
+    health: Any
+    #: The prefill accounting the dispatch is charged to, with
+    #: ``PrefillLoadTracker``'s methods.
+    prefill: Any
+
+    def admission_terms(
+        self,
+        prefill_tokens: int,
+        *,
+        asks: dict[str, Any],
+        required_modalities: frozenset[str],
+        session_id: str | None,
+        request_id: str,
+    ) -> dict[str, Any]:
+        """What the admission process at the adapter's route is told, as request-context values.
+
+        Asked only when the adapter's route has an admission process; an empty
+        result tells it nothing.
+        """
+        ...
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class MessagesServices:
     """What :func:`execute_messages` serves a request with."""
@@ -2100,6 +2716,9 @@ class MessagesServices:
     #: The application's services: the auto-mode configuration, and the log
     #: store and runtime settings a rejection row is written under.
     app_services: Any
+    #: Where an experiment's shadow is sent (:class:`MessagesDispatch`); None
+    #: for every other request, which is dispatched on its model's routes.
+    dispatch: MessagesDispatch | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -2206,6 +2825,19 @@ def _rejection_source(ctx: ExecutionContext, services: MessagesServices) -> Reje
     )
 
 
+def _log_rejection(ctx: ExecutionContext, services: MessagesServices, **fields: Any) -> None:
+    """Write the rejection row of a request refused with a 4xx or 503, once it is answered.
+
+    An experiment's shadow writes none: it logs no row of the user's
+    (``serving.experiments.isolation``).
+    """
+    if ctx.shadow is not None:
+        return
+    detached_tasks.rejection_log(
+        log_rejection_from(source=_rejection_source(ctx, services), **fields)
+    )
+
+
 async def _unstarted_stream_release() -> AsyncIterator[list[MessagesStream]]:
     """Hold the route's stream; once the response is over, free it if it never ran.
 
@@ -2231,6 +2863,7 @@ async def _unstarted_stream_release() -> AsyncIterator[list[MessagesStream]]:
 
 @router.post("/v1/messages", response_model=None)
 @router.post("/anthropic/v1/messages", response_model=None)
+@estimated_as("messages")
 async def anthropic_messages(
     request: Request,
     user_ctx: dict = Depends(verify_api_key),
@@ -2241,10 +2874,17 @@ async def anthropic_messages(
     completions_logger=Depends(get_completions_logger),
     _conc=Depends(enforce_user_concurrency),
     _streams: list[MessagesStream] = Depends(_unstarted_stream_release, scope="request"),
+    _experiment: None = Depends(capture_for("messages"), scope="request"),
 ):
-    """Handle Anthropic Messages API requests, served by :func:`execute_messages`."""
+    """Handle Anthropic Messages API requests, served by :func:`execute_messages`.
+
+    An experiment may take its copy of the request once it is authenticated and
+    admitted (``serving.experiments.edge``).
+    """
     try:
-        body: Any = await request.json()
+        body: Any = await take_json_body(request)
+    except HTTPException:
+        raise
     except Exception:
         body = MALFORMED_BODY
     outcome = await execute_messages(
@@ -2268,6 +2908,9 @@ async def anthropic_messages(
     )
     if isinstance(outcome, MessagesStream):
         _streams.append(outcome)
+    elif isinstance(outcome, MessagesError):
+        # Answered, not raised: an experiment's copy point reads it from here.
+        note_error_answer(request, status=outcome.status, error=outcome.message)
     return render_messages_http(outcome)
 
 
@@ -2286,7 +2929,10 @@ async def execute_messages(
     :class:`MessagesError` means nothing was sent upstream, and a
     :class:`MessagesStream` has not contacted the upstream yet. A non-streaming
     request is served, logged and billed within this call. The request scope
-    is the caller's; nothing here opens or closes one.
+    is the caller's; nothing here opens or closes one. The one exception is a
+    batch item whose model waits for a lab machine: the ``HTTPException``
+    caused by ``BatchRoutesPaused`` is raised, for the batch worker to give the
+    item back.
     """
     user_ctx = ctx.user_ctx
     router_exec = services.router
@@ -2294,8 +2940,14 @@ async def execute_messages(
     op_store = services.op_store
     model_visibility_resolver = services.visibility
     completions_logger = services.completions_logger
-    # A declined request's second pass is the same request (_SpillCarry).
-    request_id = carry.request_id if carry is not None else f"amsg_{int(time.time() * 1_000_000)}"
+    # A declined request's second pass is the same request (_SpillCarry), and
+    # an experiment's shadow keeps the id it was sampled under.
+    if carry is not None:
+        request_id = carry.request_id
+    elif ctx.shadow is not None:
+        request_id = ctx.shadow.request_id
+    else:
+        request_id = f"amsg_{int(time.time() * 1_000_000)}"
     start = carry.start if carry is not None else time.time()
     # The log row's id, for a batch attempt running this request.
     note_request_id(request_id)
@@ -2370,7 +3022,7 @@ async def execute_messages(
     client_request: dict[str, Any] | None = None
     auto_mode = await auto_mode_for(model_id, services.app_services)
     if auto_mode is not None:
-        prompt_messages, prompt_tools = _prefill_inputs(body)
+        prompt_messages, prompt_tools = prefill_inputs(body)
         features = anthropic_features(
             body,
             prompt_tokens=estimate_prefill_tokens(prompt_messages, tools=prompt_tools),
@@ -2390,22 +3042,21 @@ async def execute_messages(
                 ),
             )
         except AutoModelUnavailable as exc:
-            detached_tasks.rejection_log(  # its row is written after the 4xx is sent
-                log_rejection_from(
-                    source=_rejection_source(ctx, services),
-                    status_code=exc.status_code,
-                    error_code=(
-                        "model_not_found"
-                        if exc.status_code == 404
-                        else "no_provider_available"
-                        if exc.status_code == 503
-                        else "invalid_request"
-                    ),
-                    reason=exc.detail or f"Model '{model_id}' not found",
-                    user=user_ctx,
-                    model_id=model_id,
-                    prompt=body.get("messages") or "",
-                )
+            _log_rejection(  # its row is written after the 4xx is sent
+                ctx,
+                services,
+                status_code=exc.status_code,
+                error_code=(
+                    "model_not_found"
+                    if exc.status_code == 404
+                    else "no_provider_available"
+                    if exc.status_code == 503
+                    else "invalid_request"
+                ),
+                reason=exc.detail or f"Model '{model_id}' not found",
+                user=user_ctx,
+                model_id=model_id,
+                prompt=body.get("messages") or "",
             )
             if exc.status_code == 404:
                 req_ctx.mark_model_not_found()
@@ -2430,33 +3081,43 @@ async def execute_messages(
             size_prompt=lambda adapter: _prompt_tokens(body, adapter),
             requirement=constraints.adapter_requirement,
             batch_routes_only=constraints.batch_routes_only,
+            # A batch item's lab routes, for a model the shared FixedRouter
+            # routes (serving.config.batch_routes).
+            lab_routes=constraints.batch_routes_only
+            and batch_lab_routes(
+                router_exec,
+                getattr(services.app_services, "model_router_registry", None),
+                resolve_anthropic_alias(model_id),
+            ),
+            dispatch=services.dispatch,
         )
     except HTTPException as exc:
+        if isinstance(exc.__cause__, BatchRoutesPaused):
+            # Not an answer for the caller: the batch worker gives the item
+            # back to wait for a lab machine (serving.batch.dispatch).
+            raise
         if carry is not None:
             # A second pass: the first one logs the failure (_SpillCarry).
             return _messages_error(exc.status_code, safe_detail_text(exc.detail, exc.status_code))
-        detached_tasks.rejection_log(  # its row is written after the 4xx is sent
-            log_rejection_from(
-                source=_rejection_source(ctx, services),
-                status_code=exc.status_code,
-                # _resolve rejects for two different reasons now: the model is
-                # not visible to this caller (404), or none of its providers can
-                # currently serve (503). Logging both as model_not_found would
-                # hide a provider outage inside the not-found counters.
-                error_code=(
-                    "model_not_found" if exc.status_code == 404 else "no_provider_available"
-                ),
-                reason=str(exc.detail),
-                # The full context, not a {user_id, role} projection: the
-                # rejection log's probe-trust check also reads
-                # ``authenticated`` and the agent-grant fields, and a slimmed
-                # dict would make a trusted monitor's rejection log as
-                # ordinary traffic. The log itself persists only the fields
-                # it selects.
-                user=user_ctx,
-                model_id=model_id,
-                prompt=body.get("messages") or "",
-            )
+        _log_rejection(  # its row is written after the 4xx is sent
+            ctx,
+            services,
+            status_code=exc.status_code,
+            # _resolve rejects for two different reasons now: the model is
+            # not visible to this caller (404), or none of its providers can
+            # currently serve (503). Logging both as model_not_found would
+            # hide a provider outage inside the not-found counters.
+            error_code=("model_not_found" if exc.status_code == 404 else "no_provider_available"),
+            reason=str(exc.detail),
+            # The full context, not a {user_id, role} projection: the
+            # rejection log's probe-trust check also reads
+            # ``authenticated`` and the agent-grant fields, and a slimmed
+            # dict would make a trusted monitor's rejection log as
+            # ordinary traffic. The log itself persists only the fields
+            # it selects.
+            user=user_ctx,
+            model_id=model_id,
+            prompt=body.get("messages") or "",
         )
         # _resolve raises developer-authored contract text ("Model 'x' not
         # found", "No provider is currently available ..."), which is kept --
@@ -2504,7 +3165,9 @@ async def execute_messages(
         user_ctx,
         model_visibility_resolver,
         request_id,
-        pin_model=constraints.pin_model,
+        # A shadow is served where its experiment sends it. A request the
+        # reroute would take is not sampled (``may_reroute_small_call``).
+        pin_model=constraints.pin_model or services.dispatch is not None,
     )
     reroute_info = (
         {
@@ -2531,16 +3194,15 @@ async def execute_messages(
     def _unroutable(status: int, detail: str, error_code: str) -> MessagesError:
         """Refuse a nimbus model's request no route its router allows may take."""
         if carry is None:
-            detached_tasks.rejection_log(  # its row is written after the 4xx is sent
-                log_rejection_from(
-                    source=_rejection_source(ctx, services),
-                    status_code=status,
-                    error_code=error_code,
-                    reason=detail,
-                    user=user_ctx,
-                    model_id=model_id,
-                    prompt=body.get("messages") or "",
-                )
+            _log_rejection(  # its row is written after the 4xx is sent
+                ctx,
+                services,
+                status_code=status,
+                error_code=error_code,
+                reason=detail,
+                user=user_ctx,
+                model_id=model_id,
+                prompt=body.get("messages") or "",
             )
         return _messages_error(status, detail)
 
@@ -2555,16 +3217,31 @@ async def execute_messages(
     admission_spill: _Spill | None = None
     # What the process is told goes with the dispatch to its route.
     admission_terms: dict[str, Any] = {}
+    if services.dispatch is not None and getattr(adapter.config, "admission", None) is not None:
+        # An experiment's shadow: its target's admission process is told what
+        # its experiment says (MessagesDispatch), and a decline is the shadow's
+        # answer, with no second pass to the user's cloud routes.
+        plan_messages, plan_tools = prefill_inputs(body)
+        admission_terms = services.dispatch.admission_terms(
+            estimate_prefill_tokens(plan_messages, tools=plan_tools),
+            asks=_admission_asks(body),
+            required_modalities=message_modalities(body),
+            session_id=declared_session.session_id if declared_session is not None else None,
+            request_id=request_id,
+        )
+    is_synthetic_probe = is_trusted_probe_headers(ctx.origin.headers, user_ctx)
+    routewise_dispatcher: _RouteWiseMessagesDispatcher | None = None
     nimbus = (
         _nimbus_router(services, canonical)
         if auto_selection is None
         and reroute_info is None
         and constraints.adapter_requirement is None
+        and services.dispatch is None
         else None
     )
     if nimbus is not None:
-        plan_messages, plan_tools = _prefill_inputs(body)
-        modalities = _message_modalities(body)
+        plan_messages, plan_tools = prefill_inputs(body)
+        modalities = message_modalities(body)
         asked = nimbus.surface_plan(
             canonical,
             estimate_prefill_tokens(plan_messages, tools=plan_tools),
@@ -2608,11 +3285,90 @@ async def execute_messages(
             # Its reason is the process's own, known when it declines.
             admission_spill = _Spill(offload=OFFLOAD_LAST_RESORT)
             admission_terms = admission_context(asked.terms)
-        elif offload_reason is None:
-            # Never sent to the process: its route cannot serve the request as
-            # asked, or none could take it at all.
-            offload_reason = asked.offload
-            _log_offload(canonical, offload_reason, request_id)
+        else:
+            if offload_reason is None:
+                # Never sent to the process: its route cannot serve the request as
+                # asked, or none could take it at all.
+                offload_reason = asked.offload
+                _log_offload(canonical, offload_reason, request_id)
+            cloud_rw = nimbus.cloud_routewise_router
+            if isinstance(cloud_rw, RouteWiseRouter) and asked.cloud:
+                cloud_candidates = [
+                    entry[0]
+                    for entry in _route.adapters
+                    if endpoint_id_for_adapter(entry[0]) in asked.cloud
+                ]
+                if cloud_candidates and all(
+                    cand.native_format == "openai" for cand in cloud_candidates
+                ):
+                    try:
+                        for cand in cloud_candidates:
+                            require_source_pricing(cand.config)
+                    except HTTPException as exc:
+                        return _messages_error(
+                            exc.status_code, safe_detail_text(exc.detail, exc.status_code)
+                        )
+                    routewise_dispatcher = _RouteWiseMessagesDispatcher(
+                        router=cloud_rw,
+                        canonical=canonical,
+                        representative_adapter=chosen,
+                        modalities=modalities,
+                        endpoint_scope=asked.cloud,
+                        session_id=(
+                            declared_session.session_id if declared_session is not None else None
+                        ),
+                    )
+    elif (
+        constraints.adapter_requirement is None
+        and not constraints.batch_routes_only
+        and services.dispatch is None
+    ):
+        top_rw = _routewise_router(services, canonical)
+        if top_rw is not None:
+            route_candidates = [entry[0] for entry in _route.adapters]
+            if route_candidates and all(
+                cand.native_format == "openai" for cand in route_candidates
+            ):
+                modalities = message_modalities(body)
+                if modalities:
+                    supported_modalities: set[str] = set()
+                    for cand in route_candidates:
+                        supported_modalities.update(cand.config.input_modalities or ["text"])
+                    unsupported = sorted(modalities - supported_modalities)
+                    if unsupported:
+                        return _unroutable(
+                            400,
+                            f"Model '{model_id}' does not support {unsupported[0]} input",
+                            "unsupported_modality",
+                        )
+                eligible_for_rw = [
+                    entry[0]
+                    for entry in router_exec.eligible_adapters(canonical)
+                    if adapter_supports_modalities(entry[0], modalities)
+                ]
+                if modalities and not eligible_for_rw:
+                    return _unroutable(
+                        503,
+                        f"No provider is currently available for model '{model_id}'",
+                        "no_provider_available",
+                    )
+                try:
+                    for cand in eligible_for_rw or route_candidates:
+                        require_source_pricing(cand.config)
+                except HTTPException as exc:
+                    return _messages_error(
+                        exc.status_code, safe_detail_text(exc.detail, exc.status_code)
+                    )
+                routewise_dispatcher = _RouteWiseMessagesDispatcher(
+                    router=top_rw,
+                    canonical=canonical,
+                    representative_adapter=adapter,
+                    modalities=modalities,
+                    endpoint_scope=None,
+                    session_id=(
+                        declared_session.session_id if declared_session is not None else None
+                    ),
+                )
 
     async def _serve_on_cloud(spill: _Spill) -> MessagesOutcome:
         """Serve the request once more, as the client sent it, on the model's cloud routes.
@@ -2665,31 +3421,62 @@ async def execute_messages(
     # Claude Code traffic -- could therefore fail every request without ever
     # opening its breaker. Resolved after the reroute, so the outcome lands on
     # the endpoint that actually served the request.
-    health_registry = router_exec.endpoint_health_registry
+    # An experiment's shadow claims and reports on records of its own, never
+    # on the health of the user's endpoints (MessagesDispatch).
+    health_registry = (
+        services.dispatch.health
+        if services.dispatch is not None
+        else router_exec.endpoint_health_registry
+    )
+    owns_endpoint_lifecycle = routewise_dispatcher is None
+    dispatch_target: Any = routewise_dispatcher if routewise_dispatcher is not None else adapter
     dispatch_endpoint_id = endpoint_id_for_adapter(adapter)
-    # Register before dispatch so the endpoint appears in the health snapshot
-    # even while its first request is still in flight (mirrors FixedRouter).
-    health_registry.ensure(dispatch_endpoint_id)
-    # Claimed here, and not back in ``_pick_dispatch_adapter``: this is the first
-    # point at which the endpoint being called is settled. The reroute above can
-    # resolve a *different* model and throw the first adapter away, so a claim
-    # taken at resolution would be a probe spent on an endpoint nothing is ever
-    # sent to -- exactly the claim-without-dispatch that starves the recovery it
-    # is supposed to orchestrate. Released in the ``finally`` that brackets the
-    # dispatch below, on both the streaming and non-streaming paths.
-    # A route with a reasoning_effort_map refuses a level it does not declare.
-    # The adapter would too, but a stream is committed by then and could only
-    # say so in-band; here, before the endpoint is claimed, it is a plain 400
-    # on both paths, and nothing is sent.
-    if adapter.native_format == "openai" and (refused := _undeclared_mapped_effort(body, adapter)):
-        return _messages_error(400, refused.message)
-    dispatch_claim = health_registry.begin_dispatch(dispatch_endpoint_id)
-    if dispatch_claim is None:
-        # Another request is already probing this endpoint. ``eligible_adapters``
-        # filtered on the same rule a moment ago, so this is the lost race, not
-        # the common case -- and it gets the same 503 the empty-eligible path
-        # above gives, which this surface renders as overloaded_error.
-        return _messages_error(503, f"No provider is currently available for model '{model_id}'")
+    dispatch_claim: Any = None
+    if owns_endpoint_lifecycle:
+        # Register before dispatch so the endpoint appears in the health snapshot
+        # even while its first request is still in flight (mirrors FixedRouter).
+        health_registry.ensure(dispatch_endpoint_id)
+        if adapter.native_format == "openai" and (
+            refused := _undeclared_mapped_effort(body, adapter)
+        ):
+            return _messages_error(400, refused.message)
+        # The native passthrough forwards this body and the beta header as sent,
+        # and refuses work it cannot bill (serving.adapters.anthropic). Asked
+        # here too, before the claim, so that a streamed request is answered
+        # with a 400 rather than inside a stream that already said 200.
+        if adapter.native_format == "anthropic" and (
+            unbillable := unbilled_work_refusal(body, forwarded_headers)
+        ):
+            logger.warning(f"[{request_id}] Refused before dispatch: {unbillable}")
+            if carry is None:
+                _log_rejection(  # its row is written after the 4xx is sent
+                    ctx,
+                    services,
+                    status_code=400,
+                    error_code="invalid_request",
+                    reason=unbillable,
+                    user=user_ctx,
+                    model_id=model_id,
+                    prompt=body.get("messages") or "",
+                )
+            return _messages_error(400, unbillable)
+        dispatch_claim = health_registry.begin_dispatch(dispatch_endpoint_id)
+        if dispatch_claim is None:
+            return _messages_error(
+                503, f"No provider is currently available for model '{model_id}'"
+            )
+    else:
+        scoped_eligible = [
+            entry[0]
+            for entry in router_exec.eligible_adapters(
+                canonical, endpoint_scope=routewise_dispatcher.endpoint_scope
+            )
+            if adapter_supports_modalities(entry[0], routewise_dispatcher.modalities)
+        ]
+        if scoped_eligible:
+            refusals = [_undeclared_mapped_effort(body, cand) for cand in scoped_eligible]
+            if all(refusal is not None for refusal in refusals) and refusals[0] is not None:
+                return _messages_error(400, refusals[0].message)
     if carry is not None:
         # From here this pass logs its own outcome (_SpillCarry).
         carry.dispatched = True
@@ -2743,7 +3530,7 @@ async def execute_messages(
     # order. Published durably rather than around the dispatch: there is no
     # fallback here to re-publish for, and the streaming path hands the upstream
     # to a background reader task, which copies the context at creation.
-    prefill_messages, prefill_tools = _prefill_inputs(body)
+    prefill_messages, prefill_tools = prefill_inputs(body)
     prefill_tokens = estimate_prefill_tokens(prefill_messages, tools=prefill_tools)
     prefill_fingerprint = conversation_fingerprint(prefill_messages, tools=prefill_tools)
     # The priority, and the anchor whose only reader is a later turn's priority,
@@ -2751,39 +3538,27 @@ async def execute_messages(
     # else they are a pass over the whole prompt for nothing (as in FixedRouter).
     schedules_by_priority = bool(getattr(adapter.config, "priority_scheduling", False))
     prefill_anchor = prompt_anchor(prefill_messages) if schedules_by_priority else None
-    prefill_load = router_exec.prefill_load
+    # A shadow's prefill is charged apart from the router's (MessagesDispatch).
+    prefill_load = (
+        services.dispatch.prefill if services.dispatch is not None else router_exec.prefill_load
+    )
     prefill_affinity = affinity_key
 
     def _record_dispatch_failure(endpoint_id: str, **kwargs: Any) -> None:
-        """Record an endpoint failure and drop its warm-prefix hints when it may have lost them.
-
-        The mirror of ``FixedRouter._on_failure``: an endpoint failing with a 5xx
-        or with no answer at all may have lost its radix cache (restart, OOM, a
-        container replaced under the same id), so hints describing that cache
-        stop being evidence. This surface records its own outcomes rather than
-        going through the router, so without this the chat path would forget a
-        restarted backend's hints while Claude Code traffic kept discounting
-        against them -- and a cold continuation stamped interactive is one that
-        preempts. A 4xx, or a failure that never reached the endpoint, leaves
-        them, as it does there.
-        """
+        """Record an endpoint failure and drop its warm-prefix hints when it may have lost them."""
+        if not owns_endpoint_lifecycle:
+            return
         if failure_may_lose_prefix_cache(kwargs.get("exc")):
             prefill_load.forget_endpoint(endpoint_id)
         health_registry.record_failure(endpoint_id, **kwargs)
 
     def _begin_prefill():
-        """Publish this request's priority and charge its prefill to the endpoint.
-
-        Called where the dispatch actually begins, never merely where it is
-        prepared. A lease taken in the handler body would leak on the streaming
-        path: a client that disconnects after the handler returns but before
-        Starlette starts iterating the response generator leaves a generator
-        that never runs, so its ``finally`` never returns the lease and the
-        endpoint stays charged -- and possibly holding an elephant slot --
-        until the process restarts. Selection would then steer traffic away
-        from a replica that is idle, which is worse than not accounting at all.
-        """
-        if schedules_by_priority:
+        """Publish this request's priority and charge its prefill to the endpoint."""
+        if not owns_endpoint_lifecycle:
+            return None
+        # An experiment's shadow keeps the priority its experiment set
+        # (``serving.experiments.context``).
+        if schedules_by_priority and services.dispatch is None:
             req_ctx.update(
                 {
                     req_ctx.UPSTREAM_PRIORITY: priority_for_prefill(
@@ -2897,6 +3672,11 @@ async def execute_messages(
             stream_status_code: int = 200
             stream_error_message: str | None = None
             stream_error_operator: str | None = None
+            stream_exception: BaseException | None = None
+            stream_cancelled = False
+            # Whether the upstream's own output count reached the stream: the
+            # terminal message_delta's usage, which a cut-off stream lacks.
+            usage_reported = False
             # Whether this stream's success has already been reported to the
             # health registry. Recorded once, on the first content delta.
             health_success_recorded = False
@@ -2911,7 +3691,7 @@ async def execute_messages(
                 else None
             )
             try:
-                upstream = adapter.stream_messages(
+                upstream = dispatch_target.stream_messages(
                     body,
                     request_id=request_id,
                     usage_sink=request_usage,
@@ -2945,7 +3725,7 @@ async def execute_messages(
                     nothing either way; the return exists so the wire and the
                     accounting cannot disagree about what was delivered.
                     """
-                    nonlocal sse_buffer, response_acc, health_success_recorded
+                    nonlocal sse_buffer, response_acc, health_success_recorded, usage_reported
                     events, sse_buffer = _parse_sse_chunk(sse_buffer, raw)
                     well_formed = bool(events)
                     for event_type, data in events:
@@ -2959,17 +3739,25 @@ async def execute_messages(
                             well_formed = False
                             continue
                         response_acc = _apply_sse_payload(response_acc, event_type, payload)
+                        if (
+                            event_type == "message_delta"
+                            and isinstance(payload, dict)
+                            and isinstance(payload.get("usage"), dict)
+                            and "output_tokens" in payload["usage"]
+                        ):
+                            usage_reported = True
                         if not health_success_recorded and _is_content_delta(event_type, payload):
                             # Same success signal as
                             # FixedRouter.stream_chat_completion: the first
                             # delta that carries content, not the mere fact
                             # that the upstream accepted the connection.
                             health_success_recorded = True
-                            health_registry.record_success(dispatch_endpoint_id)
-                            # Prefill is done once content flows; the prompt
-                            # is resident, so the endpoint is decoding and
-                            # its prefix is safe to remember.
-                            prefill_load.release(prefill_lease, prefill_confirmed=True)
+                            if owns_endpoint_lifecycle:
+                                health_registry.record_success(dispatch_endpoint_id)
+                                # Prefill is done once content flows; the prompt
+                                # is resident, so the endpoint is decoding and
+                                # its prefix is safe to remember.
+                                prefill_load.release(prefill_lease, prefill_confirmed=True)
                     return well_formed
 
                 # The adapter runs in the reader's copy of this context.
@@ -3090,7 +3878,8 @@ async def execute_messages(
                                 head = ttft_buffer[: nl + 1]
                                 ttft_buffer = ttft_buffer[nl + 1 :]
                                 if b"event: content_block_delta" in head:
-                                    ttft_ms = int((time.time() - start) * 1000)
+                                    attempt_start = request_usage.get(ATTEMPT_START_SINK_KEY, start)
+                                    ttft_ms = int(max(0.0, time.time() - attempt_start) * 1000)
                                     ttft_buffer = b""
                             elif len(ttft_buffer) > 16384:
                                 ttft_buffer = b""
@@ -3107,6 +3896,7 @@ async def execute_messages(
                         await reader_task
             except aiohttp.ClientResponseError as exc:
                 stream_failed = True
+                stream_exception = exc
                 # On a 200 SSE stream the error event's `error.type` is the only
                 # signal the client gets to classify the failure, so map the
                 # upstream status to the right Anthropic type (429 ->
@@ -3140,6 +3930,7 @@ async def execute_messages(
                 yield f"event: error\ndata: {json.dumps(err)}\n\n".encode()
             except KeyPoolExhausted as exc:
                 stream_failed = True
+                stream_exception = exc
                 stream_status_code = 429
                 stream_error_message = scrub_error_for_user(None, request_id, 429)
                 stream_error_operator = operator_safe_error(exc)
@@ -3162,23 +3953,9 @@ async def execute_messages(
                 }
                 yield f"event: error\ndata: {json.dumps(err)}\n\n".encode()
             except UpstreamSaturated as exc:
-                # This gateway is already holding as many concurrent requests
-                # against the provider account as its adaptive limit allows, and
-                # none came free while this one waited. Same client answer as the
-                # exhausted-pool case above and for the same reason: the fix is to
-                # back off, not to retry immediately, and this surface pins one
-                # adapter up front so there is no fallback chain to try instead.
-                # Retry-after is short because a slot can free at any moment.
-                #
-                # ``_record_dispatch_failure`` is still called for the log trail;
-                # ``endpoint_health`` filters this exception out of the breaker
-                # itself, since the endpoint was never asked.
-                #
-                # A decline by an engine's admission process that no second pass
-                # takes to the cloud is not a rate limit: nothing can serve the
-                # request, which this surface answers as overloaded.
                 declined = isinstance(exc, EngineDeclined)
                 stream_failed = True
+                stream_exception = exc
                 stream_status_code = 503 if declined else 429
                 stream_error_message = scrub_error_for_user(None, request_id, stream_status_code)
                 stream_error_operator = operator_safe_error(exc)
@@ -3200,12 +3977,30 @@ async def execute_messages(
                     },
                 }
                 yield f"event: error\ndata: {json.dumps(err)}\n\n".encode()
+            except (AllCircuitsOpenError, TargetUnavailableError) as exc:
+                stream_failed = True
+                stream_exception = exc
+                stream_status_code = 503
+                stream_error_message = scrub_error_for_user(None, request_id, 503)
+                stream_error_operator = operator_safe_error(exc)
+                logger.warning(
+                    f"[{request_id}] Streaming dispatch unavailable: {stream_error_operator}"
+                )
+                err = {
+                    "type": "error",
+                    "error": {
+                        "type": "overloaded_error",
+                        "message": stream_error_message,
+                    },
+                }
+                yield f"event: error\ndata: {json.dumps(err)}\n\n".encode()
             except Exception as exc:
                 # Deliberately not BaseException: a client disconnect arrives as
                 # CancelledError and must pass straight through. The client gave
                 # up, the upstream did not fail, and counting it would let a
                 # flaky network open the circuit for every other caller.
                 stream_failed = True
+                stream_exception = exc
                 stream_status_code = 502
                 stream_error_message = scrub_error_for_user(exc, request_id, 502)
                 stream_error_operator = operator_safe_error(exc)
@@ -3225,6 +4020,7 @@ async def execute_messages(
                 }
                 yield f"event: error\ndata: {json.dumps(err)}\n\n".encode()
             except (asyncio.CancelledError, GeneratorExit):
+                stream_cancelled = True
                 # The client went away (its task is cancelled, or this
                 # generator closed), or the gateway's own deadline cancelled
                 # the response. Neither is the upstream's failure, so the stream
@@ -3237,77 +4033,142 @@ async def execute_messages(
                 stream_status_code = 504 if timed_out else 499
                 raise
             finally:
-                # Idempotent: a stream that reached first content already
-                # returned this above. Everything else -- an upstream error, a
-                # client disconnect mid-prefill -- unwinds here, and must not
-                # leave the endpoint charged for a prefill nobody is doing.
-                prefill_load.release(prefill_lease)
-                # Same unwind for the probe. This surface is Claude Code's, where
-                # cancelling a turn mid-stream is routine, and a cancelled stream
-                # records no success -- ``health_success_recorded`` is gated on
-                # first content -- so without this one ESC would cost a
-                # recovering endpoint its whole cooldown.
-                health_registry.end_dispatch(dispatch_claim)
+                if owns_endpoint_lifecycle:
+                    prefill_load.release(prefill_lease)
+                    health_registry.end_dispatch(dispatch_claim)
                 latency_ms = int((time.time() - start) * 1000)
-                # A request its admission process declined sent the engine
-                # nothing: the cloud attempt below writes its row.
-                if log_store and not spilled:
+                if not spilled:
                     final_acc = _finalize_response_acc(response_acc)
-                    # A client disconnect (CancelledError) skips the adapter's
-                    # end-of-stream usage_sink flush, so request_usage is still
-                    # all zero here. Recover the best-available counts rather
-                    # than logging a 0-token row. Failed streams keep their
-                    # zeros: don't attribute usage/cost to an errored request.
+                    raw_routing = request_usage.get(ROUTING_SINK_KEY)
+                    (
+                        served_provider,
+                        served_pricing,
+                        routed_metadata,
+                        upstream_cost_usd,
+                        routing_info,
+                    ) = _resolve_messages_log_routing(
+                        base_metadata=metadata,
+                        raw_routing=raw_routing,
+                        fallback_adapter=adapter,
+                        router_exec=router_exec,
+                        canonical=canonical,
+                        request_id=request_id,
+                        routewise_dispatched=routewise_dispatcher is not None,
+                    )
+                    # A stream cut off before the upstream reported its usage
+                    # bills the counts an adapter read so far, at least the
+                    # output it relayed, or else an estimate, which counts the
+                    # text a processor withheld; after reasoning the stream did
+                    # not show, at least what the upstream can have generated
+                    # (_hidden_reasoning_floor).
+                    output_floor = NO_FLOOR
+                    reported_usage = None
+                    if stream_cancelled and not stream_failed and upstream_dispatch.sent:
+                        reported_usage = upstream_dispatch.reported_usage
+                    if (
+                        stream_cancelled
+                        and upstream_dispatch.sent
+                        and not (stream_failed or usage_reported or reported_usage)
+                    ):
+                        try:
+                            output_floor = _hidden_reasoning_floor(final_acc, upstream_dispatch)
+                        except Exception:
+                            # Billed without the floor rather than not at all.
+                            logger.warning(
+                                f"[{request_id}] hidden-reasoning floor failed, billed without it",
+                                exc_info=True,
+                            )
                     try:
                         if stream_failed or not upstream_dispatch.sent:
-                            # Failed, or cut off before the request left the
-                            # gateway (waiting for a remote image or an outbound
-                            # slot), when no upstream had been asked for anything.
                             resolved_usage, usage_estimated = request_usage, False
                         else:
-                            resolved_usage, usage_estimated = _resolve_stream_usage(
-                                request_usage, final_acc, request_payload_for_log
+                            withheld_text = upstream_dispatch.withheld_output
+                            billed_usage, relayed_estimate_billed = _with_reported_usage(
+                                request_usage,
+                                reported_usage,
+                                final_acc,
+                                withheld_text=withheld_text,
                             )
+                            resolved_usage, usage_estimated = _resolve_stream_usage(
+                                billed_usage,
+                                final_acc,
+                                request_payload_for_log,
+                                output_floor=output_floor.tokens,
+                                withheld_text=withheld_text,
+                            )
+                            usage_estimated = usage_estimated or relayed_estimate_billed
                     except Exception:
-                        # Usage recovery must never cost us the log row itself.
                         logger.debug(
                             f"[{request_id}] stream usage resolution failed", exc_info=True
                         )
                         resolved_usage, usage_estimated = request_usage, False
-                    log_metadata = (
-                        {**metadata, "usage_estimated": True} if usage_estimated else metadata
+                    is_empty_completion = (
+                        not stream_failed and not _accumulated_output_text(final_acc).strip()
                     )
-                    # A well-formed 200 stream can still end with no deliverable
-                    # content (empty text/thinking, no tool_use) -- no exception,
-                    # but nothing for the user either. Seen on zai/minimax at
-                    # meaningful volume; flag it so these rows are distinguishable
-                    # from a normal completion instead of blending in silently.
-                    if not stream_failed and not _accumulated_output_text(final_acc).strip():
-                        log_metadata = {**log_metadata, "empty_completion": True}
-                    _schedule_log_store_task(
-                        log_store,
-                        request_id=request_id,
-                        model_id=canonical,
-                        provider=adapter.config.provider,
-                        usage=resolved_usage,
-                        latency_ms=latency_ms,
-                        status_code=stream_status_code,
-                        pricing=effective_pricing(adapter.config) or {},
-                        metadata=log_metadata,
-                        params=params_for_log,
-                        prompt=messages_for_log,
-                        response=final_acc,
-                        request_payload=request_payload_for_log,
-                        ttft_ms=ttft_ms,
-                        error=stream_error_message if stream_failed else None,
-                        operator_error=stream_error_operator if stream_failed else None,
-                        op_store=op_store,
-                        user_id=user_ctx.get("user_id"),
-                        completions_logger=completions_logger,
-                        # Billed unless the upstream failed it, whatever status
-                        # a stream the client cut short is logged with.
-                        charge=not stream_failed,
-                    )
+                    if log_store:
+                        log_metadata = (
+                            {**routed_metadata, "usage_estimated": True}
+                            if usage_estimated
+                            else routed_metadata
+                        )
+                        if (
+                            usage_estimated
+                            and output_floor.tokens
+                            and resolved_usage.get("output_tokens") == output_floor.tokens
+                        ):
+                            # The floor is what the output was billed at.
+                            log_metadata = {
+                                **log_metadata,
+                                "usage_output_floor": output_floor.tokens,
+                                "usage_output_floor_bound": output_floor.bound,
+                            }
+                        if is_empty_completion:
+                            log_metadata = {**log_metadata, "empty_completion": True}
+                        _schedule_log_store_task(
+                            log_store,
+                            request_id=request_id,
+                            model_id=canonical,
+                            provider=served_provider,
+                            usage=resolved_usage,
+                            latency_ms=latency_ms,
+                            status_code=stream_status_code,
+                            pricing=served_pricing,
+                            metadata=log_metadata,
+                            params=params_for_log,
+                            prompt=messages_for_log,
+                            response=final_acc,
+                            request_payload=request_payload_for_log,
+                            ttft_ms=ttft_ms,
+                            upstream_cost_usd=None if stream_failed else upstream_cost_usd,
+                            error=stream_error_message if stream_failed else None,
+                            operator_error=stream_error_operator if stream_failed else None,
+                            op_store=op_store,
+                            user_id=user_ctx.get("user_id"),
+                            completions_logger=completions_logger,
+                            charge=not stream_failed,
+                        )
+                    if (
+                        routewise_dispatcher is not None
+                        and not stream_cancelled
+                        and not is_synthetic_probe
+                        and ctx.shadow is None
+                        and not isinstance(
+                            stream_exception, (AllCircuitsOpenError, TargetUnavailableError)
+                        )
+                    ):
+                        _record_messages_routewise_observation(
+                            completions_logger=completions_logger,
+                            routewise_router=routewise_dispatcher.router,
+                            canonical=canonical,
+                            routing=routing_info if routing_info is not None else raw_routing,
+                            request_id=request_id,
+                            ttft_ms=ttft_ms,
+                            total_latency_ms=(time.time() - start) * 1000,
+                            usage_source=None if stream_failed else resolved_usage,
+                            success=not stream_failed and not is_empty_completion,
+                            response_body=None if stream_failed else final_acc,
+                            exc=stream_exception if stream_failed else None,
+                        )
             if spilled and admission_spill is not None:
                 # Nothing but keepalives has reached the client: the cloud's
                 # answer is this stream's.
@@ -3325,7 +4186,11 @@ async def execute_messages(
             _gen(),
             headers=sse_headers,
             started=lambda: gen_started,
-            release_unstarted=lambda: health_registry.end_dispatch(dispatch_claim),
+            release_unstarted=(
+                (lambda: health_registry.end_dispatch(dispatch_claim))
+                if owns_endpoint_lifecycle
+                else (lambda: None)
+            ),
         )
 
     prefill_lease = _begin_prefill()
@@ -3334,10 +4199,71 @@ async def execute_messages(
     request_usage: dict[str, Any] = {}
     # Marked when the request leaves the gateway, for billing a cancellation.
     dispatch = dispatch_watch.DispatchRecord()
+
+    def _log_and_observe_ns_failure(
+        exc: BaseException,
+        *,
+        status_code: int,
+        error_message: str,
+        operator_error: str,
+        observe: bool = True,
+    ) -> None:
+        raw_routing = request_usage.get(ROUTING_SINK_KEY) or getattr(exc, "_routing", None)
+        (
+            err_provider,
+            err_pricing,
+            err_metadata,
+            _unused_cost,
+            err_routing_info,
+        ) = _resolve_messages_log_routing(
+            base_metadata=metadata,
+            raw_routing=raw_routing,
+            fallback_adapter=adapter,
+            router_exec=router_exec,
+            canonical=canonical,
+            request_id=request_id,
+            routewise_dispatched=routewise_dispatcher is not None,
+        )
+        if (
+            observe
+            and routewise_dispatcher is not None
+            and not is_synthetic_probe
+            and ctx.shadow is None
+        ):
+            _record_messages_routewise_observation(
+                completions_logger=completions_logger,
+                routewise_router=routewise_dispatcher.router,
+                canonical=canonical,
+                routing=err_routing_info if err_routing_info is not None else raw_routing,
+                request_id=request_id,
+                ttft_ms=None,
+                total_latency_ms=(time.time() - start) * 1000,
+                usage_source=None,
+                success=False,
+                exc=exc,
+            )
+        _log_failure(
+            log_store,
+            request_id=request_id,
+            canonical=canonical,
+            adapter=adapter,
+            metadata=err_metadata,
+            params_for_log=params_for_log,
+            messages_for_log=messages_for_log,
+            request_payload_for_log=request_payload_for_log,
+            start=start,
+            status_code=status_code,
+            error_message=error_message,
+            operator_error=operator_error,
+            completions_logger=completions_logger,
+            provider=err_provider,
+            pricing=err_pricing,
+        )
+
     try:
         with req_ctx.push(**{req_ctx.UPSTREAM_DISPATCH_RECORD: dispatch, **admission_terms}):
             resp = await _unless_spilled(
-                adapter.messages(
+                dispatch_target.messages(
                     body,
                     request_id=request_id,
                     usage_sink=request_usage,
@@ -3345,49 +4271,25 @@ async def execute_messages(
                 ),
                 admission_spill,
             )
-        if resp is not _SPILLED:
+        if resp is not _SPILLED and owns_endpoint_lifecycle:
             prefill_load.release(prefill_lease, prefill_confirmed=True)
     except HTTPException as exc:
-        # Not str(exc.detail): unlike the router's own HTTPExceptions (static
-        # contract text), one raised from inside adapter.messages() is an
-        # upstream failure being re-shaped, and its detail is whatever the
-        # provider said -- body, host, or key included. scrub_error_for_user
-        # keeps our own UserFacingError messages, surfaces an upstream message
-        # only with provider identity and secrets stripped, and otherwise falls
-        # back to the generic message for the status. The status itself is
-        # passed straight through, so a 429 from here is still a 429.
         error_message = scrub_error_for_user(exc, request_id, exc.status_code)
-        # ``exc=`` throughout: HTTPException/ClientResponseError carry a status,
-        # and the registry drops 4xx client errors on that basis so one caller's
-        # malformed request cannot open the circuit for everyone. The
-        # status-less key-pool refusals below are breaker-exempt; timeouts are not.
         _record_dispatch_failure(
             dispatch_endpoint_id,
             reason="messages_exception",
             detail=operator_safe_error(exc),
             exc=exc,
         )
-        _log_failure(
-            log_store,
-            request_id=request_id,
-            canonical=canonical,
-            adapter=adapter,
-            metadata=metadata,
-            params_for_log=params_for_log,
-            messages_for_log=messages_for_log,
-            request_payload_for_log=request_payload_for_log,
-            start=start,
+        _log_and_observe_ns_failure(
+            exc,
             status_code=exc.status_code,
             error_message=error_message,
             operator_error=operator_safe_error(exc),
-            completions_logger=completions_logger,
         )
         return _messages_error(exc.status_code, error_message, queued=model_queued_cause(exc))
     except aiohttp.ClientResponseError as exc:
         client_status, err_type = _map_upstream_status(exc.status)
-        # For a remapped upstream auth/permission failure, suppress the
-        # provider's message (it would wrongly implicate the user's key) and
-        # use a generic gateway message; otherwise surface the scrubbed body.
         scrub_exc = exc if client_status == exc.status else None
         error_message = scrub_error_for_user(scrub_exc, request_id, client_status)
         logger.exception(f"[{request_id}] Adapter messages() failed")
@@ -3397,22 +4299,11 @@ async def execute_messages(
             detail=operator_safe_error(exc),
             exc=exc,
         )
-        _log_failure(
-            log_store,
-            request_id=request_id,
-            canonical=canonical,
-            adapter=adapter,
-            metadata=metadata,
-            params_for_log=params_for_log,
-            messages_for_log=messages_for_log,
-            request_payload_for_log=request_payload_for_log,
-            start=start,
-            # Log the client-facing status so the row matches what the client
-            # saw; the true upstream status survives in operator_error.
+        _log_and_observe_ns_failure(
+            exc,
             status_code=client_status,
             error_message=error_message,
             operator_error=operator_safe_error(exc),
-            completions_logger=completions_logger,
         )
         return _messages_error(
             client_status,
@@ -3422,10 +4313,6 @@ async def execute_messages(
             upstream_status=exc.status,
         )
     except KeyPoolExhausted as exc:
-        # Every upstream key is in cooldown (typically after provider 429/401
-        # muted them). This is a rate-limit condition, not an internal error:
-        # return 429 rate_limit_error so Claude Code applies backoff instead of
-        # hammering with immediate retries for the whole mute window.
         error_message = scrub_error_for_user(None, request_id, 429)
         logger.warning(f"[{request_id}] Adapter messages() failed: key pool exhausted")
         _record_dispatch_failure(
@@ -3434,35 +4321,16 @@ async def execute_messages(
             detail=operator_safe_error(exc),
             exc=exc,
         )
-        _log_failure(
-            log_store,
-            request_id=request_id,
-            canonical=canonical,
-            adapter=adapter,
-            metadata=metadata,
-            params_for_log=params_for_log,
-            messages_for_log=messages_for_log,
-            request_payload_for_log=request_payload_for_log,
-            start=start,
+        _log_and_observe_ns_failure(
+            exc,
             status_code=429,
             error_message=error_message,
             operator_error=operator_safe_error(exc),
-            completions_logger=completions_logger,
         )
         return _messages_error(
             429, error_message, headers={"retry-after": str(int(KeyPool.MUTE_SECONDS))}
         )
     except UpstreamSaturated as exc:
-        # The adaptive outbound limit for this provider account is already full
-        # and no slot came free while this request waited. Answered like the
-        # exhausted pool above -- a rate-limit condition the client should back
-        # off on, not an internal fault -- because this surface pins one adapter
-        # up front and has no fallback chain to try instead. The retry-after is
-        # one second, not a mute window: a slot frees the moment any in-flight
-        # generation finishes.
-        #
-        # A decline by an engine's admission process that no second pass takes
-        # to the cloud is not a rate limit: nothing can serve the request.
         saturated_status = 503 if isinstance(exc, EngineDeclined) else 429
         error_message = scrub_error_for_user(None, request_id, saturated_status)
         logger.warning(f"[{request_id}] Adapter messages() failed: upstream concurrency saturated")
@@ -3472,26 +4340,27 @@ async def execute_messages(
             detail=operator_safe_error(exc),
             exc=exc,
         )
-        _log_failure(
-            log_store,
-            request_id=request_id,
-            canonical=canonical,
-            adapter=adapter,
-            metadata=metadata,
-            params_for_log=params_for_log,
-            messages_for_log=messages_for_log,
-            request_payload_for_log=request_payload_for_log,
-            start=start,
+        _log_and_observe_ns_failure(
+            exc,
             status_code=saturated_status,
             error_message=error_message,
             operator_error=operator_safe_error(exc),
-            completions_logger=completions_logger,
         )
         return _messages_error(saturated_status, error_message, headers={"retry-after": "1"})
+    except (AllCircuitsOpenError, TargetUnavailableError) as exc:
+        error_message = scrub_error_for_user(None, request_id, 503)
+        logger.warning(
+            f"[{request_id}] RouteWise messages() unavailable: {operator_safe_error(exc)}"
+        )
+        _log_and_observe_ns_failure(
+            exc,
+            status_code=503,
+            error_message=error_message,
+            operator_error=operator_safe_error(exc),
+            observe=False,
+        )
+        return _messages_error(503, error_message, error_type="overloaded_error")
     except TimeoutError as exc:
-        # Upstream exceeded the (generous) completion timeout. Surface a 504
-        # gateway-timeout rather than a generic 502 "Internal server error" so
-        # the client can tell a slow upstream from a real server fault.
         error_message = scrub_error_for_user(None, request_id, 504)
         logger.warning(f"[{request_id}] Adapter messages() timed out")
         _record_dispatch_failure(
@@ -3500,25 +4369,14 @@ async def execute_messages(
             detail=operator_safe_error(exc),
             exc=exc,
         )
-        _log_failure(
-            log_store,
-            request_id=request_id,
-            canonical=canonical,
-            adapter=adapter,
-            metadata=metadata,
-            params_for_log=params_for_log,
-            messages_for_log=messages_for_log,
-            request_payload_for_log=request_payload_for_log,
-            start=start,
+        _log_and_observe_ns_failure(
+            exc,
             status_code=504,
             error_message=error_message,
             operator_error=operator_safe_error(exc),
-            completions_logger=completions_logger,
         )
         return _messages_error(504, error_message)
     except Exception as exc:
-        # Not BaseException: a client disconnect cancels this coroutine, and
-        # CancelledError must propagate uncounted -- the upstream did not fail.
         error_message = scrub_error_for_user(exc, request_id, 502)
         logger.exception(f"[{request_id}] Adapter messages() failed")
         _record_dispatch_failure(
@@ -3527,32 +4385,34 @@ async def execute_messages(
             detail=operator_safe_error(exc),
             exc=exc,
         )
-        _log_failure(
-            log_store,
-            request_id=request_id,
-            canonical=canonical,
-            adapter=adapter,
-            metadata=metadata,
-            params_for_log=params_for_log,
-            messages_for_log=messages_for_log,
-            request_payload_for_log=request_payload_for_log,
-            start=start,
+        _log_and_observe_ns_failure(
+            exc,
             status_code=502,
             error_message=error_message,
             operator_error=operator_safe_error(exc),
-            completions_logger=completions_logger,
         )
         return _messages_error(502, error_message)
     except asyncio.CancelledError:
-        # The gateway's deadline or the client gone: not the upstream's failure,
-        # so nothing is recorded against the endpoint. The upstream goes on with
-        # the request, so it is billed and logged, without awaiting anything; a
-        # batch attempt cut off at its deadline is settled by the batch worker.
         if ctx.batch is None:
             timed_out = False
             if ctx.timeout_probe is not None:
                 with contextlib.suppress(Exception):
                     timed_out = bool(ctx.timeout_probe())
+            (
+                cancel_provider,
+                cancel_pricing,
+                cancel_metadata,
+                _unused_cost,
+                _unused_routing,
+            ) = _resolve_messages_log_routing(
+                base_metadata=metadata,
+                raw_routing=request_usage.get(ROUTING_SINK_KEY),
+                fallback_adapter=adapter,
+                router_exec=router_exec,
+                canonical=canonical,
+                request_id=request_id,
+                routewise_dispatched=routewise_dispatcher is not None,
+            )
             _finalize_cancelled_message(
                 sent=dispatch.sent,
                 timed_out=timed_out,
@@ -3561,35 +4421,28 @@ async def execute_messages(
                 request_id=request_id,
                 request_payload=request_payload_for_log,
                 messages_for_log=messages_for_log,
-                metadata=metadata,
+                metadata=cancel_metadata,
                 params_for_log=params_for_log,
                 start=start,
                 log_store=log_store,
                 op_store=op_store,
                 user_id=user_ctx.get("user_id"),
                 completions_logger=completions_logger,
+                provider_override=cancel_provider,
+                pricing_override=cancel_pricing,
             )
         raise
 
     finally:
-        # Every except arm above returns its own error response, so this is the
-        # only place that covers them all. Idempotent, so the confirmed release
-        # on the success path stands.
-        prefill_load.release(prefill_lease)
-        # The probe slot has the same lifetime as the lease and the same failure
-        # mode if it is not returned: the endpoint stays out of every candidate
-        # list until the claim's deadline. Bound to the dispatch, not to a
-        # recorded outcome -- a 4xx is exempted from the breaker and records
-        # nothing at all.
-        health_registry.end_dispatch(dispatch_claim)
+        if owns_endpoint_lifecycle:
+            prefill_load.release(prefill_lease)
+            health_registry.end_dispatch(dispatch_claim)
 
     if resp is _SPILLED and admission_spill is not None:
         # Declined by its admission process: the cloud serves it, and logs it.
         return await _serve_on_cloud(admission_spill)
-    # Every branch above returns, so reaching here means the adapter produced a
-    # response. Recorded before logging so a slow log store can't delay the
-    # recovery signal that closes an open circuit.
-    health_registry.record_success(dispatch_endpoint_id)
+    if owns_endpoint_lifecycle:
+        health_registry.record_success(dispatch_endpoint_id)
     if auto_selection is not None and isinstance(resp, dict) and "model" in resp:
         resp["model"] = auto_selection.requested
 
@@ -3608,7 +4461,22 @@ async def execute_messages(
     if isinstance(request_usage.get(OPENAI_USAGE_SINK_KEY), dict):
         usage_for_log[OPENAI_USAGE_SINK_KEY] = request_usage[OPENAI_USAGE_SINK_KEY]
     latency_ms = int((time.time() - start) * 1000)
-    provider = adapter.config.provider
+    raw_routing = request_usage.get(ROUTING_SINK_KEY)
+    (
+        provider,
+        served_pricing,
+        routed_metadata,
+        upstream_cost_usd,
+        routing_info,
+    ) = _resolve_messages_log_routing(
+        base_metadata=metadata,
+        raw_routing=raw_routing,
+        fallback_adapter=adapter,
+        router_exec=router_exec,
+        canonical=canonical,
+        request_id=request_id,
+        routewise_dispatched=routewise_dispatcher is not None,
+    )
     if log_store:
         _schedule_log_store_task(
             log_store,
@@ -3618,15 +4486,29 @@ async def execute_messages(
             usage=usage_for_log,
             latency_ms=latency_ms,
             status_code=200,
-            pricing=effective_pricing(adapter.config) or {},
-            metadata=metadata,
+            pricing=served_pricing,
+            metadata=routed_metadata,
             params=params_for_log,
             prompt=messages_for_log,
             response=resp if isinstance(resp, dict) else None,
             request_payload=request_payload_for_log,
+            upstream_cost_usd=upstream_cost_usd,
             op_store=op_store,
             user_id=user_ctx.get("user_id"),
             completions_logger=completions_logger,
+        )
+    if routewise_dispatcher is not None and not is_synthetic_probe and ctx.shadow is None:
+        _record_messages_routewise_observation(
+            completions_logger=completions_logger,
+            routewise_router=routewise_dispatcher.router,
+            canonical=canonical,
+            routing=routing_info if routing_info is not None else raw_routing,
+            request_id=request_id,
+            ttft_ms=None,
+            total_latency_ms=(time.time() - start) * 1000,
+            usage_source=usage_for_log,
+            success=True,
+            response_body=resp,
         )
     return MessagesResponse(resp)
 
@@ -3649,13 +4531,15 @@ async def anthropic_count_tokens(
     which left its context tracking blind). Returns ``{"input_tokens": N}``.
 
     Counting is not billed, so it is bounded instead: the body by the request
-    size limit, the caller by a per-user slot of its own
-    (:func:`enforce_count_tokens_concurrency`), and the work by running the
-    translation and the encode in the tokenizer pool, off the event loop,
+    size limit and its count of JSON values, the caller by a per-user slot of
+    its own (:func:`enforce_count_tokens_concurrency`), and the work by running
+    the translation and the encode in the tokenizer pool, off the event loop,
     tokenizing at most :data:`COUNT_TOKENS_MAX_CHARS` characters.
     """
     try:
-        body = await request.json()
+        body = await decode_json_body(request)
+    except HTTPException:
+        raise
     except Exception:
         return _anthropic_error(400, "Invalid JSON in request body")
     if not isinstance(body, dict):

@@ -58,6 +58,8 @@ export type SsoReauthPurpose =
   | 'set_password'
   | 'delete_account'
   | 'bind_email'
+  | 'bind_phone'
+  | 'unbind_phone'
   | 'link_sso'
   | 'unlink_sso'
   /** One guarded administrator change, in the Admin console. */
@@ -67,6 +69,8 @@ const SSO_REAUTH_PURPOSES: readonly string[] = [
   'set_password',
   'delete_account',
   'bind_email',
+  'bind_phone',
+  'unbind_phone',
   'link_sso',
   'unlink_sso',
   'admin_action',
@@ -138,9 +142,9 @@ export interface PendingSsoLink {
    * account a member, which signs in through single sign-on only and loses
    * its password. The gateway answers for the provider alone, because this is
    * read before the owner signs in; a platform administrator keeps its
-   * password. Absent from an older gateway.
+   * password.
    */
-  sso_only_after_link?: boolean;
+  sso_only_after_link: boolean;
 }
 
 /**
@@ -213,9 +217,9 @@ export interface SsoIdentities {
   /**
    * The connection of an organization that this account could link, when
    * linking would leave it with single sign-on only: its password is then
-   * removed. `null` for every other account, and absent from an older gateway.
+   * removed. `null` for every other account.
    */
-  sso_only_provider?: SsoProviderRef | null;
+  sso_only_provider: SsoProviderRef | null;
 }
 
 /** The identities that can sign in to the signed-in account, and what linking one would do. */
@@ -271,7 +275,7 @@ export async function unlinkSsoIdentity(
  * What a refused single sign-on request said. The gateway's sentence is the
  * one to show for these: it tells which rule refused -- another email, an
  * identity already in use, the only way to sign in -- where the console's own
- * text for the status would not (a 409 reads as "already registered").
+ * text for the status would not.
  */
 export function ssoRefusalMessage(error: unknown): string | null {
   if (!(error instanceof APIError) || !error.message) return null;

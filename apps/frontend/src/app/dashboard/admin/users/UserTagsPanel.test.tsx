@@ -123,7 +123,7 @@ it('lists the tags with their members, and a tag shows its members in the table'
 
 it('saves the limits an administrator sets on a tag', async () => {
   vi.mocked(listUserTags).mockResolvedValue({ tags: [unattended, lab], currency: 'USD' });
-  vi.mocked(listModelVisibility).mockResolvedValue({ models: [] });
+  vi.mocked(listModelVisibility).mockResolvedValue({ models: [], applications: [] });
   vi.mocked(updateUserTag).mockResolvedValue({ ...unattended, max_concurrent_requests: 2 });
   renderPanel();
 
@@ -165,7 +165,7 @@ it('warns about quotas saved in a currency the ledger cannot convert', async () 
 
 it('previews the accounts a changed rule matches before it is saved', async () => {
   vi.mocked(listUserTags).mockResolvedValue({ tags: [unattended], currency: 'USD' });
-  vi.mocked(listModelVisibility).mockResolvedValue({ models: [] });
+  vi.mocked(listModelVisibility).mockResolvedValue({ models: [], applications: [] });
   vi.mocked(previewUserTagRule).mockResolvedValue({
     window_hours: 6,
     min_active_hours: 5,

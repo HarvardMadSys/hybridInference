@@ -33,7 +33,7 @@ export function TermsContent(): JSX.Element {
               'terms.header.intro',
               // Each version carries the date its own wording last changed.
               research
-                ? 'Last updated: June 20, 2026. These terms are a practical operating policy for using {app_name} and are not legal advice.'
+                ? 'Last updated: December 7, 2026. These terms are a practical operating policy for using {app_name} and are not legal advice.'
                 : 'Last updated: December 2, 2026. These terms are a practical operating policy for using {app_name} and are not legal advice.',
             ),
             { app_name: branding.appName },

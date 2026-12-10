@@ -72,6 +72,7 @@ from typing import TYPE_CHECKING, Any
 
 from serving import quota
 from serving.accounting import get_accounting_policy
+from serving.experiments import isolation
 from serving.observability.tracked_tasks import tracked_task
 from serving.shared_spend.stats import LedgerStats, survey
 from serving.shared_spend.store import (
@@ -802,12 +803,16 @@ class SharedSpendLedger:
         running for the same account, key and project -- no admission was
         made, the request had already ended (a late cost), or it is
         attributed elsewhere -- is added to the counters by the next batch,
-        with no reservation to retire.
+        with no reservation to retire. Nothing is recorded under an
+        experiment's shadow, which charges no one
+        (:mod:`serving.experiments.isolation`).
         """
         from serving.spend_ledger import capped_cost, utc_day
 
         cost_amount = cost_usd  # historical caller name; already in native ledger currency
         if not user_id or not cost_amount > 0:
+            return None
+        if isolation.breach(isolation.SHARED_SPEND):
             return None
         cost_amount = capped_cost(user_id, cost_amount, api_key_id=api_key_id)
         context = req_ctx.get() or {}

@@ -42,13 +42,13 @@ def test_build_auth_test_env_defaults_applies_overrides():
         {
             "DB_ENABLED": "false",
             "BASE_URL": "http://test",
-            "SIGNUP_DEFAULT_DAILY_QUOTA_USD": "42.00",
+            "SIGNUP_ENABLED": "0",
         }
     )
 
     assert result["DB_ENABLED"] == "false"
     assert result["BASE_URL"] == "http://test"
-    assert result["SIGNUP_DEFAULT_DAILY_QUOTA_USD"] == "42.00"
+    assert result["SIGNUP_ENABLED"] == "0"
 
 
 @pytest.mark.asyncio

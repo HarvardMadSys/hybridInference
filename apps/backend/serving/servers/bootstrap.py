@@ -23,7 +23,7 @@ from routing.dependencies import RouterBuildDependencies
 from routing.endpoint_health import EndpointHealthRegistry
 from routing.manager import RoutingManager
 from routing.model_router_registry import ModelRouterRegistry
-from routing.routers import FixedRouter
+from routing.routers import FixedRouter, ManagedRouter
 from serving import spend_ledger
 from serving.auto_mode import AutoMode, auto_mode_from_document
 from serving.batch.model_limits import BatchModelLimits
@@ -32,6 +32,8 @@ from serving.config.app_config_store import AppConfigStore, connect as connect_a
 from serving.config.batch_routes import BatchRouteResolver
 from serving.config.disabled_providers import DisabledProviderResolver
 from serving.config.documents import check as check_document, get as get_document
+from serving.config.experiments import RETENTION_DAYS_KEY, ExperimentResolver
+from serving.config.lab_machines import LabMachineResolver
 from serving.config.model_concurrency import ModelConcurrencyResolver
 from serving.config.model_visibility import ModelVisibilityResolver
 from serving.config.offload_routes import AppliedOffloadPolicies, OffloadRouteResolver
@@ -48,6 +50,7 @@ from serving.servers.routewise_compat import (
     RouteWiseRouter,
     RouteWiseSettingsResolver,
     apply_routewise_settings_to_router,
+    routewise_router_for,
 )
 from serving.setup_state import init_setup_state
 from serving.storage.accounting_schema import (
@@ -57,9 +60,14 @@ from serving.storage.accounting_schema import (
 from serving.storage.batch_file_store import BatchFileStore
 from serving.storage.batch_store import BatchStore
 from serving.storage.batch_webhook_store import BatchWebhookStore
-from serving.storage.cache import CachedOperationalStore, InMemoryCache
+from serving.storage.cache import CachedOperationalStore
+from serving.storage.cache_backend import InMemoryCache
 from serving.storage.database import DatabaseLogger
 from serving.storage.erasure_fence import ErasureFenceUnavailable
+from serving.storage.experiment_store import (
+    ExperimentStore,
+    register_retention_job as register_experiment_retention_job,
+)
 from serving.storage.postgres_log import PostgresLogStore
 from serving.storage.postgres_operational import PostgresOperationalStore
 from serving.storage.responses_store import ResponseStore
@@ -78,8 +86,6 @@ from .routewise_rebuild import rebuild_cached_routewise_routers
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
-
-    from routing.routers import ManagedRouter
 
 logger = get_logger(__name__)
 
@@ -144,13 +150,14 @@ def _collect_routewise_routers(
     aliases_by_model = {info.model_id: list(info.aliases) for info in model_infos}
     managed_ids = {id(existing) for existing in managed_routers}
     for info in model_infos:
-        if model_router_registry.get_router_name(info.model_id) != "routewise":
+        strategy = model_router_registry.get_router_name(info.model_id)
+        if strategy not in ("routewise", "nimbus"):
             continue
-        routewise_router = model_router_registry.get_router(info.model_id)
-        if not isinstance(routewise_router, RouteWiseRouter):
+        owner = model_router_registry.get_router(info.model_id)
+        routewise_router = routewise_router_for(owner)
+        if routewise_router is None or not isinstance(owner, ManagedRouter):
             raise _RouteWiseRouterTypeError(
-                "routewise strategy returned "
-                f"{type(routewise_router).__name__} for model {info.model_id!r}"
+                f"{strategy} strategy returned {type(owner).__name__} for model {info.model_id!r}"
             )
         model_ids_by_router.setdefault(id(routewise_router), set()).update(
             [info.model_id, *info.aliases]
@@ -164,9 +171,9 @@ def _collect_routewise_routers(
                 overrides[donor_id] = info.model_id
         if all(id(existing) != id(routewise_router) for existing in routewise_routers):
             routewise_routers.append(routewise_router)
-        if id(routewise_router) not in managed_ids:
-            managed_routers.append(routewise_router)
-            managed_ids.add(id(routewise_router))
+        if id(owner) not in managed_ids:
+            managed_routers.append(owner)
+            managed_ids.add(id(owner))
     return routewise_routers, model_ids_by_router, donor_overrides_by_router
 
 
@@ -181,20 +188,21 @@ def _collect_routewise_runtime_routers(
     model_ids_by_router: dict[int, set[str]] = {}
     managed_ids = {id(existing) for existing in managed_routers}
     for model_id in sorted(model_ids):
-        routewise_router = model_router_registry.get_router(model_id)
-        if not isinstance(routewise_router, RouteWiseRouter):
+        owner = model_router_registry.get_router(model_id)
+        routewise_router = routewise_router_for(owner)
+        if routewise_router is None or not isinstance(owner, ManagedRouter):
             raise _RouteWiseRouterTypeError(
                 "restored routewise strategy returned "
-                f"{type(routewise_router).__name__} for model {model_id!r}"
+                f"{type(owner).__name__} for model {model_id!r}"
             )
         router_id = id(routewise_router)
         model_ids_by_router.setdefault(router_id, set()).add(model_id)
         if router_id not in routewise_router_ids:
             routewise_routers.append(routewise_router)
             routewise_router_ids.add(router_id)
-        if router_id not in managed_ids:
-            managed_routers.append(routewise_router)
-            managed_ids.add(router_id)
+        if id(owner) not in managed_ids:
+            managed_routers.append(owner)
+            managed_ids.add(id(owner))
     return routewise_routers, model_ids_by_router
 
 
@@ -365,14 +373,48 @@ async def _refresh_batch_route_snapshots(
             logger.warning("Batch route snapshot refresh failed", exc_info=True)
 
 
-async def _attach_batch_routes(router: Any, store: Any) -> BatchRouteResolver:
+async def _refresh_lab_machine_snapshots(
+    resolver: LabMachineResolver,
+    *,
+    interval_seconds: float = 10.0,
+) -> None:
+    """Periodically reload the lab machine switches so workers converge after admin edits."""
+    while True:
+        await asyncio.sleep(interval_seconds)
+        try:
+            await resolver.load_all()
+        except Exception:
+            logger.warning("Lab machine switch refresh failed", exc_info=True)
+
+
+async def _load_lab_machines(store: Any) -> LabMachineResolver:
+    """Return the lab machine switches, loaded if they can be.
+
+    Returned even when the first load fails: until the refresh loop's read
+    lands, every lab machine is off and the admin view reports ``ready`` false.
+    """
+    resolver = LabMachineResolver(store)
+    try:
+        await resolver.load_all()
+    except Exception:
+        logger.warning(
+            "Lab machine switch load failed; every lab machine is off until a reload succeeds",
+            exc_info=True,
+        )
+    return resolver
+
+
+async def _attach_batch_routes(
+    router: Any, store: Any, lab_machines: LabMachineResolver | None = None
+) -> BatchRouteResolver:
     """Attach the per-route batch choices to the shared router, loaded if they can be.
 
     Attached even when the first load fails: until the refresh loop's read
     lands, every route follows its locality, and the admin batch endpoint
-    refuses to write (``ready``).
+    refuses to write (``ready``). *lab_machines* holds the switches lab routes
+    need; without them every lab route is off.
     """
-    resolver = BatchRouteResolver(store)
+    resolver = BatchRouteResolver(store, lab_machines=lab_machines)
     try:
         await resolver.load_all()
     except Exception:
@@ -402,6 +444,47 @@ async def _refresh_offload_route_snapshots(
             logger.warning("Offload route snapshot refresh failed", exc_info=True)
 
 
+async def _refresh_experiment_snapshots(
+    resolver: ExperimentResolver,
+    *,
+    interval_seconds: float = 10.0,
+) -> None:
+    """Periodically reload the experiments so workers converge after admin edits.
+
+    A process whose reloads keep failing runs nothing once its snapshot is a
+    minute old (``ExperimentResolver.ready``), so an experiment stopped through
+    another process is not left running here.
+    """
+    while True:
+        await asyncio.sleep(interval_seconds)
+        try:
+            await resolver.load_all()
+        except Exception:
+            logger.warning("Experiment snapshot refresh failed", exc_info=True)
+
+
+def _experiments_retention_days(runtime_settings: Any) -> Callable[[], int | None]:
+    """Read ``experiments_retention_days`` for the retention job, as last loaded.
+
+    None until the setting has loaded: the job then deletes nothing by age,
+    rather than apply the default to rows a longer stored retention keeps.
+    """
+
+    def read() -> int | None:
+        if runtime_settings is None:
+            return None
+        found, value = runtime_settings.get_cached(RETENTION_DAYS_KEY)
+        if not found or value is None:
+            return None
+        try:
+            days = int(value)
+        except (TypeError, ValueError):
+            return None
+        return max(1, days)
+
+    return read
+
+
 async def _apply_cached_routewise_model_settings(
     resolver: RouteWiseSettingsResolver,
     registry: ModelRouterRegistry,
@@ -420,8 +503,8 @@ async def _apply_cached_routewise_model_settings(
         seen_models.add(canonical_model_id)
         try:
             async with transition_locks.setdefault(canonical_model_id, asyncio.Lock()):
-                router_obj = registry.get_cached_router(canonical_model_id)
-                if not isinstance(router_obj, RouteWiseRouter):
+                router_obj = routewise_router_for(registry.get_cached_router(canonical_model_id))
+                if router_obj is None:
                     continue
                 await apply_routewise_settings_to_router(
                     resolver,
@@ -814,8 +897,10 @@ async def _init_router_and_models(
         # Empty configuration registers no models; Admin runtime models load below.
         stored_models = get_document("models")
         # Admin's check, for a catalog that did not pass through Admin: one
-        # that holds an inline credential, say, is not served either.
-        check_document("models", stored_models)
+        # that holds an inline credential, say, is not served either. A cookie
+        # typed inline before cookies counted as credentials still is; Admin
+        # refuses to save one.
+        check_document("models", stored_models, in_force=True)
         registered, model_infos = register_from_models_document(
             router,
             stored_models,
@@ -827,7 +912,7 @@ async def _init_router_and_models(
     except Exception as exc:
         # Registration is all or nothing, so nothing of the catalog is served.
         logger.error(
-            "The model catalog (MODEL_CATALOG in Admin > Providers > Models) was not registered: "
+            "The model catalog (MODEL_CATALOG in Admin > Routing > Models) was not registered: "
             f"{str(exc) or repr(exc)}. No model from it is served until an administrator "
             "corrects it; the console asks one to configure the deployment meanwhile."
         )
@@ -1275,7 +1360,7 @@ async def initialize() -> AppServices:
                         _BACKGROUND_TASKS.add(_usage_bf_task)
                         _usage_bf_task.add_done_callback(_BACKGROUND_TASKS.discard)
 
-                        # The Providers tab's percentile and TTFT-scatter views
+                        # Routing → Performance's percentile and TTFT-scatter views
                         # take seconds to minutes over a large api_logs and are
                         # served from their last stored result; build the
                         # percentiles' covering index and the request lists'
@@ -1415,7 +1500,7 @@ async def initialize() -> AppServices:
     rw_models = [
         i.model_id
         for i in model_infos
-        if isinstance(model_router_registry.get_router(i.model_id), RouteWiseRouter)
+        if routewise_router_for(model_router_registry.get_router(i.model_id)) is not None
     ]
     if rw_models:
         logger.info(f"RouteWise initialized for {len(rw_models)} model(s): {rw_models}")
@@ -1431,6 +1516,7 @@ async def initialize() -> AppServices:
     operational_store = None
     log_store = None
     responses_store = None
+    experiment_store = None
     batch_store = None
     batch_model_limits = None
 
@@ -1505,6 +1591,15 @@ async def initialize() -> AppServices:
         logger.info(
             "Responses store initialized (Postgres; persist_enabled=%s)",
             settings.db_store_full_content,
+        )
+        # Experiment results, built whenever there is a database so the Admin
+        # API can read and delete them, and the hard-delete purge and retention
+        # reach them, whatever runs. Text follows the same privacy switch as the
+        # request log; its writes check the erasure fence.
+        experiment_store = ExperimentStore(
+            db_logger.pool,
+            persist_text=settings.db_store_full_content,
+            fence_secret=fence_secret,
         )
         # The batch store is built whenever there is a database, whatever
         # BATCH_ENABLED says, so the surface can be turned on at runtime and the
@@ -1616,6 +1711,7 @@ async def initialize() -> AppServices:
                 _config_managed_provider_names,
                 _configured_provider_specs,
                 config_route_provider_labels,
+                warn_of_custom_providers_under_reserved_names,
             )
 
             config_specs = _configured_provider_specs()
@@ -1624,6 +1720,7 @@ async def initialize() -> AppServices:
                 reserved_providers=_config_managed_provider_names(config_specs),
                 config_label_providers=config_route_provider_labels(config_specs),
             )
+            warn_of_custom_providers_under_reserved_names()
         except Exception as exc:
             logger.warning(f"Failed to apply DB-backed provider definitions at boot: {exc}")
         try:
@@ -1796,7 +1893,10 @@ async def initialize() -> AppServices:
     route_state_refresh_task = None
     offload_route_resolver = None
     batch_route_resolver: BatchRouteResolver | None = None
+    lab_machine_resolver: LabMachineResolver | None = None
     offload_route_refresh_task = None
+    experiment_resolver: ExperimentResolver | None = None
+    experiment_refresh_task = None
     if operational_store is not None:
         try:
             routewise_settings_resolver = RouteWiseSettingsResolver(
@@ -1916,8 +2016,49 @@ async def initialize() -> AppServices:
         offload_route_refresh_task.add_done_callback(_BACKGROUND_TASKS.discard)
         logger.info("Offload route resolver initialized")
 
-        # Which routes batch work may use (serving/config/batch_routes.py).
-        batch_route_resolver = await _attach_batch_routes(router, operational_store)
+        # Experiments (serving/config/experiments.py). Attached even when the
+        # first load fails: the resolver offers no experiment until a load succeeds,
+        # and the refresh loop keeps trying.
+        experiment_resolver = ExperimentResolver(operational_store)
+        try:
+            await experiment_resolver.load_all()
+        except Exception:
+            logger.warning(
+                "Experiment snapshot load failed; retrying in the background",
+                exc_info=True,
+            )
+        experiment_refresh_task = asyncio.create_task(
+            _refresh_experiment_snapshots(experiment_resolver)
+        )
+        _BACKGROUND_TASKS.add(experiment_refresh_task)
+        experiment_refresh_task.add_done_callback(_BACKGROUND_TASKS.discard)
+        # Their results past the retention, and those of deleted experiments, hourly.
+        experiment_scheduler = email_scheduler.get_scheduler()
+        if (
+            experiment_store is not None
+            and db_logger is not None
+            and db_logger.pool is not None
+            and experiment_scheduler is not None
+        ):
+            register_experiment_retention_job(
+                experiment_scheduler,
+                db_logger.pool,
+                retention_days=_experiments_retention_days(runtime_settings),
+                live_experiment_ids=experiment_resolver.stored_experiment_ids,
+            )
+        logger.info("Experiment resolver initialized")
+
+        # Which routes batch work may use (serving/config/batch_routes.py), and
+        # the switches lab routes need (serving/config/lab_machines.py).
+        lab_machine_resolver = await _load_lab_machines(operational_store)
+        lab_machine_refresh_task = asyncio.create_task(
+            _refresh_lab_machine_snapshots(lab_machine_resolver)
+        )
+        _BACKGROUND_TASKS.add(lab_machine_refresh_task)
+        lab_machine_refresh_task.add_done_callback(_BACKGROUND_TASKS.discard)
+        batch_route_resolver = await _attach_batch_routes(
+            router, operational_store, lab_machine_resolver
+        )
         batch_route_refresh_task = asyncio.create_task(
             _refresh_batch_route_snapshots(batch_route_resolver)
         )
@@ -2064,7 +2205,10 @@ async def initialize() -> AppServices:
         disabled_provider_resolver=disabled_provider_resolver,
         route_state_resolver=route_state_resolver,
         offload_route_resolver=offload_route_resolver,
+        experiment_resolver=experiment_resolver,
+        experiment_store=experiment_store,
         batch_route_resolver=batch_route_resolver,
+        lab_machine_resolver=lab_machine_resolver,
         user_concurrency_limiter=user_concurrency_limiter,
         alert_engine=alert_engine,
         runtime_settings=runtime_settings,
@@ -2085,13 +2229,69 @@ async def initialize() -> AppServices:
         disabled_provider_refresh_task=disabled_provider_refresh_task,
         route_state_refresh_task=route_state_refresh_task,
         offload_route_refresh_task=offload_route_refresh_task,
+        experiment_refresh_task=experiment_refresh_task,
     )
     if operational_store is not None and db_logger is not None and db_logger.pool is not None:
         from serving.config.routing_sync import RoutingSynchronizer
 
         services.routing_sync = RoutingSynchronizer(services, db_logger.pool)
         await services.routing_sync.start()
+    await _start_experiments(services)
     return services
+
+
+async def _start_experiments(services: AppServices) -> None:
+    """Start the experiments' copies of this process's requests (serving/experiments/).
+
+    Last, once routing is complete: a shadow replays its request through the
+    same execution as the user's, over the live route table. Without the
+    results store and the experiments there is nothing to copy for. A runner
+    that fails to start is logged and left out; it never holds the gateway up.
+    """
+    resolver = services.experiment_resolver
+    store = services.experiment_store
+    if resolver is None or store is None:
+        return
+    from serving.experiments.runner import ExperimentRunner
+    from serving.experiments.shadow import LiveServices
+    from serving.servers.routers.completions_cost import PricingLookup
+
+    runner = ExperimentRunner(
+        resolver=resolver,
+        store=store,
+        runtime_settings=services.runtime_settings,
+        live=LiveServices(
+            router=services.router,
+            visibility=services.model_visibility_resolver,
+            pricing_lookup=services.pricing_lookup or PricingLookup(router=services.router),
+            runtime_settings=services.runtime_settings,
+            response_store=services.responses_store,
+        ),
+        model_router_registry=services.model_router_registry,
+        op_store=services.operational_store,
+    )
+    try:
+        await runner.start()
+    except Exception:
+        logger.exception("Experiments failed to start; requests will not be copied")
+        return
+    services.experiment_runner = runner
+    if services.completions_logger is not None:
+        services.completions_logger.set_log_observer(runner.observe_log)
+
+
+async def _stop_experiments(services: AppServices) -> None:
+    """Stop copying, let the shadows in flight end or cancel them, and store their rows."""
+    runner = services.experiment_runner
+    if runner is None:
+        return
+    if services.completions_logger is not None:
+        services.completions_logger.set_log_observer(None)
+    try:
+        await runner.stop()
+    except Exception:
+        logger.exception("Experiments shutdown failed")
+    services.experiment_runner = None
 
 
 def start_batch_scheduler(app: Any, services: AppServices) -> None:
@@ -2173,6 +2373,9 @@ async def shutdown(services: AppServices) -> None:
     if services.routing_sync is not None:
         await services.routing_sync.stop()
     await _stop_batch_scheduler(services)
+    # The experiments' shadows next, for the same reason; their rows are
+    # written while the results store can still take them.
+    await _stop_experiments(services)
 
     if services.pricing_sync is not None:
         await services.pricing_sync.stop()
@@ -2288,6 +2491,11 @@ async def shutdown(services: AppServices) -> None:
         services.offload_route_refresh_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await services.offload_route_refresh_task
+
+    if services.experiment_refresh_task is not None:
+        services.experiment_refresh_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await services.experiment_refresh_task
 
     # A circuit that closed within its settle period is waiting on a timer that
     # dies with this process, and the next process knows nothing of the

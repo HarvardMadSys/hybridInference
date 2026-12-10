@@ -60,6 +60,8 @@ beforeEach(() => {
       rejected: 0,
       deleted: 0,
     },
+    role_counts: { free: 0, pro: 0, internal: 0, admin: 0 },
+    service_account_count: 0,
   });
 });
 afterEach(cleanup);
@@ -133,6 +135,8 @@ it('reads the token sums in bulk for a page that already has its requests and to
       rejected: 0,
       deleted: 0,
     },
+    role_counts: { free: 0, pro: 0, internal: 0, admin: 0 },
+    service_account_count: 0,
   });
   vi.mocked(getBulkUsageTotals).mockResolvedValue({
     totals: {
@@ -152,26 +156,6 @@ it('reads the token sums in bulk for a page that already has its requests and to
   expect(
     screen.getByTitle('≈ 0 of 800 input tokens read from a prompt cache (all-time)'),
   ).toHaveTextContent('≈0%');
-});
-
-it('does not ask an older gateway for the token sums it does not have', async () => {
-  // Its list has no token sum fields at all, and its requests and tokens are in.
-  vi.mocked(listUsers).mockResolvedValue({
-    total: 1,
-    users: [{ ...user, usage_alltime_requests: 9, usage_alltime_tokens: 900 }],
-    status_counts: {
-      all: 1,
-      active: 1,
-      pending_approval: 0,
-      suspended: 0,
-      rejected: 0,
-      deleted: 0,
-    },
-  });
-  renderUsers();
-  expect(await screen.findByTitle('9 requests (all-time)')).toBeInTheDocument();
-  expect(screen.getByTitle('All-time input tokens not available')).toHaveTextContent('—');
-  expect(getBulkUsageTotals).not.toHaveBeenCalled();
 });
 
 it('shows a dash for token sums the gateway cannot read yet', async () => {
@@ -196,7 +180,17 @@ it('shows a dash for token sums the gateway cannot read yet', async () => {
 it('keeps management usable on statistics failure and retries only when asked', async () => {
   vi.mocked(getBulkUsageTotals)
     .mockRejectedValueOnce(new Error('statistics timeout'))
-    .mockResolvedValueOnce({ totals: { 'fixture-user': { requests: 7, tokens: 8 } } });
+    .mockResolvedValueOnce({
+      totals: {
+        'fixture-user': {
+          requests: 7,
+          tokens: 8,
+          prompt_tokens: null,
+          completion_tokens: null,
+          cache_read_tokens: null,
+        },
+      },
+    });
   renderUsers();
   expect(await screen.findByText('Fixture user')).toBeInTheDocument();
   const retry = await screen.findByRole('button', { name: 'Retry statistics' });

@@ -49,6 +49,8 @@ describe('summaryOutcomeCounts', () => {
     prompt_tokens: 0,
     completion_tokens: 0,
     unknown_cost_attempts: 0,
+    cached_tokens: 0,
+    cache_unrecorded_batches: 0,
   };
 
   it('takes expired requests out of failed', () => {
@@ -62,8 +64,12 @@ describe('summaryOutcomeCounts', () => {
     });
   });
 
-  it('leaves failed whole when the gateway does not report expired', () => {
-    expect(summaryOutcomeCounts(usage)).toMatchObject({ failed: 3, expired: 0, unfinished: 1 });
+  it('leaves failed whole when nothing expired', () => {
+    expect(summaryOutcomeCounts({ ...usage, expired: 0 })).toMatchObject({
+      failed: 3,
+      expired: 0,
+      unfinished: 1,
+    });
   });
 });
 

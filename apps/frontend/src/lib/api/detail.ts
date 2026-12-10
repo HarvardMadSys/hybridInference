@@ -90,12 +90,27 @@ export function describeErrorBody(body: unknown): ApiErrorDetail {
 }
 
 /**
+ * The gateway's codes that the console answers instead of only showing:
+ * `ADMIN_CONFIRMATION_REQUIRED` asks the signed-in administrator to confirm,
+ * and the request is sent again with the answer.
+ */
+const ANSWERED_CODES = new Set(['ADMIN_CONFIRMATION_REQUIRED']);
+
+/** The `error_code` of an error body, when the console answers it; otherwise null. */
+function answeredCodeOf(body: unknown): string | null {
+  if (!body || typeof body !== 'object') return null;
+  const code = (body as Record<string, unknown>).error_code;
+  return typeof code === 'string' && ANSWERED_CODES.has(code) ? code : null;
+}
+
+/**
  * Build the error for a failed response without second-guessing its message.
  *
  * The code is a plain function of the status, so `getErrorMessage` shows the
  * server's own sentence for every 4xx that has one (none of these codes are in
  * its table) and the curated text for a rate limit or an edge proxy's HTML
- * error page.
+ * error page. Only a code the console answers (`ANSWERED_CODES`) is kept as
+ * the gateway sent it; it is not in the table either.
  */
 export async function apiErrorFromResponse(resp: Response): Promise<APIError> {
   let body: unknown;
@@ -120,7 +135,8 @@ export async function apiErrorFromResponse(resp: Response): Promise<APIError> {
       resp.status,
     );
   }
-  const code = resp.status === 422 ? 'VALIDATION_ERROR' : `HTTP_${resp.status}`;
+  const code =
+    resp.status === 422 ? 'VALIDATION_ERROR' : (answeredCodeOf(body) ?? `HTTP_${resp.status}`);
   return new APIError(
     code,
     message,

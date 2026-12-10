@@ -283,12 +283,21 @@ def draining():
 
 
 @pytest.mark.asyncio
-async def test_while_draining_an_idle_connection_gets_the_keep_alive_limit(monkeypatch, draining):
+@pytest.mark.parametrize(
+    "idle_limit",
+    [
+        pytest.param(600.0, id="normal-limit-set"),
+        pytest.param(0, id="idle-timeout-disabled"),
+    ],
+)
+async def test_while_draining_an_idle_connection_gets_the_keep_alive_limit(
+    monkeypatch, draining, idle_limit
+):
     from serving.servers import idle_connection
 
     monkeypatch.setattr(idle_connection, "DRAIN_IDLE_SECONDS", 0.05)
     transport = _Transport()
-    watch = IdleWatch(transport, lambda: 600.0, lambda: "peer", lambda: False)
+    watch = IdleWatch(transport, lambda: idle_limit, lambda: "peer", lambda: False)
     watch.touch()
 
     await asyncio.sleep(0.15)
@@ -312,32 +321,28 @@ async def test_while_draining_a_connection_with_a_request_keeps_the_normal_limit
 
 
 @pytest.mark.asyncio
-async def test_a_request_begun_after_the_short_limit_was_armed_is_not_cut(monkeypatch, draining):
+@pytest.mark.parametrize(
+    ("drain_seconds", "idle_limit"),
+    [
+        pytest.param(0.05, 600.0, id="normal-limit-set"),
+        pytest.param(0.02, 0, id="normal-limit-disabled"),
+    ],
+)
+async def test_a_request_begun_after_the_short_limit_was_armed_is_not_cut(
+    monkeypatch, draining, drain_seconds, idle_limit
+):
     from serving.servers import idle_connection
 
-    monkeypatch.setattr(idle_connection, "DRAIN_IDLE_SECONDS", 0.05)
+    monkeypatch.setattr(idle_connection, "DRAIN_IDLE_SECONDS", drain_seconds)
     busy = [False]
     transport = _Transport()
-    watch = IdleWatch(transport, lambda: 600.0, lambda: "peer", lambda: busy[0])
+    watch = IdleWatch(transport, lambda: idle_limit, lambda: "peer", lambda: busy[0])
     watch.touch()  # idle: the short limit
     busy[0] = True  # headers arrived, a quiet stream follows
 
     await asyncio.sleep(0.15)
     assert not transport.closed
     watch.cancel()
-
-
-@pytest.mark.asyncio
-async def test_draining_applies_even_when_the_idle_timeout_is_disabled(monkeypatch, draining):
-    from serving.servers import idle_connection
-
-    monkeypatch.setattr(idle_connection, "DRAIN_IDLE_SECONDS", 0.05)
-    transport = _Transport()
-    watch = IdleWatch(transport, lambda: 0, lambda: "peer", lambda: False)
-    watch.touch()
-
-    await asyncio.sleep(0.15)
-    assert transport.closed
 
 
 @pytest.mark.asyncio
@@ -375,24 +380,6 @@ async def test_a_request_begun_after_the_short_limit_gets_the_normal_limit_from_
     assert not transport.closed  # past the short limit, inside the normal one
     await asyncio.sleep(0.2)
     assert transport.closed  # the normal limit, from the last byte
-
-
-@pytest.mark.asyncio
-async def test_a_request_begun_after_the_short_limit_keeps_a_disabled_normal_limit(
-    monkeypatch, draining
-):
-    from serving.servers import idle_connection
-
-    monkeypatch.setattr(idle_connection, "DRAIN_IDLE_SECONDS", 0.02)
-    busy = [False]
-    transport = _Transport()
-    watch = IdleWatch(transport, lambda: 0, lambda: "peer", lambda: busy[0])
-    watch.touch()
-    busy[0] = True
-
-    await asyncio.sleep(0.15)
-    assert not transport.closed
-    watch.cancel()
 
 
 @pytest.mark.asyncio

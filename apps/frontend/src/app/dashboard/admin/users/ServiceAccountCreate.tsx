@@ -65,7 +65,7 @@ export function ServiceAccountCreate({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
+      className="fixed inset-0 !m-0 z-50 flex items-center justify-center bg-black/40 p-4"
       role="dialog"
       aria-modal="true"
       aria-label="Create service account"
@@ -122,7 +122,7 @@ export function ServiceAccountCreate({
             </label>
             <label className="mt-3 block text-[13px] font-medium text-gray-700">
               Login name{' '}
-              <span className="font-normal text-gray-400">(optional, derived from name)</span>
+              <span className="font-normal text-gray-500">(optional, derived from name)</span>
               <input
                 value={loginName}
                 onChange={(e) => setLoginName(e.target.value)}

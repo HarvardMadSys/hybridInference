@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
@@ -93,6 +94,8 @@ class _Host:
         self.headers: dict[str, str] = {}
         self.location: str | None = None
         self.requests: list[dict[str, str]] = []
+        #: Send the body in two writes, apart, so it arrives in two reads.
+        self.split = False
 
     @contextmanager
     def serve(self) -> Iterator[str]:
@@ -107,7 +110,14 @@ class _Host:
                 if host.location:
                     self.send_header("Location", host.location)
                 self.end_headers()
-                self.wfile.write(host.body)
+                if host.split:
+                    half = len(host.body) // 2
+                    self.wfile.write(host.body[:half])
+                    self.wfile.flush()
+                    time.sleep(0.2)
+                    self.wfile.write(host.body[half:])
+                else:
+                    self.wfile.write(host.body)
 
             def log_message(self, *args: Any) -> None:
                 pass
@@ -279,6 +289,18 @@ async def test_an_oversized_status_is_refused(settings, monkeypatch):
         result = await _get(_app())
 
     assert "more than" in result["error"]
+
+
+async def test_a_status_that_arrives_in_pieces_is_read_whole(settings):
+    """One read returns only what has arrived; the status is read to its end."""
+    host = _Host()
+    host.split = True
+    with host.serve() as base:
+        settings["MODEL_QUEUE_STATUS_URL"] = f"{base}/status"
+        result = await _get(_app())
+
+    assert result["error"] is None
+    assert len(result["models"]) == 2
 
 
 async def test_an_unreachable_host_is_reported(settings):

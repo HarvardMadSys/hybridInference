@@ -43,7 +43,6 @@ function gpu(nodeId: string, index: number, extra: Partial<OpenInfraGpu> = {}): 
     region: 'lab',
     cluster: 'example',
     gpu_index: index,
-    uuid: null,
     name: 'NVIDIA Example 80GB',
     driver: '570.00',
     memory_total_mb: 80_000,
@@ -58,7 +57,6 @@ function gpu(nodeId: string, index: number, extra: Partial<OpenInfraGpu> = {}): 
     clocks_mem_mhz: 2600,
     ecc_errors: 0,
     pstate: 'P0',
-    processes: [],
     status: 'online',
     last_seen_at: NOW - 2_000,
     tensor_active: 0.4,
@@ -67,6 +65,7 @@ function gpu(nodeId: string, index: number, extra: Partial<OpenInfraGpu> = {}): 
     pcie_rx_bps: 2e9,
     nvlink_tx_bps: 5e10,
     nvlink_rx_bps: 5e10,
+    sm_occupancy: 0.6,
     ...extra,
   };
 }
@@ -127,7 +126,6 @@ export function engine(
     region: 'lab',
     name,
     model_name: `example-org/${name}-instruct`,
-    endpoint: `http://${nodeId}:8000`,
     engine: 'sglang',
     status: 'online',
     gpu_indexes: gpuIndexes,
@@ -295,6 +293,7 @@ export function history(grainMs = 60_000): OpenInfraHistory {
           pcie_rx_bps: 2e9,
           nvlink_tx_bps: 5e10,
           nvlink_rx_bps: 5e10,
+          sm_occupancy: 0.6,
         })),
       ),
   );

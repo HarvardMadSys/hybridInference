@@ -36,8 +36,8 @@
     "text": "删除账户"
   },
   "account.delete.password": {
-    "source": "Your password",
-    "text": "你的密码"
+    "source": "Current password",
+    "text": "当前密码"
   },
   "account.delete.summary": {
     "source": "Revokes its API keys and signs it out everywhere. You cannot undo this yourself.",
@@ -63,13 +63,9 @@
     "source": "sign it out on every device, the Agent included.",
     "text": "它会在所有设备上退出登录，包括 Agent。"
   },
-  "admin.routing.deployment_auto": {
-    "source": "Auto (use endpoint hostname)",
-    "text": "自动（根据端点主机名）"
-  },
   "admin.routing.deployment_help": {
-    "source": "Choose Self-hosted engine for your own inference server, including a LAN or cluster address, to use the engine queue limit. Provider API uses provider/key concurrency limits. Auto recognizes localhost addresses. This does not change the URL.",
-    "text": "自己的推理服务（包括内网或集群地址）请选择“自部署引擎”，以使用引擎队列限制。“供应商 API”使用供应商和密钥的并发限制。“自动”识别本机地址。此设置不会改变 URL。"
+    "source": "Choose Self-hosted engine for your own inference server, including a LAN or cluster address, to use the engine queue limit. Provider API uses provider/key concurrency limits. This does not change the URL.",
+    "text": "自己的推理服务（包括内网或集群地址）请选择“自部署引擎”，以使用引擎队列限制。“供应商 API”使用供应商和密钥的并发限制。此设置不会改变 URL。"
   },
   "admin.routing.deployment_provider_api": {
     "source": "Provider API",
@@ -122,6 +118,10 @@
   "auth.authorize.account_legend": {
     "source": "Account",
     "text": "账户"
+  },
+  "auth.authorize.back_home": {
+    "source": "Back to {app_name}",
+    "text": "返回 {app_name}"
   },
   "auth.authorize.cancel": {
     "source": "Cancel and return to dashboard",
@@ -280,8 +280,8 @@
     "text": "这项研究的部分数据可能会出现在研究论文中，或作为研究数据集公开发布。发布的数据可能包括清洗后的提示词和回复、工具调用及输出、时间信息、模型和框架信息，以及使用和性能元数据。"
   },
   "auth.consent.sharing_body_2": {
-    "source": "Before public release, we process the data to remove or redact direct identifiers and detected personally identifiable information. Automated sanitization cannot guarantee removal of every sensitive or identifying detail.",
-    "text": "在公开发布之前，我们会对数据进行处理，删除或遮盖直接标识信息以及检测到的个人身份信息。但自动清洗无法保证清除每一处敏感或可识别的细节。"
+    "source": "All data will be anonymized before they are used for research or released: we remove or redact direct identifiers and detected personally identifiable information. Automated sanitization cannot guarantee removal of every sensitive or identifying detail.",
+    "text": "所有数据在用于研究或发布之前都会经过匿名化处理：我们会删除或遮盖直接标识信息以及检测到的个人身份信息。但自动清洗无法保证清除每一处敏感或可识别的细节。"
   },
   "auth.consent.sharing_body_3": {
     "source": "Once de-identified data have been publicly released, it may no longer be possible to withdraw or delete those copies.",
@@ -387,6 +387,10 @@
     "source": "Confirms that this change is yours.",
     "text": "用来确认这次修改是你本人操作的。"
   },
+  "auth.email_bind.not_verified": {
+    "source": "Not verified",
+    "text": "未验证"
+  },
   "auth.email_bind.password_required": {
     "source": "Enter your current password to confirm this change.",
     "text": "请输入当前密码，确认是你本人在操作。"
@@ -399,13 +403,29 @@
     "source": "Send verification email",
     "text": "发送验证邮件"
   },
+  "auth.email_bind.sending": {
+    "source": "Sending…",
+    "text": "发送中…"
+  },
   "auth.email_bind.sent": {
-    "source": "Verification email sent to {email}. Click the link in your inbox to finish verifying.",
-    "text": "验证邮件已发送到 {email}，点开邮件里的链接就能完成验证。"
+    "source": "We sent a link to {email}. Open it in a browser where you are signed in to this account, and confirm there to add the address.",
+    "text": "链接已发送到 {email}。请在登录了当前账户的浏览器里打开它，并在页面上确认，地址才会添加。"
+  },
+  "auth.email_bind.send_verification": {
+    "source": "Send a verification link",
+    "text": "发送验证链接"
+  },
+  "auth.email_bind.unverified_hint": {
+    "source": "This address is not verified yet.",
+    "text": "这个地址还没有验证。"
   },
   "auth.email_bind.updated": {
     "source": "Email address updated successfully.",
     "text": "邮箱地址已更新。"
+  },
+  "auth.email_bind.verification_sent": {
+    "source": "We sent a verification link to {email}. Follow it to verify the address.",
+    "text": "验证链接已发送到 {email}。打开链接即可验证这个地址。"
   },
   "auth.forgot.back_to_login": {
     "source": "Back to Login",
@@ -514,6 +534,14 @@
   "auth.key_authorize.refused_inactive": {
     "source": "The account is not active, so no application can get an API key for it.",
     "text": "这个账户当前不可用，任何应用都不能为它获取 API key。"
+  },
+  "auth.key_authorize.refused_keys_expired": {
+    "source": "This account’s API keys have expired, so no application can get a new one until an administrator extends them.",
+    "text": "这个账户的 API key 已过期，在管理员延长它们的有效期之前，任何应用都不能为它获取新的 API key。"
+  },
+  "auth.key_authorize.refused_keys_suspended": {
+    "source": "This account’s API keys are suspended, so no application can get a new one until an administrator resumes or revokes them.",
+    "text": "这个账户的 API key 已被停用，在管理员恢复或吊销它们之前，任何应用都不能为它获取新的 API key。"
   },
   "auth.key_authorize.refused_pending": {
     "source": "The account is waiting for an administrator to approve it. Once it is approved, start again from the application.",
@@ -655,6 +683,10 @@
     "source": "Phone number bound successfully.",
     "text": "手机号绑定成功。"
   },
+  "auth.phone.bind_password_required": {
+    "source": "Enter your current password to confirm this change.",
+    "text": "请输入当前密码，确认是你本人在操作。"
+  },
   "auth.phone.bound_number": {
     "source": "Verified mobile number: {phone}",
     "text": "已验证的手机号：{phone}"
@@ -686,6 +718,14 @@
   "auth.phone.country_search": {
     "source": "Search country or code",
     "text": "搜索国家、地区或代码"
+  },
+  "auth.phone.current_password": {
+    "source": "Current password",
+    "text": "当前密码"
+  },
+  "auth.phone.current_password_hint": {
+    "source": "Confirms that this change is yours.",
+    "text": "用来确认这次修改是你本人操作的。"
   },
   "auth.phone.email_method": {
     "source": "Email and password",
@@ -747,6 +787,34 @@
     "source": "Verifying…",
     "text": "验证中…"
   },
+  "auth.phone.unbind": {
+    "source": "Remove number",
+    "text": "移除号码"
+  },
+  "auth.phone.unbind_cancel": {
+    "source": "Cancel",
+    "text": "取消"
+  },
+  "auth.phone.unbind_description": {
+    "source": "The number will no longer sign in to this account, and every other device signed in to it is signed out.",
+    "text": "移除后，这个号码将不能再登录此账号，其他已登录此账号的设备也会退出登录。"
+  },
+  "auth.phone.unbind_needs_password": {
+    "source": "To remove this number, set a password for this account first.",
+    "text": "要移除这个号码，请先为此账号设置密码。"
+  },
+  "auth.phone.unbind_password_required": {
+    "source": "Enter your current password to remove this number.",
+    "text": "请输入当前密码以移除这个号码。"
+  },
+  "auth.phone.unbind_submit": {
+    "source": "Remove number",
+    "text": "移除号码"
+  },
+  "auth.phone.unbind_success": {
+    "source": "Mobile number removed. Every other device was signed out.",
+    "text": "手机号已移除，其他设备已退出登录。"
+  },
   "auth.reset.confirm_password_label": {
     "source": "Confirm New Password",
     "text": "确认新密码"
@@ -754,6 +822,18 @@
   "auth.reset.go_to_login": {
     "source": "Go to Login",
     "text": "前往登录"
+  },
+  "auth.reset.invalid_link_body": {
+    "source": "Request a new reset link and open the latest email we send you.",
+    "text": "请重新申请重置链接，并打开我们最新发送的邮件。"
+  },
+  "auth.reset.invalid_link_kicker": {
+    "source": "LINK EXPIRED",
+    "text": "链接已失效"
+  },
+  "auth.reset.invalid_link_title": {
+    "source": "This reset link is invalid or has expired",
+    "text": "此重置链接无效或已失效"
   },
   "auth.reset.invalid_token": {
     "source": "Invalid or missing reset token",
@@ -778,6 +858,10 @@
   "auth.reset.remember": {
     "source": "Remember your password?",
     "text": "想起密码了？"
+  },
+  "auth.reset.request_new": {
+    "source": "Request a new reset link",
+    "text": "重新申请重置链接"
   },
   "auth.reset.submit": {
     "source": "Reset Password",
@@ -1167,6 +1251,10 @@
     "source": "Use case cannot exceed 2000 characters",
     "text": "用途不能超过 2000 个字符"
   },
+  "auth.validation.username_characters": {
+    "source": "Nickname cannot contain control characters, line breaks or text-direction controls",
+    "text": "昵称不能包含控制字符、换行符或文字方向控制符"
+  },
   "auth.validation.username_max": {
     "source": "Nickname cannot exceed 50 characters",
     "text": "昵称不能超过 50 个字符"
@@ -1187,9 +1275,93 @@
     "source": "Already Verified",
     "text": "已验证"
   },
+  "auth.verify.ask_body": {
+    "source": "Opening this link verified nothing. The address is verified only if you ask.",
+    "text": "打开这个链接并没有验证任何东西。只有你确认之后，这个地址才会被验证。"
+  },
+  "auth.verify.ask_confirm": {
+    "source": "Verify this address",
+    "text": "验证这个地址"
+  },
+  "auth.verify.ask_not_you": {
+    "source": "If it was not you, close this page: the address stays unverified.",
+    "text": "如果不是你，直接关闭本页面，这个地址会保持未验证。"
+  },
+  "auth.verify.ask_request": {
+    "source": "Someone signed up for an account with {email}. If that was you, verify the address to finish signing up.",
+    "text": "有人用 {email} 注册了账户。如果是你本人，请验证这个地址以完成注册。"
+  },
+  "auth.verify.ask_this_address": {
+    "source": "this address",
+    "text": "这个地址"
+  },
+  "auth.verify.ask_title": {
+    "source": "Verify This Address?",
+    "text": "验证这个邮箱地址？"
+  },
   "auth.verify.back_to_login": {
     "source": "Back to Login",
     "text": "返回登录"
+  },
+  "auth.verify.bind_account_email": {
+    "source": "the account that signs in with {value}",
+    "text": "用 {value} 登录的账户"
+  },
+  "auth.verify.bind_account_login_name": {
+    "source": "the account that signs in with the username {value}",
+    "text": "用用户名 {value} 登录的账户"
+  },
+  "auth.verify.bind_account_phone": {
+    "source": "the account that signs in with the mobile number ending in {value}",
+    "text": "用尾号为 {value} 的手机号登录的账户"
+  },
+  "auth.verify.bind_account_unnamed": {
+    "source": "an existing account",
+    "text": "一个已有账户"
+  },
+  "auth.verify.bind_body": {
+    "source": "Opening this link added nothing. Only the account that asked can add the address.",
+    "text": "打开这个链接并没有添加任何东西。只有发起请求的账户才能添加这个地址。"
+  },
+  "auth.verify.bind_confirm": {
+    "source": "Add the address to this account",
+    "text": "把这个地址添加到当前账户"
+  },
+  "auth.verify.bind_only_yours": {
+    "source": "Add it only if that is your own account and you asked for this. If not, close this page: nothing changes.",
+    "text": "只有那是你自己的账户、并且是你本人发起的请求时，才添加它。否则直接关闭本页面，什么都不会改变。"
+  },
+  "auth.verify.bind_other_account": {
+    "source": "You are signed in as {account}, which is not the account that asked. If that one is yours, sign in to it in this browser, then open the link in the email again.",
+    "text": "你当前登录的是 {account}，不是发起请求的账户。如果那个账户是你的，请先在这个浏览器里登录它，再重新打开邮件里的链接。"
+  },
+  "auth.verify.bind_request": {
+    "source": "This link adds {email} to {account}. That account then signs in with the address, and its password resets are sent there.",
+    "text": "这个链接会把 {email} 添加到{account}。之后该账户用这个地址登录，它的密码重置邮件也会发到这个地址。"
+  },
+  "auth.verify.bind_sign_in": {
+    "source": "If it is your account, sign in to it in this browser, then open the link in the email again.",
+    "text": "如果那是你的账户，请先在这个浏览器里登录它，再重新打开邮件里的链接。"
+  },
+  "auth.verify.bind_signed_in": {
+    "source": "You are signed in as {account}.",
+    "text": "你当前登录的账户是 {account}。"
+  },
+  "auth.verify.bind_title": {
+    "source": "Add This Address?",
+    "text": "添加这个邮箱地址？"
+  },
+  "auth.verify.bound_body": {
+    "source": "Your account now signs in with this address.",
+    "text": "你的账户现在用这个邮箱地址登录。"
+  },
+  "auth.verify.bound_fallback": {
+    "source": "Email address added.",
+    "text": "邮箱地址已添加。"
+  },
+  "auth.verify.bound_title": {
+    "source": "Address Added",
+    "text": "邮箱地址已添加"
   },
   "auth.verify.email_label": {
     "source": "Email",
@@ -1207,6 +1379,10 @@
     "source": "Go to Login",
     "text": "前往登录"
   },
+  "auth.verify.go_to_settings": {
+    "source": "Go to Account Settings",
+    "text": "前往账户设置"
+  },
   "auth.verify.kicker": {
     "source": "EMAIL VERIFICATION",
     "text": "邮箱验证"
@@ -1219,9 +1395,9 @@
     "source": "Verifying Email",
     "text": "正在验证邮箱"
   },
-  "auth.verify.missing_token": {
-    "source": "Missing verification token",
-    "text": "验证链接不完整"
+  "auth.verify.invalid_link": {
+    "source": "This verification link is invalid or has expired.",
+    "text": "此验证链接无效或已失效。"
   },
   "auth.verify.resend_button": {
     "source": "Resend verification email",
@@ -1422,10 +1598,6 @@
   "batches.create.drop_title": {
     "source": "Drop a .jsonl file here",
     "text": "将 .jsonl 文件拖到这里"
-  },
-  "batches.create.errors.count": {
-    "source": "{count} problem(s): nothing can be submitted until every one is fixed.",
-    "text": "共 {count} 个问题：全部修正之前不能提交。"
   },
   "batches.create.errors.download_csv": {
     "source": "Download problems (CSV)",
@@ -1639,10 +1811,6 @@
     "source": "shortened for display",
     "text": "显示时已截断"
   },
-  "batches.create.recognized": {
-    "source": "Recognized: {type} · {count} requests",
-    "text": "已识别：{type} · {count} 条请求"
-  },
   "batches.create.refused.credential_changed": {
     "source": "Your API key changed after you confirmed (it was regenerated, revoked or replaced). Check the submission again.",
     "text": "确认之后你的 API 密钥发生了变化（被重新生成、撤销或替换）。请重新校验并确认。"
@@ -1674,10 +1842,6 @@
   "batches.create.refused.source": {
     "source": "The source file was deleted or expired. Upload it again; your settings are kept.",
     "text": "源文件已被删除或已过期。请重新上传；你的设置会保留。"
-  },
-  "batches.create.rows": {
-    "source": "{count} lines",
-    "text": "{count} 行"
   },
   "batches.create.same_as_original": {
     "source": "Same content as the original file.",
@@ -2074,10 +2238,6 @@
   "batches.filter.status": {
     "source": "Status",
     "text": "状态"
-  },
-  "batches.filter.unavailable": {
-    "source": "Filtering by status is not available right now while the service is being updated. Try again in a moment, or show all batches.",
-    "text": "服务更新期间暂时无法按状态筛选。请稍后重试，或查看全部批次。"
   },
   "batches.input.file": {
     "source": "JSONL file",
@@ -2655,6 +2815,18 @@
     "source": "Interface language",
     "text": "界面语言"
   },
+  "chrome.not_found.body": {
+    "source": "The page may have moved, or it may not be published on this site.",
+    "text": "页面可能已移动，或未在此站点发布。"
+  },
+  "chrome.not_found.home": {
+    "source": "Back to home",
+    "text": "返回首页"
+  },
+  "chrome.not_found.title": {
+    "source": "This page could not be found",
+    "text": "找不到此页面"
+  },
   "chrome.role.admin": {
     "source": "admin",
     "text": "管理员"
@@ -2871,6 +3043,298 @@
     "source": "Nickname:",
     "text": "昵称："
   },
+  "dashboard.account.member_since": {
+    "source": "Member since:",
+    "text": "注册时间："
+  },
+  "dashboard.account.organization": {
+    "source": "Organization:",
+    "text": "组织："
+  },
+  "dashboard.account.organization_role": {
+    "source": "{name} ({role})",
+    "text": "{name}（{role}）"
+  },
+  "dashboard.activity.breakdown_unavailable": {
+    "source": "How your requests ended could not be read just now. It will be read again shortly.",
+    "text": "暂时读取不到请求结果的统计，稍后会再试一次。"
+  },
+  "dashboard.activity.capped": {
+    "source": "Counts your newest {count} requests of this period, which had more.",
+    "text": "这段时间的请求较多，这里只统计了最近的 {count} 个。"
+  },
+  "dashboard.activity.change_down_said": {
+    "source": "Down {share} on the {days} days before",
+    "text": "比前 {days} 天下降 {share}"
+  },
+  "dashboard.activity.change_new": {
+    "source": "New",
+    "text": "新增"
+  },
+  "dashboard.activity.change_new_said": {
+    "source": "None in the {days} days before",
+    "text": "前 {days} 天没有"
+  },
+  "dashboard.activity.change_same": {
+    "source": "Unchanged",
+    "text": "持平"
+  },
+  "dashboard.activity.change_same_said": {
+    "source": "The same as the {days} days before",
+    "text": "与前 {days} 天持平"
+  },
+  "dashboard.activity.change_up_said": {
+    "source": "Up {share} on the {days} days before",
+    "text": "比前 {days} 天增长 {share}"
+  },
+  "dashboard.activity.day": {
+    "source": "Day (UTC)",
+    "text": "日期（UTC）"
+  },
+  "dashboard.activity.days_table": {
+    "source": "Activity by day",
+    "text": "每日用量"
+  },
+  "dashboard.activity.empty": {
+    "source": "No requests in this period.",
+    "text": "这段时间没有请求。"
+  },
+  "dashboard.activity.empty_before": {
+    "source": "The {days} days before had {count}.",
+    "text": "前 {days} 天有 {count} 个请求。"
+  },
+  "dashboard.activity.failed": {
+    "source": "Failed",
+    "text": "失败"
+  },
+  "dashboard.activity.failures_title": {
+    "source": "Why requests failed",
+    "text": "请求失败的原因"
+  },
+  "dashboard.activity.input_tokens": {
+    "source": "Input tokens",
+    "text": "输入 token"
+  },
+  "dashboard.activity.key": {
+    "source": "API key",
+    "text": "API key"
+  },
+  "dashboard.activity.key_none": {
+    "source": "Without an API key",
+    "text": "未使用 API key"
+  },
+  "dashboard.activity.key_other": {
+    "source": "Deleted or other keys",
+    "text": "已删除或其他 key"
+  },
+  "dashboard.activity.keys_table": {
+    "source": "Requests by API key",
+    "text": "按 API key 统计的请求"
+  },
+  "dashboard.activity.keys_title": {
+    "source": "API keys",
+    "text": "API key"
+  },
+  "dashboard.activity.latency_p95": {
+    "source": "95% of succeeded requests within {value}",
+    "text": "95% 的成功请求在 {value} 内完成"
+  },
+  "dashboard.activity.load_failed": {
+    "source": "Failed to load your activity. Please try again later.",
+    "text": "用量动态加载失败，请稍后再试。"
+  },
+  "dashboard.activity.median_latency": {
+    "source": "Median latency",
+    "text": "延迟中位数"
+  },
+  "dashboard.activity.median_ttft": {
+    "source": "Median time to first token",
+    "text": "首 token 延迟中位数"
+  },
+  "dashboard.activity.metric": {
+    "source": "Figure shown",
+    "text": "显示的指标"
+  },
+  "dashboard.activity.metric_cost": {
+    "source": "Estimated cost",
+    "text": "估算费用"
+  },
+  "dashboard.activity.metric_requests": {
+    "source": "Requests",
+    "text": "请求数"
+  },
+  "dashboard.activity.metric_tokens": {
+    "source": "Tokens",
+    "text": "token 数"
+  },
+  "dashboard.activity.model": {
+    "source": "Model",
+    "text": "模型"
+  },
+  "dashboard.activity.model_queued": {
+    "source": "{count} queued",
+    "text": "{count} 个排队"
+  },
+  "dashboard.activity.models_table": {
+    "source": "Requests by model",
+    "text": "按模型统计的请求"
+  },
+  "dashboard.activity.models_title": {
+    "source": "Models",
+    "text": "模型"
+  },
+  "dashboard.activity.of_requests": {
+    "source": "{count} of {total} requests",
+    "text": "{total} 个请求中的 {count} 个"
+  },
+  "dashboard.activity.of_streamed": {
+    "source": "of streamed requests",
+    "text": "按流式请求计算"
+  },
+  "dashboard.activity.of_succeeded": {
+    "source": "of succeeded requests",
+    "text": "按成功的请求计算"
+  },
+  "dashboard.activity.outcomes_title": {
+    "source": "How your requests ended",
+    "text": "请求结果"
+  },
+  "dashboard.activity.output_speed": {
+    "source": "Output speed",
+    "text": "输出速度"
+  },
+  "dashboard.activity.output_tokens": {
+    "source": "Output tokens",
+    "text": "输出 token"
+  },
+  "dashboard.activity.period": {
+    "source": "Activity period",
+    "text": "统计时段"
+  },
+  "dashboard.activity.period_30d": {
+    "source": "Last 30 days",
+    "text": "最近 30 天"
+  },
+  "dashboard.activity.period_7d": {
+    "source": "Last 7 days",
+    "text": "最近 7 天"
+  },
+  "dashboard.activity.queued": {
+    "source": "Model queued: {count}",
+    "text": "模型排队中：{count}"
+  },
+  "dashboard.activity.speed": {
+    "source": "{value} tok/s",
+    "text": "{value} token/秒"
+  },
+  "dashboard.activity.speed_note": {
+    "source": "Output speed is the median of streamed answers long enough to measure, in tokens a second after the first.",
+    "text": "输出速度取足够长、可以测量的流式回答的中位数，按首个 token 之后每秒生成的 token 数计算。"
+  },
+  "dashboard.activity.status_cancelled": {
+    "source": "Cancelled",
+    "text": "已取消"
+  },
+  "dashboard.activity.status_cancelled_hint": {
+    "source": "The client closed the connection before the answer was complete.",
+    "text": "回答完成前，客户端关闭了连接。"
+  },
+  "dashboard.activity.status_denied": {
+    "source": "Not allowed",
+    "text": "无权访问"
+  },
+  "dashboard.activity.status_denied_hint": {
+    "source": "The API key was not accepted, or may not use this model.",
+    "text": "API key 未被接受，或无权使用这个模型。"
+  },
+  "dashboard.activity.status_invalid": {
+    "source": "Invalid request",
+    "text": "请求无效"
+  },
+  "dashboard.activity.status_invalid_hint": {
+    "source": "A parameter was missing or not one the model accepts.",
+    "text": "缺少参数，或参数不被模型接受。"
+  },
+  "dashboard.activity.status_limited": {
+    "source": "Limit reached",
+    "text": "达到限额"
+  },
+  "dashboard.activity.status_limited_hint": {
+    "source": "A rate, concurrency or spending limit was reached.",
+    "text": "达到了速率、并发或费用限额。"
+  },
+  "dashboard.activity.status_not_found": {
+    "source": "Not found",
+    "text": "未找到"
+  },
+  "dashboard.activity.status_not_found_hint": {
+    "source": "No such model or endpoint.",
+    "text": "没有这个模型或接口。"
+  },
+  "dashboard.activity.status_other": {
+    "source": "Request refused",
+    "text": "请求被拒绝"
+  },
+  "dashboard.activity.status_other_hint": {
+    "source": "The gateway did not accept the request.",
+    "text": "网关没有接受这个请求。"
+  },
+  "dashboard.activity.status_server": {
+    "source": "Server error",
+    "text": "服务器错误"
+  },
+  "dashboard.activity.status_server_hint": {
+    "source": "The gateway or the model's provider failed to answer.",
+    "text": "网关或模型提供方未能给出回答。"
+  },
+  "dashboard.activity.status_timeout": {
+    "source": "Timed out",
+    "text": "超时"
+  },
+  "dashboard.activity.status_timeout_hint": {
+    "source": "The model took too long to answer.",
+    "text": "模型回答用时过长。"
+  },
+  "dashboard.activity.status_too_large": {
+    "source": "Too large",
+    "text": "请求过大"
+  },
+  "dashboard.activity.status_too_large_hint": {
+    "source": "The request was larger than the model or the gateway accepts.",
+    "text": "请求超出了模型或网关能接受的大小。"
+  },
+  "dashboard.activity.subtitle": {
+    "source": "By UTC day, today included.",
+    "text": "按 UTC 日期统计，包含今天。"
+  },
+  "dashboard.activity.subtitle_compare": {
+    "source": "Changes compare with the {days} days before.",
+    "text": "变化与前 {days} 天相比。"
+  },
+  "dashboard.activity.succeeded": {
+    "source": "Succeeded",
+    "text": "成功"
+  },
+  "dashboard.activity.title": {
+    "source": "Activity",
+    "text": "用量动态"
+  },
+  "dashboard.activity.ttft_p95": {
+    "source": "95% of streamed requests within {value}",
+    "text": "95% 的流式请求在 {value} 内返回首个 token"
+  },
+  "dashboard.activity.view": {
+    "source": "Show the days as",
+    "text": "每日数据的显示方式"
+  },
+  "dashboard.activity.view_chart": {
+    "source": "Chart",
+    "text": "图表"
+  },
+  "dashboard.activity.view_table": {
+    "source": "Table",
+    "text": "表格"
+  },
   "dashboard.docs_link": {
     "source": "Docs",
     "text": "文档"
@@ -3086,6 +3550,14 @@
   "openinfra.chart.dcgm_nvlink.title": {
     "source": "DCGM NVLink",
     "text": "DCGM NVLink"
+  },
+  "openinfra.chart.dcgm_occupancy.desc": {
+    "source": "DCGM SM occupancy in percent: warps resident on an SM as a share of the most it can hold, averaged over SMs, × 100.",
+    "text": "DCGM 统计的 SM 占用率百分比：SM 上驻留的 warp 数占其可容纳上限的比例，对所有 SM 取平均 × 100。"
+  },
+  "openinfra.chart.dcgm_occupancy.title": {
+    "source": "DCGM warp occupancy",
+    "text": "DCGM Warp 占用率"
   },
   "openinfra.chart.dcgm_pcie.desc": {
     "source": "PCIe transmit and receive throughput in gigabytes per second.",
@@ -3610,6 +4082,10 @@
   "openinfra.gpu_card.mem_engine": {
     "source": "mem eng",
     "text": "显存带宽"
+  },
+  "openinfra.gpu_card.occupancy": {
+    "source": "warps",
+    "text": "Warp"
   },
   "openinfra.gpu_card.power": {
     "source": "power",
@@ -4376,7 +4852,7 @@
     "text": "无法复制 key。请先显示它，再手动复制。"
   },
   "dashboard.keys.create": {
-    "source": "Create API Key",
+    "source": "Create API key",
     "text": "创建 API key"
   },
   "dashboard.keys.created_inline": {
@@ -4583,6 +5059,10 @@
     "source": "embedding",
     "text": "embedding"
   },
+  "dashboard.requests.badge_queued": {
+    "source": "queued",
+    "text": "排队中"
+  },
   "dashboard.requests.badge_stream": {
     "source": "stream",
     "text": "流式"
@@ -4666,6 +5146,14 @@
   "dashboard.requests.minutes_ago": {
     "source": "{n}m ago",
     "text": "{n} 分钟前"
+  },
+  "dashboard.requests.model_queued": {
+    "source": "Model queued",
+    "text": "模型排队中"
+  },
+  "dashboard.requests.model_queued_help": {
+    "source": "The model was waiting for a GPU, so nothing ran. Retry shortly; a batch retries it on its own.",
+    "text": "模型正在等待 GPU，请求未运行。请稍后重试；批量任务会自动重试。"
   },
   "dashboard.requests.model": {
     "source": "Model",
@@ -4768,7 +5256,7 @@
     "text": "{label}说明"
   },
   "dashboard.usage.input_tokens": {
-    "source": "Input Tokens",
+    "source": "Input tokens",
     "text": "输入 token"
   },
   "dashboard.usage.input_tokens_help": {
@@ -4783,6 +5271,10 @@
     "source": "Max concurrent requests: {limit}",
     "text": "最大并发请求数：{limit}"
   },
+  "dashboard.usage.month_used": {
+    "source": "This month: {spent} of {limit} used",
+    "text": "本月已用 {spent} / 共 {limit}"
+  },
   "dashboard.usage.more_quota_lead": {
     "source": "Need more quota? Email",
     "text": "额度不够用？发邮件到"
@@ -4791,12 +5283,16 @@
     "source": "and explain your use case.",
     "text": "，说说你的使用场景。"
   },
+  "dashboard.usage.more_quota_operator": {
+    "source": "Need more quota? Contact the operator of this deployment and explain your use case.",
+    "text": "额度不够用？请联系本部署的运营方，说说你的使用场景。"
+  },
   "dashboard.usage.no_key": {
     "source": "You have no active API key. Create one to start using the API.",
     "text": "你还没有可用的 API key。创建一个就可以开始调用 API 了。"
   },
   "dashboard.usage.output_tokens": {
-    "source": "Output Tokens",
+    "source": "Output tokens",
     "text": "输出 token"
   },
   "dashboard.usage.output_tokens_help": {
@@ -4960,6 +5456,10 @@
   "landing.home.copy_curl": {
     "source": "Copy curl",
     "text": "复制 curl 命令"
+  },
+  "landing.home.curl_label": {
+    "source": "Example curl request",
+    "text": "curl 示例请求"
   },
   "landing.home.health": {
     "source": "Gateway health",
@@ -5993,6 +6493,10 @@
     "source": "OK",
     "text": "成功"
   },
+  "organization.request.model_queued": {
+    "source": "{code} Model queued",
+    "text": "{code} 模型排队中"
+  },
   "organization.request.rate_limited": {
     "source": "{code} Rate limited",
     "text": "{code} 限流"
@@ -6281,6 +6785,14 @@
     "source": "Never",
     "text": "从未"
   },
+  "organization.unavailable.body": {
+    "source": "Organizations are turned off on this deployment. Use the Dashboard to continue.",
+    "text": "本部署未启用机构功能。请返回控制台继续使用。"
+  },
+  "organization.unavailable.title": {
+    "source": "Organizations are not available",
+    "text": "机构功能不可用"
+  },
   "organization.usage.all_models": {
     "source": "All models",
     "text": "全部模型"
@@ -6393,6 +6905,10 @@
     "source": "Bind an email address to receive notifications and sign in with email.",
     "text": "绑定邮箱后，可以收到账户通知，也能用邮箱登录。"
   },
+  "settings.email.description_unverified": {
+    "source": "The email address you sign in with. Verify it to receive account notifications.",
+    "text": "你用来登录的邮箱。验证之后才会收到账户通知。"
+  },
   "settings.email.title": {
     "source": "Email Address",
     "text": "邮箱地址"
@@ -6418,11 +6934,11 @@
     "text": "请输入发到你手机上的验证码。"
   },
   "settings.password.confirm": {
-    "source": "Confirm New Password",
+    "source": "Confirm new password",
     "text": "确认新密码"
   },
   "settings.password.current": {
-    "source": "Current Password",
+    "source": "Current password",
     "text": "当前密码"
   },
   "settings.password.current_required": {
@@ -6430,7 +6946,7 @@
     "text": "请输入当前密码"
   },
   "settings.password.new": {
-    "source": "New Password",
+    "source": "New password",
     "text": "新密码"
   },
   "settings.password.set_description_email": {
@@ -6450,7 +6966,7 @@
     "text": "密码设置成功！"
   },
   "settings.password.update_submit": {
-    "source": "Update Password",
+    "source": "Update password",
     "text": "更新密码"
   },
   "settings.password.updated_toast": {
@@ -6502,7 +7018,7 @@
     "text": "头像已更新！"
   },
   "settings.portrait.upload": {
-    "source": "Upload Photo",
+    "source": "Upload photo",
     "text": "上传照片"
   },
   "settings.subtitle": {
@@ -6526,7 +7042,7 @@
     "text": "昵称"
   },
   "settings.username.submit": {
-    "source": "Update Nickname",
+    "source": "Update nickname",
     "text": "更新昵称"
   },
   "settings.username.title": {
@@ -6633,13 +7149,29 @@
     "source": "Any traffic",
     "text": "有请求"
   },
+  "stats.countries.fewer": {
+    "source": "Fewer requests",
+    "text": "请求较少"
+  },
   "stats.countries.intro": {
     "source": "Requests came from {count} countries and territories on {continents} continents.",
     "text": "请求来自 {continents} 个大洲的 {count} 个国家和地区。"
   },
+  "stats.countries.intro_and_since": {
+    "source": "{intro} {since}",
+    "text": "{intro}{since}"
+  },
   "stats.countries.legend": {
-    "source": "Darker means more requests. Hover a code for its name.",
-    "text": "颜色越深，请求越多。把鼠标移到代码上可以看到名称。"
+    "source": "Hover or tap a country on the map, or hover a code, for its name.",
+    "text": "把鼠标移到或点按地图上的国家，或把鼠标移到代码上，可以看到名称。"
+  },
+  "stats.countries.map": {
+    "source": "World map of the {count} countries and territories requests came from, shaded by how many requests each sent. The list below names them all.",
+    "text": "世界地图，标出了发出请求的 {count} 个国家和地区，并按各自的请求数着色。下面的列表列出了全部名称。"
+  },
+  "stats.countries.map_share": {
+    "source": "{share} of requests",
+    "text": "占请求的 {share}"
   },
   "stats.countries.min": {
     "source": "{min}+ requests",
@@ -6648,6 +7180,18 @@
   "stats.countries.min_week": {
     "source": "{min}+ requests that week",
     "text": "当周请求 {min} 次以上"
+  },
+  "stats.countries.more": {
+    "source": "More requests",
+    "text": "请求较多"
+  },
+  "stats.countries.none": {
+    "source": "No requests",
+    "text": "没有请求"
+  },
+  "stats.countries.since": {
+    "source": "Country counts start on {date}.",
+    "text": "国家和地区的统计从 {date} 开始。"
   },
   "stats.countries.title": {
     "source": "Countries and territories",
@@ -6688,6 +7232,14 @@
   "stats.languages.intro": {
     "source": "We detected {count} languages in the messages people send. English comes first, but {non_english} of the {classified} accounts we could classify also wrote in another language. The count comes from a sample of {sampled} messages, so it is a lower bound.",
     "text": "我们在用户发送的消息里识别出 {count} 种语言。英语排第一，但在 {classified} 个能识别语言的账户中，有 {non_english} 个也用过其他语言。这个数字来自 {sampled} 条消息的抽样，所以只是下限。"
+  },
+  "stats.languages.show_all": {
+    "source": "Show all {count} languages",
+    "text": "显示全部 {count} 种语言"
+  },
+  "stats.languages.show_top": {
+    "source": "Show the top {count}",
+    "text": "只显示前 {count} 种"
   },
   "stats.languages.title": {
     "source": "Languages people write in",
@@ -6778,8 +7330,8 @@
     "text": "{model}，每日 token 数。最忙的一天是 {date}：{value} 个 token。"
   },
   "stats.models.footnote": {
-    "source": "Each row is scaled to that model's busiest day. The first and last days are partial and drawn lighter. Hover or focus a row's bars for a day's value.",
-    "text": "每一行都按该模型最忙的那天缩放。第一天和最后一天的数据不完整，颜色画得浅一些。把鼠标移到或聚焦到某一行的柱子上，可以看到当天的数值。"
+    "source": "Each row is scaled to that model's busiest day. The first and last days are partial and drawn fainter. Hover or focus a row's bars for a day's value.",
+    "text": "每一行都按该模型最忙的那天缩放。第一天和最后一天的数据不完整，画得淡一些。把鼠标移到或聚焦到某一行的柱子上，可以看到当天的数值。"
   },
   "stats.models.intro": {
     "source": "Requests and tokens per day for each of the {count} models we offer.",
@@ -6842,8 +7394,12 @@
     "text": "{date} · 不完整的一天"
   },
   "stats.partial_note": {
-    "source": "The first and last days are partial and drawn lighter.",
-    "text": "第一天和最后一天的数据不完整，颜色画得浅一些。"
+    "source": "The first and last days are partial and drawn fainter.",
+    "text": "第一天和最后一天的数据不完整，画得淡一些。"
+  },
+  "stats.partial_week": {
+    "source": "Partial week",
+    "text": "不完整的一周"
   },
   "stats.requests": {
     "source": "Requests",
@@ -6983,8 +7539,8 @@
   },
   "terms.header.intro": [
     {
-      "source": "Last updated: June 20, 2026. These terms are a practical operating policy for using {app_name} and are not legal advice.",
-      "text": "最近更新：2026 年 6 月 20 日。本条款是使用 {app_name} 的实际运营规则，不构成法律意见。"
+      "source": "Last updated: December 7, 2026. These terms are a practical operating policy for using {app_name} and are not legal advice.",
+      "text": "最近更新：2026 年 12 月 7 日。本条款是使用 {app_name} 的实际运营规则，不构成法律意见。"
     },
     {
       "source": "Last updated: December 2, 2026. These terms are a practical operating policy for using {app_name} and are not legal advice.",
@@ -7076,8 +7632,8 @@
     }
   ],
   "terms.s5.body_2": {
-    "source": "We sanitize all text before analysis where feasible to reduce sensitive or identifying content in analysis workflows. Sanitization is not a guarantee that all sensitive information will be removed from logs, derived data, or third-party provider systems.",
-    "text": "在条件允许时，我们会在分析之前对所有文本进行清洗，以减少分析流程中的敏感或可识别信息。但清洗并不能保证日志、衍生数据或第三方提供方系统中的所有敏感信息都被清除。"
+    "source": "All data will be anonymized before they are used for research or released: we sanitize all text to remove or redact sensitive or identifying content. Sanitization is not a guarantee that all sensitive information will be removed from logs, derived data, or third-party provider systems.",
+    "text": "所有数据在用于研究或发布之前都会经过匿名化处理：我们会清洗所有文本，删除或遮盖其中的敏感或可识别信息。但清洗并不能保证日志、衍生数据或第三方提供方系统中的所有敏感信息都被清除。"
   },
   "terms.s5.body_3": {
     "source": "Logged requests are analyzed to study how the service is used, and anonymized data derived from them — such as sanitized prompts and responses, usage statistics, and routing metrics — may be published or open-sourced to support reproducible research. Any such release is intended to contain only de-identified data, but, as noted above, sanitization cannot guarantee that all sensitive information is removed.",
@@ -7412,8 +7968,8 @@
     "text": "已开启"
   },
   "two_factor.settings.password": {
-    "source": "Your password",
-    "text": "你的密码"
+    "source": "Current password",
+    "text": "当前密码"
   },
   "two_factor.settings.remove": {
     "source": "Turn off",
@@ -7522,5 +8078,57 @@
   "openinfra.shape.p90": {
     "source": "P90",
     "text": "P90"
+  },
+  "account.delete.will_sign_out_plain": {
+    "source": "sign it out on every device.",
+    "text": "它会在所有设备上退出登录。"
+  },
+  "dashboard.projects.archive_title": {
+    "source": "Archive Project",
+    "text": "归档项目"
+  },
+  "batches.create.errors.count_one": {
+    "source": "{count} problem: nothing can be submitted until it is fixed.",
+    "text": "共 {count} 个问题：修正之前不能提交。"
+  },
+  "batches.create.errors.count_other": {
+    "source": "{count} problems: nothing can be submitted until every one is fixed.",
+    "text": "共 {count} 个问题：全部修正之前不能提交。"
+  },
+  "batches.create.rows_one": {
+    "source": "{count} line",
+    "text": "{count} 行"
+  },
+  "batches.create.rows_other": {
+    "source": "{count} lines",
+    "text": "{count} 行"
+  },
+  "batches.create.recognized_one": {
+    "source": "Recognized: {type} · {count} request",
+    "text": "已识别：{type} · {count} 条请求"
+  },
+  "batches.create.recognized_other": {
+    "source": "Recognized: {type} · {count} requests",
+    "text": "已识别：{type} · {count} 条请求"
+  },
+  "batches.create.errors.custom_id": {
+    "source": "Custom ID",
+    "text": "自定义 ID"
+  },
+  "batches.create.temperature": {
+    "source": "Temperature",
+    "text": "温度"
+  },
+  "batches.create.max_tokens": {
+    "source": "Max tokens",
+    "text": "最大 token 数"
+  },
+  "dashboard.requests.copy_id": {
+    "source": "Copy request ID",
+    "text": "复制请求 ID"
+  },
+  "dashboard.requests.scroll_hint": {
+    "source": "Swipe to see cost and time →",
+    "text": "左右滑动查看费用和时间 →"
   }
 }

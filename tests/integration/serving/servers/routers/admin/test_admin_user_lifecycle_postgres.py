@@ -27,7 +27,7 @@ from serving.servers.routers import admin as admin_router
 pytest_plugins = ["tests.fixtures.auth_backend"]
 pytestmark = [pytest.mark.dbtest, pytest.mark.asyncio]
 
-ADMIN = {"Authorization": "Bearer test-admin-token"}
+ADMIN = {"Authorization": "Bearer test-admin-token-of-at-least-32-chars"}
 
 
 @pytest_asyncio.fixture

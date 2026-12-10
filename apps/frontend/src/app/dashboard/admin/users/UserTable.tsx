@@ -11,7 +11,13 @@ import {
   useState,
 } from 'react';
 import { CHECKBOX } from '@/components/features/admin/adminStyles';
+import {
+  ReauthPassword,
+  useConfirmsWithoutPassword,
+} from '@/components/features/admin/confirm/ReauthPassword';
+import { useSpendAdminSso } from '@/components/features/admin/confirm/adminSsoReauth';
 import { useConfirmAction } from '@/components/features/admin/confirm/useConfirmAction';
+import { hasRole } from '@/components/providers/AuthProvider';
 import { useMoney } from '@/lib/hooks/useMoney';
 import type {
   AdminModelVisibilityItem,
@@ -25,7 +31,7 @@ import type {
 } from '@/lib/api/admin';
 import { getUserDetail, listModelVisibility, unlinkUserSsoIdentity } from '@/lib/api/admin';
 import { useAccountToast } from '@/lib/hooks/useAccountToast';
-import { getErrorMessage } from '@/lib/utils/errors';
+import { APIError, getErrorMessage } from '@/lib/utils/errors';
 import { userAccountLabel, userAccountLabelKind } from '@/lib/utils/userLabel';
 import type { CostHistoryPoint, Density, FilterState, UserRow as UserRowType } from './types';
 import { UserRow } from './UserRow';
@@ -62,15 +68,24 @@ interface UserTableProps {
   onOpenedFromLink?: () => void;
   // Write handlers. Each throws on failure: a confirmation the table opens
   // stays open with the error, and a direct write shows it where it was made.
-  onApprove: (userId: string) => Promise<void>;
-  /** Approves the selected pending users in one request. */
+  // `password` confirms the write: the signed-in administrator's password, or
+  // '' when a code or a fresh single sign-on confirms. It is passed (in
+  // `onUpdate`, in the patch) for an action that takes an administrator away,
+  // for one that makes an account with a role above free active again, and
+  // once the gateway asks for it; never otherwise.
+  onApprove: (userId: string, password?: string) => Promise<void>;
+  /** Approves the selected pending users in one request; never one that gets a role. */
   onApproveMany: (userIds: string[]) => Promise<void>;
-  onReject: (userId: string, reason: string) => Promise<void>;
+  onReject: (userId: string, reason: string, password?: string) => Promise<void>;
   onUpdate: (userId: string, patch: UpdateUserData) => Promise<void>;
-  onSuspend: (userId: string, suspensionMessage?: string | null) => Promise<void>;
-  onResume: (userId: string) => Promise<void>;
-  onDelete: (userId: string, reason: string) => Promise<void>;
-  onHardDelete: (userId: string, reason: string) => Promise<void>;
+  onSuspend: (
+    userId: string,
+    suspensionMessage?: string | null,
+    password?: string,
+  ) => Promise<void>;
+  onResume: (userId: string, password?: string) => Promise<void>;
+  onDelete: (userId: string, reason: string, password?: string) => Promise<void>;
+  onHardDelete: (userId: string, reason: string, password?: string) => Promise<void>;
 }
 
 /** Whether the open confirmation is writing; fields inside it lock meanwhile. */
@@ -109,7 +124,7 @@ function DialogTextField({
         rows={rows}
         maxLength={maxLength}
         placeholder={placeholder}
-        className="mt-1 w-full rounded-md border border-gray-300 px-2.5 py-1.5 text-[13px] font-normal text-gray-900 placeholder:text-gray-400 focus:border-gray-500 focus:outline-none disabled:opacity-60"
+        className="mt-1 w-full rounded-md border border-gray-300 bg-white px-2.5 py-1.5 text-[13px] font-normal text-gray-900 placeholder:text-gray-500 focus:border-gray-500 focus:outline-none disabled:opacity-60"
       />
     </label>
   );
@@ -155,6 +170,12 @@ export function UserTable(props: UserTableProps) {
   const [availableModels, setAvailableModels] = useState<AdminModelVisibilityItem[]>([]);
   const confirmation = useConfirmAction();
   const toast = useAccountToast();
+  // Taking an administrator away, or giving one back, is confirmed by the
+  // signed-in administrator, as raising a role is: the gateway asks for it,
+  // and the admin token cannot give it.
+  const password = useRef('');
+  const withoutPassword = useConfirmsWithoutPassword();
+  const spendSso = useSpendAdminSso();
   // The rows on screen now, for a confirmation opened before a refetch.
   const usersRef = useRef(users);
   useEffect(() => {
@@ -338,6 +359,41 @@ export function UserTable(props: UserTableProps) {
 
   const labelOf = (user: AdminUser | UserRowType) => userAccountLabel(user) || user.id;
 
+  /** Whether an action that takes `user` away is confirmed: it holds the admin role. */
+  const isAdministrator = (user: AdminUser | UserRowType) => user.role === 'admin';
+
+  /**
+   * Whether making `user` active again is confirmed: it comes back with a role
+   * above free, which is giving it that role.
+   */
+  const comesBackWithRole = (user: AdminUser | UserRowType) => hasRole(user.role, 'pro');
+
+  /** Whether the gateway asks the signed-in administrator to confirm the write. */
+  const asksForConfirmation = (err: unknown) =>
+    err instanceof APIError && err.code === 'ADMIN_CONFIRMATION_REQUIRED';
+
+  /** What a dialog about an administrator adds: why it asks, and the password. */
+  const administratorConfirmation = (why: string) => (
+    <div className="space-y-2">
+      <p>
+        {why}
+        {withoutPassword ? null : ' Confirm with your password.'}
+      </p>
+      <ReauthPassword valueRef={password} label="Your password" />
+    </div>
+  );
+
+  /**
+   * Make a write the signed-in administrator confirms: with the password typed
+   * in the dialog, or '' when a code or a fresh single sign-on confirms instead.
+   */
+  const confirmed = async (write: (given: string) => Promise<void>) => {
+    const given = password.current;
+    if (!given && !withoutPassword) throw new Error('Enter your password to confirm.');
+    await spendSso(() => write(withoutPassword ? '' : given));
+    password.current = '';
+  };
+
   // An edit saved from the detail panel: one update, then show what was saved.
   const updateDetail = async (patch: UpdateUserData) => {
     if (!expandedId || !detail) return;
@@ -399,9 +455,7 @@ export function UserTable(props: UserTableProps) {
         prev && prev.id === userId
           ? {
               ...prev,
-              sso_identities: (prev.sso_identities ?? []).filter(
-                (identity) => identity.id !== identityId,
-              ),
+              sso_identities: prev.sso_identities.filter((identity) => identity.id !== identityId),
             }
           : prev,
       );
@@ -409,14 +463,83 @@ export function UserTable(props: UserTableProps) {
     toast.success('Single sign-on identity unlinked.');
   };
 
-  // Approve, Reactivate and Resume act on the click. A failure is toasted, as
-  // the handler toasts a success.
-  const apply = async (run: () => Promise<void>) => {
-    const failure = await confirmation.perform({ run });
-    if (failure) toast.error(failure);
+  type RestoreVerb = 'Approve' | 'Reactivate' | 'Resume';
+
+  // An account's role comes back with it, so making one with a role above
+  // free active again asks first, and the administrator confirms, as giving
+  // it that role does. `asked` is the gateway's sentence when it asked for a
+  // role the list did not show: the admin role an address in ADMIN_EMAILS is
+  // given, or a role changed since the list was read.
+  const requestRestore = (
+    user: AdminUser | UserRowType,
+    verb: RestoreVerb,
+    busyLabel: string,
+    write: (given?: string) => Promise<void>,
+    asked?: string,
+  ) => {
+    const label = labelOf(user);
+    const administrator = isAdministrator(user);
+    let title = `${verb} ${label}?`;
+    let why = asked ?? '';
+    if (asked === undefined && administrator) {
+      title = `${verb} the administrator ${label}?`;
+      why = 'The account has the admin role: it can change every setting and every account again.';
+    } else if (asked === undefined) {
+      title = `${verb} ${label} with the ${user.role} role?`;
+      why = `The account has the ${user.role} role: it reaches that role's models and the provider keys reserved for it again.`;
+    }
+    password.current = '';
+    confirmation.request({
+      title,
+      body: administratorConfirmation(why),
+      confirmLabel: verb,
+      busyLabel,
+      tone: administrator || asked !== undefined ? 'danger' : 'default',
+      run: async () => {
+        ensureListed(user.id, label);
+        await confirmed(write);
+      },
+    });
   };
 
-  const approve = (user: UserRowType) => void apply(() => props.onApprove(user.id));
+  /**
+   * Approve, reactivate or resume `user`. One that comes back free is written
+   * on the click, a failure toasted as the handler toasts a success; one with
+   * a role is asked first (`requestRestore`). When the gateway asks to confirm
+   * a write sent without asking, the same confirmation opens and sends it
+   * again with the answer.
+   */
+  const restore = async (
+    user: AdminUser | UserRowType,
+    verb: RestoreVerb,
+    busyLabel: string,
+    write: (given?: string) => Promise<void>,
+  ) => {
+    if (comesBackWithRole(user)) {
+      requestRestore(user, verb, busyLabel, write);
+      return;
+    }
+    const asked: { message?: string } = {};
+    const failure = await confirmation.perform({
+      run: async () => {
+        try {
+          await write();
+        } catch (err) {
+          if (!asksForConfirmation(err)) throw err;
+          asked.message = getErrorMessage(err);
+        }
+      },
+    });
+    if (failure) toast.error(failure);
+    else if (asked.message !== undefined) {
+      requestRestore(user, verb, busyLabel, write, asked.message);
+    }
+  };
+
+  const approve = (user: UserRowType) =>
+    void restore(user, 'Approve', 'Approving…', (given) =>
+      given === undefined ? props.onApprove(user.id) : props.onApprove(user.id, given),
+    );
 
   // A batch approval names everyone it will approve before it does.
   const requestApproveSelected = () => {
@@ -469,6 +592,8 @@ export function UserTable(props: UserTableProps) {
   const requestReject = (user: UserRowType) => {
     const label = labelOf(user);
     const reason = { value: '' };
+    const administrator = isAdministrator(user);
+    password.current = '';
     confirmation.request({
       title: `Reject ${label}?`,
       body: (
@@ -477,6 +602,11 @@ export function UserTable(props: UserTableProps) {
             Their registration is rejected. The user will see this reason in their pending-approval
             state.
           </p>
+          {administrator
+            ? administratorConfirmation(
+                'The account has the admin role: a rejected account is never approved.',
+              )
+            : null}
           <DialogTextField
             label="Reason for rejection (required)"
             placeholder="Reason for rejection..."
@@ -493,7 +623,8 @@ export function UserTable(props: UserTableProps) {
         const text = reason.value.trim();
         if (!text) throw new Error('Enter a reason for the rejection.');
         ensureListed(user.id, label);
-        await props.onReject(user.id, text);
+        if (administrator) await confirmed((given) => props.onReject(user.id, text, given));
+        else await props.onReject(user.id, text);
       },
     });
   };
@@ -501,11 +632,18 @@ export function UserTable(props: UserTableProps) {
   const requestSuspend = (user: AdminUser) => {
     const label = labelOf(user);
     const message = { value: '' };
+    const administrator = isAdministrator(user);
+    password.current = '';
     confirmation.request({
       title: `Suspend ${label}?`,
       body: (
         <>
           <p>The user will be unable to authenticate or use their API key while suspended.</p>
+          {administrator
+            ? administratorConfirmation(
+                'The account has the admin role: suspending it takes that access away.',
+              )
+            : null}
           <DialogTextField
             label="Message shown to the user at login (optional)"
             placeholder="e.g. Your account was suspended for a policy violation. Contact support to appeal."
@@ -521,49 +659,56 @@ export function UserTable(props: UserTableProps) {
       tone: 'danger',
       run: async () => {
         ensureListed(user.id, label);
-        await props.onSuspend(user.id, message.value.trim() ? message.value.trim() : null);
+        const text = message.value.trim() ? message.value.trim() : null;
+        if (administrator) await confirmed((given) => props.onSuspend(user.id, text, given));
+        else await props.onSuspend(user.id, text);
         collapse();
       },
     });
   };
 
   const reactivate = (user: AdminUser) =>
-    void apply(async () => {
-      await props.onUpdate(user.id, { status: 'active' });
+    void restore(user, 'Reactivate', 'Reactivating…', async (given) => {
+      await props.onUpdate(
+        user.id,
+        given === undefined ? { status: 'active' } : { status: 'active', password: given },
+      );
       collapse();
     });
 
   const resume = (user: AdminUser) =>
-    void apply(async () => {
-      await props.onResume(user.id);
+    void restore(user, 'Resume', 'Resuming…', async (given) => {
+      await (given === undefined ? props.onResume(user.id) : props.onResume(user.id, given));
       collapse();
     });
 
   const requestDelete = (user: AdminUser) => {
     const label = labelOf(user);
-    const reason = { value: '' };
+    const administrator = isAdministrator(user);
+    password.current = '';
     confirmation.request({
       title: `Delete ${label}?`,
       body: (
         <>
           <p>This will revoke API keys, purge sessions, and set the account to deleted.</p>
-          <DialogTextField
-            label="Reason for deletion (required)"
-            placeholder="Reason for deletion..."
-            onChange={(value) => {
-              reason.value = value;
-            }}
-          />
+          {administrator
+            ? administratorConfirmation(
+                'The account has the admin role: deleting it takes that access away.',
+              )
+            : null}
         </>
       ),
+      requireReason: {
+        label: 'Reason for deletion (required)',
+        placeholder: 'Reason for deletion...',
+      },
       confirmLabel: 'Delete',
       busyLabel: 'Deleting…',
       tone: 'danger',
-      run: async () => {
-        const text = reason.value.trim();
-        if (!text) throw new Error('Enter a reason for the deletion.');
+      run: async (reason) => {
         ensureListed(user.id, label);
-        await props.onDelete(user.id, text);
+        if (administrator) await confirmed((given) => props.onDelete(user.id, reason, given));
+        else await props.onDelete(user.id, reason);
         collapse();
       },
     });
@@ -576,15 +721,19 @@ export function UserTable(props: UserTableProps) {
     const identifier = userAccountLabel(user);
     if (!identifier) return;
     const reason = { value: '' };
+    const administrator = isAdministrator(user);
+    password.current = '';
     confirmation.request({
       title: `Permanently delete ${identifier}?`,
       body: (
         <>
           <p>
             This will <span className="font-semibold text-red-700">permanently wipe</span> the user
-            row, all API keys, all api_logs, and prior audit-log entries for this user. This action{' '}
+            row, all API keys, all api_logs, and prior audit-log entries for this user, but for who
+            gave it the admin role or took it away. This action{' '}
             <span className="font-semibold">cannot be undone</span>.
           </p>
+          {administrator ? administratorConfirmation('The account has the admin role.') : null}
           <p>
             Type the user&apos;s {IDENTIFIER_NAME[userAccountLabelKind(user)]} below to confirm.
           </p>
@@ -604,7 +753,9 @@ export function UserTable(props: UserTableProps) {
       requireText: identifier,
       run: async () => {
         ensureListed(user.id, identifier);
-        await props.onHardDelete(user.id, reason.value.trim());
+        const text = reason.value.trim();
+        if (administrator) await confirmed((given) => props.onHardDelete(user.id, text, given));
+        else await props.onHardDelete(user.id, text);
         collapse();
       },
     });
@@ -642,7 +793,7 @@ export function UserTable(props: UserTableProps) {
         <table className="min-w-full text-sm">
           <thead>
             {/* Column groups make the wide metric block scannable. */}
-            <tr className="border-b border-gray-100 bg-gray-50/70 text-[10px] font-semibold uppercase tracking-wider text-gray-400">
+            <tr className="border-b border-gray-100 bg-gray-50/70 text-[10px] font-semibold uppercase tracking-wider text-gray-500">
               <th
                 colSpan={fixedColumns}
                 className="sticky left-0 z-10 bg-gray-50 px-3 pt-2 text-left"
@@ -690,7 +841,7 @@ export function UserTable(props: UserTableProps) {
                 sortHeader({ col: 'cost_today', label: 'Today', className: edge('today') })}
               {visible.has('trend') && (
                 <th
-                  className={`w-16 px-2 py-2 text-left align-bottom font-medium normal-case text-gray-400 ${edge('trend')}`}
+                  className={`w-16 px-2 py-2 text-left align-bottom font-medium normal-case text-gray-500 ${edge('trend')}`}
                 >
                   7d
                 </th>
@@ -785,7 +936,7 @@ export function UserTable(props: UserTableProps) {
           <tbody>
             {users.length === 0 && (
               <tr>
-                <td colSpan={colSpan} className="px-4 py-12 text-center text-[13px] text-gray-400">
+                <td colSpan={colSpan} className="px-4 py-12 text-center text-[13px] text-gray-500">
                   No users match your filters.
                 </td>
               </tr>
@@ -820,6 +971,11 @@ export function UserTable(props: UserTableProps) {
                 usage_alltime_usd: Number(u.usage_alltime_usd),
                 usage_alltime_requests: u.usage_alltime_requests,
                 usage_alltime_tokens: u.usage_alltime_tokens,
+                usage_alltime_prompt_tokens: u.usage_alltime_prompt_tokens,
+                usage_alltime_completion_tokens: u.usage_alltime_completion_tokens,
+                usage_alltime_cache_read_tokens: u.usage_alltime_cache_read_tokens,
+                organization: u.organization,
+                tags: u.tags,
               };
               const isExpanded = expandedId === u.id;
               return (
@@ -869,6 +1025,7 @@ export function UserTable(props: UserTableProps) {
                               onRequestHardDelete={requestHardDelete}
                               onTagsChanged={refreshDetail}
                               onKeyRotated={refreshDetail}
+                              onPhoneRemoved={refreshDetail}
                             />
                           ) : null}
                         </div>

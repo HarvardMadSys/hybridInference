@@ -167,7 +167,7 @@ export function readCapabilityDraft(draft: CapabilityDraft): CapabilityDraftRead
 /**
  * Whether two declarations are the same as this form shows them. Text input is
  * implied: the form always sends it, so a declaration without it (which
- * models.yaml does not refuse) is not a different one.
+ * the model catalog does not refuse) is not a different one.
  */
 export function sameCapabilities(a: RouteCapabilities, b: RouteCapabilities) {
   const modalities = (capabilities: RouteCapabilities) =>
@@ -216,7 +216,7 @@ function sameEffortRows(a: EffortRow[], b: EffortRow[]) {
 export function capabilityDefaultsLabel(route: Pick<ProviderRoute, 'source'>) {
   return route.source === 'runtime'
     ? 'Default from when this route was added'
-    : 'Default from models.yaml';
+    : 'Default from model catalog';
 }
 
 /** "text, images and audio" */
@@ -392,7 +392,7 @@ function ReasoningEffortFields({
               disabled={disabled}
               className={`${FIELD_CLASS} mt-0`}
             />
-            <span aria-hidden className="text-gray-400">
+            <span aria-hidden className="text-gray-500">
               →
             </span>
             <input
@@ -559,7 +559,7 @@ export function RouteCapabilityFields({
           declared.
         </p>
       )}
-      <p className="mt-1 text-[11px] leading-5 text-gray-400">{help}</p>
+      <p className="mt-1 text-[11px] leading-5 text-gray-500">{help}</p>
       <ReasoningEffortFields
         idPrefix={idPrefix}
         rows={draft.effortRows}

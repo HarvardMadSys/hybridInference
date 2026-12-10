@@ -2,8 +2,12 @@
 
 Add a model in **Admin → Routing → Create model**: choose its router, pricing,
 context and output limits, input capabilities, required role and first
-provider route, then verify the route and save. Route edits apply across all
-backend processes without a restart.
+provider route, then verify the route and save. A required role other than
+admin opens the model to other accounts, and so does an id that
+`API_KEY_AUTHORIZATION_RESERVED_MODELS` reserves for an application, whose users
+reach the model whatever its role. Saving such a model asks you to confirm
+first, with a code, your password or a new single sign-on. Route edits apply
+across all backend processes without a restart.
 
 A provider with its own protocol needs an adapter first; see
 [Writing a Provider Adapter](provider-adapters.md). Local inference servers use
@@ -16,8 +20,9 @@ The model registry is the `MODEL_CATALOG` JSON setting in PostgreSQL, edited in
 **Create model** does not offer. No model file is read, and a fresh gateway has
 no models.
 
-Store credentials as secret settings and reference them as `${NAME}`; the
-catalog refuses inline credentials. A catalog change is marked
+Store credentials, browser session cookies included, as secret settings and
+reference them as `${NAME}`; the catalog refuses inline credentials, which it
+recognizes by the key they sit under. A catalog change is marked
 **Restart required** and applies after `make restart s=backend`. A minimal
 entry is in [The model registry](configuration.md#the-model-registry), and every
 field is in the [Configuration Reference](#configuration-reference).
@@ -26,8 +31,10 @@ field is in the [Configuration Reference](#configuration-reference).
 
 Delete the model's last route in **Admin → Routing**. That removes the model
 from `MODEL_CATALOG`: it stops serving at once, other processes drop it at
-their next refresh, and the next start does not register it. Deleting a route
-while others remain only hides that route until you **Restore** it.
+their next refresh, and the next start does not register it. Its required role
+goes with it, so Admin asks you to confirm first, with a code, your password or
+a new single sign-on; `ADMIN_TOKEN` cannot. Deleting a route while others
+remain only hides that route until you **Restore** it.
 
 ## Verify it through the gateway
 
@@ -60,14 +67,14 @@ Most fields can also be set on a route, where the route's value wins. `id` and
 | `input_modalities` | list[string] | `["text"]` | `text`, `image` |
 | `output_modalities` | list[string] | `["text"]` | `text` |
 | `context_length` | int | 8192 | Context window |
-| `max_output_length` | int | 4096 | `max_tokens` is clamped to it |
+| `max_output_length` | int | 4096 | `max_tokens` is clamped to it, except on the native Anthropic `/v1/messages` passthrough, which forwards it unchanged. A stream cut off after reasoning it did not show is billed at least the `max_tokens` sent, or this limit for a request sent without one, unless the time the upstream ran bounds it lower ([Authentication and quota](architecture.md#2-authentication-and-quota)), so give a reasoning model its real limit |
 | `supports_tools` | bool | false | Function calling |
 | `supports_structured_output` | bool | false | JSON mode |
 | `supported_params` | list[string] | `temperature`, `top_p`, `max_tokens` | Parameters forwarded upstream |
 | `reasoning_efforts` | list[string] | | Values `reasoning_effort` accepts; read only when `supported_params` includes `reasoning_effort`. No default, because models differ. See [Reasoning effort in the model listings](#reasoning-effort-in-the-model-listings) |
 | `on_demand` | bool | false | Loaded on demand on shared GPUs. Shown in `/v1/models`; RouteWise's latency prober skips it |
-| `processor` | string | auto | Output processor for `OpenAICompatAdapter`: `default`, `glm`, `qwen_coder` or `think_block` |
-| `extra_body` | dict | | Fields merged into OpenAI-compatible request bodies; core fields and client parameters win |
+| `processor` | string | auto | Output processor for `OpenAICompatAdapter`: `default`, `glm`, `qwen_coder` or `think_block`. `think_block`, the default when the model name sent upstream contains `minimax`, removes `<think>` blocks from the answer; their text is still billed as output |
+| `extra_body` | dict | | Fields merged into OpenAI-compatible request bodies; core fields and client parameters win. A reasoning control here (`reasoning_effort`, `reasoning`, `thinking`) counts as asking the upstream to reason when a cut-off stream is billed ([Authentication and quota](architecture.md#2-authentication-and-quota)) |
 | `priority_scheduling` | bool | false | Normally set per route; see [Prioritizing decode on an sglang route](add-local-model.md#prioritizing-decode-on-an-sglang-route) |
 | `admission` | string | | Which admission process answers at this endpoint in the engine's place. `"nimbus"`: a Nimbus router in admission-only mode beside the engine; its 409 with a `nimbus` object in the body is read as a decline, a request that reached no engine, and not as an upstream error. Route-level only |
 | `route_metadata` | dict | | Free-form metadata for routing strategies |
@@ -75,6 +82,16 @@ Most fields can also be set on a route, where the route's value wins. `id` and
 | `pricing_currency` | string | `USD` | `USD` or `CNY`, for `pricing` and `pricing_schedule`; see [Accounting Currency](accounting.md) |
 | `pricing_schedule` | dict | | Price windows by time of day; see [Calendar-aware prices](#calendar-aware-prices) |
 | `pricing_source` | dict | | Follow a provider's published prices; see [Automatic DeepSeek prices](#automatic-deepseek-prices). `null` on a route keeps that route's own prices |
+
+A request is charged its route's `pricing`, one price for each kind of token
+whatever the request asks for: `input_cache_writes` is the price of a
+five-minute cache write, and no price depends on the prompt's length. On a
+route served by the native Anthropic adapter, the gateway refuses what
+Anthropic bills above these prices, such as a one-hour cache or fast mode (see
+[What the Gateway Refuses](claude-code-setup.md#what-the-gateway-refuses)). A
+request to a provider that bills long prompts at a higher rate is still charged
+at these prices: give such a model the prices of its long-prompt rate, or a
+long prompt costs the operator more than the gateway charges for it.
 
 A model also takes `route` (below), `router` and `router_params` (see
 [Choosing a router per model](routing.md#choosing-a-router-per-model)), and
@@ -292,8 +309,9 @@ A route takes the model fields above, plus:
 | `optional` | bool | Skip only this route, with a warning, when a `${VAR}` key, `base_url` or `embeddings_path` is unset or blank |
 | `provider`, `provider_display_name` | string | Dashboard label and display name; they do not select an adapter. See [Naming a route in the dashboard](add-local-model.md#naming-a-route-in-the-dashboard) |
 | `provider_type` | string | RouteWise cost category: `on_demand`, `quota` or `concurrency` |
-| `deployment_type` | string | Admission class: `auto` (default; recognizes loopback and Docker-host addresses), `self_hosted` (an engine you run, also on a LAN) or `provider_api` (provider-key concurrency, even through a loopback proxy). See [Outbound concurrency](routing.md#outbound-concurrency) |
-| `include_usage_in_stream` | bool | Ask an OpenAI-compatible upstream for a final usage chunk, so cached and tool-call tokens are measured, not estimated. On by default for `deepseek`, `zai`, `kimi`, `minimax`, `vllm` and `sglang`. Set `false` for an endpoint that rejects unknown fields. Route-only, and must be a real boolean. OpenRouter always asks for usage |
+| `deployment_type` | string | Admission class: `self_hosted` (an engine you run, also on a LAN) or `provider_api` (provider-key concurrency, even through a loopback proxy). When omitted in the model catalog, boot infers `self_hosted` for loopback and Docker-host addresses and `provider_api` otherwise. See [Outbound concurrency](routing.md#outbound-concurrency) |
+| `include_usage_in_stream` | bool | Ask an OpenAI-compatible upstream for a final usage chunk, so cached, tool-call and reasoning tokens are measured, not estimated. On by default for `deepseek`, `zai`, `kimi`, `minimax`, `vllm` and `sglang`. Turn it on for a route to an upstream that hides its reasoning: without usage, a finished stream is billed for its visible text alone, and a route marked `hides_reasoning` is refused. Set `false` for an endpoint that rejects unknown fields. Route-only, and must be a real boolean. OpenRouter always asks for usage |
+| `hides_reasoning` | bool | The upstream reasons without being asked and streams none of its reasoning, as some hosted reasoning models do by default. Every request to the route then counts as asking for reasoning unless its body turns reasoning off, so a stream cut off after an answer with no reasoning text before it is billed a floor for the reasoning ([Authentication and quota](architecture.md#2-authentication-and-quota)). The route must ask for stream usage (`include_usage_in_stream`; on a kind a backend extension serves, only the route's own `true` counts), or the catalog refuses it: a stream that runs to its end would be billed for its visible text alone. Give the route an accurate `max_output_length`: the floor falls back to it when a request is sent without `max_tokens`. A client's reasoning-off control disarms the floor wherever the route passes it on: a `reasoning_effort` of `none` (when `supported_params` names it, or the route's effort map sends `none` for a level) or a `thinking` object of `type` `disabled` (when `supported_params` names it). Pass neither on to a model that reasons regardless of them. Default `false`. Route-only, must be a real boolean, and only on an OpenAI-compatible kind or `openrouter`: `anthropic`, `claude` and `gemini` read their reasoning from the stream. Admin keeps it when it copies the route's settings for a new route of the model, refuses to add or move a route that would then ask for no stream usage, and does not apply such a saved route at start: declare it in the catalog |
 | `routewise_pool`, `quota_pool`, `concurrency_pool`, `quota_source`, `quota`, `concurrency` | | RouteWise pool and budget metadata |
 | `reasoning_effort_map` | dict | Route-only; see [Mapping reasoning-effort levels on a route](#mapping-reasoning-effort-levels-on-a-route) |
 
@@ -371,8 +389,8 @@ routing policy can also shift weights between local and remote routes. See
 
 ## OpenRouter routes
 
-Add the OpenRouter key in **Admin → Providers** (the keys are on its overview
-page), then create the model and its OpenRouter route in **Admin → Routing**.
+Add the OpenRouter key in **Admin → Routing → Providers** (the keys are below
+the provider list), then create the model and its OpenRouter route in **Admin → Routing**.
 `config/examples/models.openrouter.json` is an example catalog to import into
 `MODEL_CATALOG`, including a local model with an OpenRouter fallback. Add the
 keys it references as secret settings first, and check its model ids and
@@ -422,7 +440,7 @@ page. 402 and 403 do not count by themselves, but on an `api_keys:` pool they
 rotate and then mute the key, so an account out of credit soon has no usable key
 and the circuit opens. 403 does not page, because providers also use it to
 refuse single requests. If every OpenRouter request returns 401, the gateway's
-key is wrong: check it in **Admin → Providers**.
+key is wrong: check it in **Admin → Routing → Providers**.
 
 ## Troubleshooting
 
@@ -430,7 +448,7 @@ key is wrong: check it in **Admin → Providers**.
 
 - At startup the backend logs `Registered N routes from the database route
   catalog`, or an error when the catalog is empty or was refused
-  (`The model catalog (MODEL_CATALOG in Admin > Providers > Models) was not
+  (`The model catalog (MODEL_CATALOG in Admin > Routing > Models) was not
   registered: …`).
 - A route whose `${VAR}` key or `base_url` is unset drops its model, and the log
   names the model and the variable. Mark the route `optional: true` to drop only

@@ -83,8 +83,7 @@ def auth_test_env():
             "JWT_SECRET_KEY": "test-secret-key-32-chars-long!!",
             "BASE_URL": "http://test",
             "METRICS_ENABLED": "0",
-            "SIGNUP_DEFAULT_DAILY_QUOTA_USD": "10.00",
-            "ADMIN_TOKEN": "test-admin-token",
+            "ADMIN_TOKEN": "test-admin-token-of-at-least-32-chars",
             "TURNSTILE_SECRET_KEY": "",
         }
     )

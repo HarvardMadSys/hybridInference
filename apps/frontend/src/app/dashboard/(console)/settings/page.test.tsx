@@ -14,7 +14,9 @@ vi.mock('@/components/providers', () => ({
 }));
 const api = vi.hoisted(() => ({
   bindEmail: vi.fn(),
+  resendVerification: vi.fn(),
   sendPhoneCode: vi.fn(),
+  unbindPhone: vi.fn(),
   updatePassword: vi.fn(),
 }));
 // The requests single sign-on makes; what reads a code or a refusal stays real.
@@ -43,7 +45,9 @@ vi.mock('react-hot-toast', () => ({ default: { success: vi.fn(), error: vi.fn() 
 vi.mock('@/lib/api/auth', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/api/auth')>()),
   bindEmail: api.bindEmail,
+  resendVerification: api.resendVerification,
   sendPhoneCode: api.sendPhoneCode,
+  unbindPhone: api.unbindPhone,
 }));
 vi.mock('@/lib/api/user', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/api/user')>()),
@@ -66,7 +70,9 @@ beforeEach(() => {
     email: 'new@e2e-mail.org',
     email_verified: false,
   });
+  api.resendVerification.mockReset().mockResolvedValue({ message: 'sent' });
   api.sendPhoneCode.mockReset().mockResolvedValue({ message: 'sent', retry_after: 60 });
+  api.unbindPhone.mockReset().mockResolvedValue({ message: 'Phone number removed.' });
   api.updatePassword.mockReset().mockResolvedValue({ message: 'Password changed successfully.' });
   sso.listSsoIdentities.mockReset().mockResolvedValue([]);
   sso.onlyProvider = null;
@@ -153,6 +159,78 @@ describe('account phone binding', () => {
     expect(screen.queryByRole('heading', { name: 'Change Password' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Bind mobile number' })).not.toBeInTheDocument();
   });
+
+  it('asks a binding account for its current password', () => {
+    renderSettings(true);
+    const phone = screen.getByRole('heading', { name: 'Mobile Number' }).closest('section')!;
+    expect(within(phone).getByLabelText(/^Current password/)).toHaveAttribute('type', 'password');
+  });
+
+  it('removes a verified number once the owner gives its password, and says others were signed out', async () => {
+    user = { ...user, phone: '+8613812345678', phone_verified: true };
+    renderSettings(true);
+    const phone = screen.getByRole('heading', { name: 'Mobile Number' }).closest('section')!;
+    fireEvent.click(within(phone).getByRole('button', { name: 'Remove number' }));
+    expect(
+      within(phone).getByText(/every other device signed in to it is signed out/),
+    ).toBeInTheDocument();
+
+    fireEvent.click(within(phone).getByRole('button', { name: 'Remove number' }));
+    expect(
+      await within(phone).findByText('Enter your current password to remove this number.'),
+    ).toBeInTheDocument();
+    expect(api.unbindPhone).not.toHaveBeenCalled();
+
+    fireEvent.change(within(phone).getByLabelText('Current password'), {
+      target: { value: 'current-password' },
+    });
+    fireEvent.click(within(phone).getByRole('button', { name: 'Remove number' }));
+    await waitFor(() =>
+      expect(api.unbindPhone).toHaveBeenCalledExactlyOnceWith({ password: 'current-password' }),
+    );
+    await waitFor(() =>
+      expect(toast.success).toHaveBeenCalledWith(
+        'Mobile number removed. Every other device was signed out.',
+      ),
+    );
+    expect(refreshUser).toHaveBeenCalled();
+  });
+
+  it("says why the number stays when it is the account's only way in", async () => {
+    user = { ...user, phone: '+8613812345678', phone_verified: true };
+    const onlyWayIn =
+      'This phone number is the only way to sign in to this account. Add an email ' +
+      'address and a password, or connect single sign-on, before removing it.';
+    // What jsonOrThrow makes of a 409: the code is the sign-up one.
+    api.unbindPhone.mockRejectedValueOnce(new APIError('USER_ALREADY_EXISTS', onlyWayIn, 409));
+    vi.mocked(toast.success).mockClear();
+    renderSettings(true);
+    const phone = screen.getByRole('heading', { name: 'Mobile Number' }).closest('section')!;
+    fireEvent.click(within(phone).getByRole('button', { name: 'Remove number' }));
+    fireEvent.change(within(phone).getByLabelText('Current password'), {
+      target: { value: 'current-password' },
+    });
+    fireEvent.click(within(phone).getByRole('button', { name: 'Remove number' }));
+    expect(await within(phone).findByText(onlyWayIn)).toBeInTheDocument();
+    expect(within(phone).queryByText('This email is already registered')).not.toBeInTheDocument();
+    expect(toast.success).not.toHaveBeenCalled();
+  });
+
+  it('asks a phone-only account to set a password before it removes its number', () => {
+    user = {
+      ...user,
+      email: null,
+      phone: '+8613812345678',
+      phone_verified: true,
+      has_password: false,
+    };
+    renderSettings(true);
+    const phone = screen.getByRole('heading', { name: 'Mobile Number' }).closest('section')!;
+    expect(
+      within(phone).getByText('To remove this number, set a password for this account first.'),
+    ).toBeInTheDocument();
+    expect(within(phone).queryByRole('button', { name: 'Remove number' })).not.toBeInTheDocument();
+  });
 });
 
 describe('a member of an organization, who signs in through single sign-on only', () => {
@@ -227,6 +305,52 @@ describe('a member of an organization, who signs in through single sign-on only'
   });
 });
 
+describe('the email address of an account', () => {
+  const emailSection = () =>
+    screen.getByRole('heading', { name: 'Email Address' }).closest('section')!;
+
+  it('is marked verified only once its owner proved it', () => {
+    user = { ...user, email_verified: true };
+    renderSettings(false);
+    const section = emailSection();
+
+    expect(within(section).getByText('Verified')).toBeInTheDocument();
+    expect(
+      within(section).getByText(
+        'Your verified email address for signing in and receiving account notifications.',
+      ),
+    ).toBeInTheDocument();
+    expect(
+      within(section).queryByRole('button', { name: 'Send a verification link' }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('is marked unverified while nobody proved it, and gets a link on request', async () => {
+    // Signed up while the deployment did not ask for verification.
+    user = { ...user, email_verified: false };
+    renderSettings(false);
+    const section = emailSection();
+
+    expect(within(section).getByText('Not verified')).toBeInTheDocument();
+    expect(within(section).queryByText('Verified')).not.toBeInTheDocument();
+    expect(
+      within(section).getByText(
+        'The email address you sign in with. Verify it to receive account notifications.',
+      ),
+    ).toBeInTheDocument();
+
+    fireEvent.click(within(section).getByRole('button', { name: 'Send a verification link' }));
+
+    await waitFor(() => expect(api.resendVerification).toHaveBeenCalledWith('user@example.test'));
+    expect(
+      await within(section).findByText(
+        'We sent a verification link to user@example.test. Follow it to verify the address.',
+      ),
+    ).toBeInTheDocument();
+    expect(api.bindEmail).not.toHaveBeenCalled();
+  });
+});
+
 describe('an account that signs in with a login name', () => {
   const setupAdmin = () => ({
     ...user,
@@ -253,7 +377,9 @@ describe('an account that signs in with a login name', () => {
     ).toBeInTheDocument();
     expect(api.bindEmail).not.toHaveBeenCalled();
 
-    fireEvent.change(screen.getByLabelText(/^Current password/), { target: { value: 'Secret-1' } });
+    fireEvent.change(within(section).getByLabelText(/^Current password/), {
+      target: { value: 'Secret-1' },
+    });
     fireEvent.click(screen.getByRole('button', { name: 'Send verification email' }));
     await waitFor(() =>
       expect(api.bindEmail).toHaveBeenCalledWith({
@@ -278,7 +404,9 @@ describe('an account that signs in with a login name', () => {
     fireEvent.change(section.querySelector('input[type=email]')!, {
       target: { value: 'admin@e2e-mail.org' },
     });
-    fireEvent.change(screen.getByLabelText(/^Current password/), { target: { value: 'Secret-1' } });
+    fireEvent.change(within(section).getByLabelText(/^Current password/), {
+      target: { value: 'Secret-1' },
+    });
     fireEvent.click(screen.getByRole('button', { name: 'Send verification email' }));
     await waitFor(() =>
       expect(api.bindEmail).toHaveBeenCalledWith({
@@ -301,6 +429,7 @@ describe('changes that need the owner', () => {
 
   it('asks a password account for its current password before changing the email', async () => {
     renderSettings(false);
+    const section = screen.getByRole('heading', { name: 'Email Address' }).closest('section')!;
     fireEvent.change(screen.getByDisplayValue('user@example.test'), {
       target: { value: 'new@e2e-mail.org' },
     });
@@ -310,7 +439,9 @@ describe('changes that need the owner', () => {
     ).toBeInTheDocument();
     expect(api.bindEmail).not.toHaveBeenCalled();
 
-    fireEvent.change(screen.getByLabelText(/^Current password/), { target: { value: 'Secret-1' } });
+    fireEvent.change(within(section).getByLabelText(/^Current password/), {
+      target: { value: 'Secret-1' },
+    });
     fireEvent.click(screen.getByRole('button', { name: 'Change Email' }));
     await waitFor(() =>
       expect(api.bindEmail).toHaveBeenCalledWith({
@@ -354,8 +485,8 @@ describe('changes that need the owner', () => {
     user = phoneOnly();
     renderSettings(true);
     const section = screen.getByRole('heading', { name: 'Set Password' }).closest('section')!;
-    fireEvent.change(screen.getByLabelText(/^New Password/), { target: { value: 'Brand-New-1' } });
-    fireEvent.change(screen.getByLabelText(/^Confirm New Password/), {
+    fireEvent.change(screen.getByLabelText(/^New password/), { target: { value: 'Brand-New-1' } });
+    fireEvent.change(screen.getByLabelText(/^Confirm new password/), {
       target: { value: 'Brand-New-1' },
     });
     fireEvent.click(screen.getByRole('button', { name: 'Set Password' }));
@@ -508,8 +639,8 @@ describe('confirming through the identity provider', () => {
     const password = section('Set Password');
     expect(within(password).getByText('Identity confirmed. You can continue.')).toBeInTheDocument();
 
-    fireEvent.change(screen.getByLabelText(/^New Password/), { target: { value: 'Brand-New-1' } });
-    fireEvent.change(screen.getByLabelText(/^Confirm New Password/), {
+    fireEvent.change(screen.getByLabelText(/^New password/), { target: { value: 'Brand-New-1' } });
+    fireEvent.change(screen.getByLabelText(/^Confirm new password/), {
       target: { value: 'Brand-New-1' },
     });
     fireEvent.click(screen.getByRole('button', { name: 'Set Password' }));
@@ -522,8 +653,8 @@ describe('confirming through the identity provider', () => {
 
   it('does not set a first password before the provider has confirmed', async () => {
     renderSettings(false, true);
-    fireEvent.change(screen.getByLabelText(/^New Password/), { target: { value: 'Brand-New-1' } });
-    fireEvent.change(screen.getByLabelText(/^Confirm New Password/), {
+    fireEvent.change(screen.getByLabelText(/^New password/), { target: { value: 'Brand-New-1' } });
+    fireEvent.change(screen.getByLabelText(/^Confirm new password/), {
       target: { value: 'Brand-New-1' },
     });
     fireEvent.click(screen.getByRole('button', { name: 'Set Password' }));

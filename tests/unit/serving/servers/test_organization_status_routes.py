@@ -37,6 +37,7 @@ from serving.servers.routers import (
     openinfra,
     phone_auth_routes,
     qdrant_proxy,
+    research_auth,
 )
 
 if TYPE_CHECKING:
@@ -70,6 +71,10 @@ OTHER = {
     alert_history_auth.require_history_writer: "a writer token of the deployment",
     handoff.require_release: "the release token of the deployment",
     openinfra.require_ingest_token: "the ingest token of the OpenInfra reporters",
+    research_auth.require_research_platform: (
+        "the research platform's credential, a service; the account it reads for a sign-in "
+        "or a reviewer asks serving.organizations.account_available"
+    ),
 }
 
 _PUBLIC = "public: it authenticates nobody"
@@ -114,6 +119,8 @@ NAMED: dict[tuple[str, str], str] = {
             ("POST", "/auth/reset-password"),
             ("POST", "/auth/resend-verification"),
             ("GET", "/auth/verify-email"),
+            ("POST", "/auth/verify-email"),
+            ("POST", "/auth/verify-email/preview"),
             ("POST", "/auth/sso/discover"),
             ("GET", "/auth/sso/{provider_id}/start"),
         ],
@@ -130,6 +137,11 @@ NAMED: dict[tuple[str, str], str] = {
     ("POST", "/v1/auth/keys"): (
         "it makes a key for the account that approved its code: its handler checks the "
         "organization (organizations.account_available)"
+    ),
+    ("POST", "/v1/auth/application-accounts"): (
+        "it makes a key for the account an application's handle is bound to, on the "
+        "application's secret: its handler checks the organization "
+        "(organizations.account_available)"
     ),
     **dict.fromkeys(
         [

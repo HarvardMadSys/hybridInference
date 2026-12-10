@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -311,7 +312,8 @@ async def test_automatic_linking_needs_every_condition(store, monkeypatch, case)
         # On the ADMIN_EMAILS list, still at the default role.
         email = "root@example.edu"
     else:
-        # Every new account is then marked verified without proof.
+        # An address may then be marked verified without proof: sign-up marked
+        # every one so on earlier releases, and those accounts keep the mark.
         monkeypatch.setattr(
             sso_accounts, "email_verification_required", AsyncMock(return_value=False)
         )
@@ -377,6 +379,46 @@ async def test_a_first_sign_in_without_approval_signs_straight_in(store):
     assert resolution.user["password_hash"] is None
     assert resolution.created == resolution.user
     assert resolution.identity_id == store.created[0]["identity_id"]
+
+
+@pytest.mark.parametrize(
+    ("name", "stored"),
+    [
+        ("Mallory\nUser ID: 01TRUSTED\tadmin", "Mallory User ID: 01TRUSTED admin"),
+        ("Al\x00ice\u202e Example", "Alice Example"),
+        # Lone surrogates, from JSON "\ud800" escapes in the claim: the
+        # database cannot store one, so the account would not be created.
+        ("Al\ud800ice Ex\udfffample", "Alice Example"),
+        ("A" * 80, "A" * 50),
+        ("\x01\u2028\x02", None),
+    ],
+)
+async def test_a_providers_name_is_cleaned_and_never_refuses_the_sign_in(store, name, stored):
+    # A display name a person chose with these characters is refused; the
+    # provider's is not the member's to fix, so it is cleaned instead.
+    provider = _provider(auto_create=True, require_approval=False)
+
+    resolution = await _resolve(store, provider, name=name)
+
+    assert resolution.refused is None
+    (created,) = store.created
+    assert created["user_name"] == stored
+    assert resolution.user["user_name"] == stored
+
+
+async def test_a_long_name_from_the_provider_does_not_hold_up_the_sign_in(store):
+    # The decision runs on the event loop: while it cleans the name, every
+    # other request on the worker waits. Cleaning once took seconds for a run
+    # of some 20,000 spaces inside a name, growing fourfold as the run doubled.
+    provider = _provider(auto_create=True, require_approval=False)
+
+    started = time.perf_counter()
+    resolution = await _resolve(store, provider, name="Alice" + " " * 100_000 + "Example")
+
+    assert time.perf_counter() - started < 1.0
+    assert resolution.refused is None
+    (created,) = store.created
+    assert created["user_name"] == "Alice"
 
 
 async def test_an_administrator_is_never_created_from_a_providers_assertion(store):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import re
 import tracemalloc
 from typing import TYPE_CHECKING, Any
@@ -23,6 +24,7 @@ from serving.storage.bounded_log import (
     elide_middle,
     is_client_rejection,
     json_size_within,
+    served_chat_body,
 )
 
 if TYPE_CHECKING:
@@ -436,3 +438,110 @@ def test_messages_the_dedup_left_are_bounded_only_when_the_prompt_holds_them() -
 def test_small_leftovers_are_left_alone() -> None:
     body = {"model": "m", "messages_extra": [{"cache_control": {"type": "ephemeral"}}, {}]}
     assert bound_payload_leftovers(body, prompt_stored=True) == (body, False)
+
+
+# --- what a served chat request holds for its row ----------------------------
+
+
+_HI = [{"role": "user", "content": "hi"}]
+#: The messages a chat request forwards: ``_HI`` as its request schema dumps it.
+_HI_DUMPED = [
+    {
+        "role": "user",
+        "content": "hi",
+        "tool_call_id": None,
+        "name": None,
+        "reasoning_content": None,
+        "tool_calls": None,
+    }
+]
+
+
+def test_a_chat_body_keeps_neither_its_messages_nor_its_tools() -> None:
+    """The prompt and tools columns hold them, as the row's dedup would have found."""
+    tools = [{"type": "function", "function": {"name": "f"}}]
+    body = {"model": "m", "messages": _HI, "tools": tools, "temperature": 0.5}
+
+    held, cut = served_chat_body(body, messages=_HI_DUMPED, tools=[dict(tools[0])])
+
+    assert held == {"model": "m", "temperature": 0.5}
+    assert cut is False
+    assert set(body) == {"model", "messages", "tools", "temperature"}  # left as it was
+
+
+@pytest.mark.parametrize("field", ["pad", "system", "input", "instructions", "prompt"])
+def test_a_chat_body_lets_go_of_a_field_it_ignores_past_the_budget(field: str) -> None:
+    """None of these is read by the chat surfaces: each shares the budget of fields."""
+    body = {"model": "m", "messages": _HI, field: [0] * 100_000, "note": "kept"}
+
+    held, cut = served_chat_body(body, messages=_HI_DUMPED, tools=None)
+
+    assert held == {"model": "m", "note": "kept"}
+    assert cut is True
+
+
+def test_a_chat_body_keeps_a_small_field_it_ignores() -> None:
+    body = {"model": "m", "messages": _HI, "system": "s" * 100, "user": "u"}
+
+    held, cut = served_chat_body(body, messages=_HI_DUMPED, tools=None)
+
+    assert held == {"model": "m", "system": "s" * 100, "user": "u"}
+    assert cut is False
+
+
+def test_what_a_message_held_besides_is_kept_within_its_bound() -> None:
+    small = {"role": "user", "content": "hi", "cache_control": {"type": "ephemeral"}}
+    held, cut = served_chat_body(
+        {"model": "m", "messages": [small]}, messages=_HI_DUMPED, tools=None
+    )
+    assert held == {"model": "m", "messages_extra": [{"cache_control": {"type": "ephemeral"}}]}
+    assert cut is False
+
+    padded = {"role": "user", "content": "hi", "pad": [0] * 100_000}
+    held, cut = served_chat_body(
+        {"model": "m", "messages": [padded]}, messages=_HI_DUMPED, tools=None
+    )
+    assert cut is True
+    assert len(json.dumps(held["messages_extra"])) < 1.1 * LOGGED_FIELDS_MAX_CHARS
+
+
+def test_a_field_the_chat_request_reads_is_held_only_as_the_row_keeps_it() -> None:
+    """``response_format`` is forwarded as validated; the body's own is a field like any other."""
+    body = {
+        "model": "m",
+        "messages": _HI,
+        "response_format": {"type": "text", "pad": [0] * 100_000},
+    }
+
+    held, cut = served_chat_body(body, messages=_HI_DUMPED, tools=None)
+
+    assert held == {"model": "m"}
+    assert cut is True
+
+
+def test_a_chat_body_is_stored_as_the_row_would_have_stored_it() -> None:
+    """Bounding it again when the row is logged changes nothing."""
+    body = {
+        "model": "m",
+        "messages": [{"role": "user", "content": "hi", "x": "y" * 40_000}],
+        "user": "u" * 30_000,
+        "pad": "p" * 100_000,
+    }
+    held, cut = served_chat_body(body, messages=_HI_DUMPED, tools=None)
+    assert cut is True
+    assert set(held) == {"model", "messages_extra", "user"}
+
+    row = _served()
+    row["request_payload"] = held
+    row["metadata"] = {"payload_truncated": True}
+    assert bound_log_payload(row)["request_payload"] is held
+    assert bound_payload_leftovers(held, prompt_stored=True) == (held, False)
+
+
+def test_fields_past_the_most_a_chat_row_keeps_are_let_go() -> None:
+    body = {"messages": _HI, **{f"f{i}": i for i in range(300)}}
+
+    held, cut = served_chat_body(body, messages=_HI_DUMPED, tools=None)
+
+    assert cut is True
+    assert set(held) == {f"f{i}" for i in range(bounded_log._MAX_FIELDS)}

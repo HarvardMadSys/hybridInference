@@ -27,7 +27,7 @@ from serving.servers.middleware.error import install_error_handlers
 from serving.servers.routers import agent_grants
 from serving.servers.routers.internal_auth import ENV_DISPATCH_TOKEN
 
-DISPATCH = "dispatch-secret-value"
+DISPATCH = "dispatch-secret-value-0123456789abcdef"
 AUTH = {"Authorization": f"Bearer {DISPATCH}"}
 
 # What this fake deployment's registry knows about, so "unknown" is meaningful.
@@ -474,24 +474,20 @@ def test_revoking_an_unknown_grant_is_a_404(client) -> None:
     assert http.post("/internal/agent-grants/agr_nope/revoke", headers=AUTH).status_code == 404
 
 
-# ── The column that stays in the database ──────────────────────────────
+# ── The columns a grant statement names ────────────────────────────────
 #
-# `allowed_mcp` is gone from the DDL and from every statement, and the physical
-# column is deliberately **not** dropped. A rolling deploy runs both versions at
-# once: the old one still selects and inserts that column, so dropping it would
-# break the instances that have not restarted yet, and would make a rollback
-# impossible. `DROP COLUMN` is a separate, human-approved migration for after
-# the rollback window closes; see MIGRATION notes.
+# `allowed_mcp` is gone from the DDL and from every statement.
+# `0042_drop_legacy_objects` drops the column from a database the service
+# created before the versioned migrations, the only kind that still has it.
 
 
 def test_every_grant_statement_names_its_columns() -> None:
-    """**Why an existing `allowed_mcp` column costs nothing.**
+    """**A column the code does not know never reaches a grant response.**
 
-    An explicit column list on the way in means the orphan takes its
-    `DEFAULT '[]'`, and an explicit list on the way out means it is never read.
-    A `SELECT *` would return it and put it back into a grant response — the
-    field would reappear on the wire from a table nobody edited, which is
-    exactly the sort of resurrection nobody goes looking for.
+    An explicit column list on the way out means such a column is never read.
+    A `SELECT *` would return it and put it into a grant response — a field
+    would appear on the wire from a table nobody edited, which is exactly the
+    sort of resurrection nobody goes looking for.
     """
     from pathlib import Path
 
@@ -587,23 +583,6 @@ def test_usage_for_an_unknown_grant_is_a_404(client_with_ledger) -> None:
         client_with_ledger.get("/internal/agent-grants/agr_nope/usage", headers=AUTH).status_code
         == 404
     )
-
-
-def test_usage_without_a_ledger_says_so_rather_than_reporting_zero(store: FakeStore) -> None:
-    """Zero reads as "spent nothing", which is not what "cannot tell" means."""
-    app = FastAPI()
-    app.include_router(agent_grants.router)
-    install_error_handlers(app)
-    app.dependency_overrides[get_operational_store] = lambda: store
-    app.dependency_overrides[get_log_store] = lambda: None
-    app.dependency_overrides[get_router] = lambda: object()
-    app.dependency_overrides[get_model_visibility_resolver] = lambda: None
-    http = TestClient(app)
-
-    grant_id = _mint(http).json()["grant_id"]
-    response = http.get(f"/internal/agent-grants/{grant_id}/usage", headers=AUTH)
-    assert response.status_code == 503
-    assert response.json()["error"]["type"] == "ledger_unavailable"
 
 
 # ---------------------------------------------------------------------------
@@ -965,9 +944,17 @@ def test_the_legacy_report_is_untouched_by_the_window_parameters(window_client):
     assert body["spent_usd"] == 1.25
 
 
-def test_a_windowed_report_without_a_ledger_says_so_rather_than_reporting_zero(
-    store: FakeStore,
+@pytest.mark.parametrize(
+    "params",
+    [
+        pytest.param({}, id="report"),
+        pytest.param({"since": T0.isoformat(), "detail": "totals"}, id="windowed-report"),
+    ],
+)
+def test_usage_without_a_ledger_says_so_rather_than_reporting_zero(
+    store: FakeStore, params: dict[str, str]
 ) -> None:
+    """Zero reads as "spent nothing", which is not what "cannot tell" means."""
     app = FastAPI()
     app.include_router(agent_grants.router)
     install_error_handlers(app)
@@ -977,7 +964,7 @@ def test_a_windowed_report_without_a_ledger_says_so_rather_than_reporting_zero(
     app.dependency_overrides[get_model_visibility_resolver] = lambda: None
     http = TestClient(app)
     grant_id = _mint(http).json()["grant_id"]
-    response = _usage(http, grant_id, since=T0.isoformat(), detail="totals")
+    response = _usage(http, grant_id, **params)
     assert response.status_code == 503
     assert response.json()["error"]["type"] == "ledger_unavailable"
 

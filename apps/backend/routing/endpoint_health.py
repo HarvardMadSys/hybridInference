@@ -1438,6 +1438,22 @@ class EndpointHealthRegistry:
             circuit = self._ensure_circuit_locked(endpoint_id)
         return circuit.allow_request()
 
+    def circuit_state(self, endpoint_id: str) -> str | None:
+        """The endpoint's circuit state (``closed``, ``open``, ``half_open``), or None.
+
+        None for an endpoint this registry has never seen. A pure read, unlike
+        :meth:`allow_request`, it registers nothing: the admin API asks it about
+        routes no request may ever use. An open circuit whose cooldown is over
+        still reads ``open``; the move to half-open belongs to the next
+        dispatch.
+        """
+        with self._lock:
+            circuit = self._circuits.get(endpoint_id)
+        if circuit is None:
+            return None
+        with circuit._lock:
+            return circuit.state
+
     def begin_dispatch(self, endpoint_id: str) -> DispatchClaim | None:
         """Claim the right to send one request to ``endpoint_id``.
 

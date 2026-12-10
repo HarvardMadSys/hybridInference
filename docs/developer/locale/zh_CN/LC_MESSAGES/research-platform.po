@@ -1,0 +1,870 @@
+# SOME DESCRIPTIVE TITLE.
+# Copyright (C) 2026, The HybridInference contributors
+# This file is distributed under the same license as the HybridInference
+# package.
+# FIRST AUTHOR <EMAIL@ADDRESS>, 2026.
+#
+#, fuzzy
+msgid ""
+msgstr ""
+"Project-Id-Version: HybridInference \n"
+"Report-Msgid-Bugs-To: \n"
+"POT-Creation-Date: 2026-12-09 12:27+0000\n"
+"PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
+"Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
+"Language: zh_CN\n"
+"Language-Team: zh_CN <LL@li.org>\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Generated-By: Babel 2.19.0\n"
+
+#: ../developer/research-platform.md:1
+msgid "Research Platform"
+msgstr "研究平台"
+
+#: ../developer/research-platform.md:3
+msgid ""
+"This page is for an operator who wants outside researchers to run "
+"[experiments](experiments.md) on the gateway through openEval, the "
+"research platform. After reading it you can connect openEval to the "
+"gateway, register a researcher's own endpoint, and start the experiments "
+"openEval proposes."
+msgstr ""
+"本页面向希望让外部研究人员通过研究平台 openEval 在网关上运行[实验](experiments.md)的运营方。读完后，你可以把 "
+"openEval 接入网关、登记研究人员自己的端点，并启动 openEval 提议的实验。"
+
+#: ../developer/research-platform.md:8
+msgid ""
+"openEval is a separate service with its own database. Researchers sign in"
+" to it with their account on this gateway, apply, agree to a data use "
+"agreement and propose experiments. The gateway runs those experiments in "
+"shadow, on the requests of users who consented to research use, and "
+"openEval reads their measurements. openEval proposes an experiment; only "
+"a gateway administrator starts it."
+msgstr ""
+"openEval 是一个独立的服务，有自己的数据库。研究人员用自己在本网关上的账号登录 "
+"openEval，提交申请、同意数据使用协议并提议实验。网关以影子方式运行这些实验，所用的是同意将数据用于研究的用户的请求，openEval "
+"读取实验的测量结果。实验由 openEval 提议，但只有网关管理员才能启动。"
+
+#: ../developer/research-platform.md:16
+msgid ""
+"An experiment whose target is a researcher's own endpoint sends that "
+"endpoint the prompts of consenting users as they wrote them. The research"
+" terms the gateway shows by default say that all data will be anonymized "
+"before it is used for research or released, which does not cover this. Do"
+" not register a researcher's endpoint until your terms of service and "
+"research consent allow researchers to receive prompts under a data use "
+"agreement. Until then, send research experiments only to engines your own"
+" team runs."
+msgstr "目标是研究人员自己端点的实验，会把已同意用户的提示词按原样发给该端点。网关默认显示的研究条款写明，所有数据在用于研究或发布之前都会匿名化，这并不涵盖上述做法。在你的服务条款和研究同意允许研究人员依据数据使用协议接收提示词之前，不要登记研究人员的端点。在此之前，研究实验只能发往你自己团队运行的引擎。"
+
+#: ../developer/research-platform.md:25
+msgid "What the research platform may do"
+msgstr "研究平台可以做什么"
+
+#: ../developer/research-platform.md:27
+msgid ""
+"openEval acts only on **research experiments**, whose ids start `oe-`. "
+"With its credential it:"
+msgstr "openEval 只操作**研究实验**，即 id 以 `oe-` 开头的实验。它凭自己的凭据可以："
+
+#: ../developer/research-platform.md:30
+msgid ""
+"creates a research experiment, always stopped, and replaces one while it "
+"is stopped. Its shadows get the user's prompt as written, or with the "
+"researcher's text added, such as \"Be concise.\" after the user's message"
+" (a [prompt variant](experiments.md#prompt-variants));"
+msgstr ""
+"创建研究实验（创建时总是处于停止状态），并在研究实验停止时替换它。它的影子请求收到的是用户原样写下的提示词，或者加入了研究人员文字的提示词，例如在用户消息之后加上"
+" “Be concise.”（即[提示词变体](experiments.md#prompt-variants)）；"
+
+#: ../developer/research-platform.md:34
+msgid "stops and deletes research experiments;"
+msgstr "停止和删除研究实验；"
+
+#: ../developer/research-platform.md:35
+msgid ""
+"reads whether the gateway takes research experiments, the account that "
+"signs in to openEval, the models and routes an experiment could use, and "
+"the measurements of research experiments."
+msgstr "读取网关是否接受研究实验、登录 openEval 的账号、实验可以使用的模型和路由，以及研究实验的测量结果。"
+
+#: ../developer/research-platform.md:39
+msgid ""
+"It never starts an experiment or makes one run more, and never reads a "
+"user's prompt, an answer or anything that names a user, a request or an "
+"endpoint. Only an administrator starts a research experiment, in **Admin "
+"→ Experiments**, and only an administrator registers a researcher's "
+"endpoint."
+msgstr ""
+"它从不启动实验，也从不让实验运行更多请求；它也从不读取用户的提示词、回答，或任何指明用户、请求或端点的内容。只有管理员才能在 **Admin → "
+"Experiments** 中启动研究实验，也只有管理员才能登记研究人员的端点。"
+
+#: ../developer/research-platform.md:44
+msgid "Turn it on"
+msgstr "开启"
+
+#: ../developer/research-platform.md:46
+msgid ""
+"Turn on research consent: `signup_research_consent`, on the Sign-up tab "
+"(see [Distribution Customization](distribution-customization.md)). "
+"Without it the gateway takes no research experiment."
+msgstr ""
+"开启研究同意：Admin 注册标签页中的 `signup_research_consent`（见[发行版定制](distribution-"
+"customization.md)）。不开启时，网关不接受任何研究实验。"
+
+#: ../developer/research-platform.md:49
+msgid ""
+"Give openEval a credential for the research API, in "
+"`RESEARCH_PLATFORM_CREDENTIALS` ([The credential](#the-credential))."
+msgstr ""
+"在 `RESEARCH_PLATFORM_CREDENTIALS` 中为 openEval 设置访问研究 API 的凭据（见[凭据](#the-"
+"credential)）。"
+
+#: ../developer/research-platform.md:51
+msgid ""
+"Let researchers sign in to openEval with their accounts here: set "
+"`IDENTITY_JWT_PRIVATE_KEY`, if the cloud agent has not already, and list "
+"openEval's callback URL in `IDENTITY_OPENEVAL_REDIRECTS` ([Signing in"
+"](#signing-in))."
+msgstr ""
+"让研究人员用本网关的账号登录 openEval：如果还没有为 Cloud Agent 设置过 "
+"`IDENTITY_JWT_PRIVATE_KEY`，就设置它，并把 openEval 的回调 URL 列入 "
+"`IDENTITY_OPENEVAL_REDIRECTS`（见[登录](#signing-in)）。"
+
+#: ../developer/research-platform.md:56
+msgid ""
+"The settings of steps 2 and 3 are under **Admin → Settings → "
+"Integrations**, and a change to them applies without a restart. openEval "
+"reaches the research API at `/internal/research` on the console's "
+"address, which forwards it to the backend; see the [public path table"
+"](public-path-table.md)."
+msgstr ""
+"第 2 步和第 3 步的设置项位于 **Admin → Settings → "
+"Integrations**，修改后无需重启即可生效。openEval 通过控制台地址上的 `/internal/research` 访问研究 "
+"API，控制台再把请求转发给后端；见[公开路径表](public-path-table.md)。"
+
+#: ../developer/research-platform.md:61
+msgid "The credential"
+msgstr "凭据"
+
+#: ../developer/research-platform.md:63
+msgid ""
+"`RESEARCH_PLATFORM_CREDENTIALS` stores only the SHA-256 of each token. "
+"Generate a token, give it to openEval's operator for openEval's own "
+"secret store, and put only its hash here:"
+msgstr ""
+"`RESEARCH_PLATFORM_CREDENTIALS` 只保存每个 token 的 SHA-256。生成一个 token，交给 "
+"openEval 的运营方存入 openEval 自己的密钥存储，并只把它的哈希填在这里："
+
+#: ../developer/research-platform.md:78
+msgid ""
+"openEval sends the token as `Authorization: Bearer <token>`. Tokens "
+"shorter than 32 characters are refused, `expires_at` needs an explicit "
+"offset, ids and hashes are unique, and the list holds at most 16 "
+"credentials. A list the gateway could not read is refused when you save "
+"it."
+msgstr ""
+"openEval 以 `Authorization: Bearer <token>` 发送 token。短于 32 个字符的 token "
+"会被拒绝，`expires_at` 必须带明确的时区偏移，id 和哈希不能重复，列表最多容纳 16 个凭据。网关无法读取的列表在保存时就会被拒绝。"
+
+#: ../developer/research-platform.md:83
+msgid ""
+"Credentials fail closed. While the list is empty, the research API "
+"answers `404` (`research_api_not_configured`). A token that is not "
+"listed, or has expired, gets `401` (`unauthorized`). A process that "
+"cannot confirm its configuration is current, because settings were last "
+"read more than 30 seconds ago, accepts no token and answers `503` "
+"(`research_auth_unavailable`). A removed credential therefore stops "
+"working everywhere within about 30 seconds."
+msgstr ""
+"凭据检查是失败即拒绝的。列表为空时，研究 API 返回 `404`（`research_api_not_configured`）。未列出或已过期的"
+" token 得到 `401`（`unauthorized`）。如果某个进程因设置上次读取已超过 30 秒而无法确认配置是最新的，它不接受任何 "
+"token，并返回 `503`（`research_auth_unavailable`）。因此，被移除的凭据会在约 30 秒内在所有地方失效。"
+
+#: ../developer/research-platform.md:91
+msgid ""
+"To rotate, add the new credential beside the old one, give openEval the "
+"new token, then remove the old entry."
+msgstr "轮换时，先在旧凭据旁加入新凭据，把新 token 交给 openEval，再删除旧条目。"
+
+#: ../developer/research-platform.md:94
+msgid "Signing in"
+msgstr "登录"
+
+#: ../developer/research-platform.md:96
+msgid ""
+"openEval is an identity client of its own, `openeval`, beside the cloud "
+"agent's `cloud-agent`. A researcher signs in with OAuth 2.0 and PKCE:"
+msgstr ""
+"openEval 是一个独立的身份客户端 `openeval`，与 Cloud Agent 的 `cloud-agent` 并列。研究人员通过 "
+"OAuth 2.0 和 PKCE 登录："
+
+#: ../developer/research-platform.md:99
+msgid ""
+"openEval sends the browser to the console's `/authorize` page with "
+"`client_id=openeval`, a `redirect_uri` listed in "
+"`IDENTITY_OPENEVAL_REDIRECTS`, an `S256` `code_challenge` and a `state`;"
+msgstr ""
+"openEval 把浏览器带到控制台的 `/authorize` 页面，并附上 `client_id=openeval`、一个列在 "
+"`IDENTITY_OPENEVAL_REDIRECTS` 中的 `redirect_uri`、一个 `S256` 的 "
+"`code_challenge` 和一个 `state`；"
+
+#: ../developer/research-platform.md:102
+msgid ""
+"the console signs the user in, asks them to approve, and returns a one-"
+"time code to the callback;"
+msgstr "控制台让用户登录并请其批准，然后把一次性授权码返回给回调地址；"
+
+#: ../developer/research-platform.md:104
+msgid ""
+"openEval exchanges the code at `POST /v1/identity/token`, with its "
+"verifier, for an identity token, and checks it against the key at `GET "
+"/v1/identity/jwks`: the issuer (`IDENTITY_ISSUER`, or else the gateway's "
+"base URL), the audience `openeval`, and the expiry ten minutes on."
+msgstr ""
+"openEval 携带自己的 verifier，在 `POST /v1/identity/token` 用授权码换取身份 token，并用 "
+"`GET /v1/identity/jwks` 提供的密钥校验它：签发者（`IDENTITY_ISSUER`，未设置时为网关的基础 URL）、受众"
+" `openeval`，以及十分钟后的过期时间。"
+
+#: ../developer/research-platform.md:109
+msgid ""
+"Each client's codes go only to that client's own callbacks, and its "
+"tokens name it as their audience. A code issued for the cloud agent "
+"cannot be redeemed by openEval, nor the other way round. The Cloud "
+"Agent's access policy decides which accounts may use the cloud agent; it "
+"does not limit who signs in to openEval."
+msgstr ""
+"每个客户端的授权码只会发往它自己的回调地址，它的 token 也以它为受众。为 Cloud Agent 签发的授权码不能被 openEval "
+"兑换，反之亦然。Cloud Agent 的访问策略决定哪些账号可以使用 Cloud Agent，但不限制谁能登录 openEval。"
+
+#: ../developer/research-platform.md:115
+#, python-brace-format
+msgid ""
+"openEval's token also carries the account's email address, if it is "
+"verified, so openEval learns an address only when its owner signs in; the"
+" cloud agent's tokens carry the account id alone. openEval then reads the"
+" account at `GET /internal/research/users/{user_id}`: whether it exists "
+"and may sign in now, and whether it is an `administrator`, an active "
+"account with the `admin` role, which openEval lets review researchers' "
+"applications. That answer carries nothing else of the account, for any "
+"account id: not its email address, role or status."
+msgstr ""
+"openEval 的令牌还带有该账号的邮箱地址（仅限已验证的地址），因此 openEval 只有在地址的所有者登录时才会得知该地址；Cloud "
+"Agent 的令牌只带账号 id。随后 openEval 通过 `GET /internal/research/users/{user_id}` "
+"读取该账号：它是否存在、现在能否登录，以及它是否为 `administrator`，即角色为 `admin` 的活跃账号，openEval "
+"让这样的账号审核研究人员的申请。无论查询哪个账号 id，这个回答都不包含该账号的其他任何信息：没有邮箱地址、角色或状态。"
+
+#: ../developer/research-platform.md:124
+msgid ""
+"openEval keeps the address from the account's latest sign-in: it learns "
+"of a changed address, or drops one no longer verified, only at the "
+"account's next sign-in."
+msgstr ""
+"openEval 保存的是该账号最近一次登录时的邮箱地址：账号更改地址后，openEval "
+"要到其下次登录才会得知新地址；地址不再经过验证时，openEval 也要到其下次登录才会删除该地址。"
+
+#: ../developer/research-platform.md:128
+msgid "The research policy"
+msgstr "研究策略"
+
+#: ../developer/research-platform.md:130
+msgid ""
+"Every save of a research experiment keeps these values, whether openEval "
+"or an administrator makes it. A save that breaks one answers `422` and "
+"names the field."
+msgstr "研究实验的每次保存都会保持这些取值，无论保存来自 openEval 还是管理员。违反其中任何一项的保存会返回 `422`，并指出相应字段。"
+
+#: ../developer/research-platform.md:15
+msgid "Field"
+msgstr "字段"
+
+#: ../developer/research-platform.md:15
+msgid "Value"
+msgstr "取值"
+
+#: ../developer/research-platform.md:15
+msgid "So that"
+msgstr "目的"
+
+#: ../developer/research-platform.md:15
+msgid "`filters.research_consent_only`"
+msgstr "`filters.research_consent_only`"
+
+#: ../developer/research-platform.md:15
+msgid "`true`"
+msgstr "`true`"
+
+#: ../developer/research-platform.md:15
+msgid ""
+"Only the requests of users who consented to research use are copied, and "
+"only those sent at or after their consent"
+msgstr "只复制同意将数据用于研究的用户的请求，并且只复制他们在同意之时及之后发送的请求"
+
+#: ../developer/research-platform.md:15
+msgid "`store_text`"
+msgstr "`store_text`"
+
+#: ../developer/research-platform.md:15
+msgid "`false`"
+msgstr "`false`"
+
+#: ../developer/research-platform.md:15
+msgid "No prompt or answer is stored"
+msgstr "不保存任何提示词或回答"
+
+#: ../developer/research-platform.md:15
+msgid "`allow_shared_capacity`"
+msgstr "`allow_shared_capacity`"
+
+#: ../developer/research-platform.md:15
+msgid "Shadows never share a provider key or an engine with users' requests"
+msgstr "影子请求从不与用户的请求共用 provider key 或引擎"
+
+#: ../developer/research-platform.md:15
+msgid "`priority`"
+msgstr "`priority`"
+
+#: ../developer/research-platform.md:15
+msgid "`lowest`"
+msgstr "`lowest`"
+
+#: ../developer/research-platform.md:15
+msgid "Shadows go upstream at the lowest priority"
+msgstr "影子请求以最低优先级发往上游"
+
+#: ../developer/research-platform.md:15
+msgid "`variant.target`"
+msgstr "`variant.target`"
+
+#: ../developer/research-platform.md:15
+msgid "`mode: route`, with a `route_id`"
+msgstr "`mode: route`，并带有 `route_id`"
+
+#: ../developer/research-platform.md:15
+msgid "Shadows go to one named route"
+msgstr "影子请求发往一条指定的路由"
+
+#: ../developer/research-platform.md:15
+msgid "`caps.daily_requests`"
+msgstr "`caps.daily_requests`"
+
+#: ../developer/research-platform.md:15
+msgid "set"
+msgstr "已设置"
+
+#: ../developer/research-platform.md:15
+msgid "Each experiment has a daily request cap"
+msgstr "每个实验都有每日请求上限"
+
+#: ../developer/research-platform.md:143
+msgid ""
+"The policy is the same for both kinds of variant. The text a prompt "
+"variant adds is the researcher's own; no rule reads it, so you read it "
+"before you start the experiment ([Starting a research "
+"experiment](#starting-a-research-experiment))."
+msgstr ""
+"两种变体适用同一策略。提示词变体加入的文字由研究人员撰写；没有规则会检查它，因此要由你在启动实验之前阅读（见[启动研究实验](#starting-a"
+"-research-experiment)）。"
+
+#: ../developer/research-platform.md:147
+msgid ""
+"A deployment holds at most 20 research experiments, a limit that creates "
+"made at the same moment cannot pass together. Admin creates none: saving "
+"a new experiment whose id starts `oe-` answers `400`. An administrator "
+"can narrow a research experiment, by role, user, project or organization,"
+" and a later replacement from openEval keeps those filters."
+msgstr ""
+"一个部署最多保存 20 个研究实验，同时发起的多个创建也不能一起越过这个上限。Admin 不能创建研究实验：保存 id 以 `oe-` "
+"开头的新实验会返回 `400`。管理员可以按角色、用户、项目或机构收窄研究实验，openEval 之后的替换会保留这些过滤条件。"
+
+#: ../developer/research-platform.md:153
+msgid "Targets"
+msgstr "目标"
+
+#: ../developer/research-platform.md:155
+msgid "A research experiment sends its shadows to one route, either:"
+msgstr "研究实验把影子请求发往一条路由，可以是："
+
+#: ../developer/research-platform.md:157
+msgid ""
+"a route your team runs, at weight `0`, of a model users reach, sharing no"
+" provider key or engine with a route that serves users; or"
+msgstr "你的团队运行的一条路由：属于用户可以访问的模型，权重为 `0`，并且不与服务用户的路由共用 provider key 或引擎；或者"
+
+#: ../developer/research-platform.md:159
+msgid ""
+"the route of a model only administrators may use, registered for a "
+"researcher's own endpoint (see the warning at the top of this page)."
+msgstr "为研究人员自己的端点登记的、只有管理员可以使用的模型的路由（见本页开头的警告）。"
+
+#: ../developer/research-platform.md:162
+msgid ""
+"`GET /internal/research/targets` lists the routes that qualify, and every"
+" route of an administrators-only chat model with the reason it cannot be "
+"a target, if it cannot. In openEval, a reviewer links a researcher's "
+"endpoint to one of these routes, and the researcher proposes experiments "
+"on it."
+msgstr ""
+"`GET /internal/research/targets` 列出符合条件的路由，以及只有管理员可用的 chat "
+"模型的每条路由；其中不能作为目标的路由会附上原因。审核人在 openEval 中把研究人员的端点关联到其中一条路由，研究人员再基于它提议实验。"
+
+#: ../developer/research-platform.md:167
+msgid "Registering a researcher's endpoint"
+msgstr "登记研究人员的端点"
+
+#: ../developer/research-platform.md:169
+msgid ""
+"Register an endpoint only after the researcher's application, data use "
+"agreement and ethics approval are accepted in openEval, and only once "
+"your terms allow it."
+msgstr "只有在研究人员的申请、数据使用协议和伦理审批都已在 openEval 中通过，并且你的条款允许之后，才可以登记端点。"
+
+#: ../developer/research-platform.md:173
+msgid ""
+"In openEval, reveal the endpoint's key. openEval shows it once; the "
+"researcher's server must accept that key and no other."
+msgstr "在 openEval 中查看该端点的密钥。openEval 只显示一次；研究人员的服务器必须只接受这个密钥。"
+
+#: ../developer/research-platform.md:175
+msgid ""
+"In **Admin → Routing → Providers**, add the endpoint as an OpenAI-"
+"compatible provider, with its Base URL and that key."
+msgstr "在 **Admin → Routing → Providers** 中，把该端点添加为 OpenAI 兼容的 provider，填入它的 Base URL 和这个密钥。"
+
+#: ../developer/research-platform.md:177
+msgid ""
+"In **Admin → Routing → Create model**, create a model for the endpoint, "
+"such as `research-<name>`, with required role `admin` and one route on "
+"that provider, and verify the route."
+msgstr ""
+"在 **Admin → Routing → Create model** 中，为该端点创建一个模型，例如 "
+"`research-<name>`，要求角色设为 `admin`，并在这个 provider 上建一条路由，然后验证该路由。"
+
+#: ../developer/research-platform.md:180
+msgid "In openEval, link the endpoint to that route."
+msgstr "在 openEval 中，把该端点关联到这条路由。"
+
+#: ../developer/research-platform.md:182
+msgid ""
+"For each request an experiment copies, the endpoint receives what the "
+"gateway sends any OpenAI-compatible route: the messages, images included,"
+" the route's upstream model name, the sampling parameters, tools and "
+"response format, and the endpoint's key as a bearer token. For a prompt "
+"variant, the messages carry the experiment's text where it says. The "
+"client's `user` and `metadata` fields, its API key and its headers are "
+"not sent. The endpoint's answer is thrown away after it is measured, and "
+"users never see it."
+msgstr ""
+"实验每复制一个请求，端点收到的内容与网关发给任何 OpenAI "
+"兼容路由的相同：消息（包括图片）、路由的上游模型名、采样参数、工具和响应格式，以及作为 bearer token "
+"的端点密钥。对于提示词变体，消息中会在实验指定的位置带上实验的文字。客户端的 `user` 和 `metadata` 字段、它的 API key "
+"和请求头都不会发送。端点的回答在测量之后即被丢弃，用户永远看不到。"
+
+#: ../developer/research-platform.md:190
+msgid ""
+"When a researcher's access ends, openEval stops their experiments. Delete"
+" the model and the provider in Admin."
+msgstr "研究人员的访问权限结束时，openEval 会停止其实验。请在 Admin 中删除对应的模型和 provider。"
+
+#: ../developer/research-platform.md:193
+msgid "Starting a research experiment"
+msgstr "启动研究实验"
+
+#: ../developer/research-platform.md:195
+msgid ""
+"openEval saves every proposal stopped. In **Admin → Experiments** a "
+"research experiment is marked **Research (openEval)**. Check its source "
+"model, target, rate and caps, then start it as any other experiment: the "
+"start asks you to confirm ([Starting and stopping](experiments.md"
+"#starting-and-stopping)). As for every experiment, nothing runs while "
+"experiments are switched off."
+msgstr ""
+"openEval 保存的每个提议都处于停止状态。在 **Admin → Experiments** 中，研究实验带有 **Research "
+"(openEval)** "
+"标记。检查它的源模型、目标、比例和上限，然后像启动其他实验一样启动它：启动时会要求你确认（见[启动与停止](experiments.md"
+"#starting-and-stopping)）。与所有实验一样，实验总开关关闭时什么都不会运行。"
+
+#: ../developer/research-platform.md:201
+msgid ""
+"A prompt variant also adds the researcher's text to each shadow's prompt."
+" The table shows the text, and the start confirmation shows it in full. "
+"Read it as you would a query against your users' data. An instruction can"
+" make what the target measures depend on what a prompt says: \"Answer in "
+"one word if the message is about health\" would make answer length tell "
+"the topic of each prompt, which openEval reads in the samples. Start only"
+" an instruction that asks the same of every prompt, such as \"Be "
+"concise.\". The text cannot change while the experiment runs: openEval "
+"cannot replace a running experiment, and your own change asks you to "
+"confirm it."
+msgstr ""
+"提示词变体还会把研究人员的文字加入每个影子请求的提示词。表格中会显示这段文字，启动确认中会完整显示。请像审阅一条针对用户数据的查询那样阅读它。指令可以让目标的测量结果取决于提示词的内容：“如果消息与健康有关，只用一个词回答”会让回答长度透露每个提示词的主题，而"
+" openEval 能在样本中读到这些。只启动对每个提示词提出相同要求的指令，例如 “Be "
+"concise.”。实验运行期间这段文字不能更改：openEval 不能替换正在运行的实验，你自己的修改也会要求你确认。"
+
+#: ../developer/research-platform.md:211
+msgid ""
+"While an experiment runs, openEval can stop or delete it but not replace "
+"it (`409`, `experiment_running`); a proposal that would start or widen an"
+" experiment answers `403` (`research_cannot_start`). Your own edits keep "
+"the research policy as well. `ADMIN_TOKEN` stops and deletes research "
+"experiments as it does any other."
+msgstr ""
+"实验运行期间，openEval 可以停止或删除它，但不能替换它（`409`，`experiment_running`）；会启动或扩大实验的提议返回"
+" `403`（`research_cannot_start`）。你自己的编辑同样要遵守研究策略。`ADMIN_TOKEN` "
+"可以像对待其他实验一样停止和删除研究实验。"
+
+#: ../developer/research-platform.md:217
+msgid ""
+"Saves, stops and deletions by openEval are audited as "
+"`experiments.create`, `.update`, `.stop` and `.delete`, with the actor "
+"type `service` and the credential's id in the details. The experiment "
+"records `research:<credential id>` as the account that last saved it."
+msgstr ""
+"openEval 的保存、停止和删除会写入审计日志，动作为 `experiments.create`、`.update`、`.stop` 和 "
+"`.delete`，操作者类型为 `service`，详情中带有凭据的 id。实验会把 `research:<credential id>` "
+"记录为最后一次保存它的账号。"
+
+#: ../developer/research-platform.md:222
+msgid "What the research platform reads"
+msgstr "研究平台读取的内容"
+
+#: ../developer/research-platform.md:224
+msgid ""
+"Experiments and their results reach openEval as allowlists of fields: "
+"each experiment's settings and state, its warnings and spend today; the "
+"summary's counts, outcomes, success rates, metrics with their confidence "
+"intervals, identical answers, cost, declines, shadow statuses, breakdowns"
+" by API and stream mode, and time series; and, for each sample, both "
+"arms' measurements."
+msgstr ""
+"实验及其结果以字段允许列表的形式送达 "
+"openEval：每个实验的设置和状态、警告以及今天的花费；汇总中的计数、结果、成功率、带置信区间的指标、相同回答数、费用、拒绝运行情况、影子请求状态、按"
+" API 和流式模式的细分，以及时间序列；以及每个样本两侧的测量值。"
+
+#: ../developer/research-platform.md:230
+msgid ""
+"Each experiment includes its `variant_kind` (`engine` or `prompt`) and, "
+"for a prompt variant, the text it adds (`prompt`): the experiment's own "
+"text, not a user's."
+msgstr ""
+"每个实验都包含它的 `variant_kind`（`engine` 或 "
+"`prompt`），对于提示词变体，还包含它加入的文字（`prompt`）：这是实验自己的文字，而不是用户的。"
+
+#: ../developer/research-platform.md:234
+msgid ""
+"Never included: users' prompts or answers, user and credential owner ids,"
+" request ids, roles, the role, user, project and organization filters, "
+"error text, request metadata, administrators' account ids, endpoint ids "
+"and the breakdown by endpoint, and the sampling salt. No endpoint returns"
+" one sample's text."
+msgstr ""
+"从不包含：用户的提示词或回答、用户 id 和凭据所有者 id、请求 "
+"id、角色、按角色、用户、项目和机构的过滤条件、错误文本、请求元数据、管理员的账号 id、端点 id "
+"和按端点的细分，以及抽样盐值。没有任何接口返回单个样本的文本。"
+
+#: ../developer/research-platform.md:240
+msgid ""
+"Times are to the minute. Each sample's `created_at` is cut to the minute "
+"the request was sampled in, and so are a summary's `first_at` and "
+"`last_at`, the first and newest sample of each version: with a request's "
+"size, API and stream mode, an exact time could single out who sent it. "
+"Admin shows the exact times."
+msgstr ""
+"时间只精确到分钟。每个样本的 `created_at` 截断到请求被抽样时所在的那一分钟，汇总中的 `first_at` 和 "
+"`last_at`（每个版本的第一个样本和最新样本）也是如此：结合请求的大小、API 和流式模式，精确的时间可能足以认出是谁发送了它。Admin "
+"中显示的仍是精确时间。"
+
+#: ../developer/research-platform.md:245
+msgid ""
+"Nothing else in a page of samples tells a finer time. A sample's `id` is "
+"opaque: a string the gateway derives from the experiment and the sample "
+"under a key of its own. It names the same sample on every page, but two "
+"ids tell neither which sample was taken first nor how many results the "
+"gateway wrote between them, as the row ids Admin shows would. Pages run "
+"newest minute first and, within a minute, from the highest id to the "
+"lowest, not by time. Without `JWT_SECRET_KEY` the gateway reads no "
+"samples and answers `503` (`unavailable`)."
+msgstr ""
+"一页样本中再没有别的内容能透露更精确的时间。样本的 `id` "
+"是不透明的：它是网关用一个专用密钥，由实验和样本派生出的字符串。它在每一页上都指向同一个样本，但两个 id "
+"既不能说明哪个样本先被抽到，也不能说明网关在它们之间写入了多少条结果，而 Admin 中显示的行 id "
+"却能说明这些。各页按分钟从新到旧排列；同一分钟内的样本按 id 从大到小排列，而不是按时间。没有 `JWT_SECRET_KEY` "
+"时，网关不读取任何样本，并返回 `503`（`unavailable`）。"
+
+#: ../developer/research-platform.md:254
+msgid ""
+"A page orders each minute it needs whole, so a minute may hold at most "
+"5,000 samples that match the page's filters: a page that needs a fuller "
+"one answers `422` (`minute_sample_limit`); narrow it with `outcome` or "
+"`version`. One pass through the pages returns every sample recorded "
+"before its first page exactly once. A sample recorded during the pass, as"
+" the newest minute's are, may come on a later page or not at all."
+msgstr ""
+"每一页都会完整地排列它需要的每一分钟，因此一分钟内符合筛选条件的样本最多只能有 5,000 个：需要更满的分钟的页面会得到 "
+"`422`（`minute_sample_limit`）；此时请用 `outcome` 或 `version` "
+"缩小范围。完整翻一遍页面，会把在第一页之前记录的每个样本恰好返回一次。翻页期间记录的样本（例如最新一分钟的样本）可能出现在后面的页面上，也可能根本不出现。"
+
+#: ../developer/research-platform.md:261
+msgid ""
+"The cursor that pages through samples is sealed: the gateway encrypts and"
+" authenticates it under another key it derives from `JWT_SECRET_KEY`, so "
+"it reveals nothing, a sample's time included, and openEval passes it back"
+" unchanged. A cursor that was changed, or issued for another experiment, "
+"answers `400` (`invalid_request`), as does one issued before "
+"`JWT_SECRET_KEY` changed or by a gateway that ordered samples otherwise; "
+"start again from the first page. Changing `JWT_SECRET_KEY` also gives "
+"every sample a new id."
+msgstr ""
+"用来翻页浏览样本的游标是密封的：网关用从 `JWT_SECRET_KEY` "
+"派生的另一个密钥对它加密并认证，因此它不透露任何信息，包括样本的时间，openEval "
+"只需原样传回。被改动过的游标、为另一个实验签发的游标，以及在 `JWT_SECRET_KEY` "
+"更换之前签发、或由按其他方式排列样本的网关签发的游标，都会得到 `400`（`invalid_request`）；此时请从第一页重新开始。更换 "
+"`JWT_SECRET_KEY` 也会让每个样本得到新的 id。"
+
+#: ../developer/research-platform.md:269
+msgid "Research API"
+msgstr "研究 API"
+
+#: ../developer/research-platform.md:271
+#, python-brace-format
+msgid ""
+"Every endpoint is under `/internal/research` and needs the research "
+"credential. Errors answer as `{\"error\": {\"type\": ..., \"message\": "
+"...}}`."
+msgstr ""
+"所有接口都位于 `/internal/research` 下，并且需要研究凭据。错误以 `{\"error\": {\"type\": ..., "
+"\"message\": ...}}` 的形式返回。"
+
+#: ../developer/research-platform.md:15
+msgid "Endpoint"
+msgstr "接口"
+
+#: ../developer/research-platform.md:15
+msgid "Purpose"
+msgstr "用途"
+
+#: ../developer/research-platform.md:15
+msgid "`GET /status`"
+msgstr "`GET /status`"
+
+#: ../developer/research-platform.md:15
+msgid ""
+"Whether the gateway takes research experiments "
+"(`research_consent_collected`), whether experiments are on, how many "
+"research experiments it holds and runs, and the limits"
+msgstr "网关是否接受研究实验（`research_consent_collected`）、实验是否开启、它保存和正在运行的研究实验数量，以及各项上限"
+
+#: ../developer/research-platform.md:15
+#, python-brace-format
+msgid "`GET /users/{user_id}`"
+msgstr "`GET /users/{user_id}`"
+
+#: ../developer/research-platform.md:15
+msgid ""
+"An account: whether it exists and may sign in now, and whether it is an "
+"`administrator`"
+msgstr "一个账号：是否存在、现在能否登录，以及是否为 `administrator`"
+
+#: ../developer/research-platform.md:15
+msgid "`GET /models`"
+msgstr "`GET /models`"
+
+#: ../developer/research-platform.md:15
+msgid "The chat models users reach, which an experiment may copy"
+msgstr "用户可以访问的 chat 模型，实验可以复制它们的请求"
+
+#: ../developer/research-platform.md:15
+msgid "`GET /targets`"
+msgstr "`GET /targets`"
+
+#: ../developer/research-platform.md:15
+msgid ""
+"The routes an experiment may send shadows to, by model and route id, "
+"never where they go"
+msgstr "实验可以把影子请求发往的路由，只给出模型和路由 id，从不给出路由指向哪里"
+
+#: ../developer/research-platform.md:15
+msgid "`GET /experiments`"
+msgstr "`GET /experiments`"
+
+#: ../developer/research-platform.md:15
+msgid "Every research experiment, whether it runs now and why not"
+msgstr "所有研究实验，它们当前是否在运行，以及不运行的原因"
+
+#: ../developer/research-platform.md:15
+#, python-brace-format
+msgid "`GET` / `PUT /experiments/{experiment_id}`"
+msgstr "`GET` / `PUT /experiments/{experiment_id}`"
+
+#: ../developer/research-platform.md:15
+msgid "Read one; create a stopped one, or replace a stopped one"
+msgstr "读取一个；创建一个处于停止状态的实验，或替换一个处于停止状态的实验"
+
+#: ../developer/research-platform.md:15
+#, python-brace-format
+msgid "`POST /experiments/{experiment_id}/stop`"
+msgstr "`POST /experiments/{experiment_id}/stop`"
+
+#: ../developer/research-platform.md:15
+msgid "Stop one"
+msgstr "停止一个"
+
+#: ../developer/research-platform.md:15
+#, python-brace-format
+msgid "`DELETE /experiments/{experiment_id}`"
+msgstr "`DELETE /experiments/{experiment_id}`"
+
+#: ../developer/research-platform.md:15
+msgid "Delete one and its results"
+msgstr "删除一个及其结果"
+
+#: ../developer/research-platform.md:15
+#, python-brace-format
+msgid "`GET /experiments/{experiment_id}/summary`"
+msgstr "`GET /experiments/{experiment_id}/summary`"
+
+#: ../developer/research-platform.md:15
+msgid ""
+"The comparison of its two arms: `hours` (`1`, `6`, `24`, `168` or `720`) "
+"and `version`"
+msgstr "它两侧的比较：`hours`（`1`、`6`、`24`、`168` 或 `720`）和 `version`"
+
+#: ../developer/research-platform.md:15
+#, python-brace-format
+msgid "`GET /experiments/{experiment_id}/pairs`"
+msgstr "`GET /experiments/{experiment_id}/pairs`"
+
+#: ../developer/research-platform.md:15
+msgid ""
+"Samples, newest minute first, each dated to the minute and named by an "
+"opaque `id`: `outcome`, `hours`, `version` and `limit` as in the [Admin "
+"API](experiments.md#admin-api), and a sealed `cursor`"
+msgstr ""
+"样本，按分钟从新到旧，每个样本的时间精确到分钟，并以不透明的 `id` 标识：`outcome`、`hours`、`version` 和 "
+"`limit` 与[管理 API](experiments.md#admin-api) 中相同，`cursor` 则是密封的"
+
+#: ../developer/research-platform.md:287
+#, python-brace-format
+msgid ""
+"A `PUT` body holds `expected_version` (`null` to create), `name`, "
+"`notes`, `source_model`, `target` (`model` and `route_id`), `rate`, "
+"`sample_by`, `filters` (`stream`, `source`, `max_prompt_chars` and "
+"`surfaces`), `caps` (`max_in_flight`, `daily_budget_usd`, "
+"`daily_requests` and `timeout_s`) and `expires_at`, at most 30 days "
+"ahead. An optional `prompt` makes the experiment a prompt variant: "
+"`system`, `user` or both, each `{\"at\": \"start\" | \"end\", \"text\": "
+"...}`, as in [Prompt variants](experiments.md#prompt-variants). A "
+"replacement without `prompt` sends the shadows the user's prompt again. "
+"The gateway sets the rest as the research policy requires."
+msgstr ""
+"`PUT` 请求体包含 `expected_version`（创建时为 "
+"`null`）、`name`、`notes`、`source_model`、`target`（`model` 和 "
+"`route_id`）、`rate`、`sample_by`、`filters`（`stream`、`source`、`max_prompt_chars`"
+" 和 `surfaces`）、`caps`（`max_in_flight`、`daily_budget_usd`、`daily_requests`"
+" 和 `timeout_s`）以及 `expires_at`（最多 30 天之后）。可选的 `prompt` "
+"让实验成为提示词变体：`system`、`user` 或两者，每个都是 `{\"at\": \"start\" | \"end\", "
+"\"text\": ...}`，见[提示词变体](experiments.md#prompt-variants)。不带 `prompt` "
+"的替换会让影子请求重新收到用户原本的提示词。其余字段由网关按研究策略的要求设置。"
+
+#: ../developer/research-platform.md:15
+msgid "Error type"
+msgstr "错误类型"
+
+#: ../developer/research-platform.md:15
+msgid "Status"
+msgstr "状态码"
+
+#: ../developer/research-platform.md:15
+msgid "Meaning"
+msgstr "含义"
+
+#: ../developer/research-platform.md:15
+msgid "`not_found`"
+msgstr "`not_found`"
+
+#: ../developer/research-platform.md:15
+msgid "`404`"
+msgstr "`404`"
+
+#: ../developer/research-platform.md:15
+msgid "No research experiment has this id; an id without `oe-` is never one"
+msgstr "没有使用这个 id 的研究实验；不以 `oe-` 开头的 id 永远不是研究实验"
+
+#: ../developer/research-platform.md:15
+msgid "`research_consent_not_collected`"
+msgstr "`research_consent_not_collected`"
+
+#: ../developer/research-platform.md:15
+msgid "`409`"
+msgstr "`409`"
+
+#: ../developer/research-platform.md:15
+msgid "The deployment does not ask users for research consent"
+msgstr "该部署不向用户征求研究同意"
+
+#: ../developer/research-platform.md:15
+msgid "`conflict`"
+msgstr "`conflict`"
+
+#: ../developer/research-platform.md:15
+msgid "The experiment changed since `expected_version` was read, or was deleted"
+msgstr "自读取 `expected_version` 以来，实验已被修改或删除"
+
+#: ../developer/research-platform.md:15
+msgid "`experiment_running`"
+msgstr "`experiment_running`"
+
+#: ../developer/research-platform.md:15
+msgid "Stop the experiment before replacing it"
+msgstr "替换实验之前先停止它"
+
+#: ../developer/research-platform.md:15
+msgid "`research_cannot_start`"
+msgstr "`research_cannot_start`"
+
+#: ../developer/research-platform.md:15
+msgid "`403`"
+msgstr "`403`"
+
+#: ../developer/research-platform.md:15
+msgid "The save would start or widen an experiment"
+msgstr "这次保存会启动或扩大实验"
+
+#: ../developer/research-platform.md:15
+msgid "`research_policy`"
+msgstr "`research_policy`"
+
+#: ../developer/research-platform.md:15
+msgid "`422`"
+msgstr "`422`"
+
+#: ../developer/research-platform.md:15
+msgid "The save breaks the research policy"
+msgstr "这次保存违反了研究策略"
+
+#: ../developer/research-platform.md:15
+msgid "`research_experiment_limit`"
+msgstr "`research_experiment_limit`"
+
+#: ../developer/research-platform.md:15
+msgid "The deployment already holds 20 research experiments"
+msgstr "该部署已保存 20 个研究实验"
+
+#: ../developer/research-platform.md:15
+msgid "`minute_sample_limit`"
+msgstr "`minute_sample_limit`"
+
+#: ../developer/research-platform.md:15
+msgid ""
+"A page of samples needs a minute holding more than 5,000 that match; "
+"narrow it with `outcome` or `version`"
+msgstr "一页样本需要的某一分钟内有超过 5,000 个符合条件的样本；请用 `outcome` 或 `version` 缩小范围"
+
+#~ msgid ""
+#~ "creates a research experiment, always "
+#~ "stopped, and replaces one while it "
+#~ "is stopped;"
+#~ msgstr "创建研究实验（创建时总是处于停止状态），并在研究实验停止时替换它；"

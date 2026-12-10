@@ -141,7 +141,7 @@ Nimbus 按引擎的 decode step 做决定，需要精确的 token 数、引擎�
 
 ### 5.3 路由策略
 
-- 和 `greedy` 一样，是入口这一层的策略：两个池包着共享的 `FixedRouter`，一个限定在模型的本地路由，一个限定在云端路由。池内怎么选路、执行、记账，仍然是 `FixedRouter` 的。
+- Nimbus 是模型的入口策略。本地池通过共享的 `FixedRouter` 联系准入进程。请求转云时，由该模型专属的 `RouteWiseRouter` 在云端池内选路、执行和记账。`router_params.routewise` 可配置这个池的 RouteWise 参数。
 - 每一步经过 `routing.pool_attempts`，`left_unsent` 认 `EngineDeclined`。
 - 它不登记引擎队列，不给派发设期限，不读 `engine_queue_limit`。
 - 和 `greedy` 重复的部分（两个池的构造、云端这一步、`route_offload` 的记录）在实现时抽成共用的，不复制。
@@ -165,7 +165,7 @@ Nimbus 按引擎的 decode step 做决定，需要精确的 token 数、引擎�
 | `cloud_max_input_tokens` | 估算的 prompt 超过这个长度的请求不上云，和 `greedy` 的同名参数同一个含义。这样的请求带 `inf` 发给 Nimbus（5.2 节），被退回就以 503 结束 | 整数，不小于 1；`null` 表示不限，默认 `null` |
 
 - 首 token 预算和 margin 不在这里：它们在 Nimbus 的 profile 里（`slo` 和 `provider.margin_ms`）。
-- 模型的本地路由把 `base_url` 指向 Nimbus 进程，并带一个标记 `admission: "nimbus"`，5.1 节的判断只对带这个标记的路由生效。
+- 模型的本地路由把 `base_url` 指向 Nimbus 进程，并带一个标记 `admission: "nimbus"`，5.1 节的判断只对带这个标记的路由生效。Nimbus 能把 JSON 格式转给引擎时，这条路由再带 `admission_json_formats: true`（5.10 节）。
 - 启动时检查，不满足就拒绝加载这个模型：
   - 选了这个策略的模型，至少有一条带标记的本地路由和一条云端路由。
   - 带标记的路由指向的地址，没有登记引擎队列，也没有不带标记的路由指向同一个地址。
@@ -214,16 +214,16 @@ Nimbus 靠连接断开来取消请求。网关在客户端断开时必须关掉�
 
 | 请求 | 发给 Nimbus 会怎样 |
 |---|---|
-| 带 `response_format`，且不是纯文本 | **被悄悄丢掉。** `nimbus/server.py` 转发给引擎的字段（`FORWARDED`）里没有它，`unsupported()` 也不拦它，回复不受格式约束，网关无从发现 |
+| 带 `response_format`，且不是纯文本 | 400。JSON 格式（`json_object`，或带 `name` 和 `schema` 的 `json_schema`）例外：引擎有 grammar backend 时，Nimbus 把它交给引擎的 chat 接口去约束回复，`/router/state` 的 `json_formats` 为 true。路由声明了 `admission_json_formats: true`，网关才把这类请求发给它 |
 | `tool_choice` 不是 `auto` 或 `none` | 400 |
 | `parallel_tool_calls` 为 false | 400 |
 | 带 `functions` 或 `function_call` | 400 |
 | 非文本内容 | 400。沿用现有的 `required_modalities`，路由只声明文本 |
 | 带 tools，而 Nimbus 不认识这个模型的 tool 格式 | 400。按模型在路由上声明 |
 
-- 第一行必须在网关拦：Nimbus 不报错，等它拒绝是等不到的。Nimbus 那边也应当改成拒绝而不是丢掉（第 7 节），两边各守一道。
+- 第一行起初必须在网关拦：那时 Nimbus 把格式悄悄丢掉，等它拒绝是等不到的。它现在拒绝自己不能照办的格式（第 7 节）。JSON 格式按路由的声明发：`admission_json_formats` 只能写在带 `admission` 的路由上，默认关，因为旧版本的 Nimbus 会回 400；它还要求模型有 `supports_structured_output`，否则 adapter 不把格式发给这条路由。
 - 其余几行不拦也能走通，但每个 400 都会用掉“两条路由拒绝就停”（`_REQUEST_REFUSAL_LIMIT`）的一次名额，并白发一次请求。
-- 这张表是 Nimbus 的 `unsupported()` 的一份副本，Nimbus 改了规则它要跟着改。漏掉一类时的后果只是回到“吃一个 400 再走云端”，第一行除外。
+- 这张表是 Nimbus 的 `unsupported()` 的一份副本，Nimbus 改了规则它要跟着改。漏掉一类时的后果只是回到“吃一个 400 再走云端”。
 
 ## 6. 观测
 
@@ -238,7 +238,7 @@ Nimbus 靠连接断开来取消请求。网关在客户端断开时必须关掉�
 这些不在本仓库，列在这里是因为网关依赖它们：
 
 1. **`X-Nimbus-Elapsed-Ms`。** 读这个 header，把收到时刻往前拨；不给时行为不变；不是非负数字时返回 400。
-2. **不再悄悄丢掉 `response_format`。** 引擎这条路不能照办的 `response_format`，要拒绝或退回，不能当它不存在（5.10 节）。这一条和准入模式无关，任何调用方都会遇到。
+2. **不再悄悄丢掉 `response_format`。** 引擎这条路不能照办的 `response_format`，要拒绝或退回，不能当它不存在（5.10 节）。这一条和准入模式无关，任何调用方都会遇到。已做：不能照办的格式回 400；JSON 格式在引擎有 grammar backend 时交给引擎，并在 `/router/state` 报 `json_formats`。
 3. **记下 `X-Nimbus-Request-Id`。** 写进每个请求的记录，不参与决定。
 4. **定稿退回的格式。** 状态码 409、`nimbus` 字段的三个键、`decision` 的四个取值、两个 header 的名字。
 5. **确认运行。** 用完整版的 router 对外服务之前，要在真引擎上跑过它自己的 correctness 检查。这一项需要 GPU，还没有做。

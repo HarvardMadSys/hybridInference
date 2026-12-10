@@ -3,7 +3,6 @@
 import { useEffect, useState } from 'react';
 import { usePathname, useRouter } from 'next/navigation';
 
-import { AdminSubTabs } from '@/components/features/admin/AdminPrimitives';
 import { BroadcastsTab } from '@/components/features/admin/BroadcastsTab';
 import { SiteUpdatesTab } from '@/components/features/admin/SiteUpdatesTab';
 
@@ -41,12 +40,31 @@ export function AnnouncementsTab({ initialSubtab }: AnnouncementsTabProps = {}) 
 
   return (
     <div className="mt-6 space-y-4">
-      <AdminSubTabs
-        label="Announcement channels"
-        tabs={SUBTABS}
-        active={activeSubtab}
-        onSelect={onSelectSubtab}
-      />
+      <div
+        role="tablist"
+        aria-label="Announcement channels"
+        className="inline-flex w-max max-w-full overflow-hidden rounded-lg border border-gray-200 bg-white"
+      >
+        {SUBTABS.map((tab) => {
+          const isActive = tab.key === activeSubtab;
+          return (
+            <button
+              key={tab.key}
+              type="button"
+              id={tab.tabId}
+              role="tab"
+              aria-selected={isActive}
+              aria-controls={tab.panelId}
+              onClick={() => onSelectSubtab(tab.key)}
+              className={`whitespace-nowrap px-3.5 py-1.5 text-[13px] font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-gray-400 ${
+                isActive ? 'bg-gray-900 text-white' : 'text-gray-600 hover:bg-gray-50'
+              }`}
+            >
+              {tab.label}
+            </button>
+          );
+        })}
+      </div>
 
       {activeSubtab === 'email' ? (
         <div id={EMAIL_PANEL_ID} role="tabpanel" aria-labelledby={EMAIL_TAB_ID}>

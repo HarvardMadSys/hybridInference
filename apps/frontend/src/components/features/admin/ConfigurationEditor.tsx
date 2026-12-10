@@ -174,15 +174,13 @@ interface CategorySave {
 
 /** The keys among `keys` whose change needs the administrator's password. */
 function securityRelevantKeys(group: ConfigGroup, keys: readonly string[]): string[] {
-  return keys.filter(
-    (key) => group.entries.find((entry) => entry.key === key)?.security_relevant === true,
-  );
+  return keys.filter((key) => group.entries.find((entry) => entry.key === key)?.security_relevant);
 }
 
 /**
  * The `If-Match` for a write: the version the category's changes were made on,
- * or, within one save, the previous request's own `saved_version`. An older
- * backend reports none, and its writes stay unconditional.
+ * or, within one save, the previous request's own `saved_version`. Without one
+ * the write is unconditional.
  */
 function versioned(
   version: ConfigSourceVersion | null | undefined,
@@ -348,11 +346,7 @@ export function useConfigurationEditor({
     try {
       setConfig(await getConfig());
     } catch (e) {
-      setLoadError(
-        e instanceof APIError && e.statusCode === 404
-          ? 'This backend does not support database-backed configuration. Upgrade it to edit settings here.'
-          : getErrorMessage(e),
-      );
+      setLoadError(getErrorMessage(e));
     } finally {
       setLoading(false);
       setSettled(true);
@@ -687,16 +681,6 @@ export function useConfigurationEditor({
         const committed = committedVersion(next, base);
         chain(base, committed);
         base = committed;
-        // Claim nothing the response does not show: a backend that ignored the
-        // flag would answer with the variable unchanged.
-        const unmarked = secrets.find(
-          (key) => !next.entries.some((candidate) => candidate.key === key && candidate.secret),
-        );
-        if (unmarked) {
-          // The values in the same PATCH were written; the flag was not.
-          if (keys.length > 0) applyResponse(next, keys);
-          throw new Error(`The backend answered, but ${unmarked} is still not secret.`);
-        }
         applyResponse(next, attempted);
         written += attempted.length;
         // The channel is written now; a retry after a failed reset must not send it again.
@@ -892,7 +876,7 @@ export function useConfigurationEditor({
       title: 'Download backup with secret values?',
       confirmLabel: 'Download',
       busyLabel: 'Downloading…',
-      tone: 'danger',
+      tone: 'default',
       body: (
         <div className="space-y-2">
           <p>
@@ -946,13 +930,7 @@ export function useConfigurationEditor({
     const previewed: { result?: ConfigRestorePreview } = {};
     const failure = await backupConfirmation.perform({
       run: async () => {
-        try {
-          previewed.result = await previewConfigRestore(parsed);
-        } catch (e) {
-          // A gateway older than the preview restores as it always has.
-          if (!(e instanceof APIError) || (e.statusCode !== 404 && e.statusCode !== 405)) throw e;
-          previewed.result = { security_changes: [], secrets_not_restored: [] };
-        }
+        previewed.result = await previewConfigRestore(parsed);
       },
     });
     if (failure) {
@@ -1223,9 +1201,9 @@ export function ConfigurationFilters({ editor }: { editor: ConfigurationEditor }
       <label htmlFor={searchId} className="sr-only">
         Search settings
       </label>
-      <div className="relative min-w-[14rem] flex-1">
+      <div className="relative min-w-full flex-1 sm:min-w-[14rem]">
         <svg
-          className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-gray-400"
+          className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-gray-500"
           viewBox="0 0 20 20"
           fill="currentColor"
           aria-hidden="true"
@@ -1380,7 +1358,13 @@ export function ConfigCategorySection({
       <div className="mb-3">
         <div className="flex flex-wrap items-center gap-2">
           <h2 id={headingId} className="text-[14px] font-semibold text-gray-900">
-            {group.label}
+            {tag ? group.label.replace(/ \(advanced\)$/, '') : group.label}
+            {tag && group.label !== group.label.replace(/ \(advanced\)$/, '') ? (
+              <>
+                {' '}
+                <span className="sr-only">(advanced)</span>
+              </>
+            ) : null}
           </h2>
           {tag ? (
             <span className="rounded bg-gray-100 px-1.5 py-0.5 text-[11px] font-medium text-gray-600">
@@ -1531,10 +1515,6 @@ export function AddVariableControl({ editor }: { editor: ConfigurationEditor }) 
     return (
       <AddVariableForm
         existingKeys={new Set(editor.config.entries.map((entry) => entry.key))}
-        // A backend that marks security-relevant settings asks for the password
-        // to add a variable, which a configuration file reads; an older one does
-        // not mark them, and asks for nothing.
-        askPassword={editor.config.entries.some((entry) => entry.security_relevant !== undefined)}
         expectedVersion={editor.addVariableVersion}
         onCancel={close}
         onConflict={editor.reloadForAdd}
@@ -1547,7 +1527,7 @@ export function AddVariableControl({ editor }: { editor: ConfigurationEditor }) 
     );
   }
   return (
-    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-gray-50 px-3 py-2">
+    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-gray-200 bg-white px-3 py-2">
       <p className="text-[12px] text-gray-600">
         A <code className="rounded bg-gray-100 px-1">{'${VAR}'}</code> reference in a configuration
         file that is not listed here needs a variable of its own.
@@ -1572,7 +1552,7 @@ export function ConfigurationBackupSection({ editor }: { editor: ConfigurationEd
   const busy = editor.backupConfirmation.busy;
   return (
     <AdminSection
-      title="Backup & Restore"
+      title="Backup & restore"
       description="A backup holds the configuration, custom providers and their API keys, routes and runtime settings. It names each secret without its value, and restoring it keeps this deployment's secrets; a backup with secret values holds them in plain text and asks for your password. Restoring replaces everything else, and lists any change to security settings for you to confirm with your password."
     >
       <div className="flex flex-wrap items-center gap-2">
@@ -1622,15 +1602,12 @@ export function ConfigurationBackupSection({ editor }: { editor: ConfigurationEd
 /** A custom variable: a `${VAR}` reference in models.yaml the registry cannot see. */
 function AddVariableForm({
   existingKeys,
-  askPassword,
   expectedVersion,
   onAdded,
   onCancel,
   onConflict,
 }: {
   existingKeys: ReadonlySet<string>;
-  /** Whether the backend asks for the administrator's password to add a variable. */
-  askPassword: boolean;
   /**
    * The version the add is conditional on: the one the form opened on, moved
    * only by this page's own writes and by `onConflict`. A save elsewhere since
@@ -1705,7 +1682,7 @@ function AddVariableForm({
       setError(`${key} is already listed. Edit it in its category.`);
       return;
     }
-    if (askPassword && !password) {
+    if (!password) {
       setError('Enter your password: a configuration file reads the variable you add.');
       return;
     }
@@ -1721,7 +1698,7 @@ function AddVariableForm({
           {
             values: { [key]: value },
             secrets: { [key]: secret },
-            ...(askPassword ? { password } : {}),
+            password,
           },
           ...versioned(base),
         ).catch((err: unknown) => {
@@ -1756,7 +1733,7 @@ function AddVariableForm({
         For a <code className="rounded bg-gray-100 px-1">{'${VAR}'}</code> reference in a
         configuration file that is not listed here.
       </p>
-      <div className="mt-4 grid max-w-3xl gap-3 sm:grid-cols-2">
+      <div className="mt-4 grid gap-3 sm:grid-cols-2">
         <div>
           <label htmlFor={`${baseId}-name`} className={FORM_LABEL}>
             Name
@@ -1807,22 +1784,20 @@ function AddVariableForm({
           A name like this one is always secret.
         </p>
       ) : null}
-      {askPassword ? (
-        <div className="mt-3 max-w-sm">
-          <label htmlFor={`${baseId}-password`} className={FORM_LABEL}>
-            Your password
-          </label>
-          <input
-            id={`${baseId}-password`}
-            type="password"
-            value={password}
-            onChange={(event) => setPassword(event.target.value)}
-            disabled={saving}
-            autoComplete="current-password"
-            className={TEXT_FIELD}
-          />
-        </div>
-      ) : null}
+      <div className="mt-3 max-w-sm">
+        <label htmlFor={`${baseId}-password`} className={FORM_LABEL}>
+          Your password
+        </label>
+        <input
+          id={`${baseId}-password`}
+          type="password"
+          value={password}
+          onChange={(event) => setPassword(event.target.value)}
+          disabled={saving}
+          autoComplete="current-password"
+          className={TEXT_FIELD}
+        />
+      </div>
       {error ? (
         <p className="mt-2 text-[12px] text-red-600" role="alert">
           {error}
@@ -1834,7 +1809,7 @@ function AddVariableForm({
         </button>
         <button
           type="submit"
-          disabled={saving || reloading}
+          disabled={saving || reloading || !name.trim() || value.trim() === ''}
           aria-busy={saving || reloading || undefined}
           className={BUTTON_PRIMARY}
         >

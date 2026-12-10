@@ -228,6 +228,33 @@ describe('RoutewiseDecisionsPanel', () => {
       expect(getRoutewiseDecisions).toHaveBeenCalledWith('minimax-fast', '7d');
     });
   });
+
+  it('ignores a stale out-of-order response after changing the range', async () => {
+    let resolve24h!: (value: RoutewiseDecisionsResponse) => void;
+    const pending24h = new Promise<RoutewiseDecisionsResponse>((resolve) => {
+      resolve24h = resolve;
+    });
+    vi.mocked(getRoutewiseDecisions).mockImplementation((_modelId, range) => {
+      if (range === '24h') return pending24h;
+      return Promise.resolve(decisions);
+    });
+
+    render(<RoutewiseDecisionsPanel modelId="minimax-fast" />);
+    fireEvent.click(screen.getByRole('button', { name: '7d' }));
+
+    expect(await screen.findByTestId('selection-share-summary')).toHaveTextContent(
+      'on_demand 50% · concurrency 50%',
+    );
+
+    // Late 24h empty response must not overwrite the newer 7d data.
+    resolve24h(emptyDecisions);
+    await waitFor(() =>
+      expect(screen.getByTestId('selection-share-summary')).toHaveTextContent(
+        'on_demand 50% · concurrency 50%',
+      ),
+    );
+    expect(screen.queryByText('No RouteWise decisions in this window.')).not.toBeInTheDocument();
+  });
 });
 
 describe('fillBucketGaps', () => {

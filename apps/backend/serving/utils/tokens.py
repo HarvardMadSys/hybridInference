@@ -108,6 +108,81 @@ def tokenize_text(text: str) -> list[int]:
         return tokens
 
 
+def token_limit(value: Any) -> int:
+    """A configured token count, or one a client asked for, as a non-negative int (0: none)."""
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
+
+def output_allowance(payload: Any, output_limit: Any, field: str | None) -> int:
+    """The output tokens a client's request asks for, within *output_limit*.
+
+    What it asks for is *field* in *payload*: the one output-limit field its
+    API forwards upstream (``serving.servers.concurrency.OUTPUT_LIMIT_FIELDS``),
+    None for an API not known, when no field can be trusted. Any other field
+    the body carries is ignored, as its API ignores it. *output_limit* is the
+    most its route produces (``max_output_length``). The limit when the field
+    is absent or holds no positive integer -- the request then runs with no
+    limit of its own -- and 0 when neither names a count. Admission reserves
+    this much output (``serving.servers.concurrency``). It reads the body the
+    client wrote, before a route is picked: never bill from it.
+    :func:`dispatched_output_cap` reads what was sent.
+    """
+    limit = token_limit(output_limit)
+    asked = (
+        token_limit(payload.get(field)) if field is not None and isinstance(payload, dict) else 0
+    )
+    if not asked:
+        return limit
+    return min(asked, limit) if limit else asked
+
+
+def requested_token_count(value: Any) -> int:
+    """A token count as an upstream reads it from a request it was sent; 0 for none.
+
+    Read as leniently as an upstream's validator may read it -- an int, a float
+    (rounded up) or a numeric string -- so that a limit the upstream honours is
+    never taken for less than it is. 0 for anything else, and for a count that
+    is not positive.
+    """
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return max(value, 0)
+    if isinstance(value, str):
+        try:
+            value = float(value.strip())
+        except ValueError:
+            return 0
+    if isinstance(value, float) and math.isfinite(value) and value > 0:
+        return math.ceil(value)
+    return 0
+
+
+def dispatched_output_cap(payload: Any, *fields: str, route_limit: Any) -> int:
+    """The most output a request sent upstream lets the upstream generate.
+
+    The largest of *fields* -- ``max_tokens``, and ``max_completion_tokens`` on
+    an OpenAI-compatible route -- in *payload*, the body as it went upstream,
+    each read by :func:`requested_token_count`. The largest, because which one
+    an upstream honours when it gets both is its own affair. Without any,
+    *route_limit*, the route's ``max_output_length``: the upstream's own default
+    is unknown, and that is the most the route says it produces. 0 when neither
+    names a count.
+
+    An adapter reports it with reasoning its stream does not show
+    (``dispatch_watch.report_hidden_reasoning``): the upstream bills that
+    reasoning as output, up to this much, and only the usage at the end of the
+    stream counts it, so a stream cut off before then is billed at least this,
+    or what the upstream can have generated in the time it ran when that is
+    less (``dispatch_watch.DispatchRecord.output_floor``).
+    """
+    if isinstance(payload, dict):
+        sent = max((requested_token_count(payload.get(field)) for field in fields), default=0)
+        if sent:
+            return sent
+    return token_limit(route_limit)
+
+
 def estimate_text_tokens(text: str) -> int:
     """Estimate token count for a plain text string.
 

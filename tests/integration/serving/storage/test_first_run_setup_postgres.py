@@ -74,7 +74,6 @@ def _claim(store: PostgresOperationalStore, n: int):
         marker_key=_MARKER,
         marker_value=f"2026-10-10T12:00:0{n}+00:00",
         code_key=_CODE,
-        admin_ip="203.0.113.7",
     )
 
 

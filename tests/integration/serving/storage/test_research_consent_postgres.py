@@ -12,7 +12,8 @@ import asyncio
 import pytest
 import pytest_asyncio
 
-from serving.storage.cache import CachedOperationalStore, InMemoryCache
+from serving.storage.cache import CachedOperationalStore
+from serving.storage.cache_backend import InMemoryCache
 from serving.storage.postgres_operational import PostgresOperationalStore
 from tests.fixtures import postgres
 

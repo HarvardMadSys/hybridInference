@@ -16,8 +16,8 @@ from uuid import UUID
 import pytest
 
 from serving.storage import cache_backend
-from serving.storage.cache import CachedOperationalStore, InMemoryCache
-from serving.storage.cache_backend import _snapshot
+from serving.storage.cache import CachedOperationalStore
+from serving.storage.cache_backend import InMemoryCache, _snapshot
 
 
 @pytest.fixture

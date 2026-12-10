@@ -220,6 +220,25 @@ def get_registered_base_urls(provider: str) -> list[str]:
         return urls
 
 
+def get_registered_base_urls_sending(provider: str, key: str) -> list[str]:
+    """Return base URLs of the live adapters for *provider* that send *key* now.
+
+    An adapter sends the keys in its pool, or its static keys while it has none.
+    """
+    with _lock:
+        urls: list[str] = []
+        for adapter in _adapters_by_provider.get(provider, []):
+            pool = getattr(adapter, "_key_pool", None)
+            keys = pool.snapshot_keys() if pool is not None else _gather_static_keys(adapter)
+            if key not in keys:
+                continue
+            cfg = getattr(adapter, "config", None)
+            base_url = str(getattr(cfg, "base_url", "") or "").strip()
+            if base_url and base_url not in urls:
+                urls.append(base_url)
+        return urls
+
+
 def _pools_for_provider_locked(
     provider: str,
     *,

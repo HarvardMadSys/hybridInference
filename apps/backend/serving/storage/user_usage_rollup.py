@@ -42,7 +42,9 @@ rolling week, this month and all time) are stored in the same rows,
 :data:`USAGE_METRICS`, under a fingerprint of their own,
 :data:`USAGE_DEFINITION`, kept in the coverage row's ``usage_definition``. The
 dashboard reads a day from the table only when both fingerprints are current
-(:func:`fetch_usage_windows`); the admin reads above need only theirs, so the
+(:func:`fetch_usage_windows`, and :func:`fetch_usage_days` for its activity,
+``/user/usage/activity``, the same sums day by day, so that a span's days add up
+to the windows' totals); the admin reads above need only theirs, so the
 sums could be added without retiring the days already stored for them. A fill
 always writes every column and both fingerprints. The Users table's input,
 output and cache-read token sums, :data:`TOKEN_SUMS`, are three of these, read
@@ -69,14 +71,14 @@ from __future__ import annotations
 
 import hashlib
 import time
-from datetime import UTC, date
+from datetime import UTC, date, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Callable, Iterable
 
     import asyncpg
 
@@ -604,15 +606,16 @@ WHERE l.user_id = $1
 
 
 def _usage_window(row: Any, window: str) -> dict[str, Any]:
-    """One window's figures, shaped as the dashboard has always read them.
+    """One window's figures, shaped as the dashboard has always read them."""
+    return _usage_figures(lambda column: row[f"{window}__{column}"] if row is not None else None)
+
+
+def _usage_figures(value: Callable[[str], Any]) -> dict[str, Any]:
+    """The dashboard's figures, *value* reading each column (None when there is none).
 
     ``reasoning_tokens`` is the sum over the rows that report one and None when
     none does; ``reasoning_tokens_known_requests`` counts those rows.
     """
-
-    def value(column: str) -> Any:
-        return row[f"{window}__{column}"] if row is not None else None
-
     stats: dict[str, Any] = {"requests": int(value("request_count") or 0)}
     stats["cost_usd"] = float(value("cost_usd") or 0)
     # The native ledger amount, exact; ``cost_usd`` stays its USD equivalent.
@@ -641,6 +644,78 @@ async def fetch_usage_windows(
         await conn.execute(NO_JIT_SQL)
         row = await conn.fetchrow(sql, user_id)
     return {window: _usage_window(row, window) for window in USAGE_WINDOWS if window in asked}
+
+
+# -- the user dashboard's days ------------------------------------------------
+
+# The instant the span's last day ends, the read's upper bound.
+_SPAN_END = _day_start("$3::date + 1")
+
+#: One statement for ``$1``'s figures on each UTC day from ``$2`` to ``$3``
+#: (``date``): ``day`` and the columns :func:`usage_windows_sql` sums, one row
+#: for each day with a logged request. Its parts are a window's, held to the
+#: span, so a day counts the same rows in both:
+#:
+#: - the stored days before the settled one;
+#: - the days from the settled one on (or from ``$2``, when later), counted live;
+#: - earlier days of the span not stored under both fingerprints, counted live
+#:   in runs, one range scan of the user's rows each.
+#:
+#: Nothing outside the span is read. A row with no timestamp is on no day and
+#: is not counted.
+USAGE_DAYS_SQL = f"""
+SELECT p.day, {", ".join(f"SUM(p.{column}) AS {column}" for column in _USAGE_COLUMNS)}
+FROM (
+    SELECT d.day, {", ".join(f"d.{column}" for column in _USAGE_COLUMNS)}
+    FROM user_usage_daily d
+    JOIN user_usage_daily_coverage c ON c.day = d.day AND {_USAGE_COVERED}
+    WHERE d.user_id = $1
+      AND d.day >= $2::date AND d.day <= $3::date AND d.day < {SETTLED_DAY_SQL}
+    UNION ALL
+    SELECT {_ROW_DAY} AS day, {_USAGE_AGGREGATES}
+    FROM api_logs l
+    WHERE l.user_id = $1
+      AND l.timestamp >= {_day_start(f"GREATEST({SETTLED_DAY_SQL}, $2::date)")}
+      AND l.timestamp < {_SPAN_END}
+    GROUP BY 1
+    UNION ALL
+    SELECT counted.*
+    FROM ({_usage_gap_runs_sql("$2::date")}) gap
+    CROSS JOIN LATERAL (
+        SELECT {_ROW_DAY} AS day, {_USAGE_AGGREGATES}
+        FROM api_logs l
+        WHERE l.user_id = $1
+          AND l.timestamp >= {_day_start("gap.first_day")}
+          AND l.timestamp < LEAST({_day_start("gap.end_day")}, {_SPAN_END})
+        GROUP BY 1
+    ) counted
+    WHERE gap.first_day <= $3::date
+) p
+GROUP BY p.day
+"""
+
+
+async def fetch_usage_days(
+    conn: asyncpg.Connection, user_id: str, first_day: date, last_day: date
+) -> list[dict[str, Any]]:
+    """*user_id*'s figures on each UTC day from *first_day* to *last_day*, in order.
+
+    Every day of the span has an entry, a quiet one with zeros: ``day`` and the
+    figures of a window of :func:`fetch_usage_windows`, each equal to what
+    summing the user's ``api_logs`` rows of that day gives. The days come from
+    one snapshot.
+    """
+    async with conn.transaction():
+        await conn.execute(NO_JIT_SQL)
+        rows = await conn.fetch(USAGE_DAYS_SQL, user_id, first_day, last_day)
+    by_day = {row["day"]: row for row in rows}
+    days = (first_day + timedelta(days=n) for n in range((last_day - first_day).days + 1))
+    return [{"day": day, **_day_figures(by_day.get(day))} for day in days]
+
+
+def _day_figures(row: Any) -> dict[str, Any]:
+    """The figures of one day's row of :data:`USAGE_DAYS_SQL`; zeros for no row."""
+    return _usage_figures(lambda column: row[column] if row is not None else None)
 
 
 # -- the admin Users table's totals -------------------------------------------

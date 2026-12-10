@@ -12,7 +12,7 @@ from httpx import ASGITransport, AsyncClient
 
 from serving.config.distribution import get_distribution_config
 from serving.config.settings import get_settings
-from serving.openinfra import config
+from serving.openinfra import config, dashboard
 from serving.servers.deps import get_db_logger
 from serving.servers.routers import openinfra
 from tests.fixtures import postgres
@@ -136,6 +136,55 @@ async def test_a_reported_snapshot_is_on_the_page(client):
     assert [r["cpu_util_pct"] for r in rows["cpu"]] == [12.5]
 
 
+async def test_the_page_leaves_out_what_a_reporter_says_about_itself(client):
+    """A host's metadata, a GPU's serial number and processes, an engine's address."""
+    taken = int(time.time() * 1000)
+    snapshot = {
+        "ts": taken,
+        "node": {
+            "id": "node-a",
+            "hostname": "node-a",
+            "metadata": {"interval_s": 1.0, "ip": "10.0.0.5"},
+            "cpu": {"cpu_util_pct": 12.5},
+        },
+        "gpus": [
+            {
+                "index": 0,
+                "name": "Test GPU",
+                "uuid": "GPU-4c1e6a2b-9d7f-3e11-8a5c-0f2b7d9e6a31",
+                "processes": [{"pid": 4242, "name": "python3 serve.py"}],
+                "utilization_pct": 77,
+            },
+        ],
+        "sglang": [
+            {
+                "server": {
+                    "id": "node-a-chat",
+                    "node_id": "node-a",
+                    "name": "chat-model",
+                    "endpoint": "http://10.0.0.5:30000",
+                },
+                "metrics": {"num_running_reqs": 4},
+            }
+        ],
+    }
+    stored = await client.post(
+        "/internal/openinfra/ingest", json=snapshot, headers={"Authorization": f"Bearer {TOKEN}"}
+    )
+    assert stored.status_code == 200
+
+    page = await client.get("/public-openinfra")
+    assert page.status_code == 200
+    doc = page.json()
+    assert [gpu["name"] for gpu in doc["gpus"]] == ["Test GPU"]
+    assert [engine["name"] for engine in doc["sglang"]] == ["chat-model"]
+    assert "metadata" not in doc["nodes"][0]
+    assert not {"uuid", "processes"} & set(doc["gpus"][0])
+    assert "endpoint" not in doc["sglang"][0]
+    for value in ("10.0.0.5", "GPU-4c1e6a2b", "python3"):
+        assert value not in page.text
+
+
 async def test_dropped_request_events_are_counted_in_the_answer(client, caplog):
     taken = int(time.time() * 1000)
     snapshot = {
@@ -189,3 +238,78 @@ async def test_an_engines_kept_requests_are_served_by_its_id(client):
         ({}, 422),
     ):
         assert (await client.get("/public-openinfra/requests", params=params)).status_code == code
+
+
+async def test_an_engine_named_by_its_address_is_published_by_its_alias(client, monkeypatch):
+    """An engine the reporter named after its scrape URL, or ``<node>:<host>:<port>``."""
+    monkeypatch.setenv("API_KEY_SECRET", "integration-alias-secret")
+    get_settings.cache_clear()
+    taken = int(time.time() * 1000)
+    url = "http://scraper:hunter2@10.0.0.5:30000"
+    flag = "node-a:10.0.0.6:30001"
+    snapshot = {
+        "ts": taken,
+        "node": {"id": "node-a", "hostname": "node-a"},
+        "sglang": [
+            {
+                # A node-config entry without an id: named, and listed, as its URL.
+                "server": {"id": url, "node_id": "node-a", "endpoint": url},
+                "metrics": {"num_running_reqs": 1, "req_per_min": 30},
+                "requests": [{"ts": taken - 1_000, "input_len": 100, "e2e_s": 1.0}],
+            },
+            {
+                # ``--sglang-url``: the id is the host and port, the name its own.
+                "server": {"id": flag, "node_id": "node-a", "name": "sglang-1"},
+                "metrics": {"num_running_reqs": 2, "req_per_min": 30},
+                "requests": [{"ts": taken - 2_000, "input_len": 200, "e2e_s": 1.0}],
+            },
+        ],
+    }
+    stored = await client.post(
+        "/internal/openinfra/ingest", json=snapshot, headers={"Authorization": f"Bearer {TOKEN}"}
+    )
+    assert stored.status_code == 200
+    url_alias, flag_alias = dashboard.engine_alias(url), dashboard.engine_alias(flag)
+
+    page = await client.get("/public-openinfra")
+    history = await client.get("/public-openinfra/history?hours=2")
+    assert page.status_code == history.status_code == 200
+    doc = page.json()
+    assert {(e["id"], e["name"]) for e in doc["sglang"]} == {
+        (url_alias, url_alias),
+        (flag_alias, "sglang-1"),
+    }
+    assert {(s["id"], s["name"]) for s in doc["served"]["servers"]} == {
+        (url_alias, url_alias),
+        (flag_alias, "sglang-1"),
+    }
+    assert {r["server_id"] for r in doc["requests"]} == {url_alias, flag_alias}
+    assert {s["server_id"] for s in doc["request_shape"]["servers"]} == {url_alias, flag_alias}
+    assert {p["server_id"] for p in history.json()["sglang"]} == {url_alias, flag_alias}
+    for body in (page.text, history.text):
+        for leaked in ("10.0.0.5", "10.0.0.6", "hunter2", "scraper", "://"):
+            assert leaked not in body
+
+    # The page asks for an engine's requests by the id it lists it under.
+    listed = await client.get("/public-openinfra/requests", params={"engine": url_alias})
+    assert listed.status_code == 200
+    assert listed.json()["engine"] == url_alias
+    assert [(r["server_id"], r["input_len"]) for r in listed.json()["requests"]] == [
+        (url_alias, 100)
+    ]
+    assert "hunter2" not in listed.text
+    for address in (url, flag):
+        refused = await client.get("/public-openinfra/requests", params={"engine": address})
+        assert refused.status_code == 404
+
+    # The tables keep the stored ids, so the engine's history goes on under them.
+    conn = await postgres.connect()
+    try:
+        ids = {row["id"] for row in await conn.fetch("SELECT id FROM openinfra_engines")}
+        events = {
+            row["engine_id"]
+            for row in await conn.fetch("SELECT engine_id FROM openinfra_request_events")
+        }
+    finally:
+        await conn.close()
+    assert ids == events == {url, flag}

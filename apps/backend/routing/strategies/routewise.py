@@ -4,7 +4,7 @@ Self-registers via ``register_strategy("routewise")`` at import time.
 
 ``RouteWiseParams`` mirrors ``routing.routewise.config.RouteWiseConfig``
 field-for-field with the same defaults.  ``extra="forbid"`` rejects unknown
-keys at boot, so a typo in ``models.yaml`` (``router_params: { daily_quotas: 5000 }``)
+keys at boot, so a typo in the model catalog (``router_params: { daily_quotas: 5000 }``)
 fails fast with a clear message rather than silently using the default.
 Retired tuning keys are the one exception: see ``_RETIRED_PARAMS``.
 """
@@ -25,7 +25,7 @@ from serving.utils.logging import get_logger
 logger = get_logger(__name__)
 
 # Former field names and where their replacement lives now.
-# Kept so a stale models.yaml fails at boot with a pointer instead of a bare
+# Kept so a stale model catalog fails at boot with a pointer instead of a bare
 # "extra inputs are not permitted".
 _MOVED_TO_ROUTE_LEVEL = {
     "shadow_price_window_hours": "renamed to envelope_window_hours",
@@ -38,7 +38,7 @@ _MOVED_TO_ROUTE_LEVEL = {
 }
 
 # Tuning keys that no longer exist, and why. Unlike the keys above, these never
-# changed what a deployment provisions, so a models.yaml that still sets one
+# changed what a deployment provisions, so a model catalog that still sets one
 # keeps booting: the key is dropped and has no effect, whatever its value.
 _RETIRED_PARAMS: dict[str, str] = {
     "prefill_load_routing_enabled": "prefill-load-aware routing (#1419) was withdrawn",
@@ -58,7 +58,7 @@ def _warn_retired_params(keys: list[str]) -> None:
     if fresh:
         logger.warning(
             "Ignoring retired RouteWise router_params, which have no effect; remove "
-            "them from models.yaml: %s",
+            "them from the model catalog (app_config MODEL_CATALOG): %s",
             "; ".join(f"{key} ({_RETIRED_PARAMS[key]})" for key in fresh),
         )
 
@@ -77,7 +77,7 @@ class _RouteWiseParamsBase(BaseModel):
                 hints = "; ".join(f"'{key}' -> {_MOVED_TO_ROUTE_LEVEL[key]}" for key in moved)
                 raise ValueError(
                     "RouteWise resource limits moved from router_params to the "
-                    f"route entries in models.yaml: {hints}"
+                    f"route entries in the model catalog (app_config MODEL_CATALOG): {hints}"
                 )
             retired = sorted(set(data) & _RETIRED_PARAMS.keys())
             if retired:

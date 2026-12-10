@@ -9,7 +9,12 @@ from datetime import UTC, datetime, timedelta
 import pytest
 import pytest_asyncio
 
-from serving.storage.phone_auth import UNRESOLVED_IP
+from serving.storage.phone_auth import (
+    PHONE_LAST_SIGN_IN,
+    PHONE_NOT_FOUND,
+    PHONE_UNBOUND,
+    UNRESOLVED_IP,
+)
 from serving.storage.postgres_operational import PostgresOperationalStore
 from tests.fixtures import postgres
 from tests.fixtures.migrations import prepare_current_schema
@@ -240,6 +245,67 @@ async def test_binding_preserves_uniqueness_existing_phone_and_account_status(ph
     assert (await phone_store.get_user_by_id("second"))["phone"] is None
 
 
+async def test_removing_a_number_keeps_the_last_way_in(phone_store):
+    # A phone account with a password but nothing to sign in with it.
+    await phone_store.create_phone_user(
+        user_id="phone-only", phone=PHONE, user_name="Phone", status="active", signup_reason=None
+    )
+    await phone_store.update_user_fields("phone-only", password_hash="test-hash")
+
+    assert (
+        await phone_store.unbind_user_phone("phone-only", "+8613900139000", keep_last_sign_in=True)
+        == PHONE_NOT_FOUND
+    )
+    assert (
+        await phone_store.unbind_user_phone("phone-only", PHONE, keep_last_sign_in=True)
+        == PHONE_LAST_SIGN_IN
+    )
+    assert (await phone_store.get_user_by_id("phone-only"))["phone"] == PHONE
+
+    # Single sign-on is a way in of its own.
+    linked = await phone_store.link_user_identity(
+        identity_id="identity-1",
+        user_id="phone-only",
+        provider_id="campus",
+        issuer="https://idp.example.edu",
+        subject="subject-1",
+        email=None,
+    )
+    assert linked == "linked"
+    assert (
+        await phone_store.unbind_user_phone("phone-only", PHONE, keep_last_sign_in=True)
+        == PHONE_UNBOUND
+    )
+    user = await phone_store.get_user_by_id("phone-only")
+    assert (user["phone"], user["phone_verified"]) == (None, False)
+
+
+async def test_removing_a_number_with_a_password_and_email_to_sign_in_with(phone_store):
+    await phone_store.create_user(user_id="owner", email="owner@example.test", password_hash="h")
+    assert await phone_store.bind_user_phone("owner", PHONE)
+
+    assert (
+        await phone_store.unbind_user_phone("owner", PHONE, keep_last_sign_in=True) == PHONE_UNBOUND
+    )
+    # The number is free for another account, and removed twice is not found.
+    assert await phone_store.get_user_by_phone(PHONE) is None
+    assert (
+        await phone_store.unbind_user_phone("owner", PHONE, keep_last_sign_in=True)
+        == PHONE_NOT_FOUND
+    )
+
+
+async def test_an_administrator_removes_even_the_last_way_in(phone_store):
+    await phone_store.create_phone_user(
+        user_id="phone-only", phone=PHONE, user_name="Phone", status="active", signup_reason=None
+    )
+    assert (
+        await phone_store.unbind_user_phone("phone-only", PHONE, keep_last_sign_in=False)
+        == PHONE_UNBOUND
+    )
+    assert (await phone_store.get_user_by_id("phone-only"))["phone"] is None
+
+
 async def test_soft_delete_revokes_recipient_and_owned_bind_challenges(phone_store):
     user_id = "deleted-phone-user"
     await phone_store.create_phone_user(
@@ -252,7 +318,7 @@ async def test_soft_delete_revokes_recipient_and_owned_bind_challenges(phone_sto
     login_challenge = await _issue(phone_store, user_id=user_id)
     bind_phone = "+8613900139000"
     bind_challenge = await _issue(phone_store, phone=bind_phone, purpose="bind", user_id=user_id)
-    await phone_store.delete_user(user_id, admin_ip=IP, admin_id="synthetic-admin")
+    await phone_store.delete_user(user_id, admin_id="synthetic-admin")
     assert not await phone_store.activate_phone_code(login_challenge)
     assert not await phone_store.activate_phone_code(bind_challenge)
     assert await _consume(phone_store, user_id=user_id) == "invalid"
@@ -275,11 +341,9 @@ async def test_hard_delete_purges_recipient_abuse_state_and_prevents_orphan_rese
     )
     await _issue(phone_store, user_id=user_id)
     assert await _consume(phone_store, user_id=user_id, code_hash="wrong") == "invalid"
-    await phone_store.delete_user(user_id, admin_ip=IP, admin_id="synthetic-admin")
+    await phone_store.delete_user(user_id, admin_id="synthetic-admin")
     claim = await phone_store.begin_hard_delete_user(user_id)
-    await phone_store.hard_delete_user(
-        user_id, claim_token=claim, admin_ip=IP, admin_id="synthetic-admin"
-    )
+    await phone_store.hard_delete_user(user_id, claim_token=claim, admin_id="synthetic-admin")
     retry, _ = await _reserve(phone_store, user_id=user_id, cooldown=0)
     assert retry > 0
     async with phone_store._pool.acquire() as conn:
@@ -298,7 +362,7 @@ async def test_delete_racing_send_leaves_no_owner_challenge(phone_store):
         signup_reason=None,
     )
     await asyncio.gather(
-        phone_store.delete_user(user_id, admin_ip=IP, admin_id="synthetic-admin"),
+        phone_store.delete_user(user_id, admin_id="synthetic-admin"),
         *(_reserve(phone_store, user_id=user_id, cooldown=0) for _ in range(20)),
     )
     async with phone_store._pool.acquire() as conn:
@@ -318,11 +382,9 @@ async def _record_phone_login(store, user_id):
 
 
 async def _erase_phone_user(store, user_id):
-    await store.delete_user(user_id, admin_ip=IP, admin_id="synthetic-admin")
+    await store.delete_user(user_id, admin_id="synthetic-admin")
     claim = await store.begin_hard_delete_user(user_id)
-    await store.hard_delete_user(
-        user_id, claim_token=claim, admin_ip=IP, admin_id="synthetic-admin"
-    )
+    await store.hard_delete_user(user_id, claim_token=claim, admin_id="synthetic-admin")
 
 
 async def test_hard_delete_racing_verification_and_login_diagnostics_leaves_no_identity_rows(
@@ -400,8 +462,7 @@ async def test_phone_session_sets_session_timestamp_and_success_event_atomically
     assert not (await _create_phone_session(phone_store, user_id, phone="+8613900139000"))[0]
     created, session_id = await _create_phone_session(phone_store, user_id)
     assert created
-    session = await phone_store.get_session_by_token_hash(f"refresh-{session_id}")
-    assert session["user_id"] == user_id and session["revoked"] is False
+    assert await phone_store.session_is_live(user_id, f"sid-{session_id}")
     assert (await phone_store.get_user_by_id(user_id))["last_login_at"] is not None
     async with phone_store._pool.acquire() as conn:
         events = await conn.fetch(
@@ -516,7 +577,6 @@ async def test_self_service_soft_delete_is_marked_in_the_audit_log(phone_store):
     )
     await phone_store.delete_user(
         "user-a",
-        admin_ip=IP,
         admin_id="user-a",
         reason="Deleted by the account owner",
         email="owner@example.test",
@@ -544,7 +604,7 @@ async def test_self_service_delete_refuses_an_account_promoted_meanwhile(phone_s
         await tx.start()
         await promoter.execute("UPDATE users SET role = 'admin' WHERE id = 'user-a'")
         deletion = asyncio.create_task(
-            phone_store.delete_user("user-a", admin_ip=IP, admin_id="user-a", self_service=True)
+            phone_store.delete_user("user-a", admin_id="user-a", self_service=True)
         )
         await asyncio.sleep(0.3)
         assert not deletion.done()
@@ -566,7 +626,7 @@ async def test_admin_soft_delete_is_not_gated_on_role(phone_store):
     )
     async with phone_store._pool.acquire() as conn:
         await conn.execute("UPDATE users SET role = 'admin' WHERE id = 'user-a'")
-    await phone_store.delete_user("user-a", admin_ip=IP, admin_id="someone-else")
+    await phone_store.delete_user("user-a", admin_id="someone-else")
     async with phone_store._pool.acquire() as conn:
         assert await conn.fetchval("SELECT status FROM users WHERE id = 'user-a'") == "deleted"
 

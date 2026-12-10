@@ -2,16 +2,20 @@
 
 Both are served by the chat execution (``completions.execute_chat``) under
 their own concurrency dependency, with the runtime settings the chat route
-uses, and answered in the chat route's shape.
+uses, and answered in the chat route's shape. An experiment copies them as the
+``completions`` surface (``serving.experiments.edge``).
 """
 
 from __future__ import annotations
 
+from typing import Any
+
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 
 from serving.config.runtime_settings import RuntimeSettings, get_runtime_settings
+from serving.experiments.edge import capture_for
 from serving.servers.auth import verify_api_key
-from serving.servers.concurrency import enforce_user_concurrency
+from serving.servers.concurrency import enforce_user_concurrency, estimated_as
 from serving.servers.deps import (
     get_completions_logger,
     get_cost_tracker,
@@ -21,6 +25,7 @@ from serving.servers.deps import (
     get_pricing_lookup,
     get_router,
 )
+from serving.servers.request_body import take_json_body
 
 from .completions import (
     ChatServices,
@@ -34,6 +39,7 @@ router = APIRouter()
 
 
 @router.post("/completion")
+@estimated_as("chat")
 async def single_completion(
     request: Request,
     http_response: Response,
@@ -49,16 +55,19 @@ async def single_completion(
     cost_tracker=Depends(get_cost_tracker),
     _concurrency_slot=Depends(enforce_user_concurrency),
     _streams: list[ChatStream] = Depends(release_unstarted_chat_streams, scope="request"),
+    _experiment: None = Depends(capture_for("completions"), scope="request"),
 ):
     """Compatibility alias for single-shot completion requests.
 
     Served as /v1/chat/completions serves the provided payload.
     """
     try:
-        body = await request.json()
+        body = await take_json_body(request)
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(400, unreadable_body_detail(e)) from e
-    return await serve_chat_http(
+    serving = serve_chat_http(
         body,
         request,
         http_response,
@@ -78,9 +87,13 @@ async def single_completion(
         ),
         runtime_settings=runtime_settings,
     )
+    # As in chat_completions: the call holds the body, and this frame does not.
+    del body
+    return await serving
 
 
 @router.post("/v1/completions")
+@estimated_as("chat")
 async def legacy_completions(
     request: Request,
     http_response: Response,
@@ -96,21 +109,20 @@ async def legacy_completions(
     cost_tracker=Depends(get_cost_tracker),
     _concurrency_slot=Depends(enforce_user_concurrency),
     _streams: list[ChatStream] = Depends(release_unstarted_chat_streams, scope="request"),
+    _experiment: None = Depends(capture_for("completions", legacy_prompt=True), scope="request"),
 ):
     """OpenAI-style legacy completions endpoint: convert to chat format."""
     # A client's malformed body is a 400 here as on /completion, not a 500.
     try:
-        body = await request.json()
+        body = await take_json_body(request)
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(400, unreadable_body_detail(e)) from e
     if not isinstance(body, dict):
         raise HTTPException(400, "Request body must be a JSON object")
-    prompt = body.get("prompt", "")
-    messages = [{"role": "user", "content": prompt}]
-    body["messages"] = messages
-    body.pop("prompt", None)
-    return await serve_chat_http(
-        body,
+    serving = serve_chat_http(
+        legacy_prompt_to_chat(body),
         request,
         http_response,
         authorization=authorization,
@@ -129,6 +141,25 @@ async def legacy_completions(
         ),
         runtime_settings=runtime_settings,
     )
+    # As in chat_completions: the call holds the body, and this frame does not.
+    del body
+    return await serving
+
+
+def legacy_prompt_to_chat(body: dict[str, Any]) -> dict[str, Any]:
+    """Rewrite a ``/v1/completions`` body, in place, as the chat request it is served as.
+
+    Its ``prompt`` (an empty one when missing) becomes the one user message.
+    An experiment's shadow of such a request rewrites its own copy of the body
+    the same way (``serving.experiments.shadow``).
+
+    Returns:
+        *body*.
+    """
+    prompt = body.get("prompt", "")
+    body["messages"] = [{"role": "user", "content": prompt}]
+    body.pop("prompt", None)
+    return body
 
 
 def _chat_services(

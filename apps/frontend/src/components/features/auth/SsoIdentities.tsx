@@ -52,8 +52,7 @@ export interface SsoIdentitiesState {
  *
  * Read whether or not single sign-on is offered now: an identity linked while
  * it was stays on the account, and its owner must still be able to see it and
- * remove it. A gateway that cannot answer leaves the list as it was -- empty,
- * for one that predates single sign-on.
+ * remove it. A gateway that cannot answer leaves the list as it was.
  */
 export function useSsoIdentities(userId: string | null): SsoIdentitiesState {
   // Kept with the account it was read for: after a switch of account, what
@@ -76,7 +75,7 @@ export function useSsoIdentities(userId: string | null): SsoIdentitiesState {
       setRead({
         userId,
         identities: answer.identities,
-        ssoOnlyProvider: answer.sso_only_provider ?? null,
+        ssoOnlyProvider: answer.sso_only_provider,
       });
     } catch {
       // Shown as it was; the section says nothing it has not read.

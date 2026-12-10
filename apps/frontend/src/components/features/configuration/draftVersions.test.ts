@@ -13,7 +13,7 @@ describe('draft versions', () => {
     expect(saveBase(versions, 'email', v(45))).toEqual(v(41));
     // A category with nothing staged saves on what is shown.
     expect(saveBase(versions, 'general', v(45))).toEqual(v(45));
-    // An older backend reports no version: nothing is conditional.
+    // A configuration read without a version: nothing is conditional.
     expect(noteEdit({}, 'email', null)).toEqual({});
     expect(saveBase({}, 'email', null)).toBeNull();
   });

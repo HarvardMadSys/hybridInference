@@ -27,20 +27,24 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import TypeAdapter, ValidationError
 
+from serving.experiments.edge import capture_for
 from serving.observability import detached_tasks
 from serving.protocols.request_limits import responses_limit_problem
 from serving.protocols.responses_translator import (
     ResponsesStreamTranslator,
     assistant_message_from_chat,
     chat_response_to_responses,
-    merge_leading_system_messages,
+    echo_problem,
     new_response_id,
     now_ts,
+    request_echo,
     responses_input_to_messages,
     responses_request_to_chat_params,
+    turn_messages,
+    written_messages,
 )
 from serving.servers.auth import verify_api_key
-from serving.servers.concurrency import enforce_user_concurrency
+from serving.servers.concurrency import enforce_user_concurrency, estimated_as
 from serving.servers.deps import (
     get_completions_logger,
     get_cost_tracker,
@@ -52,6 +56,7 @@ from serving.servers.deps import (
     get_router,
 )
 from serving.servers.middleware.body_limit import configured_max_body_bytes
+from serving.servers.request_body import take_json_body
 from serving.servers.routers.completions import (
     ChatOptions,
     ChatResponse,
@@ -75,6 +80,10 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Mapping
 
 logger = get_logger(__name__)
+
+#: How many dropped hosted-tool types one warning names; it counts the rest.
+_LOGGED_DROPPED_TOOL_TYPES = 8
+
 router = APIRouter()
 
 # `no-transform` stops intermediary CDNs (e.g. Cloudflare) from buffering the
@@ -217,6 +226,7 @@ def _refuse_an_oversized_stored_conversation(previous_response_id: str, size: in
 
 
 @router.post("/v1/responses", response_model=None)
+@estimated_as("responses")
 async def create_response(
     request: Request,
     http_response: Response,
@@ -232,13 +242,20 @@ async def create_response(
     response_store=Depends(get_response_store),
     _concurrency_slot=Depends(enforce_user_concurrency),
     _streams: list[ChatStream] = Depends(release_unstarted_chat_streams, scope="request"),
+    _experiment: None = Depends(capture_for("responses"), scope="request"),
 ):
-    """Handle an OpenAI Responses API create request (stream or non-stream)."""
+    """Handle an OpenAI Responses API create request (stream or non-stream).
+
+    An experiment takes its copy of the request before this runs, once it is
+    admitted (``serving.experiments.edge``).
+    """
     try:
-        body = await request.json()
+        body = await take_json_body(request)
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(400, "Invalid JSON in request body") from exc
-    result = await execute_responses(
+    executing = execute_responses(
         body,
         ExecutionContext(
             user_ctx=read_only(user_ctx),
@@ -263,6 +280,11 @@ async def create_response(
             response_store=response_store,
         ),
     )
+    # The body is the call's now, and the call lets it go once it has built
+    # what it serves the request from: this frame keeps none of it while the
+    # answer is awaited, which an upstream can take minutes to start.
+    del body
+    result = await executing
     return await render_responses_http(result, request, streams=_streams)
 
 
@@ -317,6 +339,11 @@ async def execute_responses(
     limit_problem = responses_limit_problem(body)
     if limit_problem is not None:
         raise HTTPException(400, limit_problem)
+    # What the answer echoes of the request is held while it is served, so the
+    # fields only it reads are held to what the API defines for them.
+    echo_refusal = echo_problem(body)
+    if echo_refusal is not None:
+        raise HTTPException(400, echo_refusal)
 
     # Normalise the owner key so anonymous/auth-disabled callers share a stable,
     # non-None identity — never let a None user_id bypass ownership scoping.
@@ -343,26 +370,31 @@ async def execute_responses(
     input_messages = responses_input_to_messages(body.get("input"))
     params, dropped_tools = responses_request_to_chat_params(body)
     if dropped_tools:
-        # Each as text: a ``type`` may be any JSON value, and a list (unhashable)
-        # or a mix of types (unorderable) made this warning a 500.
+        # Each is a short name (_dropped_tool_name), and the warning names a few:
+        # a request may send any number of hosted tools.
+        names = sorted(set(dropped_tools))
+        unnamed = len(names) - _LOGGED_DROPPED_TOOL_TYPES
         logger.warning(
-            "Dropped unsupported hosted tool types for Responses request: %s",
-            sorted({str(tool_type) for tool_type in dropped_tools}),
+            "Dropped unsupported hosted tool types for Responses request: %s%s",
+            names[:_LOGGED_DROPPED_TOOL_TYPES],
+            f" and {unnamed} more" if unnamed > 0 else "",
         )
 
-    convo_messages = prior_messages + input_messages
-    chat_messages: list[dict[str, Any]] = []
-    if instructions:
-        chat_messages.append({"role": "system", "content": instructions})
-    chat_messages.extend(convo_messages)
-    # Collapse multiple system-role messages (top-level `instructions` +
-    # a "developer" item folded to system within `input`, or a stray one
-    # resent mid-transcript by clients that don't use previous_response_id)
-    # into one leading system message — some backends (e.g. sglang) reject
-    # a request with more than one, or one not in position 0.
-    chat_messages = merge_leading_system_messages(chat_messages)
+    # The instructions lead, then the conversation, with every system-role
+    # message (top-level `instructions`, a "developer" item folded to system
+    # within `input`, or a stray one resent mid-transcript by clients that
+    # don't use previous_response_id) collapsed into one leading system
+    # message: some backends (e.g. sglang) reject a request with more than
+    # one, or one not in position 0. Where that joins their text into a new
+    # string, what the answer echoes and what a stored turn keeps hold their
+    # places in it, not copies of their own (turn_messages).
+    turn = turn_messages(instructions, prior_messages + input_messages)
+    # What the answer echoes of the request is held while it is served.
+    echo = request_echo(body, shared_instructions=turn.instructions)
+    # The conversation is held only to store the turn, once it is answered.
+    conversation = turn.conversation if store else []
 
-    chat_body: dict[str, Any] = {"model": model, "messages": chat_messages, **params}
+    chat_body: dict[str, Any] = {"model": model, "messages": turn.chat, **params}
     # Neither is a chat parameter, but the chat execution reads both to resolve
     # the session the client declared (serving/utils/session_identity.py) --
     # Codex uses ``client_metadata``, other clients ``metadata``. Translation
@@ -383,8 +415,14 @@ async def execute_responses(
     response_id = new_response_id()
     created_at = now_ts()
 
-    # Never force-streamed: a non-streaming request gets a plain answer.
-    outcome = await execute_chat(chat_body, chat_ctx, services.chat, ChatOptions.delegated())
+    # Never force-streamed: a non-streaming request gets a plain answer. Served
+    # from here with nothing of the body but what the answer echoes, the
+    # conversation a stored turn keeps and the chat request it became, which
+    # chat lets go of once it has built what it serves the request from
+    # (execute_chat).
+    chatting = execute_chat(chat_body, chat_ctx, services.chat, ChatOptions.delegated())
+    del body, chat_body, turn, instructions, prior_messages, input_messages, params, dropped_tools
+    outcome = await chatting
 
     if is_stream:
         # Pre-stream failures before ``execute_chat`` returns (model not found,
@@ -400,13 +438,13 @@ async def execute_responses(
             _response_events(
                 frames,
                 response_store=response_store,
-                body=body,
+                body=echo,
                 model=model,
                 response_id=response_id,
                 created_at=created_at,
                 previous_response_id=previous_response_id,
                 store=store,
-                convo_messages=convo_messages,
+                convo_messages=conversation,
                 user_id=user_id,
             ),
             chat_stream=chat_stream,
@@ -424,7 +462,7 @@ async def execute_responses(
         response_id=response_id,
         created_at=created_at,
         model=model,
-        request_body=body,
+        request_body=echo,
         previous_response_id=previous_response_id,
         store=store,
     )
@@ -436,7 +474,7 @@ async def execute_responses(
             response_id=response_id,
             user_id=user_id or "anonymous",
             response=responses_obj,
-            messages=[*convo_messages, assistant_msg],
+            messages=[*conversation, assistant_msg],
             previous_response_id=previous_response_id,
             model=model,
         )
@@ -457,7 +495,11 @@ async def _response_events(
     convo_messages: list[dict[str, Any]],
     user_id: str | None,
 ) -> AsyncIterator[bytes]:
-    """Re-frame the chat stream's *frames* as Responses events, storing the turn."""
+    """Re-frame the chat stream's *frames* as Responses events, storing the turn.
+
+    *convo_messages* is the conversation a stored turn keeps: empty unless
+    *store*.
+    """
     translator = ResponsesStreamTranslator(
         response_id=response_id,
         created_at=created_at,
@@ -551,13 +593,17 @@ async def _persist(
     previous_response_id: str | None,
     model: str,
 ) -> None:
-    """Persist a response; never let a storage error break the request."""
+    """Persist a response; never let a storage error break the request.
+
+    *messages* may hold texts as their places in the text the chat request
+    joined them into (``turn_messages``); they are read out here.
+    """
     try:
         await response_store.save(
             response_id=response_id,
             user_id=user_id,
             response=response,
-            messages=messages,
+            messages=written_messages(messages),
             previous_response_id=previous_response_id,
             model=model,
         )

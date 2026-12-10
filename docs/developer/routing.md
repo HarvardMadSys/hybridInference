@@ -110,6 +110,13 @@ serving layer can attribute the request. Streams carry it in a synthetic chunk
 (`routing_chunk()` in `apps/backend/routing/telemetry.py`) that the
 completions router strips. Clients see neither.
 
+The request log keeps `failed_attempts` for operators, each attempt's `error`
+as operators are shown it (`attempt_error()` in the same module: at most 500
+characters, without URLs or secrets). A user's own request history,
+`GET /user/recent-requests`, shows of a RouteWise decision only the kind of
+provider it chose and whether a hedge's backup won: an endpoint id says where
+the endpoint is, and an attempt's error can quote an internal address.
+
 ## Endpoint health and circuit breaking
 
 Every endpoint has a circuit breaker and a running average of its success
@@ -251,9 +258,9 @@ too):
 
 | `deployment_type` | Treated as |
 |---|---|
-| `auto` (default) | self-hosted only for `localhost`, `127.0.0.1`, `0.0.0.0` and `host.docker.internal` |
 | `self_hosted` | an engine you operate, including on a LAN or cluster DNS |
 | `provider_api` | a provider account, even behind a loopback proxy |
+| omitted in catalog | resolved at boot to `self_hosted` for `localhost`, `127.0.0.1`, `0.0.0.0` and `host.docker.internal`, or `provider_api` otherwise |
 
 It changes outbound admission and the hybrid composition's local/cloud split,
 but not the URL, adapter, provider label, endpoint ID, credentials or RouteWise
@@ -376,7 +383,7 @@ The algorithm is the MIT-licensed
 required dependency that does no network I/O and reads no credentials. The
 design is described in *RouteWise: Latency--Cost Optimization for
 Multi-Provider LLM Routing* (EuroSys '27). If the package is missing, the
-backend still starts unless a model selects `routewise`. A registry you can run
+backend still starts unless a model selects `routewise` or `nimbus`. A registry you can run
 unedited against two loopback providers is in
 [`config/examples/models.routewise.json`](../../config/examples/models.routewise.json),
 and {download}`config/examples/routewise-options.md <../../config/examples/routewise-options.md>`
@@ -505,6 +512,18 @@ The first route's `base_url` is the admission process, not the engine.
 |---|---|---|
 | `cloud_ttft` | required | The cloud's first-token time for an uncached prompt, as a line over the prompt's length: `fixed_ms` plus `per_input_token_ms` for each prompt token. The gateway sends it with the request, and the process counts the request's cutoff from it |
 | `cloud_max_input_tokens` | no limit | A request whose estimated prompt is longer goes to no cloud route. The process is told so, and one it still declines gets a 503 |
+| `routewise` | `{}` | Optional [RouteWise](#routewise) settings for this model's cloud pool, such as `{"budget_alpha": 0.4}`. |
+
+When Nimbus offloads a chat completion, the model's cloud-scoped RouteWise
+router chooses the provider. It selects, retries and probes within that pool.
+Cloud routes support `on_demand`, `quota` and `concurrency`.
+
+The `/v1/messages` handler uses the same Nimbus admission plan. When every
+cloud route in scope speaks the OpenAI protocol, offloaded requests dispatch
+through the same cloud-scoped RouteWise router (recording decisions, online
+latency observations and reservations); routes that use native Anthropic
+passthrough (`kind: anthropic`) keep direct adapter selection so native
+Anthropic blocks are forwarded verbatim.
 
 The first-token budget and the margin before the cutoff are the process's own
 settings, not the gateway's.
@@ -512,8 +531,9 @@ settings, not the gateway's.
 The router refuses a model whose routes do not fit what the process relies on:
 
 - at least one route sets `admission: "nimbus"`, and at least one does not;
-- a route that sets it is self-hosted (`deployment_type: self_hosted`, or a
-  local hostname under `auto`) and declares text input only;
+- a route that sets it is self-hosted (`deployment_type: self_hosted`, or
+  omitted in the catalog so boot infers `self_hosted`) and declares text input
+  only;
 - every other route is a cloud route, and none reaches the address of a route
   that sets it.
 
@@ -521,9 +541,18 @@ The gateway cannot see a route that reaches the engine itself, past the
 process. Keep the engine reachable from the process alone.
 
 A request the process's route cannot serve as asked goes to the cloud routes
-without being sent to it: a `response_format` other than text, a `tool_choice`
-that forces a call, `parallel_tool_calls: false`, and the legacy `functions`
-and `function_call` fields. The design is in the
+without being sent to it: a `tool_choice` that forces a call,
+`parallel_tool_calls: false`, the legacy `functions` and `function_call`
+fields, and a `response_format` other than text that the route does not take.
+
+A request with a JSON `response_format` (`json_object`, or `json_schema` with a
+`name` and a `schema`) goes to a route that sets `admission_json_formats: true`
+beside `admission`. The field needs the model's `supports_structured_output`,
+by which the adapter sends the route the format. Nimbus passes such a format on
+to its engine where the engine holds the reply to it (SGLang with a grammar
+backend), and its `/router/state` then reports `json_formats: true`. Set the
+field once it does: an older process refuses the format with a 400, so the
+field is off by default. The design is in the
 [Nimbus admission design record](https://github.com/HarvardMadSys/hybridInference/blob/dev/docs/agents/specs/2026-11-26-nimbus-admission-design.zh.md).
 
 ## Reserving upstream keys for a tier
@@ -691,6 +720,7 @@ Admin endpoints for routing, all behind admin authentication:
 | `PUT` / `DELETE /admin/routing/weights/{model_id}/{endpoint_id}` | Set or clear a weight override. |
 | `PATCH /admin/routing/provider-route-strategies/{model_id}` | Switch a model's router. |
 | `GET /admin/routing/offload-routes` | Every model's offload route and whether routing applies it; `PUT` / `DELETE .../{model_id}` sets or clears one — see [Queue-wait offload](#queue-wait-offload). |
+| `/admin/experiments` | Experiments, which run a sampled share of a model's requests again in shadow on another route, model or router and compare the outcomes — see [Experiments](experiments.md). |
 | `/admin/routewise/model-settings` | Per-model RouteWise tuning — see [RouteWise](#routewise). |
 
 Each `POST` or `PUT` that changes a route has a `...-verifications` twin that
@@ -701,14 +731,44 @@ writes anything, and the audit log records each check as
 A check sends the provider's stored API keys to the route's base URL. Verify
 sends them only where they already go: the scheme, host and port of the
 provider's own base URL or of one its routes uses, so plain `http` or another
-port on the provider's host is somewhere else. A save that would send them
-anywhere else answers `403` with `error_code` `ADMIN_CONFIRMATION_REQUIRED`
-until the body carries the signed-in administrator's `password`, or `""` when
-the account confirms with an authenticator code or a fresh single sign-on
-instead; the console asks for it. `ADMIN_TOKEN` cannot confirm, so it cannot
-point a route there. A refused confirmation (the admin token, a wrong password,
-too many attempts) is audited as a failed `routing.provider_routes.verify`,
-without the password; the `403` that only asks is not.
+port on the provider's host is somewhere else. A custom provider's own base URL
+counts only for the keys added to it in Admin: a key from the environment or the
+model catalog counts only where one of its live routes already sends it. A save
+that would send them anywhere else answers `403` with `error_code`
+`ADMIN_CONFIRMATION_REQUIRED` until the body carries the signed-in
+administrator's `password`, or `""` when the account confirms with an
+authenticator code or a fresh single sign-on instead; the console asks for it.
+`ADMIN_TOKEN` cannot confirm, so it cannot point a route there. A refused
+confirmation (the admin token, a wrong password, too many attempts) is audited
+as a failed `routing.provider_routes.verify`, without the password; the `403`
+that only asks is not.
+
+Two other writes need the same confirmation. Creating a model with a
+`required_role` other than `admin` opens it to accounts other than
+administrators, as changing who may use a model does, and so does creating one,
+whatever its role, under an id that `API_KEY_AUTHORIZATION_RESERVED_MODELS`
+reserves for an application, whose every user reaches it (the audit row's
+`reserved_for` names the applications); when its route would also send the keys
+somewhere new, one confirmation covers both. Deleting a catalog model's last
+route, with
+`POST .../provider-route-removals/{model_id}/{route_id}` or
+`DELETE .../provider-route-candidates/{model_id}/{route_id}`, takes the model
+out of `MODEL_CATALOG` with its overrides, its required role among them; the
+optional body carries the `password`. A refused confirmation is audited as a
+failed `routing.provider_routes.model.create` or
+`routing.provider_routes.model.delete`. The last route of a model created in
+Admin is deleted without one.
+
+A created model is open to exactly its `required_role`, and to the users of an
+application that has its id reserved. A visibility override
+(`PATCH /admin/models/{model_id}/visibility`) is kept by the model's id, and
+one that an earlier model of the id left is dropped when the model is created;
+the audit row's `discarded_override_required_role` names it. While
+`MODEL_CATALOG` lists the id, or cannot be read, such an override may be a
+catalog model's, so the create answers `409` instead, before anything is
+confirmed. A catalog model that leaves `MODEL_CATALOG` loses an override that
+let more accounts use it than its catalog entry did, when each process stops
+serving it.
 
 See
 [Runtime configuration from the admin console](configuration.md#runtime-configuration-from-the-admin-console)
@@ -744,10 +804,9 @@ owns its own selection, admission, retries and feedback. Once a router picks an
 endpoint, it executes it through a `LeafBackend`, which calls that one adapter
 with the adapter's own signature. `HybridRouter` selects nothing itself: it
 hands each attempt to a pool, a `TreeBackend` that holds a scoped router (which
-can be RouteWise). `NimbusRouter` ([Nimbus admission](#nimbus-admission)) works
-through pools too: one over the routes its admission process answers for and
-one over the model's cloud routes, both scoped views of the shared
-`FixedRouter`.
+can be RouteWise). `NimbusRouter` ([Nimbus admission](#nimbus-admission))
+uses the shared `FixedRouter` to reach its admission routes and delegates cloud
+selection to a `RouteWiseRouter` scoped to that model's provider APIs.
 
 ### Leaves, pools, and dispatch instructions
 
@@ -793,8 +852,8 @@ router_params:
 
 Without both kinds of candidate the model keeps the shared `FixedRouter`, and
 pinned requests (`X-Route-Pin`, the admin playground) always use it. Local
-means what outbound admission means: a route's `deployment_type`, or its
-hostname under `auto`. A composition root can instead pass `local_scope` or
+means what outbound admission means: a route's resolved `deployment_type`
+(`self_hosted` vs `provider_api`). A composition root can instead pass `local_scope` or
 `local_ownership` to `apps/backend/serving/servers/hybrid_composition.py`.
 
 ![HybridRouter and FixedPolicy dispatch through LocalBackend or FixedCloudBackend. Both scoped TreeBackend wrappers hold one shared FixedRouter, which executes the selected endpoint through its own LeafBackend and Adapter.](images/routing-fixed-composition.svg)

@@ -1,4 +1,4 @@
-"""PostgreSQL integration tests for the Providers tab's slow views.
+"""PostgreSQL integration tests for Routing → Performance's slow views.
 
 ``/admin/performance-metrics`` reads its rows through a partial covering index
 built concurrently in the background (``perf_metrics_index``), and both it and

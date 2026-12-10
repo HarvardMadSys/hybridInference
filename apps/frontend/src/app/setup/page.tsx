@@ -37,12 +37,14 @@ const SUBTITLES: Record<(typeof STEPS)[number]['kind'], string> = {
 
 function Spinner({ label }: { label: string }) {
   return (
-    <div className="flex justify-center py-16" role="status" aria-live="polite">
+    <div className="flex flex-col items-center gap-3 py-16" role="status" aria-live="polite">
+      {/* The same edge treatment the console's other spinners use, so the
+          moving head stays visible in dark mode. */}
       <div
-        className="h-12 w-12 animate-spin rounded-full border-4 border-gray-300 border-t-blue-600"
+        className="h-12 w-12 animate-spin rounded-full border-4 border-gray-200 border-t-gray-900"
         aria-hidden
       />
-      <span className="sr-only">{label}</span>
+      <p className="text-sm text-gray-600">{label}</p>
     </div>
   );
 }
@@ -142,7 +144,7 @@ export default function SetupPage() {
                     ? 'font-semibold text-gray-900'
                     : state === 'done'
                       ? 'text-gray-500'
-                      : 'text-gray-400'
+                      : 'text-gray-500'
                 }`}
               >
                 <span

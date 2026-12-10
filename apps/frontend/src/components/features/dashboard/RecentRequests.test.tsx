@@ -63,7 +63,7 @@ describe('RecentRequests', () => {
     // so touch users can read it even though the row tooltip is hover-only.
     expect(screen.getAllByText('claude-sonnet')).toHaveLength(2);
     expect(screen.getByText('req_1234567890abcdefghijklmnop')).toBeInTheDocument();
-    expect(screen.getByText('anthropic')).toBeInTheDocument();
+    expect(screen.getByText('Anthropic')).toBeInTheDocument();
     expect(screen.getByText('Latency')).toBeInTheDocument();
     expect(screen.getByText('2.2s')).toBeInTheDocument();
     expect(screen.getByText('TTFT')).toBeInTheDocument();
@@ -84,14 +84,7 @@ describe('RecentRequests', () => {
       data: {
         requests: [
           makeRequest({
-            routewise: {
-              selected_provider_type: 'on_demand',
-              selected_provider: 'openai',
-              selected_endpoint_id: 'openai:key-1',
-              hedging_triggered: true,
-              hedge_backup_provider: 'anthropic',
-              backup_won: false,
-            },
+            routewise: { selected_provider_type: 'on_demand', backup_won: true },
           }),
         ],
         total: 1,
@@ -107,7 +100,7 @@ describe('RecentRequests', () => {
     fireEvent.click(screen.getAllByText('claude-sonnet')[0]);
 
     expect(screen.getByText('RouteWise')).toBeInTheDocument();
-    expect(screen.getByText('on_demand: openai; hedge -> anthropic')).toBeInTheDocument();
+    expect(screen.getByText('on_demand: anthropic; backup won')).toBeInTheDocument();
   });
 
   it('shows cached tokens in the collapsed token summary', async () => {
@@ -238,7 +231,8 @@ describe('RecentRequests with several keys', () => {
     fireEvent.click(screen.getAllByText('claude-sonnet')[0]);
 
     expect(screen.getByText('API Key')).toBeInTheDocument();
-    expect(screen.getByText('laptop (hyi-lapt****)')).toBeInTheDocument();
+    expect(screen.getByText('laptop')).toBeInTheDocument();
+    expect(screen.getByText('hyi-lapt****')).toBeInTheDocument();
   });
 
   it('filters the list to the key picked', async () => {
@@ -276,5 +270,51 @@ describe('RecentRequests with several keys', () => {
       true,
     );
     expect(screen.queryByRole('combobox', { name: 'Filter by API key' })).not.toBeInTheDocument();
+  });
+});
+
+describe('RecentRequests model-queued answers', () => {
+  it('shows a model-queued 503 as a wait, and any other 503 as an error', async () => {
+    // The user's error text is scrubbed of the class name; the flag says it.
+    const { useRecentRequests } = await import('@/lib/hooks');
+    vi.mocked(useRecentRequests).mockReturnValue({
+      data: {
+        requests: [
+          makeRequest({
+            request_id: 'req_queued',
+            model_id: 'queued-model',
+            status_code: 503,
+            error: 'The model is waiting for a GPU. Retry shortly.',
+            model_queued: true,
+          }),
+          makeRequest({
+            request_id: 'req_failed',
+            model_id: 'failed-model',
+            status_code: 503,
+            error: 'Service unavailable',
+          }),
+        ],
+        total: 2,
+        limit: 20,
+        offset: 0,
+      },
+      isLoading: false,
+      error: null,
+    } as ReturnType<typeof useRecentRequests>);
+
+    render(<RecentRequests />);
+
+    const queued = screen.getByText('503 · queued');
+    expect(queued.className).toContain('violet');
+    expect(queued.className).not.toContain('red');
+    expect(screen.getByText('503').className).toContain('red');
+
+    const queuedLine = screen.getByTitle('The model is waiting for a GPU. Retry shortly.');
+    expect(queuedLine.className).toContain('violet');
+    expect(screen.getByTitle('Service unavailable').className).toContain('red');
+
+    fireEvent.click(screen.getByText('queued-model'));
+    expect(screen.getByText('Model queued')).toBeInTheDocument();
+    expect(screen.queryByText('Request Error')).not.toBeInTheDocument();
   });
 });

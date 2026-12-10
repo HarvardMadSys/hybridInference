@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bar,
   BarChart,
@@ -24,6 +24,7 @@ import { getErrorMessage } from '@/lib/utils/errors';
 interface RoutewiseDecisionsPanelProps {
   modelId: string;
   quotaRoutes?: ProviderRoute[];
+  embedded?: boolean;
 }
 
 const RANGES: { key: RoutewiseDecisionsRange; label: string }[] = [
@@ -279,7 +280,7 @@ function DistributionTooltip(props: {
               }}
             />
             <span className="truncate">{meta.short}</span>
-            <span className="text-gray-400">{meta.tier ? tierLabel(meta.tier) : 'unknown'}</span>
+            <span className="text-gray-500">{meta.tier ? tierLabel(meta.tier) : 'unknown'}</span>
             <span className="text-right font-medium tabular-nums text-gray-900">
               {Math.round(value).toLocaleString()}
             </span>
@@ -293,23 +294,28 @@ function DistributionTooltip(props: {
 export function RoutewiseDecisionsPanel({
   modelId,
   quotaRoutes = [],
+  embedded = false,
 }: RoutewiseDecisionsPanelProps) {
   const [range, setRange] = useState<RoutewiseDecisionsRange>('24h');
   const [decisions, setDecisions] = useState<RoutewiseDecisionsResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const loadSeqRef = useRef(0);
 
   const load = useCallback(async () => {
     if (!modelId) return;
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     setError(null);
     try {
       const decisionsResp = await getRoutewiseDecisions(modelId, range);
+      if (loadSeqRef.current !== seq) return;
       setDecisions(decisionsResp);
     } catch (e) {
+      if (loadSeqRef.current !== seq) return;
       setError(getErrorMessage(e));
     } finally {
-      setLoading(false);
+      if (loadSeqRef.current === seq) setLoading(false);
     }
   }, [modelId, range]);
 
@@ -395,9 +401,18 @@ export function RoutewiseDecisionsPanel({
   const hasHedgeChart = serverBucketCount > 0;
 
   return (
-    <section className="rounded-lg border border-gray-200 bg-white p-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <h2 className="text-[14px] font-semibold text-gray-900">RouteWise decisions</h2>
+    <section
+      aria-label="RouteWise decisions"
+      className={embedded ? 'bg-white p-4' : 'rounded-lg border border-gray-200 bg-white p-4'}
+    >
+      <div
+        className={`flex flex-wrap items-center gap-3 ${
+          embedded ? 'justify-end' : 'justify-between'
+        }`}
+      >
+        {!embedded && (
+          <h2 className="text-[14px] font-semibold text-gray-900">RouteWise decisions</h2>
+        )}
         <div className="flex items-center gap-2">
           <div className="flex gap-1">
             {RANGES.map(({ key, label }) => (
@@ -469,7 +484,7 @@ export function RoutewiseDecisionsPanel({
                     />
                   </div>
                 )}
-                {resetAt && <div className="mt-1 text-[11px] text-gray-400">Resets {resetAt}</div>}
+                {resetAt && <div className="mt-1 text-[11px] text-gray-500">Resets {resetAt}</div>}
               </div>
             );
           })}
@@ -479,7 +494,7 @@ export function RoutewiseDecisionsPanel({
       <div className="mt-6">
         <h3 className="text-[13px] font-semibold text-gray-900">Selection distribution</h3>
         {!hasDistribution ? (
-          <div className="mt-2 rounded-lg border border-dashed border-gray-200 py-8 text-center text-[12px] text-gray-400">
+          <div className="mt-2 rounded-lg border border-dashed border-gray-200 py-8 text-center text-[12px] text-gray-500">
             No RouteWise decisions in this window.
           </div>
         ) : (
@@ -537,7 +552,7 @@ export function RoutewiseDecisionsPanel({
           </span>
         </div>
         {!hasHedgeChart ? (
-          <div className="mt-2 rounded-lg border border-dashed border-gray-200 py-8 text-center text-[12px] text-gray-400">
+          <div className="mt-2 rounded-lg border border-dashed border-gray-200 py-8 text-center text-[12px] text-gray-500">
             No hedging activity in this window.
           </div>
         ) : (

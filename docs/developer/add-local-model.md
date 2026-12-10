@@ -158,9 +158,9 @@ under the kind, so one `LOCAL_API_KEY` serves both boxes.
   which would merge its traffic into that provider's reporting and disable
   switch. Admin refuses such a catalog. A stored one registers no catalog
   model, and the backend logs
-  `The model catalog (MODEL_CATALOG in Admin > Providers > Models) was not registered: …`.
+  `The model catalog (MODEL_CATALOG in Admin > Routing > Models) was not registered: …`.
 - `provider_display_name` alone renames a provider without splitting it.
-- If a custom provider created in the Providers tab already uses the label, it
+- If a custom provider created in Routing → Providers already uses the label, it
   keeps its keys and target and the backend logs the clash as an error at
   startup. Rename the label.
 - Rows already written keep their old label until they age out of
@@ -606,18 +606,22 @@ route an Anthropic image with a URL source is sent as base64, and a document
 with a URL source gets a `400`.
 
 A route counts as self-hosted here when it says `deployment_type: self_hosted`.
-Under `auto`, it also counts when its host is a loopback or Docker-host
-address, when its provider is `vllm` or `sglang`, or when its host is not a
-public address: a LAN or cluster address, or a name that resolves to one or
-does not resolve. Declare `self_hosted` for an engine on a public address under
-any other provider label; `provider_api` turns this off for a proxy that
-forwards to a provider.
+When `deployment_type` is omitted in the model catalog, it also counts when its
+host is a loopback or Docker-host address, when its provider is `vllm` or
+`sglang`, or when its host is not a public address: a LAN or cluster address, or
+a name that resolves to one or does not resolve. Declare `self_hosted` for an
+engine on a public address under any other provider label; `provider_api` turns
+this off for a proxy that forwards to a provider.
 
 The gateway fetches only `http` and `https` URLs on public addresses, up to
-20 MiB per file and 32 MiB per request within 30 seconds; anything else gets a
-`400` that names the message and part. It needs outbound internet access and
-does not use an HTTP proxy. `data:` URLs pass through, and provider routes
-forward URLs unchanged.
+20 MiB per file and 32 MiB per request within 30 seconds, from a server that
+accepts the connection within 10 seconds and sends something at least every 10
+seconds; anything else gets a `400` that names the message and part. It needs
+outbound internet access and does not use an HTTP proxy. `data:` URLs pass
+through, and provider routes forward URLs unchanged. A fetch gets a `400` too
+when it would take the media that fetches hold past 320 MiB for all requests
+together, or past 32 MiB for one caller's (160 MiB for all requests that carry
+no caller identity together); the client can send `data:` URLs or try again.
 
 ## Troubleshooting
 

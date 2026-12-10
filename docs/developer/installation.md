@@ -151,7 +151,7 @@ Settings to review on a new deployment:
 | `USER_AUTH_ENABLED` | `1` (default) requires an API key for inference; `0` allows anonymous inference but keeps account and admin sign-in. A runtime switch in **Admin → Settings → Sign-in & security** |
 | `DB_STORE_FULL_CONTENT` | `false` (default) stores no prompts or responses; see [Request logging and privacy](database.md#request-logging-and-privacy) |
 | `TRUST_PROXY_HEADERS` and the other proxy settings | Which proxies may report client addresses; see [Trusted Proxies and Client IPs](trusted-proxies-and-client-ips.md) |
-| `ADMIN_TOKEN` | Optional legacy bearer token for `/admin/*`; blank disables it |
+| `ADMIN_TOKEN` | Optional legacy bearer token for `/admin/*`, at least 32 printable characters without spaces; blank disables it |
 | `PROVIDER_ROUTE_TYPES` | Route types Admin may add per provider, as comma-separated `provider=type[\|type]` entries (e.g. `chutes=quota,openrouter=concurrency\|on_demand`); blank allows all |
 
 Set proxy trust in `.env` before the first start, or in Admin afterwards. Under
@@ -185,7 +185,7 @@ variable** adds a name it does not list yet. Restart the backend after changing
 one. A provider key whose description mentions numbered extras, such as
 `OPENROUTER_API_KEY`, also accepts `OPENROUTER_API_KEY1` to `OPENROUTER_API_KEY20`;
 every one with a value joins the provider's key pool. Keys added in the
-**Keys** section of **Admin → Providers** join the same pool without a restart.
+**Keys** section of **Admin → Routing → Providers** join the same pool without a restart.
 
 ## Verifying the install
 

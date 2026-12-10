@@ -17,12 +17,18 @@ import {
   normalizePhoneWithCountry,
   type PhoneSignupFormData,
 } from '@/lib/schemas/auth';
-import { APIError, getErrorMessage } from '@/lib/utils/errors';
+import { APIError, conflictMessage, getErrorMessage } from '@/lib/utils/errors';
 import { PHONE_COUNTRY_CODES, phoneCountryForNumber } from '@/lib/phone-countries';
 import { fill } from '@/lib/utils/interpolate';
 import { useSiteConfig } from '@/components/providers/SiteConfigProvider';
 import { useT } from '@/components/providers/useT';
 import { NEUTRAL_AUTH_APPEARANCE, useAuthAppearance } from '@/site-ui/appearance';
+import { InputField } from '@/components/ui/InputField';
+import {
+  SsoReauthConfirm,
+  ssoReauthRequired,
+  type SsoReauth,
+} from '@/components/features/auth/SsoReauth';
 import { AuthField, AuthNotice } from './AuthForm';
 import { TurnstileChallenge } from './TurnstileChallenge';
 import { SignupDetailsHeading } from './SignupDetailsHeading';
@@ -35,7 +41,18 @@ type Props =
       researchConsent?: boolean;
     }
   | { purpose: 'login'; onLogin: (phone: string, code: string) => Promise<void> }
-  | { purpose: 'bind'; onSuccess: () => Promise<void> };
+  | {
+      purpose: 'bind';
+      onSuccess: () => Promise<void>;
+      /**
+       * A bound number signs the account in with a code alone, so its owner
+       * confirms: with the account's password, or, for an account that
+       * confirms through its identity provider (`useSsoReauth('bind_phone')`),
+       * by signing in there first.
+       */
+      hasPassword: boolean;
+      reauth: SsoReauth | null;
+    };
 
 export function PhoneAuthForm(props: Props) {
   const purpose: PhoneCodePurpose = props.purpose;
@@ -110,6 +127,8 @@ export function PhoneAuthForm(props: Props) {
   const submittingRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  // The owner's password, when binding confirms with it.
+  const [password, setPassword] = useState('');
   const [deadline, setDeadline] = useState(0);
   const [seconds, setSeconds] = useState(0);
   const token = useRef<string | null>(null);
@@ -220,7 +239,29 @@ export function PhoneAuthForm(props: Props) {
       } else if (props.purpose === 'login') {
         await props.onLogin(canonicalPhone, data.code);
       } else {
-        const result = await bindPhone({ phone: canonicalPhone, code: data.code });
+        const { reauth, hasPassword } = props;
+        if (reauth) {
+          if (!reauth.confirmed) {
+            setError(ssoReauthRequired(t, reauth.provider));
+            return;
+          }
+        } else if (hasPassword && !password) {
+          setError(
+            t(
+              'auth.phone.bind_password_required',
+              'Enter your current password to confirm this change.',
+            ),
+          );
+          return;
+        }
+        const result = await bindPhone(
+          // Confirmed at the identity provider: the request carries no password.
+          !reauth && hasPassword
+            ? { phone: canonicalPhone, code: data.code, password }
+            : { phone: canonicalPhone, code: data.code },
+        );
+        reauth?.settle();
+        setPassword('');
         await props.onSuccess();
         setNotice(
           result.message === 'Phone number bound successfully.'
@@ -230,11 +271,17 @@ export function PhoneAuthForm(props: Props) {
         setValue('code', '');
       }
     } catch (err) {
+      if (props.purpose === 'bind') props.reauth?.settle(err);
       const suspensionMessage =
         err instanceof APIError && err.code === 'ACCOUNT_SUSPENDED'
           ? (err.details?.suspension_message as string | undefined)
           : undefined;
-      setError(suspensionMessage || getErrorMessage(err));
+      setError(
+        suspensionMessage ||
+          // A number already bound, or taken: the gateway's sentence says which.
+          (props.purpose === 'bind' ? conflictMessage(err) : null) ||
+          getErrorMessage(err),
+      );
     } finally {
       submittingRef.current = false;
       setLoading(false);
@@ -290,6 +337,10 @@ export function PhoneAuthForm(props: Props) {
     <form onSubmit={handleSubmit(onSubmit)} className={formClassName} data-auth="form">
       {error && <AuthNotice tone="error">{error}</AuthNotice>}
       {notice && <AuthNotice tone="ok">{notice}</AuthNotice>}
+      {/* First: leaving for the provider takes nothing typed below with it. */}
+      {props.purpose === 'bind' && props.reauth && (
+        <SsoReauthConfirm reauth={props.reauth} disabled={loading} />
+      )}
       <AuthField
         id={`${purpose}-phone`}
         label={t('auth.phone.phone_label', 'Mobile number')}
@@ -343,7 +394,7 @@ export function PhoneAuthForm(props: Props) {
                 </span>
                 <svg
                   className={clsx(
-                    'h-3.5 w-3.5 text-gray-400 transition-transform duration-150',
+                    'h-3.5 w-3.5 text-gray-500 transition-transform duration-150',
                     dropdownOpen && 'rotate-180 text-gray-600',
                   )}
                   viewBox="0 0 20 20"
@@ -362,7 +413,7 @@ export function PhoneAuthForm(props: Props) {
               </span>
               <input
                 id={`${purpose}-phone`}
-                className="min-w-0 flex-1 rounded-r-lg border-0 bg-transparent px-3.5 py-2.5 text-sm text-gray-900 placeholder:text-gray-400 focus:outline-none focus:ring-0 disabled:cursor-not-allowed disabled:opacity-50"
+                className="min-w-0 flex-1 rounded-r-lg border-0 bg-transparent px-3.5 py-2.5 text-sm text-gray-900 placeholder:text-gray-500 focus:outline-none focus:ring-0 disabled:cursor-not-allowed disabled:opacity-50"
                 data-auth="control"
                 type="tel"
                 inputMode="tel"
@@ -382,7 +433,7 @@ export function PhoneAuthForm(props: Props) {
                   onChange={(event) => setCountrySearch(event.target.value)}
                   aria-label={t('auth.phone.country_search', 'Search country or code')}
                   placeholder={t('auth.phone.country_search', 'Search country or code')}
-                  className="mb-1.5 w-full rounded-lg border border-gray-200 px-3 py-2 text-sm text-gray-900 placeholder:text-gray-400 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                  className="mb-1.5 w-full rounded-lg border border-gray-200 px-3 py-2 text-sm text-gray-900 placeholder:text-gray-500 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
                   onKeyDown={(event) => {
                     if (event.key === 'ArrowDown' || event.key === 'Enter') {
                       event.preventDefault();
@@ -523,7 +574,7 @@ export function PhoneAuthForm(props: Props) {
           >
             <input
               id={`${purpose}-code`}
-              className="min-w-0 flex-1 rounded-l-lg border-0 bg-transparent px-3.5 py-2.5 text-sm text-gray-900 placeholder:text-gray-400 focus:outline-none focus:ring-0 disabled:cursor-not-allowed disabled:opacity-50"
+              className="min-w-0 flex-1 rounded-l-lg border-0 bg-transparent px-3.5 py-2.5 text-sm text-gray-900 placeholder:text-gray-500 focus:outline-none focus:ring-0 disabled:cursor-not-allowed disabled:opacity-50"
               data-auth="control"
               type="text"
               inputMode="numeric"
@@ -611,6 +662,20 @@ export function PhoneAuthForm(props: Props) {
             />
           </AuthField>
         </>
+      )}
+      {props.purpose === 'bind' && !props.reauth && props.hasPassword && (
+        <InputField
+          label={t('auth.phone.current_password', 'Current password')}
+          type="password"
+          autoComplete="current-password"
+          hint={t('auth.phone.current_password_hint', 'Confirms that this change is yours.')}
+          value={password}
+          onChange={(event) => {
+            setPassword(event.target.value);
+            setError(null);
+          }}
+          disabled={loading}
+        />
       )}
       {branding.turnstileSiteKey && (
         <TurnstileChallenge

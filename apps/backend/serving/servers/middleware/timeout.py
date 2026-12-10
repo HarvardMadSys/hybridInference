@@ -45,6 +45,19 @@ def _parse_stream_timeout_env() -> float | None:
     return value if value > 0 else None
 
 
+def longest_request_seconds() -> float | None:
+    """How long a request may run under the current settings; None for no limit.
+
+    Its response must start within ``REQUEST_TIMEOUT_SECONDS``, and a streamed
+    one (SSE, or a completion kept alive with whitespace) may then run for
+    ``STREAM_REQUEST_TIMEOUT_SECONDS``. None when that stream cap is removed.
+    """
+    stream_timeout_s = _parse_stream_timeout_env()
+    if stream_timeout_s is None:
+        return None
+    return _parse_timeout_env() + stream_timeout_s
+
+
 def _parse_positive_timeout_env(name: str, default: float) -> float:
     """Read a strictly-positive timeout value with a safe default."""
     raw = config_value(name)

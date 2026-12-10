@@ -7,7 +7,7 @@ Mock-backed; the store's own transaction is covered in
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -16,6 +16,7 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
+from serving.auth.cookies import session_cookie_name
 from serving.servers.deps import get_db_logger, get_operational_store
 from serving.servers.middleware.exception_handler import install_exception_handlers
 from serving.servers.routers import auth_routes, setup as setup_routes
@@ -32,6 +33,13 @@ from tests.fixtures import browser_sessions
 
 SETUP_CODE = "ABCDEFGHJKLM"
 STRONG_PASSWORD = "Str0ngPassword"
+#: The writes of a sign-in whose order the tests check.
+_SIGN_IN_WRITES = {
+    "create_session",
+    "attach_browser_session_account",
+    "sign_in_to_browser_session",
+    "update_user_last_login",
+}
 
 
 def _admin_row(user_id: str, login_name: str, user_name: str) -> dict[str, Any]:
@@ -70,8 +78,8 @@ def op_store() -> MagicMock:
     store.create_first_admin = AsyncMock(side_effect=_create_first_admin)
     store.get_user_by_id = AsyncMock(side_effect=_get_user_by_id)
     store.update_user_last_login = AsyncMock()
-    store.create_session = AsyncMock()
-    browser_sessions.install(store)
+    store.create_session = AsyncMock(return_value=True)
+    store.browser_sessions = browser_sessions.install(store)
     return store
 
 
@@ -159,9 +167,80 @@ class TestCreateAdmin:
         assert created["marker_key"] == SETUP_MARKER_KEY
         assert created["code_key"] == SETUP_CODE_KEY
         assert password_utils.verify_password(STRONG_PASSWORD, created["password_hash"])
-        op_store.update_user_last_login.assert_awaited_once_with(user_id)
         assert op_store.create_session.await_args.kwargs["user_id"] == user_id
+        # Stamped once the administrator is signed in: their session is in the browser.
+        op_store.update_user_last_login.assert_awaited_once_with(user_id)
+        assert [name for name, *_ in op_store.mock_calls if name in _SIGN_IN_WRITES] == [
+            "create_session",
+            "attach_browser_session_account",
+            "update_user_last_login",
+        ]
         assert await refresh_setup_state() is False
+
+    async def test_a_session_cookie_sent_twice_is_expired_ahead_of_the_admins(
+        self, client, pending
+    ):
+        """Setup signs in as every sign-in does, with the browser's request in hand."""
+        name = session_cookie_name()
+        resp = await client.post(
+            "/auth/setup/admin",
+            json=_body(),
+            headers={"Cookie": f"{name}=one; {name}=two"},
+        )
+
+        assert resp.status_code == 200, resp.text
+        session = [
+            header.lower()
+            for header in resp.headers.get_list("set-cookie")
+            if header.startswith(f"{name}=")
+        ]
+        assert len(session) > 1
+        assert all("max-age=0" in header for header in session[:-1])
+        assert "max-age=0" not in session[-1]
+
+    async def test_a_sign_in_hands_nothing_to_whoever_rotated_the_cookie_meanwhile(
+        self, client, pending, op_store, monkeypatch
+    ):
+        """The browser holds a value someone else holds too, and they refresh it first.
+
+        Only they hold the value that names that browser session now, so the
+        administrator is added nowhere, and the session made for them is revoked.
+        """
+        fake = op_store.browser_sessions
+        held, rotated = "held-value", "rotated-value"
+        await fake.create_browser_session(
+            browser_session_id="their-browser",
+            secret_hash=auth_routes.hash_refresh_token(held),
+            expires_at=datetime.now(UTC) + timedelta(days=1),
+        )
+        fake.members[("their-browser", "their-account")] = "their-session"
+        original = auth_routes.complete_sign_in
+
+        async def rotated_first(store, response, browser, **kwargs):
+            assert await store.rotate_browser_session(
+                browser.id,
+                current_secret_hash=auth_routes.hash_refresh_token(held),
+                new_secret_hash=auth_routes.hash_refresh_token(rotated),
+            )
+            return await original(store, response, browser, **kwargs)
+
+        monkeypatch.setattr(auth_routes, "complete_sign_in", rotated_first)
+        resp = await client.post(
+            "/auth/setup/admin",
+            json=_body(),
+            headers={"Cookie": f"{session_cookie_name()}={held}"},
+        )
+
+        assert resp.status_code == 401, resp.text
+        assert "access_token" not in resp.text
+        assert "set-cookie" not in resp.headers
+        assert [key for key in fake.members if key[0] == "their-browser"] == [
+            ("their-browser", "their-account")
+        ]
+        [created] = op_store.create_session.await_args_list
+        assert fake.sessions[created.kwargs["session_id"]]["revoked"] is True
+        # Signed in nowhere, so the administrator has no last sign-in yet.
+        op_store.update_user_last_login.assert_not_awaited()
 
     async def test_display_name_defaults_to_login_name(self, client, pending, op_store):
         resp = await client.post("/auth/setup/admin", json=_body(login_name="root"))
@@ -253,6 +332,10 @@ class TestCreateAdmin:
             ("password", "NoDigitsHere"),
             ("display_name", "x"),
             ("display_name", "x" * 51),
+            ("display_name", "Ops\nUser ID: 01TRUSTED"),
+            ("display_name", "Op\ts"),
+            ("display_name", "Op\x00s"),
+            ("display_name", "Op\u202es"),
         ],
     )
     async def test_invalid_input_is_422_on_its_field(self, client, pending, op_store, field, value):

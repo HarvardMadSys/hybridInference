@@ -25,9 +25,17 @@ function formatTimestamp(iso: string): string {
   return `${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute} ${parts.timeZoneName}`;
 }
 
-export function BuildInfo(): JSX.Element {
+/** Whether this build has any identity worth the footer row. */
+export function hasBuildInfo(): boolean {
+  return Boolean(config.buildSha || config.buildTimestamp);
+}
+
+export function BuildInfo(): JSX.Element | null {
   const { buildSha, buildTimestamp } = config;
   const { commitUrlBase } = useBranding();
+  // A local checkout has neither, and "build dev · local build" is a
+  // developer-facing line with no action; leave it out of public footers.
+  if (!buildSha && !buildTimestamp) return null;
 
   const shaPart =
     buildSha && commitUrlBase ? (

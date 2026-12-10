@@ -1,7 +1,7 @@
 'use client';
 
 /**
- * Admin → Providers → Overview: the provider registry, with each provider's
+ * Admin → Routing → Providers: the provider registry, with each provider's
  * switch in and out of routing; the keys of the provider chosen there; and what
  * each key's plan has used of its limits. One page, so "Manage keys" moves down
  * to the keys rather than away, and a provider switched off in the registry
@@ -20,6 +20,8 @@ import {
   setProviderQuotaKeyDisabled,
 } from '@/lib/api/admin';
 import { getErrorMessage } from '@/lib/utils/errors';
+import { AdminEmptyState } from '@/components/features/admin/AdminPrimitives';
+import { BUTTON_SECONDARY } from '@/components/features/admin/adminStyles';
 import { useConfirmAction } from '@/components/features/admin/confirm/useConfirmAction';
 import { ProviderToggle } from '@/components/features/admin/ProviderToggle';
 import {
@@ -140,13 +142,13 @@ function ProviderCard({
           </div>
           <div className="flex items-center gap-3">
             <span
-              className={`tabular-nums text-[11px] ${provider.key_configured ? 'text-gray-500' : 'text-gray-400'}`}
+              className={`tabular-nums text-[11px] ${provider.key_configured ? 'text-gray-500' : 'text-gray-500'}`}
             >
               {provider.key_masked ?? 'Not configured'}
             </span>
             {provider.key_ref && (
               <div className="flex items-center gap-1">
-                <span className="text-[10px] uppercase tracking-wide text-gray-400">Key</span>
+                <span className="text-[10px] uppercase tracking-wide text-gray-500">Key</span>
                 <ProviderToggle
                   disabled={provider.key_disabled}
                   busy={keyBusy}
@@ -157,7 +159,7 @@ function ProviderCard({
               </div>
             )}
             <div className="flex items-center gap-1">
-              <span className="text-[10px] uppercase tracking-wide text-gray-400">Provider</span>
+              <span className="text-[10px] uppercase tracking-wide text-gray-500">Provider</span>
               <ProviderToggle
                 disabled={provider.disabled}
                 busy={busy}
@@ -178,7 +180,7 @@ function ProviderCard({
               provider.ok
                 ? 'text-emerald-700'
                 : provider.error === 'not_configured' || provider.error === 'probe_unavailable'
-                  ? 'text-gray-400'
+                  ? 'text-gray-500'
                   : 'text-red-600'
             }`}
           >
@@ -186,7 +188,7 @@ function ProviderCard({
           </p>
         ) : provider.ok ? (
           provider.usages.length === 0 ? (
-            <p className="mt-3 text-[12px] text-gray-400">No usage data returned.</p>
+            <p className="mt-3 text-[12px] text-gray-500">No usage data returned.</p>
           ) : (
             <div className="mt-3 space-y-3">
               {provider.usages.map((u, i) => {
@@ -198,7 +200,7 @@ function ProviderCard({
                       <span className="tabular-nums text-gray-700">
                         {formatNum(u.used)}
                         {u.limit != null && ` / ${formatNum(u.limit)}`} {u.unit}
-                        {p != null && <span className="ml-1 text-gray-400">({p.toFixed(0)}%)</span>}
+                        {p != null && <span className="ml-1 text-gray-500">({p.toFixed(0)}%)</span>}
                       </span>
                     </div>
                     {p != null && (
@@ -212,7 +214,7 @@ function ProviderCard({
                       </div>
                     )}
                     {u.reset_at && (
-                      <p className="mt-1 text-[11px] text-gray-400">
+                      <p className="mt-1 text-[11px] text-gray-500">
                         Resets at{' '}
                         {new Date(u.reset_at).toLocaleString('en-US', {
                           year: 'numeric',
@@ -230,7 +232,7 @@ function ProviderCard({
             </div>
           )
         ) : (
-          <p className="mt-3 text-[12px] text-gray-400">{unavailableMessage(provider)}</p>
+          <p className="mt-3 text-[12px] text-gray-500">{unavailableMessage(provider)}</p>
         )}
       </div>
     </div>
@@ -352,7 +354,7 @@ export function ProviderQuotasSection({
             type="button"
             onClick={() => loadProviderQuotas()}
             disabled={providerQuotasLoading}
-            className="rounded-lg border border-gray-200 bg-white px-3 py-2 text-[13px] text-gray-600 hover:bg-gray-50 disabled:opacity-50"
+            className={BUTTON_SECONDARY}
           >
             Refresh
           </button>
@@ -363,20 +365,17 @@ export function ProviderQuotasSection({
           <span className="h-5 w-5 animate-spin rounded-full border-2 border-gray-200 border-t-gray-900" />
         </div>
       ) : shown.length === 0 ? (
-        <div className="py-24 text-center">
-          <p className="text-[13px] text-gray-500">No quota data to display.</p>
-          <p className="mt-2 text-[12px] text-gray-500">
-            Quota reporting requires a configured backend extension and data source.
-          </p>
+        <AdminEmptyState title="No quota data to display.">
+          <p>Quota reporting requires a configured backend extension and data source.</p>
           <a
             href={quotaDocsUrl}
             target="_blank"
             rel="noopener noreferrer"
-            className="mt-2 inline-block text-[12px] text-gray-600 underline hover:text-gray-900"
+            className="mt-2 inline-flex min-h-8 items-center text-[12px] text-gray-600 underline hover:text-gray-900"
           >
             Quota reporting documentation
           </a>
-        </div>
+        </AdminEmptyState>
       ) : (
         <div className="grid gap-3 sm:grid-cols-2">
           {shown.map((p, index) => (
@@ -521,7 +520,7 @@ export function ProviderKeysSection({
   );
 }
 
-/** Admin → Providers → Overview: the registry and its routing switches, then Keys, then Quotas. */
+/** Admin → Routing → Providers: the registry and its routing switches, then Keys, then Quotas. */
 export function ProvidersOverviewPage() {
   const routing = useProviderRouting();
   // The sections share one page, so each reads again what another changed:

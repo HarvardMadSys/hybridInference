@@ -82,7 +82,6 @@ def test_defaults_without_env_file(make_settings) -> None:
     assert settings.jwt_access_token_expire_minutes == 15
     assert settings.jwt_refresh_token_expire_days == 30
     assert settings.signup_enabled is True
-    assert settings.signup_default_daily_quota_usd == 100.00  # float, not Decimal
     # In production we default to secure cookies; override via env for local HTTP dev if needed.
     assert settings.cookie_secure is True
     assert settings.cookie_samesite == "lax"
@@ -129,13 +128,13 @@ def test_case_insensitive_and_type_conversion(make_settings) -> None:
         "jwt_secret_key": "test-secret-key",  # lowercase key
         "SIGNUP_ENABLED": "0",  # string bool
         "DB_PORT": "5433",  # string int
-        "SIGNUP_DEFAULT_DAILY_QUOTA_USD": "50.00",  # string float
+        "FAILED_REQUEST_ALERT_RATE": "0.25",  # string float
     }
     settings = make_settings(env=env, env_file=None)
     assert settings.jwt_secret_key == "test-secret-key"
     assert settings.signup_enabled is False
     assert settings.db_port == 5433
-    assert settings.signup_default_daily_quota_usd == 50.00
+    assert settings.failed_request_alert_rate == 0.25
 
 
 def test_settings_extra_fields_ignored(make_settings) -> None:
@@ -275,6 +274,46 @@ def test_cors_allowed_origins_accepts_comma_separated_env(make_settings) -> None
     ]
 
 
+#: Entries that admit every site: '*' and the opaque origin any page can send.
+EVERY_SITE = ["*", " * ", "https://console.example,*", "null", "NULL", " Null "]
+
+
+@pytest.mark.parametrize("value", EVERY_SITE)
+def test_cors_allowed_origins_refuses_an_entry_that_admits_every_site(make_settings, value) -> None:
+    """The API allows credentials, so such an entry would let any site read its answers."""
+    with pytest.raises(ValueError, match="admits every site") as from_environment:
+        make_settings(env={"CORS_ALLOWED_ORIGINS": value}, env_file=None)
+    with pytest.raises(ValueError, match="list each origin instead") as as_a_list:
+        Settings(_env_file=None, cors_allowed_origins=value.split(","))
+
+    # An error of the field itself, which get_settings sets aside and a write refuses.
+    for refused in (from_environment.value, as_a_list.value):
+        assert [error["loc"] for error in refused.errors()] == [("cors_allowed_origins",)]
+
+
+@pytest.mark.parametrize(
+    "value", ["", "https://null.example", "http://localhost:3000, https://star.example:8443"]
+)
+def test_cors_allowed_origins_takes_any_list_of_origins(make_settings, value) -> None:
+    settings = make_settings(env={"CORS_ALLOWED_ORIGINS": value}, env_file=None)
+
+    assert settings.cors_allowed_origins == [
+        origin.strip() for origin in value.split(",") if origin.strip()
+    ]
+
+
+def test_cors_origins_that_admit_every_site_are_set_aside_from_the_environment(
+    monkeypatch,
+) -> None:
+    """The default list stands in; startup refuses unless the database holds a list."""
+    monkeypatch.setenv("CORS_ALLOWED_ORIGINS", "https://console.example,*")
+
+    assert get_settings().cors_allowed_origins == (
+        Settings.model_fields["cors_allowed_origins"].get_default()
+    )
+    assert "admits every site" in settings_module.invalid_environment()["cors_allowed_origins"]
+
+
 # =============================================================================
 # Tests: Caching and singleton behavior
 # =============================================================================
@@ -390,6 +429,63 @@ def test_a_rule_between_settings_waits_for_the_database(monkeypatch) -> None:
     # Every build outside get_settings() applies the rule as before.
     with pytest.raises(ValueError, match="TRUST_X_REAL_IP requires TRUST_PROXY_HEADERS"):
         Settings()
+
+
+def _cookie_environment(monkeypatch, environment: dict[str, str]) -> None:
+    """Set the cookie settings to *environment* over their defaults, whatever ran before."""
+    for name in ("REFRESH_TOKEN_COOKIE_NAME", "COOKIE_SECURE", "COOKIE_DOMAIN"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+
+
+_NEEDS_SECURE = "A __Host- or __Secure- REFRESH_TOKEN_COOKIE_NAME requires COOKIE_SECURE"
+_NEEDS_NO_DOMAIN = "A __Host- REFRESH_TOKEN_COOKIE_NAME requires an empty COOKIE_DOMAIN"
+
+
+@pytest.mark.parametrize(
+    "environment,rule,fields",
+    [
+        (
+            {"REFRESH_TOKEN_COOKIE_NAME": "__Host-refresh_token", "COOKIE_SECURE": "false"},
+            _NEEDS_SECURE,
+            ("refresh_token_cookie_name", "cookie_secure"),
+        ),
+        (
+            {"REFRESH_TOKEN_COOKIE_NAME": "__secure-refresh_token", "COOKIE_SECURE": "false"},
+            _NEEDS_SECURE,
+            ("refresh_token_cookie_name", "cookie_secure"),
+        ),
+        (
+            {"REFRESH_TOKEN_COOKIE_NAME": "__host-refresh_token", "COOKIE_DOMAIN": "example.org"},
+            _NEEDS_NO_DOMAIN,
+            ("refresh_token_cookie_name", "cookie_domain"),
+        ),
+    ],
+)
+def test_a_prefixed_session_cookie_needs_what_its_prefix_does(
+    monkeypatch, environment, rule, fields
+) -> None:
+    """A browser drops such a cookie, so startup refuses the configuration."""
+    _cookie_environment(monkeypatch, environment)
+
+    assert get_settings().broken_rules() == {rule: fields}
+    with pytest.raises(ValueError, match=rule):
+        Settings()
+
+
+@pytest.mark.parametrize(
+    "environment",
+    [
+        {"REFRESH_TOKEN_COOKIE_NAME": "__Host-refresh_token"},
+        {"REFRESH_TOKEN_COOKIE_NAME": "__Secure-refresh_token", "COOKIE_DOMAIN": "example.org"},
+        {"COOKIE_SECURE": "false", "COOKIE_DOMAIN": "example.org"},
+    ],
+)
+def test_a_session_cookie_name_its_settings_allow(monkeypatch, environment) -> None:
+    _cookie_environment(monkeypatch, environment)
+
+    assert get_settings().broken_rules() == {}
 
 
 @pytest.mark.parametrize(

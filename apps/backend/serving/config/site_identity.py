@@ -6,8 +6,8 @@ identity. This module gives them a single resolution chain instead of
 hardcoded strings:
 
 1. explicit settings (``SITE_NAME``, ``SITE_PUBLIC_BASE_URL``,
-   ``SITE_DOCS_URL``, ``SITE_SUPPORT_EMAIL``), stored in the database or set in
-   the environment;
+   ``SITE_DOCS_URL``, ``SITE_SUPPORT_EMAIL``, ``SITE_QUOTA_NOTE``), stored in
+   the database or set in the environment;
 2. the database site document (``distribution.display_name`` plus the
    ``site`` section), matching ``GET /site-config``;
 3. a neutral default that names no distribution.
@@ -39,6 +39,9 @@ class SiteIdentity:
     public_base_url: str
     docs_url: str
     support_email: str
+    #: What users who run out of quota or want more are told, in place of an
+    #: invitation to email ``support_email``. Settings only: no manifest field.
+    quota_note: str = ""
 
 
 # Step 3 of the migration: the upstream default names no distribution.
@@ -126,4 +129,5 @@ def get_site_identity() -> SiteIdentity:
         ),
         docs_url=_pick_docs_url(manifest_docs_url),
         support_email=_pick("SITE_SUPPORT_EMAIL", manifest_support, NEUTRAL_DEFAULT.support_email),
+        quota_note=_pick("SITE_QUOTA_NOTE", None, NEUTRAL_DEFAULT.quota_note),
     )

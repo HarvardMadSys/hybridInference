@@ -26,7 +26,7 @@ import contextlib
 import contextvars
 import enum
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from routing.completion_outcome import CompletionOutcome, classify_completion_outcome
 from routing.response_text import response_text
@@ -36,6 +36,11 @@ from serving.servers.routers.routing_info import RoutingInfo, merge_strategy_met
 from serving.storage.bounded_log import bound_log_payload
 from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from serving.experiments.context import ExperimentFork
 
 logger = get_logger(__name__)
 
@@ -95,6 +100,18 @@ def _with_spend_reservation(log_data: dict[str, Any]) -> dict[str, Any]:
         ],
     }
     return {**log_data, "metadata": metadata}
+
+
+def _with_experiment_tag(log_data: dict[str, Any], fork: ExperimentFork) -> dict[str, Any]:
+    """*log_data*, its metadata naming the experiment sample its request is part of."""
+    metadata = log_data.get("metadata")
+    return {
+        **log_data,
+        "metadata": {
+            **(metadata if isinstance(metadata, dict) else {}),
+            "experiment": fork.log_tag(),
+        },
+    }
 
 
 class _Lifecycle(enum.Enum):
@@ -169,8 +186,23 @@ class CompletionsLogger:
         self._failed_count = 0
         self._last_drop_warn_at: float | None = None
         self._lifecycle: _Lifecycle = _Lifecycle.RUNNING
+        self._log_observer: Callable[[ExperimentFork, str, dict[str, Any]], None] | None = None
 
     # -- DB log scheduling ---------------------------------------------------
+
+    def set_log_observer(
+        self, observer: Callable[[ExperimentFork, str, dict[str, Any]], None] | None
+    ) -> None:
+        """Hand every row of a request an experiment sampled to *observer* first; None stops it.
+
+        The experiments runner (``serving.experiments.runner``) reads the
+        user's arm of a sample from it. The observer is called with the
+        sample's mark (``req_ctx.EXPERIMENT_FORK``), the request id and the
+        payload as it will be queued, before anything else, and must neither
+        block nor change it; an observer that raises is ignored, so it can
+        never cost a row.
+        """
+        self._log_observer = observer
 
     def schedule_log(self, request_id: str, log_data: dict[str, Any]) -> None:
         """Schedule a fire-and-forget write of ``log_data`` to the log store.
@@ -207,7 +239,21 @@ class CompletionsLogger:
         that can no longer represent them, and if a worker task has died
         unexpectedly the pending payloads are preserved and consumption is
         restarted over the same queue rather than left unconsumed.
+
+        A request an experiment sampled carries the sample's mark in its
+        context (``req_ctx.EXPERIMENT_FORK``, set where the copy was taken):
+        its rows name the sample in their metadata (``experiment``), and each
+        is handed to the log observer first (:meth:`set_log_observer`).
         """
+        fork = (req_ctx.get() or {}).get(req_ctx.EXPERIMENT_FORK)
+        if fork is not None:
+            log_data = _with_experiment_tag(log_data, fork)
+            observer = self._log_observer
+            if observer is not None:
+                try:
+                    observer(fork, request_id, log_data)
+                except Exception:
+                    logger.debug("Request-log observer failed for %s", request_id, exc_info=True)
         if self._log_store is None:
             return
         if self._lifecycle is not _Lifecycle.RUNNING:

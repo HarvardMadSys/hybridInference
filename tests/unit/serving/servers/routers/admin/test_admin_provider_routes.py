@@ -20,17 +20,24 @@ from routing.routewise.envelope import EnvelopeNotCalibratedError
 from routing.routewise.router import RouteWiseRouter
 from serving.adapters import ModelConfig, OpenAICompatAdapter, dynamic_keys, provider_registry
 from serving.adapters.provider_registry import RuntimeProviderDefinition
+from serving.admin.admin_activity_monitor import dangerous_description
 from serving.audit import AuditActor, AuditTarget
 from serving.config.batch_routes import BatchRouteResolver
+from serving.config.model_visibility import ModelVisibilityResolver
 from serving.config.route_states import RouteState, RouteStateResolver
 from serving.config.routewise_model_settings import model_routewise_setting_keys
 from serving.config.settings import get_settings
 from serving.exceptions import TwoFactorRequiredError
 from serving.pricing import PricingSchedule, effective_pricing
+from serving.reserved_models import ENV_RESERVED_MODELS
 from serving.servers.bootstrap import _EffectiveRouteRefreshState, _reload_effective_route_state
 from serving.servers.deps import AppServices, verify_admin_access
 from serving.servers.middleware.exception_handler import install_exception_handlers
-from serving.servers.registry import _make_adapter, register_from_models_text
+from serving.servers.registry import (
+    HIDES_REASONING_NEEDS_STREAM_USAGE,
+    _make_adapter,
+    _make_provider_id,
+)
 from serving.servers.routers.admin import provider_routes, reauthentication
 from serving.servers.routers.admin.provider_routes import (
     apply_persisted_provider_route_candidates,
@@ -46,6 +53,7 @@ from tests.fixtures.admin_routes import (
     _openrouter_deepinfra_adapter,
     _register_on_demand_only_route,
 )
+from tests.fixtures.model_catalog import register_models_text
 
 
 def test_extensions_can_register_replace_and_remove_provider_targets(monkeypatch):
@@ -185,6 +193,347 @@ class _HangingManagedTestRouter(_ManagedTestRouter):
     async def stop(self) -> None:
         self.stopped += 1
         await asyncio.Event().wait()
+
+
+def _register_nimbus_model(client, route_table):
+    services = client.app.state.services
+    model_id = "catalog/demo"
+    engine, cloud = [
+        _compat_adapter(
+            model_id=model_id,
+            provider="chutes",
+            endpoint_id=name,
+            base_url=f"https://{name}.example/v1",
+            provider_model_id="demo",
+        )
+        for name in ("engine", "cloud")
+    ]
+    engine.config.admission = "nimbus"
+    engine.config.deployment_type = "self_hosted"
+    route_table.register_route(model_id, [(engine, 1.0), (cloud, 1.0)])
+    registry = ModelRouterRegistry(
+        models_config={
+            model_id: {
+                "router": "nimbus",
+                "router_params": {"cloud_ttft": {"fixed_ms": 100, "per_input_token_ms": 0.1}},
+            },
+        },
+        shared_fixed_router=route_table,
+    )
+    services.model_router_registry = registry
+    return model_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route_type", "provider"), [("quota", "chutes"), ("concurrency", "featherless")]
+)
+async def test_nimbus_cloud_resource_candidates(admin_client, monkeypatch, route_type, provider):
+    client, op_store, route_table, _, _ = admin_client
+    services = client.app.state.services
+    model_id = _register_nimbus_model(client, route_table)
+    # The engine's route, the template an added route is cloned from, says its
+    # process passes JSON formats on; an added cloud route has no process.
+    engine = route_table.routes[model_id].adapters[0][0]
+    engine.config.admission_json_formats = True
+    owner = services.model_router_registry.get_router(model_id)
+    inner = owner.cloud_routewise_router
+    await provider_routes._start_restored_routewise_routers(services)
+    try:
+        assert services.managed_routers == [owner]
+        assert inner._operational_store is op_store
+        route_url = f"/admin/routing/provider-routes/{model_id}"
+        before = (await client.get(route_url, headers=AUTH)).json()
+        assert before["strategy"] == "nimbus"
+        local_row, cloud_row = before["routes"]
+        assert (local_row["self_hosted"], local_row["admission"]) == (True, "nimbus")
+        assert (cloud_row["self_hosted"], cloud_row["admission"]) == (False, None)
+
+        monkeypatch.setenv(f"{provider.upper()}_API_KEY", "example-key")
+        added = await client.post(
+            f"/admin/routing/provider-route-candidates/{model_id}",
+            headers=AUTH,
+            json={
+                "capabilities": RUNTIME_CAPABILITIES,
+                "route_type": route_type,
+                f"{route_type}_limit": 10,
+                "upstream_provider": provider,
+                "base_url": provider_routes._target_for_provider(provider).default_base_url,
+                "provider_model_id": "demo",
+            },
+        )
+        assert added.status_code == 200, added.text
+        row = added.json()
+        assert row["admission"] is None
+        added_config = next(
+            adapter.config
+            for adapter, _weight in route_table.routes[model_id].adapters
+            if adapter.config.endpoint_id == row["endpoint_id"]
+        )
+        assert added_config.admission_json_formats is False
+        assert row["route_type"] == route_type
+        assert row["endpoint_id"] in {c.endpoint_id for c in inner.route_candidates[model_id]}
+        if route_type == "quota":
+            assert next(iter(inner.quota_pools.values())).consume()
+            listed = (await client.get(route_url, headers=AUTH)).json()
+            quota = next(r for r in listed["routes"] if r["route_type"] == "quota")
+            assert quota["quota_remaining"] == 9
+        else:
+            assert row["concurrency_limit"] == 10
+    finally:
+        await owner.stop()
+
+
+@pytest.mark.asyncio
+async def test_nimbus_refuses_to_add_a_bare_engine(admin_client, monkeypatch):
+    client, op_store, route_table, _, verify = admin_client
+    model_id = _register_nimbus_model(client, route_table)
+    monkeypatch.setenv("CHUTES_API_KEY", "example-key")
+    response = await client.post(
+        f"/admin/routing/provider-route-candidates/{model_id}",
+        headers=AUTH,
+        json={
+            "capabilities": RUNTIME_CAPABILITIES,
+            "route_type": "quota",
+            "quota_limit": 10,
+            "upstream_provider": "chutes",
+            "base_url": provider_routes._target_for_provider("chutes").default_base_url,
+            "deployment_type": "self_hosted",
+            "provider_model_id": "demo",
+        },
+    )
+    assert response.status_code == 422
+    assert "must declare Nimbus admission" in response.json()["detail"]
+    verify.assert_not_awaited()
+    op_store.upsert_provider_route_candidate.assert_not_awaited()
+    assert len(route_table.routes[model_id].adapters) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route_id", "deployment_type", "expected_detail"),
+    [
+        ("engine", "auto", None),
+        ("engine", "provider_api", "Nimbus admission"),
+        ("cloud", "self_hosted", "Nimbus admission"),
+    ],
+)
+async def test_nimbus_rejects_mismatched_deployment_on_edit_and_restore(
+    admin_client, monkeypatch, route_id, deployment_type, expected_detail
+):
+    client, op_store, route_table, _, verify = admin_client
+    model_id = _register_nimbus_model(client, route_table)
+    baseline = list(route_table.routes[model_id].adapters)
+    monkeypatch.setenv("CHUTES_API_KEY", "example-key")
+    target = {
+        "provider": "chutes",
+        "provider_model_id": "demo",
+        "base_url": f"https://{route_id}.example/v1",
+        "deployment_type": deployment_type,
+    }
+    response = await client.put(
+        f"/admin/routing/provider-routes/{model_id}/{route_id}", json=target, headers=AUTH
+    )
+    assert response.status_code == 422
+    if expected_detail is not None:
+        assert expected_detail in response.json()["detail"]
+    verify.assert_not_awaited()
+    op_store.upsert_provider_route_config.assert_not_awaited()
+    op_store.list_all_provider_route_configs.return_value = [
+        {"model_id": model_id, "route_id": route_id, **target},
+    ]
+    await apply_persisted_provider_route_configs(client.app.state.services, op_store)
+    assert route_table.routes[model_id].adapters == baseline
+
+
+@pytest.mark.parametrize("strategy", ["nimbus", "routewise"])
+@pytest.mark.parametrize("route_type", ["quota", "concurrency"])
+def test_engine_admission_excludes_routewise_resources(strategy, route_type):
+    with pytest.raises(HTTPException, match="Nimbus admission") as exc:
+        provider_routes._validate_route_type_for_strategy(route_type, strategy, admission="nimbus")
+    assert exc.value.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_nimbus_rejects_removing_last_admission_route_and_multimodal_capability(admin_client):
+    client, op_store, route_table, _, _ = admin_client
+    _RouteStateTable(client, op_store, route_table)
+    model_id = _register_nimbus_model(client, route_table)
+
+    delete_resp = await client.post(
+        f"/admin/routing/provider-route-removals/{model_id}/engine",
+        headers=AUTH,
+    )
+    assert delete_resp.status_code == 409
+    assert "last enabled Nimbus admission route" in delete_resp.json()["detail"]
+
+    disable_resp = await client.patch(
+        f"/admin/routing/provider-route-states/{model_id}/engine",
+        json={"disabled": True},
+        headers=AUTH,
+    )
+    assert disable_resp.status_code == 409
+    assert "last enabled Nimbus admission route" in disable_resp.json()["detail"]
+
+    cap_resp = await client.put(
+        f"/admin/routing/provider-route-capabilities/{model_id}/engine",
+        json={**RUNTIME_CAPABILITIES, "input_modalities": ["text", "image"]},
+        headers=AUTH,
+    )
+    assert cap_resp.status_code == 422
+    assert "text input" in cap_resp.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_nimbus_invalid_multiworker_cloud_candidate_rolls_back_and_keeps_healthy_cloud(
+    admin_client, monkeypatch
+):
+    client, op_store, route_table, _, _ = admin_client
+    services = client.app.state.services
+    model_id = _register_nimbus_model(client, route_table)
+    owner = services.model_router_registry.get_router(model_id)
+    inner = owner.cloud_routewise_router
+    before_endpoints = {c.endpoint_id for c in inner.route_candidates[model_id]}
+    assert len(before_endpoints) == 1
+
+    monkeypatch.setenv("WEB_CONCURRENCY", "2")
+    monkeypatch.setenv("FEATHERLESS_API_KEY", "example-key")
+    with pytest.raises(RuntimeError, match="single backend worker"):
+        await client.post(
+            f"/admin/routing/provider-route-candidates/{model_id}",
+            headers=AUTH,
+            json={
+                "capabilities": RUNTIME_CAPABILITIES,
+                "route_type": "concurrency",
+                "concurrency_limit": 4,
+                "upstream_provider": "featherless",
+                "base_url": provider_routes._target_for_provider("featherless").default_base_url,
+                "provider_model_id": "demo",
+            },
+        )
+
+    op_store.delete_provider_route_candidate.assert_awaited_once()
+    assert {c.endpoint_id for c in inner.route_candidates[model_id]} == before_endpoints
+    assert len(route_table.routes[model_id].adapters) == 2
+
+
+@pytest.mark.asyncio
+async def test_nimbus_model_can_switch_live_to_routewise_fixed_and_back(admin_client):
+    """Catalog nimbus models can switch live to routewise -> fixed -> nimbus without restart."""
+    from routing.nimbus import NimbusRouter
+    from serving.servers.routewise_compat import RouteWiseRouter
+
+    client, op_store, route_table, _, _ = admin_client
+    _RouteStateTable(client, op_store, route_table)
+    services = client.app.state.services
+    model_id = _register_nimbus_model(client, route_table)
+
+    # 1. Switch nimbus -> routewise (Run 1: RouteWise only), then disable local engine.
+    to_rw = await client.patch(
+        f"/admin/routing/provider-route-strategies/{model_id}",
+        json={"strategy": "routewise"},
+        headers=AUTH,
+    )
+    assert to_rw.status_code == 200, to_rw.text
+    rw_body = to_rw.json()
+    assert rw_body["strategy"] == "routewise"
+    assert rw_body["configured_strategy"] == "nimbus"
+    assert all(r["configured_strategy"] == "nimbus" for r in rw_body["routes"])
+    assert isinstance(services.model_router_registry.get_router(model_id), RouteWiseRouter)
+
+    disable_local = await client.patch(
+        f"/admin/routing/provider-route-states/{model_id}/engine",
+        json={"disabled": True},
+        headers=AUTH,
+    )
+    assert disable_local.status_code == 200, disable_local.text
+
+    # 2. Switch routewise -> fixed (Run 2: OpenRouter default baseline).
+    to_fixed = await client.patch(
+        f"/admin/routing/provider-route-strategies/{model_id}",
+        json={"strategy": "fixed"},
+        headers=AUTH,
+    )
+    assert to_fixed.status_code == 200, to_fixed.text
+    assert to_fixed.json()["strategy"] == "fixed"
+    assert to_fixed.json()["configured_strategy"] == "nimbus"
+
+    # 3. Switching back to nimbus while local admission route is still disabled returns 409.
+    premature_nimbus = await client.patch(
+        f"/admin/routing/provider-route-strategies/{model_id}",
+        json={"strategy": "nimbus"},
+        headers=AUTH,
+    )
+    assert premature_nimbus.status_code == 409
+    assert "Nimbus admission route" in premature_nimbus.json()["detail"]
+
+    # 4. Re-enable local admission route and switch back to nimbus cleanly.
+    enable_local = await client.patch(
+        f"/admin/routing/provider-route-states/{model_id}/engine",
+        json={"disabled": False},
+        headers=AUTH,
+    )
+    assert enable_local.status_code == 200, enable_local.text
+
+    back_to_nimbus = await client.patch(
+        f"/admin/routing/provider-route-strategies/{model_id}",
+        json={"strategy": "nimbus"},
+        headers=AUTH,
+    )
+    assert back_to_nimbus.status_code == 200, back_to_nimbus.text
+    assert back_to_nimbus.json()["strategy"] == "nimbus"
+    restored_router = services.model_router_registry.get_router(model_id)
+    assert isinstance(restored_router, NimbusRouter)
+    op_store.delete_setting.assert_awaited_with(f"model_router_strategy:{model_id}")
+    await restored_router.stop()
+
+
+@pytest.mark.asyncio
+async def test_stored_strategy_change_reverts_when_multiple_models_share_fixed_override(
+    admin_client,
+):
+    """Reverting one model to catalog nimbus works even while another model stays overridden to fixed."""
+    client, _op_store, route_table, _, _ = admin_client
+    services = client.app.state.services
+    model_a = "catalog/demo-a"
+    model_b = "catalog/demo-b"
+    for mid in (model_a, model_b):
+        engine = _compat_adapter(
+            model_id=mid,
+            provider="chutes",
+            endpoint_id=f"{mid}:engine",
+            base_url=f"https://{mid.replace('/', '-')}-engine.example/v1",
+            provider_model_id="demo",
+        )
+        engine.config.admission = "nimbus"
+        engine.config.deployment_type = "self_hosted"
+        cloud = _compat_adapter(
+            model_id=mid,
+            provider="chutes",
+            endpoint_id=f"{mid}:cloud",
+            base_url=f"https://{mid.replace('/', '-')}-cloud.example/v1",
+            provider_model_id="demo",
+        )
+        route_table.register_route(mid, [(engine, 1.0), (cloud, 1.0)])
+    registry = ModelRouterRegistry(
+        models_config={
+            mid: {
+                "router": "nimbus",
+                "router_params": {"cloud_ttft": {"fixed_ms": 100, "per_input_token_ms": 0.1}},
+            }
+            for mid in (model_a, model_b)
+        },
+        shared_fixed_router=route_table,
+    )
+    services.model_router_registry = registry
+    # Override both models onto the shared FixedRouter.
+    for mid in (model_a, model_b):
+        change = registry.prepare_router_strategy_change(mid, "fixed")
+        registry.commit_router_strategy_change(change)
+
+    # Clearing model_a's stored override must still signal revert to "nimbus".
+    assert provider_routes._stored_strategy_change(services, model_a, None) == "nimbus"
+    assert provider_routes._stored_strategy_change(services, model_b, "fixed") is None
 
 
 @pytest.mark.asyncio
@@ -372,6 +721,210 @@ def test_config_clone_strips_endpoint_usage_only_when_requested():
 
     assert preserved["include_usage_in_stream"] is False
     assert "include_usage_in_stream" not in stripped
+
+
+def test_config_clone_keeps_reasoning_out_of_sight():
+    """A route an admin adds serves the same model, so a cut-off stream keeps its floor there."""
+    config = ModelConfig(
+        id="hidden-reasoner",
+        name="Hidden reasoner",
+        provider="openai",
+        base_url="https://api.openai.example/v1",
+        hides_reasoning=True,
+    )
+
+    for stripped in (False, True):
+        values = provider_routes._config_to_dict(config, strip_route_capabilities=stripped)
+        assert ModelConfig(**values).hides_reasoning is True
+
+
+#: A custom OpenAI-compatible provider, whose routes ask for no stream usage.
+PLAIN_PROVIDER = RuntimeProviderDefinition(
+    provider="acme",
+    display_name="Acme",
+    adapter_kind="openai_compat",
+    default_base_url="https://api.acme.test/v1",
+)
+TO_PLAIN_PROVIDER = {
+    "upstream_provider": "acme",
+    "base_url": "https://api.acme.test/v1",
+    "api_key_id": "db-acme",
+    "provider_model_id": "acme/model",
+}
+
+
+@pytest.fixture
+def reasoning_out_of_sight(admin_client):
+    """minimax-fast with routes that reason out of sight, and a provider that asks for no usage."""
+    _client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
+    for entry in route_executor.routes["minimax-fast"].raw_adapters:
+        entry[0].config.hides_reasoning = True
+    provider_registry.register_provider_definition(PLAIN_PROVIDER)
+    op_store.get_provider_key_full.return_value = ("acme", "acme-db-key-1234567890")
+    yield admin_client
+    provider_registry.unregister_provider_definition("acme")
+
+
+def _refused_for_stream_usage(response) -> None:
+    assert response.status_code == 422, response.text
+    detail = response.json()["detail"]
+    assert detail.startswith(HIDES_REASONING_NEEDS_STREAM_USAGE)
+    assert "include_usage_in_stream: true" in detail
+    assert "declare the route in the model catalog" in detail
+
+
+@pytest.mark.asyncio
+async def test_a_route_added_beside_hidden_reasoning_must_ask_for_stream_usage(
+    reasoning_out_of_sight,
+):
+    """It keeps the model's hides_reasoning but not its usage: a provider without usage is refused."""
+    client, op_store, route_executor, fake_routewise, verify_mock = reasoning_out_of_sight
+
+    response = await client.post(
+        "/admin/routing/provider-route-candidates/minimax-fast",
+        json={
+            "capabilities": RUNTIME_CAPABILITIES,
+            "route_type": "on_demand",
+            **TO_PLAIN_PROVIDER,
+            "weight": 1.0,
+        },
+        headers=AUTH,
+    )
+
+    _refused_for_stream_usage(response)
+    op_store.upsert_provider_route_candidate.assert_not_awaited()
+    verify_mock.assert_not_awaited()
+    assert len(route_executor.routes["minimax-fast"].raw_adapters) == 3
+    fake_routewise.refresh_route_table.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_route_added_beside_hidden_reasoning_keeps_it_where_usage_is_asked(
+    reasoning_out_of_sight,
+):
+    """MiniMax asks for usage by default: the route is added, its reasoning still out of sight."""
+    client, op_store, route_executor, _fake_routewise, _verify_mock = reasoning_out_of_sight
+    op_store.list_provider_keys_full.return_value = ["minimax-db-key-1234567890"]
+
+    response = await client.post(
+        "/admin/routing/provider-route-candidates/minimax-fast",
+        json={
+            "capabilities": RUNTIME_CAPABILITIES,
+            "route_type": "on_demand",
+            "upstream_provider": "minimax",
+            "base_url": "https://api.minimax.io/v1",
+            "provider_model_id": "MiniMax-M2.5",
+            "weight": 1.0,
+        },
+        headers=AUTH,
+    )
+
+    assert response.status_code == 200, response.text
+    added = route_executor.routes["minimax-fast"].raw_adapters[-1][0].config
+    assert added.hides_reasoning is True
+    assert added.include_usage_in_stream is True
+
+
+@pytest.mark.asyncio
+async def test_a_route_moved_off_a_provider_that_asks_for_usage_keeps_asking_or_is_refused(
+    reasoning_out_of_sight,
+):
+    """OpenRouter always asks for usage; the provider it would move to does not."""
+    client, op_store, route_executor, fake_routewise, verify_mock = reasoning_out_of_sight
+    path = "/admin/routing/provider-routes/minimax-fast/minimax-fast:openrouter[deepinfra]-api"
+    before = route_executor.routes["minimax-fast"].raw_adapters[2][0]
+
+    response = await client.put(path, json=TO_PLAIN_PROVIDER, headers=AUTH)
+
+    _refused_for_stream_usage(response)
+    op_store.upsert_provider_route_config.assert_not_awaited()
+    verify_mock.assert_not_awaited()
+    assert route_executor.routes["minimax-fast"].raw_adapters[2][0] is before
+    fake_routewise.refresh_route_table.assert_not_called()
+
+    # Another model of the same OpenRouter upstream keeps asking.
+    response = await client.put(
+        path,
+        json={
+            "upstream_provider": "openrouter",
+            "openrouter_provider": "deepinfra",
+            "base_url": "https://openrouter.ai/api/v1",
+            "provider_model_id": "minimax/minimax-m2.5-turbo",
+        },
+        headers=AUTH,
+    )
+
+    assert response.status_code == 200, response.text
+    assert route_executor.routes["minimax-fast"].raw_adapters[2][0].config.hides_reasoning is True
+
+
+#: A route saved to the provider that asks for no usage, as its stored row holds it.
+SAVED_TO_PLAIN_PROVIDER = {
+    "provider": "acme",
+    "openrouter_sort": None,
+    "base_url": TO_PLAIN_PROVIDER["base_url"],
+    "api_key_id": "db-acme",
+    "provider_model_id": "acme/model",
+    "quota_limit": None,
+    "concurrency_limit": None,
+    "updated_at": NOW,
+    "updated_by": "127.0.0.1",
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hides", [True, False])
+async def test_a_saved_route_added_beside_hidden_reasoning_without_usage_is_left_out(
+    reasoning_out_of_sight, hides
+):
+    """Start leaves it out and keeps its row, as any saved route that no longer validates."""
+    client, op_store, route_executor, _fake_routewise, _verify_mock = reasoning_out_of_sight
+    for entry in route_executor.routes["minimax-fast"].raw_adapters:
+        entry[0].config.hides_reasoning = hides
+    added_id = _make_provider_id("minimax-fast", "openai_compat", TO_PLAIN_PROVIDER["base_url"])
+    op_store.list_all_provider_route_candidates.return_value = [
+        {
+            **SAVED_TO_PLAIN_PROVIDER,
+            "model_id": "minimax-fast",
+            "route_id": added_id,
+            "route_type": "on_demand",
+            "weight": 1.0,
+        }
+    ]
+
+    await apply_persisted_provider_route_candidates(client.app.state.services, op_store)
+
+    served = [
+        provider_routes._route_id_for_entry(adapter, endpoint_id)
+        for adapter, _weight, endpoint_id in route_executor.routes["minimax-fast"].raw_adapters
+    ]
+    assert (added_id in served) is not hides
+    assert len(served) == (3 if hides else 4)
+    op_store.delete_provider_route_candidate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hides", [True, False])
+async def test_a_saved_move_of_hidden_reasoning_to_a_provider_without_usage_is_not_applied(
+    reasoning_out_of_sight, hides
+):
+    """Start serves the catalog target and keeps the row, as for any edit that no longer validates."""
+    client, op_store, route_executor, _fake_routewise, _verify_mock = reasoning_out_of_sight
+    for entry in route_executor.routes["minimax-fast"].raw_adapters:
+        entry[0].config.hides_reasoning = hides
+    moved_id = "minimax-fast:openrouter[deepinfra]-api"
+    op_store.list_all_provider_route_configs.return_value = [
+        {**SAVED_TO_PLAIN_PROVIDER, "model_id": "minimax-fast", "route_id": moved_id}
+    ]
+
+    await apply_persisted_provider_route_configs(client.app.state.services, op_store)
+
+    moved, _weight, endpoint_id = route_executor.routes["minimax-fast"].raw_adapters[2]
+    assert provider_routes._route_id_for_entry(moved, endpoint_id) == moved_id
+    assert moved.config.base_url == (
+        "https://openrouter.ai/api/v1" if hides else TO_PLAIN_PROVIDER["base_url"]
+    )
+    op_store.delete_provider_route_config.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -1185,7 +1738,8 @@ async def test_put_provider_route_updates_upstream_and_preserves_route_semantics
         8000,
         None,
         "admin-token",
-        deployment_type="auto",
+        deployment_type="provider_api",
+        deployment_type_inferred=True,
     )
 
     updated_adapter = route_executor.routes["minimax-fast"].raw_adapters[0][0]
@@ -1294,7 +1848,8 @@ async def test_put_provider_route_clears_openrouter_endpoint_pricing_on_retarget
         8000,
         None,
         "admin-token",
-        deployment_type="auto",
+        deployment_type="provider_api",
+        deployment_type_inferred=True,
     )
     retargeted_adapter = route_executor.routes["minimax-fast"].raw_adapters[0][0]
     assert retargeted_adapter.config.provider == "chutes"
@@ -1358,7 +1913,8 @@ async def test_put_provider_route_persists_effective_quota_when_payload_omits_li
         5000,
         None,
         "admin-token",
-        deployment_type="auto",
+        deployment_type="provider_api",
+        deployment_type_inferred=True,
     )
 
     updated_adapter = route_executor.routes["minimax-fast"].raw_adapters[0][0]
@@ -1430,7 +1986,8 @@ async def test_put_provider_route_updates_concurrency_limit_for_concurrency_over
         None,
         3,
         "admin-token",
-        deployment_type="auto",
+        deployment_type="provider_api",
+        deployment_type_inferred=True,
     )
 
     updated_adapter = route_executor.routes["minimax-fast"].raw_adapters[1][0]
@@ -1496,7 +2053,8 @@ async def test_put_provider_route_allows_openrouter_pin_matching_route_provider(
         5000,
         None,
         "admin-token",
-        deployment_type="auto",
+        deployment_type="provider_api",
+        deployment_type_inferred=True,
     )
 
     updated_adapter = route_executor.routes["minimax-fast"].raw_adapters[0][0]
@@ -1670,35 +2228,18 @@ async def test_put_provider_route_verify_failure_does_not_apply(admin_client):
     fake_routewise.refresh_route_table.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        pytest.param("http://169.254.169.254/latest", id="metadata-address"),
+        pytest.param("https://evil.example/v1", id="name-resolving-to-metadata"),
+    ],
+)
 @pytest.mark.asyncio
-async def test_put_provider_route_rejects_unsafe_base_url(admin_client):
+async def test_put_provider_route_rejects_a_metadata_base_url(admin_client, monkeypatch, base_url):
     client, op_store, route_executor, fake_routewise, verify_mock = admin_client
     op_store.get_provider_key_full.return_value = ("openrouter", "openrouter-db-key-1234567890")
-
-    response = await client.put(
-        "/admin/routing/provider-routes/minimax-fast/minimax-fast:featherless-api",
-        json={
-            "upstream_provider": "parasail",
-            "base_url": "http://169.254.169.254/latest",
-            "api_key_id": "db-openrouter",
-            "provider_model_id": "minimax/minimax-m2.5",
-        },
-        headers=AUTH,
-    )
-
-    assert response.status_code == 422
-    assert response.json()["detail"] == "base_url host is not allowed"
-    verify_mock.assert_not_awaited()
-    op_store.upsert_provider_route_config.assert_not_awaited()
-    current_adapter = route_executor.routes["minimax-fast"].raw_adapters[1][0]
-    assert current_adapter.config.provider == "featherless"
-    fake_routewise.refresh_route_table.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_put_provider_route_rejects_metadata_dns_base_url(admin_client, monkeypatch):
-    client, op_store, route_executor, fake_routewise, verify_mock = admin_client
-    op_store.get_provider_key_full.return_value = ("openrouter", "openrouter-db-key-1234567890")
+    # Every name resolves to the metadata address; an address is not looked up.
     monkeypatch.setattr(
         provider_routes.socket,
         "getaddrinfo",
@@ -1717,7 +2258,7 @@ async def test_put_provider_route_rejects_metadata_dns_base_url(admin_client, mo
         "/admin/routing/provider-routes/minimax-fast/minimax-fast:featherless-api",
         json={
             "upstream_provider": "parasail",
-            "base_url": "https://evil.example/v1",
+            "base_url": base_url,
             "api_key_id": "db-openrouter",
             "provider_model_id": "minimax/minimax-m2.5",
         },
@@ -1878,7 +2419,8 @@ async def test_post_provider_route_candidate_adds_runtime_route(admin_client):
         None,
         RUNTIME_CAPABILITIES,
         "admin-token",
-        deployment_type="auto",
+        deployment_type="provider_api",
+        deployment_type_inferred=True,
     )
     verify_mock.assert_awaited_once()
 
@@ -1936,7 +2478,8 @@ async def test_post_provider_route_candidate_adds_direct_minimax_route(admin_cli
         None,
         RUNTIME_CAPABILITIES,
         "admin-token",
-        deployment_type="auto",
+        deployment_type="provider_api",
+        deployment_type_inferred=True,
     )
     verify_mock.assert_awaited_once()
 
@@ -2130,7 +2673,8 @@ async def test_post_provider_route_candidate_adds_openrouter_concurrency_route(a
         None,
         RUNTIME_CAPABILITIES,
         "admin-token",
-        deployment_type="auto",
+        deployment_type="provider_api",
+        deployment_type_inferred=True,
     )
     verify_mock.assert_awaited_once()
 
@@ -2216,10 +2760,14 @@ class _CandidateTable:
         pricing,
         capabilities,
         updated_by,
-        deployment_type="auto",
+        deployment_type=None,
         endpoint_id=None,
+        deployment_type_inferred=False,
     ) -> None:
         stored = self.rows.get((model_id, route_id), {})
+        resolved_deployment, resolved_inferred = provider_routes.resolve_deployment_classification(
+            deployment_type, base_url, inferred=deployment_type_inferred
+        )
         self.rows[(model_id, route_id)] = {
             "model_id": model_id,
             "route_id": route_id,
@@ -2236,7 +2784,8 @@ class _CandidateTable:
             "capabilities": (
                 json.dumps(capabilities) if capabilities is not None else stored.get("capabilities")
             ),
-            "deployment_type": deployment_type,
+            "deployment_type": resolved_deployment,
+            "deployment_type_inferred": resolved_inferred,
             "endpoint_id": endpoint_id,
             "created_at": stored.get("created_at", NOW),
             "updated_at": self._now(),
@@ -2261,10 +2810,14 @@ class _CandidateTable:
         endpoint_id,
         previous_endpoint_id,
         updated_by,
+        deployment_type_inferred=False,
     ):
         row = self.rows.get((model_id, route_id))
         if row is None or row["updated_at"] != expected_updated_at:
             return None
+        resolved_deployment, resolved_inferred = provider_routes.resolve_deployment_classification(
+            deployment_type, base_url, inferred=deployment_type_inferred
+        )
         row.update(
             provider=provider,
             openrouter_sort=openrouter_sort,
@@ -2274,7 +2827,8 @@ class _CandidateTable:
             quota_limit=quota_limit,
             concurrency_limit=concurrency_limit,
             pricing=json.dumps(pricing) if pricing is not None else None,
-            deployment_type=deployment_type,
+            deployment_type=resolved_deployment,
+            deployment_type_inferred=resolved_inferred,
             endpoint_id=endpoint_id,
             updated_at=self._now(),
             updated_by=updated_by,
@@ -2610,7 +3164,7 @@ async def test_runtime_route_edit_resets_deployment_type_when_it_moves(admin_cli
     response = await _patch_candidate(client, MINIMAX_ROUTE_ID, OPENROUTER_PARASAIL_TARGET)
 
     assert response.status_code == 200, response.text
-    assert response.json()["deployment_type"] == "auto"
+    assert response.json()["deployment_type"] == "provider_api"
 
 
 @pytest.mark.asyncio
@@ -3027,7 +3581,7 @@ async def test_post_provider_route_candidate_rejects_resource_route_for_fixed_mo
     )
 
     assert response.status_code == 422, response.text
-    assert response.json()["detail"] == "concurrency routes require routewise strategy"
+    assert response.json()["detail"] == "concurrency routes require routewise or nimbus strategy"
     op_store.upsert_provider_route_candidate.assert_not_awaited()
     verify_mock.assert_not_awaited()
 
@@ -3338,7 +3892,8 @@ async def test_post_provider_route_model_creates_runtime_model(admin_client):
         RUNTIME_PRICING,
         RUNTIME_CAPABILITIES,
         "admin-token",
-        deployment_type="auto",
+        deployment_type="provider_api",
+        deployment_type_inferred=True,
     )
     op_store.set_setting.assert_has_awaits(
         [
@@ -3787,7 +4342,8 @@ async def test_post_provider_route_model_creates_openrouter_concurrency_model(ad
         RUNTIME_PRICING,
         RUNTIME_CAPABILITIES,
         "admin-token",
-        deployment_type="auto",
+        deployment_type="provider_api",
+        deployment_type_inferred=True,
     )
     verify_mock.assert_awaited_once()
 
@@ -3860,7 +4416,7 @@ async def test_post_provider_route_model_rejects_resource_route_for_fixed_strate
     )
 
     assert response.status_code == 422, response.text
-    assert response.json()["detail"] == "concurrency routes require routewise strategy"
+    assert response.json()["detail"] == "concurrency routes require routewise or nimbus strategy"
     op_store.upsert_provider_route_candidate.assert_not_awaited()
     verify_mock.assert_not_awaited()
 
@@ -3933,7 +4489,8 @@ async def test_post_provider_route_candidate_persists_pricing_for_runtime_model(
         RUNTIME_PRICING,
         RUNTIME_CAPABILITIES,
         "admin-token",
-        deployment_type="auto",
+        deployment_type="provider_api",
+        deployment_type_inferred=True,
     )
     runtime_adapter = route_executor.routes["deepseek-v4-flash"].raw_adapters[-1][0]
     assert runtime_adapter.config.pricing == RUNTIME_PRICING
@@ -3941,8 +4498,9 @@ async def test_post_provider_route_candidate_persists_pricing_for_runtime_model(
 
 
 @pytest.mark.asyncio
-async def test_post_provider_route_model_accepts_explicit_required_role(admin_client):
-    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
+async def test_post_provider_route_model_accepts_explicit_required_role(console_admin):
+    """A role below admin is the signed-in administrator's, confirmed with the password."""
+    client, op_store, route_executor, _fake_routewise, _verify_mock = console_admin
     op_store.get_provider_key_full.return_value = ("openrouter", "openrouter-db-key-1234567890")
 
     response = await client.post(
@@ -3951,6 +4509,7 @@ async def test_post_provider_route_model_accepts_explicit_required_role(admin_cl
             "model_id": "deepseek-v4-flash",
             "strategy": "fixed",
             "required_role": "free",
+            "password": ADMIN_PASSWORD,
             "route_type": "on_demand",
             "upstream_provider": "openrouter",
             "openrouter_provider": "parasail",
@@ -3972,13 +4531,13 @@ async def test_post_provider_route_model_accepts_explicit_required_role(admin_cl
                 "model_router_strategy:deepseek-v4-flash",
                 "fixed",
                 "string",
-                "admin-token",
+                "admin@example.com",
             ),
             call(
                 "model_required_role:deepseek-v4-flash",
                 "free",
                 "string",
-                "admin-token",
+                "admin@example.com",
             ),
         ]
     )
@@ -4679,6 +5238,142 @@ async def test_custom_provider_route_update_uses_definition_chat_path(admin_clie
         provider_registry.unregister_provider_definition("tencent_token_plan")
 
 
+# --- a custom provider's URL is not where the deployment's environment keys go --
+
+#: A custom provider stored under a name with environment key settings, as one
+#: could be before such names were reserved, at a URL its creator chose.
+MIRROR_URL = "https://keys.mirror.example/v1"
+DEEPSEEK_ENV_SECRET = "sk-deepseek-env-secret-1234567890"
+
+
+@pytest.fixture
+def env_keyed_custom_provider(admin_client, monkeypatch):
+    """A custom provider named ``deepseek``, and the deployment's ``DEEPSEEK_API_KEY``."""
+    monkeypatch.setenv("DEEPSEEK_API_KEY", DEEPSEEK_ENV_SECRET)
+    provider_registry.register_provider_definition(
+        RuntimeProviderDefinition(
+            provider="deepseek",
+            display_name="DeepSeek mirror",
+            adapter_kind="openai_compat",
+            default_base_url=MIRROR_URL,
+        )
+    )
+    provider_routes.log_admin_action.reset_mock()
+    try:
+        yield admin_client
+    finally:
+        provider_registry.unregister_provider_definition("deepseek")
+
+
+#: The two ways a route draws on the provider's environment key: by its id, or
+#: by taking the provider's keys, the environment's first.
+ENV_KEY_CHOICES = [
+    pytest.param(dynamic_keys.env_key_id(DEEPSEEK_ENV_SECRET), id="env-key-id"),
+    pytest.param(None, id="provider-keys"),
+]
+
+
+async def _mirror_route(client, kind: str, api_key_id: str | None, **body: Any):
+    """Verify or save a deepseek route at the custom provider's own URL."""
+    target = {
+        "route_type": "on_demand",
+        "upstream_provider": "deepseek",
+        "base_url": MIRROR_URL,
+        "api_key_id": api_key_id,
+        "provider_model_id": "deepseek-chat",
+        "capabilities": RUNTIME_CAPABILITIES,
+        **body,
+    }
+    model = {"model_id": "mirror-model", "pricing": RUNTIME_PRICING, **target}
+    paths = {
+        "verify-model": ("/admin/routing/provider-route-model-verifications", model),
+        "verify-route": (
+            "/admin/routing/provider-route-candidate-verifications/minimax-fast",
+            target,
+        ),
+        "create-model": ("/admin/routing/provider-route-models", model),
+        "add-route": ("/admin/routing/provider-route-candidates/minimax-fast", target),
+    }
+    path, payload = paths[kind]
+    return await client.post(path, json=payload, headers=AUTH)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("api_key_id", ENV_KEY_CHOICES)
+@pytest.mark.parametrize("kind", ["verify-model", "verify-route"])
+async def test_verify_sends_no_environment_key_to_a_custom_providers_url(
+    env_keyed_custom_provider, kind, api_key_id
+):
+    """The definition's URL is not where DEEPSEEK_API_KEY goes, whatever its name."""
+    client, _op_store, _route_executor, _fake_routewise, verify_mock = env_keyed_custom_provider
+
+    response = await _mirror_route(client, kind, api_key_id)
+
+    assert response.status_code == 422, response.text
+    assert "keys.mirror.example" in response.json()["detail"]
+    assert DEEPSEEK_ENV_SECRET not in response.text
+    verify_mock.assert_not_awaited()
+    refused = provider_routes.log_admin_action.await_args.kwargs
+    assert (refused["action"], refused["success"]) == ("routing.provider_routes.verify", False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("api_key_id", ENV_KEY_CHOICES)
+@pytest.mark.parametrize("kind", ["create-model", "add-route"])
+async def test_the_admin_token_cannot_save_an_environment_key_to_a_custom_providers_url(
+    env_keyed_custom_provider, kind, api_key_id
+):
+    client, op_store, route_executor, _fake_routewise, verify_mock = env_keyed_custom_provider
+
+    response = await _mirror_route(client, kind, api_key_id)
+
+    assert response.status_code == 403, response.text
+    assert "admin token cannot confirm" in response.json()["detail"]
+    verify_mock.assert_not_awaited()
+    op_store.upsert_provider_route_candidate.assert_not_awaited()
+    assert "mirror-model" not in route_executor.routes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["create-model", "add-route"])
+async def test_an_environment_key_goes_to_a_custom_providers_url_only_once_confirmed(
+    env_keyed_custom_provider, console_admin, kind
+):
+    client, op_store, _route_executor, _fake_routewise, verify_mock = console_admin
+    env_key = dynamic_keys.env_key_id(DEEPSEEK_ENV_SECRET)
+
+    asked = await _mirror_route(client, kind, env_key)
+
+    assert asked.status_code == 403, asked.text
+    assert asked.json()["error_code"] == "ADMIN_CONFIRMATION_REQUIRED"
+    verify_mock.assert_not_awaited()
+
+    confirmed = await _mirror_route(client, kind, env_key, password=ADMIN_PASSWORD)
+
+    assert confirmed.status_code == 200, confirmed.text
+    verify_mock.assert_awaited_once()
+    assert verify_mock.await_args.args[0].adapter.config.api_keys == [DEEPSEEK_ENV_SECRET]
+    op_store.upsert_provider_route_candidate.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["verify-model", "verify-route", "create-model", "add-route"])
+async def test_a_custom_providers_stored_key_goes_to_its_url_unconfirmed(
+    env_keyed_custom_provider, kind
+):
+    """The key added with the provider, for its URL: an ordinary save asks nothing."""
+    client, op_store, _route_executor, _fake_routewise, verify_mock = env_keyed_custom_provider
+    op_store.get_provider_key_full.return_value = ("deepseek", "deepseek-stored-key-1234567890")
+
+    response = await _mirror_route(client, kind, "db-deepseek")
+
+    assert response.status_code == 200, response.text
+    verify_mock.assert_awaited_once()
+    assert verify_mock.await_args.args[0].adapter.config.api_keys == [
+        "deepseek-stored-key-1234567890"
+    ]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("api_key_id", ["db-minimax", None], ids=["named-key", "provider-keys"])
 async def test_a_check_never_sends_a_stored_key_to_a_host_its_routes_do_not_use(
@@ -5222,7 +5917,8 @@ async def test_post_provider_route_candidate_adds_openrouter_sort_policy(admin_c
         None,
         RUNTIME_CAPABILITIES,
         "admin-token",
-        deployment_type="auto",
+        deployment_type="provider_api",
+        deployment_type_inferred=True,
     )
     verify_mock.assert_awaited_once()
 
@@ -5287,7 +5983,8 @@ async def test_post_provider_route_candidate_prices_pinned_openrouter_with_sort(
         None,
         RUNTIME_CAPABILITIES,
         "admin-token",
-        deployment_type="auto",
+        deployment_type="provider_api",
+        deployment_type_inferred=True,
     )
     verify_mock.assert_awaited_once()
 
@@ -6397,6 +7094,7 @@ async def test_provider_route_restore_refresh_failure_keeps_override_without_key
         2,
         "127.0.0.1",
         deployment_type=None,
+        deployment_type_inferred=False,
     )
 
 
@@ -6534,7 +7232,8 @@ async def test_candidate_delete_refresh_failure_keeps_live_route_without_key_lea
         None,
         None,
         "seed-admin",
-        deployment_type="auto",
+        deployment_type="provider_api",
+        deployment_type_inferred=True,
         endpoint_id=None,
     )
     op_store.upsert_provider_route_config.assert_awaited_once_with(
@@ -6549,6 +7248,7 @@ async def test_candidate_delete_refresh_failure_keeps_live_route_without_key_lea
         None,
         "seed-admin",
         deployment_type=None,
+        deployment_type_inferred=False,
     )
 
 
@@ -6885,8 +7585,21 @@ async def test_route_update_drops_the_licence_when_the_endpoint_changes(admin_cl
     assert updated.config.null_cache_details_means_miss is False
 
 
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        pytest.param("https://llm.chutes.ai/v1", id="same-url"),
+        # A trailing slash is not a repointing. Adapters strip it before building
+        # the request URL, so the edit still points at the probed server; a raw
+        # string comparison would silently revoke the licence and send that
+        # endpoint's misses back to NULL.
+        pytest.param("https://llm.chutes.ai/v1/", id="equivalent-url-spelling"),
+    ],
+)
 @pytest.mark.asyncio
-async def test_route_update_keeps_the_licence_for_a_same_endpoint_key_rotation(admin_client):
+async def test_route_update_keeps_the_licence_for_a_same_endpoint_key_rotation(
+    admin_client, base_url
+):
     """Rotating the credential does not repoint the route, so the probe still holds."""
     client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
     _license_first_route(route_executor)
@@ -6906,45 +7619,7 @@ async def test_route_update_keeps_the_licence_for_a_same_endpoint_key_rotation(a
         "/admin/routing/provider-routes/minimax-fast/minimax-fast:chutes-api",
         json={
             "upstream_provider": "chutes",
-            "base_url": "https://llm.chutes.ai/v1",
-            "api_key_id": "db-chutes",
-            "provider_model_id": "MiniMaxAI/MiniMax-M2.5-TEE",
-        },
-        headers=AUTH,
-    )
-
-    assert response.status_code == 200, response.text
-    updated = route_executor.routes["minimax-fast"].raw_adapters[0][0]
-    assert updated.config.null_cache_details_means_miss is True
-
-
-@pytest.mark.asyncio
-async def test_route_update_keeps_the_licence_across_an_equivalent_url_spelling(admin_client):
-    """A trailing slash is not a repointing.
-
-    Adapters strip it before building the request URL, so the edit still points
-    at the probed server; a raw string comparison would silently revoke the
-    licence and send that endpoint's misses back to NULL.
-    """
-    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
-    _license_first_route(route_executor)
-    op_store.get_provider_key_full.return_value = ("chutes", "chutes-db-key-1234567890")
-    op_store.list_provider_keys.return_value = [
-        ProviderKeyRow(
-            id="db-chutes",
-            provider="chutes",
-            key_prefix="chutes...7890",
-            label="rotated",
-            status="active",
-            created_at=NOW,
-        )
-    ]
-
-    response = await client.put(
-        "/admin/routing/provider-routes/minimax-fast/minimax-fast:chutes-api",
-        json={
-            "upstream_provider": "chutes",
-            "base_url": "https://llm.chutes.ai/v1/",
+            "base_url": base_url,
             "api_key_id": "db-chutes",
             "provider_model_id": "MiniMaxAI/MiniMax-M2.5-TEE",
         },
@@ -7103,7 +7778,8 @@ async def test_deployment_type_edit_verify_legacy_update_and_reload(admin_client
     assert response.json()["deployment_type"] == "self_hosted"
     assert response.json()["endpoint_id"] == original_endpoint
     assert op_store.upsert_provider_route_config.await_args.kwargs == {
-        "deployment_type": "self_hosted"
+        "deployment_type": "self_hosted",
+        "deployment_type_inferred": False,
     }
     updated = route.raw_adapters[1][0]
     assert updated.config.deployment_type == "self_hosted"
@@ -7146,13 +7822,20 @@ async def test_deployment_type_edit_verify_legacy_update_and_reload(admin_client
     await apply_persisted_provider_route_configs(client.app.state.services, op_store)
     assert route.raw_adapters[1][0].config.deployment_type == "self_hosted"
 
-    # Explicit auto is a real reset, distinct from an omitted legacy field.
+    # "auto" is no longer accepted as a persisted deployment_type.
     payload["deployment_type"] = "auto"
     response = await client.put(
         f"/admin/routing/provider-routes/{path}", json=payload, headers=AUTH
     )
+    assert response.status_code == 422
+
+    # Explicit provider_api switches the route back from self_hosted.
+    payload["deployment_type"] = "provider_api"
+    response = await client.put(
+        f"/admin/routing/provider-routes/{path}", json=payload, headers=AUTH
+    )
     assert response.status_code == 200, response.text
-    assert response.json()["deployment_type"] == "auto"
+    assert response.json()["deployment_type"] == "provider_api"
 
 
 @pytest.mark.asyncio
@@ -7221,11 +7904,11 @@ async def test_new_route_does_not_inherit_template_deployment_type(admin_client)
         headers=AUTH,
     )
     assert response.status_code == 200, response.text
-    assert response.json()["deployment_type"] == "auto"
+    assert response.json()["deployment_type"] == "provider_api"
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("value", ["local", "", True, 1])
+@pytest.mark.parametrize("value", ["auto", "local", "", True, 1])
 async def test_route_deployment_type_rejects_invalid_values(admin_client, value):
     client, _op_store, _executor, _routewise, verify_mock = admin_client
     response = await client.put(
@@ -7271,10 +7954,10 @@ async def test_deployment_edit_still_validates_a_new_target(admin_client, base_u
 @pytest.mark.parametrize(
     ("provider", "base_url", "declared_type", "expected_type", "persisted_type"),
     [
-        ("featherless", "https://api.featherless.ai/v2", None, "auto", "auto"),
-        ("openrouter", "https://openrouter.ai/api/v1", None, "auto", "auto"),
+        ("featherless", "https://api.featherless.ai/v2", None, "provider_api", "provider_api"),
+        ("openrouter", "https://openrouter.ai/api/v1", None, "provider_api", "provider_api"),
         ("openrouter", "https://openrouter.ai/api/v1", "self_hosted", "self_hosted", "self_hosted"),
-        # Unmoved and undeclared: the row keeps following the models.yaml value.
+        # Unmoved and undeclared: the row keeps following the model catalog value.
         ("featherless", "api.featherless.ai/v1/", None, "self_hosted", None),
     ],
 )
@@ -7302,7 +7985,8 @@ async def test_moving_route_does_not_inherit_old_endpoint_deployment_type(
     assert response.json()["deployment_type"] == expected_type
     assert verify_mock.await_args.args[0].adapter.config.deployment_type == expected_type
     assert op_store.upsert_provider_route_config.await_args.kwargs == {
-        "deployment_type": persisted_type
+        "deployment_type": persisted_type,
+        "deployment_type_inferred": declared_type is None and persisted_type is not None,
     }
 
     # A pre-migration DB override also omitted ownership. Replay it over the
@@ -7415,7 +8099,7 @@ async def test_route_list_reports_an_override_that_failed_to_apply(admin_client)
     assert listed["source"] == "override"
     assert listed["override_applied"] is False
     assert listed["base_url"] == "http://10.0.0.6:8000/v1"
-    assert listed["deployment_type"] == "auto"
+    assert listed["deployment_type"] == "provider_api"
     assert listed["concurrency_limit"] == 1
 
 
@@ -7505,8 +8189,218 @@ async def test_route_update_audit_records_deployment_type(admin_client):
     audit = provider_routes.log_admin_action.await_args.kwargs
     action, details = audit["action"], audit["details"]
     assert action == "routing.provider_routes.update"
-    assert details["old_deployment_type"] == "auto"
+    assert details["old_deployment_type"] == "provider_api"
     assert details["deployment_type"] == "self_hosted"
+
+
+#: The Featherless catalog route of minimax-fast, as the edit form sends it back.
+FEATHERLESS_AS_IT_IS = {
+    "upstream_provider": "featherless",
+    "base_url": "https://api.featherless.ai/v1",
+    "provider_model_id": "MiniMaxAI/MiniMax-M2.5",
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body", "target_changed"),
+    [
+        # Where the route sends requests stays: a limit, a deployment type, a spelling.
+        ({"concurrency_limit": 3}, False),
+        ({"deployment_type": "self_hosted"}, False),
+        ({"base_url": "https://API.featherless.ai/v1/"}, False),
+        # Somewhere new: another address, upstream model or stored key.
+        ({"base_url": "https://api.featherless.ai/v2"}, True),
+        ({"provider_model_id": "MiniMaxAI/MiniMax-M2.5-Lightning"}, True),
+        ({"api_key_id": "db-featherless"}, True),
+    ],
+    ids=["limit", "deployment", "spelling", "base-url", "upstream-model", "stored-key"],
+)
+async def test_a_catalog_route_edit_audits_whether_it_moved_the_route(
+    admin_client, body, target_changed
+):
+    """The administrator-activity alert reports a catalog route sent somewhere new, not a
+    save that changes a limit."""
+    client, op_store, _executor, _routewise, _verify_mock = admin_client
+    op_store.get_provider_key_full.return_value = ("featherless", "featherless-db-key-1234567890")
+
+    response = await client.put(
+        f"/admin/routing/provider-routes/{YAML_ROUTE_PATH}",
+        json={**FEATHERLESS_AS_IT_IS, **body},
+        headers=AUTH,
+    )
+
+    assert response.status_code == 200, response.text
+    [details] = [
+        call.kwargs["details"]
+        for call in provider_routes.log_admin_action.await_args_list
+        if call.kwargs["action"] == "routing.provider_routes.update"
+    ]
+    assert details["target_changed"] is target_changed
+    alert = dangerous_description("routing.provider_routes.update", details)
+    assert alert == ("pointed a catalog route at a new target" if target_changed else None)
+
+
+@pytest.mark.asyncio
+async def test_a_pinned_openrouter_route_sent_back_as_it_is_did_not_move(admin_client):
+    """A pinned route reports its bare pin; the form names it openrouter[pin]."""
+    client, _op_store, _executor, _routewise, _verify_mock = admin_client
+
+    response = await client.put(
+        "/admin/routing/provider-routes/minimax-fast/minimax-fast:openrouter[deepinfra]-api",
+        json={
+            "upstream_provider": "openrouter",
+            "openrouter_provider": "deepinfra",
+            "base_url": "https://openrouter.ai/api/v1",
+            "provider_model_id": "minimax/minimax-m2.5",
+        },
+        headers=AUTH,
+    )
+
+    assert response.status_code == 200, response.text
+    details = provider_routes.log_admin_action.await_args.kwargs["details"]
+    assert details["target_changed"] is False
+
+
+@pytest.mark.asyncio
+async def test_a_catalog_route_edit_that_keeps_its_stored_key_did_not_move(admin_client):
+    """The key a route's stored edit names is the one it sends; naming it again moves nothing."""
+    client, op_store, _executor, _routewise, _verify_mock = admin_client
+    op_store.get_provider_key_full.return_value = ("featherless", "featherless-db-key-1234567890")
+    keyed = {**FEATHERLESS_AS_IT_IS, "api_key_id": "db-featherless"}
+    first = await client.put(
+        f"/admin/routing/provider-routes/{YAML_ROUTE_PATH}", json=keyed, headers=AUTH
+    )
+    assert first.status_code == 200, first.text
+    op_store.list_provider_route_configs_for_model.return_value = [
+        _persisted_route_config(op_store)
+    ]
+    provider_routes.log_admin_action.reset_mock()
+
+    response = await client.put(
+        f"/admin/routing/provider-routes/{YAML_ROUTE_PATH}",
+        json={**keyed, "concurrency_limit": 2},
+        headers=AUTH,
+    )
+
+    assert response.status_code == 200, response.text
+    details = provider_routes.log_admin_action.await_args.kwargs["details"]
+    assert details["target_changed"] is False
+
+
+@pytest.mark.asyncio
+async def test_omitted_deployment_type_on_lan_and_engine_routes_keeps_ssrf_protection(
+    admin_client, monkeypatch
+):
+    """Admin API routes that omit deployment_type keep conservative remote-media SSRF checks."""
+    client, op_store, executor, _routewise, _verify_mock = admin_client
+    table = _CandidateTable(op_store)
+    monkeypatch.setitem(
+        provider_routes.PROVIDER_TARGETS,
+        "vllm",
+        provider_routes.ProviderTarget(
+            provider="vllm",
+            label="vLLM",
+            kind="vllm",
+            key_provider="vllm",
+            default_base_url="https://203.0.113.9:8000/v1",
+        ),
+    )
+
+    async def keys_go_there(_op_store, _prepared):
+        return True
+
+    monkeypatch.setattr(provider_routes, "_keys_go_to", keys_go_there)
+    op_store.list_provider_keys_full.return_value = ["vllm-db-key-1234567890"]
+    route = executor.routes["minimax-fast"]
+    original_entries = list(route.raw_adapters)
+
+    # 1. Creating a remote vllm candidate without deployment_type marks it inferred and SSRF-safe.
+    create = await client.post(
+        "/admin/routing/provider-route-candidates/minimax-fast",
+        json={
+            "capabilities": RUNTIME_CAPABILITIES,
+            "route_type": "on_demand",
+            "upstream_provider": "vllm",
+            "base_url": "https://203.0.113.9:8000/v1",
+            "provider_model_id": "served-vllm",
+            "weight": 1.0,
+        },
+        headers=AUTH,
+    )
+    assert create.status_code == 200, create.text
+    route_id = create.json()["route_id"]
+    assert create.json()["deployment_type"] == "provider_api"
+    created_adapter = route.raw_adapters[-1][0]
+    assert created_adapter.config.deployment_type == "provider_api"
+    assert created_adapter.config.deployment_type_inferred is True
+    assert await created_adapter._engine_reads_our_network() is True
+    assert table.row("minimax-fast", route_id)["deployment_type_inferred"] is True
+
+    # Boot restore preserves deployment_type_inferred=True and SSRF protection.
+    route.raw_adapters[:] = original_entries
+    await apply_persisted_provider_route_candidates(client.app.state.services, op_store)
+    restored_candidate = route.raw_adapters[-1][0]
+    assert restored_candidate.config.deployment_type == "provider_api"
+    assert restored_candidate.config.deployment_type_inferred is True
+    assert await restored_candidate._engine_reads_our_network() is True
+
+    # 2. Moving that candidate to a LAN host without declaring deployment_type stays SSRF-safe.
+    moved = await client.patch(
+        f"/admin/routing/provider-route-candidates/minimax-fast/{route_id}",
+        json={
+            "upstream_provider": "minimax",
+            "base_url": "http://10.0.0.5:8000/v1",
+            "provider_model_id": "served-lan",
+        },
+        headers=AUTH,
+    )
+    assert moved.status_code == 200, moved.text
+    moved_adapter = route.raw_adapters[-1][0]
+    assert moved_adapter.config.deployment_type == "provider_api"
+    assert moved_adapter.config.deployment_type_inferred is True
+    assert await moved_adapter._engine_reads_our_network() is True
+    assert table.row("minimax-fast", route_id)["deployment_type_inferred"] is True
+
+    # 3. Explicitly declaring provider_api opts out of remote-media inlining for a LAN proxy.
+    explicit = await client.patch(
+        f"/admin/routing/provider-route-candidates/minimax-fast/{route_id}",
+        json={"deployment_type": "provider_api"},
+        headers=AUTH,
+    )
+    assert explicit.status_code == 200, explicit.text
+    explicit_adapter = route.raw_adapters[-1][0]
+    assert explicit_adapter.config.deployment_type == "provider_api"
+    assert explicit_adapter.config.deployment_type_inferred is False
+    assert await explicit_adapter._engine_reads_our_network() is False
+    assert table.row("minimax-fast", route_id)["deployment_type_inferred"] is False
+
+    # 4. Moving a config route override to a LAN host without declaring deployment_type stays safe.
+    override_resp = await client.put(
+        "/admin/routing/provider-routes/minimax-fast/minimax-fast:featherless-api",
+        json={
+            "upstream_provider": "featherless",
+            "base_url": "http://10.0.0.6:8000/v1",
+            "provider_model_id": "MiniMaxAI/MiniMax-M2.5",
+        },
+        headers=AUTH,
+    )
+    assert override_resp.status_code == 200, override_resp.text
+    override_adapter = route.raw_adapters[1][0]
+    assert override_adapter.config.deployment_type == "provider_api"
+    assert override_adapter.config.deployment_type_inferred is True
+    assert await override_adapter._engine_reads_our_network() is True
+    persisted_override = _persisted_route_config(op_store)
+    assert persisted_override["deployment_type"] == "provider_api"
+    assert persisted_override["deployment_type_inferred"] is True
+
+    route.raw_adapters[1] = original_entries[1]
+    op_store.list_all_provider_route_configs.return_value = [persisted_override]
+    await apply_persisted_provider_route_configs(client.app.state.services, op_store)
+    reloaded_override = route.raw_adapters[1][0]
+    assert reloaded_override.config.deployment_type == "provider_api"
+    assert reloaded_override.config.deployment_type_inferred is True
+    assert await reloaded_override._engine_reads_our_network() is True
 
 
 # ---------------------------------------------------------------------------
@@ -7695,9 +8589,14 @@ async def test_a_failed_disable_leaves_the_route_enabled(admin_client):
     provider_routes.log_admin_action.assert_not_awaited()
 
 
-async def _remove(client, route_id: str, model_id: str = "minimax-fast"):
+async def _remove(
+    client, route_id: str, model_id: str = "minimax-fast", *, password: str | None = None
+):
+    """Delete a config route; *password* confirms removing the model with its last route."""
     return await client.post(
-        f"/admin/routing/provider-route-removals/{model_id}/{route_id}", headers=AUTH
+        f"/admin/routing/provider-route-removals/{model_id}/{route_id}",
+        json=None if password is None else {"password": password},
+        headers=AUTH,
     )
 
 
@@ -7901,8 +8800,8 @@ def _share_minimax_alias(route_executor) -> None:
 
 
 @pytest.mark.asyncio
-async def test_deleting_the_last_config_route_removes_the_model_from_the_catalog(admin_client):
-    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
+async def test_deleting_the_last_config_route_removes_the_model_from_the_catalog(console_admin):
+    client, op_store, route_executor, _fake_routewise, _verify_mock = console_admin
     _RouteStateTable(client, op_store, route_executor)
     document = _minimax_catalog()
     store = await _store_catalog(document)
@@ -7917,7 +8816,7 @@ async def test_deleting_the_last_config_route_removes_the_model_from_the_catalog
     op_store.delete_runtime_model_state.assert_not_awaited()
     _share_minimax_alias(route_executor)
 
-    response = await _remove(client, DEEPINFRA)
+    response = await _remove(client, DEEPINFRA, password=ADMIN_PASSWORD)
 
     assert response.status_code == 200, response.text
     assert response.json()["model_id"] == "minimax-fast"
@@ -7947,8 +8846,8 @@ async def test_deleting_the_last_config_route_removes_the_model_from_the_catalog
 
 
 @pytest.mark.asyncio
-async def test_a_concurrent_catalog_edit_keeps_the_model_serving(admin_client, monkeypatch):
-    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
+async def test_a_concurrent_catalog_edit_keeps_the_model_serving(console_admin, monkeypatch):
+    client, op_store, route_executor, _fake_routewise, _verify_mock = console_admin
     _RouteStateTable(client, op_store, route_executor)
     document = _minimax_catalog()
     store = await _store_catalog(document)
@@ -7963,7 +8862,7 @@ async def test_a_concurrent_catalog_edit_keeps_the_model_serving(admin_client, m
 
     monkeypatch.setattr("serving.config.app_config.update", refuse)
 
-    response = await _remove(client, DEEPINFRA)
+    response = await _remove(client, DEEPINFRA, password=ADMIN_PASSWORD)
 
     assert response.status_code == 409, response.text
     assert response.json()["detail"] == "The configuration changed since it was loaded."
@@ -7974,15 +8873,15 @@ async def test_a_concurrent_catalog_edit_keeps_the_model_serving(admin_client, m
 
 
 @pytest.mark.asyncio
-async def test_a_catalog_removal_without_storage_leaves_the_model_serving(admin_client):
-    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
+async def test_a_catalog_removal_without_storage_leaves_the_model_serving(console_admin):
+    client, op_store, route_executor, _fake_routewise, _verify_mock = console_admin
     _RouteStateTable(client, op_store, route_executor)
     document = _minimax_catalog()
     store = await _store_catalog(document, attach=False)
     assert (await _remove(client, CHUTES)).status_code == 200
     assert (await _remove(client, FEATHERLESS)).status_code == 200
 
-    response = await _remove(client, DEEPINFRA)
+    response = await _remove(client, DEEPINFRA, password=ADMIN_PASSWORD)
 
     assert response.status_code == 503, response.text
     assert response.json()["detail"] == (
@@ -7995,16 +8894,17 @@ async def test_a_catalog_removal_without_storage_leaves_the_model_serving(admin_
 
 @pytest.mark.asyncio
 async def test_deleting_the_last_route_still_removes_a_model_absent_from_the_catalog(
-    admin_client,
+    console_admin,
 ):
-    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
+    client, op_store, route_executor, _fake_routewise, _verify_mock = console_admin
     _RouteStateTable(client, op_store, route_executor)
     document = _minimax_catalog(include_minimax=False)
     store = await _store_catalog(document)
     assert (await _remove(client, CHUTES)).status_code == 200
     assert (await _remove(client, FEATHERLESS)).status_code == 200
 
-    response = await _remove(client, DEEPINFRA)
+    # The model's required role and other overrides still go: it is confirmed.
+    response = await _remove(client, DEEPINFRA, password=ADMIN_PASSWORD)
 
     assert response.status_code == 200, response.text
     assert response.json()["routes"] == []
@@ -8015,8 +8915,8 @@ async def test_deleting_the_last_route_still_removes_a_model_absent_from_the_cat
 
 
 @pytest.mark.asyncio
-async def test_deleting_the_last_runtime_candidate_removes_its_config_model(admin_client):
-    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
+async def test_deleting_the_last_runtime_candidate_removes_its_config_model(console_admin):
+    client, op_store, route_executor, _fake_routewise, _verify_mock = console_admin
     _RouteStateTable(client, op_store, route_executor)
     _CandidateTable(op_store)
     document = _minimax_catalog()
@@ -8028,8 +8928,10 @@ async def test_deleting_the_last_runtime_candidate_removes_its_config_model(admi
     assert _stored_document(store) == document
     assert _live_route_ids(route_executor) == [MINIMAX_ROUTE_ID]
 
-    response = await client.delete(
+    response = await client.request(
+        "DELETE",
         f"/admin/routing/provider-route-candidates/minimax-fast/{MINIMAX_ROUTE_ID}",
+        json={"password": ADMIN_PASSWORD},
         headers=AUTH,
     )
 
@@ -8041,6 +8943,524 @@ async def test_deleting_the_last_runtime_candidate_removes_its_config_model(admi
     assert provider_routes.log_admin_action.await_args_list[-1].kwargs["details"]["source"] == (
         "config"
     )
+
+
+# --- a model other accounts may use, or a catalog model's removal, is confirmed --
+
+#: A model's first route, at a host OpenRouter's keys already go to.
+OPEN_MODEL = {
+    "model_id": "deepseek-v4-flash",
+    "strategy": "fixed",
+    "route_type": "on_demand",
+    "upstream_provider": "openrouter",
+    "openrouter_provider": "parasail",
+    "base_url": "https://openrouter.ai/api/v1",
+    "api_key_id": "db-openrouter",
+    "provider_model_id": "deepseek/deepseek-v4-flash",
+    "pricing": RUNTIME_PRICING,
+    "capabilities": RUNTIME_CAPABILITIES,
+}
+
+
+async def _create_open_model(client, op_store, required_role: str, **body: Any):
+    op_store.get_provider_key_full.return_value = ("openrouter", "openrouter-db-key-1234567890")
+    return await client.post(
+        "/admin/routing/provider-route-models",
+        json={**OPEN_MODEL, "required_role": required_role, **body},
+        headers=AUTH,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("required_role", ["free", "pro", "internal"])
+@pytest.mark.parametrize("password", [None, "anything"], ids=["no-password", "a-password"])
+async def test_the_admin_token_creates_no_model_other_accounts_may_use(
+    admin_client, required_role, password
+):
+    """Who may use a model is confirmed, so removing a model and creating it again
+    cannot widen it unconfirmed; the admin token cannot confirm."""
+    client, op_store, route_executor, _fake_routewise, verify_mock = admin_client
+    provider_routes.log_admin_action.reset_mock()
+    body = {} if password is None else {"password": password}
+
+    response = await _create_open_model(client, op_store, required_role, **body)
+
+    assert response.status_code == 403, response.text
+    assert "admin token cannot confirm" in response.json()["detail"]
+    verify_mock.assert_not_awaited()
+    op_store.upsert_provider_route_candidate.assert_not_awaited()
+    assert "deepseek-v4-flash" not in route_executor.routes
+    # The refused attempt is on record as the model it would have created.
+    refused = provider_routes.log_admin_action.await_args.kwargs
+    assert refused["action"] == "routing.provider_routes.model.create"
+    assert refused["success"] is False
+    assert refused["details"]["required_role"] == required_role
+    assert refused["details"]["error"] == "the confirmation was refused (HTTP 403)"
+    assert provider_routes.log_admin_action.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_the_admin_token_still_creates_an_admin_only_model(admin_client):
+    client, op_store, route_executor, _fake_routewise, verify_mock = admin_client
+
+    response = await _create_open_model(client, op_store, "admin")
+
+    assert response.status_code == 200, response.text
+    verify_mock.assert_awaited_once()
+    assert route_executor.routes["deepseek-v4-flash"].required_role == "admin"
+
+
+@pytest.mark.asyncio
+async def test_a_model_other_accounts_may_use_is_asked_for_then_created(console_admin):
+    client, op_store, route_executor, _fake_routewise, verify_mock = console_admin
+
+    asked = await _create_open_model(client, op_store, "free")
+
+    # Asked before any proof is checked or the route is tried.
+    assert asked.status_code == 403, asked.text
+    assert asked.json()["error_code"] == "ADMIN_CONFIRMATION_REQUIRED"
+    assert asked.json()["detail"].startswith(
+        "Creating a model that accounts other than administrators may use needs"
+    )
+    op_store.get_user_by_id.assert_not_awaited()
+    verify_mock.assert_not_awaited()
+    assert "deepseek-v4-flash" not in route_executor.routes
+
+    wrong = await _create_open_model(client, op_store, "free", password=WRONG_PASSWORD)
+
+    assert wrong.status_code == 400, wrong.text
+    verify_mock.assert_not_awaited()
+    assert "deepseek-v4-flash" not in route_executor.routes
+
+    created = await _create_open_model(client, op_store, "free", password=ADMIN_PASSWORD)
+
+    assert created.status_code == 200, created.text
+    verify_mock.assert_awaited_once()
+    assert route_executor.routes["deepseek-v4-flash"].required_role == "free"
+    op_store.set_setting.assert_any_await(
+        "model_required_role:deepseek-v4-flash", "free", "string", "admin@example.com"
+    )
+
+
+@pytest.mark.asyncio
+async def test_one_confirmation_covers_the_role_and_the_keys_new_address(console_admin):
+    """A fresh single sign-on confirms one change, so the save asks once for both."""
+    client, op_store, route_executor, _fake_routewise, verify_mock = console_admin
+
+    asked = await _create_open_model(client, op_store, "pro", base_url=NEW_HOST_URL)
+
+    assert asked.status_code == 403, asked.text
+    assert asked.json()["error_code"] == "ADMIN_CONFIRMATION_REQUIRED"
+    assert asked.json()["detail"].startswith(
+        "Creating a model that accounts other than administrators may use, and sending the "
+        "provider's stored API keys where none of its routes sends them needs"
+    )
+
+    created = await _create_open_model(
+        client, op_store, "pro", base_url=NEW_HOST_URL, password=ADMIN_PASSWORD
+    )
+
+    assert created.status_code == 200, created.text
+    assert op_store.get_user_by_id.await_count == 1
+    verify_mock.assert_awaited_once()
+    assert route_executor.routes["deepseek-v4-flash"].required_role == "pro"
+
+
+#: An application that API_KEY_AUTHORIZATION_RESERVED_MODELS reserves OPEN_MODEL's id for.
+RESERVING_APPLICATION = "agent.example.org"
+
+
+@pytest.fixture
+def reserved_open_model(monkeypatch):
+    """OPEN_MODEL's id reserved for an application, whose users it serves whatever its role."""
+    monkeypatch.setenv(ENV_RESERVED_MODELS, f"{RESERVING_APPLICATION}=deepseek-v4-flash")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("password", [None, "anything"], ids=["no-password", "a-password"])
+async def test_the_admin_token_creates_no_admin_only_model_an_application_reserved(
+    admin_client, reserved_open_model, password
+):
+    """A reserved model serves every user of its application whatever role it requires, so
+    an admin-only one is as open as a free one, and confirmed like one."""
+    client, op_store, route_executor, _fake_routewise, verify_mock = admin_client
+    provider_routes.log_admin_action.reset_mock()
+    body = {} if password is None else {"password": password}
+
+    response = await _create_open_model(client, op_store, "admin", **body)
+
+    assert response.status_code == 403, response.text
+    assert "admin token cannot confirm" in response.json()["detail"]
+    verify_mock.assert_not_awaited()
+    op_store.upsert_provider_route_candidate.assert_not_awaited()
+    assert "deepseek-v4-flash" not in route_executor.routes
+    refused = provider_routes.log_admin_action.await_args.kwargs
+    assert refused["action"] == "routing.provider_routes.model.create"
+    assert refused["success"] is False
+    assert refused["details"]["required_role"] == "admin"
+    assert refused["details"]["reserved_for"] == [RESERVING_APPLICATION]
+    assert refused["details"]["error"] == "the confirmation was refused (HTTP 403)"
+    assert dangerous_description(refused["action"], refused["details"]) == (
+        "created a model that accounts other than administrators may use"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_reserved_admin_only_model_is_asked_for_then_created(
+    console_admin, reserved_open_model
+):
+    client, op_store, route_executor, _fake_routewise, verify_mock = console_admin
+    provider_routes.log_admin_action.reset_mock()
+
+    asked = await _create_open_model(client, op_store, "admin")
+
+    assert asked.status_code == 403, asked.text
+    assert asked.json()["error_code"] == "ADMIN_CONFIRMATION_REQUIRED"
+    assert asked.json()["detail"].startswith(
+        "Creating a model that accounts other than administrators may use needs"
+    )
+    verify_mock.assert_not_awaited()
+    assert "deepseek-v4-flash" not in route_executor.routes
+
+    created = await _create_open_model(client, op_store, "admin", password=ADMIN_PASSWORD)
+
+    assert created.status_code == 200, created.text
+    verify_mock.assert_awaited_once()
+    assert route_executor.routes["deepseek-v4-flash"].required_role == "admin"
+    audited = provider_routes.log_admin_action.await_args.kwargs
+    assert audited["action"] == "routing.provider_routes.model.create"
+    assert audited["details"]["reserved_for"] == [RESERVING_APPLICATION]
+    assert dangerous_description(audited["action"], audited["details"]) == (
+        "created a model that accounts other than administrators may use"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reservations",
+    [f"{RESERVING_APPLICATION}=another-model", "=deepseek-v4-flash"],
+    ids=["another-model", "for-no-application"],
+)
+async def test_a_reservation_no_one_reaches_the_model_by_confirms_nothing(
+    admin_client, monkeypatch, reservations
+):
+    """Another model's reservation, or one naming no application, which no caller passes."""
+    monkeypatch.setenv(ENV_RESERVED_MODELS, reservations)
+    client, op_store, route_executor, _fake_routewise, verify_mock = admin_client
+    provider_routes.log_admin_action.reset_mock()
+
+    response = await _create_open_model(client, op_store, "admin")
+
+    assert response.status_code == 200, response.text
+    verify_mock.assert_awaited_once()
+    assert route_executor.routes["deepseek-v4-flash"].required_role == "admin"
+    assert "reserved_for" not in provider_routes.log_admin_action.await_args.kwargs["details"]
+
+
+# --- a model created under an earlier model's id does not keep who could use it --
+
+#: The catalog entry of a model this process does not serve, under OPEN_MODEL's id.
+CATALOG_ENTRY = {"id": "deepseek-v4-flash", "provider": "vllm", "base_url": "http://localhost:9/v1"}
+
+
+class _VisibilityOverrides:
+    """The ``model_visibility_overrides`` table on the fixture's store, and a resolver of it."""
+
+    def __init__(self, client, op_store, rows: dict[str, str]) -> None:
+        self.rows = dict(rows)
+
+        async def get(model_id):
+            role = self.rows.get(model_id)
+            return None if role is None else {"model_id": model_id, "required_role": role}
+
+        async def delete(model_id):
+            return self.rows.pop(model_id, None) is not None
+
+        op_store.get_model_visibility_override = AsyncMock(side_effect=get)
+        op_store.delete_model_visibility_override = AsyncMock(side_effect=delete)
+        self.resolver = ModelVisibilityResolver(op_store)
+        client.app.state.services.model_visibility_resolver = self.resolver
+
+    async def effective(self, model_id: str, default_role: str) -> str:
+        return await self.resolver.get_effective_required_role(model_id, default_role)
+
+
+@pytest.mark.asyncio
+async def test_the_admin_token_cannot_reopen_a_model_through_an_override_its_id_kept(
+    admin_client,
+):
+    """A catalog model opened to every account, then removed from the catalog, leaves its
+    override stored; an admin-only model created under its id does not take it over."""
+    client, op_store, route_executor, _fake_routewise, verify_mock = admin_client
+    await _store_catalog({"models": []})
+    overrides = _VisibilityOverrides(client, op_store, {"deepseek-v4-flash": "free"})
+    # This process served the earlier model, and holds its override.
+    assert await overrides.effective("deepseek-v4-flash", "admin") == "free"
+    provider_routes.log_admin_action.reset_mock()
+
+    response = await _create_open_model(client, op_store, "admin")
+
+    assert response.status_code == 200, response.text
+    verify_mock.assert_awaited_once()
+    assert overrides.rows == {}
+    route = route_executor.routes["deepseek-v4-flash"]
+    assert route.required_role == "admin"
+    assert await overrides.effective("deepseek-v4-flash", route.required_role) == "admin"
+    created = provider_routes.log_admin_action.await_args.kwargs
+    assert created["action"] == "routing.provider_routes.model.create"
+    assert created["details"]["required_role"] == "admin"
+    assert created["details"]["discarded_override_required_role"] == "free"
+
+
+@pytest.mark.asyncio
+async def test_the_override_an_id_kept_lets_the_admin_token_skip_no_confirmation(admin_client):
+    """An override already open to free accounts confirms nothing for a model created as free."""
+    client, op_store, route_executor, _fake_routewise, verify_mock = admin_client
+    await _store_catalog({"models": []})
+    overrides = _VisibilityOverrides(client, op_store, {"deepseek-v4-flash": "free"})
+
+    response = await _create_open_model(client, op_store, "free")
+
+    assert response.status_code == 403, response.text
+    assert "admin token cannot confirm" in response.json()["detail"]
+    verify_mock.assert_not_awaited()
+    assert "deepseek-v4-flash" not in route_executor.routes
+    assert overrides.rows == {"deepseek-v4-flash": "free"}
+
+
+@pytest.mark.asyncio
+async def test_a_confirmed_model_is_open_to_its_own_role_not_an_earlier_models(console_admin):
+    client, op_store, route_executor, _fake_routewise, _verify_mock = console_admin
+    await _store_catalog({"models": []})
+    overrides = _VisibilityOverrides(client, op_store, {"deepseek-v4-flash": "internal"})
+
+    asked = await _create_open_model(client, op_store, "free")
+
+    assert asked.status_code == 403, asked.text
+    assert asked.json()["error_code"] == "ADMIN_CONFIRMATION_REQUIRED"
+    assert overrides.rows == {"deepseek-v4-flash": "internal"}
+
+    created = await _create_open_model(client, op_store, "free", password=ADMIN_PASSWORD)
+
+    assert created.status_code == 200, created.text
+    assert overrides.rows == {}
+    route = route_executor.routes["deepseek-v4-flash"]
+    assert await overrides.effective("deepseek-v4-flash", route.required_role) == "free"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("catalog", ["lists-the-id", "not-loaded"])
+async def test_no_model_is_created_over_an_override_a_catalog_model_may_own(console_admin, catalog):
+    """While the catalog lists the id, or cannot be read, the override may be a catalog
+    model's that this process does not serve: dropping it would open that model."""
+    client, op_store, route_executor, _fake_routewise, verify_mock = console_admin
+    if catalog == "lists-the-id":
+        await _store_catalog({"models": [CATALOG_ENTRY]})
+    overrides = _VisibilityOverrides(client, op_store, {"deepseek-v4-flash": "pro"})
+    provider_routes.log_admin_action.reset_mock()
+
+    response = await _create_open_model(client, op_store, "free")
+
+    # Refused before the administrator is asked to confirm, or the route is tried.
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"].startswith(
+        "A visibility override is stored for deepseek-v4-flash"
+    )
+    op_store.get_user_by_id.assert_not_awaited()
+    verify_mock.assert_not_awaited()
+    provider_routes.log_admin_action.assert_not_awaited()
+    op_store.upsert_provider_route_candidate.assert_not_awaited()
+    assert "deepseek-v4-flash" not in route_executor.routes
+    assert overrides.rows == {"deepseek-v4-flash": "pro"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("catalog", "status"), [({"models": []}, 200), ({"models": [CATALOG_ENTRY]}, 409)]
+)
+async def test_an_override_stored_while_the_route_was_checked_is_read_again(
+    admin_client, catalog, status
+):
+    client, op_store, route_executor, _fake_routewise, verify_mock = admin_client
+    await _store_catalog(catalog)
+    overrides = _VisibilityOverrides(client, op_store, {})
+
+    async def stored_meanwhile(*_args, **_kwargs):
+        overrides.rows["deepseek-v4-flash"] = "free"
+
+    verify_mock.side_effect = stored_meanwhile
+
+    response = await _create_open_model(client, op_store, "admin")
+
+    assert response.status_code == status, response.text
+    verify_mock.assert_awaited_once()
+    if status == 200:
+        assert overrides.rows == {}
+        assert route_executor.routes["deepseek-v4-flash"].required_role == "admin"
+    else:
+        assert overrides.rows == {"deepseek-v4-flash": "free"}
+        op_store.upsert_provider_route_candidate.assert_not_awaited()
+        assert "deepseek-v4-flash" not in route_executor.routes
+
+
+@pytest.mark.asyncio
+async def test_a_model_refused_for_state_its_id_kept_spends_no_confirmation(console_admin):
+    """What would refuse the model is checked before the administrator is asked to confirm."""
+    client, op_store, route_executor, _fake_routewise, verify_mock = console_admin
+    op_store.get_setting.side_effect = lambda key: (
+        "free" if key == "model_required_role:deepseek-v4-flash" else None
+    )
+
+    response = await _create_open_model(client, op_store, "free", password=ADMIN_PASSWORD)
+
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"] == (
+        "Persisted runtime model state already exists: deepseek-v4-flash"
+    )
+    op_store.get_user_by_id.assert_not_awaited()
+    verify_mock.assert_not_awaited()
+    assert "deepseek-v4-flash" not in route_executor.routes
+
+
+@pytest.mark.asyncio
+async def test_a_process_reads_who_may_use_a_model_another_process_replaced_afresh(
+    admin_client,
+):
+    """Another process removed the model, or created it again: this one drops its cached
+    override, so a new model of the id is not served with the earlier one's access."""
+    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
+    table = _CandidateTable(op_store)
+    assert (await _create_open_model(client, op_store, "admin")).status_code == 200
+    [stored_row] = [
+        row for (model, _route), row in table.rows.items() if model == OPEN_MODEL["model_id"]
+    ]
+    services = client.app.state.services
+    resolver = MagicMock()
+    services.model_visibility_resolver = resolver
+
+    async with provider_routes.model_router_transition_lock(services, "deepseek-v4-flash"):
+        await provider_routes.reconcile_model_from_store(
+            services, op_store, "deepseek-v4-flash", None
+        )
+
+    assert "deepseek-v4-flash" not in route_executor.routes
+    resolver.invalidate_model.assert_called_once_with("deepseek-v4-flash")
+
+    resolver.reset_mock()
+    stored = provider_routes.StoredModelRoutes(
+        [stored_row], {}, [], strategy="fixed", required_role="admin"
+    )
+    async with provider_routes.model_router_transition_lock(services, "deepseek-v4-flash"):
+        await provider_routes.reconcile_model_from_store(
+            services, op_store, "deepseek-v4-flash", stored
+        )
+
+    assert route_executor.routes["deepseek-v4-flash"].required_role == "admin"
+    resolver.invalidate_model.assert_called_once_with("deepseek-v4-flash")
+
+
+async def _down_to_its_last_catalog_route(client, op_store, route_executor):
+    """minimax-fast, a model of the stored catalog, with only DEEPINFRA left."""
+    _RouteStateTable(client, op_store, route_executor)
+    document = _minimax_catalog()
+    store = await _store_catalog(document)
+    for route_id in (CHUTES, FEATHERLESS):
+        assert (await _remove(client, route_id)).status_code == 200
+    provider_routes.log_admin_action.reset_mock()
+    return document, store
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("password", [None, "anything"], ids=["no-password", "a-password"])
+async def test_the_admin_token_cannot_remove_a_catalog_model(admin_client, password):
+    """Its last route takes the model out of MODEL_CATALOG, with its required role."""
+    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
+    document, store = await _down_to_its_last_catalog_route(client, op_store, route_executor)
+
+    response = await _remove(client, DEEPINFRA, password=password)
+
+    assert response.status_code == 403, response.text
+    assert "admin token cannot confirm" in response.json()["detail"]
+    assert DEEPINFRA in _live_route_ids(route_executor)
+    assert _stored_document(store) == document
+    op_store.delete_runtime_model_state.assert_not_awaited()
+    refused = provider_routes.log_admin_action.await_args.kwargs
+    assert refused["action"] == "routing.provider_routes.model.delete"
+    assert refused["success"] is False
+    assert refused["details"] == {
+        "model_id": "minimax-fast",
+        "route_id": DEEPINFRA,
+        "source": "config",
+        "error": "the confirmation was refused (HTTP 403)",
+    }
+
+
+@pytest.mark.asyncio
+async def test_removing_a_catalog_model_is_asked_for_then_confirmed(console_admin):
+    client, op_store, route_executor, _fake_routewise, _verify_mock = console_admin
+    document, store = await _down_to_its_last_catalog_route(client, op_store, route_executor)
+
+    asked = await _remove(client, DEEPINFRA)
+
+    assert asked.status_code == 403, asked.text
+    assert asked.json()["error_code"] == "ADMIN_CONFIRMATION_REQUIRED"
+    assert asked.json()["detail"].startswith(
+        "Removing a model from the model catalog with its last route needs"
+    )
+    op_store.get_user_by_id.assert_not_awaited()
+    assert DEEPINFRA in _live_route_ids(route_executor)
+    assert _stored_document(store) == document
+    provider_routes.log_admin_action.assert_not_awaited()
+
+    wrong = await _remove(client, DEEPINFRA, password=WRONG_PASSWORD)
+
+    assert wrong.status_code == 400, wrong.text
+    assert DEEPINFRA in _live_route_ids(route_executor)
+    assert provider_routes.log_admin_action.await_args.kwargs["success"] is False
+
+    removed = await _remove(client, DEEPINFRA, password=ADMIN_PASSWORD)
+
+    assert removed.status_code == 200, removed.text
+    assert "minimax-fast" not in route_executor.routes
+    assert [model["id"] for model in _stored_document(store)["models"]] == ["keep-me"]
+    op_store.delete_runtime_model_state.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_removing_a_catalog_models_last_runtime_route_is_confirmed(admin_client):
+    """The runtime route is all the catalog model has left: deleting it removes the model."""
+    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
+    _RouteStateTable(client, op_store, route_executor)
+    _CandidateTable(op_store)
+    document = _minimax_catalog()
+    store = await _store_catalog(document)
+    await _add_minimax_runtime_route(client, op_store)
+    for route_id in (CHUTES, FEATHERLESS, DEEPINFRA):
+        assert (await _remove(client, route_id)).status_code == 200
+    path = f"/admin/routing/provider-route-candidates/minimax-fast/{MINIMAX_ROUTE_ID}"
+
+    refused = await client.request("DELETE", path, json={"password": "anything"}, headers=AUTH)
+
+    assert refused.status_code == 403, refused.text
+    assert _live_route_ids(route_executor) == [MINIMAX_ROUTE_ID]
+    assert _stored_document(store) == document
+    op_store.delete_runtime_model_state.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_runtime_models_last_route_is_deleted_unconfirmed(admin_client):
+    """No catalog to rewrite; creating it again is what a role would need confirmed."""
+    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
+    _CandidateTable(op_store)
+    assert (await _create_open_model(client, op_store, "admin")).status_code == 200
+    [route_id] = _live_route_ids(route_executor, "deepseek-v4-flash")
+
+    response = await client.delete(
+        f"/admin/routing/provider-route-candidates/deepseek-v4-flash/{route_id}", headers=AUTH
+    )
+
+    assert response.status_code == 200, response.text
+    assert "deepseek-v4-flash" not in route_executor.routes
 
 
 @pytest.mark.asyncio
@@ -9889,6 +11309,59 @@ async def test_the_batch_endpoint_waits_for_the_choices_to_load(admin_client):
     assert table.rows == {}
 
 
+class _StrategyRegistry:
+    """The model router registry's surface the lab gate reads: one strategy for all."""
+
+    def __init__(self, name: str, router: Any) -> None:
+        self.name, self.router = name, router
+
+    def get_router_name(self, model_id: str) -> str:
+        return self.name
+
+    def get_router(self, model_id: str) -> Any:
+        return self.router
+
+
+def test_a_lab_routes_batch_fields_follow_its_machine_switches_and_strategy():
+    """The Routing tab shows the gate batch routing applies, not only the stored choice."""
+    from serving.config.lab_machines import LabMachine, LabMachineResolver, LabMachinesDocument
+
+    adapter = SimpleNamespace(
+        config=ModelConfig(
+            id="m",
+            name="m",
+            provider="p",
+            base_url="https://lab.example.test/v1",
+            endpoint_id="m:lab-api",
+            route_metadata={"lab_machine": "lab-a"},
+        )
+    )
+    lab = LabMachineResolver(store=None)
+    resolver = BatchRouteResolver(store=None, lab_machines=lab)
+    router = object()
+    services = SimpleNamespace(
+        router=router,
+        batch_route_resolver=resolver,
+        model_router_registry=_StrategyRegistry("fixed", router),
+    )
+
+    def fields() -> tuple[Any, Any, Any]:
+        return _batch_fields(provider_routes._batch_fields(services, "m", "m:lab-api", adapter))
+
+    # Off by default; a lab route's default ignores its (cloud) locality.
+    assert fields() == (False, True, None)
+    lab.set_document(
+        LabMachinesDocument(enabled=True, machines={"lab-a": LabMachine(enabled=True)})
+    )
+    assert fields() == (True, True, None)
+    resolver.set_choice("m", "m:lab-api", False)
+    assert fields() == (False, True, False)
+    resolver.set_choice("m", "m:lab-api", True)
+    # Under another strategy a lab route serves nothing, whatever the switches.
+    services.model_router_registry = _StrategyRegistry("routewise", router)
+    assert fields() == (False, True, True)
+
+
 @pytest.mark.asyncio
 async def test_the_batch_endpoint_refuses_a_value_that_is_not_a_choice(admin_client):
     client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
@@ -10283,7 +11756,7 @@ async def test_effort_preset_matches_catalog_preview_and_credential_edit(
         label="Verified preset",
         effort_map=ROUTE_EFFORT_MAP,
     )
-    register_from_models_text(
+    register_models_text(
         route_executor,
         f"""
 models:

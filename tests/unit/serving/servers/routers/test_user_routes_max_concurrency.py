@@ -8,11 +8,21 @@ from serving.servers.routers.user_routes import get_user_concurrency_for_role
 
 
 @pytest.mark.asyncio
-async def test_helper_reads_runtime_setting_for_role():
+@pytest.mark.parametrize(
+    ("role", "is_admin", "setting"),
+    [
+        pytest.param("pro", False, "user_concurrency_pro", id="reads-the-roles-setting"),
+        pytest.param("Pro", False, "user_concurrency_pro", id="lowercases-the-role"),
+        pytest.param(None, False, "user_concurrency_free", id="missing-role-is-free"),
+        pytest.param("", False, "user_concurrency_free", id="empty-role-is-free"),
+        pytest.param("free", True, "user_concurrency_admin", id="is-admin-overrides-the-role"),
+    ],
+)
+async def test_helper_reads_the_runtime_setting(role, is_admin, setting):
     rt = AsyncMock()
     rt.get_int.return_value = 7
-    cap = await get_user_concurrency_for_role("pro", rt)
-    rt.get_int.assert_awaited_once_with("user_concurrency_pro")
+    cap = await get_user_concurrency_for_role(role, rt, is_admin=is_admin)
+    rt.get_int.assert_awaited_once_with(setting)
     assert cap == 7
 
 
@@ -28,51 +38,37 @@ async def test_helper_unknown_role_falls_back_to_free_constant():
 
 
 @pytest.mark.asyncio
-async def test_helper_runtime_settings_none_falls_back_to_constant():
+@pytest.mark.parametrize(
+    ("role", "is_admin", "fallback"),
+    [
+        pytest.param("pro", False, "pro", id="role-constant"),
+        pytest.param("free", True, "admin", id="admin-constant"),
+    ],
+)
+async def test_helper_without_runtime_settings_falls_back_to_the_constant(role, is_admin, fallback):
     from serving.servers.concurrency import _FALLBACK_LIMITS
 
-    cap = await get_user_concurrency_for_role("pro", None)
-    assert cap == _FALLBACK_LIMITS["pro"]
+    cap = await get_user_concurrency_for_role(role, None, is_admin=is_admin)
+    assert cap == _FALLBACK_LIMITS[fallback]
 
 
 @pytest.mark.asyncio
-async def test_helper_lowercases_role():
-    rt = AsyncMock()
-    rt.get_int.return_value = 4
-    cap = await get_user_concurrency_for_role("Pro", rt)
-    rt.get_int.assert_awaited_once_with("user_concurrency_pro")
-    assert cap == 4
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("empty_role", [None, ""])
-async def test_helper_treats_missing_role_as_free(empty_role):
-    rt = AsyncMock()
-    rt.get_int.return_value = 9
-    cap = await get_user_concurrency_for_role(empty_role, rt)
-    rt.get_int.assert_awaited_once_with("user_concurrency_free")
-    assert cap == 9
-
-
-@pytest.mark.asyncio
-async def test_helper_is_admin_overrides_role():
-    rt = AsyncMock()
-    rt.get_int.return_value = 42
-    cap = await get_user_concurrency_for_role("free", rt, is_admin=True)
-    rt.get_int.assert_awaited_once_with("user_concurrency_admin")
-    assert cap == 42
-
-
-@pytest.mark.asyncio
-async def test_helper_is_admin_uses_admin_fallback_when_runtime_unavailable():
-    from serving.servers.concurrency import _FALLBACK_LIMITS
-
-    cap = await get_user_concurrency_for_role("free", None, is_admin=True)
-    assert cap == _FALLBACK_LIMITS["admin"]
-
-
-@pytest.mark.asyncio
-async def test_get_usage_includes_max_concurrency_when_no_key(monkeypatch):
+@pytest.mark.parametrize(
+    ("current_user", "helper_call"),
+    [
+        pytest.param(
+            {"user_id": "u1", "role": "free", "max_concurrent_requests": None},
+            ("free", False),
+            id="null-override-uses-the-role-cap",
+        ),
+        pytest.param(
+            {"user_id": "u1", "role": "free", "is_admin": True},
+            ("free", True),
+            id="is-admin-reaches-the-helper",
+        ),
+    ],
+)
+async def test_get_usage_without_a_key_shows_the_role_cap(current_user, helper_call, monkeypatch):
     from serving.servers.routers import user_routes
 
     op_store = AsyncMock()
@@ -87,8 +83,6 @@ async def test_get_usage_includes_max_concurrency_when_no_key(monkeypatch):
     monkeypatch.setattr(user_routes, "get_user_concurrency_for_role", _fake_helper)
     monkeypatch.setattr(user_routes, "get_runtime_settings_instance", lambda: None)
 
-    current_user = {"user_id": "u1", "role": "free"}
-
     resp = await user_routes.get_usage(
         period="today",
         current_user=current_user,
@@ -97,7 +91,7 @@ async def test_get_usage_includes_max_concurrency_when_no_key(monkeypatch):
     )
     assert resp.quota.has_key is False
     assert resp.quota.max_concurrency == 99
-    assert helper_calls == [("free", False)]
+    assert helper_calls == [helper_call]
 
 
 @pytest.mark.asyncio
@@ -165,34 +159,6 @@ async def test_get_usage_concurrency_when_runtime_unavailable(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_get_usage_propagates_is_admin_to_helper(monkeypatch):
-    from serving.servers.routers import user_routes
-
-    op_store = AsyncMock()
-    op_store.get_active_key_by_account.return_value = None
-
-    helper_calls: list[tuple[str, bool]] = []
-
-    async def _fake_helper(role, rt, *, is_admin=False):
-        helper_calls.append((role, is_admin))
-        return 50
-
-    monkeypatch.setattr(user_routes, "get_user_concurrency_for_role", _fake_helper)
-    monkeypatch.setattr(user_routes, "get_runtime_settings_instance", lambda: None)
-
-    current_user = {"user_id": "u1", "role": "free", "is_admin": True}
-
-    resp = await user_routes.get_usage(
-        period="today",
-        current_user=current_user,
-        op_store=op_store,
-        log_store=None,
-    )
-    assert resp.quota.max_concurrency == 50
-    assert helper_calls == [("free", True)]
-
-
-@pytest.mark.asyncio
 async def test_get_usage_shows_per_user_override(monkeypatch):
     """An admin-set per-user cap is what the limiter enforces, so it is shown."""
     from serving.servers.routers import user_routes
@@ -214,30 +180,6 @@ async def test_get_usage_shows_per_user_override(monkeypatch):
         log_store=None,
     )
     assert resp.quota.max_concurrency == 256
-
-
-@pytest.mark.asyncio
-async def test_get_usage_null_override_uses_role_cap(monkeypatch):
-    from serving.servers.routers import user_routes
-
-    op_store = AsyncMock()
-    op_store.get_active_key_by_account.return_value = None
-
-    async def _fake_helper(role, rt, *, is_admin=False):
-        return 4
-
-    monkeypatch.setattr(user_routes, "get_user_concurrency_for_role", _fake_helper)
-    monkeypatch.setattr(user_routes, "get_runtime_settings_instance", lambda: None)
-
-    current_user = {"user_id": "u1", "role": "free", "max_concurrent_requests": None}
-
-    resp = await user_routes.get_usage(
-        period="today",
-        current_user=current_user,
-        op_store=op_store,
-        log_store=None,
-    )
-    assert resp.quota.max_concurrency == 4
 
 
 @pytest.mark.asyncio

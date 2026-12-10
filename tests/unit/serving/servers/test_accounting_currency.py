@@ -17,6 +17,7 @@ from serving import accounting, pricing as pricing_module, spend_ledger
 from serving.accounting import AccountingPolicy, get_accounting_policy
 from serving.adapters.base import ModelConfig
 from serving.audit import AuditActor
+from serving.auth import on_behalf
 from serving.config.settings import get_settings
 from serving.grants import mint_grant_token
 from serving.pricing import (
@@ -34,6 +35,7 @@ from serving.servers.routers.completions_cost import CostTracker, PricingLookup
 from serving.servers.routers.routing_info import Pricing, RoutingInfo
 from serving.utils import context as req_ctx, password as password_utils
 from serving.utils.login_rate_limit import reset_login_rate_limit_state
+from tests.fixtures.on_behalf import CHAT_PATH, on_behalf_request
 
 
 @pytest.fixture(autouse=True)
@@ -267,9 +269,13 @@ async def test_native_request_cost_reaches_ledger_and_logs_its_usd_equivalent():
     assert store.increment_user_cost_amount.await_count == 1
     native = store.increment_user_cost_amount.call_args.args[1]
     assert native == Decimal("0.91")
-    # ``upstream_cost_usd`` is what this request was charged, in USD, as it
-    # always has been on a USD ledger -- not the provider's own report.
-    assert result.upstream_cost_usd == pytest.approx(float(get_accounting_policy().to_usd(native)))
+    # ``charged`` holds the native ledger charge, while ``upstream_cost_usd``
+    # preserves the provider's own USD report untouched.
+    assert result.charged == native
+    assert get_accounting_policy().usd_value(result.charged) == pytest.approx(
+        float(get_accounting_policy().to_usd(native))
+    )
+    assert result.upstream_cost_usd == pytest.approx(0.12)
     store.increment_user_cost.assert_not_awaited()
 
 
@@ -763,6 +769,13 @@ async def test_service_impersonation_keeps_the_users_exact_native_quota(monkeypa
         }
     ]
     monkeypatch.setattr(auth, "_impersonation_service_key_hashes", lambda: frozenset({"synthetic"}))
-    effective = await auth._resolve_effective_identity({}, "synthetic", "native-target", store)
+    effective = await auth._resolve_effective_identity(
+        {"id": 7, "user_id": "docs-service", "role": "pro"},
+        "synthetic",
+        "native-target",
+        store,
+        request=on_behalf_request("native-target"),
+        route=on_behalf.ROUTES[CHAT_PATH],
+    )
     assert effective["quota_daily_cost_amount"] == Decimal("1.234567890123")
     assert effective["quota_monthly_cost_amount"] == Decimal("2.345678901234")

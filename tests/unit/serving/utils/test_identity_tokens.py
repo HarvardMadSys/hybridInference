@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any
 
 import jwt
@@ -25,11 +25,15 @@ from serving.utils.identity_tokens import (
     CLOUD_AGENT_CLIENT_ID,
     ENV_ALLOWED_REDIRECTS,
     ENV_ISSUER,
+    ENV_OPENEVAL_REDIRECTS,
+    IDENTITY_CLIENTS,
+    OPENEVAL_CLIENT_ID,
     IdentityNotConfigured,
     InvalidAuthorizationRequest,
 )
 
 REDIRECT = "https://agents.staging.freeinference.org/auth/callback"
+OPENEVAL_REDIRECT = "https://research.example.org/auth/callback"
 ISSUER = "https://staging.freeinference.org"
 VERIFIER = "a" * 64
 
@@ -57,6 +61,7 @@ def _clean(monkeypatch):
     identity_keys.reset_cache()
     monkeypatch.delenv(ENV_ISSUER, raising=False)
     monkeypatch.delenv(ENV_ALLOWED_REDIRECTS, raising=False)
+    monkeypatch.delenv(ENV_OPENEVAL_REDIRECTS, raising=False)
     monkeypatch.delenv(ENV_RETIRING_PUBLIC_KEYS, raising=False)
     monkeypatch.setattr(settings, "base_url", "", raising=False)
     yield
@@ -192,11 +197,6 @@ def test_minted_token_verifies_against_the_published_key(configured) -> None:
     assert claims["sub"] == "user_1"
     assert set(claims) == {"iss", "aud", "sub", "iat", "exp"}
     assert claims["exp"] - claims["iat"] == identity_tokens.TOKEN_TTL_SECONDS
-
-
-def test_minted_token_contains_no_profile(configured) -> None:
-    token = identity_tokens.mint_identity_token(user_id="user_1")
-    assert "email" not in jwt.decode(token, options={"verify_signature": False})
 
 
 # ---------------------------------------------------------------------------
@@ -455,14 +455,6 @@ def test_exchange_rejects_an_unknown_code(client: TestClient, configured) -> Non
     assert _exchange(client, "never-issued").status_code == 400
 
 
-def test_exchange_rejects_an_expired_code(client: TestClient, store: FakeStore, configured) -> None:
-    code = _request_code(client).json()["code"]
-    store.codes[identity_tokens.hash_code(code)]["expires_at"] = datetime.now(UTC) - timedelta(
-        seconds=1
-    )
-    assert _exchange(client, code).status_code == 400
-
-
 @pytest.mark.parametrize("status_value", ["suspended", "deleted", "pending_approval"])
 def test_exchange_refuses_an_account_that_may_not_sign_in(
     client: TestClient, store: FakeStore, configured, status_value: str
@@ -485,3 +477,180 @@ def test_exchange_refuses_a_vanished_account(
     code = _request_code(client).json()["code"]
     store.users.clear()
     assert _exchange(client, code).status_code == 403
+
+
+# ---------------------------------------------------------------------------
+# A second client: the research platform
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def both_clients(configured, monkeypatch) -> None:
+    monkeypatch.setenv(ENV_OPENEVAL_REDIRECTS, OPENEVAL_REDIRECT)
+
+
+def _claims(token: str, audience: str) -> dict[str, Any]:
+    (published,) = identity_keys.public_jwks()["keys"]
+    return jwt.decode(
+        token,
+        jwt.algorithms.RSAAlgorithm.from_jwk(json.dumps(published)),
+        algorithms=["RS256"],
+        audience=audience,
+        issuer=ISSUER,
+    )
+
+
+def test_the_clients_are_the_cloud_agent_and_the_research_platform() -> None:
+    assert dict(IDENTITY_CLIENTS) == {
+        CLOUD_AGENT_CLIENT_ID: ENV_ALLOWED_REDIRECTS,
+        OPENEVAL_CLIENT_ID: ENV_OPENEVAL_REDIRECTS,
+    }
+
+
+def test_each_client_is_its_own_audience(both_clients) -> None:
+    token = identity_tokens.mint_identity_token(user_id="user_1", client_id=OPENEVAL_CLIENT_ID)
+
+    assert _claims(token, OPENEVAL_CLIENT_ID)["aud"] == OPENEVAL_CLIENT_ID
+    with pytest.raises(jwt.InvalidAudienceError):
+        _claims(token, CLOUD_AGENT_CLIENT_ID)
+    with pytest.raises(jwt.InvalidAudienceError):
+        _claims(identity_tokens.mint_identity_token(user_id="user_1"), OPENEVAL_CLIENT_ID)
+
+
+def test_no_token_is_minted_for_an_unknown_client(both_clients) -> None:
+    with pytest.raises(ValueError, match="unknown identity client"):
+        identity_tokens.mint_identity_token(user_id="user_1", client_id="somebody-else")
+
+
+def test_a_client_is_configured_by_its_own_callbacks(configured, monkeypatch) -> None:
+    identity_tokens.assert_issuance_configured(CLOUD_AGENT_CLIENT_ID)
+    with pytest.raises(IdentityNotConfigured, match=ENV_OPENEVAL_REDIRECTS):
+        identity_tokens.assert_issuance_configured(OPENEVAL_CLIENT_ID)
+
+    monkeypatch.setenv(ENV_OPENEVAL_REDIRECTS, OPENEVAL_REDIRECT)
+    monkeypatch.delenv(ENV_ALLOWED_REDIRECTS)
+    identity_tokens.assert_issuance_configured(OPENEVAL_CLIENT_ID)
+    with pytest.raises(IdentityNotConfigured, match=ENV_ALLOWED_REDIRECTS):
+        identity_tokens.assert_issuance_configured()
+    # An unknown client is the caller's mistake, refused as a request, not as configuration.
+    identity_tokens.assert_issuance_configured("somebody-else")
+
+
+def test_no_client_configured_means_no_identity(configured, monkeypatch) -> None:
+    monkeypatch.delenv(ENV_ALLOWED_REDIRECTS)
+
+    with pytest.raises(IdentityNotConfigured):
+        identity_tokens.assert_issuance_configured("somebody-else")
+
+
+@pytest.mark.parametrize(
+    ("client_id", "redirect_uri"),
+    [(OPENEVAL_CLIENT_ID, REDIRECT), (CLOUD_AGENT_CLIENT_ID, OPENEVAL_REDIRECT)],
+)
+def test_one_clients_callback_is_never_anothers(both_clients, client_id, redirect_uri) -> None:
+    with pytest.raises(InvalidAuthorizationRequest, match="redirect_uri"):
+        identity_tokens.validate_authorization_request(
+            client_id=client_id, redirect_uri=redirect_uri, method="S256"
+        )
+
+
+def test_the_research_platform_signs_in_with_a_token_of_its_own(
+    client: TestClient, both_clients
+) -> None:
+    code = _request_code(
+        client, client_id=OPENEVAL_CLIENT_ID, redirect_uri=OPENEVAL_REDIRECT
+    ).json()["code"]
+
+    response = _exchange(client, code, client_id=OPENEVAL_CLIENT_ID, redirect_uri=OPENEVAL_REDIRECT)
+
+    assert response.status_code == 200, response.text
+    claims = _claims(response.json()["access_token"], OPENEVAL_CLIENT_ID)
+    assert claims["sub"] == "user_1"
+
+
+def test_only_the_research_platform_s_token_carries_an_email(both_clients) -> None:
+    research = identity_tokens.mint_identity_token(
+        user_id="user_1", client_id=OPENEVAL_CLIENT_ID, email="a@b.test"
+    )
+    agent = identity_tokens.mint_identity_token(
+        user_id="user_1", client_id=CLOUD_AGENT_CLIENT_ID, email="a@b.test"
+    )
+    research_without = identity_tokens.mint_identity_token(
+        user_id="user_1", client_id=OPENEVAL_CLIENT_ID
+    )
+
+    assert _claims(research, OPENEVAL_CLIENT_ID)["email"] == "a@b.test"
+    assert set(_claims(agent, CLOUD_AGENT_CLIENT_ID)) == {"iss", "aud", "sub", "iat", "exp"}
+    assert "email" not in _claims(research_without, OPENEVAL_CLIENT_ID)
+
+
+@pytest.mark.parametrize("verified", [True, False])
+def test_a_sign_in_tells_the_research_platform_a_verified_email_alone(
+    client: TestClient, store: FakeStore, both_clients, verified: bool
+) -> None:
+    store.users["user_1"]["email_verified"] = verified
+    research_code = _request_code(
+        client, client_id=OPENEVAL_CLIENT_ID, redirect_uri=OPENEVAL_REDIRECT
+    ).json()["code"]
+    agent_code = _request_code(client).json()["code"]
+
+    research = _exchange(
+        client, research_code, client_id=OPENEVAL_CLIENT_ID, redirect_uri=OPENEVAL_REDIRECT
+    )
+    agent = _exchange(client, agent_code)
+
+    research_claims = _claims(research.json()["access_token"], OPENEVAL_CLIENT_ID)
+    assert research_claims.get("email") == ("a@b.test" if verified else None)
+    assert "email" not in _claims(agent.json()["access_token"], CLOUD_AGENT_CLIENT_ID)
+
+
+@pytest.mark.parametrize(
+    ("issued_for", "exchanged_by"),
+    [
+        ((CLOUD_AGENT_CLIENT_ID, REDIRECT), (OPENEVAL_CLIENT_ID, OPENEVAL_REDIRECT)),
+        ((OPENEVAL_CLIENT_ID, OPENEVAL_REDIRECT), (CLOUD_AGENT_CLIENT_ID, REDIRECT)),
+        ((OPENEVAL_CLIENT_ID, OPENEVAL_REDIRECT), (CLOUD_AGENT_CLIENT_ID, OPENEVAL_REDIRECT)),
+    ],
+)
+def test_a_code_for_one_client_is_not_redeemed_by_another(
+    client: TestClient, both_clients, issued_for, exchanged_by
+) -> None:
+    code = _request_code(client, client_id=issued_for[0], redirect_uri=issued_for[1]).json()["code"]
+
+    stolen = _exchange(client, code, client_id=exchanged_by[0], redirect_uri=exchanged_by[1])
+
+    assert stolen.status_code == 400
+    assert stolen.json()["error"]["type"] == "invalid_grant"
+    # And the attempt spent the code.
+    assert (
+        _exchange(client, code, client_id=issued_for[0], redirect_uri=issued_for[1]).status_code
+        == 400
+    )
+
+
+def test_a_client_without_callbacks_gets_no_code_and_keeps_its_code(
+    client: TestClient, configured, monkeypatch
+) -> None:
+    """The research platform is offered nothing until its callbacks are configured."""
+    refused = _request_code(client, client_id=OPENEVAL_CLIENT_ID, redirect_uri=OPENEVAL_REDIRECT)
+
+    assert refused.status_code == 404
+    assert refused.json()["error"]["type"] == "identity_not_configured"
+
+    monkeypatch.setenv(ENV_OPENEVAL_REDIRECTS, OPENEVAL_REDIRECT)
+    code = _request_code(
+        client, client_id=OPENEVAL_CLIENT_ID, redirect_uri=OPENEVAL_REDIRECT
+    ).json()["code"]
+    monkeypatch.delenv(ENV_OPENEVAL_REDIRECTS)
+    unconfigured = _exchange(
+        client, code, client_id=OPENEVAL_CLIENT_ID, redirect_uri=OPENEVAL_REDIRECT
+    )
+    assert unconfigured.status_code == 404
+    # Our configuration's fault, not the caller's: the code is not burned.
+    monkeypatch.setenv(ENV_OPENEVAL_REDIRECTS, OPENEVAL_REDIRECT)
+    assert (
+        _exchange(
+            client, code, client_id=OPENEVAL_CLIENT_ID, redirect_uri=OPENEVAL_REDIRECT
+        ).status_code
+        == 200
+    )

@@ -116,6 +116,23 @@ def test_the_example_node_configuration_is_valid(monkeypatch):
     assert all({"url", "id", "name", "engine", "gpu_indexes"} <= set(t) for t in targets)
 
 
+def test_an_engine_reports_the_configured_endpoint_never_its_scrape_url():
+    args = argparse.Namespace(node_id="node-a")
+    target = {"url": "http://user:pass@10.0.0.5:30000/v1/loads", "id": "chat", "endpoint": ""}
+    assert reporter.engine_identity(args, target, "chat", {})["endpoint"] is None
+    target["endpoint"] = "http://node-a:30000"
+    assert reporter.engine_identity(args, target, "chat", {})["endpoint"] == "http://node-a:30000"
+
+
+def test_engines_named_by_flag_or_environment_report_no_endpoint(monkeypatch):
+    url = "http://10.0.0.5:30000/metrics"
+    args = _parse(monkeypatch, "--sglang-url", url, OPENINFRA_URL="https://g.example.org")
+    monkeypatch.setenv("SGLANG_METRICS_URL", url)
+    for target in (*reporter.sglang_targets(args), *reporter.default_sglang_targets()):
+        assert target["url"] == url
+        assert reporter.engine_identity(args, target, "chat", {})["endpoint"] is None
+
+
 SGLANG_METRICS = """\
 sglang:num_running_reqs{{model_name="org/chat"}} 3
 sglang:num_queue_reqs{{model_name="org/chat"}} 1
@@ -410,6 +427,8 @@ def _sglang(**v: float) -> str:
         "requests": f"sglang:num_requests_total{{{_TOK}}}",
         "e2e_sum": f"sglang:e2e_request_latency_seconds_sum{{{_TOK}}}",
         "e2e_count": f"sglang:e2e_request_latency_seconds_count{{{_TOK}}}",
+        "ttft_sum": f"sglang:time_to_first_token_seconds_sum{{{_TOK}}}",
+        "ttft_count": f"sglang:time_to_first_token_seconds_count{{{_TOK}}}",
     }
     lines = [f"sglang:num_running_reqs{{{_SCHED}}} 4"]
     lines += [f"{series[k]} {value}" for k, value in v.items()]
@@ -600,6 +619,38 @@ def test_an_idle_window_is_blank_on_both_engines():
     assert busy[0]["e2e_latency_avg_s"] == pytest.approx(3.0)
 
 
+def test_a_windows_time_to_first_token_counts_the_requests_it_is_over():
+    """The gateway weighs each sample's mean by them, so a second in which three
+    requests began answering counts for three, not one."""
+    for engine in (_sglang, _vllm):
+        busy, idle, restarted = _windows(
+            [
+                engine(ttft_sum=4.0, ttft_count=10),
+                engine(ttft_sum=10.0, ttft_count=13),
+                engine(ttft_sum=10.0, ttft_count=13),
+                engine(ttft_sum=1.0, ttft_count=2),
+            ]
+        )
+        assert (busy["ttft_avg_s"], busy["ttft_n"]) == (2.0, 3)
+        # Neither a window without a first token nor one across a restart has a mean to weigh.
+        for blank in (idle, restarted):
+            assert blank["ttft_avg_s"] is None
+            assert "ttft_n" not in blank
+
+
+def test_a_flush_sends_the_first_token_count_beside_its_mean(monkeypatch):
+    metrics = _vllm_flush(monkeypatch, _ONE_FINISHED)["sglang"][0]["metrics"]
+    assert (metrics["ttft_avg_s"], metrics["ttft_n"]) == (9.0, 1)
+
+
+def test_a_flush_that_drops_a_zero_time_to_first_token_drops_its_count(monkeypatch):
+    """A window whose first tokens took no time gives no mean, and so nothing to weigh."""
+    body = _vllm_flush(monkeypatch, (_vllm_finished(3), _vllm_finished(4)))
+    metrics = body["sglang"][0]["metrics"]
+    assert metrics["ttft_avg_s"] is None
+    assert "ttft_n" not in metrics
+
+
 def test_retractions_count_the_window_on_both_engines():
     sglang = _windows(
         [
@@ -746,6 +797,7 @@ def test_a_log_read_fills_no_metric_the_counters_measured(monkeypatch):
         (100.2, 1.0, 100.5),
         (100.5, 1.0, 101.5),  # its own slot has begun: the next one
         (100.9, 1.0, 101.5),
+        (102.8, 1.0, 103.5),  # a snapshot at 100.5 that took 2.3 s: 101.5 and 102.5 have gone
         (101.0, 5.0, 102.5),
         (103.0, 5.0, 107.5),
         (100.1, 0.5, 100.25),
@@ -753,11 +805,6 @@ def test_a_log_read_fills_no_metric_the_counters_measured(monkeypatch):
 )
 def test_snapshots_are_taken_mid_interval(now, interval, slot):
     assert reporter.next_slot(now, interval) == pytest.approx(slot)
-
-
-def test_a_slow_snapshot_skips_the_slots_it_overran():
-    # A snapshot taken at 100.5 that took 2.3 s: 101.5 and 102.5 have gone.
-    assert reporter.next_slot(102.8, 1.0) == pytest.approx(103.5)
 
 
 def test_the_flush_interval_must_be_positive(monkeypatch, capsys):

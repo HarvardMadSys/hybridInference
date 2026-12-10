@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import json
 import time
 import types
 from collections import Counter
@@ -678,15 +679,23 @@ async def test_a_daily_quota_renewing_before_the_recheck_pauses_until_it_renews(
     assert store.pause_reasons[OWNER] == "quota"
 
 
-async def test_a_spent_monthly_quota_pauses_the_owners_batches_and_checks_again_hourly(
-    worker, dispatch, auth
+@pytest.mark.parametrize(
+    "scope",
+    [
+        # Not until next month: an admin who raises the quota sees the batches resume.
+        pytest.param("account", id="monthly-quota"),
+        # Paused as the kind the console already explains.
+        pytest.param("organization", id="organization-limit"),
+    ],
+)
+async def test_a_spent_monthly_limit_pauses_the_owners_batches_and_checks_again_hourly(
+    worker, dispatch, auth, scope
 ):
-    """Not until next month: an admin who raises the quota sees the batches resume."""
     auth.outcome = StoredKeyQuotaExceeded(
         quota_usd=30.0,
         spent_usd=30.0,
         reset_at=datetime.now(UTC) + timedelta(days=20),
-        scope="account",
+        scope=scope,
         window="month",
     )
     store = FakeStore()
@@ -702,33 +711,6 @@ async def test_a_spent_monthly_quota_pauses_the_owners_batches_and_checks_again_
     # The whole account's batches, not one key's.
     assert store.pause_key_hashes[OWNER] is None
     assert before + timedelta(seconds=SLOW.budget_recheck_seconds) <= store.paused[OWNER]
-    assert store.paused[OWNER] <= datetime.now(UTC) + timedelta(seconds=SLOW.budget_recheck_seconds)
-    assert store.count("queued") == 2
-    assert dispatch.calls == []
-
-
-async def test_a_spent_organization_limit_pauses_the_owners_batches_like_its_monthly_quota(
-    worker, dispatch, auth
-):
-    """Every batch of the owner waits, and is checked again within the hour."""
-    auth.outcome = StoredKeyQuotaExceeded(
-        quota_usd=1000.0,
-        spent_usd=1000.0,
-        reset_at=datetime.now(UTC) + timedelta(days=20),
-        scope="organization",
-        window="month",
-    )
-    store = FakeStore()
-    store.add(2)
-    scheduler = worker(store)
-
-    scheduler.start()
-    await until(lambda: OWNER in store.paused)
-    await settle()
-
-    # The kind the console already explains, for the whole account, not one key.
-    assert store.pause_reasons[OWNER] == "monthly_quota"
-    assert store.pause_key_hashes[OWNER] is None
     assert store.paused[OWNER] <= datetime.now(UTC) + timedelta(seconds=SLOW.budget_recheck_seconds)
     assert store.count("queued") == 2
     assert dispatch.calls == []
@@ -1214,12 +1196,12 @@ async def test_retryable_failures_cool_the_model_down(worker, dispatch, threshol
     assert all(c["model_id"] != "flaky" for c in store.claims[claims:])
 
 
-def _route_table(model: str, base_url: str) -> Any:
+def _route_table(model: str, base_url: str, **config: Any) -> Any:
     from routing.routers import FixedRouter
     from serving.adapters.base import ModelConfig
 
     adapter = types.SimpleNamespace(
-        config=ModelConfig(id=model, name=model, provider="p", base_url=base_url)
+        config=ModelConfig(id=model, name=model, provider="p", base_url=base_url, **config)
     )
     router = FixedRouter()
     router.register_route(model, [(adapter, 1.0)])
@@ -1254,6 +1236,139 @@ async def test_an_item_whose_model_has_a_batch_route_runs(worker, dispatch):
     await until(lambda: store.count("completed") == 1)
 
     assert len(dispatch.calls) == 1
+
+
+# -- lab routes switched off: paused, not unavailable ----------------------------------
+
+
+def _lab_route_table(model: str, *, on: bool, choice: bool | None = None) -> Any:
+    """A router whose only route for *model* is a lab route on machine ``lab-a``."""
+    from routing.routers import FixedRouter
+    from serving.adapters.base import ModelConfig
+    from serving.config.batch_routes import BatchRouteResolver
+    from serving.config.lab_machines import LabMachineResolver
+
+    adapter = types.SimpleNamespace(
+        config=ModelConfig(
+            id=model,
+            name=model,
+            provider="p",
+            base_url="http://localhost:19301",
+            endpoint_id=f"{model}:local-19301",
+            route_metadata={"lab_machine": "lab-a"},
+        )
+    )
+    router = FixedRouter()
+    router.register_route(model, [(adapter, 1.0)])
+    resolver = BatchRouteResolver(store=None, lab_machines=LabMachineResolver(store=None))
+    if choice is not None:
+        resolver.set_choice(model, f"{model}:local-19301", choice)
+    router.batch_route_resolver = resolver
+    _switch(router, on=on)
+    return router
+
+
+def _switch(router: Any, *, on: bool) -> None:
+    from serving.config.lab_machines import LabMachine, LabMachinesDocument
+
+    router.batch_route_resolver.lab_machines.set_document(
+        LabMachinesDocument(enabled=on, machines={"lab-a": LabMachine(enabled=True)})
+    )
+
+
+async def test_a_model_whose_lab_routes_are_off_is_not_claimed_until_one_is_on(worker, dispatch):
+    """Claiming items only to hand each back would cost a claim and an attempt row apiece."""
+    store = FakeStore()
+    store.add(2)
+    router = _lab_route_table("m1", on=False)
+    timings = dataclasses.replace(SLOW, poll_seconds=0.005)
+    scheduler = worker(store, caps={"m1": 4}, router=router, timings=timings)
+
+    scheduler.start()
+    await until(lambda: store.calls["active_models"] >= 3)
+
+    assert store.claims == []
+    assert dispatch.calls == []
+    assert store.count("queued") == 2
+    assert scheduler.status_snapshot()["model_holds"] == []
+
+    _switch(router, on=True)
+    await until(lambda: store.count("completed") == 2)
+    assert len(dispatch.calls) == 2
+
+
+async def test_an_item_whose_lab_routes_go_off_after_its_claim_waits_unspent(worker, dispatch):
+    """Released with a delay, its attempt given back; no hold, no failure streak, no failure."""
+    router = _lab_route_table("m1", on=True)
+
+    class SwitchingStore(FakeStore):
+        async def claim_items(self, **kwargs):
+            claimed = await super().claim_items(**kwargs)
+            # An administrator switches the machine off as the claim lands.
+            _switch(router, on=False)
+            return claimed
+
+    store = SwitchingStore()
+    store.add(1)
+    scheduler = worker(store, caps={"m1": 1}, router=router)
+
+    before = datetime.now(UTC)
+    scheduler.start()
+    await until(lambda: store.calls["release_item"] == 1)
+
+    item = store.items[1]
+    assert (item["status"], item["attempts"], item["error"]) == ("queued", 0, None)
+    assert item["next_attempt_at"] >= before + timedelta(seconds=299)
+    assert dispatch.calls == []
+    assert store.calls["mark_dispatched"] == 0
+    assert store.calls["complete_item"] == 0
+    snapshot = scheduler.status_snapshot()
+    assert snapshot["model_holds"] == []
+    assert snapshot["failure_streaks"] == {}
+
+
+async def test_an_attempt_paused_during_dispatch_is_released_without_holding_the_model(
+    worker, dispatch
+):
+    from serving.config.batch_routes import BATCH_ROUTE_PAUSED
+
+    dispatch.results["m1"] = DispatchResult(
+        status_code=503,
+        error={"code": BATCH_ROUTE_PAUSED, "message": "paused", "status": 503},
+        retryable=True,
+        requeue_after=300.0,
+        paused=True,
+    )
+    store = FakeStore()
+    store.add(1)
+    scheduler = worker(store, caps={"m1": 1}, router=_route_table("m1", "http://localhost:8000"))
+
+    before = datetime.now(UTC)
+    scheduler.start()
+    await until(lambda: store.calls["release_item"] == 1)
+
+    item = store.items[1]
+    assert (item["status"], item["attempts"], item["error"]) == ("queued", 0, None)
+    assert item["next_attempt_at"] >= before + timedelta(seconds=299)
+    assert store.calls["retry_item"] == 0
+    snapshot = scheduler.status_snapshot()
+    assert snapshot["model_holds"] == []
+    assert snapshot["failure_streaks"] == {}
+    assert "m1" not in scheduler._queued_probing
+
+
+async def test_a_lab_route_forbidden_by_its_choice_leaves_the_item_unavailable(worker, dispatch):
+    """Switching a machine on would not help, so the item fails as it always has."""
+    store = FakeStore()
+    store.add(1)
+    router = _lab_route_table("m1", on=False, choice=False)
+    scheduler = worker(store, caps={"m1": 1}, router=router)
+
+    scheduler.start()
+    await until(lambda: store.count("failed") == 1)
+
+    assert dispatch.calls == []
+    assert store.items[1]["error"]["code"] == "batch_route_unavailable"
 
 
 async def test_an_item_past_its_last_attempt_fails_with_its_last_error(worker, dispatch):
@@ -2015,6 +2130,218 @@ async def test_a_failed_dispatch_gives_the_reservation_back(worker, dispatch, au
 
     assert ledger._reserved_users == {}
     assert scheduler._role_slots._slots[OWNER].in_use == 0
+
+
+#: About 100k prompt tokens and 20k of output: $3.00 at $15/$75 per million.
+_PRICEY_ITEM = {
+    "model": "m1",
+    "max_tokens": 20_000,
+    "messages": [{"role": "user", "content": "x" * 400_000}],
+}
+
+
+def _priced_route_table(prompt: str, completion: str) -> Any:
+    """``m1`` on a route batch work may use, at these prices (USD per million tokens)."""
+    return _route_table(
+        "m1",
+        "http://localhost:8000",
+        pricing={"prompt": prompt, "completion": completion},
+        context_length=200_000,
+        max_output_length=32_000,
+    )
+
+
+async def test_an_item_reserves_what_it_may_cost_not_the_minimum(worker, dispatch, auth):
+    """Its prompt and the output it allows, at its model's prices, as a request's are."""
+    ledger = SpendLedger(object())
+    auth.outcome = _owner_ctx(**{SPEND_CHECK_KEY: _spend_check(ledger, quota_usd=100.0)})
+    store = FakeStore()
+    store.add(1, request=_PRICEY_ITEM)
+    gate = dispatch.hold("m1")
+    scheduler = worker(store, router=_priced_route_table("15", "75"))
+
+    scheduler.start()
+    await until(lambda: dispatch.running["m1"] == 1)
+    prompt_tokens = len(json.dumps(dispatch.calls[0]["body"]).encode()) // 4
+    assert float(ledger._reserved_users[OWNER][0]) == pytest.approx(
+        (prompt_tokens * 15 + 20_000 * 75) / 1_000_000
+    )
+
+    gate.set()
+    await until(lambda: store.count("completed") == 1)
+    assert ledger._reserved_users == {}
+
+
+async def test_an_items_text_beyond_ascii_counts_as_its_escaped_bytes(worker, dispatch, auth):
+    """CJK text and emoji are estimated from their escaped encoding, not their UTF-8 bytes.
+
+    They can make a token or more a character. Escaped, a character is six
+    bytes (an emoji twelve), and a token for every four of them does not
+    fall short of that; as UTF-8, three or four bytes, it would, and items
+    estimated short run together past a limit. Here the UTF-8 estimate is
+    less than half the escaped one.
+    """
+    ledger = SpendLedger(object())
+    auth.outcome = _owner_ctx(**{SPEND_CHECK_KEY: _spend_check(ledger, quota_usd=100.0)})
+    item = {
+        "model": "m1",
+        "max_tokens": 1_000,
+        "messages": [{"role": "user", "content": "量子计算😀" * 20_000}],
+    }
+    store = FakeStore()
+    store.add(1, request=item)
+    gate = dispatch.hold("m1")
+    scheduler = worker(store, router=_priced_route_table("15", "75"))
+
+    scheduler.start()
+    await until(lambda: dispatch.running["m1"] == 1)
+    body = dispatch.calls[0]["body"]
+    escaped_tokens = len(json.dumps(body).encode()) // 4
+    utf8_tokens = len(json.dumps(body, ensure_ascii=False).encode()) // 4
+    assert escaped_tokens > 2 * utf8_tokens
+    assert float(ledger._reserved_users[OWNER][0]) == pytest.approx(
+        (escaped_tokens * 15 + 1_000 * 75) / 1_000_000
+    )
+
+    gate.set()
+    await until(lambda: store.count("completed") == 1)
+    assert ledger._reserved_users == {}
+
+
+#: A short prompt and 20k of output: $1.50 at $75 per million output tokens.
+_ESSAY = [{"role": "user", "content": "write a very long essay"}]
+
+#: Items that may cost dollars on a $15/$75 route: for their prompt, or for
+#: the output the field their target's API forwards allows, beside another
+#: output-limit field set to 1 that the API ignores. Each: its target and body.
+_IGNORED_FIELD_ITEMS = (
+    pytest.param("chat", _PRICEY_ITEM, id="chat-long-prompt"),
+    pytest.param(
+        "chat",
+        {"model": "m1", "max_completion_tokens": 1, "max_tokens": 20_000, "messages": _ESSAY},
+        id="chat-max_completion_tokens",
+    ),
+    pytest.param(
+        "chat",
+        {"model": "m1", "max_completion_tokens": 1, "messages": _ESSAY},
+        id="chat-max_completion_tokens-alone",
+    ),
+    pytest.param(
+        "responses",
+        {
+            "model": "m1",
+            "input": "write a very long essay",
+            "max_tokens": 1,
+            "max_output_tokens": 20_000,
+        },
+        id="responses-max_tokens",
+    ),
+    pytest.param(
+        "messages",
+        {"model": "m1", "max_tokens": 20_000, "max_completion_tokens": 1, "messages": _ESSAY},
+        id="messages-max_completion_tokens",
+    ),
+)
+
+
+@pytest.mark.parametrize(("target", "item"), _IGNORED_FIELD_ITEMS)
+async def test_near_the_limit_one_item_holds_what_is_left_and_the_rest_wait_unpaused(
+    worker, dispatch, auth, target, item
+):
+    """$0.04 left, and items that may cost $3.00 each: one runs on what is left.
+
+    Reserved at the flat $0.01, every one of them ran together on the $0.04;
+    so they did when an item set an output-limit field its API ignores to 1,
+    which the estimate read first. The quota is not spent, so the others
+    wait a moment rather than pausing the owner's batches until it renews.
+    """
+    ledger = SpendLedger(object())
+    check = dataclasses.replace(_spend_check(ledger, quota_usd=1.0), account_spent_usd=0.96)
+    auth.outcome = _owner_ctx(**{SPEND_CHECK_KEY: check})
+    store = FakeStore()
+    store.add(3, request=item, target=target)
+    gate = dispatch.hold("m1")
+    scheduler = worker(store, caps={"m1": 3}, router=_priced_route_table("15", "75"))
+
+    scheduler.start()
+    await until(lambda: dispatch.running["m1"] == 1 and store.calls["release_item"] == 2)
+    await settle()
+
+    assert dispatch.running["m1"] == 1
+    assert float(ledger._reserved_users[OWNER][0]) == pytest.approx(0.04)
+    assert store.count("queued") == 2
+    assert OWNER not in store.paused
+    gate.set()
+    await until(lambda: store.count("completed") == 1)
+    assert ledger._reserved_users == {}
+    assert OWNER not in store.paused
+
+
+#: Each: an item's target, its body, the output it may write, and the limit it forwards.
+_OUTPUT_LIMITS = (
+    pytest.param(
+        "chat",
+        {"model": "m1", "max_completion_tokens": 1, "max_tokens": 20_000, "messages": []},
+        20_000,
+        id="chat-max_tokens",
+    ),
+    pytest.param(
+        "chat",
+        {"model": "m1", "max_completion_tokens": 1, "messages": []},
+        32_000,
+        id="chat-max_completion_tokens-alone",
+    ),
+    pytest.param(
+        "messages",
+        {"model": "m1", "max_tokens": 20_000, "max_completion_tokens": 1, "messages": []},
+        20_000,
+        id="messages-max_tokens",
+    ),
+    pytest.param(
+        "responses",
+        {"model": "m1", "input": "hi", "max_tokens": 1, "max_output_tokens": 20_000},
+        20_000,
+        id="responses-max_output_tokens",
+    ),
+    pytest.param(
+        "responses",
+        {"model": "m1", "input": "hi", "max_tokens": 1},
+        32_000,
+        id="responses-max_tokens-alone",
+    ),
+)
+
+
+@pytest.mark.parametrize(("target", "item", "output_tokens"), _OUTPUT_LIMITS)
+async def test_an_item_reserves_the_output_its_targets_api_lets_it_write(
+    worker, dispatch, auth, target, item, output_tokens
+):
+    """The field its target's API forwards and no other; without it, the model's output limit.
+
+    The batch API accepts a Chat item with ``max_completion_tokens`` beside
+    ``max_tokens`` (the chat request ignores it), and its attempt runs with
+    ``max_tokens``. Read first, a ``max_completion_tokens`` of 1 reserved the
+    item at the flat minimum.
+    """
+    ledger = SpendLedger(object())
+    auth.outcome = _owner_ctx(**{SPEND_CHECK_KEY: _spend_check(ledger, quota_usd=100.0)})
+    store = FakeStore()
+    store.add(1, request=item, target=target)
+    gate = dispatch.hold("m1")
+    scheduler = worker(store, router=_priced_route_table("15", "75"))
+
+    scheduler.start()
+    await until(lambda: dispatch.running["m1"] == 1)
+    [call] = dispatch.calls
+    assert call["target"] == target
+    prompt_tokens = len(json.dumps(call["body"]).encode()) // 4
+    assert float(ledger._reserved_users[OWNER][0]) == pytest.approx(
+        (prompt_tokens * 15 + output_tokens * 75) / 1_000_000
+    )
+
+    gate.set()
+    await until(lambda: store.count("completed") == 1)
+    assert ledger._reserved_users == {}
 
 
 # -- the batch's result budget ----------------------------------------------------

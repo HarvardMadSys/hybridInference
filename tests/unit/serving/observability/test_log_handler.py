@@ -6,6 +6,8 @@ import math
 import threading
 import time
 
+import pytest
+
 from serving.observability.log_handler import AlertingLogHandler
 
 
@@ -144,18 +146,20 @@ def _drain_a_record_logged_from_a_thread(*, debug: bool) -> tuple[float, list[st
     return outcome[0]
 
 
-async def test_a_record_from_a_worker_thread_wakes_an_idle_drain():
-    """The drain gets the record at once, not whenever the loop next wakes for something else."""
-    waited, raised, message = _drain_a_record_logged_from_a_thread(debug=False)
-    assert raised == []
-    assert message == "Email sent"
-    # Nothing else is scheduled on that loop: an unwoken drain sleeps out the wait.
-    assert waited < 1.0
-
-
-async def test_logging_from_a_thread_never_raises_under_asyncio_debug():
-    """Debug mode refuses ``call_soon`` from another thread; the logging call must not see it."""
-    waited, raised, message = _drain_a_record_logged_from_a_thread(debug=True)
+@pytest.mark.parametrize(
+    "debug",
+    [
+        # The drain gets the record at once, not whenever the loop next wakes for
+        # something else: nothing else is scheduled on that loop, so an unwoken
+        # drain sleeps out the wait.
+        pytest.param(False, id="wakes-an-idle-drain"),
+        # Debug mode refuses ``call_soon`` from another thread; the logging call
+        # must not see it.
+        pytest.param(True, id="never-raises-under-asyncio-debug"),
+    ],
+)
+async def test_a_record_logged_from_a_worker_thread_reaches_an_idle_drain(debug: bool):
+    waited, raised, message = _drain_a_record_logged_from_a_thread(debug=debug)
     assert raised == []
     assert message == "Email sent"
     assert waited < 1.0

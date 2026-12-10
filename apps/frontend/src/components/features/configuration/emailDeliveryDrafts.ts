@@ -247,9 +247,6 @@ export type EmailTestResult =
 export function emailTestFailureMessage(error: unknown): string {
   const generic = 'The test email could not be sent. Try again in a moment.';
   if (!(error instanceof APIError)) return generic;
-  if (error.statusCode === 404) {
-    return 'This backend cannot send test emails. Upgrade it and try again.';
-  }
   if (error.statusCode === 429) return 'Wait a few seconds, then send another test.';
   // A response without a sentence of the backend's, such as an edge proxy's
   // error page, reads "HTTP 502: Bad Gateway".

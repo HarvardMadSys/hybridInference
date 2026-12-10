@@ -94,7 +94,8 @@ is their agreed contract, with the opt-in wiring and deferred work. The rules:
   and `RouteWiseRouter` are peer implementations that both select across local
   and cloud candidates. `NimbusRouter` ([nimbus.py](apps/backend/routing/nimbus.py))
   sits beside them: an admission process next to the engine takes or declines
-  each request, and the model's cloud routes take what it declines. A future
+  each request. A model-specific RouteWise router selects the cloud endpoint
+  for chat completions that Nimbus offloads. A future
   Greedy router belongs there too.
   Each owns its routing, retry and feedback flow: do not force one shared
   execution loop on every strategy, and RouteWise needs no separate
@@ -127,8 +128,8 @@ is their agreed contract, with the opt-in wiring and deferred work. The rules:
   reservations, re-solving, hedging, learning and lifecycle, with
   `llm_routewise.core` for algorithm primitives. Do not force it through the
   composition router, a Fixed domain split or a cloud-only pool.
-  `RouteWiseCloudBackend` is an optional scoped compatibility wrapper, not
-  RouteWise's architectural home, and need not be removed.
+  Nimbus owns a `RouteWiseCloudBackend` and manages its inner router's lifecycle.
+  Admin uses that inner router for cloud settings, resource limits and probes.
 - Local/cloud ownership is independent of the `provider_type` values
   `on_demand`, `quota` and `concurrency`; an explicitly configured local GPU
   deployment can be a concurrency candidate. Do not recreate capacity pools per
@@ -161,7 +162,7 @@ picking example models or a provider.
 | Configuration | Owner |
 |---|---|
 | Model catalog, optional routing policy, alert rules, site identity and branding, single sign-on providers | `app_config`: `MODEL_CATALOG`, `ROUTING_POLICY`, `ALERT_RULES`, `SITE_CONFIGURATION`, `SITE_BRANDING`, `SSO_PROVIDERS`, as validated JSON |
-| Provider keys, live routes, weights and model overrides | Admin Providers/Routing and the operational store |
+| Provider keys, live routes, weights and model overrides | Admin → Routing and the operational store |
 | Database connection and infrastructure wiring | `.env` and Docker Compose; persistent lifecycle choices in `.ops.env` |
 
 Documents refer to credentials as `${NAME}`, stored as separate secret
@@ -169,8 +170,8 @@ settings. A setting resolves from its database row, then the environment seed,
 then the registered default. Catalog, routing-policy and alert-rule changes
 need a restart; Admin route edits synchronize across processes, and each
 process reports whether it applied them. Preserve request ownership and
-feedback across those updates. Nothing reads or imports the old YAML files;
-keep the `route_catalog` rows through the rollback window. See
+feedback across those updates. Nothing reads or imports the old YAML files.
+See
 [the accepted design](docs/agents/specs/2026-11-08-database-only-configuration.md)
 and [configuration.md](docs/developer/configuration.md).
 
@@ -228,7 +229,13 @@ gateway's side of its contracts (backend paths relative to
   account. `API_KEY_AUTHORIZATION_RESERVED_MODELS` reserves models for the
   requests of one application: a key it created, sent with its secret from
   `API_KEY_AUTHORIZATION_APPLICATION_SECRETS` (`reserved_models.py`, a reason
-  of the shared access check in `model_access.py`). See
+  of the shared access check in `model_access.py`). An application listed in
+  `API_KEY_AUTHORIZATION_ACCOUNT_APPLICATIONS` may also have accounts made for
+  its own users (`servers/routers/application_accounts.py`,
+  `/v1/auth/application-accounts`, rules in `utils/application_accounts.py`):
+  with its secret and a random handle per user it gets a key on the account
+  that handle is bound to (`application_accounts`), made the first time and
+  never matched by email. See
   [docs/developer/api-key-authorization.md](docs/developer/api-key-authorization.md).
 - Inference grants: `grants.py`, `grant_auth.py`,
   `servers/routers/agent_grants.py` (`/internal/agent-grants*`), the
@@ -245,6 +252,33 @@ migrates them. `agent_grants` belongs to the grant contract: the migrations
 create it, and `storage/postgres_operational.py` reads and writes it.
 [test_no_agent_tables.py](tests/unit/serving/storage/test_no_agent_tables.py) lists
 every agent table the gateway still creates, and why.
+
+### 6.7 The research platform (openEval)
+
+The research platform lives in
+[openEval](https://github.com/HarvardMadSys/openEval), a separate service with
+its own database. **Do its work there: pages, applications, the data use
+agreement and its deployment.** This repository keeps only the gateway's side
+of the contract (backend paths relative to `apps/backend/serving/`):
+
+- Research API: `servers/routers/research.py` (`/internal/research/*`), behind
+  the credential in `servers/routers/research_auth.py`
+  (`RESEARCH_PLATFORM_CREDENTIALS`). It answers with the allowlist models of
+  `servers/routers/research_schemas.py`: openEval sees a field only once a
+  research model declares it, so never return Admin's models there.
+- Experiment operations: `servers/routers/experiment_control.py`, shared by
+  Admin and the research API. Change a rule there, not in one router.
+- The research policy: `experiments/research_policy.py`. Research experiments
+  are the `oe-` ids; every save of one, from either side, keeps the policy,
+  and Admin creates no `oe-` id.
+- Sign-in: the identity client `openeval` in `utils/identity_tokens.py`
+  (`IDENTITY_CLIENTS`, `IDENTITY_OPENEVAL_REDIRECTS`), with its own callbacks
+  and token audience.
+
+openEval proposes and administrators start: the research credential never
+starts or widens an experiment. See
+[docs/developer/research-platform.md](docs/developer/research-platform.md) and
+the [design record](docs/agents/specs/2026-12-07-research-platform-contract-design.md).
 
 ## 7. Common tasks
 

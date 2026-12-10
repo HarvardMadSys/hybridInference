@@ -17,8 +17,8 @@ const API_BASE = config.apiBase;
 
 export interface AdminUser {
   currency?: 'USD' | 'CNY';
-  /** The organization the account is a member of, and its role there; absent from an older gateway. */
-  organization?: OrganizationRef | null;
+  /** The organization the account is a member of, and its role there. */
+  organization: OrganizationRef | null;
   id: string;
   /** `null` for an account that signs in with a login name instead. */
   email: string | null;
@@ -28,8 +28,8 @@ export interface AdminUser {
   role: string;
   status: string;
   email_verified: boolean;
-  /** A key-only account an administrator created; absent from an older gateway. */
-  is_service_account?: boolean;
+  /** A key-only account an administrator created. */
+  is_service_account: boolean;
   approval_note: string | null;
   reviewed_at: string | null;
   reviewed_by: string | null;
@@ -50,13 +50,13 @@ export interface AdminUser {
   usage_alltime_tokens: number | null;
   /**
    * All-time input, output and prompt-cache read token sums: null when the
-   * list was asked for without its usage totals, absent from an older gateway.
+   * list was asked for without its usage totals.
    */
-  usage_alltime_prompt_tokens?: number | null;
-  usage_alltime_completion_tokens?: number | null;
-  usage_alltime_cache_read_tokens?: number | null;
-  /** The user tags that apply to the account; absent from an older gateway. */
-  tags?: string[];
+  usage_alltime_prompt_tokens: number | null;
+  usage_alltime_completion_tokens: number | null;
+  usage_alltime_cache_read_tokens: number | null;
+  /** The user tags that apply to the account. */
+  tags: string[];
 }
 
 type UserSortBy =
@@ -89,10 +89,9 @@ interface ListUsersResponse {
   total: number;
   users: AdminUser[];
   status_counts: StatusCounts;
-  /** Absent from a gateway that predates the tier filter. */
-  role_counts?: UserRoleCounts;
-  /** Service accounts, unfiltered; absent from an older gateway. */
-  service_account_count?: number;
+  role_counts: UserRoleCounts;
+  /** Service accounts, unfiltered. */
+  service_account_count: number;
 }
 
 interface ApproveRejectResponse {
@@ -267,22 +266,47 @@ export async function rotateServiceAccountKey(
   return jsonOrThrow<RotateServiceAccountKeyResponse>(resp);
 }
 
-export async function approveUser(userId: string, note?: string): Promise<ApproveRejectResponse> {
+/**
+ * `password` confirms approving an account that comes back with a role above
+ * free (its own, or the admin role an address in ADMIN_EMAILS is given), as
+ * giving that role is confirmed; so are reactivating one through `updateUser`
+ * and resuming one (`resumeUser`), and every action that takes an
+ * administrator away (`rejectUser`, `deleteUser`, `hardDeleteUser`, and
+ * suspending or demoting through `updateUser`). It is the signed-in
+ * administrator's password, or `''` when a code or a fresh single sign-on
+ * confirms instead. Sent only when given; the gateway asks for it
+ * (`ADMIN_CONFIRMATION_REQUIRED`, which `readJson` keeps as the error's code)
+ * when the action needs it.
+ */
+export async function approveUser(
+  userId: string,
+  note?: string,
+  password?: string,
+): Promise<ApproveRejectResponse> {
   const resp = await fetchWithAuth(API_BASE, `/admin/users/${encodeURIComponent(userId)}/approve`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(note ? { note } : {}),
+    body: JSON.stringify({
+      ...(note ? { note } : {}),
+      ...(password !== undefined ? { password } : {}),
+    }),
   });
-  return jsonOrThrow<ApproveRejectResponse>(resp);
+  // The gateway's own sentence: the shared mapping reads any 409 (not pending
+  // any more, an administrator without an authenticator) as a signup conflict.
+  return readJson<ApproveRejectResponse>(resp);
 }
 
 /** What a batch approval did with each requested user, in request order. */
 export interface BatchApproveUsersResponse {
   approved: { user_id: string; email: string | null; phone?: string | null }[];
-  /** Requested users left unchanged: no such account, or no longer pending. */
+  /**
+   * Requested users left unchanged: no such account, no longer pending, or one
+   * that approving would give a role above free (`needs_confirmation`), which
+   * is approved on its own (`approveUser`, confirmed).
+   */
   skipped: {
     user_id: string;
-    reason: 'not_found' | 'not_pending';
+    reason: 'not_found' | 'not_pending' | 'needs_confirmation';
     /** The account's status now; null when there is no such account. */
     status: string | null;
   }[];
@@ -305,13 +329,19 @@ export async function batchApproveUsers(
   return jsonOrThrow<BatchApproveUsersResponse>(resp);
 }
 
-export async function rejectUser(userId: string, reason: string): Promise<ApproveRejectResponse> {
+/** `password` confirms rejecting an administrator, as in `approveUser`. */
+export async function rejectUser(
+  userId: string,
+  reason: string,
+  password?: string,
+): Promise<ApproveRejectResponse> {
   const resp = await fetchWithAuth(API_BASE, `/admin/users/${encodeURIComponent(userId)}/reject`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ reason }),
+    body: JSON.stringify({ reason, ...(password !== undefined ? { password } : {}) }),
   });
-  return jsonOrThrow<ApproveRejectResponse>(resp);
+  // The gateway's own sentence, as in `approveUser`.
+  return readJson<ApproveRejectResponse>(resp);
 }
 
 // ========================================
@@ -349,7 +379,7 @@ export async function listAdminOrganizations(): Promise<AdminOrganization[]> {
 export interface UserDetail {
   currency?: 'USD' | 'CNY';
   /** The organization the account is a member of, and its role there. */
-  organization?: OrganizationRef | null;
+  organization: OrganizationRef | null;
   id: string;
   email: string | null;
   login_name?: string | null;
@@ -360,8 +390,8 @@ export interface UserDetail {
   email_verified: boolean;
   created_at: string;
   last_login_at: string | null;
-  /** The account has an authenticator app. Absent from a gateway older than the feature. */
-  two_factor_enabled?: boolean;
+  /** The account has an authenticator app. */
+  two_factor_enabled: boolean;
   has_key: boolean;
   key_prefix: string | null;
   quota_daily?: number | null;
@@ -383,12 +413,35 @@ export interface UserDetail {
   avg_turns: number | null;
   avg_user_turns: number | null;
   ask_question_fraction: number | null;
-  /** The identities that can sign in to the account; absent from an older gateway. */
-  sso_identities?: UserSsoIdentity[];
-  /** The account's user-tag memberships, dismissed ones included; absent from an older gateway. */
-  tag_memberships?: UserTagMembership[];
+  /** The identities that can sign in to the account. */
+  sso_identities: UserSsoIdentity[];
+  /** The account's user-tag memberships, dismissed ones included. */
+  tag_memberships: UserTagMembership[];
   /** The limits the account's applied tags hold it to, combined (strictest wins). */
-  tag_limits?: UserTagLimits;
+  tag_limits: UserTagLimits;
+}
+
+/**
+ * Remove another account's mobile number, which signs it in with a code alone:
+ * one the owner lost, or one bound from a session that was not theirs. The
+ * account's sessions stay. Confirmed like any guarded change: by a recent
+ * code, or by `password` when the administrator's own account has no
+ * authenticator. 409 for the administrator's own account.
+ */
+export async function removeUserPhone(
+  userId: string,
+  password?: string,
+): Promise<{ user_id: string; message: string }> {
+  const resp = await fetchWithAuth(
+    API_BASE,
+    `/admin/users/${encodeURIComponent(userId)}/phone/remove`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(password ? { password } : {}),
+    },
+  );
+  return readJson(resp);
 }
 
 /**
@@ -467,14 +520,13 @@ export interface UserUsageTotals {
   requests: number;
   tokens: number;
   /**
-   * All-time input, output and prompt-cache read token sums; absent from an
-   * older gateway, and null while the gateway is storing too many days again
-   * to read them. `cache_read_tokens` is the part of `prompt_tokens` read from
-   * a cache.
+   * All-time input, output and prompt-cache read token sums; null while the
+   * gateway is storing too many days again to read them. `cache_read_tokens`
+   * is the part of `prompt_tokens` read from a cache.
    */
-  prompt_tokens?: number | null;
-  completion_tokens?: number | null;
-  cache_read_tokens?: number | null;
+  prompt_tokens: number | null;
+  completion_tokens: number | null;
+  cache_read_tokens: number | null;
 }
 
 export async function getBulkUsageTotals(userIds: string[], signal?: AbortSignal) {
@@ -651,7 +703,12 @@ export interface UpdateUserData {
   max_concurrent_requests?: number | null;
   admin_note?: string | null;
   suspension_message?: string | null;
-  /** The signed-in administrator's password: needed to raise `role`. */
+  /**
+   * The signed-in administrator's password: needed to raise `role`, to lower
+   * the role of or suspend an administrator, and to reactivate an account that
+   * comes back with a role above free (as in `approveUser`), where `''` says a
+   * code or a fresh single sign-on confirms instead.
+   */
   password?: string;
 }
 
@@ -670,22 +727,37 @@ export async function updateUser(
   return readJson<{ user_id: string; updated_fields: string[]; message: string }>(resp);
 }
 
-export async function deleteUser(userId: string, reason: string): Promise<ApproveRejectResponse> {
+/** `password` confirms deleting an administrator, as in `approveUser`. */
+export async function deleteUser(
+  userId: string,
+  reason: string,
+  password?: string,
+): Promise<ApproveRejectResponse> {
   const resp = await fetchWithAuth(API_BASE, `/admin/users/${encodeURIComponent(userId)}/delete`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ reason }),
+    body: JSON.stringify({ reason, ...(password !== undefined ? { password } : {}) }),
   });
-  return jsonOrThrow<ApproveRejectResponse>(resp);
+  // The gateway's own sentence, as in `approveUser`.
+  return readJson<ApproveRejectResponse>(resp);
 }
 
-export async function resumeUser(userId: string, reason?: string): Promise<ApproveRejectResponse> {
+/** `password` confirms resuming an account with a role above free, as in `approveUser`. */
+export async function resumeUser(
+  userId: string,
+  reason?: string,
+  password?: string,
+): Promise<ApproveRejectResponse> {
   const resp = await fetchWithAuth(API_BASE, `/admin/users/${encodeURIComponent(userId)}/resume`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ reason: reason ?? null }),
+    body: JSON.stringify({
+      reason: reason ?? null,
+      ...(password !== undefined ? { password } : {}),
+    }),
   });
-  return jsonOrThrow<ApproveRejectResponse>(resp);
+  // The gateway's own sentence, as in `approveUser`.
+  return readJson<ApproveRejectResponse>(resp);
 }
 
 interface HardDeleteUserResponse {
@@ -695,9 +767,11 @@ interface HardDeleteUserResponse {
   message: string;
 }
 
+/** `password` confirms permanently deleting an administrator, as in `approveUser`. */
 export async function hardDeleteUser(
   userId: string,
   reason?: string,
+  password?: string,
 ): Promise<HardDeleteUserResponse> {
   const resp = await fetchWithAuth(
     API_BASE,
@@ -705,10 +779,15 @@ export async function hardDeleteUser(
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ confirm: true, reason: reason ?? null }),
+      body: JSON.stringify({
+        confirm: true,
+        reason: reason ?? null,
+        ...(password !== undefined ? { password } : {}),
+      }),
     },
   );
-  return jsonOrThrow<HardDeleteUserResponse>(resp);
+  // The gateway's own sentence, as in `approveUser`.
+  return readJson<HardDeleteUserResponse>(resp);
 }
 
 // ========================================
@@ -718,7 +797,9 @@ export async function hardDeleteUser(
 /**
  * Who made a change. `admin` and `user` are signed-in accounts with a stable
  * `actor_id`; `admin_token` is the shared admin token, which names no account;
- * `anonymous` is a registration, `bootstrap` the first-run setup.
+ * `anonymous` is a registration, `bootstrap` the first-run setup; `service` is
+ * another service with a credential of its own, such as the research platform,
+ * whose credential the entry's details name.
  */
 export type AuditActorType =
   | 'admin'
@@ -726,7 +807,8 @@ export type AuditActorType =
   | 'admin_token'
   | 'anonymous'
   | 'bootstrap'
-  | 'system';
+  | 'system'
+  | 'service';
 
 /** What a change was made to. The list is open: a newer gateway may add kinds. */
 export type AuditTargetType =
@@ -756,14 +838,14 @@ export interface AuditLogEntry {
   target_user_id: string | null;
   details: Record<string, unknown> | null;
   success: boolean;
-  // Absent from an older gateway, and null on entries recorded before it
-  // stored them: nothing about the actor, target or source is known then.
-  actor_type?: AuditActorType | null;
-  actor_id?: string | null;
+  // Null on entries recorded before the gateway stored them: nothing about
+  // the actor, target or source is known then.
+  actor_type: AuditActorType | null;
+  actor_id: string | null;
   /** The trusted request address, or null when unavailable. */
-  source_ip?: string | null;
-  target_type?: AuditTargetType | null;
-  target_id?: string | null;
+  source_ip: string | null;
+  target_type: AuditTargetType | null;
+  target_id: string | null;
 }
 
 export interface ListAuditLogResponse {
@@ -799,19 +881,18 @@ export async function listAuditActions(): Promise<string[]> {
 
 // A client disconnect (status 499 — the caller hung up mid-stream) is counted
 // in `client_disconnect_count` and never in `error_count`, so the two can be
-// read side by side. Optional because a response cached from before the split
-// omits it.
+// read side by side.
 export interface AdminRequestMetricsBucket {
   start_time: string;
   request_count: number;
   success_count: number;
   error_count: number;
-  client_disconnect_count?: number;
+  client_disconnect_count: number;
   avg_latency_ms?: number | null;
   // The batch worker's requests in the bucket, and how many failed, whatever
-  // `source` the counts above are of. Omitted by a gateway that predates them.
-  batch_request_count?: number;
-  batch_error_count?: number;
+  // `source` the counts above are of.
+  batch_request_count: number;
+  batch_error_count: number;
 }
 
 export interface AdminRequestMetricsWindow {
@@ -822,18 +903,17 @@ export interface AdminRequestMetricsWindow {
   total_requests: number;
   success_requests: number;
   error_requests: number;
-  client_disconnect_requests?: number;
+  client_disconnect_requests: number;
   avg_latency_ms?: number | null;
-  batch_requests?: number;
-  batch_error_requests?: number;
+  batch_requests: number;
+  batch_error_requests: number;
   buckets: AdminRequestMetricsBucket[];
 }
 
 interface AdminRequestMetricsResponse {
   generated_at: string;
-  // Whose requests the counts count. A gateway that predates the field counts
-  // every request, whatever was asked.
-  source?: RequestSource | 'all';
+  // Whose requests the counts count.
+  source: RequestSource | 'all';
   windows: AdminRequestMetricsWindow[];
 }
 
@@ -1014,8 +1094,8 @@ export interface AdminRecentRequestItem {
   num_user_turns?: number | null;
   num_tool_calls?: number | null;
   // The batch whose worker ran this request (`api_logs.batch_job_id`); null
-  // for a request a caller made directly. An older gateway omits it.
-  batch_job_id?: string | null;
+  // for a request a caller made directly.
+  batch_job_id: string | null;
 }
 
 // Per-request RouteWise decision blob. The backend passes the raw persisted
@@ -1062,20 +1142,19 @@ export interface AdminRecentRequestsResponse {
   requests: AdminRecentRequestItem[];
   // Every matching row when `total_exact`. Otherwise counting them took longer
   // than the backend allows, and this is the rows through this page: a lower
-  // bound. Optional, like `has_more`, because an older gateway omits both.
+  // bound.
   total: number;
-  total_exact?: boolean;
+  total_exact: boolean;
   // Whether a row exists past this page, whatever `total` says.
-  has_more?: boolean;
+  has_more: boolean;
   limit: number;
   offset: number;
 }
 
 // Which outcome class of requests to list. `errors` is every non-2xx/3xx or
 // errored row — client disconnects (status 499, the caller hung up mid-stream)
-// included, which is what the backend's older `errors_only` flag has always
-// meant. The other two split that set so a burst of disconnects can be read on
-// its own, or kept out of the way while triaging real failures.
+// included. The other two split that set so a burst of disconnects can be read
+// on its own, or kept out of the way while triaging real failures.
 // `model_queued` is an on-demand model's upstream answering that the model waits
 // for capacity (a 503 whose error starts `UpstreamModelQueued:`). Nothing ran and
 // the batch worker retries it with the attempt unspent, so it is in neither
@@ -1174,10 +1253,10 @@ export interface AdminRequestPerfGroup {
   decode_throughput_tps: AdminRequestPerfDistribution;
   // The shape of the same requests, in tokens per request. The input counts its
   // cached tokens; the cached part is defined only where the provider reported
-  // it. Absent from a gateway older than this panel.
-  prompt_tokens?: AdminRequestPerfDistribution;
-  cache_read_tokens?: AdminRequestPerfDistribution;
-  completion_tokens?: AdminRequestPerfDistribution;
+  // it.
+  prompt_tokens: AdminRequestPerfDistribution;
+  cache_read_tokens: AdminRequestPerfDistribution;
+  completion_tokens: AdminRequestPerfDistribution;
 }
 
 interface AdminRequestPerfBreakdownResponse {
@@ -1720,16 +1799,84 @@ export async function sampleUsageInsights(
 
 // Stored analysis-provider config. The raw key is never returned — only whether
 // one is set and a masked tail hint.
+/** What runs every Usage Insights analysis: this gateway's API or an agent on the host. */
+export type UsageInsightsEngine = 'gateway' | 'agent';
+
 export interface UsageInsightsSettings {
   configured: boolean;
   api_key_hint: string | null;
   model: string;
+  engine: UsageInsightsEngine;
+  agent: string | null;
+  /** The agent's model; null for its default. */
+  agent_model: string | null;
+  /** Whether this deployment has an agent bridge to reach the host's agents. */
+  agents_configured: boolean;
+  /** The engine as results record it: the model, or `agent:model`. */
+  effective: string;
+  /** Why the engine cannot run, when it cannot. */
+  problem: string | null;
 }
 
 interface UsageInsightsSettingsUpdate {
   // Omit api_key to keep the current one; '' clears it; any other value replaces it.
   api_key?: string;
   model?: string;
+  engine?: UsageInsightsEngine;
+  /** '' clears it. */
+  agent?: string;
+  /** '' uses the agent's default model. */
+  agent_model?: string;
+}
+
+/** An agent CLI the host's agent bridge knows about. */
+export interface UsageInsightsAgent {
+  id: string;
+  label: string | null;
+  installed: boolean;
+  signed_in: boolean;
+  version: string | null;
+  models: string[];
+  default_model: string | null;
+  /** Why it cannot run, when it cannot. */
+  detail: string | null;
+}
+
+export interface UsageInsightsAgents {
+  /** False when this deployment has no agent bridge. */
+  configured: boolean;
+  agents: UsageInsightsAgent[];
+  checked_at: string | null;
+}
+
+export interface UsageInsightsAgentTestResult {
+  agent: string;
+  model: string | null;
+  ok: boolean;
+  latency_ms: number | null;
+  reply: string | null;
+  error: string | null;
+}
+
+/** The agents the host's agent bridge detects; `refresh` re-detects them. */
+export async function getUsageInsightsAgents(refresh = false): Promise<UsageInsightsAgents> {
+  const resp = await fetchWithAuth(
+    API_BASE,
+    `/admin/usage-insights/agents${refresh ? '?refresh=true' : ''}`,
+  );
+  return jsonOrThrow<UsageInsightsAgents>(resp);
+}
+
+/** Send each detected agent (or those named) a one-word prompt; no user data. */
+export async function testUsageInsightsAgents(
+  agents?: string[],
+): Promise<UsageInsightsAgentTestResult[]> {
+  const resp = await fetchWithAuth(API_BASE, '/admin/usage-insights/agents/test', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(agents ? { agents } : {}),
+  });
+  return (await jsonOrThrow<{ results: UsageInsightsAgentTestResult[] }>(resp)).results;
 }
 
 export async function getUsageInsightsSettings(): Promise<UsageInsightsSettings> {
@@ -1813,8 +1960,13 @@ export interface UserPortraitSettings {
   min_daily_cost: number;
   max_users: number;
   model_override: string | null;
+  /** What writes the portraits: the model, or `agent:model`. */
   effective_model: string;
+  /** Whether the Usage Insights engine can run. */
   api_key_configured: boolean;
+  engine?: UsageInsightsEngine;
+  /** Why the engine cannot run, when it cannot. */
+  engine_problem?: string | null;
 }
 
 export interface UserPortraitSettingsUpdate {
@@ -2505,24 +2657,40 @@ export async function listSignupAllowedDomains(): Promise<ListSignupAllowedDomai
   return jsonOrThrow<ListSignupAllowedDomainsResponse>(resp);
 }
 
-export async function addSignupAllowedDomain(domain: string): Promise<SignupAllowedDomain> {
+/**
+ * Add a domain to the sign-up allowlist. The allowlist decides which sign-ups
+ * need no approval, so the administrator confirms the change with their
+ * password, a code or a fresh sign-on, as the gateway asks.
+ */
+export async function addSignupAllowedDomain(
+  domain: string,
+  password?: string,
+): Promise<SignupAllowedDomain> {
   const resp = await fetchWithAuth(API_BASE, '/admin/signup-domains', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ domain }),
+    body: JSON.stringify({ domain, ...(password ? { password } : {}) }),
   });
   return jsonOrThrow<SignupAllowedDomain>(resp);
 }
 
+/** Remove a sign-up allowlist entry, confirmed as {@link addSignupAllowedDomain} is. */
 export async function removeSignupAllowedDomain(
   domain: string,
   isWildcard: boolean,
+  password?: string,
 ): Promise<void> {
   const params = new URLSearchParams({ wildcard: String(isWildcard) });
   const resp = await fetchWithAuth(
     API_BASE,
     `/admin/signup-domains/${encodeURIComponent(domain)}?${params.toString()}`,
-    { method: 'DELETE' },
+    password
+      ? {
+          method: 'DELETE',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ password }),
+        }
+      : { method: 'DELETE' },
   );
   if (resp.ok) return; // 204 has no body
   // Delegate to the standard error path; jsonOrThrow throws on !ok.
@@ -2544,9 +2712,9 @@ export interface RuntimeSettingItem {
   /**
    * Changing it needs the signed-in administrator's confirmation: a recent
    * authenticator code, the account's password, or a fresh single sign-on.
-   * The admin token cannot give one. Absent from an older gateway.
+   * The admin token cannot give one.
    */
-  security_relevant?: boolean;
+  security_relevant: boolean;
   /**
    * A role quota on a ledger kept in another currency than USD: `value`,
    * `default_value`, `min` and `max` stay USD figures, and these give the same
@@ -2663,6 +2831,13 @@ export interface AlertTypeMute {
   muted_by: string | null;
   /** Epoch seconds the mute was set, when known. */
   muted_at: number | null;
+  /**
+   * The longest mute the type takes, in seconds; `null` for no limit, when a
+   * mute may also last until lifted.
+   */
+  max_mute_seconds: number | null;
+  /** Whether muting the type needs the administrator's confirmation. */
+  mute_needs_confirmation: boolean;
 }
 
 interface ListAlertMutesResponse {
@@ -2675,9 +2850,17 @@ export async function listAlertMutes(): Promise<ListAlertMutesResponse> {
 }
 
 /** Mute one alert type for `durationSeconds`, or until unmuted when `null`. */
+/**
+ * Mute an alert type, for `durationSeconds` or until unmuted (`null`). An
+ * administrator-activity type is muted for at most a day, and the
+ * administrator confirms it with their password, or `''` when a code or a
+ * fresh sign-on confirms; the gateway asks (`ADMIN_CONFIRMATION_REQUIRED`)
+ * when no password is sent.
+ */
 export async function muteAlertType(
   alertType: string,
   durationSeconds: number | null,
+  password?: string,
 ): Promise<AlertTypeMute> {
   const resp = await fetchWithAuth(
     API_BASE,
@@ -2685,7 +2868,8 @@ export async function muteAlertType(
     {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ duration_seconds: durationSeconds }),
+      // An empty password says a code or a fresh single sign-on confirms.
+      body: JSON.stringify({ duration_seconds: durationSeconds, ...withPassword(password) }),
     },
   );
   return jsonOrThrow<AlertTypeMute>(resp);
@@ -2894,9 +3078,9 @@ export interface AdminModelVisibilityItem {
   effective_required_role: Role;
   /**
    * The applications the model is reserved for: only their requests (a key the
-   * application created, with its secret) reach it. Absent on an older backend.
+   * application created, with its secret) reach it.
    */
-  reserved_for?: string[];
+  reserved_for: string[];
 }
 
 /** An application a model can be reserved for, named by its callback's host. */
@@ -2910,8 +3094,8 @@ export interface ReservationApplication {
 
 export interface ListAdminModelVisibilityResponse {
   models: AdminModelVisibilityItem[];
-  /** Absent on a backend without model reservations. */
-  applications?: ReservationApplication[];
+  /** Every application a reservation names or may name. */
+  applications: ReservationApplication[];
 }
 
 export interface RoleQuotaPreview {
@@ -2956,9 +3140,14 @@ export async function listModelVisibility(): Promise<ListAdminModelVisibilityRes
   return jsonOrThrow<ListAdminModelVisibilityResponse>(resp);
 }
 
+/**
+ * Change the role a model needs. A security setting: the administrator
+ * confirms it with their password, a code or a fresh sign-on, as the gateway asks.
+ */
 export async function updateModelVisibility(
   modelId: string,
   requiredRole: Role | null,
+  password?: string,
 ): Promise<AdminModelVisibilityItem> {
   const resp = await fetchWithAuth(
     API_BASE,
@@ -2966,7 +3155,7 @@ export async function updateModelVisibility(
     {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ required_role: requiredRole }),
+      body: JSON.stringify({ required_role: requiredRole, ...(password ? { password } : {}) }),
     },
   );
   return jsonOrThrow<AdminModelVisibilityItem>(resp);
@@ -3176,15 +3365,14 @@ export interface OffloadRoute {
   /**
    * How many streaming requests a local engine of the model may have been sent
    * without a first token before the gateway holds the rest in line; null sends
-   * every request straight to the engine. Absent from a gateway that predates it.
+   * every request straight to the engine.
    */
-  engine_queue_limit?: number | null;
+  engine_queue_limit: number | null;
   /**
    * The largest estimated prompt, in tokens, the offload route may be sent; a
    * longer request is served only by the model's other routes. Null is no limit.
-   * Absent from a gateway that predates it.
    */
-  max_input_tokens?: number | null;
+  max_input_tokens: number | null;
   endpoint_id: string | null;
   active: boolean;
   inactive_reason: string | null;
@@ -3253,6 +3441,568 @@ export async function clearOffloadRoute(modelId: string): Promise<ModelOffloadRo
     { method: 'DELETE' },
   );
   return jsonOrThrow<ModelOffloadRouteResponse>(resp);
+}
+
+// ========================================
+// Experiments — run a sampled share of a model's requests a second time, in
+// shadow, with one part of the gateway changed, and compare the two outcomes
+// ========================================
+
+const EXPERIMENTS_PATH = '/admin/experiments';
+
+/**
+ * Where an engine or a prompt variant sends the shadow. `route`: the route
+ * `route_id` of `model`, whatever its weight; without a `route_id` (for an
+ * engine variant, only for a model other than the source) each shadow takes a
+ * weighted pick among the model's routes with a weight above 0. `router`:
+ * `model`'s own router picks, as for its own traffic; `model` must then be
+ * another model, one only administrators may use, none of whose routes shares
+ * an endpoint id with a route users reach.
+ */
+export interface ExperimentTarget {
+  mode: 'route' | 'router';
+  model: string;
+  route_id: string | null;
+}
+
+/**
+ * The longest text a prompt variant adds to one part of the prompt, in
+ * characters as the gateway counts them ({@link promptEditChars}).
+ */
+export const MAX_PROMPT_EDIT_CHARS = 2000;
+
+/**
+ * How many characters the gateway counts in `text`: code points, as Python's
+ * `len` does, so an emoji is one character, not the two UTF-16 units of
+ * `text.length`.
+ */
+export function promptEditChars(text: string): number {
+  return Array.from(text).length;
+}
+
+/**
+ * Text a prompt variant adds to one part of the shadow's prompt, at the
+ * `start` or the `end` of what that part already says: 1 to
+ * {@link MAX_PROMPT_EDIT_CHARS} characters, not only whitespace, kept as
+ * written.
+ */
+export interface ExperimentPromptEdit {
+  at: 'start' | 'end';
+  text: string;
+}
+
+/**
+ * What an experiment's shadow changes: a kind, and that kind's fields.
+ * `engine` sends the shadow to `target`; everything before the upstream call
+ * runs as it did for the user's request. `prompt` also adds text to the
+ * shadow's prompt: `system` to its system prompt, `user` to its last user
+ * message, at least one of them; the user's request runs as they sent it. An
+ * `engine` variant sets neither (the gateway answers both as `null`).
+ */
+export interface ExperimentVariant {
+  kind: 'engine' | 'prompt';
+  target: ExperimentTarget;
+  system?: ExperimentPromptEdit | null;
+  user?: ExperimentPromptEdit | null;
+}
+
+export type ExperimentSampleBy = 'conversation' | 'caller' | 'request';
+export type ExperimentStreamFilter = 'any' | 'stream' | 'non_stream';
+export type ExperimentSourceFilter = 'interactive' | 'batch' | 'any';
+
+/** The APIs an experiment may copy requests from, in the order the console lists them. */
+export const EXPERIMENT_SURFACES = ['chat', 'completions', 'messages', 'responses'] as const;
+export type ExperimentSurface = (typeof EXPERIMENT_SURFACES)[number];
+
+/**
+ * The APIs whose requests a target of this mode can take. The Messages API
+ * sends each request to one route, without a router, so a router target
+ * takes requests from every API but Messages.
+ */
+export function surfacesServedBy(mode: ExperimentTarget['mode']): ExperimentSurface[] {
+  return EXPERIMENT_SURFACES.filter((surface) => mode !== 'router' || surface !== 'messages');
+}
+
+/**
+ * Which sampled requests an experiment may run in shadow. An empty
+ * `include_roles` takes every role; `surfaces` names the APIs whose requests
+ * may be copied.
+ */
+export interface ExperimentFilters {
+  include_roles: Role[];
+  exclude_roles: Role[];
+  exclude_users: string[];
+  exclude_projects: string[];
+  exclude_organizations: string[];
+  research_consent_only: boolean;
+  stream: ExperimentStreamFilter;
+  source: ExperimentSourceFilter;
+  max_prompt_chars: number | null;
+  surfaces: ExperimentSurface[];
+}
+
+/**
+ * How much an experiment may run in shadow; `null` is no cap. `max_in_flight`
+ * counts the shadows one gateway process runs at once; the daily caps count
+ * the shadows of the current UTC day across processes.
+ */
+export interface ExperimentCaps {
+  max_in_flight: number;
+  daily_budget_usd: number | null;
+  daily_requests: number | null;
+  timeout_s: number;
+}
+
+/** An experiment's shadows since the start of the current UTC day. */
+export interface ExperimentSpend {
+  cost_usd: number;
+  copied: number;
+}
+
+/**
+ * Why an experiment runs nothing in shadow now: `stopped`, `expired`,
+ * `experiments_disabled` (the kill switch is off), `variant_unavailable`
+ * (`variant_problem` says why) or `snapshot_stale` (the process has not read
+ * the experiments for a minute).
+ */
+export type ExperimentInactiveReason =
+  | 'stopped'
+  | 'expired'
+  | 'experiments_disabled'
+  | 'variant_unavailable'
+  | 'snapshot_stale';
+
+/** One experiment as stored, and what the gateway does with it now. */
+export interface Experiment {
+  experiment_id: string;
+  name: string;
+  notes: string;
+  source_model: string;
+  variant: ExperimentVariant;
+  rate: number;
+  sample_by: ExperimentSampleBy;
+  salt: string;
+  filters: ExperimentFilters;
+  caps: ExperimentCaps;
+  priority: 'lowest' | 'faithful';
+  store_text: boolean;
+  state: 'running' | 'stopped';
+  expires_at: string;
+  allow_shared_capacity: boolean;
+  version: number;
+  created_at: string | null;
+  created_by: string | null;
+  updated_at: string | null;
+  updated_by: string | null;
+  /** Whether the process that answered runs the experiment's samples in shadow now. */
+  active: boolean;
+  inactive_reason: ExperimentInactiveReason | string | null;
+  variant_problem: string | null;
+  /**
+   * What to know before running it: `new_upstream`, `staging_target`,
+   * `text_not_stored`, `circuit_open` and `unpriced_target`.
+   */
+  warnings: string[];
+  /** The endpoint ids a shadow may be sent to now. */
+  shadow_endpoints: string[];
+  /** The per-process in-flight cap the experiment runs with (2 at most with shared capacity). */
+  effective_max_in_flight: number;
+  /** Whether the process that answered runs the stored version. */
+  applied_here: boolean;
+  /**
+   * The writes of the experiment's shadows that the answering process's
+   * isolation guards stopped since it started, by kind (`api_log`, `spend`,
+   * `shared_spend`, `response_save`, `rejection`). Each is a wiring fault to
+   * report; none should ever happen.
+   */
+  isolation_breaches: Record<string, number>;
+  /** Null when the spend could not be read. */
+  spend_today: ExperimentSpend | null;
+}
+
+/** A stored experiment this release cannot read. It never runs; delete it. */
+export interface UnreadableExperiment {
+  experiment_id: string;
+  reason: string;
+  updated_at: string | null;
+  updated_by: string | null;
+}
+
+/** The global experiment settings: the kill switch and two limits. */
+export interface ExperimentSettings {
+  enabled: boolean;
+  /** Shadows one gateway process runs at once, over every experiment. */
+  max_in_flight: number;
+  /** How many days results are kept. */
+  retention_days: number;
+}
+
+/** What an experiment may be set to, for the form. */
+export interface ExperimentLimits {
+  max_experiments: number;
+  max_running_per_source: number;
+  default_expiry_days: number;
+  max_expiry_days: number;
+  max_in_flight: number;
+  shared_capacity_max_in_flight: number;
+  max_timeout_s: number;
+  /** Whether the deployment keeps full content, without which no text is stored. */
+  text_storage_available: boolean;
+}
+
+export interface ListExperimentsResponse {
+  settings: ExperimentSettings;
+  /** False when the process that answered has not read the experiments for a minute. */
+  snapshot_fresh: boolean;
+  experiments: Experiment[];
+  unreadable: UnreadableExperiment[];
+  limits: ExperimentLimits;
+}
+
+/**
+ * Create or replace one experiment. `expected_version` is the version the edit
+ * started from, or `null` to create an experiment that does not exist yet. A
+ * `null` `salt` or `expires_at` keeps the stored one (a new experiment gets a
+ * fresh salt and runs for the default expiry).
+ */
+export interface SaveExperimentPayload {
+  expected_version: number | null;
+  name: string;
+  notes: string;
+  source_model: string;
+  variant: ExperimentVariant;
+  rate: number;
+  sample_by: ExperimentSampleBy;
+  salt: string | null;
+  filters: ExperimentFilters;
+  caps: ExperimentCaps;
+  priority: 'lowest' | 'faithful';
+  store_text: boolean;
+  state: 'running' | 'stopped';
+  expires_at: string | null;
+  allow_shared_capacity: boolean;
+}
+
+export interface DeleteExperimentResponse {
+  experiment_id: string;
+  deleted: boolean;
+  /** False when the experiment had more results than one request deletes; the retention job removes the rest. */
+  results_deleted: boolean;
+}
+
+/** One arm's distribution of a measurement. */
+export interface ExperimentArmStats {
+  n: number;
+  mean: number | null;
+  p50: number | null;
+  p90: number | null;
+  p99: number | null;
+}
+
+/** The paired difference, shadow minus the user's request, over the samples both served. */
+export interface ExperimentDeltaStats {
+  n: number;
+  mean: number | null;
+  median: number | null;
+  ci95_low: number | null;
+  ci95_high: number | null;
+}
+
+export interface ExperimentMetric {
+  primary: ExperimentArmStats;
+  shadow: ExperimentArmStats;
+  delta: ExperimentDeltaStats;
+}
+
+export interface ExperimentBreakdownRow {
+  key: string | null;
+  samples: number;
+  both_ok: number;
+  primary_failed: number;
+  shadow_failed: number;
+  declined: number;
+  latency_delta_ms: number | null;
+  ttft_delta_ms: number | null;
+}
+
+export interface ExperimentBucket {
+  start: string;
+  samples: number;
+  declined: number;
+  shadow_ok: number;
+  shadow_failed: number;
+  primary_failed: number;
+  both_ok: number;
+  primary_latency_p50: number | null;
+  shadow_latency_p50: number | null;
+  primary_ttft_p50: number | null;
+  shadow_ttft_p50: number | null;
+}
+
+/** How many samples one version of an experiment took, and when. */
+export interface ExperimentVersionCount {
+  version: number;
+  samples: number;
+  first_at: string;
+  last_at: string;
+}
+
+/** The windows a summary covers, in hours. */
+export const EXPERIMENT_SUMMARY_HOURS = [1, 6, 24, 168, 720] as const;
+export type ExperimentSummaryHours = (typeof EXPERIMENT_SUMMARY_HOURS)[number];
+
+/**
+ * The comparison of one experiment's two arms over a window. The window starts
+ * `hours` ago, or when the experiment was created if that is later.
+ * `generated_at` says how old a cached summary is. `version` is the version
+ * the summary was narrowed to, or null for every version; `versions` lists the
+ * versions that took samples in the window.
+ */
+export interface ExperimentSummary {
+  experiment_id: string;
+  version: number | null;
+  versions: ExperimentVersionCount[];
+  hours: number;
+  since: string;
+  until: string;
+  bucket_seconds: number;
+  generated_at: string;
+  counts: {
+    sampled: number;
+    declined: number;
+    copied: number;
+    primary_missing: number;
+    shadow_missing: number;
+  };
+  outcomes: {
+    both_ok: number;
+    primary_ok_shadow_failed: number;
+    primary_failed_shadow_ok: number;
+    both_failed: number;
+    aborted: number;
+  };
+  success: {
+    n: number;
+    primary_rate: number | null;
+    shadow_rate: number | null;
+    delta: number | null;
+    ci95_low: number | null;
+    ci95_high: number | null;
+  };
+  /** By measurement: `latency_ms`, `ttft_ms`, `completion_tokens`, `response_chars`, `cost_usd`. */
+  metrics: Record<string, ExperimentMetric>;
+  answers: { compared: number; identical: number; finish_reasons_differ: number };
+  cost: { shadow_usd: number; primary_usd: number };
+  declines: Array<{ reason: string | null; count: number }>;
+  shadow_statuses: Array<{ status: string | null; error_class: string | null; count: number }>;
+  /** By dimension: `surface`, `stream`, `primary_endpoint`, `shadow_endpoint`. */
+  breakdowns: Record<string, ExperimentBreakdownRow[]>;
+  buckets: ExperimentBucket[];
+}
+
+/** What a page of samples can be narrowed to. */
+export type ExperimentOutcomeFilter =
+  | 'all'
+  | 'both_ok'
+  | 'shadow_failed'
+  | 'primary_failed'
+  | 'both_failed'
+  | 'declined'
+  | 'aborted'
+  | 'incomplete'
+  | 'answers_differ';
+
+/** What the user's request did for one sample: the answer the user got. */
+export interface ExperimentPrimaryArm {
+  status_code: number | null;
+  endpoint_id: string | null;
+  served_model_id: string | null;
+  latency_ms: number | null;
+  ttft_ms: number | null;
+  prompt_tokens: number | null;
+  completion_tokens: number | null;
+  reasoning_tokens: number | null;
+  cache_read_tokens: number | null;
+  cost_usd: number | null;
+  finish_reason: string | null;
+  error: string | null;
+  response_chars: number | null;
+}
+
+/** What the shadow did for one sample; `status` is how it ended. */
+export interface ExperimentShadowArm extends ExperimentPrimaryArm {
+  status: string | null;
+  error_class: string | null;
+  started_after_ms: number | null;
+}
+
+/**
+ * One sampled request, both arms side by side. `shadow_request_id` names the
+ * sample; `primary_request_id` is the user's request id in the request log,
+ * null until it is known. `target_*` describe an engine variant's target, as
+ * the sample ran it.
+ */
+export interface ExperimentSample {
+  id: number;
+  created_at: string;
+  experiment_version: number;
+  variant_kind: string;
+  shadow_request_id: string;
+  primary_request_id: string | null;
+  source_model: string;
+  surface: string;
+  stream: boolean;
+  request_source: string | null;
+  user_id: string | null;
+  credential_owner_id: string | null;
+  role: string | null;
+  prompt_chars: number | null;
+  decline_reason: string | null;
+  target_mode: string | null;
+  target_model: string | null;
+  target_route_id: string | null;
+  primary: ExperimentPrimaryArm;
+  shadow: ExperimentShadowArm;
+  /** Compares the two answers' keyed hashes; null unless both arms answered. */
+  answers_identical: boolean | null;
+  has_text: boolean;
+  /** Returned only by {@link getExperimentPair}, where any text was kept. */
+  text?: {
+    prompt: string | null;
+    primary_response: string | null;
+    shadow_response: string | null;
+  } | null;
+  metadata: Record<string, unknown>;
+}
+
+export interface ExperimentSamplesResponse {
+  experiment_id: string;
+  samples: ExperimentSample[];
+  next_cursor: string | null;
+}
+
+function experimentPath(experimentId: string, rest = ''): string {
+  return `${EXPERIMENTS_PATH}/${encodeURIComponent(experimentId)}${rest}`;
+}
+
+/** The password, only when one was given: an empty one says a code or a fresh single sign-on confirms. */
+function withPassword(password: string | undefined): { password?: string } {
+  return password !== undefined ? { password } : {};
+}
+
+/** Every experiment, the global settings, the unreadable rows, and the form's limits. */
+export async function listExperiments(): Promise<ListExperimentsResponse> {
+  const resp = await fetchWithAuth(API_BASE, EXPERIMENTS_PATH);
+  return jsonOrThrow<ListExperimentsResponse>(resp);
+}
+
+/**
+ * Change some of the global settings. Turning experiments on, or raising a
+ * limit, answers `ADMIN_CONFIRMATION_REQUIRED` until it is sent with `password`.
+ */
+export async function updateExperimentSettings(
+  changes: Partial<ExperimentSettings>,
+  password?: string,
+): Promise<ExperimentSettings> {
+  const resp = await fetchWithAuth(API_BASE, `${EXPERIMENTS_PATH}/settings`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...changes, ...withPassword(password) }),
+  });
+  return jsonOrThrow<ExperimentSettings>(resp);
+}
+
+export async function getExperiment(experimentId: string): Promise<Experiment> {
+  const resp = await fetchWithAuth(API_BASE, experimentPath(experimentId));
+  return jsonOrThrow<Experiment>(resp);
+}
+
+/**
+ * Create an experiment, or replace the version `payload.expected_version` names
+ * (409 when it changed). A save that starts the experiment, or runs more, or
+ * something else, in shadow answers `ADMIN_CONFIRMATION_REQUIRED` until it is
+ * sent with `password`.
+ */
+export async function saveExperiment(
+  experimentId: string,
+  payload: SaveExperimentPayload,
+  password?: string,
+): Promise<Experiment> {
+  const resp = await fetchWithAuth(API_BASE, experimentPath(experimentId), {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...payload, ...withPassword(password) }),
+  });
+  return jsonOrThrow<Experiment>(resp);
+}
+
+/** Stop an experiment; never asks for confirmation. */
+export async function stopExperiment(experimentId: string): Promise<Experiment> {
+  const resp = await fetchWithAuth(API_BASE, experimentPath(experimentId, '/stop'), {
+    method: 'POST',
+  });
+  return jsonOrThrow<Experiment>(resp);
+}
+
+/** Delete an experiment (or an unreadable row) and its results; never asks for confirmation. */
+export async function deleteExperiment(experimentId: string): Promise<DeleteExperimentResponse> {
+  const resp = await fetchWithAuth(API_BASE, experimentPath(experimentId), { method: 'DELETE' });
+  return jsonOrThrow<DeleteExperimentResponse>(resp);
+}
+
+/**
+ * Compare an experiment's two arms over the last `hours`. `version` counts only
+ * the samples taken under that version; `refresh` skips the 20-second cache.
+ */
+export async function getExperimentSummary(
+  experimentId: string,
+  {
+    hours = 24,
+    version = null,
+    refresh = false,
+  }: { hours?: ExperimentSummaryHours; version?: number | null; refresh?: boolean } = {},
+): Promise<ExperimentSummary> {
+  const params = new URLSearchParams({ hours: String(hours) });
+  if (version !== null) params.set('version', String(version));
+  if (refresh) params.set('refresh', 'true');
+  const resp = await fetchWithAuth(API_BASE, experimentPath(experimentId, `/summary?${params}`));
+  return jsonOrThrow<ExperimentSummary>(resp);
+}
+
+/** A page of an experiment's samples, newest first, without their text. */
+export async function listExperimentPairs(
+  experimentId: string,
+  {
+    outcome = 'all',
+    limit,
+    cursor,
+    hours,
+    version = null,
+  }: {
+    outcome?: ExperimentOutcomeFilter;
+    limit?: number;
+    cursor?: string | null;
+    hours?: number;
+    version?: number | null;
+  } = {},
+): Promise<ExperimentSamplesResponse> {
+  const params = new URLSearchParams({ outcome });
+  if (limit !== undefined) params.set('limit', String(limit));
+  if (cursor) params.set('cursor', cursor);
+  if (hours !== undefined) params.set('hours', String(hours));
+  if (version !== null) params.set('version', String(version));
+  const resp = await fetchWithAuth(API_BASE, experimentPath(experimentId, `/pairs?${params}`));
+  return jsonOrThrow<ExperimentSamplesResponse>(resp);
+}
+
+/** One sample, by its shadow's request id, with its text if any was kept. */
+export async function getExperimentPair(
+  experimentId: string,
+  shadowRequestId: string,
+): Promise<ExperimentSample> {
+  const params = new URLSearchParams({ shadow_request_id: shadowRequestId });
+  const resp = await fetchWithAuth(API_BASE, experimentPath(experimentId, `/pair?${params}`));
+  return jsonOrThrow<ExperimentSample>(resp);
 }
 
 export async function listRoutewiseSettings(
@@ -3386,7 +4136,7 @@ export async function getRoutewiseDecisions(
 
 type ProviderRouteKeySource = 'default' | 'db' | 'env' | 'missing';
 export type ProviderRouteSource = 'yaml' | 'override' | 'runtime';
-export type RouteDeploymentType = 'auto' | 'self_hosted' | 'provider_api';
+export type RouteDeploymentType = 'self_hosted' | 'provider_api';
 
 export interface ProviderRouteApiKeyRef {
   id: string | null;
@@ -3420,6 +4170,7 @@ export interface ProviderRoute {
   currency?: 'USD' | 'CNY';
   model_id: string;
   strategy: string;
+  configured_strategy?: string | null;
   route_id: string;
   route_type: string;
   provider: string;
@@ -3429,6 +4180,8 @@ export interface ProviderRoute {
   key_provider: string;
   base_url: string;
   deployment_type?: RouteDeploymentType;
+  self_hosted?: boolean;
+  admission?: 'nimbus' | null;
   api_key_id: string | null;
   api_key: ProviderRouteApiKeyRef;
   provider_model_id: string | null;
@@ -3451,11 +4204,10 @@ export interface ProviderRoute {
    * Whether batch work may use the route: the admin's choice
    * (`batch_allowed_choice`) or, without one, its locality
    * (`batch_allowed_default`: true for a server the gateway runs itself).
-   * Omitted by a gateway that predates batch route choices.
    */
-  batch_allowed?: boolean;
-  batch_allowed_default?: boolean;
-  batch_allowed_choice?: boolean | null;
+  batch_allowed: boolean;
+  batch_allowed_default: boolean;
+  batch_allowed_choice: boolean | null;
   updated_at: string | null;
   updated_by: string | null;
   /** What the route serves with now. */
@@ -3488,6 +4240,7 @@ interface ListProviderRoutesResponse {
   currency?: 'USD' | 'CNY';
   model_id?: string;
   strategy?: string;
+  configured_strategy?: string | null;
   provider_options: ProviderRouteOption[];
   openrouter_provider_options?: OpenRouterProviderOption[];
   routes: ProviderRoute[];
@@ -3510,9 +4263,10 @@ type RouteCapabilityEdit =
 
 /**
  * The signed-in administrator's confirmation of a route save that sends the
- * provider's stored keys to a host, port or scheme none of its routes uses:
- * the password, or `''` when a code or a fresh single sign-on confirms
- * instead. Sent only once the gateway asks (`ADMIN_CONFIRMATION_REQUIRED`).
+ * provider's stored keys to a host, port or scheme none of its routes uses, or
+ * that creates a model accounts other than administrators may use: the
+ * password, or `''` when a code or a fresh single sign-on confirms instead.
+ * Sent only once the gateway asks (`ADMIN_CONFIRMATION_REQUIRED`).
  */
 interface RouteSaveConfirmation {
   password?: string;
@@ -3536,6 +4290,7 @@ interface UpdateProviderRoutePayload {
  * does not set.
  */
 export type ProviderRouteStrategy = 'fixed' | 'routewise';
+export type SwitchableRouteStrategy = ProviderRouteStrategy | 'nimbus';
 
 export type ProviderRouteType = 'quota' | 'concurrency' | 'on_demand';
 
@@ -3646,7 +4401,7 @@ export async function listOpenRouterProviderOptions(
 
 export async function updateProviderRouteStrategy(
   modelId: string,
-  strategy: ProviderRouteStrategy,
+  strategy: SwitchableRouteStrategy,
 ): Promise<ListProviderRoutesResponse> {
   const resp = await fetchWithAuth(
     API_BASE,
@@ -3877,19 +4632,38 @@ export async function updateProviderRouteBatch(
 }
 
 /**
+ * The request that deletes a route, carrying the administrator's confirmation
+ * when there is one: deleting a catalog model's last route removes the model
+ * from the model catalog, which the gateway asks to confirm
+ * (`ADMIN_CONFIRMATION_REQUIRED`) until it is sent with `password`, or `''`
+ * when a code or a fresh single sign-on confirms instead.
+ */
+function routeDeletion(method: 'POST' | 'DELETE', password?: string): RequestInit {
+  return password === undefined
+    ? { method }
+    : {
+        method,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password }),
+      };
+}
+
+/**
  * Delete a catalog route from this deployment.
  *
  * While the model has another route, Restore brings this one back. Deleting
- * the model's last route removes the model from the stored catalog.
+ * the model's last route removes the model from the stored catalog, once the
+ * administrator confirms it with `password`.
  */
 export async function removeProviderRoute(
   modelId: string,
   routeId: string,
+  password?: string,
 ): Promise<ListProviderRoutesResponse> {
   const resp = await fetchWithAuth(
     API_BASE,
     providerRoutePath('provider-route-removals', modelId, routeId),
-    { method: 'POST' },
+    routeDeletion('POST', password),
   );
   return jsonOrThrow<ListProviderRoutesResponse>(resp);
 }
@@ -3907,16 +4681,20 @@ export async function restoreProviderRoute(
   return jsonOrThrow<ListProviderRoutesResponse>(resp);
 }
 
+/**
+ * Delete a runtime-added route. When it is the last route of a catalog model,
+ * the model leaves the model catalog with it, once the administrator confirms
+ * that with `password`; a runtime model's last route needs no confirmation.
+ */
 export async function deleteProviderRouteCandidate(
   modelId: string,
   routeId: string,
+  password?: string,
 ): Promise<ListProviderRoutesResponse> {
   const resp = await fetchWithAuth(
     API_BASE,
     `/admin/routing/provider-route-candidates/${encodeURIComponent(modelId)}/${encodeURIComponent(routeId)}`,
-    {
-      method: 'DELETE',
-    },
+    routeDeletion('DELETE', password),
   );
   return jsonOrThrow<ListProviderRoutesResponse>(resp);
 }
@@ -3965,6 +4743,13 @@ interface CreateProviderDefinitionPayload extends ProbeProviderDefinitionPayload
   display_name: string;
   adapter_kind: ProviderDefinitionAdapterKind;
   api_key_label?: string | null;
+  /**
+   * The administrator's password, confirming the new provider: its Base URL
+   * receives the requests routed to it and the key stored for it. `''` when a
+   * code or a fresh sign-on confirms instead; without one the gateway asks first
+   * (`ADMIN_CONFIRMATION_REQUIRED`).
+   */
+  password?: string;
 }
 
 export interface UpdateProviderDefinitionPayload {
@@ -3972,6 +4757,12 @@ export interface UpdateProviderDefinitionPayload {
   default_base_url?: string | null;
   api_key?: string | null;
   probe_model_id?: string | null;
+  /**
+   * The administrator's password, confirming a new Base URL: the provider's
+   * stored keys are sent there. Without one the gateway asks first
+   * (`ADMIN_CONFIRMATION_REQUIRED`); a code or a fresh sign-on also confirms.
+   */
+  password?: string;
 }
 
 interface DeleteProviderDefinitionResponse {
@@ -4024,13 +4815,26 @@ export async function updateProviderDefinition(
   return jsonOrThrow<ProviderDefinitionItem>(resp);
 }
 
+/**
+ * Delete a provider. A built-in provider's routes leave the model catalog with
+ * it, so the administrator confirms that: `password`, or `''` when a code or a
+ * fresh sign-on confirms instead; without one the gateway asks first
+ * (`ADMIN_CONFIRMATION_REQUIRED`). Deleting a custom provider needs none.
+ */
 export async function deleteProviderDefinition(
   provider: string,
+  password?: string,
 ): Promise<DeleteProviderDefinitionResponse> {
   const resp = await fetchWithAuth(
     API_BASE,
     `/admin/provider-definitions/${encodeURIComponent(provider)}`,
-    { method: 'DELETE' },
+    password === undefined
+      ? { method: 'DELETE' }
+      : {
+          method: 'DELETE',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ password }),
+        },
   );
   return jsonOrThrow<DeleteProviderDefinitionResponse>(resp);
 }
@@ -4155,9 +4959,14 @@ export async function addProviderKey(
 }
 
 /** Reserve a DB-sourced key for a tier ('free' releases it back to every tier). */
+/**
+ * Reserve a stored key for a tier. A security setting: the administrator
+ * confirms it with their password, a code or a fresh sign-on, as the gateway asks.
+ */
 export async function setProviderKeyMinRole(
   id: string,
   minRole: ProviderKeyMinRole,
+  password?: string,
 ): Promise<SetProviderApiKeyMinRoleResponse> {
   const resp = await fetchWithAuth(
     API_BASE,
@@ -4165,7 +4974,7 @@ export async function setProviderKeyMinRole(
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ min_role: minRole }),
+      body: JSON.stringify({ min_role: minRole, ...(password ? { password } : {}) }),
     },
   );
   return jsonOrThrow<SetProviderApiKeyMinRoleResponse>(resp);
@@ -4173,17 +4982,24 @@ export async function setProviderKeyMinRole(
 
 /**
  * Reserve an env-sourced key for a tier. Env keys have no row id, so they are
- * addressed by provider + env key id (as with disable/enable-env).
+ * addressed by provider + env key id (as with disable/enable-env). Confirmed
+ * as {@link setProviderKeyMinRole} is.
  */
 export async function setProviderEnvKeyMinRole(
   provider: string,
   envKeyId: string,
   minRole: ProviderKeyMinRole,
+  password?: string,
 ): Promise<SetProviderApiKeyMinRoleResponse> {
   const resp = await fetchWithAuth(API_BASE, '/admin/provider-keys/min-role-env', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ provider, env_key_id: envKeyId, min_role: minRole }),
+    body: JSON.stringify({
+      provider,
+      env_key_id: envKeyId,
+      min_role: minRole,
+      ...(password ? { password } : {}),
+    }),
   });
   return jsonOrThrow<SetProviderApiKeyMinRoleResponse>(resp);
 }

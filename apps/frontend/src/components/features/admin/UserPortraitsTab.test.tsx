@@ -153,13 +153,18 @@ describe('UserPortraitsTab', () => {
 
     expect(order()).toEqual(['b@x.io', 'c@x.io', 'a@x.io']);
 
-    fireEvent.change(screen.getByLabelText('Sort portraits by'), { target: { value: 'requests' } });
+    const chooseSort = (label: string) => {
+      fireEvent.click(screen.getByRole('combobox', { name: 'Sort portraits by' }));
+      fireEvent.click(screen.getByRole('option', { name: label }));
+    };
+
+    chooseSort('Requests');
     expect(order()).toEqual(['a@x.io', 'c@x.io', 'b@x.io']);
 
     fireEvent.click(screen.getByRole('button', { name: /^Descending/ }));
     expect(order()).toEqual(['b@x.io', 'c@x.io', 'a@x.io']);
 
-    fireEvent.change(screen.getByLabelText('Sort portraits by'), { target: { value: 'account' } });
+    chooseSort('Account');
     expect(order()).toEqual(['a@x.io', 'b@x.io', 'c@x.io']);
   });
 
@@ -215,6 +220,21 @@ describe('UserPortraitsTab', () => {
     render(<UserPortraitsTab />);
     expect(await screen.findByText(/No analysis API key is set/)).toBeVisible();
     expect(screen.getByRole('button', { name: 'Portray this day now' })).toBeDisabled();
+  });
+
+  it('names the agent that writes the portraits, and why it cannot', async () => {
+    vi.mocked(getUserPortraitSettings).mockResolvedValue({
+      ...SETTINGS,
+      engine: 'agent',
+      effective_model: 'agy:gemini-4-hydrogen-high',
+      api_key_configured: false,
+      engine_problem: 'No agent chosen: pick one in Admin → Settings → Usage Insights.',
+    });
+    render(<UserPortraitsTab />);
+    expect(await screen.findByText('agy:gemini-4-hydrogen-high')).toBeVisible();
+    expect(screen.getByText(/on this host, under the account it is signed in with/)).toBeVisible();
+    expect(screen.getByPlaceholderText('Not used: an agent writes the portraits')).toBeVisible();
+    expect(screen.getByText(/No portrait can be written: No agent chosen/)).toBeVisible();
   });
 });
 

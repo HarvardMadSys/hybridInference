@@ -215,6 +215,21 @@ describe('SignupPage', () => {
       ).toBeInTheDocument();
     });
 
+    it('says all data will be anonymized, in the data-sharing consent and in the terms', () => {
+      renderWithResearch();
+
+      expect(
+        screen.getByText(
+          /^all data will be anonymized before they are used for research or released: we remove or redact direct identifiers/i,
+        ),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByText(
+          /^all data will be anonymized before they are used for research or released: we sanitize all text/i,
+        ),
+      ).toBeInTheDocument();
+    });
+
     it('explains public release, sanitization limits, and irreversibility', () => {
       renderWithResearch();
 

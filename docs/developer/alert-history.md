@@ -4,7 +4,7 @@ The gateway keeps a structured history of what its alerting did: each breach it 
 
 Alerting has two independent paths. The gateway's own alerts go through `alert_slack()` to one Slack or WeCom webhook, and the gateway records them as they happen. A status monitor and its alert control plane, deployed outside this repository, deliver their own alerts and can submit what they did to the [ingestion endpoint](#ingestion-api), which only records it.
 
-History is on whenever the gateway has a database. It never changes what is sent: thresholds, cooldowns, mutes, snoozes, retries, routing and the `bool` that `alert_slack()` and `AlertSink.post()` return are the same with or without it. The one exception is deliberate: concurrency and credential alerts are held for the [daily alert report](deployment.md#daily-alert-report), which is read from history, so they are held only while history is captured and page as before without it.
+History is on whenever the gateway has a database. It never changes what is sent: thresholds, cooldowns, mutes, snoozes, retries, routing and the `bool` that `alert_slack()` and `AlertSink.post()` return are the same with or without it. The one exception is deliberate: concurrency, credential and client-error alerts are held for the [daily alert report](deployment.md#daily-alert-report), which is read from history, so they are held only while history is captured and page as before without it.
 
 ## What "kept" means
 
@@ -65,7 +65,7 @@ A backend episode is one breach as one process observed it, from the first breac
 
 Episodes are separate from the notification tracker. When a recovery card fails to send, the tracker re-arms the key so the card can be retried; the episode stays ended and the retries are attached to it. A send fixes its episode id before it starts, so a result that returns after a new breach never touches the new episode. The new breach opens a new episode and ends the old one's retries (`resolution_retry_terminated`, `superseded_by_new_episode`).
 
-A decision not to notify is recorded once per episode and reason; repeats are counted in non-overlapping 30-second windows (`suppression_summary` with `count`, `bucket_start`, `bucket_end` and the first and last times). A firing held for the daily report is recorded with the decision `report_only_concurrency` or `report_only_credential`. A breach its producer held back before the alert path (a circuit page turned off by policy, the failed-request detector's cooldown, a disabled `db_disconnect` report) is still recorded, with that decision. Admin test notifications are recorded with `origin: test`, joined to the audit row by their `test_id` (`audit_ref`), and never open an episode.
+A decision not to notify is recorded once per episode and reason; repeats are counted in non-overlapping 30-second windows (`suppression_summary` with `count`, `bucket_start`, `bucket_end` and the first and last times). A firing held for the daily report is recorded with the decision `report_only_client_error`, `report_only_concurrency` or `report_only_credential`. A breach its producer held back before the alert path (a circuit page turned off by policy, the failed-request detector's cooldown, a disabled `db_disconnect` report) is still recorded, with that decision. Admin test notifications are recorded with `origin: test`, joined to the audit row by their `test_id` (`audit_ref`), and never open an episode.
 
 ## Reading
 
@@ -208,7 +208,7 @@ Errors have the shape `{"error": {"type": …, "message": …}}`:
 | `408` | `request_timeout` | The body did not arrive within 10 seconds |
 | `413` | `payload_too_large` | The body is over 256 KiB |
 | `415` | `unsupported_media_type` | The body is not `application/json` |
-| `422` | `invalid_request` | Invalid or unparseable body, JSON nested deeper than 16 levels, or an event over 64 KiB. `error.details` gives the index, field path and code, never the submitted value |
+| `422` | `invalid_request` | Invalid or unparseable body, JSON nested deeper than 16 levels, a string that is not valid Unicode (half of a surrogate pair without the other half, such as a lone `\ud800` escape), or an event over 64 KiB. `error.details` gives the index, field path and code, never the submitted value |
 | `429` | `too_many_requests` | Too many concurrent submissions |
 | `503` | `history_unavailable`, `history_auth_unavailable` | The batch could not be committed, or credentials cannot be verified. Both carry `Retry-After`; resend the same body |
 

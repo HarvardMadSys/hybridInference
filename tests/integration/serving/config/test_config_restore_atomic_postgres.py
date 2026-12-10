@@ -16,7 +16,8 @@ from serving.config.app_config_store import AppConfigStore, ConfigRow
 from serving.schemas_config import ConfigBackupPayload
 from serving.servers.routers.admin import config_backup
 from serving.storage.batch_store import BatchStore
-from serving.storage.cache import CachedOperationalStore, InMemoryCache
+from serving.storage.cache import CachedOperationalStore
+from serving.storage.cache_backend import InMemoryCache
 from serving.storage.postgres_operational import PostgresOperationalStore
 from tests.fixtures import postgres
 

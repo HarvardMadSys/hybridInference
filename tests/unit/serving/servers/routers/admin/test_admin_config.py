@@ -6,6 +6,7 @@ import json
 import os
 import signal
 import time
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -15,6 +16,13 @@ from httpx import ASGITransport, AsyncClient
 
 from serving.audit import AuditActor, AuditTarget
 from serving.config import app_config
+from serving.config.experiments import (
+    EngineTarget,
+    EngineVariant,
+    Experiment,
+    encode_experiment,
+    setting_key,
+)
 from serving.config.settings import get_settings, settings
 from serving.servers import restart
 from serving.servers.deps import AppServices, verify_admin_access
@@ -1049,6 +1057,112 @@ async def test_a_restore_confirms_every_guarded_runtime_setting(
     assert f"site_settings:{key}" in preview.json()["security_changes"]
 
 
+def _experiment_row(
+    experiment_id: str = "cand",
+    *,
+    key: str | None = None,
+    expires_in: timedelta = timedelta(days=3),
+) -> dict[str, Any]:
+    """A running experiment of ``chat``, as a backup holds its ``site_settings`` row."""
+    experiment = Experiment(
+        experiment_id=experiment_id,
+        name="Candidate",
+        source_model="chat",
+        variant=EngineVariant(EngineTarget(mode="route", model="chat", route_id="candidate")),
+        rate=0.1,
+        salt="salt-1",
+        expires_at=datetime.now(UTC) + expires_in,
+        state="running",
+    )
+    return {
+        "key": key or setting_key(experiment_id),
+        "value": encode_experiment(experiment),
+        "value_type": "json",
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "setting",
+    [
+        {"key": "experiments_enabled", "value": "true", "value_type": "bool"},
+        {"key": "experiments_max_in_flight", "value": "256", "value_type": "int"},
+        {"key": "experiments_retention_days", "value": "365", "value_type": "int"},
+        _experiment_row(),
+    ],
+)
+async def test_a_restore_confirms_experiments_and_their_settings(console_admin, setting) -> None:
+    """A backup may not start an experiment unless the administrator confirms."""
+    client, _store, _audit, _account = console_admin
+    op_store = client._transport.app.state.services.operational_store
+    op_store.list_settings = AsyncMock(return_value=[])
+    bundle = {**_security_bundle(), "site_settings": [setting]}
+
+    preview = await client.post("/admin/config/restore/preview", headers=AUTH, json=bundle)
+
+    assert preview.status_code == 200, preview.text
+    assert f"site_settings:{setting['key']}" in preview.json()["security_changes"]
+
+
+@pytest.mark.parametrize(
+    ("setting", "detail"),
+    [
+        ({**_experiment_row(), "value": '{"v": 9}'}, "experiment:cand"),
+        (_experiment_row("elsewhere", key="experiment:cand"), "holds experiment 'elsewhere'"),
+        (_experiment_row(key="experiment:"), "holds experiment 'cand'"),
+    ],
+)
+def test_a_restored_experiment_is_read_as_the_gateway_reads_it(setting, detail) -> None:
+    """A row the gateway could not run is refused, not restored as one that does nothing."""
+    from fastapi import HTTPException
+
+    from serving.schemas_config import ConfigBackupSiteSetting
+    from serving.servers.routers.admin.config_backup import _validate_site_setting
+
+    readable = _experiment_row()
+    assert _validate_site_setting(ConfigBackupSiteSetting(**readable)) == (
+        readable["key"],
+        readable["value"],
+        "json",
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        _validate_site_setting(ConfigBackupSiteSetting(**setting))
+    assert exc_info.value.status_code == 400
+    assert detail in exc_info.value.detail
+
+
+def test_a_restored_experiment_that_would_run_ends_as_a_save_requires() -> None:
+    """A backup cannot start an experiment for longer than a save may; an ended one restores."""
+    from fastapi import HTTPException
+
+    from serving.schemas_config import ConfigBackupSiteSetting
+    from serving.servers.routers.admin.config_backup import _validate_site_setting
+
+    for_a_year = _experiment_row(expires_in=timedelta(days=365))
+    with pytest.raises(HTTPException) as exc_info:
+        _validate_site_setting(ConfigBackupSiteSetting(**for_a_year))
+    assert exc_info.value.status_code == 400
+    assert "at most 30 days" in exc_info.value.detail
+
+    # One whose time is up runs nothing, so an older backup restores as it was.
+    ended = _experiment_row(expires_in=-timedelta(days=1))
+    assert _validate_site_setting(ConfigBackupSiteSetting(**ended))[0] == ended["key"]
+
+
+@pytest.mark.asyncio
+async def test_a_restore_reloads_the_experiments() -> None:
+    """What a restore wrote is what runs, not what this process held before."""
+    from serving.servers.routers.admin.config_backup import _refresh_live_caches
+
+    resolver = MagicMock()
+    resolver.load_all = AsyncMock(return_value=True)
+
+    await _refresh_live_caches(AppServices(router=None, experiment_resolver=resolver), None)
+
+    resolver.load_all.assert_awaited_once_with()
+
+
 def refused_detail(response) -> str:
     assert response.status_code == 409
     return response.json()["detail"]
@@ -1299,6 +1413,12 @@ async def test_a_backup_carries_the_batch_route_choices_and_a_restore_puts_them_
         "SMS_AUTH_ENABLED",
         "SMS_OTP_MAX_ATTEMPTS",
         "ERASURE_FENCE_PROTOCOL_READY",
+        # The sign-up limits hold back mass registration.
+        "SIGNUP_RATE_LIMIT_PER_HOUR",
+        "SIGNUP_RATE_LIMIT_PER_DAY",
+        "SIGNUP_REQUIRE_RESOLVED_CLIENT_IP",
+        "UNRESOLVED_SIGNUP_RATE_LIMIT_PER_HOUR",
+        "UNRESOLVED_SIGNUP_RATE_LIMIT_PER_DAY",
     ],
 )
 async def test_settings_that_send_mail_silence_alerts_or_widen_access_are_security_relevant(
@@ -1430,6 +1550,60 @@ async def test_a_restore_refuses_an_alert_snooze_that_never_ends(config_client, 
     audit.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("alert_type", ["admin_new_address", "admin_dangerous_action"])
+@pytest.mark.parametrize("until", ["until unmuted", "two days away"])
+async def test_a_restore_mutes_the_administrator_activity_alerts_for_a_day_at_most(
+    config_client, alert_type, until
+) -> None:
+    """What ``PUT /admin/alerts/mutes/{type}`` refuses these two types, a backup cannot write."""
+    client, store, audit = config_client
+    # Computed here, not at collection: every worker collects the same tests.
+    deadline = None if until == "until unmuted" else time.time() + 2 * 86400
+    key = f"slack_alert_mute:{alert_type}"
+    bundle = {
+        "schema_version": 1,
+        "site_settings": [
+            {"key": key, "value": json.dumps({"until": deadline}), "value_type": "json"}
+        ],
+    }
+    before = dict(store.rows)
+
+    for path in ("/admin/config/restore/preview", "/admin/config/restore"):
+        response = await client.post(path, headers=AUTH, json=bundle)
+        assert response.status_code == 400, (path, response.text)
+        detail = response.json()["detail"]
+        assert key in detail and "at most 24 hours" in detail
+    assert store.rows == before
+    audit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_restore_may_mute_the_administrator_activity_alerts_within_a_day(
+    config_client,
+) -> None:
+    """A day's mute of these types, or any mute of another type, is a confirmed change."""
+    client, _store, _audit = config_client
+    _stock_backup_sources(client._transport.app.state.services.operational_store)
+    bundle = await _exported(client)
+    bundle["site_settings"] += [
+        {
+            "key": "slack_alert_mute:admin_dangerous_action",
+            "value": json.dumps({"until": time.time() + 24 * 3600}),
+            "value_type": "json",
+        },
+        {"key": "slack_alert_mute:provider_down", "value": '{"until": null}', "value_type": "json"},
+    ]
+
+    response = await client.post("/admin/config/restore/preview", headers=AUTH, json=bundle)
+
+    assert response.status_code == 200, response.text
+    assert response.json()["security_changes"] == [
+        "site_settings:slack_alert_mute:admin_dangerous_action",
+        "site_settings:slack_alert_mute:provider_down",
+    ]
+
+
 # --- the password gate on security-relevant settings (review M1) ------------
 
 ATTACKER_TOKEN = "attacker-chosen-admin-token-0123456789abcdef"
@@ -1523,6 +1697,112 @@ async def test_resetting_a_security_setting_needs_the_password_too(console_admin
     )
     assert response.status_code == 200, response.text
     assert store.rows["TRUSTED_PROXIES"].source == "reset"
+
+
+#: The sign-up abuse limits: the value a save sends to lift each, as it is
+#: stored, and a value it may hold.
+SIGN_UP_LIMITS = [
+    ("SIGNUP_RATE_LIMIT_PER_HOUR", 100000, "100000", "5"),
+    ("SIGNUP_RATE_LIMIT_PER_DAY", 100000, "100000", "20"),
+    ("SIGNUP_REQUIRE_RESOLVED_CLIENT_IP", False, "false", "true"),
+    ("UNRESOLVED_SIGNUP_RATE_LIMIT_PER_HOUR", 100000, "100000", "5"),
+    ("UNRESOLVED_SIGNUP_RATE_LIMIT_PER_DAY", 100000, "100000", "20"),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("key", "lifted", "_stored", "held"), SIGN_UP_LIMITS)
+async def test_the_admin_token_cannot_lift_a_sign_up_limit(
+    config_client, key, lifted, _stored, held
+) -> None:
+    """They hold back mass registration: the token can neither change nor reset one."""
+    client, store, audit = config_client
+    store.rows[key] = row(key, held)
+    await app_config.refresh()
+    before = dict(store.rows)
+
+    changed = await client.patch(
+        "/admin/config", headers=AUTH, json={"values": {key: lifted}, "password": "anything"}
+    )
+    reset = await client.request(
+        "DELETE", f"/admin/config/{key}", headers=AUTH, json={"password": "anything"}
+    )
+
+    for refused in (changed, reset):
+        assert refused.status_code == 403, refused.text
+        assert "admin token cannot confirm" in refused.json()["detail"]
+    assert store.rows == before
+    audit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("key", "lifted", "stored", "held"), SIGN_UP_LIMITS)
+async def test_a_sign_up_limit_needs_the_administrators_password(
+    console_admin, key, lifted, stored, held
+) -> None:
+    client, store, audit, _account = console_admin
+    store.rows[key] = row(key, held)
+    await app_config.refresh()
+    before = dict(store.rows)
+
+    for extra in ({}, {"password": "wrong"}):
+        refused = await client.patch(
+            "/admin/config", headers=AUTH, json={"values": {key: lifted}, **extra}
+        )
+        assert refused.status_code == 400
+        assert refused.json()["detail"] == "Current password is incorrect."
+    refused = await client.delete(f"/admin/config/{key}", headers=AUTH)
+    assert refused.status_code == 400
+    assert store.rows == before
+    audit.assert_not_awaited()
+
+    response = await client.patch(
+        "/admin/config", headers=AUTH, json={"values": {key: lifted}, "password": ADMIN_PASSWORD}
+    )
+    assert response.status_code == 200, response.text
+    assert store.rows[key].value == stored
+
+    response = await client.request(
+        "DELETE", f"/admin/config/{key}", headers=AUTH, json={"password": ADMIN_PASSWORD}
+    )
+    assert response.status_code == 200, response.text
+    assert store.rows[key].source == "reset"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("key", "_lifted", "stored", "_held"), SIGN_UP_LIMITS)
+async def test_a_restore_lists_a_sign_up_limit_and_the_admin_token_cannot_make_it(
+    config_client, key, _lifted, stored, _held
+) -> None:
+    """A backup must not be the way around the confirmation a save asks for."""
+    client, store, audit = config_client
+    op_store = client._transport.app.state.services.operational_store
+    _stock_backup_sources(op_store)
+    bundle = await _exported(client)
+    bundle["provider_keys"][0]["api_key"] = "sk-acme-plaintext-1234"
+
+    async def preview() -> list[str]:
+        response = await client.post("/admin/config/restore/preview", headers=AUTH, json=bundle)
+        assert response.status_code == 200, response.text
+        return response.json()["security_changes"]
+
+    assert await preview() == []
+    bundle["app_config"].append({"key": key, "value": stored, "secret": False})
+    changes = await preview()
+    assert changes == [f"app_config:{key}"]
+
+    before = dict(store.rows)
+    audit.reset_mock()
+    refused = await client.post(
+        "/admin/config/restore",
+        headers=AUTH,
+        json={**bundle, "confirm_security_changes": changes, "password": "anything"},
+    )
+
+    assert refused.status_code == 403, refused.text
+    assert "admin token cannot confirm" in refused.json()["detail"]
+    assert store.rows == before
+    audit.assert_not_awaited()
 
 
 # --- a restore that committed is never reported as not made (review L7) -----
@@ -1736,3 +2016,120 @@ async def test_organizations_can_be_turned_off_once_none_exists(console_admin) -
     assert response.status_code == 200, response.text
     assert {stored.key for stored in store.writes[-1]} == {"SITE_CONFIGURATION"}
     op_store.list_organization_names.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_restore_normalizes_legacy_auto_deployment_types_in_catalog_and_routes(
+    console_admin,
+) -> None:
+    """Backups created before explicit deployment types still preview and restore cleanly."""
+    client, store, _audit, _account = console_admin
+    op_store = client._transport.app.state.services.operational_store
+    _stock_backup_sources(op_store)
+    op_store.upsert_provider_route_candidate = AsyncMock()
+    op_store.upsert_provider_route_config = AsyncMock()
+
+    legacy_catalog = {
+        "models": [
+            {
+                "id": "chat-legacy",
+                "name": "Chat Legacy",
+                "provider": "openai_compat",
+                "route": [
+                    {
+                        "kind": "vllm",
+                        "base_url": "http://localhost:8000/v1",
+                        "deployment_type": "auto",
+                    },
+                    {
+                        "kind": "openrouter",
+                        "base_url": "https://openrouter.ai/api/v1",
+                        "deployment_type": "auto",
+                    },
+                    {
+                        "kind": "openai_compat",
+                        "base_url": "http://10.0.0.5:8000/v1",
+                        "deployment_type": "auto",
+                    },
+                    {
+                        "kind": "openai_compat",
+                        "base_url": "${EXAMPLE_UPSTREAM_BASE_URL}",
+                        "deployment_type": "auto",
+                    },
+                ],
+            }
+        ]
+    }
+    bundle = await _exported(client)
+    bundle["app_config"] = [r for r in bundle["app_config"] if r["key"] != "MODEL_CATALOG"] + [
+        {
+            "key": "MODEL_CATALOG",
+            "value": json.dumps(legacy_catalog),
+            "secret": False,
+            "source": "admin",
+        }
+    ]
+    bundle["provider_route_candidates"] = [
+        {
+            "model_id": "chat-legacy",
+            "route_id": "r-lan",
+            "route_type": "on_demand",
+            "provider": "openai_compat",
+            "openrouter_sort": None,
+            "deployment_type": "auto",
+            "base_url": "http://10.0.0.5:8000/v1",
+            "api_key_id": None,
+            "provider_model_id": "served",
+            "quota_limit": None,
+            "concurrency_limit": None,
+            "weight": 1.0,
+            "pricing": None,
+            "capabilities": None,
+            "endpoint_id": None,
+        }
+    ]
+    bundle["provider_route_configs"] = [
+        {
+            "model_id": "chat-legacy",
+            "route_id": "r-override",
+            "provider": "openai_compat",
+            "openrouter_sort": None,
+            "deployment_type": "auto",
+            "base_url": "http://10.0.0.6:8000/v1",
+            "api_key_id": None,
+            "provider_model_id": "served",
+            "quota_limit": None,
+            "concurrency_limit": None,
+        }
+    ]
+    bundle["provider_keys"][0]["api_key"] = "sk-acme-plaintext-1234"
+
+    preview = await client.post("/admin/config/restore/preview", headers=AUTH, json=bundle)
+    assert preview.status_code == 200, preview.text
+    security_changes = preview.json()["security_changes"]
+
+    response = await client.post(
+        "/admin/config/restore",
+        headers=AUTH,
+        json={
+            **bundle,
+            "confirm_security_changes": security_changes,
+            "password": ADMIN_PASSWORD,
+        },
+    )
+    assert response.status_code == 200, response.text
+
+    stored_catalog = json.loads(store.rows["MODEL_CATALOG"].value)
+    routes = stored_catalog["models"][0]["route"]
+    assert routes[0]["deployment_type"] == "self_hosted"
+    assert routes[1]["deployment_type"] == "provider_api"
+    assert "deployment_type" not in routes[2]
+    assert "deployment_type" not in routes[3]
+
+    cand_kwargs = op_store.upsert_provider_route_candidate.await_args.kwargs
+    assert cand_kwargs["deployment_type"] == "provider_api"
+    assert cand_kwargs["deployment_type_inferred"] is True
+
+    cfg_kwargs = op_store.upsert_provider_route_config.await_args.kwargs
+    assert cfg_kwargs["deployment_type"] == "provider_api"
+    assert cfg_kwargs["deployment_type_inferred"] is True

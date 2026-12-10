@@ -68,7 +68,8 @@ application's server only.
 
 A request reaches a reserved model when it carries both:
 
-- an API key the application created through API key authorization, and
+- an API key the application created through API key authorization, which
+  the exchange records on the key and an administrator's key metadata cannot, and
 - the application's secret, in the `X-Application-Secret` header.
 
 Every other request is answered as for a model that does not exist: the
@@ -89,10 +90,13 @@ role. Everything else still applies to the application's requests: the
 account's quota, its disabled models and every allowlist.
 
 Changes apply without a restart, and saving either setting asks the
-administrator to confirm: removing a reservation gives the model to every
-caller its role allows. An entry that names no application, which only an
-environment value can hold, keeps its model from everyone. An application
-with no secret reaches no reserved model.
+administrator to confirm: a reservation gives the model to every user of its
+application, and removing one gives the model to every caller its role allows.
+Creating a model under a reserved id in **Admin → Routing** asks for the same
+confirmation even when the model is for administrators only, and the admin
+token, which cannot confirm, creates no such model. An entry that names no
+application, which only an environment value can hold, keeps its model from
+everyone. An application with no secret reaches no reserved model.
 
 To replace a secret, list the new one beside the old, change the application,
 then remove the old one.
@@ -104,6 +108,69 @@ The application must do its part:
 - Send the secret from its own server, on every request for a reserved model
   and on the model listings it reads, and never give it to a user, a browser
   or code the user controls.
+
+## Make accounts for an application's users
+
+An application can also have the gateway make an account for each of its own
+users, so that they never see the console: for example, an agent service that
+sets up models for its users in one click. The application's server asks for a
+key, and the gateway answers one on the account it made for that user, making
+it the first time.
+
+To turn it on for an application:
+
+1. Give it a secret in `API_KEY_AUTHORIZATION_APPLICATION_SECRETS`, as for
+   reserved models, named by the host of its callback.
+2. Add that host to `API_KEY_AUTHORIZATION_ACCOUNT_APPLICATIONS`, under
+   **Admin → Settings → Integrations**.
+3. Check `API_KEY_AUTHORIZATION_ACCOUNTS_PER_HOUR`: how many accounts each
+   application may have made in an hour, 60 unless set. Accounts it already
+   made still get keys past it, and 0 makes no new one.
+
+From the application's server:
+
+```text
+POST /v1/auth/application-accounts
+X-Application-Secret: <secret>
+Content-Type: application/json
+
+{"application": "<callback host>", "handle": "<handle>"}
+```
+
+The handle stands for one of the application's users: 32 to 128 URL-safe
+characters (`A`–`Z`, `a`–`z`, `0`–`9`, `-` and `_`), random, made for this
+alone and sent unchanged every time. The gateway binds each handle to the
+account it made for it and comes back to that account on every later request.
+It never matches a handle to an email or to any other account, and stores only
+the handle's SHA-256.
+
+A `200` answers `{"key": "<API key>"}`. The key is an ordinary key on that
+account, labelled with the application as a key from the consent page is, so
+it reaches the models reserved for the application. Each request revokes the
+account's earlier keys for the application: the application holds one, the
+newest.
+
+The account is active, with the role and quota new accounts get. It has no
+email, password or phone, so nobody signs in to it, and its login name starts
+with `app-`. It confirmed nothing at sign-up, so none of its requests is
+exported for research. Suspend or delete it like any other account, and the
+application gets no key for its handle. Once the account is permanently
+deleted, the handle gets a new account the next time it is asked for.
+
+Errors are JSON in OAuth's shape:
+
+| Status | `error` | Meaning |
+|---|---|---|
+| 400 | `invalid_request` | The handle is missing, or is not 32 to 128 URL-safe characters |
+| 401 | `invalid_client` | The application is not listed, or the secret is wrong |
+| 403 | `access_denied` | The account may not create keys, for example because it was suspended |
+| 404 | `not_configured` | No application is listed |
+| 409 | `key_limit_reached` | The account already holds the most active API keys it may |
+| 429 | `account_limit_reached` | The application made as many accounts this hour as it may |
+| 429 | `rate_limited` | Too many failed requests came from this address. Wait as long as `Retry-After` says |
+
+Until first-run setup has made the administrator, it answers 503, as sign-up
+does: the first account must be the administrator's.
 
 ## What the user sees
 
@@ -190,8 +257,17 @@ Each code gets one exchange attempt, whatever its outcome.
   browser only to an address the gateway built.
 - The key belongs to the user's own account and spends its quota. Revoking it
   on the API keys page cuts the application off.
+- An administrator who suspends an account's API keys or gives them an expiry
+  (`PATCH /admin/api-keys/{user_id}`) does so for the account: while its keys
+  are suspended, or once their expiry has passed, neither flow gives it a key,
+  and a key it gets expires no later than they do.
 - Failed exchanges are limited for each client address.
 - A reserved model needs the application's secret as well as its key, so a key
   the user copies out of the application does not reach it. The gateway cannot
   tell which program the application's server sends a request for: an
   application that relays whatever its users run reaches the model for them.
+- An application that may make accounts can have one made for any handle, so
+  its secret is a credential for that too: it stays on the application's
+  server, and one that leaks is replaced as a reserved model's secret is. A
+  request with a wrong secret counts against the client address, as a failed
+  exchange does.

@@ -59,7 +59,11 @@ account, so its identity provider decides who can sign in.
   every way in, so that it can sign in when the identity provider is not
   available. An address in `ADMIN_EMAILS` counts when the account has the
   role. The account gets it at the next start of the gateway or at its next
-  sign-in, while its role is still `free`.
+  sign-in or token refresh, while its role is still `free` and its address is
+  verified. With `ADMIN_TWO_FACTOR_REQUIRED` on it also needs an authenticator
+  first, which a member cannot add without a password: give a member the role
+  on the host with `ops/admin/create_admin.py`, after which it can set a
+  password and add one.
 - An API key is not a sign-in. The keys of a member work until the member is
   removed or a key is revoked.
 - `python -m serving.auth.reset_password` refuses a member too.
@@ -99,11 +103,11 @@ gateway handles each action a member can take on its own account this way:
 | Link an organization account (`POST /auth/sso/identities/link`, the link that waits) | Only one of a connection of its organization |
 | Disconnect an organization account | Refused for the one of its organization (409, `error.type` `organization_identity`). Another one can go, never the last way in (`last_sign_in_method`) |
 | Set, change or reset a password, the command-line reset | Refused |
-| Change the email (`POST /auth/email/bind`, and a link sent before the account became a member) | Refused (403): the email keeps the account in the organization's domains |
+| Change the email (`POST /auth/email/bind`, and confirming a link sent before the account became a member) | Refused (403): the email keeps the account in the organization's domains |
 | Delete the account (`POST /auth/delete-account`) | Refused (403). An organization administrator removes the member instead |
 | Confirm a sensitive action | At a connection of its organization only. A password or a phone code does not confirm |
 | Bind a phone | Allowed. The phone signs nothing in and confirms nothing |
-| Two-factor authentication | Allowed. It adds a step to the sign-in. Turning it off is confirmed at the identity provider |
+| Two-factor authentication | Not added here: adding an authenticator takes a password, and the identity provider asks for its own second factor. One added before the account joined stays, and removing it takes a recent code. No sign-in asks for a code; see [Requiring two-factor authentication of administrators](deployment.md#requiring-two-factor-authentication-of-administrators) for where one is asked |
 | Name and avatar | Allowed |
 | API keys, projects | Allowed. The organization sees the keys by name and can revoke one |
 | Sign out, switch accounts | Allowed |
@@ -272,7 +276,8 @@ allow.
   `GET /user/organization/members/{user_id}/models` returns the models that
   you let the member use, and the two lists. The organization can turn off
   only those models. Its list does not apply to an organization administrator
-  or to an account with the `admin` role.
+  or to an account with the `admin` role, and for these accounts the `GET`
+  answers 409 as the change does.
 - **API keys.** An organization administrator revokes one API key of a member,
   as the owner of the key does in the console. The key stays revoked, and the
   member can make a new one. `key_id` is the `id` of the key in the panel of

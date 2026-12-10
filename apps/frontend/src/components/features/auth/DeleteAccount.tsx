@@ -108,7 +108,7 @@ export function DangerZone() {
           type="button"
           onClick={() => setOpen(true)}
           disabled={proof === 'admin' || proof === 'unavailable'}
-          className="shrink-0 rounded-md border border-red-300 bg-white px-3 py-2 text-sm font-medium text-red-700 hover:bg-red-50 focus:outline-none focus:ring-2 focus:ring-red-600 focus:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+          className="shrink-0 self-end rounded-md border border-red-300 bg-white px-3 py-2 text-sm font-medium text-red-700 hover:bg-red-50 focus:outline-none focus:ring-2 focus:ring-red-600 focus:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 sm:self-auto"
         >
           {t('account.delete.open', 'Delete account')}
         </button>
@@ -118,6 +118,7 @@ export function DangerZone() {
           user={user}
           proof={proof}
           contactEmail={contactEmail}
+          showAgent={features.agents}
           onClose={() => setOpen(false)}
         />
       ) : null}
@@ -126,6 +127,7 @@ export function DangerZone() {
           user={user}
           proof={reauth}
           contactEmail={contactEmail}
+          showAgent={features.agents}
           onClose={() => setOpen(false)}
         />
       ) : null}
@@ -137,12 +139,15 @@ function DeleteAccountDialog({
   user,
   proof,
   contactEmail,
+  showAgent,
   onClose,
 }: {
   user: AuthUser;
   /** A password, a code sent to the account's phone, or its identity provider. */
   proof: 'password' | 'phone' | SsoReauth;
   contactEmail: string | undefined;
+  /** Whether the deployment has an Agent bridge this account may be signed out of. */
+  showAgent: boolean;
   onClose: () => void;
 }) {
   const { deleteAccount } = useAuth();
@@ -235,11 +240,11 @@ function DeleteAccountDialog({
   };
 
   const inputClass =
-    'mt-1.5 w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm shadow-sm focus:border-red-500 focus:outline-none focus:ring-2 focus:ring-red-500/20';
+    'mt-1.5 w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900 shadow-sm focus:border-gray-500 focus:outline-none focus:ring-2 focus:ring-gray-500/20';
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 px-4"
+      className="fixed inset-0 !m-0 z-50 flex items-center justify-center bg-black/40 px-4"
       onClick={() => {
         if (!busy) onClose();
       }}
@@ -249,7 +254,7 @@ function DeleteAccountDialog({
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
-        className="w-full max-w-md rounded-xl bg-white p-5 shadow-lg"
+        className="w-full max-w-md rounded-xl bg-white p-5 shadow-lg ring-1 ring-gray-200"
         onClick={(event) => event.stopPropagation()}
       >
         <h3 id={titleId} className="text-[15px] font-semibold text-gray-900">
@@ -260,10 +265,12 @@ function DeleteAccountDialog({
           <ul className="list-disc space-y-1 pl-5">
             <li>{t('account.delete.will_revoke', 'revoke all of its API keys at once;')}</li>
             <li>
-              {t(
-                'account.delete.will_sign_out',
-                'sign it out on every device, the Agent included.',
-              )}
+              {showAgent
+                ? t(
+                    'account.delete.will_sign_out',
+                    'sign it out on every device, the Agent included.',
+                  )
+                : t('account.delete.will_sign_out_plain', 'sign it out on every device.')}
             </li>
           </ul>
           <p>{historyKept(t, contactEmail)}</p>
@@ -297,7 +304,7 @@ function DeleteAccountDialog({
           ) : proof === 'password' ? (
             <div>
               <label htmlFor={secretId} className="block text-[13px] text-gray-700">
-                {t('account.delete.password', 'Your password')}
+                {t('account.delete.password', 'Current password')}
               </label>
               <input
                 id={secretId}
@@ -330,7 +337,7 @@ function DeleteAccountDialog({
               type="button"
               onClick={onClose}
               disabled={busy}
-              className="rounded-md px-3 py-1.5 text-[13px] font-medium text-gray-700 hover:bg-gray-100 disabled:opacity-40"
+              className="rounded-md border border-gray-200 bg-white px-3 py-1.5 text-[13px] font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-40"
             >
               {t('common.cancel', 'Cancel')}
             </button>
@@ -338,7 +345,7 @@ function DeleteAccountDialog({
               type="submit"
               disabled={!canDelete}
               aria-busy={busy || undefined}
-              className="rounded-md bg-red-600 px-3 py-1.5 text-[13px] font-medium text-white hover:bg-red-700 focus:outline-none focus:ring-2 focus:ring-red-600 focus:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-40"
+              className="rounded-md bg-red-600 px-3 py-1.5 text-[13px] font-medium text-white hover:bg-red-700 focus:outline-none focus:ring-2 focus:ring-red-600 focus:ring-offset-2 disabled:cursor-not-allowed disabled:bg-red-300 disabled:text-red-900"
             >
               {busy
                 ? t('account.delete.deleting', 'Deleting…')

@@ -8,6 +8,14 @@
 import { NextRequest } from 'next/server';
 import { describe, expect, it, vi } from 'vitest';
 
+import {
+  FRAMEABLE_POLICY,
+  FRAMING,
+  ORIGIN_WIDE_HEADERS,
+  WORKER_SCRIPT,
+  widestWorkerScope,
+} from '@/test-utils/proxiedApps';
+
 import { GET, POST } from './route';
 
 const VERIFY_URL = '/internal/verify-admin';
@@ -19,7 +27,7 @@ type Upstream = (url: string, init: RequestInit) => Response | Promise<Response>
  * FastAPI, `upstream` for pgAdmin; either may be omitted by a test that
  * expects it never to be reached.
  */
-function stubFetch(handlers: { verify?: () => Response | Promise<Response>; upstream?: Upstream }) {
+function stubFetch(handlers: { verify?: Upstream; upstream?: Upstream }) {
   const verify = vi.fn(handlers.verify ?? (() => new Response(null, { status: 500 })));
   const upstream = vi.fn(handlers.upstream ?? (() => new Response('pgadmin', { status: 200 })));
 
@@ -27,7 +35,7 @@ function stubFetch(handlers: { verify?: () => Response | Promise<Response>; upst
     'fetch',
     vi.fn((input: RequestInfo | URL, init: RequestInit = {}) => {
       const url = String(input);
-      return url.includes(VERIFY_URL) ? verify() : upstream(url, init);
+      return url.includes(VERIFY_URL) ? verify(url, init) : upstream(url, init);
     }),
   );
 
@@ -99,6 +107,34 @@ describe('pgAdmin proxy — denial', () => {
 
     expect(response.status).toBe(403);
     expect(upstream).not.toHaveBeenCalled();
+  });
+});
+
+describe('pgAdmin proxy — the admin check', () => {
+  it("asks with the browser's cookie and User-Agent", async () => {
+    const { verify } = stubFetch({ verify: () => new Response(null, { status: 200 }) });
+    const userAgent = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5) Chrome/131.0';
+
+    await GET(
+      request('/pgadmin/', {
+        cookie: 'refresh_token=admin',
+        headers: { 'user-agent': userAgent },
+      }),
+    );
+
+    expect(verify).toHaveBeenCalledOnce();
+    const headers = new Headers(verify.mock.calls[0][1].headers);
+    expect(headers.get('cookie')).toBe('refresh_token=admin');
+    expect(headers.get('user-agent')).toBe(userAgent);
+  });
+
+  it('sends no User-Agent of its own when the browser sent none', async () => {
+    const { verify } = stubFetch({ verify: () => new Response(null, { status: 200 }) });
+
+    await GET(request('/pgadmin/', { cookie: 'refresh_token=admin' }));
+
+    const headers = new Headers(verify.mock.calls[0][1].headers);
+    expect(headers.has('user-agent')).toBe(false);
   });
 });
 
@@ -190,6 +226,184 @@ describe('pgAdmin proxy — forwarding', () => {
     ]);
   });
 
+  // pgAdmin is served on the console's origin, so a file it serves back with no
+  // type, sniffed into a page, would run as the console. It sets its own
+  // headers; the proxy always turns sniffing off, and fills in framing where
+  // pgAdmin leaves it out.
+  it('adds nosniff and same-origin framing when pgAdmin sets neither', async () => {
+    stubFetch({
+      verify: () => new Response(null, { status: 200 }),
+      upstream: () => new Response(new TextEncoder().encode('<script>steal()</script>')),
+    });
+
+    const response = await GET(request('/pgadmin/browser/', admin));
+
+    expect(response.headers.get('content-type')).toBeNull();
+    expect(response.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(response.headers.get('x-frame-options')).toBe('SAMEORIGIN');
+  });
+
+  it('keeps pgAdmin’s own X-Frame-Options', async () => {
+    stubFetch({
+      verify: () => new Response(null, { status: 200 }),
+      upstream: () =>
+        new Response('<html>pgadmin</html>', {
+          headers: {
+            'content-type': 'text/html; charset=utf-8',
+            'x-content-type-options': 'nosniff',
+            'x-frame-options': 'DENY',
+          },
+        }),
+    });
+
+    const response = await GET(request('/pgadmin/browser/', admin));
+
+    expect(response.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(response.headers.get('x-frame-options')).toBe('DENY');
+  });
+
+  // A browser lets any site frame a response whose X-Frame-Options is neither
+  // DENY nor SAMEORIGIN, so pgAdmin's own is relayed only when it is one of
+  // those two -- its default SAMEORIGIN, which frames its own panels, among
+  // them -- and SAMEORIGIN is sent otherwise, with a frame-ancestors policy to
+  // match.
+  it.each(FRAMING)(
+    'relays pgAdmin’s X-Frame-Options "%s" as "%s"',
+    async (sent, relayed, policy) => {
+      stubFetch({
+        verify: () => new Response(null, { status: 200 }),
+        upstream: () =>
+          new Response('<html>pgadmin</html>', {
+            headers: { 'content-type': 'text/html; charset=utf-8', 'x-frame-options': sent },
+          }),
+      });
+
+      const response = await GET(request('/pgadmin/browser/', admin));
+
+      expect(response.headers.get('x-frame-options')).toBe(relayed);
+      expect(response.headers.get('content-security-policy')).toBe(policy);
+    },
+  );
+
+  // A browser obeys a frame-ancestors directive in place of X-Frame-Options,
+  // so pgAdmin's own policy could let any site frame it. It enforces every
+  // policy a response sends: the console's follows pgAdmin's, which is relayed
+  // as sent.
+  it.each([
+    ['SAMEORIGIN', "frame-ancestors 'self'"],
+    ['DENY', "frame-ancestors 'none'"],
+  ])('adds a frame-ancestors policy after pgAdmin’s own, with %s', async (framing, policy) => {
+    stubFetch({
+      verify: () => new Response(null, { status: 200 }),
+      upstream: () =>
+        new Response('<html>pgadmin</html>', {
+          headers: {
+            'content-type': 'text/html; charset=utf-8',
+            'content-security-policy': FRAMEABLE_POLICY,
+            'x-frame-options': framing,
+          },
+        }),
+    });
+
+    const response = await GET(request('/pgadmin/browser/', admin));
+
+    expect(response.headers.get('content-security-policy')).toBe(`${FRAMEABLE_POLICY}, ${policy}`);
+  });
+
+  // `nosniff` is the header's only meaningful value. Any other pgAdmin sends
+  // leaves sniffing on -- of several, a browser reads the first -- so it is
+  // replaced, whatever it says.
+  it.each(['none', '', 'none, nosniff'])(
+    'sends nosniff in place of pgAdmin’s own X-Content-Type-Options "%s"',
+    async (value) => {
+      stubFetch({
+        verify: () => new Response(null, { status: 200 }),
+        upstream: () =>
+          new Response(new TextEncoder().encode('<script>steal()</script>'), {
+            headers: { 'x-content-type-options': value, 'x-frame-options': 'DENY' },
+          }),
+      });
+
+      const response = await GET(request('/pgadmin/browser/', admin));
+
+      expect(response.headers.get('x-content-type-options')).toBe('nosniff');
+      expect(response.headers.get('x-frame-options')).toBe('DENY');
+    },
+  );
+
+  // pgAdmin setting nosniff itself still gets same-origin framing.
+  it('adds same-origin framing to a response that sets only nosniff', async () => {
+    stubFetch({
+      verify: () => new Response(null, { status: 200 }),
+      upstream: () =>
+        new Response('<html>pgadmin</html>', {
+          headers: {
+            'content-type': 'text/html; charset=utf-8',
+            'x-content-type-options': 'nosniff',
+          },
+        }),
+    });
+
+    const response = await GET(request('/pgadmin/browser/', admin));
+
+    expect(response.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(response.headers.get('x-frame-options')).toBe('SAMEORIGIN');
+  });
+
+  // A browser lets a service worker claim the directory of its script, or what
+  // Service-Worker-Allowed names instead. The directory of a script at the bare
+  // /pgadmin is `/`: a worker served there, header or no header, would answer
+  // for every page of the console. Whatever pgAdmin sends, a worker it serves
+  // stays under /pgadmin, and no wider than its own directory.
+  it.each([
+    // The path, pgAdmin's own Service-Worker-Allowed ('' for none), and the
+    // widest scope a worker served there may claim.
+    ['/pgadmin', '', '/pgadmin/'],
+    ['/pgadmin', '/', '/pgadmin/'],
+    ['/pgadmin/sw.js', '/', '/pgadmin/'],
+    ['/pgadmin/browser/js/sw.js', '/pgadmin/', '/pgadmin/browser/js/'],
+  ])(
+    'keeps a service worker served at %s, with Service-Worker-Allowed "%s", to %s',
+    async (path, allowed, scope) => {
+      stubFetch({
+        verify: () => new Response(null, { status: 200 }),
+        upstream: () =>
+          new Response(WORKER_SCRIPT, {
+            headers: {
+              'content-type': 'text/javascript',
+              ...(allowed ? { 'service-worker-allowed': allowed } : {}),
+            },
+          }),
+      });
+
+      const response = await GET(request(path, admin));
+
+      expect(widestWorkerScope(path, response)).toBe(scope);
+      expect(response.headers.get('service-worker-allowed')).toBe(scope);
+      expect(response.headers.get('content-type')).toBe('text/javascript');
+    },
+  );
+
+  it('relays no header that acts on the whole origin', async () => {
+    const csp = "default-src 'self'";
+    stubFetch({
+      verify: () => new Response(null, { status: 200 }),
+      upstream: () =>
+        new Response('<html>pgadmin</html>', {
+          headers: { ...ORIGIN_WIDE_HEADERS, 'content-security-policy': csp },
+        }),
+    });
+
+    const response = await GET(request('/pgadmin/browser/', admin));
+
+    for (const name of Object.keys(ORIGIN_WIDE_HEADERS)) {
+      expect(response.headers.has(name), name).toBe(false);
+    }
+    // One that acts on this response alone is pgAdmin's to set; the console's
+    // frame-ancestors policy follows it.
+    expect(response.headers.get('content-security-policy')).toBe(`${csp}, frame-ancestors 'self'`);
+  });
+
   it('folds a redirect aimed at the container back to a path', async () => {
     // The container name resolves nowhere in a browser, so an absolute
     // redirect built from the Host pgAdmin saw would strand the client.
@@ -247,6 +461,85 @@ describe('pgAdmin proxy — forwarding', () => {
     const response = await GET(request('/pgadmin/', admin));
 
     expect(response.headers.get('location')).toBe('/pgadmin/login');
+  });
+
+  // Resolving dot segments can leave a path that starts with two slashes,
+  // which a browser reads as another site: `/pgadmin/..//evil.example/` stays
+  // on this one as pgAdmin sent it, but folded to `//evil.example/` it would
+  // leave. A relative Location that would not fold to a path under /pgadmin is
+  // relayed as is.
+  it.each([
+    '/pgadmin/..//evil.example/',
+    '/..//evil.example',
+    '/.//evil.example',
+    '/pgadmin/%2e%2e//evil.example/',
+    '/pgadmin/../\\evil.example/',
+  ])('never folds %s into an address on another site', async (location) => {
+    stubFetch({
+      verify: () => new Response(null, { status: 200 }),
+      upstream: () => new Response(null, { status: 302, headers: { location } }),
+    });
+
+    const response = await GET(request('/pgadmin/login', admin));
+
+    const relayed = response.headers.get('location') ?? '';
+    expect(relayed).toBe(location);
+    expect(new URL(relayed, 'https://freeinference.org/pgadmin/login').origin).toBe(
+      'https://freeinference.org',
+    );
+  });
+
+  // One that names the container outside /pgadmin is not relayed either: the
+  // browser would be shown the container's name, which resolves nowhere, or
+  // through a DNS search domain on some other host of the visitor's network.
+  // It becomes a path on the console's origin, where pgAdmin could send the
+  // visitor anyway, its leading slashes made one.
+  it.each([
+    ['http://pgadmin//evil.example/x', '/evil.example/x'],
+    ['http://pgadmin/\\evil.example', '/evil.example'],
+    ['http://pgadmin:3001/pgadmin/..//evil.example/', '/evil.example/'],
+    ['//pgadmin//evil.example/x?y=1', '/evil.example/x?y=1'],
+    ['/\\pgadmin/elsewhere', '/elsewhere'],
+    ['http://pgadmin/elsewhere#top', '/elsewhere#top'],
+  ])('turns %s, which names the container, into %s on the console', async (location, expected) => {
+    stubFetch({
+      verify: () => new Response(null, { status: 200 }),
+      upstream: () => new Response(null, { status: 302, headers: { location } }),
+    });
+
+    const response = await GET(request('/pgadmin/login', admin));
+
+    const folded = response.headers.get('location') ?? '';
+    expect(folded).toBe(expected);
+    expect(new URL(folded, 'https://freeinference.org/pgadmin/login').origin).toBe(
+      'https://freeinference.org',
+    );
+  });
+
+  it('folds a redirect through dot segments to the path under /pgadmin it names', async () => {
+    stubFetch({
+      verify: () => new Response(null, { status: 200 }),
+      upstream: () =>
+        new Response(null, {
+          status: 302,
+          headers: { location: 'http://pgadmin/pgadmin/browser/../login?x=1' },
+        }),
+    });
+
+    const response = await GET(request('/pgadmin/', admin));
+
+    expect(response.headers.get('location')).toBe('/pgadmin/login?x=1');
+  });
+
+  it('leaves a redirect elsewhere on the console alone', async () => {
+    stubFetch({
+      verify: () => new Response(null, { status: 200 }),
+      upstream: () => new Response(null, { status: 302, headers: { location: '/login?next=1' } }),
+    });
+
+    const response = await GET(request('/pgadmin/', admin));
+
+    expect(response.headers.get('location')).toBe('/login?next=1');
   });
 
   it('reports a stopped pgAdmin as a bad gateway', async () => {

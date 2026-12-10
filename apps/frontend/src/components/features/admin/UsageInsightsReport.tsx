@@ -25,7 +25,7 @@ export function UsageInsightsReport({ result }: { result: UsageInsightsResponse 
         </ReactMarkdown>
       </div>
       <p
-        className="mt-5 border-t border-gray-100 pt-3 text-[11px] text-gray-400"
+        className="mt-5 border-t border-gray-100 pt-3 text-[11px] text-gray-500"
         suppressHydrationWarning
       >
         Generated {new Date(result.generated_at).toLocaleString('en-US')} · model {result.model} ·{' '}
@@ -68,13 +68,13 @@ export function UsageInsightsSampleList({ result }: { result: UsageInsightsSampl
               )}
             </div>
             {sample.user_agent && (
-              <div className="mt-0.5 truncate text-[11px] text-gray-400" title={sample.user_agent}>
+              <div className="mt-0.5 truncate text-[11px] text-gray-500" title={sample.user_agent}>
                 {sample.user_agent}
               </div>
             )}
             {sample.system_opener && (
               <div className="mt-1 text-[12px] text-gray-500">
-                <span className="font-medium text-gray-400">system</span>{' '}
+                <span className="font-medium text-gray-500">system</span>{' '}
                 <span className="whitespace-pre-wrap break-words">{sample.system_opener}</span>
               </div>
             )}
@@ -82,13 +82,13 @@ export function UsageInsightsSampleList({ result }: { result: UsageInsightsSampl
               <ul className="mt-1 space-y-1">
                 {sample.user_messages.map((msg, j) => (
                   <li key={j} className="text-[12px] leading-relaxed text-gray-800">
-                    <span className="font-medium text-gray-400">user</span>{' '}
+                    <span className="font-medium text-gray-500">user</span>{' '}
                     <span className="whitespace-pre-wrap break-words">{msg}</span>
                   </li>
                 ))}
               </ul>
             ) : (
-              <div className="mt-1 text-[12px] italic text-gray-400">user: none captured</div>
+              <div className="mt-1 text-[12px] italic text-gray-500">user: none captured</div>
             )}
           </li>
         ))}

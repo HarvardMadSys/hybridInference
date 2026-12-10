@@ -72,7 +72,7 @@ it('creates shared limits and leaves blank limits unset', async () => {
   await waitFor(() => expect(onClose).toHaveBeenCalled());
 });
 
-it('sends null when every model is allowed', async () => {
+it('selects every model in the restricted list when Select all is used', async () => {
   const dialog = openCreate();
   fireEvent.change(within(dialog).getByLabelText('Name'), { target: { value: 'Everything' } });
   fireEvent.click(within(dialog).getByLabelText('Only the models selected below'));
@@ -80,7 +80,10 @@ it('sends null when every model is allowed', async () => {
   fireEvent.click(within(dialog).getByRole('button', { name: 'Create Project' }));
   await waitFor(() =>
     expect(state.create).toHaveBeenCalledWith(
-      expect.objectContaining({ name: 'Everything', allowed_models: null }),
+      expect.objectContaining({
+        name: 'Everything',
+        allowed_models: ['model-one', 'model-two'],
+      }),
     ),
   );
 });
@@ -133,7 +136,7 @@ it('archives only after confirming, saying the keys stop working', async () => {
   const onClose = vi.fn();
   render(<ProjectDialogs dialog={{ mode: 'archive', project: CI }} onClose={onClose} />);
   const dialog = screen.getByRole('dialog');
-  expect(within(dialog).getByText(/Archive CI\? Its keys stop working/)).toBeInTheDocument();
+  expect(within(dialog).getByText(/Archive "CI"\? Its keys stop working/)).toBeInTheDocument();
   expect(state.archive).not.toHaveBeenCalled();
   fireEvent.click(within(dialog).getByRole('button', { name: 'Archive' }));
   await waitFor(() => expect(state.archive).toHaveBeenCalledWith('proj_ci'));

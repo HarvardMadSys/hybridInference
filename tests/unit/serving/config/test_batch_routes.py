@@ -429,3 +429,233 @@ def test_a_messages_batch_item_is_sent_only_to_a_batch_allowed_route():
         _pick_dispatch_adapter(MODEL, MODEL, only_cloud, "internal", batch_routes_only=True)
     assert refused.value.status_code == 400
     assert refused.value.detail == batch_route_refusal(MODEL)
+
+
+# -- lab routes: batch work only, while their machine is switched on -------------------
+
+LAB_ID = "mixed-model:local-19301"
+
+
+def _lab(lab_machine: object = "lab-a", base_url: str = "https://lab.example.test/v1") -> _Route:
+    """A lab route; its locality does not matter, so this one reads as a cloud host."""
+    route = _Route("lab", base_url, endpoint_id=LAB_ID)
+    route.config.route_metadata = {"lab_machine": lab_machine}
+    return route
+
+
+def _lab_switches(*, on: bool = True, machine_on: bool = True):
+    from serving.config.lab_machines import LabMachine, LabMachineResolver, LabMachinesDocument
+
+    lab = LabMachineResolver(store=None)
+    lab.set_document(
+        LabMachinesDocument(enabled=on, machines={"lab-a": LabMachine(enabled=machine_on)})
+    )
+    return lab
+
+
+def _lab_resolver(
+    *, on: bool = True, machine_on: bool = True, choices: dict | None = None
+) -> BatchRouteResolver:
+    resolver = BatchRouteResolver(
+        store=None, lab_machines=_lab_switches(on=on, machine_on=machine_on)
+    )
+    for (model_id, route_id), allowed in (choices or {}).items():
+        resolver.set_choice(model_id, route_id, allowed)
+    return resolver
+
+
+@pytest.mark.parametrize(
+    ("on", "machine_on", "choice", "allowed"),
+    [
+        (True, True, None, True),
+        (True, True, True, True),
+        (True, True, False, False),
+        (False, True, None, False),
+        (False, True, True, False),
+        (True, False, None, False),
+        (True, False, True, False),
+    ],
+)
+def test_a_lab_route_needs_both_switches_on_then_its_choice(on, machine_on, choice, allowed):
+    from serving.config.batch_routes import route_batch_allowed
+
+    lab = _lab()
+    choices = {} if choice is None else {(MODEL, LAB_ID): choice}
+    resolver = _lab_resolver(on=on, machine_on=machine_on, choices=choices)
+
+    assert route_batch_allowed(resolver, MODEL, lab) is allowed
+    assert default_batch_allowed(lab) is True, "a lab route's default ignores its locality"
+
+
+def test_a_lab_route_is_off_without_switches_or_with_an_invalid_machine_id():
+    from serving.config.batch_routes import route_batch_allowed, route_batch_paused
+
+    assert route_batch_allowed(None, MODEL, _lab()) is False
+    assert route_batch_allowed(BatchRouteResolver(store=None), MODEL, _lab()) is False
+    # A typo names no machine any switch turns on; nor does it count as paused.
+    resolver = _lab_resolver()
+    assert route_batch_allowed(resolver, MODEL, _lab("Lab A")) is False
+    assert route_batch_paused(resolver, MODEL, _lab("Lab A")) is False
+
+
+def test_a_lab_route_joins_the_batch_range_only_while_switched_on():
+    local, lab = _local(), _lab()
+    router = _router((local, 1.0), (lab, 1.0), resolver=_lab_resolver(on=False))
+    assert batch_endpoint_scope(router, MODEL) == frozenset({LOCAL_ID})
+
+    router.batch_route_resolver = _lab_resolver()
+    assert batch_endpoint_scope(router, MODEL) == frozenset({LOCAL_ID, LAB_ID})
+    # Not for a model another strategy routes.
+    assert batch_endpoint_scope(router, MODEL, lab_routes=False) == frozenset({LOCAL_ID})
+
+
+def test_a_model_whose_only_batch_routes_are_lab_routes_switched_off_is_paused():
+    from serving.config.batch_routes import batch_route_paused
+
+    router = _router((_cloud(), 1.0), (_lab(), 1.0), resolver=_lab_resolver(on=False))
+    services = types.SimpleNamespace(router=router, embedding_adapters={})
+    assert batch_route_available(services, MODEL) is False
+    assert batch_route_paused(services, MODEL) is True
+
+    router.batch_route_resolver = _lab_resolver()
+    assert batch_route_available(services, MODEL) is True
+    assert batch_route_paused(services, MODEL) is False
+
+    # Switching the machine on would not help: unavailable, not paused.
+    router.batch_route_resolver = _lab_resolver(on=False, choices={(MODEL, LAB_ID): False})
+    assert batch_route_paused(services, MODEL) is False
+    # Another batch route keeps it available, and so not paused either.
+    router.batch_route_resolver = _lab_resolver(on=False, choices={(MODEL, CLOUD_ID): True})
+    assert batch_route_available(services, MODEL) is True
+    assert batch_route_paused(services, MODEL) is False
+
+
+class _Registry:
+    """The model router registry's surface the lab gate reads."""
+
+    def __init__(self, name: str, router: Any) -> None:
+        self.name, self.router = name, router
+
+    def get_router_name(self, model_id: str) -> str:
+        return self.name
+
+    def get_router(self, model_id: str) -> Any:
+        return self.router
+
+
+@pytest.mark.parametrize(
+    ("strategy", "same_router", "served"),
+    [("fixed", True, True), ("fixed", False, False), ("routewise", True, False)],
+)
+def test_lab_routes_take_batch_work_only_under_the_shared_fixed_router(
+    strategy, same_router, served
+):
+    from serving.config.batch_routes import batch_route_paused, lab_routes_served
+
+    router = _router((_cloud(), 1.0), (_lab(), 1.0), resolver=_lab_resolver())
+    registry = _Registry(strategy, router if same_router else object())
+    services = types.SimpleNamespace(
+        router=router, embedding_adapters={}, model_router_registry=registry
+    )
+
+    assert lab_routes_served(router, registry, MODEL) is served
+    assert batch_route_available(services, MODEL) is served
+    # Under another strategy the model has no batch route at all: never paused.
+    router.batch_route_resolver = _lab_resolver(on=False)
+    assert batch_route_paused(services, MODEL) is served
+
+
+async def test_a_batch_item_runs_on_a_lab_route_only_while_it_is_switched_on():
+    cloud, lab = _cloud(), _lab()
+    router = _router((cloud, 1000.0), (lab, 0.001), resolver=_lab_resolver())
+    app, services = _services(router)
+
+    for item_id in range(1, 6):
+        assert (await _dispatch(app, services, "chat", item_id)).error is None
+    assert (cloud.calls, lab.calls) == (0, 5)
+
+
+@pytest.mark.parametrize("target", ["chat", "responses"])
+async def test_a_batch_item_whose_lab_routes_went_off_is_paused_not_failed(target):
+    from serving.config.batch_routes import BATCH_PAUSED_RETRY_SECONDS, BATCH_ROUTE_PAUSED
+
+    cloud, lab = _cloud(), _lab()
+    app, services = _services(_router((cloud, 1.0), (lab, 1.0), resolver=_lab_resolver(on=False)))
+
+    result = await _dispatch(app, services, target)
+
+    assert (cloud.calls, lab.calls) == (0, 0)
+    assert result.paused is True
+    assert result.retryable is True
+    assert result.requeue_after == BATCH_PAUSED_RETRY_SECONDS
+    assert result.error["code"] == BATCH_ROUTE_PAUSED
+
+
+async def test_a_messages_batch_item_whose_lab_routes_went_off_is_paused_not_failed():
+    from serving.config.batch_routes import BATCH_ROUTE_PAUSED
+
+    app, services = _services(
+        _router((_cloud(), 1.0), (_lab(), 1.0), resolver=_lab_resolver(on=False))
+    )
+
+    result = await dispatch_item(
+        app=app,
+        services=services,
+        user_ctx=_OWNER,
+        body={"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8},
+        batch_id="b",
+        target="messages",
+        item_id=1,
+        attempt=1,
+        protocol_profile="2023-06-01",
+    )
+
+    assert result.paused is True
+    assert result.error["code"] == BATCH_ROUTE_PAUSED
+
+
+def test_a_messages_batch_item_picks_a_lab_route_only_when_it_may():
+    from fastapi import HTTPException
+
+    from serving.config.batch_routes import BatchRoutesPaused
+    from serving.servers.routers.anthropic_messages import _pick_dispatch_adapter
+
+    cloud, lab = _cloud(), _lab()
+    # The lab route first: this surface takes the first eligible route in order.
+    router = _router((lab, 1.0), (cloud, 1.0), resolver=_lab_resolver())
+
+    # Online traffic never gets the lab route, nor a batch item another strategy routes.
+    assert _pick_dispatch_adapter(MODEL, MODEL, router, "internal") is cloud
+    # lab_routes counts only for a batch item: online traffic that passed it still
+    # gets the cloud route.
+    assert _pick_dispatch_adapter(MODEL, MODEL, router, "internal", lab_routes=True) is cloud
+    lab_only = _router((lab, 1.0), resolver=_lab_resolver())
+    with pytest.raises(HTTPException) as unservable:
+        _pick_dispatch_adapter(MODEL, MODEL, lab_only, "internal", lab_routes=True)
+    assert unservable.value.status_code == 503
+    pick = _pick_dispatch_adapter(
+        MODEL, MODEL, router, "internal", batch_routes_only=True, lab_routes=True
+    )
+    assert pick is lab
+    with pytest.raises(HTTPException) as refused:
+        _pick_dispatch_adapter(MODEL, MODEL, router, "internal", batch_routes_only=True)
+    assert refused.value.status_code == 400
+
+    router.batch_route_resolver = _lab_resolver(on=False)
+    with pytest.raises(HTTPException) as paused:
+        _pick_dispatch_adapter(
+            MODEL, MODEL, router, "internal", batch_routes_only=True, lab_routes=True
+        )
+    assert paused.value.status_code == 503
+    assert isinstance(paused.value.__cause__, BatchRoutesPaused)
+
+
+async def test_a_batch_for_a_paused_model_is_accepted_at_submission():
+    router = _router((_cloud(), 1.0), (_lab(), 1.0), resolver=_lab_resolver(on=False))
+
+    model, problem = await targets.check_item("chat", _BODIES["chat"], _admission(router))
+    assert (model, problem) == (MODEL, None)
+
+    router.batch_route_resolver = _lab_resolver(on=False, choices={(MODEL, LAB_ID): False})
+    _model, problem = await targets.check_item("chat", _BODIES["chat"], _admission(router))
+    assert problem is not None and problem.code == BATCH_ROUTE_UNAVAILABLE

@@ -9,7 +9,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: HybridInference \n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-03 20:32-0500\n"
+"POT-Creation-Date: 2026-12-10 01:24+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: zh_CN\n"
@@ -210,6 +210,32 @@ msgstr ""
 "`127.0.0.1:${DB_PORT:-5432}`。从其他机器访问请用 SSH 隧道，不要放宽绑定地址。"
 
 #: ../developer/database.md:47
+msgid ""
+"PostgreSQL cannot store a NUL character (U+0000) in text, nor the "
+"`\\u0000` escape it becomes in `jsonb`. On any route, a request whose text"
+" brings one to the database gets a 400 instead of a 500, saying that the "
+"text holds a character that cannot be stored. The log names the database"
+" error, never the text."
+msgstr ""
+"PostgreSQL 无法在文本中存储 NUL 字符（U+0000），也无法在 `jsonb` 中存储 NUL 对应的 `\\u0000` "
+"转义。在任何路由上，请求的文本把这样的字符带到数据库时，都会返回 400 而不是 500，说明文本含有无法存储的字符。日志只记下数据库错误的名称，从不记录文本本身。"
+
+#: ../developer/database.md:53
+msgid ""
+"Nor can it store a lone surrogate (U+D800 to U+DFFF without the other "
+"half of its pair): UTF-8 cannot encode one, and `jsonb` refuses its "
+"escape. A request body that holds one, as a `\\ud800` escape or as raw "
+"bytes, gets a 400 before its route has all of it, unless the route checks"
+" its body itself, as the batch routes and the alert-history ingest do; "
+"see [the middleware list](architecture.md#1-middleware). An escaped pair,"
+" the way JSON writes an emoji, is one character and is stored as before."
+msgstr ""
+"PostgreSQL 也无法存储孤立代理项（U+D800 到 U+DFFF 之间、缺少配对另一半的码位）：UTF-8 无法编码它，`jsonb` "
+"也拒绝它的转义。请求体含有孤立代理项时，无论是 `\\ud800` 转义还是原始字节，都会在路由读完请求体之前返回 "
+"400，除非路由自行检查请求体，批量路由和告警历史接收端点就是如此；参见[中间件列表](architecture.md#1-middleware)。转义写出的完整代理对（JSON 用它来写 "
+"emoji）是一个字符，照常存储。"
+
+#: ../developer/database.md:47
 msgid "How the schema is created"
 msgstr "表结构是怎么创建出来的"
 
@@ -337,20 +363,15 @@ msgid "Settings"
 msgstr "设置项"
 
 #: ../developer/database.md
-msgid ""
-"`app_config`, `site_settings`, `config_*`, `routing_config_revisions`, "
-"`route_catalog`"
+msgid "`app_config`, `site_settings`, `config_*`, `routing_config_revisions`"
 msgstr ""
 
 #: ../developer/database.md
 msgid ""
 "Stored settings and documents, secrets included; runtime switches and the"
-" setup marker; the counters that carry changes to every process; and the "
-"previous release's catalog copy, kept for rollback. See [Settings and "
-"first-run setup](#settings-and-first-run-setup)"
-msgstr ""
-"存储的设置项和文档（含密钥）；运行时开关和设置完成标记；把改动传到每个进程的计数器；以及为回滚保留的上一版本模型目录副本。见[设置项与首次运行设置"
-"](#settings-and-first-run-setup)"
+" setup marker; and the counters that carry changes to every process. See "
+"[Settings and first-run setup](#settings-and-first-run-setup)"
+msgstr "存储的设置项和文档（含密钥）；运行时开关和设置完成标记；以及把改动传到每个进程的计数器。见[设置项与首次运行设置](#settings-and-first-run-setup)"
 
 #: ../developer/database.md
 msgid "Accounts and sign-in"
@@ -361,25 +382,27 @@ msgid ""
 "`users`, `projects`, `api_keys`, `account_quotas`, `auth_sessions`, "
 "`browser_session*`, `login_events`, `email_verification_tokens`, "
 "`password_reset_tokens`, `identity_auth_codes`, "
-"`api_key_authorization_codes`, `phone_auth_*`, `user_two_factor`, "
-"`two_factor_recovery_codes`, `user_identities`, `sso_*`, `orgs`, "
-"`org_sso_connections`, `org_memberships`, `organizations`, `org_members`"
+"`api_key_authorization_codes`, `application_accounts`, `phone_auth_*`, "
+"`user_two_factor`, `two_factor_recovery_codes`, `user_identities`, "
+"`sso_*`, `orgs`, `org_sso_connections`, `org_memberships`"
 msgstr ""
 
 #: ../developer/database.md
 msgid ""
 "Accounts, their projects and API keys with budgets and model allowlists, "
-"sessions, sign-in history, phone codes, authenticators and recovery "
-"codes, single sign-on identities, the [organizations](organizations.md) "
-"that own SSO connections with their members, and the hashed one-time "
-"codes of [API key authorization](api-key-authorization.md). "
-"`organizations` and `org_members` are no longer written or read, and a "
-"later release drops them"
+"sessions, sign-in history, email verification and password reset links "
+"(each kept as the hash of its token), phone codes, authenticators and "
+"recovery codes, single sign-on identities, the "
+"[organizations](organizations.md) that own SSO connections with their "
+"members, the hashed one-time codes of [API key authorization](api-key-"
+"authorization.md), and the accounts applications had made for their "
+"users, by the hash of each user's handle"
 msgstr ""
-"账号，账号的项目和 API key（含预算和模型允许列表），会话，登录历史，手机验证码，身份验证器和恢复码，单点登录身份，拥有 SSO "
-"连接的[机构](organizations.md)及其成员，以及 [API key 授权](api-key-"
-"authorization.md)的一次性码（已哈希）。`organizations` 和 `org_members` "
-"不再被写入或读取，之后的版本会删除它们"
+"账号，账号的项目和 API "
+"key（含预算和模型允许列表），会话，登录历史，邮箱验证和密码重置链接（每个链接只保存其令牌的哈希），手机验证码，身份验证器和恢复码，单点登录身份，拥有"
+" SSO 连接的[机构](organizations.md)及其成员，[API key 授权](api-key-"
+"authorization.md)的一次性码（已哈希），以及应用为其用户创建的账号（按每个用户 handle "
+"的哈希记录）"
 
 #: ../developer/database.md
 msgid "User tags"
@@ -489,6 +512,23 @@ msgid "Stored `/v1/responses` state when content storage is on, kept 30 days"
 msgstr "开启内容存储时保存的 `/v1/responses` 状态，保留 30 天"
 
 #: ../developer/database.md
+msgid "Experiments"
+msgstr "实验"
+
+#: ../developer/database.md
+msgid "`experiment_results`"
+msgstr ""
+
+#: ../developer/database.md
+msgid ""
+"Each sampled request's two outcomes, the user's and the shadow's, with "
+"text only when an experiment asks for it and content storage is on, kept "
+"`experiments_retention_days`; see [Experiments](experiments.md#results)"
+msgstr ""
+"每个抽样请求的两种结果，即用户的和影子请求的；只有实验要求且开启了内容存储时才保存文本，保留 "
+"`experiments_retention_days` 天；见[实验](experiments.md#results)"
+
+#: ../developer/database.md
 msgid "Batch inference"
 msgstr "批量推理"
 
@@ -540,14 +580,12 @@ msgid "Agents"
 msgstr "Agent"
 
 #: ../developer/database.md
-msgid "`agent_grants`, `agent_invite_tokens`, `agent_provisioned_accounts`"
+msgid "`agent_grants`"
 msgstr ""
 
 #: ../developer/database.md
-msgid ""
-"Short-lived grants this gateway mints for an external agent control "
-"plane, and the invitations and accounts it provisions"
-msgstr "本网关为外部 agent 控制面签发的短期授权，以及它开通的邀请和账号"
+msgid "Short-lived grants this gateway mints for an external agent control plane"
+msgstr "本网关为外部 agent 控制面签发的短期授权"
 
 #: ../developer/database.md
 msgid "Account deletion"
@@ -563,11 +601,11 @@ msgid ""
 "deleting accounts](#secrets-for-deleting-accounts)"
 msgstr "已永久删除账号的带密钥指纹；见[删除账号相关的密钥](#secrets-for-deleting-accounts)"
 
-#: ../developer/database.md:116
+#: ../developer/database.md:117
 msgid "Settings and first-run setup"
 msgstr "设置项与首次运行设置"
 
-#: ../developer/database.md:118
+#: ../developer/database.md:119
 msgid ""
 "`app_config` has one row per stored setting: `key` (the environment-"
 "variable name), `value` (as that variable would spell it, such as `true` "
@@ -583,7 +621,7 @@ msgstr ""
 "从不返回它们。即使值为空，行也优先于环境变量。见[存储在数据库中的设置项](configuration.md#settings-stored-"
 "in-the-database)。"
 
-#: ../developer/database.md:124
+#: ../developer/database.md:125
 msgid ""
 "`site_settings` holds the runtime switches and, once the first "
 "administrator exists, `setup_completed_at`. While setup is pending, its "
@@ -593,7 +631,7 @@ msgstr ""
 "`site_settings` 保存运行时开关；第一个管理员创建后，还保存 `setup_completed_at`。设置尚未完成时，其中的 "
 "`setup_code` 行保存一次性设置码，因此能读取数据库就足以创建第一个管理员。"
 
-#: ../developer/database.md:128
+#: ../developer/database.md:129
 #, python-brace-format
 msgid ""
 "The setup administrator has no `users.email` and signs in with "
@@ -611,7 +649,25 @@ msgstr ""
 "key（Admin → Users，或 `POST /admin/service-accounts/{id}/rotate-key`）：key "
 "保留原有的行、限额和历史，旧密钥立即失效。"
 
-#: ../developer/database.md:136
+#: ../developer/database.md:137
+msgid ""
+"`users.user_name` is the display name. Sign-up, the profile, first-run "
+"setup and a new service account refuse a name that holds a control "
+"character (a tab or a line break among them), a line or paragraph "
+"separator, or a bidirectional embedding, override or isolate control: in "
+"a report or an administrator's view, these forge a line or reorder text. "
+"[Single sign-on](sso.md#what-a-sign-in-does) cleans them out of the "
+"provider's name instead. Names stored before this rule are kept; this "
+"lists the accounts that hold one: `SELECT id FROM users WHERE user_name ~"
+" '[\\x01-\\x1f\\x7f-\\x9f\\u2028\\u2029\\u202a-\\u202e\\u2066-\\u2069]'`."
+msgstr ""
+"`users.user_name` "
+"是显示名称。注册、修改个人资料、首次运行设置和新建服务账号时，名称若含有控制字符（包括制表符和换行符）、行分隔符或段落分隔符，或者双向文本的嵌入、覆盖或隔离控制字符，都会被拒绝：这些字符会在报表或管理员看到的页面里伪造出一行，或者打乱文字的顺序。[单点登录](sso.md#what-a"
+"-sign-in-does)则把它们从身份提供方给出的名称中清理掉。此规则之前保存的名称保持不变；下面的语句列出含有这类名称的账号：`SELECT"
+" id FROM users WHERE user_name ~ "
+"'[\\x01-\\x1f\\x7f-\\x9f\\u2028\\u2029\\u202a-\\u202e\\u2066-\\u2069]'`。"
+
+#: ../developer/database.md:137
 msgid ""
 "`users.signup_consent` is what an account confirmed when it was created: "
 "`terms`, `research` (the terms and research consent, asked while "
@@ -628,11 +684,11 @@ msgstr ""
 "是账号同意将数据用于研究的时间，可能在注册时，也可能在之后登录时。研究导出只包含账号从那时起发送的请求；见[发行版定制"
 "](distribution-customization.md#what-you-can-customize)。"
 
-#: ../developer/database.md:145
+#: ../developer/database.md:146
 msgid "Request logging and privacy"
 msgstr "请求日志与隐私"
 
-#: ../developer/database.md:147
+#: ../developer/database.md:148
 msgid ""
 "With `DB_STORE_FULL_CONTENT` at its default, `false`, the text is never "
 "written: `api_logs.prompt`, `api_logs.response` and "
@@ -647,24 +703,27 @@ msgstr ""
 "`api_logs.request_payload` 为 `NULL`，也不存储 `/v1/responses` 状态。token "
 "数、费用、延迟、TTFT、对话的形态（`num_turns`、`num_user_turns`、`num_tool_calls`）以及最新一条用户消息的指纹（`last_user_msg_chars`、`last_user_msg_entropy`、`last_user_msg_hash`）无论如何都会记录，供仪表盘使用。"
 
-#: ../developer/database.md:155
+#: ../developer/database.md:156
 msgid ""
 "Turning it on stores full prompts and responses; weigh that against your "
 "users' expectations. Rows stay bounded: a conversation is stored up to 4 "
 "Mi characters, the rest of the body shares 64 Ki characters (smallest "
 "fields first), and a refused request (a 4xx other than 499) keeps at most"
-" 64 Ki characters of each part. `metadata.payload_truncated` marks a row "
-"that was cut."
+" 64 Ki characters of each part. On the chat routes the conversation is "
+"the messages and tools, which they read; a field they do not read, such "
+"as `system` or `input`, is part of the rest. `metadata.payload_truncated`"
+" marks a row that was cut."
 msgstr ""
 "开启后会存储完整的提示词和响应；请先考虑用户的预期。行的大小有上限：对话最多存 4 Mi 个字符，请求体的其余字段共享 64 Ki "
 "个字符（从最小的字段开始），被拒绝的请求（除 499 外的 4xx）每部分最多保留 64 Ki "
-"个字符。`metadata.payload_truncated` 标记被截断过的行。"
+"个字符。在聊天路由上，对话指它们读取的 messages 和 tools；它们不读取的字段（例如 `system` 或 "
+"`input`）属于其余字段。`metadata.payload_truncated` 标记被截断过的行。"
 
-#: ../developer/database.md:161
+#: ../developer/database.md:162
 msgid "Which session a request belongs to"
 msgstr "请求属于哪个会话"
 
-#: ../developer/database.md:163
+#: ../developer/database.md:164
 msgid ""
 "`api_logs.session_id` groups one conversation's requests. The gateway "
 "reads the first session id the request carries:"
@@ -734,7 +793,7 @@ msgstr ""
 "`user_<hash>_account_<uuid>_session_<uuid>` 字符串（更早版本）发送；忽略 "
 "`parent_session_id`"
 
-#: ../developer/database.md:175
+#: ../developer/database.md:176
 msgid ""
 "Kilo Code sends no session id on its newer request path until it takes "
 "OpenCode's fix (`sst/opencode#43188`), so those requests have no session."
@@ -749,18 +808,18 @@ msgstr ""
 "是客户端提供的标签：授权、计费和限流都不依据它，超过 128 个字符或含控制字符的值会被丢弃，而且无论 "
 "`DB_STORE_FULL_CONTENT` 如何设置都会记录。管理控制台的 Recent Requests 可以按会话筛选。"
 
-#: ../developer/database.md:183
+#: ../developer/database.md:184
 msgid "Secrets for deleting accounts"
 msgstr "删除账号相关的密钥"
 
-#: ../developer/database.md:185
+#: ../developer/database.md:186
 msgid ""
 "When an admin permanently deletes a user, the gateway writes a keyed "
 "fingerprint of the account to `erasure_fence`, so a request-log write "
 "already in flight cannot bring the user's rows back."
 msgstr "管理员永久删除用户时，网关会把该账号的带密钥指纹写入 `erasure_fence`，这样已在途中的请求日志写入就无法把该用户的行写回来。"
 
-#: ../developer/database.md:189
+#: ../developer/database.md:190
 msgid ""
 "`ERASURE_FENCE_SECRET` is the key. At its first start against a database "
 "the gateway records a fingerprint of the key, and from then on it refuses"
@@ -775,7 +834,7 @@ msgstr ""
 "`API_KEY_SECRET`，除非环境变量提供了它，否则后端在第一次启动时生成。要给它单独的密钥，请在首次启动前在 `.env` 中设置 "
 "`ERASURE_FENCE_SECRET`。此后两个密钥都不能更改，Admin 也会拒绝修改。"
 
-#: ../developer/database.md:196
+#: ../developer/database.md:197
 msgid ""
 "An `ERASURE_FENCE_SECRET` added to the environment later is not imported,"
 " but while it is set the backend uses it and refuses to start, so remove "
@@ -786,7 +845,7 @@ msgstr ""
 "不会被导入，但只要它还在，后端就会使用它并拒绝启动，所以要删掉它。出现不一致时（例如在密钥不同的环境中恢复了备份），请恢复原来的值；永远不要为了绕过检查而删除"
 " fence 行。"
 
-#: ../developer/database.md:201
+#: ../developer/database.md:202
 msgid ""
 "Leave `ERASURE_FENCE_PROTOCOL_READY` off until every process that writes "
 "`api_logs` runs a version that checks the fence."
@@ -794,11 +853,11 @@ msgstr ""
 "在所有写 `api_logs` 的进程都运行会检查 fence 的版本之前，保持 `ERASURE_FENCE_PROTOCOL_READY` "
 "关闭。"
 
-#: ../developer/database.md:204
+#: ../developer/database.md:205
 msgid "Backup"
 msgstr "备份"
 
-#: ../developer/database.md:211
+#: ../developer/database.md:212
 msgid ""
 "Without `BACKUP`, the dump goes to `.ops/<distribution>/gateway.dump`, "
 "which neither Git nor a Docker build includes. `make restore-check` never"
@@ -813,13 +872,13 @@ msgstr ""
 " 容器，在副本上运行本版本的迁移，然后删除容器。运行期间它会额外占用一台数据库服务器的 CPU 和 I/O；Docker "
 "存放卷的磁盘上可用空间不足数据库大小的两倍再加 1 GiB 时，它拒绝启动。"
 
-#: ../developer/database.md:219
+#: ../developer/database.md:220
 msgid ""
 "By hand, with `pg_dump` in custom format (never add `-t` to `docker "
 "exec`: a TTY corrupts the binary stream):"
 msgstr "手动操作时使用自定义格式的 `pg_dump`（不要给 `docker exec` 加 `-t`：分配 TTY 会损坏二进制数据流）："
 
-#: ../developer/database.md:227
+#: ../developer/database.md:228
 msgid ""
 "To restore over a running database, stop the backend first with `docker "
 "stop hybridinference-backend` (`make down` would stop Postgres too):"
@@ -827,7 +886,7 @@ msgstr ""
 "要恢复到正在运行的数据库，先用 `docker stop hybridinference-backend` 停止后端（`make down` 会连"
 " Postgres 一起停掉）："
 
-#: ../developer/database.md:236
+#: ../developer/database.md:237
 msgid ""
 "The database holds every setting in plaintext: provider keys, the SMTP "
 "password, webhook URLs, and the `JWT_SECRET_KEY` and `API_KEY_SECRET` "
@@ -842,7 +901,7 @@ msgstr ""
 "`DB_STORE_FULL_CONTENT`，还有用户的提示词。拿到转储、备份，或者有 psql 或 pgAdmin 访问权限的人，就能调用你的"
 " provider、解密用户存储的 API key、签发管理员令牌。请像保护这些凭据一样保护它们。"
 
-#: ../developer/database.md:244
+#: ../developer/database.md:245
 msgid ""
 "To delete all data and start over, see [Resetting the "
 "stack](deployment.md#resetting-the-stack). The runnable example (`make "
@@ -852,11 +911,11 @@ msgstr ""
 "要删除全部数据重新开始，见[重置服务栈](deployment.md#resetting-the-stack)。可运行示例（`make demo-"
 "reset DISTRIBUTION=example`）使用自己的卷，不会删除 `hybridinference_postgres_data`。"
 
-#: ../developer/database.md:249
+#: ../developer/database.md:250
 msgid "Inspecting the database"
 msgstr "查看数据库"
 
-#: ../developer/database.md:255
+#: ../developer/database.md:256
 msgid ""
 "`\\dt` lists the tables and `\\d api_logs` the request log's columns. In "
 "`make ps`, Postgres should show `127.0.0.1:...`; anything else means it "
@@ -865,11 +924,11 @@ msgstr ""
 "`\\dt` 列出所有表，`\\d api_logs` 列出请求日志的列。在 `make ps` 中，Postgres 应显示 "
 "`127.0.0.1:...`；否则说明它在本机之外也在监听。"
 
-#: ../developer/database.md:259
+#: ../developer/database.md:260
 msgid "Optional: pgAdmin"
 msgstr "可选：pgAdmin"
 
-#: ../developer/database.md:261
+#: ../developer/database.md:262
 msgid ""
 "The Compose file includes pgAdmin in the `admin` profile. Name the "
 "profile on every command, including `make down`, or set "
@@ -880,7 +939,7 @@ msgstr ""
 "down`，或者在 `.ops.env` 中设置 `COMPOSE_PROFILES=admin`：不带 profile 的 `make up` "
 "会跳过 pgAdmin，不带 profile 的 `make down` 会让它继续运行。"
 
-#: ../developer/database.md:271
+#: ../developer/database.md:272
 msgid ""
 "The console serves pgAdmin at `/pgadmin/`. pgAdmin is on its own "
 "`pgadmin` network, shared only with the console and the database, so the "
@@ -892,25 +951,28 @@ msgstr ""
 "网络中，只与控制台和数据库共享，后端无法访问它。Compose 文件固定使用 `dpage/pgadmin4:9.19`；运行过 "
 "`dpage/pgadmin4:8` 的卷会在首次启动时升级，之后无法退回。"
 
-#: ../developer/database.md:276
+#: ../developer/database.md:277
 msgid "Authentication"
 msgstr "认证"
 
-#: ../developer/database.md:278
+#: ../developer/database.md:279
 msgid "Two checks protect pgAdmin, both on by default:"
 msgstr "pgAdmin 有两道检查，默认都开启："
 
-#: ../developer/database.md:280
+#: ../developer/database.md:281
 msgid ""
 "The console's route handler "
 "(`apps/frontend/src/app/pgadmin/[[...path]]/route.ts`) admits only an "
-"admin session, verified by the backend, and refuses on any error. pgAdmin"
-" publishes no host port, so this is the only way in."
+"admin session the Admin API would admit, verified by the backend, and "
+"refuses on any error. With `ADMIN_TWO_FACTOR_REQUIRED` on, that session "
+"must have given an authenticator code in the same browser. pgAdmin "
+"publishes no host port, so this is the only way in."
 msgstr ""
-"控制台的路由处理器（`apps/frontend/src/app/pgadmin/[[...path]]/route.ts`）只放行经后端验证的管理员会话，出现任何错误都拒绝。pgAdmin"
-" 不发布主机端口，所以这是唯一的入口。"
+"控制台的路由处理器（`apps/frontend/src/app/pgadmin/[[...path]]/route.ts`）只放行 Admin "
+"API 也会放行、并经后端验证的管理员会话，出现任何错误都拒绝。开启 `ADMIN_TWO_FACTOR_REQUIRED` "
+"时，该会话还必须已在同一浏览器中提供过验证器验证码。pgAdmin 不发布主机端口，所以这是唯一的入口。"
 
-#: ../developer/database.md:283
+#: ../developer/database.md:286
 msgid ""
 "pgAdmin's own login, `PGADMIN_EMAIL` and `PGADMIN_PASSWORD`, while "
 "`PGADMIN_CONFIG_SERVER_MODE` is `True` (the default). `False` means no "
@@ -922,7 +984,7 @@ msgstr ""
 " 和 `PGADMIN_PASSWORD`。设为 `False` 则完全没有登录。请在 pgAdmin "
 "首次启动前设置密码：没有密码时它拒绝初始化卷（见 `docker logs hybridinference-pgadmin`）。"
 
-#: ../developer/database.md:288
+#: ../developer/database.md:291
 msgid ""
 "pgAdmin keeps the login it first started with and ignores later changes. "
 "A volume first started without a password signs in as `admin@local.dev` /"
@@ -936,7 +998,7 @@ msgstr ""
 "中修改这个密码。首次启动时关闭了服务器模式的卷没有登录，开启服务器模式后要重置这个卷（见下文）。主密码提示从不出现：Compose 把 "
 "`PGADMIN_CONFIG_MASTER_PASSWORD_REQUIRED` 固定为 `\"False\"`。"
 
-#: ../developer/database.md:295
+#: ../developer/database.md:298
 msgid ""
 "For an SSH tunnel, `PGADMIN_PUBLISH=1` publishes pgAdmin on the host's "
 "loopback, port `PGADMIN_PORT` (5050 unless set). Pass it on every "
@@ -948,32 +1010,52 @@ msgstr ""
 "端口（未设置时为 5050）。与 profile "
 "一样，每条命令都要带上它。这个端口绕过控制台的检查，主机上的每个账号都能访问，所以绝不要与关闭的服务器模式同时使用。"
 
-#: ../developer/database.md:306
+#: ../developer/database.md:309
 msgid ""
 "pgAdmin and the agent web app (`/agents`) are served on the console's "
 "origin, so a script either app serves runs with the authority of the "
 "console session open in that browser. The proxies keep each app's cookies"
 " under its own path and refuse cookies named like the console's, which "
-"stops an app from replacing the console's session; only a separate origin"
-" would remove the shared authority."
+"stops an app from replacing the console's session. On every response they"
+" relay from an app they send `X-Content-Type-Options: nosniff`, in place "
+"of any value the app sent, so a file served without a type is not run as "
+"a page, and `X-Frame-Options: SAMEORIGIN` unless the app sent `DENY`, "
+"since a browser ignores any value but those two. A `frame-ancestors` "
+"policy to match follows the app's own Content-Security-Policy, which a "
+"browser obeys in place of that header, so no app can let another site "
+"frame its pages. They set `Service-Worker-Allowed` themselves, which "
+"keeps a service worker an app serves under that app's prefix, away from "
+"the console's pages, and relay no header that acts on the whole origin, "
+"such as `Clear-Site-Data` or `NEL`. Only a separate origin removes the "
+"shared authority: serve the agent on its own hostname and point "
+"`AGENT_PUBLIC_URL` at it, with both proxy targets unset, as [The cloud "
+"agent proxy](public-path-table.md#the-cloud-agent-proxy) recommends."
 msgstr ""
 "pgAdmin 和 agent Web "
 "应用（`/agents`）都在控制台的源上提供，因此其中任一应用提供的脚本都带有该浏览器中已打开的控制台会话的权限。代理把每个应用的 cookie"
-" 限定在各自的路径下，并拒绝与控制台 cookie 同名的 cookie，从而防止应用替换控制台的会话；只有独立的源才能消除这种共享的权限。"
+" 限定在各自的路径下，并拒绝与控制台 cookie 同名的 cookie，从而防止应用替换控制台的会话。代理在从应用转发的每个响应上都发送 `X"
+"-Content-Type-Options: nosniff`，取代应用发出的任何值，因此没有类型的文件不会被当作页面运行；除非应用发出的是 "
+"`DENY`，代理还会发送 `X-Frame-Options: SAMEORIGIN`，因为浏览器会忽略这两个值以外的任何值。应用自己的 "
+"Content-Security-Policy 之后还会跟上一条与之相应的 `frame-ancestors` "
+"策略，浏览器以该指令代替前述头部，因此任何应用都无法让其他站点嵌入它的页面。代理自己设置 `Service-Worker-"
+"Allowed`，让应用提供的 service worker 只能留在该应用的前缀下，碰不到控制台的页面；代理也不转发任何作用于整个源的头部，例如"
+" `Clear-Site-Data` 或 `NEL`。只有独立的源才能消除这种共享的权限：按照 [cloud agent 代理](public-"
+"path-table.md#the-cloud-agent-proxy) 中的建议，把 agent 部署在它自己的主机名上，把 "
+"`AGENT_PUBLIC_URL` 指向它，并让两个代理目标都保持未设置。"
 
-#: ../developer/database.md:313
+#: ../developer/database.md:316
 msgid "Registering the database"
 msgstr "注册数据库"
 
-#: ../developer/database.md:315
+#: ../developer/database.md:318
 msgid "`Servers` → right-click → `Register` → `Server`."
 msgstr "`Servers` → 右键 → `Register` → `Server`。"
 
-#: ../developer/database.md:316
+#: ../developer/database.md:319
 msgid "**General**: any name."
 msgstr "**General**：名字随便起。"
 
-#: ../developer/database.md:317
+#: ../developer/database.md:320
 msgid ""
 "**Connection**: host `postgres`, port `5432`, maintenance database "
 "`DB_NAME`, username `DB_USER`, password `DB_PASSWORD` (the values inside "
@@ -982,21 +1064,21 @@ msgstr ""
 "**Connection**：主机 `postgres`，端口 `5432`，维护数据库 `DB_NAME`，用户名 `DB_USER`，密码 "
 "`DB_PASSWORD`（容器网络内的值，不是主机端口映射）。"
 
-#: ../developer/database.md:321
+#: ../developer/database.md:324
 msgid "Resetting pgAdmin"
 msgstr "重置 pgAdmin"
 
-#: ../developer/database.md:323
+#: ../developer/database.md:326
 msgid ""
 "Its saved connections live in `hybridinference_pgadmin_data`, an ordinary"
 " project volume:"
 msgstr "它保存的连接位于 `hybridinference_pgadmin_data`，这是一个普通的项目卷："
 
-#: ../developer/database.md:332
+#: ../developer/database.md:335
 msgid "pgAdmin over mutual TLS"
 msgstr "通过双向 TLS 访问 pgAdmin"
 
-#: ../developer/database.md:334
+#: ../developer/database.md:337
 msgid ""
 "For a separately hosted pgAdmin behind a gateway that requires client "
 "certificates, set these in the console container's runtime environment "
@@ -1006,7 +1088,7 @@ msgstr ""
 "如果 pgAdmin 单独部署在要求客户端证书的网关之后，请在控制台容器的运行时环境中设置以下变量（Compose 文件不会传递它们，所以要在 "
 "override 中加上它们和密钥挂载；只写在根目录的 `.env` 中不够）："
 
-#: ../developer/database.md:347
+#: ../developer/database.md:350
 msgid ""
 "`PGADMIN_INTERNAL_URL` defaults to `http://pgadmin:80`. With mTLS on, the"
 " URL must be HTTPS with a hostname matching the server certificate, and "
@@ -1047,5 +1129,41 @@ msgstr ""
 #~ msgstr ""
 
 #~ msgid "`user_portraits`, `user_portrait_runs`"
+#~ msgstr ""
+
+#~ msgid "Traffic mirroring"
+#~ msgstr "流量镜像"
+
+#~ msgid "`traffic_mirror_results`"
+#~ msgstr ""
+
+#~ msgid ""
+#~ "`users`, `projects`, `api_keys`, `account_quotas`,"
+#~ " `auth_sessions`, `browser_session*`, `login_events`,"
+#~ " `email_verification_tokens`, `password_reset_tokens`, "
+#~ "`identity_auth_codes`, `api_key_authorization_codes`, "
+#~ "`phone_auth_*`, `user_two_factor`, "
+#~ "`two_factor_recovery_codes`, `user_identities`, `sso_*`,"
+#~ " `orgs`, `org_sso_connections`, `org_memberships`, "
+#~ "`organizations`, `org_members`"
+#~ msgstr ""
+
+#~ msgid ""
+#~ "`app_config`, `site_settings`, `config_*`, "
+#~ "`routing_config_revisions`, `route_catalog`"
+#~ msgstr ""
+
+#~ msgid ""
+#~ "`users`, `projects`, `api_keys`, `account_quotas`,"
+#~ " `auth_sessions`, `browser_session*`, `login_events`,"
+#~ " `email_verification_tokens`, `password_reset_tokens`, "
+#~ "`identity_auth_codes`, `api_key_authorization_codes`, "
+#~ "`application_accounts`, `phone_auth_*`, `user_two_factor`,"
+#~ " `two_factor_recovery_codes`, `user_identities`, "
+#~ "`sso_*`, `orgs`, `org_sso_connections`, "
+#~ "`org_memberships`, `organizations`, `org_members`"
+#~ msgstr ""
+
+#~ msgid "`agent_grants`, `agent_invite_tokens`, `agent_provisioned_accounts`"
 #~ msgstr ""
 

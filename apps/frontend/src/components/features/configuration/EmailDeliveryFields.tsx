@@ -108,7 +108,7 @@ export function EmailDeliveryFields({
         <div className="mb-3 lg:mb-0">
           <p id={`${id}-provider-label`} className="text-[13px] font-medium text-gray-900">
             Delivery service{' '}
-            <span className="font-mono text-[11px] font-normal text-gray-400">
+            <span className="font-mono text-[11px] font-normal text-gray-500">
               {parts.provider.key}
             </span>
           </p>
@@ -163,7 +163,7 @@ function ProviderPicker({
   disabled: boolean;
   onChange: (value: string) => void;
 }) {
-  const choices = entry.choices ?? [];
+  const choices = entry.choices;
   // A saved value no loaded transport answers to still shows, and cannot be chosen again.
   const options = choices.includes(value) || !value ? choices : [...choices, value];
   return (

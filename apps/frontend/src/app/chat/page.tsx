@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { ProtectedRoute } from '@/components/features/auth/ProtectedRoute';
 import { Button } from '@/components/ui/Button';
 import { Markdown } from '@/components/ui/Markdown';
-import { streamRagChat, type RagSource } from '@/lib/api/chat';
+import { MAX_TURN_CHARS, streamRagChat, type RagSource } from '@/lib/api/chat';
 import { APIError } from '@/lib/utils/errors';
 import { useBranding, useSiteConfig } from '@/components/providers/SiteConfigProvider';
 import { useT } from '@/components/providers/useT';
@@ -37,7 +37,7 @@ function SourceChips({ sources, docsUrl }: { sources: RagSource[]; docsUrl: stri
   if (!sources.length) return null;
   return (
     <div className="mt-3 flex flex-wrap gap-2 border-t border-gray-100 pt-3">
-      <span className="text-xs font-medium text-gray-400">
+      <span className="text-xs font-medium text-gray-500">
         {t('chat.sources_label', 'Sources')}
       </span>
       {sources.map((s) => (
@@ -211,7 +211,7 @@ function ChatView() {
                 ) : m.content ? (
                   <Markdown text={m.content} />
                 ) : m.streaming ? (
-                  <span className="text-gray-400">{t('chat.thinking', 'Thinking…')}</span>
+                  <span className="text-gray-500">{t('chat.thinking', 'Thinking…')}</span>
                 ) : null}
                 {m.role === 'assistant' && m.sources && (
                   <SourceChips sources={m.sources} docsUrl={runtimeBranding.docsUrl} />
@@ -237,6 +237,8 @@ function ChatView() {
       >
         <textarea
           value={input}
+          // The server refuses a longer question.
+          maxLength={MAX_TURN_CHARS}
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === 'Enter' && !e.shiftKey) {

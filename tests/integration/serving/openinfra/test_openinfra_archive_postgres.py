@@ -236,11 +236,11 @@ async def test_without_an_archive_or_the_switch_the_scheduled_run_keeps_everythi
 
 
 async def test_an_archive_run_is_skipped_while_another_holds_the_lock(pool, tmp_path, monkeypatch):
-    """One archive run at a time; the D1 import takes the same lock."""
+    """One archive run at a time."""
     monkeypatch.setattr(config, "archive_dir", lambda: tmp_path)
     await ingest(pool, WEEK + HOUR)
     async with pool.acquire() as holder:
-        await holder.execute(archive.LOCK_SQL)
+        assert await holder.fetchval(archive.TRY_LOCK_SQL)
         try:
             assert await maintenance.run_archive(pool, READY) is None
         finally:

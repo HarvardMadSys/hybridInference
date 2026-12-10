@@ -14,7 +14,7 @@ import yaml
 from serving.batch.config import batch_config
 from serving.config import app_config
 from serving.config.app_config_registry import static_entries
-from serving.config.settings import get_settings
+from serving.config.settings import Settings, get_settings
 from tests.fixtures.app_config_store import FakeAppConfigStore, row
 
 
@@ -1575,6 +1575,98 @@ async def test_an_environment_value_outside_the_limits_is_imported_but_skipped(
     assert app_config.config_value("STREAM_MAX_IDLE_S") == "0"
 
 
+# --- CORS origins: never one that admits every site ----------------------------
+#
+# The API allows credentials, so '*' or 'null' in CORS_ALLOWED_ORIGINS would let
+# any site read what a signed-in browser is sent. Settings refuses either, on
+# every path a value takes.
+
+EVERY_SITE = ("*", "https://console.example, *", "null")
+DEFAULT_CORS_ORIGINS = Settings.model_fields["cors_allowed_origins"].get_default()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", EVERY_SITE)
+async def test_admin_refuses_cors_origins_that_admit_every_site(config_env, value) -> None:
+    store = FakeAppConfigStore()
+    await _boot(store)
+
+    with pytest.raises(app_config.ConfigUpdateError) as excinfo:
+        await app_config.update({"CORS_ALLOWED_ORIGINS": value}, updated_by="admin")
+
+    assert excinfo.value.status_code == 400
+    assert excinfo.value.detail.startswith("CORS_ALLOWED_ORIGINS: '")
+    assert "admits every site" in excinfo.value.detail
+    assert excinfo.value.detail.endswith("list each origin instead")
+    assert store.writes == []
+    assert get_settings().cors_allowed_origins == DEFAULT_CORS_ORIGINS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("environment", "in_force"),
+    [("https://console.example", ["https://console.example"]), (None, DEFAULT_CORS_ORIGINS)],
+    ids=["environment", "default"],
+)
+async def test_stored_cors_origins_that_admit_every_site_do_not_apply(
+    config_env, monkeypatch, caplog, environment, in_force
+) -> None:
+    """A row stored before the rule stops applying, and the gateway still starts."""
+    if environment is not None:
+        monkeypatch.setenv("CORS_ALLOWED_ORIGINS", environment)
+    get_settings.cache_clear()
+    caplog.set_level(logging.WARNING)
+    store = FakeAppConfigStore([row("CORS_ALLOWED_ORIGINS", "https://console.example,*")])
+
+    await _boot(store)
+
+    app_config.require_valid_environment()
+    assert get_settings().cors_allowed_origins == in_force
+    entries = {entry["key"]: entry for entry in app_config.describe()["entries"]}
+    assert "admits every site" in entries["CORS_ALLOWED_ORIGINS"]["invalid"]
+    assert any(
+        record.getMessage().startswith("Ignoring stored CORS_ALLOWED_ORIGINS: '*' admits")
+        for record in caplog.records
+    )
+
+    # Nor does one that turns up while the gateway runs.
+    app_config._apply({"CORS_ALLOWED_ORIGINS": row("CORS_ALLOWED_ORIGINS", "null")}, boot=False)
+    assert get_settings().cors_allowed_origins == in_force
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", EVERY_SITE)
+async def test_cors_origins_from_the_environment_that_admit_every_site_stop_the_gateway(
+    config_env, monkeypatch, value
+) -> None:
+    monkeypatch.setenv("CORS_ALLOWED_ORIGINS", value)
+    get_settings.cache_clear()
+    store = FakeAppConfigStore()
+
+    await _boot(store)
+
+    # Not imported, and the default list stands in until startup refuses.
+    assert "CORS_ALLOWED_ORIGINS" not in store.rows
+    assert get_settings().cors_allowed_origins == DEFAULT_CORS_ORIGINS
+    with pytest.raises(app_config.ConfigBootstrapError) as refused:
+        app_config.require_valid_environment()
+    assert "CORS_ALLOWED_ORIGINS: '" in str(refused.value)
+    assert "admits every site" in str(refused.value)
+    assert "python -m serving.config.manage set CORS_ALLOWED_ORIGINS" in str(refused.value)
+
+    # The remedy it names: store a list of origins, then start again.
+    await app_config.update({"CORS_ALLOWED_ORIGINS": "https://console.example"}, updated_by="admin")
+    await _restart(store)
+    app_config.require_valid_environment()
+    assert get_settings().cors_allowed_origins == ["https://console.example"]
+    # A reset would put the environment's value back in force, so it is refused.
+    with pytest.raises(app_config.ConfigUpdateError) as excinfo:
+        await app_config.delete("CORS_ALLOWED_ORIGINS", updated_by="admin")
+    assert excinfo.value.status_code == 409
+    assert "admits every site" in excinfo.value.detail
+    assert get_settings().cors_allowed_origins == ["https://console.example"]
+
+
 # --- switches spelled as words ------------------------------------------------
 
 
@@ -1627,6 +1719,32 @@ async def test_a_switch_stored_as_a_word_reads_as_the_word_says(config_env) -> N
     assert app_config.config_value("BATCH_YIELD_TO_INTERACTIVE") == "1"
     # A boolean that is not a switch is read with parse_bool, and kept as written.
     assert app_config.config_value("COOKIE_SECURE") == "false"
+
+
+def test_an_extension_switch_spelled_as_a_word_reads_as_the_word_says(
+    config_env, extension_registry, monkeypatch
+) -> None:
+    from serving.config import app_config_registry as registry
+
+    registry.register_config_entries(
+        [
+            registry.ConfigEntry(
+                "SAMPLE_FEATURE_ENABLED",
+                "integrations",
+                "Extension switch.",
+                type="bool",
+                default="1",
+                flag=True,
+            ),
+            registry.ConfigEntry("SAMPLE_FEATURE_MODE", "integrations", "Extension text."),
+        ]
+    )
+    monkeypatch.setenv("SAMPLE_FEATURE_ENABLED", "off")
+    monkeypatch.setenv("SAMPLE_FEATURE_MODE", "off")
+
+    assert app_config.config_value("SAMPLE_FEATURE_ENABLED") == "0"
+    # A setting that is not a switch keeps the word as written.
+    assert app_config.config_value("SAMPLE_FEATURE_MODE") == "off"
 
 
 # --- environment names Settings matches case-insensitively -------------------

@@ -16,20 +16,38 @@ sends up to two cards to the configured Slack or WeCom channel
   admin role are watched: an internal account cannot reach the admin routes.
 * **Dangerous administrator actions** (``admin_dangerous_action``): an audited
   action in :data:`DANGEROUS_ACTIONS`, an account given the admin or internal
-  role it did not have, or a change to a setting in :data:`SENSITIVE_SETTINGS`
-  or to a secret one, by an administrator or the admin token. Refused attempts
-  count too.
+  role it did not have, an administrator's role taken away or an
+  administrator suspended, an account with the admin or internal role
+  reactivated, resumed or approved, a change to a setting in
+  :data:`SENSITIVE_SETTINGS` or to a secret one, a model created or removed or
+  a route pointed at a new target, or an experiment started or widened, or
+  experiments turned on or their limits raised, by an administrator or the
+  admin token. Refused attempts count too. So does ``ADMIN_EMAILS`` giving an
+  account the admin role, which no administrator did: the gateway records it
+  as the system (:data:`~serving.storage.base.ADMIN_EMAILS_PROMOTION`), and a
+  card names it ``ADMIN_EMAILS``, with no address.
 
 **Each finding is reported once.** A run holds an advisory lock, so replicas
 take turns, and starts where the last report ended: once a card is delivered,
 an ``admin_activity.alerted`` audit row (actor ``system``) records how far it
-covered. A card the channel did not take (it refused it, or alerts are
-snoozed) is not recorded, so the next run reports it again with whatever
-followed. A muted alert type is recorded as handled, without a card. Nothing
-older than :data:`MAX_CATCH_UP`, the longest snooze the admin API accepts, is
-reported. The first run ever covers the last hour, and records that it started
-there (an ``admin_activity.started`` row), so every later run in any process
-starts from a recorded point.
+covered. A card the channel did not take is not recorded, so the next run
+reports it again with whatever followed. A muted alert type is treated the same
+way: its findings are held, not recorded, and reported once the mute ends. The
+global alert snooze does not hold these types (``alert_slack`` sends them
+through it), and the admin API mutes them only for a bounded time and only for
+a signed-in administrator who confirms (``ADMIN_ACTIVITY_MAX_MUTE_SECONDS``),
+so the credential they watch can at most delay them, never silence them.
+
+**Nothing is skipped.** A run starts where the last report ended however long
+ago that was. It lists the findings of the last :data:`MAX_ITEMIZED` of its
+window; a longer backlog (cards refused for more than a week, the monitor off
+or without a channel) has its earlier part counted instead: the card's first
+line says how many administrator actions were not itemized, and from when to
+when, and also how many sign-ins (for new addresses) or grants of the admin
+role by ``ADMIN_EMAILS`` (for dangerous actions). The first run ever covers
+the last hour, and records that it started there (an
+``admin_activity.started`` row), so every later run in any process starts
+from a recorded point.
 
 The monitor reads nothing while no alert channel is configured, and is off
 when the alert rules set ``admin_activity.enabled: false``. It needs the
@@ -49,6 +67,7 @@ from serving.audit import AuditActor, AuditTarget, audit_columns
 from serving.observability.alert_config import AdminActivity
 from serving.observability.alerts import AlertSeverity, alert_on_transition, configured_sink
 from serving.storage.audit_schema import insert_audit_row
+from serving.storage.base import ADMIN_EMAILS_PROMOTION
 from serving.utils.client_addresses import address_key
 from serving.utils.logging import get_logger
 
@@ -75,8 +94,9 @@ RUN_MINUTE = 7
 SETTLE = timedelta(minutes=1)
 #: What the very first run covers.
 FIRST_WINDOW = timedelta(hours=1)
-#: The furthest back a run reports: the longest snooze the admin API accepts.
-MAX_CATCH_UP = timedelta(days=7)
+#: The most of a run's window it reads row by row and lists. Anything before
+#: that in a longer backlog is counted on the card, not dropped.
+MAX_ITEMIZED = timedelta(days=7)
 #: Findings one card lists; the rest are counted.
 MAX_LISTED = 20
 
@@ -87,6 +107,9 @@ STARTED_ACTION = "admin_activity.started"
 #: How findings name the shared admin token, which belongs to no account.
 TOKEN_LABEL = "ADMIN_TOKEN"
 _TOKEN = "token"
+#: How findings name ``ADMIN_EMAILS`` giving an account the admin role: the
+#: only row by the system that a card reports.
+ADMIN_EMAILS_LABEL = "ADMIN_EMAILS"
 
 #: Audited actions that are dangerous whatever their details: they grant or
 #: remove access, change how an administrator's own account signs in, expose
@@ -97,11 +120,14 @@ DANGEROUS_ACTIONS: dict[str, str] = {
     "delete_user": "deleted an account",
     "two_factor.reset": "removed an account's authenticator",
     "unlink_sso_identity": "disconnected an account's single sign-on identity",
+    "unbind_phone": "removed an account's mobile number",
     # An administrator's own sign-in, changed on its own account's routes.
     "two_factor.enable": "set up an authenticator",
     "two_factor.disable": "removed an authenticator",
     "two_factor.recovery_codes": "made new recovery codes",
     "link_sso_identity": "connected a single sign-on identity",
+    "bind_phone": "bound a mobile number",
+    "bind_email": "changed its sign-in email",
     "create_service_account": "created a service account",
     "rotate_service_account_key": "rotated a service account's API key",
     "reveal_key": "revealed an API key",
@@ -115,12 +141,31 @@ DANGEROUS_ACTIONS: dict[str, str] = {
     "provider_definition.create": "added a provider definition",
     "provider_definition.update": "changed a provider definition",
     "provider_definition.delete": "deleted a provider definition",
+    # Where a model's requests, and the provider's keys with them, are sent.
+    "routing.provider_routes.candidate.create": "added a route to a model",
+    # With its overrides, its required role among them.
+    "routing.provider_routes.model.delete": "removed a model",
     "alerts.mute": "muted an alert type",
     "alerts.snooze": "snoozed all alerts",
     "login_events.purge": "purged sign-in records",
     "auth_blocks.clear": "lifted an auth-failure block",
     "system.restart": "restarted the gateway",
+    # By the system: ADMIN_EMAILS raised an account (serving.auth.admin_emails).
+    ADMIN_EMAILS_PROMOTION: "gave an account the admin role",
 }
+
+#: Route saves that are dangerous when they send a model's requests somewhere:
+#: a new model's first route, and an edit that changed a route's target (a
+#: runtime route's audit row says ``verified``, as the save checked the new
+#: target first; a catalog route's says ``target_changed``).
+_MODEL_CREATE = "routing.provider_routes.model.create"
+_ROUTE_EDIT = "routing.provider_routes.candidate.update"
+_CATALOG_ROUTE_EDIT = "routing.provider_routes.update"
+
+#: Experiment saves and global setting changes, dangerous when they run more of
+#: users' requests in shadow (``serving.servers.routers.admin.experiments``).
+_EXPERIMENT_SAVES = frozenset({"experiments.create", "experiments.update"})
+_EXPERIMENT_SETTINGS = "experiments.settings"
 
 #: Settings whose change is dangerous: where alerts go, who may sign in or sign
 #: up and how, and which addresses the gateway believes. A change to any
@@ -149,8 +194,11 @@ SENSITIVE_SETTINGS: frozenset[str] = frozenset(
     }
 )
 
-#: Roles whose grant is dangerous.
+#: Roles whose grant is dangerous, and so is giving back an account that has one.
 RAISED_ROLES = frozenset({"admin", "internal"})
+
+#: What giving an account back reads as, by action.
+_RESTORED = {"resume_user": "resumed a deleted account", "approve_user": "approved an account"}
 
 #: Actions that change a setting, and how a finding words each.
 _SETTING_VERBS = {"config.update": "changed", "config.reset": "reset", "settings.update": "changed"}
@@ -272,16 +320,54 @@ def dangerous_description(action: str, details: Mapping[str, Any] | None) -> str
     if action in DANGEROUS_ACTIONS:
         return DANGEROUS_ACTIONS[action]
     details = details or {}
+    # The role the account has once the action is done (``role``): recorded on
+    # a status change (with the role the same request sets, if it sets one), a
+    # resume and an approval; absent from older rows.
+    held = details.get("role")
     if action == "update_user":
         values = details.get("values")
-        role = values.get("role") if isinstance(values, dict) else None
-        if role not in RAISED_ROLES:
-            return None
+        values = values if isinstance(values, dict) else {}
+        role = values.get("role")
+        previous = details.get("previous_role")
+        if previous == "admin" and role is not None and role != "admin":
+            return "took the admin role from an account"
         # A row from before ``previous_role`` was recorded cannot tell a grant
         # from a save that resent the role, so it is reported.
-        if details.get("previous_role") == role:
+        if role in RAISED_ROLES and previous != role:
+            return f"gave an account the {role} role"
+        status = values.get("status")
+        if status == "suspended" and held == "admin":
+            return "suspended an administrator account"
+        if status == "active" and held in RAISED_ROLES:
+            return f"reactivated an account with the {held} role"
+        return None
+    if action in _RESTORED:
+        return f"{_RESTORED[action]} with the {held} role" if held in RAISED_ROLES else None
+    if action == _MODEL_CREATE:
+        # A model reserved for an application (``reserved_for``) serves its
+        # users whatever its role.
+        if details.get("required_role", "admin") != "admin" or details.get("reserved_for"):
+            return "created a model that accounts other than administrators may use"
+        return "created a model with a route to its target"
+    if action == _ROUTE_EDIT and details.get("verified") is True:
+        return "pointed a route at a new target"
+    # A row from before ``target_changed`` was recorded cannot tell a limit
+    # edit from a new target, so it is reported.
+    if action == _CATALOG_ROUTE_EDIT and details.get("target_changed") is not False:
+        return "pointed a catalog route at a new target"
+    if action in _EXPERIMENT_SAVES:
+        # A save that runs more of users' requests in shadow, or runs something
+        # new; one that narrows an experiment, or edits a stopped one, is routine.
+        widened = details.get("widened")
+        if not isinstance(widened, list) or not widened:
             return None
-        return f"gave an account the {role} role"
+        if "start" in widened:
+            return "started an experiment, which runs users' requests again in shadow"
+        return "widened what an experiment runs"
+    if action == _EXPERIMENT_SETTINGS and details.get("widened") is True:
+        if details.get("key") == "experiments_enabled":
+            return "turned experiments on"
+        return f"raised the experiment setting {details.get('key')}"
     if action in _SETTING_VERBS:
         key = str(details.get("key") or "").upper()
         secret = details.get("changed") is True or details.get("marked_secret") is True
@@ -294,7 +380,9 @@ def dangerous_findings(rows: Iterable[Mapping[str, Any]]) -> list[Finding]:
     """One finding per dangerous action among audit *rows*, oldest first.
 
     Each row has ``at``, ``action``, ``actor_label``, ``ip``, ``target_label``
-    (may be empty), ``success`` and ``details`` (a mapping or None).
+    (may be empty), ``success`` and ``details`` (a mapping or None), and may
+    have ``actor_type``: a row by the ``system`` came from no client, so its
+    finding names no address.
     """
     findings = []
     for row in rows:
@@ -303,11 +391,15 @@ def dangerous_findings(rows: Iterable[Mapping[str, Any]]) -> list[Finding]:
             continue
         target = f" ({row['target_label']})" if row.get("target_label") else ""
         refused = ", refused," if row["success"] is False else ""
-        where = row["ip"] or "an unrecorded address"
+        where = (
+            ""
+            if row.get("actor_type") == "system"
+            else f" from {row['ip'] or 'an unrecorded address'}"
+        )
         findings.append(
             Finding(
                 row["at"],
-                f"{row['actor_label']} {description}{target}{refused} from {where} "
+                f"{row['actor_label']} {description}{target}{refused}{where} "
                 f"at {_moment(row['at'])}",
             )
         )
@@ -352,9 +444,21 @@ _SIGN_INS_SQL = """
       AND e.created_at > $1 AND e.created_at <= $2
 """
 
-#: Audited actions in the window by an administrator's session -- on an admin
-#: route (``admin``) or on its own account's routes (``user``) -- or the token.
-_ACTIONS_SQL = """
+#: Which audited actions the cards read, as conditions on ``admin_audit_log a``
+#: beside the acting account (``actor``). The read and the count of a backlog
+#: share them, so that the two cannot drift apart. An administrator's
+#: session's -- on an admin route (``admin``) or on its own account's routes
+#: (``user``) -- and the token's, which both cards read ...
+_BY_ADMINISTRATORS = (
+    "(a.actor_type IN ('admin', 'admin_token') OR (a.actor_type = 'user' AND actor.role = 'admin'))"
+)
+#: ... and ``ADMIN_EMAILS`` giving an account the admin role (by the
+#: ``system``), which only the dangerous-action card reports: it came from no
+#: address, so it is never new.
+_BY_ADMIN_EMAILS = f"(a.actor_type = 'system' AND a.action = '{ADMIN_EMAILS_PROMOTION}')"
+
+#: The audited actions in the window that the cards read.
+_ACTIONS_SQL = f"""
     SELECT a.timestamp AS at, a.action, a.actor_type, a.actor_id, a.source_ip AS ip,
            a.success, a.details, a.target_type, a.target_id,
            COALESCE(actor.email, actor.login_name, actor.phone, a.actor_id) AS actor_label,
@@ -364,8 +468,7 @@ _ACTIONS_SQL = """
     LEFT JOIN users actor ON actor.id = a.actor_id
     LEFT JOIN users target ON target.id = a.target_user_id
     WHERE a.timestamp > $1 AND a.timestamp <= $2
-      AND (a.actor_type IN ('admin', 'admin_token')
-           OR (a.actor_type = 'user' AND actor.role = 'admin'))
+      AND ({_BY_ADMINISTRATORS} OR {_BY_ADMIN_EMAILS})
 """
 
 #: The addresses each administrator, and the token, used in the lookback:
@@ -386,6 +489,25 @@ _KNOWN_SQL = """
     GROUP BY 1, 2
 """
 
+#: How many of the actions :data:`_ACTIONS_SQL` reads fell in a stretch the
+#: run does not itemize, each kind apart, and how many of the sign-ins
+#: :data:`_SIGN_INS_SQL` reads.
+_ACTIONS_COUNT_SQL = f"""
+    SELECT count(*) FILTER (WHERE {_BY_ADMINISTRATORS}) AS administrators,
+           count(*) FILTER (WHERE {_BY_ADMIN_EMAILS}) AS admin_emails
+    FROM admin_audit_log a
+    LEFT JOIN users actor ON actor.id = a.actor_id
+    WHERE a.timestamp > $1 AND a.timestamp <= $2
+      AND ({_BY_ADMINISTRATORS} OR {_BY_ADMIN_EMAILS})
+"""
+_SIGN_INS_COUNT_SQL = """
+    SELECT count(*)
+    FROM login_events e
+    JOIN users u ON u.id = e.user_id
+    WHERE u.role = 'admin'
+      AND e.created_at > $1 AND e.created_at <= $2
+"""
+
 
 def _details(raw: Any) -> dict[str, Any] | None:
     """An audit row's details as a mapping; asyncpg hands JSONB back as text."""
@@ -403,7 +525,11 @@ def _who(actor_type: str, actor_id: str | None) -> str:
 
 
 def _actor_label(row: Mapping[str, Any]) -> str:
-    return TOKEN_LABEL if row["actor_type"] == "admin_token" else row["actor_label"]
+    if row["actor_type"] == "admin_token":
+        return TOKEN_LABEL
+    if row["actor_type"] == "system" and row["action"] == ADMIN_EMAILS_PROMOTION:
+        return ADMIN_EMAILS_LABEL
+    return row["actor_label"]
 
 
 async def _new_address(
@@ -462,6 +588,7 @@ def _dangerous(action_rows: Iterable[Mapping[str, Any]]) -> list[Finding]:
             {
                 "at": row["at"],
                 "action": row["action"],
+                "actor_type": row["actor_type"],
                 "actor_label": _actor_label(row),
                 "ip": row["ip"],
                 "target_label": target,
@@ -472,8 +599,44 @@ def _dangerous(action_rows: Iterable[Mapping[str, Any]]) -> list[Finding]:
     return dangerous_findings(rows)
 
 
+async def _unitemized(
+    conn: asyncpg.Connection, alert_type: str, since: datetime, until: datetime
+) -> Finding | None:
+    """The line that counts what a run did not itemize, from *since* to *until*.
+
+    What the card reads there: the administrators' and the token's audited
+    actions; for dangerous actions, also ``ADMIN_EMAILS`` giving an account
+    the admin role, counted apart, as no administrator did it; for new
+    addresses, also the administrators' sign-ins. None when there were none.
+    """
+    actions = await conn.fetchrow(_ACTIONS_COUNT_SQL, since, until)
+    promotions = actions["admin_emails"] if alert_type == DANGEROUS_ACTION_ALERT else 0
+    sign_ins = 0
+    where = "the admin audit log"
+    if alert_type == NEW_ADDRESS_ALERT:
+        sign_ins = await conn.fetchval(_SIGN_INS_COUNT_SQL, since, until)
+        where = "the sign-in records and the admin audit log"
+    granted = f"the admin role by {ADMIN_EMAILS_LABEL}"
+    counted = [
+        _plural(count, one, many)
+        for count, one, many in (
+            (sign_ins, "administrator sign-in", None),
+            (actions["administrators"], "administrator action", None),
+            (promotions, f"grant of {granted}", f"grants of {granted}"),
+        )
+        if count
+    ]
+    if not counted:
+        return None
+    return Finding(
+        since,
+        f"Not itemized: {' and '.join(counted)} from {_moment(since)} to {_moment(until)}, "
+        f"before the last {MAX_ITEMIZED.days} days, which this card lists; see {where}",
+    )
+
+
 async def _start(conn: asyncpg.Connection, alert_type: str, until: datetime) -> datetime:
-    """Where a run of *alert_type* starts: after the last card, within the catch-up bound.
+    """Where a run of *alert_type* starts: right after the last card, however long ago.
 
     The first run ever records where monitoring started, an hour back, so that
     every later run, in any process, starts from a recorded point: a first
@@ -484,8 +647,7 @@ async def _start(conn: asyncpg.Connection, alert_type: str, until: datetime) -> 
         reported = until - FIRST_WINDOW
         await _write(conn, STARTED_ACTION, alert_type, {"through": reported.isoformat()})
     scanned = _SCANNED_THROUGH.get(alert_type)
-    start = max(reported, scanned) if scanned is not None else reported
-    return max(start, until - MAX_CATCH_UP)
+    return max(reported, scanned) if scanned is not None else reported
 
 
 async def _record(
@@ -495,17 +657,14 @@ async def _record(
     since: datetime,
     until: datetime,
     findings: int,
-    delivered: bool,
 ) -> None:
-    """Write the audit row that says a card of *alert_type* covered through *until*."""
+    """Write the audit row that says a delivered card of *alert_type* covered through *until*."""
     details: dict[str, Any] = {
         "since": since.isoformat(),
         "through": until.isoformat(),
         "findings": findings,
-        "delivered": delivered,
+        "delivered": True,
     }
-    if not delivered:
-        details["reason"] = "muted"
     await _write(conn, ALERTED_ACTION, alert_type, details)
 
 
@@ -516,8 +675,6 @@ async def _write(
     await insert_audit_row(
         conn,
         columns=audit_columns(
-            admin_ip=None,
-            target_user_id=None,
             actor=AuditActor.system(),
             target=AuditTarget("alert_type", alert_type),
         ),
@@ -583,7 +740,8 @@ async def run_monitor(
 
     ``None`` when another replica's run holds the lock; ``{}`` when the
     monitor is off or no alert channel is configured. A type maps to 0 when
-    it had nothing to report or its card was not delivered. Raises what the
+    it had nothing to report or its card was not delivered; the line counting
+    what a long backlog did not itemize is one finding. Raises what the
     database raises; :func:`monitor_job` is the scheduler's wrapper that never
     does.
     """
@@ -603,15 +761,25 @@ async def run_monitor(
             due = {alert_type: since for alert_type, since in starts.items() if since < until}
             if not due:
                 return reported
+            # Each type lists the last MAX_ITEMIZED of its window at most; the
+            # rest of a longer backlog is counted, in one line before the rest.
+            itemized = {
+                alert_type: max(since, until - MAX_ITEMIZED) for alert_type, since in due.items()
+            }
             # One read of the audited actions for both types, from the earlier
             # start; each type takes the part after its own.
-            actions = await conn.fetch(_ACTIONS_SQL, min(due.values()), until)
+            actions = await conn.fetch(_ACTIONS_SQL, min(itemized.values()), until)
             for alert_type, since in due.items():
-                window = [row for row in actions if row["at"] > since]
+                start = itemized[alert_type]
+                window = [row for row in actions if row["at"] > start]
                 if alert_type == NEW_ADDRESS_ALERT:
-                    findings = await _new_address(conn, since, until, lookback, window)
+                    findings = await _new_address(conn, start, until, lookback, window)
                 else:
                     findings = _dangerous(window)
+                if start > since:
+                    earlier = await _unitemized(conn, alert_type, since, start)
+                    if earlier is not None:
+                        findings.insert(0, earlier)
                 reported[alert_type] = await _report(
                     conn, alert_type, findings, since=since, until=until, config=config
                 )
@@ -630,15 +798,22 @@ async def _report(
     until: datetime,
     config: AdminActivity,
 ) -> int:
-    """Send the card for *findings*, and record it once it is delivered or muted."""
+    """Send the card for *findings*, and record it once it is delivered.
+
+    While *alert_type* is muted the findings are held like an undelivered
+    card's: nothing is recorded, so the first run after the mute ends reports
+    them with whatever followed.
+    """
     if not findings:
         _SCANNED_THROUGH[alert_type] = until
         return 0
     if await _type_muted(alert_type):
-        await _record(
-            conn, alert_type, since=since, until=until, findings=len(findings), delivered=False
+        logger.info(
+            "admin_activity_monitor: %s is muted; its %d finding(s) are reported when the "
+            "mute ends",
+            alert_type,
+            len(findings),
         )
-        _SCANNED_THROUGH[alert_type] = until
         return 0
     lookback_days = config.lookback_days if alert_type == NEW_ADDRESS_ALERT else None
     context = card(findings, since=since, until=until, lookback_days=lookback_days)
@@ -651,9 +826,7 @@ async def _report(
         )
         return 0
     try:
-        await _record(
-            conn, alert_type, since=since, until=until, findings=len(findings), delivered=True
-        )
+        await _record(conn, alert_type, since=since, until=until, findings=len(findings))
     except Exception:
         # Delivered, but not recorded: the next run starts where the last
         # record ends, so it sends these findings again rather than lose them.

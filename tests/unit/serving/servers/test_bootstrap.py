@@ -1,6 +1,7 @@
 """Tests for bootstrap module."""
 
 import asyncio
+import json
 import sys
 from contextlib import contextmanager
 from pathlib import Path
@@ -471,6 +472,74 @@ models:
         # Startup composes Fixed and RouteWise around one process-scoped
         # registry so circuit/availability state cannot split by strategy.
         assert canonical._health_registry is services.router._health_registry
+
+    @pytest.mark.asyncio
+    async def test_nimbus_only_manages_cloud_routewise_through_its_owner(
+        self, mock_env, monkeypatch
+    ):
+        catalog = {
+            "models": [
+                {
+                    "id": "model-a",
+                    "provider": "sglang",
+                    "router": "nimbus",
+                    "aliases": ["alias-a"],
+                    "router_params": {
+                        "cloud_ttft": {"fixed_ms": 100, "per_input_token_ms": 0},
+                        "routewise": {"envelope_bootstrap_donor_models": ["donor"]},
+                    },
+                    "route": [
+                        {
+                            "kind": "sglang",
+                            "base_url": "https://admission.example/v1",
+                            "deployment_type": "self_hosted",
+                            "admission": "nimbus",
+                        },
+                        {
+                            "kind": "openai_compat",
+                            "base_url": "https://provider.example/v1",
+                            "deployment_type": "provider_api",
+                        },
+                    ],
+                }
+            ]
+        }
+        monkeypatch.setenv("MODEL_CATALOG", json.dumps(catalog))
+        with (
+            patch.object(bootstrap, "_init_db_logger", return_value=None),
+            patch.object(
+                bootstrap, "_bootstrap_routewise_from_logs", new_callable=AsyncMock
+            ) as logs,
+            patch.object(
+                bootstrap, "_bootstrap_routewise_from_probe_samples", new_callable=AsyncMock
+            ) as probes,
+            patch.object(
+                RouteWiseRouter, "start", new_callable=AsyncMock, return_value=True
+            ) as start,
+            patch.object(RouteWiseRouter, "stop", new_callable=AsyncMock) as stop,
+        ):
+            services = await bootstrap.initialize()
+            try:
+                registry = services.model_router_registry
+                owner = registry.get_router("alias-a")
+                inner = owner.cloud_routewise_router
+                assert isinstance(inner, RouteWiseRouter)
+                assert services.managed_routers == [owner]
+                assert inner._health_registry is services.router._health_registry
+                assert logs.await_args.args[1:] == (
+                    [inner],
+                    {id(inner): {"model-a", "alias-a"}},
+                    {id(inner): {"donor": "model-a"}},
+                )
+                assert probes.await_args.args[1:] == ([inner], {id(inner): {"model-a", "alias-a"}})
+                bootstrap._collect_routewise_runtime_routers(
+                    registry, {"model-a"}, services.managed_routers
+                )
+                assert services.managed_routers == [owner]
+                start.assert_awaited_once()
+            finally:
+                await bootstrap.shutdown(services)
+            stop.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_initialize_constructs_user_concurrency_limiter(self, mock_env):
@@ -1529,6 +1598,116 @@ async def test_shutdown_carries_on_when_the_batch_scheduler_fails_to_stop():
 
     mock_logger.exception.assert_any_call("Batch scheduler shutdown failed")
     db_logger.cleanup.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_experiments_start_with_their_resolver_and_results_and_read_the_request_log():
+    from serving.servers.routers.completions_logging import CompletionsLogger
+    from tests.fixtures.experiments import FakeResolver, FakeResultStore, FakeSettings
+
+    logger = CompletionsLogger(log_store=None)
+    router = FixedRouter()
+    response_store = MagicMock()
+    services = AppServices(
+        router=router,
+        db_logger=MagicMock(),
+        runtime_settings=FakeSettings(),
+        completions_logger=logger,
+        responses_store=response_store,
+        experiment_resolver=FakeResolver(),
+        experiment_store=FakeResultStore(),
+    )
+
+    await bootstrap._start_experiments(services)
+    try:
+        runner = services.experiment_runner
+        assert runner is not None
+        assert logger._log_observer == runner.observe_log
+        # A shadow reads the live route table and the user's stored conversations.
+        assert runner._live.router is router
+        assert runner._live.response_store is response_store
+        assert runner._live.pricing_lookup is not None
+    finally:
+        await bootstrap._stop_experiments(services)
+    assert services.experiment_runner is None
+    assert logger._log_observer is None
+
+
+@pytest.mark.asyncio
+async def test_without_their_resolver_or_results_store_experiments_do_not_start():
+    from tests.fixtures.experiments import FakeResolver, FakeResultStore
+
+    for resolver, store in ((None, FakeResultStore()), (FakeResolver(), None)):
+        services = AppServices(
+            router=FixedRouter(),
+            db_logger=MagicMock(),
+            experiment_resolver=resolver,
+            experiment_store=store,
+        )
+        await bootstrap._start_experiments(services)
+        assert services.experiment_runner is None
+
+
+@pytest.mark.asyncio
+async def test_experiments_that_fail_to_start_leave_the_gateway_up(monkeypatch):
+    from serving.experiments import runner
+    from serving.servers.routers.completions_logging import CompletionsLogger
+    from tests.fixtures.experiments import FakeResolver, FakeResultStore
+
+    monkeypatch.setattr(runner.ExperimentRunner, "start", AsyncMock(side_effect=RuntimeError("no")))
+    logger = CompletionsLogger(log_store=None)
+    services = AppServices(
+        router=FixedRouter(),
+        db_logger=MagicMock(),
+        completions_logger=logger,
+        experiment_resolver=FakeResolver(),
+        experiment_store=FakeResultStore(),
+    )
+    await bootstrap._start_experiments(services)
+    assert services.experiment_runner is None
+    assert logger._log_observer is None
+
+
+@pytest.mark.asyncio
+async def test_shutdown_stops_experiments_after_the_batch_scheduler_and_before_the_stores():
+    order: list[str] = []
+    scheduler = MagicMock()
+    scheduler.stop = AsyncMock(side_effect=lambda: order.append("batch scheduler"))
+    runner = MagicMock()
+    runner.stop = AsyncMock(side_effect=lambda: order.append("experiments"))
+    log_store = MagicMock()
+    log_store.cleanup = AsyncMock(side_effect=lambda: order.append("log store"))
+    db_logger = MagicMock()
+    db_logger.cleanup = AsyncMock(side_effect=lambda: order.append("db logger"))
+    services = AppServices(
+        router=FixedRouter(),
+        db_logger=db_logger,
+        log_store=log_store,
+        batch_scheduler=scheduler,
+        experiment_runner=runner,
+    )
+
+    await bootstrap.shutdown(services)
+
+    runner.stop.assert_awaited_once()
+    assert order[:2] == ["batch scheduler", "experiments"]
+    assert services.experiment_runner is None
+
+
+@pytest.mark.asyncio
+async def test_shutdown_carries_on_when_experiments_fail_to_stop():
+    runner = MagicMock()
+    runner.stop = AsyncMock(side_effect=RuntimeError("stuck"))
+    db_logger = MagicMock()
+    db_logger.cleanup = AsyncMock()
+    services = AppServices(router=FixedRouter(), db_logger=db_logger, experiment_runner=runner)
+
+    with patch("serving.servers.bootstrap.logger") as mock_logger:
+        await bootstrap.shutdown(services)
+
+    mock_logger.exception.assert_any_call("Experiments shutdown failed")
+    db_logger.cleanup.assert_awaited_once()
+    assert services.experiment_runner is None
 
 
 @pytest.mark.asyncio

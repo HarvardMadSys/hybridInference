@@ -47,7 +47,7 @@ const checkboxClassName =
 function confirmationClassName(checked: boolean, enabled: boolean): string {
   const base = 'flex items-start gap-3 rounded-md border px-3 py-2.5 font-medium transition-colors';
   if (!enabled)
-    return `${base} cursor-not-allowed border-dashed border-gray-300 bg-white/60 text-gray-400`;
+    return `${base} cursor-not-allowed border-dashed border-gray-300 bg-white/60 text-gray-500`;
   return checked
     ? `${base} cursor-pointer border-blue-500 bg-blue-50 text-gray-900`
     : `${base} cursor-pointer border-gray-300 bg-white text-gray-900 hover:border-gray-400`;
@@ -113,7 +113,7 @@ function ConsentBlock({
         {step === undefined ? null : (
           <span
             className={`mr-2 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-xs font-medium text-white transition-colors ${
-              done ? 'bg-emerald-600' : 'bg-gray-900'
+              done ? 'bg-emerald-600' : 'console-ink bg-gray-900'
             }`}
           >
             {done ? <CheckIcon /> : step}
@@ -271,7 +271,10 @@ export function ConsentChecklist({
         role="region"
         aria-label={t('auth.consent.terms_title', 'Terms of Service')}
         tabIndex={0}
-        className={`max-h-64 overflow-y-auto rounded-md border bg-white px-4 py-3 focus:outline-none focus:ring-2 focus:ring-blue-500/40 ${skin.consentBlock}`}
+        className={`max-h-64 scroll-mb-24 overflow-y-auto rounded-md border bg-white px-4 py-3 focus:outline-none focus:ring-2 focus:ring-blue-500/40 ${skin.consentBlock}`}
+        // Focusing the pane (Tab, click) brings it clear of the sticky bar
+        // below, so its last lines are readable before the confirmations.
+        onFocus={(event) => event.currentTarget.scrollIntoView({ block: 'center' })}
         onScroll={(event) => {
           if (!termsRead && isScrolledToEnd(event.currentTarget)) markTermsRead();
         }}
@@ -628,7 +631,7 @@ function ConsoleConfirmations({
             <p>
               {t(
                 'auth.consent.sharing_body_2',
-                'Before public release, we process the data to remove or redact direct identifiers and detected personally identifiable information. Automated sanitization cannot guarantee removal of every sensitive or identifying detail.',
+                'All data will be anonymized before they are used for research or released: we remove or redact direct identifiers and detected personally identifiable information. Automated sanitization cannot guarantee removal of every sensitive or identifying detail.',
               )}
             </p>
             <p>

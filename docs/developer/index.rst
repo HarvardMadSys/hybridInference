@@ -75,6 +75,8 @@ Where to start
      - :doc:`sso`
    * - Let an application create an API key on a user's account
      - :doc:`api-key-authorization`
+   * - Let outside researchers run experiments on your gateway
+     - :doc:`research-platform`
    * - Let an organization see and manage its own members
      - :doc:`organizations`
    * - Send a patch
@@ -128,6 +130,8 @@ tracker <https://github.com/HarvardMadSys/hybridInference/issues>`_.
    provider-adapters
    claude-code-setup
    batches
+   experiments
+   research-platform
    rag-chat
    sso
    api-key-authorization
@@ -153,6 +157,7 @@ tracker <https://github.com/HarvardMadSys/hybridInference/issues>`_.
    accounting
    trusted-proxies-and-client-ips
    automation-score
+   usage-insights
    user-portraits
    user-tags
    duplicate-accounts

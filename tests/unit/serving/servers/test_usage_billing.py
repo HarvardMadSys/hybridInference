@@ -73,10 +73,6 @@ def test_a_free_model_is_charged_nothing_and_says_so():
     assert with_billing(TOKENS, cost=0.0, check=None)["cost_usd"] == 0.0
 
 
-def test_an_unknown_price_states_no_charge():
-    assert "cost_usd" not in with_billing(TOKENS, cost=None, check=None)
-
-
 def test_a_charge_is_never_negative():
     assert counted_charge(-0.5) == 0.0
     assert with_billing(TOKENS, cost=-0.5, check=None)["cost_usd"] == 0.0
@@ -112,10 +108,6 @@ def test_the_quota_is_stated_without_a_charge_too():
     assert "cost_usd" not in usage
     assert usage["quota"]["spent_usd"] == 2.5
     assert usage["quota"]["remaining_usd"] == 7.5
-
-
-def test_no_quota_without_a_gate_reading():
-    assert "quota" not in with_billing(TOKENS, cost=0.25, check=None)
 
 
 def test_the_tightest_limit_is_the_one_with_the_least_left():

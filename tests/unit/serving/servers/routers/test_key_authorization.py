@@ -13,7 +13,12 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from serving.config.settings import get_settings
-from serving.exceptions import APIKeyLimitReachedError, KeyOwnerSuspendedError
+from serving.exceptions import (
+    AccountKeysExpiredError,
+    AccountKeysSuspendedError,
+    APIKeyLimitReachedError,
+    KeyOwnerSuspendedError,
+)
 from serving.servers.deps import get_current_user, get_db_logger, get_operational_store
 from serving.servers.middleware.error import install_error_handlers
 from serving.servers.routers import key_authorization as router_module, user_routes
@@ -290,6 +295,10 @@ class FakeStore:
         self.users: dict[str, dict[str, Any]] = {}
         self.keys: list[dict[str, Any]] = []
         self.active_keys: dict[str, int] = {}
+        #: Accounts whose keys an administrator suspended.
+        self.suspended_keys: set[str] = set()
+        #: Accounts whose keys are past the expiry an administrator set.
+        self.expired_keys: set[str] = set()
         self.suspended_organizations: dict[str, dict[str, Any]] = {}
         self.fresh_reads: list[bool] = []
 
@@ -328,6 +337,12 @@ class FakeStore:
 
     async def count_active_keys(self, user_id: str) -> int:
         return self.active_keys.get(user_id, 0)
+
+    async def has_suspended_key(self, user_id: str) -> bool:
+        return user_id in self.suspended_keys
+
+    async def has_expired_key(self, user_id: str) -> bool:
+        return user_id in self.expired_keys
 
     async def get_default_project(self, user_id: str) -> dict[str, Any] | None:
         return {"id": f"proj-{user_id}", "name": "Default"} if user_id in self.users else None
@@ -566,6 +581,30 @@ def test_an_account_at_the_key_ceiling_is_refused_before_a_code_exists(
     assert store.codes == {}
 
 
+def test_an_account_whose_keys_are_suspended_is_refused_before_a_code_exists(client, store) -> None:
+    """The exchange would refuse the key. Under a type of its own: the account is active."""
+    store.suspended_keys.add("user_1")
+    response = _code(client)
+    assert response.status_code == 403
+    assert response.json()["error"] == {
+        "type": "keys_suspended",
+        "message": AccountKeysSuspendedError.MESSAGE,
+    }
+    assert store.codes == {}
+
+
+def test_an_account_whose_keys_have_expired_is_refused_before_a_code_exists(client, store) -> None:
+    """The exchange would refuse the key, which would be expired from the start."""
+    store.expired_keys.add("user_1")
+    response = _code(client)
+    assert response.status_code == 403
+    assert response.json()["error"] == {
+        "type": "keys_expired",
+        "message": AccountKeysExpiredError.MESSAGE,
+    }
+    assert store.codes == {}
+
+
 # --- exchange -----------------------------------------------------------------
 
 
@@ -747,6 +786,20 @@ def test_an_account_suspended_while_its_key_waits_for_the_lock_gets_none(client,
     response = _exchange(client, code)
     assert response.status_code == 403
     assert response.json()["error"] == "access_denied"
+
+
+def test_an_account_whose_keys_expired_since_the_approval_gets_none(client, store) -> None:
+    """The expiry an administrator set on its keys passed before the exchange."""
+    code = _issued_code(client)
+
+    async def create_key(**kwargs: Any) -> dict[str, Any]:
+        raise AccountKeysExpiredError
+
+    store.create_key = create_key
+    response = _exchange(client, code)
+    assert response.status_code == 403
+    assert response.json()["error"] == "access_denied"
+    assert store.keys == []
 
 
 def test_the_key_ceiling_applies_at_the_exchange(client, store, monkeypatch) -> None:

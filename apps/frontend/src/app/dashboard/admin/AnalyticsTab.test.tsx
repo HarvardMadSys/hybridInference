@@ -61,6 +61,7 @@ function settingsResponse(
       key: SECTION_KEYS[section],
       value,
       value_type: 'bool',
+      security_relevant: false,
       default_value: section !== 'growth',
       description: 'Show this Analytics section.',
       min: null,
@@ -157,7 +158,9 @@ describe('AnalyticsTab overview', () => {
         sections[i - 1].compareDocumentPosition(sections[i]) & Node.DOCUMENT_POSITION_FOLLOWING,
       ).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
     }
-    for (const fetch of Object.values(SECTION_FETCHES)) expect(fetch).toHaveBeenCalledTimes(1);
+    await waitFor(() => {
+      for (const fetch of Object.values(SECTION_FETCHES)) expect(fetch).toHaveBeenCalledTimes(1);
+    });
   });
 
   it.each([false, 'true'])(
@@ -172,7 +175,7 @@ describe('AnalyticsTab overview', () => {
     },
   );
 
-  it('uses the existing defaults when an older backend omits the keys', async () => {
+  it('uses the defaults for switches the settings do not list', async () => {
     await act(async () => {
       render(<AnalyticsTab />);
     });
@@ -354,8 +357,8 @@ describe('AnalyticsTab top users by model', () => {
     expect(await screen.findByText('alice@example.com')).toBeInTheDocument();
     expect(screen.getByText('bob@example.com')).toBeInTheDocument();
 
-    // Each user row breaks its tokens into prefill, cached prefill and output.
-    for (const header of ['Prefill', 'Cached', 'Output', 'Tokens']) {
+    // Each user row breaks its tokens into input, cached input and output.
+    for (const header of ['Input', 'Cached', 'Output', 'Tokens']) {
       expect(screen.getByRole('columnheader', { name: header })).toBeInTheDocument();
     }
     const alice = screen.getByText('alice@example.com').closest('tr')!;
@@ -364,9 +367,7 @@ describe('AnalyticsTab top users by model', () => {
         .getAllByRole('cell')
         .map((c) => c.textContent),
     ).toEqual(['1', 'alice@example.com', '120', '60.0%', '70,000', '30,000', '20,000', '90,000']);
-    expect(
-      screen.getByText(/115,000 prefill \(35,000 cached\) · 35,000 output/),
-    ).toBeInTheDocument();
+    expect(screen.getByText(/115,000 input \(35,000 cached\) · 35,000 output/)).toBeInTheDocument();
 
     // Selector lists every model and defaults to the highest-volume one.
     const select = screen.getByRole('combobox', { name: 'Select model' });

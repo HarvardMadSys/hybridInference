@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -16,11 +16,33 @@ vi.mock('@/lib/api/admin', () => ({
 import { listModelVisibility, updateModelVisibility } from '@/lib/api/admin';
 import type { Role } from '@/lib/api/admin';
 
+/** How the signed-in administrator confirms: switched per test. */
+const confirmMode = vi.hoisted(() => ({ twoFactor: false }));
+vi.mock('@/components/providers/TwoFactorProvider', () => ({
+  useTwoFactor: () => ({
+    status: { enabled: confirmMode.twoFactor },
+    isPending: false,
+    refresh: vi.fn(),
+  }),
+}));
+vi.mock('@/components/features/admin/confirm/adminSsoReauth', () => ({
+  ADMIN_REAUTH_PURPOSE: 'admin_action',
+  useAdminSsoReauth: () => null,
+  useSpendAdminSso:
+    () =>
+    <T,>(write: () => Promise<T>): Promise<T> =>
+      write(),
+  AdminSsoReauthScope: ({ children }: { children: unknown }) => children,
+}));
+
+const PASSWORD = 'admin-password';
+
 type QueuedUpdate = {
   model_id: string;
   baseline_required_role: Role;
   override_required_role: Role | null;
   effective_required_role: Role;
+  reserved_for: string[];
 };
 
 function createTestQueryClient() {
@@ -45,6 +67,7 @@ describe('ModelVisibilitySection', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    confirmMode.twoFactor = false;
   });
 
   it('loads and renders returned model visibility rows', async () => {
@@ -55,15 +78,17 @@ describe('ModelVisibilitySection', () => {
           baseline_required_role: 'free',
           override_required_role: null,
           effective_required_role: 'free',
+          reserved_for: [],
         },
       ],
+      applications: [],
     });
 
     renderWithQueryClient(<ModelVisibilitySection onToast={onToast} />);
 
     expect(screen.getByText('Loading...')).toBeInTheDocument();
     expect(await screen.findByText('gpt-4o-mini')).toBeInTheDocument();
-    expect(screen.getAllByText('free').length).toBeGreaterThanOrEqual(2);
+    expect(screen.getAllByText('Free').length).toBeGreaterThanOrEqual(2);
   });
 
   it('shows an inline error when loading fails', async () => {
@@ -84,8 +109,10 @@ describe('ModelVisibilitySection', () => {
             baseline_required_role: 'free',
             override_required_role: null,
             effective_required_role: 'free',
+            reserved_for: [],
           },
         ],
+        applications: [],
       });
 
     renderWithQueryClient(<ModelVisibilitySection onToast={onToast} />);
@@ -108,14 +135,17 @@ describe('ModelVisibilitySection', () => {
         baseline_required_role: 'free' as Role,
         override_required_role: null,
         effective_required_role: 'free' as Role,
+        reserved_for: [],
       },
       {
         model_id: 'claude-3-5-sonnet',
         baseline_required_role: 'pro' as Role,
         override_required_role: 'internal' as Role,
         effective_required_role: 'internal' as Role,
+        reserved_for: [],
       },
     ],
+    applications: [],
   };
 
   function updated(modelId: string, role: Role | null): QueuedUpdate {
@@ -124,6 +154,7 @@ describe('ModelVisibilitySection', () => {
       baseline_required_role: 'free',
       override_required_role: role,
       effective_required_role: role ?? 'free',
+      reserved_for: [],
     };
   }
 
@@ -135,8 +166,21 @@ describe('ModelVisibilitySection', () => {
   const saveButton = () =>
     screen.queryByRole('button', { name: 'Save changes to Model Visibility' });
 
+  /** Save, and confirm with the administrator's password in the dialog that opens. */
   function save() {
     fireEvent.click(screen.getByRole('button', { name: 'Save changes to Model Visibility' }));
+    const dialog = screen.getByRole('dialog');
+    fireEvent.change(within(dialog).getByLabelText('Your password'), {
+      target: { value: PASSWORD },
+    });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save changes' }));
+  }
+
+  /** Press Save changes again in the dialog still open after a failure. */
+  function retry() {
+    fireEvent.click(
+      within(screen.getByRole('dialog')).getByRole('button', { name: 'Save changes' }),
+    );
   }
 
   it('edits overrides in place, with no Edit step and no save bar until a change', async () => {
@@ -148,11 +192,11 @@ describe('ModelVisibilitySection', () => {
     ).toHaveTextContent('Use default');
     expect(
       screen.getByRole('combobox', { name: 'Runtime override for claude-3-5-sonnet' }),
-    ).toHaveTextContent('internal');
+    ).toHaveTextContent('Internal');
     expect(screen.queryByRole('button', { name: /^Edit / })).toBeNull();
     expect(saveButton()).toBeNull();
 
-    chooseOption('Runtime override for gpt-4o-mini', 'internal');
+    chooseOption('Runtime override for gpt-4o-mini', 'Internal');
     expect(screen.getByText('1 unsaved change')).toBeVisible();
     expect(saveButton()).toBeEnabled();
     expect(updateModelVisibility).not.toHaveBeenCalled();
@@ -161,7 +205,7 @@ describe('ModelVisibilitySection', () => {
   it('keeps changes as drafts: Discard writes nothing and restores the saved values', async () => {
     vi.mocked(listModelVisibility).mockResolvedValue(TWO_MODELS);
     await renderSection();
-    chooseOption('Runtime override for gpt-4o-mini', 'internal');
+    chooseOption('Runtime override for gpt-4o-mini', 'Internal');
     expect(screen.getByText('1 unsaved change')).toBeVisible();
 
     fireEvent.click(screen.getByRole('button', { name: 'Discard changes to Model Visibility' }));
@@ -175,35 +219,45 @@ describe('ModelVisibilitySection', () => {
   it('hides the save bar again once a select is changed back to its saved value', async () => {
     vi.mocked(listModelVisibility).mockResolvedValue(TWO_MODELS);
     await renderSection();
-    chooseOption('Runtime override for gpt-4o-mini', 'internal');
+    chooseOption('Runtime override for gpt-4o-mini', 'Internal');
     expect(saveButton()).toBeEnabled();
     chooseOption('Runtime override for gpt-4o-mini', 'Use default');
     expect(saveButton()).toBeNull();
   });
 
-  it('saves each changed model once on Save, with no confirmation', async () => {
+  it('saves each changed model once the administrator confirms with a password', async () => {
     vi.mocked(listModelVisibility).mockResolvedValue(TWO_MODELS);
     vi.mocked(updateModelVisibility).mockImplementation(async (modelId, role) =>
       updated(modelId, role),
     );
     await renderSection();
-    chooseOption('Runtime override for gpt-4o-mini', 'internal');
+    chooseOption('Runtime override for gpt-4o-mini', 'Internal');
     chooseOption('Runtime override for claude-3-5-sonnet', 'Use default');
     expect(screen.getByText('2 unsaved changes')).toBeVisible();
     expect(updateModelVisibility).not.toHaveBeenCalled();
 
-    save();
-    expect(screen.queryByRole('dialog')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes to Model Visibility' }));
+    const dialog = screen.getByRole('dialog', { name: 'Change who may use these 2 models?' });
+    // Nothing is sent without the password.
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save changes' }));
+    expect(await within(dialog).findByText('Enter your password to save.')).toBeInTheDocument();
+    expect(updateModelVisibility).not.toHaveBeenCalled();
+
+    fireEvent.change(within(dialog).getByLabelText('Your password'), {
+      target: { value: PASSWORD },
+    });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save changes' }));
     await waitFor(() => expect(saveButton()).toBeNull());
+    expect(screen.queryByRole('dialog')).toBeNull();
     expect(vi.mocked(updateModelVisibility).mock.calls).toEqual([
-      ['gpt-4o-mini', 'internal'],
-      ['claude-3-5-sonnet', null],
+      ['gpt-4o-mini', 'internal', PASSWORD],
+      ['claude-3-5-sonnet', null, PASSWORD],
     ]);
     expect(onToast).toHaveBeenCalledWith('Updated visibility for 2 models.');
     // The saved values stay in place, and nothing is left to save.
     expect(
       screen.getByRole('combobox', { name: 'Runtime override for gpt-4o-mini' }),
-    ).toHaveTextContent('internal');
+    ).toHaveTextContent('Internal');
     expect(saveButton()).toBeNull();
   });
 
@@ -217,7 +271,7 @@ describe('ModelVisibilitySection', () => {
         }),
     );
     await renderSection();
-    chooseOption('Runtime override for gpt-4o-mini', 'internal');
+    chooseOption('Runtime override for gpt-4o-mini', 'Internal');
     save();
 
     const saving = screen.getByRole('button', { name: 'Save changes to Model Visibility' });
@@ -243,18 +297,19 @@ describe('ModelVisibilitySection', () => {
       .mockRejectedValueOnce(new Error('write failed'))
       .mockResolvedValueOnce(updated('gpt-4o-mini', 'internal'));
     await renderSection();
-    chooseOption('Runtime override for gpt-4o-mini', 'internal');
+    chooseOption('Runtime override for gpt-4o-mini', 'Internal');
     save();
 
-    expect(await screen.findByRole('alert')).toHaveTextContent(
+    // The confirmation stays open with the error, so the save can be retried in place.
+    expect(await within(screen.getByRole('dialog')).findByRole('alert')).toHaveTextContent(
       'gpt-4o-mini could not be saved: write failed',
     );
     expect(
       screen.getByRole('combobox', { name: 'Runtime override for gpt-4o-mini' }),
-    ).toHaveTextContent('internal');
+    ).toHaveTextContent('Internal');
     expect(screen.getByText('1 unsaved change')).toBeVisible();
 
-    save();
+    retry();
     await waitFor(() => expect(saveButton()).toBeNull());
     expect(screen.queryByRole('alert')).toBeNull();
     expect(updateModelVisibility).toHaveBeenCalledTimes(2);
@@ -266,8 +321,8 @@ describe('ModelVisibilitySection', () => {
       .mockResolvedValueOnce(updated('gpt-4o-mini', 'internal'))
       .mockRejectedValueOnce(new Error('write failed'));
     await renderSection();
-    chooseOption('Runtime override for gpt-4o-mini', 'internal');
-    chooseOption('Runtime override for claude-3-5-sonnet', 'admin');
+    chooseOption('Runtime override for gpt-4o-mini', 'Internal');
+    chooseOption('Runtime override for claude-3-5-sonnet', 'Admin');
     save();
 
     expect(
@@ -276,7 +331,7 @@ describe('ModelVisibilitySection', () => {
     expect(screen.getByText('1 unsaved change')).toBeVisible();
 
     vi.mocked(updateModelVisibility).mockResolvedValueOnce(updated('claude-3-5-sonnet', 'admin'));
-    save();
+    retry();
     await waitFor(() => expect(saveButton()).toBeNull());
     expect(vi.mocked(updateModelVisibility).mock.calls.map(([id]) => id)).toEqual([
       'gpt-4o-mini',
@@ -293,7 +348,7 @@ describe('ModelVisibilitySection', () => {
 
     renderWithQueryClient(<ModelVisibilitySection onToast={onToast} />, queryClient);
     await screen.findByRole('combobox', { name: 'Runtime override for gpt-4o-mini' });
-    chooseOption('Runtime override for gpt-4o-mini', 'admin');
+    chooseOption('Runtime override for gpt-4o-mini', 'Admin');
     expect(invalidateSpy).not.toHaveBeenCalled();
     save();
 
@@ -321,13 +376,43 @@ describe('ModelVisibilitySection', () => {
     vi.mocked(updateModelVisibility).mockResolvedValue(updated('claude-3-5-sonnet', 'admin'));
     await renderSection();
     // claude-3-5-sonnet is saved as internal: choosing it again changes nothing.
-    chooseOption('Runtime override for claude-3-5-sonnet', 'internal');
+    chooseOption('Runtime override for claude-3-5-sonnet', 'Internal');
     expect(saveButton()).toBeNull();
 
-    chooseOption('Runtime override for claude-3-5-sonnet', 'admin');
+    chooseOption('Runtime override for claude-3-5-sonnet', 'Admin');
     expect(updateModelVisibility).not.toHaveBeenCalled();
     save();
     await waitFor(() => expect(updateModelVisibility).toHaveBeenCalledTimes(1));
-    expect(updateModelVisibility).toHaveBeenCalledWith('claude-3-5-sonnet', 'admin');
+    expect(updateModelVisibility).toHaveBeenCalledWith('claude-3-5-sonnet', 'admin', PASSWORD);
+  });
+
+  it('sends no password when an authenticator confirms the change', async () => {
+    confirmMode.twoFactor = true;
+    vi.mocked(listModelVisibility).mockResolvedValue(TWO_MODELS);
+    vi.mocked(updateModelVisibility).mockResolvedValue(updated('gpt-4o-mini', 'pro'));
+    await renderSection();
+    chooseOption('Runtime override for gpt-4o-mini', 'Pro');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes to Model Visibility' }));
+    const dialog = screen.getByRole('dialog', { name: 'Change who may use gpt-4o-mini?' });
+    expect(within(dialog).queryByLabelText('Your password')).toBeNull();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save changes' }));
+
+    await waitFor(() =>
+      expect(updateModelVisibility).toHaveBeenCalledWith('gpt-4o-mini', 'pro', undefined),
+    );
+  });
+
+  it('writes nothing when the confirmation is cancelled', async () => {
+    vi.mocked(listModelVisibility).mockResolvedValue(TWO_MODELS);
+    await renderSection();
+    chooseOption('Runtime override for gpt-4o-mini', 'Admin');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes to Model Visibility' }));
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Cancel' }));
+
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(updateModelVisibility).not.toHaveBeenCalled();
+    expect(screen.getByText('1 unsaved change')).toBeVisible();
   });
 });

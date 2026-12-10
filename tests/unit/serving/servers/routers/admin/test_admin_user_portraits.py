@@ -376,3 +376,49 @@ async def test_an_unusable_month_summary_is_a_bad_gateway_and_keeps_the_old_one(
     assert resp.status_code == 502
     assert "could not be written" in resp.json()["detail"]
     assert not [c for c in conn.execute.await_args_list if "user_portrait_summaries" in c.args[0]]
+
+
+@pytest.mark.asyncio
+async def test_the_settings_name_the_agent_that_writes_the_portraits(
+    admin_app, monkeypatch, tmp_path
+):
+    from serving.admin import usage_insights_engine as engines
+
+    app, conn, _store = admin_app
+    stored = {
+        engines.SETTING_ENGINE: "agent",
+        engines.SETTING_AGENT: "agy",
+        engines.SETTING_AGENT_MODEL: "gemini-4-neon-low",
+        up.SETTING_MODEL: "kimi-k2",
+    }
+
+    async def _fetch(sql, *args):
+        if "site_settings" in sql:
+            return [{"key": k, "value": stored[k]} for k in args[0] if k in stored]
+        return []
+
+    conn.fetch = AsyncMock(side_effect=_fetch)
+    monkeypatch.setenv(engines.ENV_AGENTS_DIR, str(tmp_path))
+    monkeypatch.delenv(engines.ENV_AGENTS_URL, raising=False)
+    monkeypatch.delenv(engines.ENV_AGENTS_TOKEN, raising=False)
+    body = (await _call(app, "GET", "/admin/user-portraits/settings")).json()
+    # Without the bridge the agent cannot run, and the run says why.
+    assert (body["engine"], body["effective_model"], body["api_key_configured"]) == (
+        "agent",
+        "agy:gemini-4-neon-low",
+        False,
+    )
+    assert engines.DEFAULT_AGENTS_DIR in body["engine_problem"]
+    run = await _call(app, "POST", "/admin/user-portraits/run", json={})
+    assert (run.status_code, engines.DEFAULT_AGENTS_DIR in run.json()["detail"]) == (400, True)
+
+    # The bridge copies its address and token in: found without any setting.
+    (tmp_path / "url").write_text("http://host.docker.internal:8791")
+    (tmp_path / "token").write_text("t")
+    body = (await _call(app, "GET", "/admin/user-portraits/settings")).json()
+    # The portraits' own model is the gateway's: it does not replace the agent's.
+    assert (body["effective_model"], body["api_key_configured"], body["engine_problem"]) == (
+        "agy:gemini-4-neon-low",
+        True,
+        None,
+    )

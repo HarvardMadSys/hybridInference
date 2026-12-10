@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 
 import {
@@ -11,6 +11,11 @@ import {
 } from '@/components/features/admin/AdminPrimitives';
 import { NOTICE_ACTION, PANEL, TABLE_HEAD_CELL } from '@/components/features/admin/adminStyles';
 import { EditBar } from '@/components/features/admin/confirm/EditBar';
+import {
+  ReauthPassword,
+  useConfirmsWithoutPassword,
+} from '@/components/features/admin/confirm/ReauthPassword';
+import { useSpendAdminSso } from '@/components/features/admin/confirm/adminSsoReauth';
 import { useConfirmAction } from '@/components/features/admin/confirm/useConfirmAction';
 import { writeEach } from '@/components/features/admin/confirm/writeEach';
 import { Select, type SelectOption } from '@/components/ui/Select';
@@ -18,18 +23,27 @@ import type { AdminModelVisibilityItem, Role } from '@/lib/api/admin';
 import { listModelVisibility, updateModelVisibility } from '@/lib/api/admin';
 import { getErrorMessage } from '@/lib/utils/errors';
 
+import { useNarrow } from '@/components/features/admin/useNarrow';
+
 import { useReportUnsaved } from './useReportUnsaved';
 
 const DEFAULT_VALUE = '__default__';
 const SECTION = 'Model Visibility';
 
+const ROLE_LABELS: Record<string, string> = {
+  free: 'Free',
+  pro: 'Pro',
+  internal: 'Internal',
+  admin: 'Admin',
+};
+
 const ROLE_OPTIONS: SelectOption[] = [
   { value: DEFAULT_VALUE, label: 'Use default' },
-  { value: 'free', label: 'free' },
-  { value: 'pro', label: 'pro' },
-  { value: 'internal', label: 'internal' },
-  { value: 'admin', label: 'admin' },
+  ...Object.entries(ROLE_LABELS).map(([value, label]) => ({ value, label })),
 ];
+
+const roleLabel = (role: string | null | undefined): string =>
+  role ? (ROLE_LABELS[role] ?? role) : 'Use default';
 
 interface ModelVisibilitySectionProps {
   onToast: (msg: string) => void;
@@ -38,12 +52,17 @@ interface ModelVisibilitySectionProps {
 }
 
 /**
- * Runtime required-role overrides, edited in place; Save writes the changed
- * models together.
+ * Runtime required-role overrides, edited in place; Save confirms and writes
+ * the changed models together. Who may use a model is a security setting, so
+ * the administrator confirms it with their password, a code or a fresh sign-on.
  */
 export function ModelVisibilitySection({ onToast, onUnsavedChange }: ModelVisibilitySectionProps) {
   const queryClient = useQueryClient();
+  const narrow = useNarrow();
   const writes = useConfirmAction();
+  const password = useRef('');
+  const withoutPassword = useConfirmsWithoutPassword();
+  const spendSso = useSpendAdminSso();
   const [models, setModels] = useState<AdminModelVisibilityItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -89,21 +108,46 @@ export function ModelVisibilitySection({ onToast, onUnsavedChange }: ModelVisibi
   const changed = models.filter((model) => model.model_id in drafts);
   useReportUnsaved(changed.length, onUnsavedChange);
 
-  const save = async () => {
+  const save = () => {
     if (changed.length === 0) return;
     const pending = changed.map((model) => ({ model, value: drafts[model.model_id] }));
+    // Written already: a retry from the same confirmation skips them.
+    const written = new Set<string>();
     setSaveError(null);
-    const failure = await writes.perform({
+    password.current = '';
+    writes.request({
+      title:
+        pending.length === 1
+          ? `Change who may use ${pending[0].model.model_id}?`
+          : `Change who may use these ${pending.length} models?`,
+      confirmLabel: 'Save changes',
+      busyLabel: 'Saving…',
+      body: (
+        <div className="space-y-2">
+          <p>
+            A lower role opens the model to more accounts at once.
+            {withoutPassword ? null : ' Confirm the change with your password.'}
+          </p>
+          <ReauthPassword valueRef={password} label="Your password" />
+        </div>
+      ),
       run: async () => {
+        const given = password.current;
+        if (!given && !withoutPassword) throw new Error('Enter your password to save.');
         try {
           await writeEach(
             pending,
             ({ model }) => model.model_id,
             async ({ model, value }) => {
-              const updated = await updateModelVisibility(
-                model.model_id,
-                value === DEFAULT_VALUE ? null : (value as Role),
+              if (written.has(model.model_id)) return;
+              const updated = await spendSso(() =>
+                updateModelVisibility(
+                  model.model_id,
+                  value === DEFAULT_VALUE ? null : (value as Role),
+                  given || undefined,
+                ),
               );
+              written.add(model.model_id);
               setModels((prev) =>
                 prev.map((item) => (item.model_id === model.model_id ? updated : item)),
               );
@@ -117,6 +161,7 @@ export function ModelVisibilitySection({ onToast, onUnsavedChange }: ModelVisibi
         } finally {
           void queryClient.invalidateQueries({ queryKey: ['user', 'models'] });
         }
+        password.current = '';
         onToast(
           pending.length === 1
             ? `Updated visibility for ${pending[0].model.model_id}.`
@@ -124,7 +169,6 @@ export function ModelVisibilitySection({ onToast, onUnsavedChange }: ModelVisibi
         );
       },
     });
-    setSaveError(failure);
   };
 
   return (
@@ -150,6 +194,41 @@ export function ModelVisibilitySection({ onToast, onUnsavedChange }: ModelVisibi
         <AdminLoading size="sm" />
       ) : models.length === 0 ? (
         <AdminEmptyState title="No models available." />
+      ) : narrow ? (
+        <ul
+          className={`${PANEL} divide-y divide-gray-100 ${changed.length > 0 ? 'border-gray-400 shadow-sm' : ''}`}
+        >
+          {models.map((model) => {
+            const selected = drafts[model.model_id] ?? savedValue(model);
+            return (
+              <li key={model.model_id} className="bg-white p-3">
+                <p className="font-mono text-[12px] text-gray-900">{model.model_id}</p>
+                <dl className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1 text-[12px]">
+                  <div className="flex items-baseline justify-between gap-2">
+                    <dt className="text-gray-500">Baseline</dt>
+                    <dd className="text-gray-700">{roleLabel(model.baseline_required_role)}</dd>
+                  </div>
+                  <div className="flex items-baseline justify-between gap-2">
+                    <dt className="text-gray-500">Effective</dt>
+                    <dd className="text-gray-900">{roleLabel(model.effective_required_role)}</dd>
+                  </div>
+                </dl>
+                <div className="mt-2 flex items-center justify-between gap-3">
+                  <span className="text-[12px] text-gray-500">Runtime override</span>
+                  {/* A choice only changes the draft; nothing is written before Save. */}
+                  <Select
+                    aria-label={`Runtime override for ${model.model_id}`}
+                    className={`w-36 ${model.model_id in drafts ? 'border-amber-400' : ''}`}
+                    disabled={writes.busy}
+                    value={selected}
+                    options={ROLE_OPTIONS}
+                    onValueChange={(value) => changeDraft(model, value)}
+                  />
+                </div>
+              </li>
+            );
+          })}
+        </ul>
       ) : (
         <div
           className={`${PANEL} relative overflow-x-auto ${changed.length > 0 ? 'border-gray-400 shadow-sm' : ''}`}
@@ -172,13 +251,16 @@ export function ModelVisibilitySection({ onToast, onUnsavedChange }: ModelVisibi
                     <td className="px-4 py-2 font-mono text-[12px] text-gray-900">
                       {model.model_id}
                     </td>
-                    <td className="px-4 py-2 text-gray-500">{model.baseline_required_role}</td>
                     <td className="px-4 py-2 text-gray-500">
-                      {model.override_required_role ?? 'Use default'}
+                      {roleLabel(model.baseline_required_role)}
                     </td>
-                    <td className="px-4 py-2 text-gray-900">{model.effective_required_role}</td>
+                    <td className="px-4 py-2 text-gray-500">
+                      {roleLabel(model.override_required_role)}
+                    </td>
+                    <td className="px-4 py-2 text-gray-900">
+                      {roleLabel(model.effective_required_role)}
+                    </td>
                     <td className="px-4 py-2 text-right">
-                      {/* A choice only changes the draft; nothing is written before Save. */}
                       <Select
                         aria-label={`Runtime override for ${model.model_id}`}
                         className={`w-32 ${model.model_id in drafts ? 'border-amber-400' : ''}`}
@@ -200,11 +282,12 @@ export function ModelVisibilitySection({ onToast, onUnsavedChange }: ModelVisibi
         target={SECTION}
         changeCount={changed.length}
         onCancel={cancel}
-        onSave={() => void save()}
+        onSave={save}
         busy={writes.busy}
         error={saveError}
         inPlace
       />
+      {writes.dialog}
     </AdminSection>
   );
 }

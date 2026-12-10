@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -149,15 +150,30 @@ async def test_list_routewise_settings_returns_curated_runtime_keys(admin_client
 
 
 @pytest.mark.asyncio
-async def test_model_settings_get_canonicalizes_alias_without_building_router(admin_client):
+@pytest.mark.parametrize(
+    ("strategy", "params"),
+    [
+        ("routewise", {"budget_alpha": 0.2}),
+        (
+            "nimbus",
+            {
+                "cloud_ttft": {"fixed_ms": 100, "per_input_token_ms": 0},
+                "routewise": {"budget_alpha": 0.2},
+            },
+        ),
+    ],
+)
+async def test_model_settings_get_canonicalizes_alias_without_building_router(
+    admin_client, strategy, params
+):
     client, op_store, _ = admin_client
     registry, _resolver, _rows = await _install_model_settings_registry(
         client,
         op_store,
         models_config={
             "model-a": {
-                "router": "routewise",
-                "router_params": {"budget_alpha": 0.2},
+                "router": strategy,
+                "router_params": params,
             }
         },
         alias_to_model={"model/a": "model-a"},
@@ -573,7 +589,8 @@ async def test_global_patch_is_successful_when_immediate_live_apply_fails(
 
 
 @pytest.mark.asyncio
-async def test_patch_routewise_setting_refreshes_live_routewise_router(admin_client):
+@pytest.mark.parametrize("strategy", ["routewise", "nimbus"])
+async def test_patch_routewise_setting_refreshes_live_routewise_router(admin_client, strategy):
     client, op_store, _ = admin_client
     op_store.get_setting = AsyncMock(
         side_effect=lambda key: {
@@ -607,8 +624,10 @@ async def test_patch_routewise_setting_refreshes_live_routewise_router(admin_cli
     )
 
     router = RouteWiseRouter(config=RouteWiseConfig())
-    registry = ModelRouterRegistry(models_config={"test-model": {"router": "routewise"}})
-    registry._cache["test-model"] = router
+    registry = ModelRouterRegistry(models_config={"test-model": {"router": strategy}})
+    registry._cache["test-model"] = (
+        SimpleNamespace(cloud_routewise_router=router) if strategy == "nimbus" else router
+    )
     client._transport.app.state.services.model_router_registry = registry
 
     response = await client.patch(
@@ -818,7 +837,8 @@ async def test_list_routewise_probe_samples(admin_client):
 
 
 @pytest.mark.asyncio
-async def test_run_routewise_probe_calls_live_router(admin_client):
+@pytest.mark.parametrize("strategy", ["routewise", "nimbus"])
+async def test_run_routewise_probe_calls_live_router(admin_client, strategy):
     client, op_store, audit = admin_client
     route_table = MagicMock()
     route_table.iter_effective_routes.return_value = ()
@@ -839,10 +859,12 @@ async def test_run_routewise_probe_calls_live_router(admin_client):
         ]
     )
     registry = ModelRouterRegistry(
-        models_config={"test-model": {"router": "routewise"}},
+        models_config={"test-model": {"router": strategy}},
         alias_to_model={"test-alias": "test-model"},
     )
-    registry._cache["test-model"] = router
+    registry._cache["test-model"] = (
+        SimpleNamespace(cloud_routewise_router=router) if strategy == "nimbus" else router
+    )
     client._transport.app.state.services.model_router_registry = registry
 
     response = await client.post(
@@ -888,79 +910,40 @@ async def test_run_routewise_probe_does_not_silently_skip_required_public_method
 
 
 @pytest.mark.asyncio
-async def test_patch_routewise_daily_quota_no_longer_exposed(admin_client):
-    """Quota limits are route-level config now, not an admin runtime setting."""
+@pytest.mark.parametrize(
+    ("key", "value", "status", "detail"),
+    [
+        # Quota limits are route-level config now, not an admin runtime setting.
+        pytest.param(
+            "routewise_daily_quota", 5000, 404, "Unknown setting", id="retired-daily-quota"
+        ),
+        pytest.param(
+            "routewise_latency_slo_sec", 0.05, 400, "below min", id="latency-slo-below-min"
+        ),
+        pytest.param("routewise_budget_alpha", 1.5, 400, "above max", id="budget-alpha-above-max"),
+        pytest.param(
+            "routewise_latency_slo_sec",
+            True,
+            400,
+            "expects a numeric value",
+            id="boolean-for-float",
+        ),
+    ],
+)
+async def test_patch_routewise_setting_refuses_a_bad_key_or_value(
+    admin_client, key, value, status, detail
+):
     client, op_store, _ = admin_client
     op_store.get_setting = AsyncMock(return_value=None)
 
     response = await client.patch(
-        "/admin/routewise/settings/routewise_daily_quota",
-        json={"value": 5000},
+        f"/admin/routewise/settings/{key}",
+        json={"value": value},
         headers={"Authorization": "Bearer test-admin"},
     )
 
-    assert response.status_code == 404
-    assert "Unknown setting" in response.json()["detail"]
-
-
-@pytest.mark.asyncio
-async def test_patch_routewise_setting_rejects_unknown_routewise_key(admin_client):
-    client, op_store, _ = admin_client
-    op_store.get_setting = AsyncMock(return_value=None)
-
-    response = await client.patch(
-        "/admin/routewise/settings/routewise_unknown",
-        json={"value": "pd"},
-        headers={"Authorization": "Bearer test-admin"},
-    )
-
-    assert response.status_code == 404
-    assert "Unknown setting" in response.json()["detail"]
-
-
-@pytest.mark.asyncio
-async def test_patch_routewise_setting_rejects_latency_slo_below_min(admin_client):
-    client, op_store, _ = admin_client
-    op_store.get_setting = AsyncMock(return_value=None)
-
-    response = await client.patch(
-        "/admin/routewise/settings/routewise_latency_slo_sec",
-        json={"value": 0.05},
-        headers={"Authorization": "Bearer test-admin"},
-    )
-
-    assert response.status_code == 400
-    assert "below min" in response.json()["detail"]
-
-
-@pytest.mark.asyncio
-async def test_patch_routewise_setting_rejects_budget_alpha_above_max(admin_client):
-    client, op_store, _ = admin_client
-    op_store.get_setting = AsyncMock(return_value=None)
-
-    response = await client.patch(
-        "/admin/routewise/settings/routewise_budget_alpha",
-        json={"value": 1.5},
-        headers={"Authorization": "Bearer test-admin"},
-    )
-
-    assert response.status_code == 400
-    assert "above max" in response.json()["detail"]
-
-
-@pytest.mark.asyncio
-async def test_patch_routewise_setting_rejects_boolean_for_float(admin_client):
-    client, op_store, _ = admin_client
-    op_store.get_setting = AsyncMock(return_value=None)
-
-    response = await client.patch(
-        "/admin/routewise/settings/routewise_latency_slo_sec",
-        json={"value": True},
-        headers={"Authorization": "Bearer test-admin"},
-    )
-
-    assert response.status_code == 400
-    assert "expects a numeric value" in response.json()["detail"]
+    assert response.status_code == status
+    assert detail in response.json()["detail"]
 
 
 @pytest.mark.asyncio
@@ -983,19 +966,6 @@ async def test_patch_routewise_setting_rejects_non_finite_float_before_persistin
     assert response.status_code == 400
     assert "finite numeric value" in response.json()["detail"]
     op_store.set_setting.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_patch_routewise_setting_rejects_unknown_key(admin_client):
-    client, _, _ = admin_client
-
-    response = await client.patch(
-        "/admin/routewise/settings/not-a-real-key",
-        json={"value": 1},
-        headers={"Authorization": "Bearer test-admin"},
-    )
-
-    assert response.status_code == 404
 
 
 @pytest.mark.asyncio

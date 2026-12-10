@@ -41,12 +41,22 @@ function entry(overrides: Partial<ConfigEntry>): ConfigEntry {
     pending_restart: false,
     environment_ignored: false,
     immutable: false,
+    locked: false,
     setup: false,
+    choices: [],
+    case_sensitive: false,
+    applies_when: null,
+    one_time: false,
+    origin: 'static',
     custom: false,
     invalid: null,
     used_by: [],
+    security_relevant: false,
+    document: false,
     updated_at: null,
     updated_by: null,
+    group: null,
+    apply_mode: 'live',
     ...overrides,
   };
 }
@@ -147,8 +157,9 @@ describe('the PATCH body', () => {
   });
 
   it('accepts no edit to an immutable setting that is already set', () => {
-    const locked = entry({ key: 'API_KEY_SECRET', secret: true, immutable: true, is_set: true });
-    const unset = entry({ key: 'API_KEY_SECRET', secret: true, immutable: true, is_set: false });
+    const base = { key: 'API_KEY_SECRET', secret: true, immutable: true };
+    const locked = entry({ ...base, is_set: true, locked: true });
+    const unset = entry({ ...base, is_set: false, locked: false });
 
     expect(isDirty(locked, { kind: 'replace', value: 'new' })).toBe(false);
     expect(isDirty(unset, { kind: 'replace', value: 'new' })).toBe(true);
@@ -174,15 +185,11 @@ describe('the PATCH body', () => {
     });
   });
 
-  it("takes the backend's word on locking, and the old rule from an older backend", () => {
+  it("takes the backend's word on locking", () => {
     const base = { secret: true, immutable: true };
 
     expect(isLocked(entry({ ...base, is_set: false, locked: false }))).toBe(false);
     expect(isLocked(entry({ ...base, is_set: true, locked: true }))).toBe(true);
-    // No `locked` at all: immutable and set.
-    expect(isLocked(entry({ ...base, is_set: true }))).toBe(true);
-    expect(isLocked(entry({ ...base, is_set: false }))).toBe(false);
-    expect(isLocked(entry({ immutable: false, is_set: true }))).toBe(false);
   });
 });
 
@@ -213,10 +220,6 @@ describe('marking a variable secret', () => {
 
   it('does not apply to a built-in setting, whose secret flag is fixed', () => {
     expect(canMarkSecret(entry({ ...stored, origin: 'static' }))).toBe(false);
-  });
-
-  it('is not offered by a backend that does not report where entries come from', () => {
-    expect(canMarkSecret(entry({ ...stored, custom: true }))).toBe(false);
   });
 
   it('does not apply to a secret, to a variable with no row, or to a locked setting', () => {
@@ -421,6 +424,7 @@ describe('error details', () => {
     'UPSTREAM_BEARER',
     'CLIENT_CERT',
     'VERTEX_SA_JSON',
+    'MINIMAX_SESSION_COOKIE',
   ])("treats %s as secret, as the backend's word list does", (name) => {
     expect(looksSecret(name)).toBe(true);
     // The form upper-cases a name as it is typed; the rule does not depend on it.

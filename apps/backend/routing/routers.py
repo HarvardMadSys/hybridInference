@@ -32,7 +32,7 @@ from routing.endpoint_health import (
     failed_handling_request,
     failure_may_lose_prefix_cache,
 )
-from routing.endpoints import endpoint_id_for_adapter, route_id_for_adapter
+from routing.endpoints import endpoint_id_for_adapter, is_lab_route, route_id_for_adapter
 from routing.engine_wait import EngineWaitExpired, FirstTokenWatch
 from routing.offload import (
     OFFLOAD_LAST_RESORT,
@@ -49,6 +49,7 @@ from routing.prefill_load import (
     priority_for_prefill,
     prompt_anchor,
 )
+from routing.route_scope import adapter_in_endpoint_scope as matches_endpoint_scope
 from routing.route_table import EffectiveRoute, RouteTableSnapshot
 from routing.streaming import (
     PRE_CONTENT_BUFFER_MAX_BYTES,
@@ -346,6 +347,10 @@ EXCLUSION_ROUTE_DISABLED = "route_disabled"
 EXCLUSION_ROUTING_YAML = "routing_yaml"
 #: No runtime mechanism is involved: the model registry itself declares weight 0.
 EXCLUSION_CONFIGURED_ZERO = "configured_zero"
+#: A lab route (``routing.endpoints.is_lab_route``) serves batch work only, so
+#: automatic selection of anything else never picks it. Configuration, like a
+#: registry zero: undone by taking ``lab_machine`` off the catalog route.
+EXCLUSION_BATCH_ONLY = "batch_only"
 
 #: Tolerance for comparing two weight shares. The configured and effective sides
 #: are normalized by separate divisions, so an unchanged route can land a few
@@ -957,12 +962,7 @@ def adapter_in_endpoint_scope(adapter: BaseAdapter, scope: frozenset[str] | None
     admits nothing, which is the right reading for a backend that was told it
     owns no endpoint here.
     """
-    if scope is None:
-        return True
-    return (
-        endpoint_id_for_adapter(adapter) in scope
-        or getattr(adapter.config, "provider", None) in scope
-    )
+    return scope is None or matches_endpoint_scope(adapter, scope)
 
 
 def _schedules_by_priority(adapter: BaseAdapter) -> bool:
@@ -1260,6 +1260,7 @@ class FixedRouter:
         *,
         endpoint_scope: frozenset[str] | None,
         required_modalities: frozenset[str] | None,
+        batch: bool = False,
     ) -> list[tuple[BaseAdapter, float]]:
         """Return the effective adapters one request may dispatch to, in route order.
 
@@ -1268,10 +1269,11 @@ class FixedRouter:
         attempt fails. Selection narrows its own list; the fallback loop and the
         offload lookup read the raw route, so they need the same gate, and the
         same modality filter that keeps media off a route that cannot take it.
+        ``batch`` is the request's ``RoutingRequestOptions.batch``.
         """
         return [
             (adapter, weight)
-            for adapter, weight in self._get_effective_adapters(model_id, route)
+            for adapter, weight in self._get_effective_adapters(model_id, route, batch=batch)
             if adapter_in_endpoint_scope(adapter, endpoint_scope)
             and adapter_supports_modalities(adapter, required_modalities)
         ]
@@ -1284,6 +1286,7 @@ class FixedRouter:
         endpoint_scope: frozenset[str] | None,
         required_modalities: frozenset[str] | None,
         prefill_tokens: int,
+        batch: bool = False,
     ) -> tuple[BaseAdapter, OffloadPolicy] | None:
         """Return the offload target visible to one request's dispatch range.
 
@@ -1304,6 +1307,7 @@ class FixedRouter:
                 route,
                 endpoint_scope=endpoint_scope,
                 required_modalities=required_modalities,
+                batch=batch,
             ),
         )
         if target is None or not target[1].takes_input(prefill_tokens):
@@ -1349,6 +1353,7 @@ class FixedRouter:
         endpoint_scope: frozenset[str] | None,
         required_modalities: frozenset[str] | None,
         prefill_tokens: int,
+        batch: bool = False,
     ) -> _PrimaryOffload:
         """Return how a request's primary attempt relates to its offload route.
 
@@ -1372,6 +1377,7 @@ class FixedRouter:
                 endpoint_scope=endpoint_scope,
                 required_modalities=required_modalities,
                 prefill_tokens=prefill_tokens,
+                batch=batch,
             )
             if target is None:
                 return _PrimaryOffload()
@@ -1396,6 +1402,7 @@ class FixedRouter:
         endpoint_scope: frozenset[str] | None,
         required_modalities: frozenset[str] | None,
         prefill_tokens: int,
+        batch: bool = False,
     ) -> tuple[FallbackOrder, OffloadPolicy | None]:
         """Return the rest of the route, in the order this request should try it.
 
@@ -1417,6 +1424,7 @@ class FixedRouter:
             route,
             endpoint_scope=endpoint_scope,
             required_modalities=required_modalities,
+            batch=batch,
         )
         target = self._offload_target(model_id, route, candidates)
         if target is not None and not target[1].takes_input(prefill_tokens):
@@ -1698,6 +1706,9 @@ class FixedRouter:
                 ):
                     weight = 0.0
                     reasons.append(EXCLUSION_ROUTE_DISABLED)
+                if is_lab_route(adapter):
+                    weight = 0.0
+                    reasons.append(EXCLUSION_BATCH_ONLY)
                 effective_weights.append(weight)
                 per_route_reasons.append(reasons)
             effective_share = _weight_shares(effective_weights)
@@ -1746,11 +1757,12 @@ class FixedRouter:
         # A route the registry itself weights at zero is configuration, not
         # divergence, so it is reported by ``get_route_exclusions`` but never
         # announced here -- the boot log would otherwise carry a permanent line
-        # for every deliberately parked route.
+        # for every deliberately parked route. So is a lab route, which the
+        # catalog declares batch-only.
         diverged = [
             fact
             for fact in self.describe_route_weights()
-            if set(fact["reasons"]) - {EXCLUSION_CONFIGURED_ZERO}
+            if set(fact["reasons"]) - {EXCLUSION_CONFIGURED_ZERO, EXCLUSION_BATCH_ONLY}
         ]
         signature = frozenset(
             (
@@ -1894,35 +1906,75 @@ class FixedRouter:
             route = self.routes.get(model_id)
             return route.canonical_model_id if route and route.canonical_model_id else model_id
 
+    def route_admin_exclusion(self, model_id: str | None, adapter: BaseAdapter) -> str | None:
+        """Why an administrator took *adapter* out of *model_id*'s routing, or None.
+
+        ``provider_disabled``: its provider is disabled for every model.
+        ``route_disabled``: the route is disabled or removed for this model.
+        Either forces the route's weight to 0, so a weight of 0 alone does not
+        tell a route taken out of service from one simply given no share.
+        """
+        resolver = self.disabled_provider_resolver
+        if resolver is not None and resolver.is_disabled(adapter.config.provider):
+            return EXCLUSION_PROVIDER_DISABLED
+        route_states = self.route_state_resolver
+        if (
+            model_id is not None
+            and route_states is not None
+            and route_states.is_excluded(model_id, route_id_for_adapter(adapter))
+        ):
+            return EXCLUSION_ROUTE_DISABLED
+        return None
+
     def _apply_disabled_providers(
         self,
         adapters: list[tuple[BaseAdapter, float]],
         model_id: str | None = None,
+        *,
+        batch: bool = False,
     ) -> list[tuple[BaseAdapter, float]]:
-        """Force weight 0 for adapters whose provider or route is admin-disabled."""
-        resolver = self.disabled_provider_resolver
-        route_states = self.route_state_resolver if model_id is not None else None
-        if resolver is None and route_states is None:
+        """Force weight 0 for adapters whose provider or route is admin-disabled.
+
+        A lab route gets weight 0 too unless ``batch`` says the caller is a batch
+        dispatch (``RoutingRequestOptions.batch``): it serves batch work only, so
+        interactive selection, every fallback loop and every other reader of
+        the effective weights (RouteWise's and the hybrid layer's snapshot, the
+        admin console's last-usable-route guard, experiments' route table) skips
+        it through the same ``weight > 0`` gates. The flag is passed, never read
+        from the request context, so a reader that does not say it is batch work
+        cannot pick one.
+        """
+        zero_lab_routes = not batch and any(is_lab_route(adapter) for adapter, _ in adapters)
+        if (
+            self.disabled_provider_resolver is None
+            and (self.route_state_resolver is None or model_id is None)
+            and not zero_lab_routes
+        ):
             return adapters
-        result: list[tuple[BaseAdapter, float]] = []
-        for adapter, weight in adapters:
-            if (resolver is not None and resolver.is_disabled(adapter.config.provider)) or (
-                route_states is not None
-                and route_states.is_excluded(model_id, route_id_for_adapter(adapter))
-            ):
-                weight = 0.0
-            result.append((adapter, weight))
-        return result
+        return [
+            (
+                adapter,
+                0.0
+                if self.route_admin_exclusion(model_id, adapter)
+                or (zero_lab_routes and is_lab_route(adapter))
+                else weight,
+            )
+            for adapter, weight in adapters
+        ]
 
     def _get_effective_adapters(
-        self, model_id: str, route: RouteConfig
+        self, model_id: str, route: RouteConfig, *, batch: bool = False
     ) -> list[tuple[BaseAdapter, float]]:
-        """Return raw route weights with runtime overrides applied when available."""
+        """Return raw route weights with runtime overrides applied when available.
+
+        ``batch`` keeps lab routes' weights for a batch dispatch
+        (``_apply_disabled_providers``); every other caller sees them as 0.
+        """
         resolver = self.weight_override_resolver
         raw_adapters = route.raw_adapters
         override_model_id = route.canonical_model_id or model_id
         if resolver is None or not raw_adapters:
-            return self._apply_disabled_providers(route.adapters, override_model_id)
+            return self._apply_disabled_providers(route.adapters, override_model_id, batch=batch)
 
         get_snapshot = getattr(resolver, "get_snapshot_for_model", None)
         if get_snapshot is not None:
@@ -1933,6 +1985,7 @@ class FixedRouter:
                     for adapter, raw_weight, endpoint_id in raw_adapters
                 ],
                 override_model_id,
+                batch=batch,
             )
 
         result = resolver.get_for_model(override_model_id)
@@ -1954,6 +2007,7 @@ class FixedRouter:
                 for adapter, raw_weight, endpoint_id in raw_adapters
             ],
             override_model_id,
+            batch=batch,
         )
 
     def register_route(
@@ -2063,6 +2117,7 @@ class FixedRouter:
         *,
         endpoint_scope: frozenset[str] | None = None,
         size_prompt: Callable[[BaseAdapter], int] | None = None,
+        batch: bool = False,
     ) -> list[tuple[BaseAdapter, float]]:
         """Return the adapters automatic routing may dispatch to, in route order.
 
@@ -2089,11 +2144,14 @@ class FixedRouter:
         only when the route has a max input, so a surface that has not sized its
         prompt yet pays for it only when the answer matters; without it, the
         route is listed last whatever the request's size.
+
+        ``batch`` is ``RoutingRequestOptions.batch`` for a surface that picks for
+        a batch item: only then are lab routes listed.
         """
         route = self.routes.get(model_id)
         if not route or not route.published or not route.adapters:
             return []
-        effective = self._get_effective_adapters(model_id, route)
+        effective = self._get_effective_adapters(model_id, route, batch=batch)
         with self._lock:
             snapshot = list(effective)
         eligible = [
@@ -2125,6 +2183,7 @@ class FixedRouter:
         preferred_endpoint_id: str | None = None,
         endpoint_scope: frozenset[str] | None = None,
         use_affinity: bool = True,
+        batch: bool = False,
     ) -> BaseAdapter | None:
         """Return the adapter automatic routing would choose, without dispatching.
 
@@ -2146,6 +2205,8 @@ class FixedRouter:
             endpoint_scope: Candidate range, as for a dispatch.
             use_affinity: Whether the caller's affinity pin is followed and
                 updated (``RoutingRequestOptions.affinity``).
+            batch: Whether lab routes may be chosen
+                (``RoutingRequestOptions.batch``).
 
         Returns:
             Selected adapter or None if no route configured / no match.
@@ -2157,6 +2218,7 @@ class FixedRouter:
             preferred_endpoint_id=preferred_endpoint_id,
             endpoint_scope=endpoint_scope,
             use_affinity=use_affinity,
+            batch=batch,
         )
 
     def preferred_endpoint_for_provider(
@@ -2223,6 +2285,7 @@ class FixedRouter:
         require_target: bool = False,
         fingerprint: str | None = None,
         use_affinity: bool = True,
+        batch: bool = False,
     ) -> BaseAdapter | None:
         """Select an adapter using weighted random selection with optional affinity.
 
@@ -2259,6 +2322,8 @@ class FixedRouter:
             use_affinity: Whether the caller's affinity pin is followed and
                 updated (``RoutingRequestOptions.affinity``). ``False`` leaves the
                 pin untouched; the prefill-aware draw still knows the caller.
+            batch: Whether lab routes keep their weight
+                (``RoutingRequestOptions.batch``); otherwise they weigh 0.
 
         Returns:
             Selected adapter or None if no route configured / no match.
@@ -2267,7 +2332,7 @@ class FixedRouter:
         if not route or not route.published or not route.adapters:
             return None
 
-        effective = self._get_effective_adapters(model_id, route)
+        effective = self._get_effective_adapters(model_id, route, batch=batch)
         if endpoint_scope is not None:
             # A backend that owns one execution domain narrows the route here,
             # so its fallback candidates are inside the domain too.
@@ -2547,6 +2612,7 @@ class FixedRouter:
         require_target: bool = False,
         fingerprint: str | None = None,
         use_affinity: bool = True,
+        batch: bool = False,
     ) -> tuple[BaseAdapter | None, DispatchClaim | None]:
         """Select an adapter and claim the dispatch slot for its endpoint.
 
@@ -2589,6 +2655,7 @@ class FixedRouter:
                     endpoint_scope=endpoint_scope,
                     fingerprint=fingerprint,
                     use_affinity=use_affinity,
+                    batch=batch,
                 ),
                 None,
             )
@@ -2615,6 +2682,7 @@ class FixedRouter:
                 require_target=require_target,
                 fingerprint=fingerprint,
                 use_affinity=use_affinity,
+                batch=batch,
             )
             if preferred is not None:
                 preferred_endpoint = endpoint_id_for_adapter(preferred)
@@ -2642,6 +2710,7 @@ class FixedRouter:
                 endpoint_scope=endpoint_scope,
                 fingerprint=fingerprint,
                 use_affinity=use_affinity,
+                batch=batch,
             )
             if adapter is None:
                 return None, None
@@ -2802,6 +2871,7 @@ class FixedRouter:
         allow_fallback = routing_options.allow_fallback if routing_options is not None else True
         require_target = routing_options.require_target if routing_options is not None else False
         use_affinity = routing_options.affinity if routing_options is not None else True
+        batch = routing_options.batch if routing_options is not None else False
         required_modalities = (
             routing_options.required_modalities if routing_options is not None else frozenset()
         )
@@ -2836,6 +2906,7 @@ class FixedRouter:
                     require_target=require_target,
                     fingerprint=fingerprint,
                     use_affinity=use_affinity,
+                    batch=batch,
                 )
                 if primary is not None:
                     lease = self._acquire_lease(primary, prefill_tokens, affinity_key, fingerprint)
@@ -2874,6 +2945,7 @@ class FixedRouter:
             endpoint_scope=endpoint_scope,
             required_modalities=required_modalities,
             prefill_tokens=prefill_tokens,
+            batch=batch,
         )
         try:
             endpoint_id = endpoint_id_for_adapter(primary)
@@ -2978,6 +3050,7 @@ class FixedRouter:
                 endpoint_scope=endpoint_scope,
                 required_modalities=required_modalities,
                 prefill_tokens=prefill_tokens,
+                batch=batch,
             )
             order.record_failure(primary_error, primary)
             while (candidate := order.next()) is not None:
@@ -3132,6 +3205,7 @@ class FixedRouter:
         allow_fallback = routing_options.allow_fallback if routing_options is not None else True
         require_target = routing_options.require_target if routing_options is not None else False
         use_affinity = routing_options.affinity if routing_options is not None else True
+        batch = routing_options.batch if routing_options is not None else False
         required_modalities = (
             routing_options.required_modalities if routing_options is not None else frozenset()
         )
@@ -3166,6 +3240,7 @@ class FixedRouter:
                     require_target=require_target,
                     fingerprint=fingerprint,
                     use_affinity=use_affinity,
+                    batch=batch,
                 )
                 if primary is not None:
                     lease = self._acquire_lease(primary, prefill_tokens, affinity_key, fingerprint)
@@ -3195,6 +3270,7 @@ class FixedRouter:
             endpoint_scope=endpoint_scope,
             required_modalities=required_modalities,
             prefill_tokens=prefill_tokens,
+            batch=batch,
         )
         # For every stream of this request, whatever its offload plan says.
         engine_queue_limit = self._engine_queue_limit(model_id)
@@ -3342,6 +3418,7 @@ class FixedRouter:
                 endpoint_scope=endpoint_scope,
                 required_modalities=required_modalities,
                 prefill_tokens=prefill_tokens,
+                batch=batch,
             )
             order.record_failure(primary_error, primary)
             while (candidate := order.next()) is not None:

@@ -11,6 +11,7 @@ import {
   grainFromSearch,
   hoursFromSearch,
   kpisFromHist,
+  meanTtft,
   parseIndexes,
   preferLive,
   prefillDecodeTps,
@@ -105,8 +106,8 @@ describe('a deployment’s view', () => {
     expect(view.gpus.map((g) => g.id)).toEqual(['node-a:2', 'node-a:3']);
     expect(view.sglang.map((s) => s.id)).toEqual(['node-a-code']);
     expect(view.requests.map((r) => r.server_id)).toEqual(['node-a-code']);
-    expect(view.request_shape?.servers.map((s) => s.server_id)).toEqual(['node-a-code']);
-    expect(view.request_shape?.window_ms).toBe(3_600_000);
+    expect(view.request_shape.servers.map((s) => s.server_id)).toEqual(['node-a-code']);
+    expect(view.request_shape.window_ms).toBe(3_600_000);
     expect(view.kpis.gpus).toBe(2);
     expect(view.kpis.queue_reqs).toBe(9);
     expect(view.kpis.avg_utilization_pct).toBe(52.5);
@@ -118,13 +119,7 @@ describe('a deployment’s view', () => {
     const view = filterDash(data, '');
     expect(view.gpus).toHaveLength(6);
     expect(view.kpis).toBe(data.kpis);
-    expect(view.request_shape?.servers).toHaveLength(2);
-  });
-
-  it('has no request shape when the gateway sends none', () => {
-    const { request_shape: _shape, ...older } = dashboard();
-    expect(filterDash(older, 'code-model').request_shape).toBeUndefined();
-    expect(filterDash(older, '').request_shape).toBeUndefined();
+    expect(view.request_shape.servers).toHaveLength(2);
   });
 
   it('takes the history rows of the same node, GPUs and engine', () => {
@@ -261,7 +256,8 @@ describe('the overview', () => {
     const cards = deploySummaries(data, hist);
     const chat = cards.find((s) => s.key === 'chat-model');
     // The engines' rates at each time add up, (30 + 6 + 18) / 3; the TTFT is
-    // the mean of the points that have one.
+    // the mean of the points that have one, all weighing the same while the
+    // rows carry no count of the seconds behind them.
     expect(chat).toMatchObject({ reqPerMin: 18, averaged: true });
     expect(chat?.ttftS).toBeCloseTo(0.6);
     expect(cards.find((s) => s.key === 'code-model')).toMatchObject({
@@ -275,6 +271,38 @@ describe('the overview', () => {
       ttftS: 0.5,
       averaged: false,
     });
+  });
+
+  it("weighs each point's TTFT by the requests that began answering in it", () => {
+    const data = dashboard();
+    const hist = historyRows(history());
+    const [t0, t1, t2] = [...new Set(hist.sglang.map((r) => r.ts))];
+    const row = (ts: number, ttft: number | null, n: number) => ({
+      ...hist.sglang[0],
+      server_id: 'node-a-chat',
+      ts,
+      ttft_avg_s: ttft,
+      ttft_n: n,
+    });
+    // A busy minute of fast answers, a quiet one with a single slow prompt and
+    // one in which nothing began answering.
+    hist.sglang = [row(t0, 0.2, 30), row(t1, 20, 1), row(t2, null, 0)];
+    const chat = deploySummaries(data, hist).find((s) => s.key === 'chat-model');
+    // (30 × 0.2 + 1 × 20) / 31, where the points' plain mean would be 10.1.
+    expect(chat?.ttftS).toBeCloseTo(26 / 31);
+    const k = kpisFromHist(filterDash(data, 'chat-model'), { ...hist, gpu: [], cpu: [] });
+    expect(k.ttft_avg_s).toBeCloseTo(26 / 31);
+  });
+
+  it('weighs every TTFT point the same while one has no count', () => {
+    const rows = [
+      { ts: 0, ttft_avg_s: 0.2, ttft_n: 30 },
+      // A rollup written before there was a count.
+      { ts: 1, ttft_avg_s: 20, ttft_n: null },
+    ];
+    expect(meanTtft(rows)).toBeCloseTo(10.1);
+    expect(meanTtft([{ ts: 0, ttft_avg_s: null, ttft_n: 0 }])).toBeNull();
+    expect(meanTtft([])).toBeNull();
   });
 
   it('reports no rates for a deployment with no live engine', () => {

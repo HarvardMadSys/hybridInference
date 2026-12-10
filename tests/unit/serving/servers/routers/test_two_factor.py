@@ -19,6 +19,7 @@ from httpx import ASGITransport, AsyncClient
 
 from routing.routers import FixedRouter
 from serving.auth import two_factor as tf
+from serving.config import settings as settings_module
 from serving.config.settings import get_settings
 from serving.servers.deps import AppServices
 from serving.servers.middleware.exception_handler import install_exception_handlers
@@ -177,10 +178,11 @@ async def _admin_read(gw: Gateway, headers: dict):
     return await gw.client.get("/admin/audit-log/actions", headers=headers)
 
 
-async def _open_model(gw: Gateway, headers: dict):
-    return await gw.client.patch(
-        f"/admin/models/{MODEL}/visibility", headers=headers, json={"required_role": "free"}
-    )
+async def _open_model(gw: Gateway, headers: dict, *, password: str | None = None):
+    body: dict[str, Any] = {"required_role": "free"}
+    if password is not None:
+        body["password"] = password
+    return await gw.client.patch(f"/admin/models/{MODEL}/visibility", headers=headers, json=body)
 
 
 # --- adding an authenticator -------------------------------------------------
@@ -507,15 +509,24 @@ async def test_each_further_run_of_wrong_codes_is_held_off_for_longer(gateway):
 
 @pytest.mark.asyncio
 async def test_nothing_changes_while_the_deployment_does_not_require_it(gateway):
-    """The default: an administrator session and the admin token work as before."""
+    """The default: an administrator session and the admin token work as before.
+
+    Changing who may use a model is confirmed by the signed-in administrator (by
+    password: this account has no authenticator), which the admin token cannot
+    give. The token still reaches the route as a writer, not as a reader.
+    """
     headers = gateway.sign_in(ADMIN)
 
     assert (await _admin_read(gateway, headers)).status_code == 200
     # The check itself is skipped, not passed: no extra lookup per request.
     gateway.store.get_session_two_factor.assert_not_awaited()
-    assert (await _open_model(gateway, headers)).status_code == 200
+    assert (await _open_model(gateway, headers, password=PASSWORD)).status_code == 200
     token = {"Authorization": f"Bearer {ADMIN_TOKEN}"}
-    assert (await _open_model(gateway, token)).status_code == 200
+    assert (await _admin_read(gateway, token)).status_code == 200
+    refused = await _open_model(gateway, token, password=PASSWORD)
+    assert refused.status_code == 403
+    assert "admin token cannot confirm" in refused.json()["detail"]
+    assert "read-only" not in refused.json()["detail"]
 
 
 @pytest.mark.asyncio
@@ -532,6 +543,45 @@ async def test_an_administrator_without_an_authenticator_has_no_admin_access(gat
     assert status.json()["required"] is True
     await gateway.enroll(ADMIN, headers)
     assert (await _admin_read(gateway, headers)).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_a_listed_account_is_told_administrator_access_waits_for_an_authenticator(
+    gateway, required, monkeypatch
+):
+    """``ADMIN_EMAILS`` raises it only once it has one (``serving.auth.admin_emails``)."""
+    settings = get_settings()
+    monkeypatch.setattr(settings_module, "settings", settings)
+    monkeypatch.setattr(settings, "admin_emails", "U-Member@example.test")
+    headers = gateway.sign_in(MEMBER)
+
+    status = await gateway.client.get("/auth/two-factor", headers=headers)
+
+    assert (status.json()["enabled"], status.json()["required"]) == (False, True)
+    # Not an administrator yet: the role comes with the first token after one.
+    refused = await _admin_read(gateway, headers)
+    assert (refused.status_code, refused.json()["detail"]) == (403, "Admin access required.")
+
+
+@pytest.mark.asyncio
+async def test_a_listed_account_whose_address_is_unproven_waits_for_no_authenticator(
+    gateway, required, monkeypatch
+):
+    # ADMIN_EMAILS raises an account only once its address is verified, so an
+    # authenticator alone would not make this one an administrator, and its
+    # settings must not say it would; it removes one like any account.
+    settings = get_settings()
+    monkeypatch.setattr(settings_module, "settings", settings)
+    monkeypatch.setattr(settings, "admin_emails", "U-Member@example.test")
+    gateway.accounts[MEMBER]["email_verified"] = False
+    headers = gateway.sign_in(MEMBER)
+    await gateway.enroll(MEMBER, headers)
+
+    status = await gateway.client.get("/auth/two-factor", headers=headers)
+
+    assert (status.json()["enabled"], status.json()["required"]) == (True, False)
+    removed = await gateway.client.delete("/auth/two-factor", headers=headers)
+    assert removed.status_code == 200, removed.text
 
 
 @pytest.mark.asyncio
@@ -822,6 +872,32 @@ async def test_an_administrator_keeps_its_authenticator_where_one_is_required(ga
 
     assert refused.status_code == 409
     assert ADMIN in gateway.fake.factors
+
+
+@pytest.mark.asyncio
+async def test_a_listed_account_keeps_the_authenticator_its_administrator_access_waits_on(
+    gateway, required, monkeypatch
+):
+    # The status calls it required and the console offers no "Turn off": the
+    # gateway refuses it as well, as it does an administrator's.
+    settings = get_settings()
+    monkeypatch.setattr(settings_module, "settings", settings)
+    monkeypatch.setattr(settings, "admin_emails", "U-Member@example.test")
+    headers = gateway.sign_in(MEMBER)
+    await gateway.enroll(MEMBER, headers)
+    status = await gateway.client.get("/auth/two-factor", headers=headers)
+    assert (status.json()["enabled"], status.json()["required"]) == (True, True)
+
+    refused = await gateway.client.delete("/auth/two-factor", headers=headers)
+
+    assert refused.status_code == 409
+    assert MEMBER in gateway.fake.factors
+
+    # Listed no more, it is an ordinary account's to turn off.
+    monkeypatch.setattr(settings, "admin_emails", "")
+    removed = await gateway.client.delete("/auth/two-factor", headers=headers)
+    assert removed.status_code == 200, removed.text
+    assert MEMBER not in gateway.fake.factors
 
 
 @pytest.mark.asyncio

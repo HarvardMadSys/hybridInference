@@ -19,16 +19,39 @@ console's ``/openinfra`` page replaces, so a reader of either knows the other:
 Engines come in the deployment's tab order (``OPENINFRA_ENGINE_ORDER``, by
 name), the unlisted ones after, the busiest first: by the tokens their tab
 served in the last day, then by name. Retired engines are left out everywhere.
+
+Anyone may read the dashboard, so it lists of each host, GPU and engine only
+the fields named here (:data:`_NODE_OUT`, :data:`_GPU_OUT`,
+:data:`_ENGINE_OUT`), never a whole row: what a reporter sends that the page
+does not show, such as a host's ``metadata``, a GPU's ``uuid`` and
+``processes`` or the ``endpoint`` an engine is scraped at, stays in the
+database, and so does a column a later revision adds.
+
+**Engine aliases.** An engine without a configured id is named after the URL
+it is scraped at, or ``<node_id>:<host>:<port>``, and its name defaults to its
+id: an address on the host's network, which may even carry credentials. The
+dashboard, the history and an engine's requests (:class:`PublicNames`) never
+carry an engine id, name or model that looks like an address
+(:func:`looks_like_address`): each such value is replaced by its alias,
+``engine-`` and a hash of it keyed by ``API_KEY_SECRET``
+(:func:`engine_alias`), the same in every process and after a restart, and
+which no guess at the address can be checked against. The tables keep the
+stored ids, so an engine's history continues, and
+``GET /public-openinfra/requests`` takes the alias (:func:`public_engine_ids`).
+The export, an administrator's download, lists the stored ids.
 """
 
 from __future__ import annotations
 
-import json
+import hashlib
+import hmac
 import math
+import re
 import time
 from typing import TYPE_CHECKING, Any
 
-from serving.openinfra import store
+from serving.config.settings import get_settings
+from serving.openinfra import fields, store
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
@@ -54,6 +77,101 @@ def now_ms() -> int:
     return int(time.time() * 1000)
 
 
+#: What marks an engine's id, name or model as an address: a URL's scheme, user
+#: information, an IPv6 address written with ``::``, a port after a host (or
+#: the index ``--sglang-url`` puts there for a URL without one), and an IPv4
+#: address. A model such as ``qwen2.5:7b`` has none of them.
+_ADDRESS_MARK = re.compile(
+    r"://"
+    r"|@"
+    r"|::"
+    r"|:\d{1,5}(?![\w.-])"
+    r"|(?<![\d.])\d{1,3}(?:\.\d{1,3}){3}(?![\d.])"
+)
+#: What an alias's key is derived from, beside ``API_KEY_SECRET``.
+_ALIAS_CONTEXT = b"hybridinference:openinfra-engine-alias:v1\x00"
+#: What every alias starts with.
+ALIAS_PREFIX = "engine-"
+#: The hex digits of the keyed hash an alias keeps: 48 bits, plenty to tell a
+#: fleet's engines apart.
+_ALIAS_DIGITS = 12
+
+
+def looks_like_address(value: str) -> bool:
+    """Whether *value*, an engine's id, name or model, looks like a URL or a host's address."""
+    return _ADDRESS_MARK.search(value) is not None
+
+
+def alias_key() -> bytes:
+    """The key aliases are hashed with, derived from ``API_KEY_SECRET``.
+
+    Every process of a deployment derives the same one, and so after a
+    restart: the secret cannot change once set. Without one, no alias can be
+    made, and the documents that would need one are not served.
+
+    Raises:
+        ValueError: ``API_KEY_SECRET`` is not set.
+    """
+    secret = get_settings().api_key_secret
+    if not secret.strip():
+        raise ValueError("API_KEY_SECRET must be set to name OpenInfra engines in public")
+    return hashlib.sha256(_ALIAS_CONTEXT + secret.encode()).digest()
+
+
+def engine_alias(value: str, key: bytes | None = None) -> str:
+    """The public alias of *value*: ``engine-`` and its keyed hash, with *key* or :func:`alias_key`.
+
+    Keyed, so that no one who guesses an address can check the guess against
+    the alias.
+    """
+    digest = hmac.new(
+        key if key is not None else alias_key(),
+        value.encode("utf-8", "surrogatepass"),
+        hashlib.sha256,
+    ).hexdigest()
+    return f"{ALIAS_PREFIX}{digest[:_ALIAS_DIGITS]}"
+
+
+class PublicNames:
+    """Engine ids, names and models as the public documents carry them.
+
+    A value that looks like an address (:func:`looks_like_address`) becomes its
+    alias (:func:`engine_alias`); any other, and anything not a string, is kept.
+    The same value always gets the same alias, so a name shared by several
+    engines still names one tab. Each value is worked out once per document, as
+    a history repeats an engine's id on every point.
+    """
+
+    def __init__(self) -> None:
+        """Start with no value worked out, and no key derived until one is needed."""
+        self._key: bytes | None = None
+        self._seen: dict[str, str] = {}
+
+    def __call__(self, value: Any) -> Any:
+        """*value* as the public documents carry it."""
+        if not isinstance(value, str):
+            return value
+        public = self._seen.get(value)
+        if public is None:
+            public = value
+            if looks_like_address(value):
+                if self._key is None:
+                    self._key = alias_key()
+                public = engine_alias(value, self._key)
+            self._seen[value] = public
+        return public
+
+
+def public_engine_ids(engine_ids: Iterable[str]) -> dict[str, str]:
+    """The stored id of each engine of *engine_ids*, by the id the public documents give it.
+
+    An engine named by an address is found by its alias only: a public read
+    that takes an engine never confirms a guess at the address.
+    """
+    public = PublicNames()
+    return {public(engine_id): engine_id for engine_id in engine_ids}
+
+
 def _finite(values: Iterable[Any]) -> list[float]:
     return [
         float(v)
@@ -69,18 +187,6 @@ def _avg(values: Iterable[Any]) -> float | None:
 
 def _sum(values: Iterable[Any]) -> float:
     return sum(_finite(values))
-
-
-def _parsed(raw: Any) -> Any:
-    """A stored free-form JSON value, or ``[]`` when it is absent or unreadable."""
-    if raw is None:
-        return []
-    if not isinstance(raw, str):
-        return raw
-    try:
-        return json.loads(raw)
-    except ValueError:
-        return []
 
 
 #: The served totals that count as tokens, as the page adds them up: prompt
@@ -123,41 +229,58 @@ def order_engines(
     return sorted(engines, key=key)
 
 
+#: What the dashboard lists of a host. Not its ``metadata``, which is the
+#: reporter's own description of itself, nor when it was first seen.
+_NODE_OUT = ("id", "hostname", "region", "cluster", "status", "last_seen_at", *fields.CPU_FIELDS)
+
+#: What the dashboard lists of a GPU, after its host's ``hostname``, ``region``
+#: and ``cluster``. Not its ``uuid``, a serial number that identifies the
+#: card, nor its ``processes``, the programs running on it.
+_GPU_OUT = (
+    "id",
+    "node_id",
+    "hostname",
+    "region",
+    "cluster",
+    "gpu_index",
+    "name",
+    "driver",
+    "memory_total_mb",
+    "utilization_pct",
+    "memory_util_pct",
+    "memory_used_mb",
+    "temperature_c",
+    "power_w",
+    "power_limit_w",
+    "fan_speed_pct",
+    "clocks_sm_mhz",
+    "clocks_mem_mhz",
+    "ecc_errors",
+    "pstate",
+    "status",
+    "last_seen_at",
+    "tensor_active",
+    "dram_active",
+    "pcie_tx_bps",
+    "pcie_rx_bps",
+    "nvlink_tx_bps",
+    "nvlink_rx_bps",
+    "sm_occupancy",
+)
+
+
 def _gpu(gpu: dict[str, Any], node: dict[str, Any] | None) -> dict[str, Any]:
-    return {
-        "id": gpu["id"],
-        "node_id": gpu["node_id"],
+    located = {
+        **gpu,
         "hostname": node["hostname"] if node else gpu["node_id"],
         "region": node["region"] if node else None,
         "cluster": node["cluster"] if node else None,
-        "gpu_index": gpu["gpu_index"],
-        "uuid": gpu["uuid"],
-        "name": gpu["name"],
-        "driver": gpu["driver"],
-        "memory_total_mb": gpu["memory_total_mb"],
-        "utilization_pct": gpu["utilization_pct"],
-        "memory_util_pct": gpu["memory_util_pct"],
-        "memory_used_mb": gpu["memory_used_mb"],
-        "temperature_c": gpu["temperature_c"],
-        "power_w": gpu["power_w"],
-        "power_limit_w": gpu["power_limit_w"],
-        "fan_speed_pct": gpu["fan_speed_pct"],
-        "clocks_sm_mhz": gpu["clocks_sm_mhz"],
-        "clocks_mem_mhz": gpu["clocks_mem_mhz"],
-        "ecc_errors": gpu["ecc_errors"],
-        "pstate": gpu["pstate"],
-        "processes": _parsed(gpu["processes"]),
-        "status": gpu["status"],
-        "last_seen_at": gpu["last_seen_at"],
-        "tensor_active": gpu["tensor_active"],
-        "dram_active": gpu["dram_active"],
-        "pcie_tx_bps": gpu["pcie_tx_bps"],
-        "pcie_rx_bps": gpu["pcie_rx_bps"],
-        "nvlink_tx_bps": gpu["nvlink_tx_bps"],
-        "nvlink_rx_bps": gpu["nvlink_rx_bps"],
     }
+    return {key: located.get(key) for key in _GPU_OUT}
 
 
+#: What the dashboard lists of an engine, after its host's ``hostname`` and
+#: ``region``. Not its ``endpoint``, the address it is scraped at.
 _ENGINE_OUT = (
     "id",
     "node_id",
@@ -165,7 +288,6 @@ _ENGINE_OUT = (
     "region",
     "name",
     "model_name",
-    "endpoint",
     "engine",
     "status",
     "num_running_reqs",
@@ -212,13 +334,39 @@ _ENGINE_OUT = (
 )
 
 
-def _engine(engine: dict[str, Any], node: dict[str, Any] | None) -> dict[str, Any]:
+#: What names an engine in :data:`_ENGINE_OUT`, given as :class:`PublicNames` has it.
+_ENGINE_NAMES = ("id", "name", "model_name")
+
+
+def _engine(
+    engine: dict[str, Any], node: dict[str, Any] | None, public: PublicNames
+) -> dict[str, Any]:
     located = {
         **engine,
         "hostname": node["hostname"] if node else engine["node_id"],
         "region": node["region"] if node else None,
     }
-    return {key: located.get(key) for key in _ENGINE_OUT}
+    listed = {key: located.get(key) for key in _ENGINE_OUT}
+    for key in _ENGINE_NAMES:
+        listed[key] = public(listed[key])
+    return listed
+
+
+def _served(served: dict[str, Any], public: PublicNames) -> dict[str, Any]:
+    return {
+        **served,
+        "servers": [
+            {**server, "id": public(server["id"]), "name": public(server.get("name"))}
+            for server in served.get("servers", ())
+        ],
+    }
+
+
+def _requests(requests: Iterable[dict[str, Any]], public: PublicNames) -> list[dict[str, Any]]:
+    return [
+        {**event, "server_id": public(event["server_id"]), "model": public(event.get("model"))}
+        for event in requests
+    ]
 
 
 def fleet_state(gpus: Sequence[dict[str, Any]], queued: float, mean_util: float | None) -> str:
@@ -235,8 +383,7 @@ def fleet_state(gpus: Sequence[dict[str, Any]], queued: float, mean_util: float 
 def _node(node: dict[str, Any], gpus: Sequence[dict[str, Any]]) -> dict[str, Any]:
     own = [gpu for gpu in gpus if gpu["node_id"] == node["id"]]
     return {
-        **node,
-        "metadata": _parsed(node["metadata"]),
+        **{key: node.get(key) for key in _NODE_OUT},
         "gpu_count": len(own),
         "avg_utilization_pct": _avg(gpu["utilization_pct"] for gpu in own),
     }
@@ -268,6 +415,7 @@ async def build_dashboard(
     online_engines = [engine for engine in engines if engine["status"] != "offline"]
     queued = _sum(engine["num_queue_reqs"] for engine in engines)
     mean_util = _avg(gpu["utilization_pct"] for gpu in online_gpus)
+    public = PublicNames()
     return {
         "generated_at": now,
         "fleet": fleet_state(gpus, queued, mean_util),
@@ -306,10 +454,15 @@ async def build_dashboard(
         },
         "nodes": [_node(node, gpus) for node in nodes],
         "gpus": [_gpu(gpu, node_by_id.get(gpu["node_id"])) for gpu in gpus],
-        "sglang": [_engine(engine, node_by_id.get(engine["node_id"])) for engine in engines],
-        "served": served,
-        "requests": requests,
-        "request_shape": {"window_ms": store.REQUEST_SHAPE_MS, "servers": shapes},
+        "sglang": [
+            _engine(engine, node_by_id.get(engine["node_id"]), public) for engine in engines
+        ],
+        "served": _served(served, public),
+        "requests": _requests(requests, public),
+        "request_shape": {
+            "window_ms": store.REQUEST_SHAPE_MS,
+            "servers": [{**shape, "server_id": public(shape["server_id"])} for shape in shapes],
+        },
     }
 
 
@@ -322,8 +475,10 @@ async def build_requests(
 ) -> dict[str, Any] | None:
     """Every request event kept for *engine_id*, newest first; ``None`` for no such engine.
 
-    A retired engine is no such engine. Its events are those the dashboard
-    lists under it, up to :data:`~serving.openinfra.store.REQUESTS_KEPT`.
+    *engine_id* is the stored id. A retired engine is no such engine. Its
+    events are those the dashboard lists under it, up to
+    :data:`~serving.openinfra.store.REQUESTS_KEPT`, and the engine is named as
+    the dashboard names it (:class:`PublicNames`).
     """
     now = now_ms() if now is None else now
     if engine_id in retired:
@@ -336,11 +491,12 @@ async def build_requests(
     requests = await store.load_recent_requests(
         conn, [(row["id"], row["server_id"] or row["id"])], limit=store.REQUESTS_KEPT
     )
+    public = PublicNames()
     return {
         "generated_at": now,
-        "engine": row["id"],
+        "engine": public(row["id"]),
         "kept": store.REQUESTS_KEPT,
-        "requests": requests,
+        "requests": _requests(requests, public),
     }
 
 
@@ -362,12 +518,18 @@ async def build_history(
 ) -> dict[str, Any]:
     """The time series of the last *hours* (clamped), for every host or only *node*.
 
-    One point per *grain* milliseconds when given, else at the window's own spacing.
+    One point per *grain* milliseconds when given, else at the window's own
+    spacing. An engine's points name it as the dashboard does (:class:`PublicNames`).
     """
     now = now_ms() if now is None else now
     history = await store.load_history(
         conn, clamp_hours(hours), grain=grain, node=node, retired=retired, now=now
     )
+    public = PublicNames()
+    history["sglang"] = [
+        {**point, "server_id": public(point["server_id"]), "name": public(point.get("name"))}
+        for point in history["sglang"]
+    ]
     return {"generated_at": now, **history}
 
 
@@ -391,7 +553,8 @@ async def build_export(
 
     The history has one point per *grain* milliseconds when given (one of
     :data:`~serving.openinfra.store.HISTORY_GRAIN_CHOICES`), else the window's
-    own spacing, as :func:`build_history` has it.
+    own spacing, as :func:`build_history` has it. An administrator's download:
+    engines keep their stored ids and names, aliases or not.
     """
     now = now_ms() if now is None else now
     whole_days = export_days(days)

@@ -24,6 +24,8 @@ PREVIOUS = "0029_orgs"
 REVISION = "0030_legacy_orgs_unused"
 FLOOR = "0018_projects_owned_by_accounts"
 LEDGER = "0022_ledger_currency"
+#: The last revision with the organizations, which ``0042_drop_legacy_objects`` drops.
+WITH_ORGANIZATIONS = "0041_application_accounts"
 BRIDGES = (
     ("projects", "projects_adopt_legacy_owner"),
     ("account_quotas", "account_quotas_mirror_to_organization"),
@@ -204,7 +206,7 @@ async def test_the_release_before_keeps_working_on_the_result(scratch):
     await mig.upgrade(scratch, PREVIOUS)
     async with mig.connected(scratch) as conn:
         await _personal_account(conn, "u-old")
-    await mig.upgrade(scratch)
+    await mig.upgrade(scratch, WITH_ORGANIZATIONS)
 
     async with mig.connected(scratch) as conn:
         # It provisions an account, a project and a key its own way ...

@@ -162,26 +162,22 @@ async def test_paid_embedding_increments_quota_counter():
 
 
 @pytest.mark.asyncio
-async def test_free_embedding_does_not_increment_quota_counter():
-    """A free (zero-priced) embedding model must not touch the cost counter."""
-    adapter = _FakeAdapter(response=_ok_response(), pricing=_FREE_PRICING)
+@pytest.mark.parametrize(
+    ("adapter_kwargs", "status"),
+    [
+        # A free (zero-priced) model must not touch the cost counter.
+        pytest.param({"response": _ok_response(), "pricing": _FREE_PRICING}, 200, id="free-model"),
+        # A failed embedding must not be billed against the quota.
+        pytest.param({"raises": RuntimeError("boom"), "pricing": _PAID_PRICING}, 500, id="error"),
+    ],
+)
+async def test_the_quota_counter_is_not_incremented(adapter_kwargs, status):
+    adapter = _FakeAdapter(**adapter_kwargs)
     op_store = _CapturingOpStore()
     app = _build_app(adapter, _CapturingLogger(), op_store)
 
     resp = await _post(app, {"model": "emb-model", "input": "hello"})
-    assert resp.status_code == 200
-    assert op_store.increments == []
-
-
-@pytest.mark.asyncio
-async def test_embedding_error_does_not_increment_quota_counter():
-    """Failed embeddings must not be billed against the quota."""
-    adapter = _FakeAdapter(raises=RuntimeError("boom"), pricing=_PAID_PRICING)
-    op_store = _CapturingOpStore()
-    app = _build_app(adapter, _CapturingLogger(), op_store)
-
-    resp = await _post(app, {"model": "emb-model", "input": "hello"})
-    assert resp.status_code == 500
+    assert resp.status_code == status
     assert op_store.increments == []
 
 
@@ -206,7 +202,8 @@ async def test_malformed_response_logged_as_error_not_billable_200():
     assert len(logger.calls) == 1
     _, log_data = logger.calls[0]
     assert log_data["status_code"] == 500
-    assert "invalid embedding response" in log_data["error"]
+    assert log_data["error"].startswith("ValidationError: ")
+    assert "EmbeddingResponse" in log_data["error"]
     # And the paid quota counter is untouched.
     assert op_store.increments == []
 
@@ -561,14 +558,19 @@ async def test_embeddings_upstream_500_is_attributed(caplog):
 
 
 @pytest.mark.asyncio
-async def test_embeddings_records_a_declared_session():
-    """A session declared in the body reaches the log row on this surface too.
-
-    ``EmbeddingRequest`` ignores fields it does not declare, so the resolver
-    reads the raw body rather than the validated model — without that, the
-    surface would honour only the header sources while the other two honour
-    both, for no reason a client could predict.
-    """
+@pytest.mark.parametrize(
+    ("extra_body", "headers", "source"),
+    [
+        # EmbeddingRequest ignores fields it does not declare, so the resolver
+        # reads the raw body; without that this surface would honour only the
+        # header sources while the other two honour both.
+        pytest.param(
+            {"metadata": {"session_id": "emb-run-1"}}, None, "metadata.session_id", id="body"
+        ),
+        pytest.param({}, {"X-Session-ID": "emb-run-1"}, "x-session-id", id="header"),
+    ],
+)
+async def test_embeddings_records_a_declared_session(extra_body, headers, source):
     adapter = _FakeAdapter(
         response={
             "object": "list",
@@ -580,40 +582,12 @@ async def test_embeddings_records_a_declared_session():
     logger = _CapturingLogger()
     app = _build_app(adapter, logger)
 
-    resp = await _post(
-        app,
-        {"model": "emb-model", "input": "hello", "metadata": {"session_id": "emb-run-1"}},
-    )
+    resp = await _post(app, {"model": "emb-model", "input": "hello", **extra_body}, headers=headers)
     assert resp.status_code == 200
 
     _request_id, log_data = logger.calls[0]
     assert log_data["metadata"]["session_id"] == "emb-run-1"
-    assert log_data["metadata"]["session_id_source"] == "metadata.session_id"
-
-
-@pytest.mark.asyncio
-async def test_embeddings_session_header_recorded():
-    adapter = _FakeAdapter(
-        response={
-            "object": "list",
-            "model": "emb-model",
-            "data": [{"object": "embedding", "index": 0, "embedding": [0.1]}],
-            "usage": {"prompt_tokens": 1, "total_tokens": 1},
-        }
-    )
-    logger = _CapturingLogger()
-    app = _build_app(adapter, logger)
-
-    resp = await _post(
-        app,
-        {"model": "emb-model", "input": "hello"},
-        headers={"X-Session-ID": "canonical-emb"},
-    )
-    assert resp.status_code == 200
-
-    _request_id, log_data = logger.calls[0]
-    assert log_data["metadata"]["session_id"] == "canonical-emb"
-    assert log_data["metadata"]["session_id_source"] == "x-session-id"
+    assert log_data["metadata"]["session_id_source"] == source
 
 
 @pytest.mark.asyncio

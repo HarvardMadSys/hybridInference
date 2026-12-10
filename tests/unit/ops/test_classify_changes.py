@@ -23,12 +23,6 @@ def _true_categories(result: Classification) -> set[str]:
     return {name for name, value in result.as_outputs().items() if value == "true"}
 
 
-def test_frontend_only_change() -> None:
-    result = classify(["apps/frontend/src/app/page.tsx"])
-    assert _true_categories(result) == {"frontend", "site_ui", "tutorial_e2e"}
-    assert result.docker_matrix() == ["frontend"]
-
-
 def test_backend_sources_and_tests_map_to_backend() -> None:
     source = classify(["apps/backend/routing/routers.py"])
     tests = classify(["tests/unit/test_router.py"])

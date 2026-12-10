@@ -26,10 +26,12 @@ from __future__ import annotations
 import json
 import time
 import uuid
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from serving.storage.bounded_log import LOGGED_FIELDS_MAX_CHARS, json_size_within
 from serving.stream import StreamText
-from serving.utils.messages import merge_leading_system_messages
+from serving.utils.messages import flatten_text_content, merge_leading_system_messages
 from serving.utils.token_utils import BILLING_USAGE_FIELDS, normalize_usage
 
 if TYPE_CHECKING:
@@ -37,12 +39,19 @@ if TYPE_CHECKING:
 
 __all__ = [
     "ResponsesStreamTranslator",
+    "SharedText",
+    "TurnMessages",
     "assistant_message_from_chat",
     "chat_response_to_responses",
+    "echo_problem",
     "merge_leading_system_messages",
     "new_response_id",
+    "request_echo",
     "responses_input_to_messages",
     "responses_request_to_chat_params",
+    "turn_messages",
+    "written",
+    "written_messages",
 ]
 
 
@@ -214,6 +223,34 @@ def responses_input_to_messages(input_value: Any) -> list[dict[str, Any]]:
     return messages
 
 
+#: The longest hosted-tool ``type`` a dropped tool is named by.
+MAX_DROPPED_TOOL_TYPE_CHARS = 64
+
+#: The kind a dropped tool's ``type`` is named by when it is not a short string.
+_JSON_KINDS: dict[type, str] = {
+    dict: "object",
+    list: "array",
+    str: "string",
+    bool: "boolean",
+    int: "number",
+    float: "number",
+    type(None): "null",
+}
+
+
+def _dropped_tool_name(ttype: Any) -> str:
+    """Name a dropped hosted tool by its ``type``, or by that value's kind.
+
+    A ``type`` may be any JSON value, as long as the body allows: one that is
+    not a string of at most :data:`MAX_DROPPED_TOOL_TYPE_CHARS` characters is
+    named ``<array>``, ``<string>`` and so on, so what the route keeps and logs
+    of a dropped tool is small whatever was sent.
+    """
+    if isinstance(ttype, str) and len(ttype) <= MAX_DROPPED_TOOL_TYPE_CHARS:
+        return ttype
+    return f"<{_JSON_KINDS.get(type(ttype), 'value')}>"
+
+
 def _convert_tools(tools: Any) -> tuple[list[dict[str, Any]], list[str]]:
     """Translate Responses tools to chat-completions tools.
 
@@ -222,7 +259,8 @@ def _convert_tools(tools: Any) -> tuple[list[dict[str, Any]], list[str]]:
     hosted tools (``web_search``, ``file_search``, ``code_interpreter``, ...)
     have no chat-completions equivalent and are dropped.
 
-    Returns ``(chat_tools, dropped_tool_types)``.
+    Returns ``(chat_tools, dropped_tool_types)``, each dropped tool named by
+    :func:`_dropped_tool_name`.
     """
     if not isinstance(tools, list):
         return [], []
@@ -246,7 +284,7 @@ def _convert_tools(tools: Any) -> tuple[list[dict[str, Any]], list[str]]:
                 fn["strict"] = tool["strict"]
             chat_tools.append({"type": "function", "function": fn})
         else:
-            dropped.append(ttype)
+            dropped.append(_dropped_tool_name(ttype))
     return chat_tools, dropped
 
 
@@ -300,8 +338,8 @@ def responses_request_to_chat_params(body: dict[str, Any]) -> tuple[dict[str, An
 
     Returns ``(params, dropped)`` where ``params`` is a dict that can be merged
     into a chat request body alongside ``model`` and ``messages`` (it never
-    contains either of those), and ``dropped`` lists unsupported hosted-tool
-    types for best-effort warning logging.
+    contains either of those), and ``dropped`` names the unsupported hosted
+    tools (:func:`_dropped_tool_name`) for best-effort warning logging.
 
     Field mapping: ``max_output_tokens`` → ``max_tokens``; ``reasoning.effort``
     → ``reasoning_effort``; ``text.format`` → ``response_format``; ``tools`` /
@@ -346,6 +384,158 @@ def responses_request_to_chat_params(body: dict[str, Any]) -> tuple[dict[str, An
         params["tool_choice"] = _convert_tool_choice(body["tool_choice"])
 
     return params, dropped
+
+
+# --- a turn's messages, and what else holds their text ---------------------
+
+
+@dataclass(frozen=True, slots=True)
+class SharedText:
+    """A text held as its place in a longer string, and read out only where it is written.
+
+    The chat request a Responses turn becomes joins the turn's system-level
+    text into one new string (:func:`turn_messages`), and holds it for as
+    long as the turn is served. The instructions the answer echoes, and the
+    system items a stored turn keeps, are each a part of that string: held
+    this way, they keep no second copy of their text meanwhile
+    (:func:`written`, :func:`written_messages`).
+    """
+
+    source: str
+    start: int
+    end: int
+
+    def read(self) -> str:
+        """The text, copied out of the string it is a part of."""
+        return self.source[self.start : self.end]
+
+
+@dataclass(frozen=True, slots=True)
+class TurnMessages:
+    """The messages a Responses turn's chat request carries, and what holds their text besides."""
+
+    #: The chat request's messages, every system message collapsed into the first.
+    chat: list[dict[str, Any]]
+    #: The instructions' place in the text the chat request joined them into,
+    #: or None where it carries the instructions as they were sent.
+    instructions: SharedText | None
+    #: The conversation as a stored turn keeps it, sharing that text too.
+    conversation: list[dict[str, Any]]
+
+
+def turn_messages(instructions: Any, conversation: list[dict[str, Any]]) -> TurnMessages:
+    """The chat messages of a Responses turn of *instructions* and *conversation*.
+
+    The chat request carries the instructions, when there are any, as a
+    leading system message, then the conversation, with every system message
+    in it collapsed into that leading one (:func:`merge_leading_system_messages`):
+    some backends refuse two, or one that is not first. Where there are two
+    or more, their text is joined into a new string, which the chat request
+    holds while it is served. So do the answer, which echoes the
+    instructions, and a stored turn, which keeps the conversation as it was
+    sent; each text of theirs that the join copied is held as its place in
+    the joined string (:class:`SharedText`), once it is found there, and is
+    read out where it is written. Costs a comparison of the joined text with
+    the texts it was joined from, which copies nothing.
+    """
+    chat: list[dict[str, Any]] = (
+        [{"role": "system", "content": instructions}] if instructions else []
+    )
+    chat.extend(conversation)
+    merged = merge_leading_system_messages(chat)
+    systems = [message for message in chat if message.get("role") == "system"]
+    joined = merged[0].get("content") if merged else None
+    if len(systems) < 2 or not isinstance(joined, str):
+        return TurnMessages(chat=merged, instructions=None, conversation=conversation)
+    shared: dict[int, dict[str, Any]] = {}
+    at = 0
+    for message in systems:
+        content, length = _sharing(message.get("content"), joined, at)
+        shared[id(message)] = {**message, "content": content}
+        if length:
+            at += length + len(_SYSTEM_SEPARATOR)
+    lead = shared[id(chat[0])]["content"] if instructions else None
+    return TurnMessages(
+        chat=merged,
+        instructions=lead if isinstance(lead, SharedText) else None,
+        conversation=[shared.get(id(message), message) for message in conversation],
+    )
+
+
+#: What :func:`merge_leading_system_messages` joins system messages' text
+#: with, and :func:`flatten_text_content` the texts of one message's parts.
+_SYSTEM_SEPARATOR = "\n\n"
+_PART_SEPARATOR = "\n"
+
+
+def _sharing(content: Any, joined: str, start: int) -> tuple[Any, int]:
+    """*content* holding its texts as their places in *joined*, and the length it takes there.
+
+    *start* is where the text :func:`flatten_text_content` makes of
+    *content* starts in *joined*: a string whole, or the texts of a list's
+    parts, or of a lone part, joined by newlines. A text not found where the
+    join put it is held as it was.
+    """
+    if isinstance(content, str):
+        return _placed(content, joined, start), len(content)
+    if not isinstance(content, dict | list):
+        return content, len(flatten_text_content(content))
+    parts: list[Any] = []
+    at = start
+    for part in [content] if isinstance(content, dict) else content:
+        text = (
+            part if isinstance(part, str) else part.get("text") if isinstance(part, dict) else None
+        )
+        if isinstance(text, str) and text:
+            placed = _placed(text, joined, at)
+            part = placed if isinstance(part, str) else {**part, "text": placed}
+            at += len(text) + len(_PART_SEPARATOR)
+        parts.append(part)
+    length = max(at - start - len(_PART_SEPARATOR), 0)
+    return (parts[0] if isinstance(content, dict) else parts), length
+
+
+def _placed(text: str, joined: str, start: int) -> str | SharedText:
+    """*text* as its place in *joined*, if it is there from *start*, and else *text* itself."""
+    # Compared where it stands, with no copy of either.
+    if text and joined.startswith(text, start):
+        return SharedText(joined, start, start + len(text))
+    return text
+
+
+def written(value: Any) -> Any:
+    """*value* as it is written: a :class:`SharedText` read out, anything else as it is."""
+    return value.read() if isinstance(value, SharedText) else value
+
+
+def written_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """*messages* as they were sent: each text held as a :class:`SharedText` read out."""
+    return [_written_message(message) for message in messages]
+
+
+def _written_message(message: Any) -> Any:
+    content = message.get("content") if isinstance(message, dict) else None
+    if isinstance(content, SharedText):
+        return {**message, "content": content.read()}
+    if isinstance(content, dict) and _holds_shared_text(content):
+        return {**message, "content": _written_part(content)}
+    if isinstance(content, list) and any(_holds_shared_text(part) for part in content):
+        return {**message, "content": [_written_part(part) for part in content]}
+    return message
+
+
+def _holds_shared_text(part: Any) -> bool:
+    return isinstance(part, SharedText) or (
+        isinstance(part, dict) and isinstance(part.get("text"), SharedText)
+    )
+
+
+def _written_part(part: Any) -> Any:
+    if isinstance(part, SharedText):
+        return part.read()
+    if isinstance(part, dict) and isinstance(part.get("text"), SharedText):
+        return {**part, "text": part["text"].read()}
+    return part
 
 
 # --- response translation (non-streaming) ----------------------------------
@@ -483,9 +673,185 @@ def assistant_message_from_chat(chat: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+#: The request fields a Responses object echoes (:func:`_echo_request_fields`).
+_ECHOED_REQUEST_FIELDS = (
+    "instructions",
+    "max_output_tokens",
+    "temperature",
+    "top_p",
+    "tools",
+    "tool_choice",
+    "parallel_tool_calls",
+    "text",
+    "reasoning",
+    "metadata",
+    "truncation",
+)
+
+
+#: The Responses API's bounds on ``metadata``: its pairs, and the characters
+#: of a key and of a value, which is a string.
+METADATA_MAX_PAIRS = 16
+METADATA_KEY_MAX_CHARS = 64
+METADATA_VALUE_MAX_CHARS = 512
+
+#: The values ``truncation`` takes.
+_TRUNCATION_MODES = ("auto", "disabled")
+
+#: The fields of a function tool in the Responses shape; the request forwards them.
+_FUNCTION_TOOL_FIELDS = ("type", "name", "description", "parameters", "strict")
+
+#: The fields of ``text``, ``text.format`` and ``reasoning`` the Responses API defines.
+_TEXT_FIELDS = ("format", "verbosity")
+_FORMAT_FIELDS = ("type", "name", "schema", "description", "strict")
+_REASONING_FIELDS = ("effort", "summary", "generate_summary")
+
+
+def echo_problem(request_body: dict[str, Any]) -> str | None:
+    """Why *request_body*'s ``truncation`` or ``metadata`` is not one the Responses API takes.
+
+    None when both are. A Responses object echoes both, and nothing else
+    reads them, so they are held to what the API defines for them: a mode,
+    and at most :data:`METADATA_MAX_PAIRS` short string pairs.
+    """
+    truncation = request_body.get("truncation")
+    if truncation is not None and truncation not in _TRUNCATION_MODES:
+        return "Invalid 'truncation': expected 'auto' or 'disabled'"
+    metadata = request_body.get("metadata")
+    if metadata is None:
+        return None
+    if (
+        not isinstance(metadata, dict)
+        or len(metadata) > METADATA_MAX_PAIRS
+        or not all(
+            isinstance(key, str)
+            and len(key) <= METADATA_KEY_MAX_CHARS
+            and isinstance(value, str)
+            and len(value) <= METADATA_VALUE_MAX_CHARS
+            for key, value in metadata.items()
+        )
+    ):
+        return (
+            f"Invalid 'metadata': expected an object of at most {METADATA_MAX_PAIRS} pairs,"
+            f" whose keys are strings of at most {METADATA_KEY_MAX_CHARS} characters and"
+            f" whose values are strings of at most {METADATA_VALUE_MAX_CHARS}"
+        )
+    return None
+
+
+def _is_forwarded_tool(tool: Any) -> bool:
+    """Whether the chat request carries *tool* on: a function tool (:func:`_convert_tools`)."""
+    return isinstance(tool, dict) and tool.get("type", "function") == "function"
+
+
+def _echoed_tool(tool: dict[str, Any]) -> dict[str, Any]:
+    """A function tool as it is echoed: a chat-shaped one as sent, a flat one in its own fields."""
+    if "function" in tool and "name" not in tool:
+        return tool  # forwarded as it is
+    if all(key in _FUNCTION_TOOL_FIELDS for key in tool):
+        return tool
+    return {key: tool[key] for key in _FUNCTION_TOOL_FIELDS if key in tool}
+
+
+def _held_as_sent(key: str, value: Any) -> bool:
+    """Whether an echoed field's *value* costs nothing to hold: small, or held for the request."""
+    if value is None or isinstance(value, bool | int | float):
+        return True
+    if key in ("truncation", "metadata"):
+        return True  # held to what the API defines (echo_problem)
+    if key == "instructions" and isinstance(value, str | SharedText):
+        # The chat request carries the same string, or one it is a part of.
+        return True
+    if key == "tool_choice" and isinstance(value, str):
+        return True  # the chat request carries the same string
+    # A tool_choice naming anything but a function is forwarded as it is.
+    return key == "tool_choice" and isinstance(value, dict) and value.get("type") != "function"
+
+
+def request_echo(
+    request_body: dict[str, Any],
+    max_chars: int = LOGGED_FIELDS_MAX_CHARS,
+    *,
+    shared_instructions: SharedText | None = None,
+) -> dict[str, Any]:
+    """The fields of *request_body* a Responses object echoes, as a request body of its own.
+
+    A stream holds what it echoes for as long as it runs, and what the chat
+    request does not carry on is held for the echo alone: a hosted tool, a
+    ``reasoning`` summary, ``text.verbosity``, a value of a type the API
+    does not define. So the echo holds as sent what is small or what the
+    chat request holds anyway (``instructions`` text, the function tools,
+    the ``text.format`` it forwards), and of the rest what fits in
+    *max_chars* together, each whole, smallest first; ``text`` and
+    ``reasoning`` keep only the fields the API defines. What does not fit is
+    echoed as if it had not been sent (:func:`_echo_request_fields`).
+    Where the chat request joined the ``instructions`` text with other text,
+    the echo holds *shared_instructions*, its place in the joined string
+    (:attr:`TurnMessages.instructions`), in place of the string sent.
+    ``truncation`` and ``metadata`` must have passed :func:`echo_problem`.
+    Costs at most a budget's walk per value.
+    """
+    echo: dict[str, Any] = {}
+    # (field, place in it or None for the whole field, value) of what is
+    # held for the echo alone.
+    unread: list[tuple[str, Any, Any]] = []
+    for key in _ECHOED_REQUEST_FIELDS:
+        if key not in request_body:
+            continue
+        value = request_body[key]
+        if key == "instructions" and shared_instructions is not None:
+            value = shared_instructions
+        if key == "tools" and isinstance(value, list):
+            echo[key] = []
+            for index, tool in enumerate(value):
+                if _is_forwarded_tool(tool):
+                    echo[key].append((index, _echoed_tool(tool)))
+                else:
+                    unread.append((key, index, tool))
+        elif key == "text" and isinstance(value, dict):
+            echo[key] = {}
+            fmt = value.get("format")
+            format_type = fmt.get("type") if isinstance(fmt, dict) else None
+            if format_type == "json_schema":
+                # Forwarded as the chat request's response_format.
+                echo[key]["format"] = {name: fmt[name] for name in _FORMAT_FIELDS if name in fmt}
+            elif format_type in ("text", "json_object"):
+                echo[key]["format"] = {"type": format_type}
+            elif "format" in value:
+                unread.append((key, "format", fmt))
+            if "verbosity" in value:
+                unread.append((key, "verbosity", value["verbosity"]))
+        elif key == "reasoning" and isinstance(value, dict):
+            defined = {name: value[name] for name in _REASONING_FIELDS if name in value}
+            unread.append((key, None, defined))
+        elif _held_as_sent(key, value):
+            echo[key] = value
+        else:
+            unread.append((key, None, value))
+    sized: list[tuple[int, str, Any, Any]] = []
+    for key, place, value in unread:
+        size = json_size_within(value, max_chars)
+        if size is not None:
+            sized.append((size, key, place, value))
+    left = max_chars
+    for size, key, place, value in sorted(sized, key=lambda entry: entry[0]):
+        if size > left:
+            break
+        left -= size
+        if place is None:
+            echo[key] = value
+        elif key == "tools":
+            echo[key].append((place, value))
+        else:
+            echo[key][place] = value
+    if isinstance(request_body.get("tools"), list):
+        echo["tools"] = [tool for _, tool in sorted(echo["tools"], key=lambda entry: entry[0])]
+    return echo
+
+
 def _echo_request_fields(target: dict[str, Any], request_body: dict[str, Any]) -> None:
     """Copy request-echo fields onto a Responses object, mirroring OpenAI."""
-    target["instructions"] = request_body.get("instructions")
+    target["instructions"] = written(request_body.get("instructions"))
     target["max_output_tokens"] = request_body.get("max_output_tokens")
     target["temperature"] = request_body.get("temperature")
     target["top_p"] = request_body.get("top_p")

@@ -39,6 +39,7 @@ const CONNECTION: OrganizationConnection = {
 const ORGANIZATION: Organization = {
   id: '01M7R5Z77ZWRJ5SQWHEZR6ACQ6',
   name: 'Example University',
+  status: 'active',
   created_at: '2026-11-01T12:00:00Z',
   member_count: 14,
   monthly_limit_usd: 1000,

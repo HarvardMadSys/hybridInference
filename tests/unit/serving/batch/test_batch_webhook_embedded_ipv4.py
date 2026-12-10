@@ -45,6 +45,13 @@ def test_an_embedded_internal_literal_is_refused_when_saved(address):
         webhooks.check_url(f"https://[{address}]/hook", allow_private=False)
 
 
+@pytest.mark.parametrize("address", ["fec0::1", "fec0::10.0.0.5", "5f00::1"])
+def test_a_site_local_or_special_purpose_literal_is_refused_when_saved(address):
+    """``ipaddress`` counts these IPv6 ranges as global; the webhook guard does not."""
+    with pytest.raises(webhooks.WebhookTargetRefused):
+        webhooks.check_url(f"https://[{address}]/hook", allow_private=False)
+
+
 @pytest.mark.parametrize("address", ["::169.254.169.254", "64:ff9b::169.254.169.254"])
 def test_embedded_metadata_stays_refused_with_private_targets_allowed(address):
     with pytest.raises(webhooks.WebhookTargetRefused):

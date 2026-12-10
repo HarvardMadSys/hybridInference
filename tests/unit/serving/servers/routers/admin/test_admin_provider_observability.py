@@ -105,7 +105,23 @@ async def test_provider_observability_no_db_returns_503():
 
 
 @pytest.mark.asyncio
-async def test_provider_observability_rejects_synthetic_provider():
+@pytest.mark.parametrize(
+    ("params", "detail"),
+    [
+        pytest.param({"provider": "router"}, "upstream provider", id="synthetic-provider"),
+        pytest.param(
+            {"provider": "openai", "from": "2026-01-01T00:00:00Z", "to": "2026-05-01T00:00:00Z"},
+            "90 days",
+            id="range-over-90-days",
+        ),
+        pytest.param(
+            {"provider": "openai", "from": "2026-01-02T00:00:00Z", "to": "2026-01-01T00:00:00Z"},
+            "must be after",
+            id="inverted-range",
+        ),
+    ],
+)
+async def test_provider_observability_rejects_a_bad_query(params, detail):
     fake_db_logger = _fake_db_logger(pool=MagicMock())
     app = _build_admin_app(db_logger=fake_db_logger)
     _override_admin(app)
@@ -113,60 +129,11 @@ async def test_provider_observability_rejects_synthetic_provider():
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.get(
-            "/admin/api/provider-observability",
-            params={"provider": "router"},
-        )
+        resp = await client.get("/admin/api/provider-observability", params=params)
     app.dependency_overrides.clear()
 
     assert resp.status_code == 400
-    assert "upstream provider" in resp.json()["detail"]
-
-
-@pytest.mark.asyncio
-async def test_provider_observability_range_over_90_days_rejected():
-    fake_db_logger = _fake_db_logger(pool=MagicMock())
-    app = _build_admin_app(db_logger=fake_db_logger)
-    _override_admin(app)
-    app.dependency_overrides[get_db_logger] = lambda: fake_db_logger
-
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.get(
-            "/admin/api/provider-observability",
-            params={
-                "provider": "openai",
-                "from": "2026-01-01T00:00:00Z",
-                "to": "2026-05-01T00:00:00Z",
-            },
-        )
-    app.dependency_overrides.clear()
-
-    assert resp.status_code == 400
-    assert "90 days" in resp.json()["detail"]
-
-
-@pytest.mark.asyncio
-async def test_provider_observability_rejects_inverted_range():
-    fake_db_logger = _fake_db_logger(pool=MagicMock())
-    app = _build_admin_app(db_logger=fake_db_logger)
-    _override_admin(app)
-    app.dependency_overrides[get_db_logger] = lambda: fake_db_logger
-
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.get(
-            "/admin/api/provider-observability",
-            params={
-                "provider": "openai",
-                "from": "2026-01-02T00:00:00Z",
-                "to": "2026-01-01T00:00:00Z",
-            },
-        )
-    app.dependency_overrides.clear()
-
-    assert resp.status_code == 400
-    assert "must be after" in resp.json()["detail"]
+    assert detail in resp.json()["detail"]
 
 
 @pytest.mark.asyncio
@@ -254,3 +221,8 @@ async def test_provider_observability_happy_path_from_api_logs():
     assert fake_pool.conn.fetch_calls[0][1][4] == 5
     assert fake_pool.conn.fetch_calls[1][1][3] == "gpt-4o-mini"
     assert len(fake_pool.conn.fetch_calls) == 2
+    # A "model queued" 503 waited for capacity and nothing ran: the totals, the
+    # buckets and the error types all leave it out.
+    queued_out = "(error IS NULL OR error NOT LIKE 'UpstreamModelQueued:%')"
+    assert queued_out in fake_pool.conn.fetchrow_calls[0][0]
+    assert all(queued_out in query for query, _ in fake_pool.conn.fetch_calls)

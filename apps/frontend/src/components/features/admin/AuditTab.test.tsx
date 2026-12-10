@@ -41,6 +41,11 @@ function entry(over: Partial<AuditLogEntry> & Pick<AuditLogEntry, 'id' | 'action
     target_user_id: null,
     details: null,
     success: true,
+    actor_type: null,
+    actor_id: null,
+    source_ip: null,
+    target_type: null,
+    target_id: null,
     ...over,
   };
 }
@@ -94,6 +99,11 @@ beforeEach(() => {
         target_user_id: USER_ID,
         details: { role: 'pro' },
         success: true,
+        actor_type: null,
+        actor_id: null,
+        source_ip: null,
+        target_type: null,
+        target_id: null,
       },
       {
         id: 2,
@@ -103,6 +113,11 @@ beforeEach(() => {
         target_user_id: null,
         details: null,
         success: false,
+        actor_type: null,
+        actor_id: null,
+        source_ip: null,
+        target_type: null,
+        target_id: null,
       },
     ],
   });
@@ -196,6 +211,7 @@ describe('AuditTab', () => {
     ['anonymous', 'Anonymous registration', null],
     ['bootstrap', 'Initial setup', null],
     ['system', 'System', null],
+    ['service', 'Service credential', null],
   ] as const)(
     'renders the recorded %s actor without inventing an account',
     async (type, label, id) => {
@@ -215,7 +231,9 @@ describe('AuditTab', () => {
       const { actor, source } = cellsOf(await rowOf('Create user'));
       expect(actor).toHaveTextContent(label);
       if (id) expect(actor).toHaveTextContent(id);
-      if (type === 'admin_token') expect(actor).toHaveTextContent('No account');
+      if (type === 'admin_token' || type === 'service') {
+        expect(actor).toHaveTextContent('No account');
+      }
       expect(source).toHaveTextContent('Not recorded');
       expect(source).not.toHaveTextContent('Legacy record');
       const details = openDetails('Create user');
@@ -318,6 +336,11 @@ describe('AuditTab', () => {
             note: 'x'.repeat(200),
           },
           success: true,
+          actor_type: null,
+          actor_id: null,
+          source_ip: null,
+          target_type: null,
+          target_id: null,
         },
       ],
     });
@@ -476,6 +499,11 @@ describe('AuditTab', () => {
           target_user_id: USER_ID,
           details: { role: 'pro' },
           success: true,
+          actor_type: null,
+          actor_id: null,
+          source_ip: null,
+          target_type: null,
+          target_id: null,
         },
       ],
     });

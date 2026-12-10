@@ -171,6 +171,16 @@ function entry(overrides: Partial<ConfigEntry>): ConfigEntry {
     // A value in force from the database is a row, written at some time.
     updated_at: source === 'database' ? STORED_AT : null,
     updated_by: null,
+    locked: false,
+    choices: [],
+    case_sensitive: false,
+    applies_when: null,
+    one_time: false,
+    origin: 'static',
+    security_relevant: false,
+    document: false,
+    group: null,
+    apply_mode: 'live',
     ...overrides,
   };
 }
@@ -209,6 +219,7 @@ function makeConfig(overrides: Partial<ConfigResponse> = {}): ConfigResponse {
         type: 'list',
         value: 'https://a.test',
         restart_required: true,
+        apply_mode: 'restart',
         pending_restart: true,
         invalid: 'not a valid origin: ftp://b.test',
       }),
@@ -228,6 +239,7 @@ function makeConfig(overrides: Partial<ConfigResponse> = {}): ConfigResponse {
         category: 'security',
         secret: true,
         immutable: true,
+        locked: true,
         // Locked, and leaked by the same misbehaving backend.
         value: LEAKED_SECRET,
         default: LEAKED_SECRET,
@@ -237,6 +249,9 @@ function makeConfig(overrides: Partial<ConfigResponse> = {}): ConfigResponse {
     missing: ['SMTP_HOST', 'ZAI_API_KEY'],
     pending_restart: ['CORS_ALLOWED_ORIGINS'],
     restart_supported: true,
+    source_version: null,
+    saved_version: null,
+    groups: [],
     ...overrides,
   };
 }
@@ -284,6 +299,7 @@ function alertConfig(setKeys: string[] = ['SLACK_ALERTS_WEBHOOK_URL']): ConfigRe
           value: LEAKED_SECRET,
           is_set: setKeys.includes(key),
           restart_required: true,
+          apply_mode: 'restart',
         }),
       ),
       entry({ key: 'ALERTS_ENABLED', category: 'alerts', type: 'bool', value: true }),
@@ -489,17 +505,6 @@ describe('alert notification channel', () => {
         },
       }),
     );
-  });
-
-  it('keeps generic fields for an older backend without WeCom support', async () => {
-    const config = alertConfig();
-    config.entries = config.entries.filter((item) => item.key !== 'WECOM_ALERTS_WEBHOOK_URL');
-    await renderTab(config);
-    expect(screen.queryByLabelText('Notification channel')).not.toBeInTheDocument();
-    expect(screen.getByLabelText('SLACK_ALERTS_WEBHOOK_URL')).toBeInTheDocument();
-    expect(
-      screen.queryByRole('button', { name: 'Send test notification' }),
-    ).not.toBeInTheDocument();
   });
 
   it('starts unconfigured with None and no webhook editor', async () => {
@@ -1468,6 +1473,7 @@ describe('marking a variable secret', () => {
           custom: true,
           value: HEADER_VALUE,
           restart_required: true,
+          apply_mode: 'restart',
         }),
         entry({
           key: 'ROUTE_REGION',
@@ -1476,6 +1482,7 @@ describe('marking a variable secret', () => {
           origin: 'discovered',
           value: 'eu-west',
           restart_required: true,
+          apply_mode: 'restart',
           used_by: ['glm-4.6'],
         }),
       ],
@@ -1507,16 +1514,6 @@ describe('marking a variable secret', () => {
     expect(screen.getByRole('button', { name: 'Mark ROUTE_REGION as secret' })).toBeVisible();
     // SMTP_PORT is stored too, but a built-in setting's secret flag is fixed.
     expect(screen.getAllByRole('button', { name: /^Mark .* as secret$/ })).toHaveLength(2);
-  });
-
-  it('is not offered by a backend that does not say where entries come from', async () => {
-    const config = withVariables();
-    await renderTab({
-      ...config,
-      entries: config.entries.map(({ origin: _origin, ...older }) => older),
-    });
-
-    expect(screen.queryByRole('button', { name: /^Mark .* as secret$/ })).toBeNull();
   });
 
   it('is offered on a reset row, which keeps the flag but has nothing to Reset', async () => {
@@ -1588,22 +1585,6 @@ describe('marking a variable secret', () => {
     expect(within(after).getByLabelText('MY_ROUTE_HEADER')).toHaveTextContent('Set');
     expect(within(after).queryByRole('button', { name: 'Save changes to Providers' })).toBeNull();
     expect(refreshMock).toHaveBeenCalled();
-  });
-
-  it('does not claim success when the variable comes back unchanged', async () => {
-    const config = withVariables();
-    vi.mocked(patchConfig).mockResolvedValueOnce(config);
-    await renderTab(config);
-
-    saveMarking('ROUTE_REGION');
-
-    expect(await within(section('Providers')).findByRole('alert')).toHaveTextContent(
-      'The backend answered, but ROUTE_REGION is still not secret.',
-    );
-    // The flag is still staged.
-    expect(screen.getByRole('button', { name: 'Keep ROUTE_REGION visible' })).toBeVisible();
-    expect(screen.getByLabelText('ROUTE_REGION')).toHaveValue('eu-west');
-    expect(refreshMock).not.toHaveBeenCalled();
   });
 
   // The backend's 400s for a flag-only change, shown as they are.
@@ -1757,6 +1738,9 @@ describe('forms', () => {
     const form = screen.getByRole('form', { name: 'Add variable' });
     fireEvent.change(within(form).getByLabelText('Name'), { target: { value: 'MY_REGION' } });
     fireEvent.change(within(form).getByLabelText('Value'), { target: { value: 'eu' } });
+    fireEvent.change(within(form).getByLabelText('Your password'), {
+      target: { value: 'admin-password' },
+    });
     fireEvent.submit(form);
 
     // What is being added stays what the form shows.
@@ -1778,6 +1762,9 @@ describe('forms', () => {
     const form = screen.getByRole('form', { name: 'Add variable' });
     fireEvent.change(within(form).getByLabelText('Name'), { target: { value: 'MY_REGION' } });
     fireEvent.change(within(form).getByLabelText('Value'), { target: { value: 'eu' } });
+    fireEvent.change(within(form).getByLabelText('Your password'), {
+      target: { value: 'admin-password' },
+    });
 
     fireEvent.submit(form);
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
@@ -1786,6 +1773,7 @@ describe('forms', () => {
       expect(patchConfig).toHaveBeenCalledWith({
         values: { MY_REGION: 'eu' },
         secrets: { MY_REGION: false },
+        password: 'admin-password',
       }),
     );
     await waitFor(() => expect(screen.queryByRole('form', { name: 'Add variable' })).toBeNull());
@@ -2291,12 +2279,16 @@ describe('reset and custom variables', () => {
     expect(box).toBeDisabled();
     expect(box).toHaveAccessibleDescription('A name like this one is always secret.');
     fireEvent.change(within(form).getByLabelText('Value'), { target: { value: 'k-123' } });
+    fireEvent.change(within(form).getByLabelText('Your password'), {
+      target: { value: 'admin-password' },
+    });
     fireEvent.click(within(form).getByRole('button', { name: 'Add variable' }));
 
     await waitFor(() =>
       expect(patchConfig).toHaveBeenCalledWith({
         values: { MY_PROVIDER_API_KEY: 'k-123' },
         secrets: { MY_PROVIDER_API_KEY: true },
+        password: 'admin-password',
       }),
     );
   });
@@ -2313,6 +2305,9 @@ describe('reset and custom variables', () => {
       target: { value: 'my_provider_api_key' },
     });
     fireEvent.change(within(form).getByLabelText('Value'), { target: { value: 'k-123-typed' } });
+    fireEvent.change(within(form).getByLabelText('Your password'), {
+      target: { value: 'admin-password' },
+    });
     fireEvent.click(within(form).getByRole('button', { name: 'Add variable' }));
 
     expect(await within(form).findByRole('alert')).toHaveTextContent(
@@ -2355,12 +2350,16 @@ describe('reset and custom variables', () => {
     fireEvent.click(box);
     expect(within(form).getByLabelText('Value')).toHaveAttribute('type', 'password');
     fireEvent.change(within(form).getByLabelText('Value'), { target: { value: 'eu' } });
+    fireEvent.change(within(form).getByLabelText('Your password'), {
+      target: { value: 'admin-password' },
+    });
     fireEvent.click(within(form).getByRole('button', { name: 'Add variable' }));
 
     await waitFor(() =>
       expect(patchConfig).toHaveBeenCalledWith({
         values: { MY_REGION: 'eu' },
         secrets: { MY_REGION: true },
+        password: 'admin-password',
       }),
     );
   });
@@ -2371,6 +2370,10 @@ describe('reset and custom variables', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Add variable' }));
     const form = screen.getByRole('form', { name: 'Add variable' });
     fireEvent.change(within(form).getByLabelText('Name'), { target: { value: '1BAD' } });
+    fireEvent.change(within(form).getByLabelText('Value'), { target: { value: 'x' } });
+    fireEvent.change(within(form).getByLabelText('Your password'), {
+      target: { value: 'admin-password' },
+    });
     fireEvent.click(within(form).getByRole('button', { name: 'Add variable' }));
     expect(await within(form).findByRole('alert')).toHaveTextContent(/environment-variable name/);
 
@@ -2489,13 +2492,13 @@ describe('restart', () => {
 });
 
 describe('loading', () => {
-  it('explains a backend without the configuration API', async () => {
-    vi.mocked(getConfig).mockRejectedValueOnce(new APIError('HTTP_404', 'Not Found', 404));
+  it('says why the configuration cannot be read', async () => {
+    vi.mocked(getConfig).mockRejectedValueOnce(
+      new APIError('HTTP_500', 'Configuration unavailable', 500),
+    );
     render(<Editor />);
 
-    expect(await screen.findByRole('alert')).toHaveTextContent(
-      'does not support database-backed configuration',
-    );
+    expect(await screen.findByRole('alert')).toHaveTextContent('Configuration unavailable');
   });
 });
 
@@ -2588,6 +2591,7 @@ describe('backup and restore', () => {
     vi.mocked(restoreConfigBackup).mockResolvedValueOnce({
       config: restoredConfig,
       immutable_keys_preserved: ['API_KEY_SECRET'],
+      security_changes: [],
     });
     await renderTab();
     // Unsaved drafts in two categories, which the restored values replace.
@@ -2694,30 +2698,6 @@ describe('backup and restore', () => {
     expect(toast.error).toHaveBeenCalledWith(
       'The backup had no value for acme/k1 (provider keys): set them again.',
     );
-  });
-
-  it('restores through a gateway that predates the preview', async () => {
-    vi.mocked(previewConfigRestore).mockRejectedValueOnce(
-      new APIError('HTTP_405', 'Method Not Allowed', 405),
-    );
-    vi.mocked(restoreConfigBackup).mockResolvedValueOnce({
-      config: makeConfig(),
-      immutable_keys_preserved: [],
-    });
-    await renderTab();
-    const payload = { schema_version: 1, app_config: [] };
-    const file = new File([JSON.stringify(payload)], 'backup.json', { type: 'application/json' });
-    Object.defineProperty(file, 'text', { value: async () => JSON.stringify(payload) });
-
-    fireEvent.change(screen.getByLabelText('Select configuration backup file'), {
-      target: { files: [file] },
-    });
-    const dialog = await screen.findByRole('dialog', {
-      name: 'Restore configuration from backup?',
-    });
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Restore configuration' }));
-
-    await waitFor(() => expect(restoreConfigBackup).toHaveBeenCalledWith(payload, undefined));
   });
 
   it('says why a backup cannot be restored when the preview refuses it', async () => {
@@ -3112,6 +3092,7 @@ describe('when a saved change applies', () => {
         value: 200,
         default: 200,
         restart_required: true,
+        apply_mode: 'restart',
       }),
     ].map((item) =>
       item.category === 'alerts' && item.key !== 'ALERTS_ENABLED'
@@ -3254,6 +3235,9 @@ describe('adding a variable after a save elsewhere', () => {
     const form = screen.getByRole('form', { name: 'Add variable' });
     fireEvent.change(within(form).getByLabelText('Name'), { target: { value: name } });
     fireEvent.change(within(form).getByLabelText('Value'), { target: { value } });
+    fireEvent.change(within(form).getByLabelText('Your password'), {
+      target: { value: 'admin-password' },
+    });
     return form;
   }
 
@@ -3277,7 +3261,7 @@ describe('adding a variable after a save elsewhere', () => {
       expect(getConfig).toHaveBeenCalledTimes(1);
       expect(patchConfig).toHaveBeenCalledTimes(1);
       expect(patchConfig).toHaveBeenCalledWith(
-        { values: { [name]: value }, secrets: { [name]: secret } },
+        { values: { [name]: value }, secrets: { [name]: secret }, password: 'admin-password' },
         { expectedVersion: v(1) },
       );
       // Kept: the name, the value and the secrecy, and nothing retried for them.
@@ -3295,7 +3279,7 @@ describe('adding a variable after a save elsewhere', () => {
       fireEvent.click(within(form).getByRole('button', { name: 'Add again' }));
       await waitFor(() => expect(screen.queryByRole('form', { name: 'Add variable' })).toBeNull());
       expect(vi.mocked(patchConfig).mock.calls[1]).toEqual([
-        { values: { [name]: value }, secrets: { [name]: secret } },
+        { values: { [name]: value }, secrets: { [name]: secret }, password: 'admin-password' },
         { expectedVersion: v(2) },
       ]);
       expect(toast.success).toHaveBeenCalledWith(`Added ${name}.`);

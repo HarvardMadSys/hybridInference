@@ -52,8 +52,8 @@ describe('CNY accounting dashboard', () => {
       </SiteConfigProvider>,
     );
     expect(screen.getByRole('columnheader', { name: 'CNY / 1M tokens' })).toBeInTheDocument();
-    expect(screen.getByText('¥1')).toBeInTheDocument();
-    expect(screen.getByText('¥4')).toBeInTheDocument();
+    expect(screen.getByText('¥1.00')).toBeInTheDocument();
+    expect(screen.getByText('¥4.00')).toBeInTheDocument();
     expect(screen.getByText('¥0.02')).toBeInTheDocument();
     expect(screen.queryByText('$0.15')).not.toBeInTheDocument();
   });
@@ -97,7 +97,7 @@ describe('CNY accounting dashboard', () => {
     renderModels([usdOnly, native]);
     expect(screen.getByRole('columnheader', { name: 'Price / 1M tokens' })).toBeInTheDocument();
     expect(screen.getByText('$0.15')).toBeInTheDocument();
-    expect(screen.getByText('¥1')).toBeInTheDocument();
+    expect(screen.getByText('¥1.00')).toBeInTheDocument();
   });
 
   it('renders actual native usage and remaining quota without converting USD values', () => {

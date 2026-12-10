@@ -18,10 +18,12 @@ from serving.config.settings import get_signup_notify_emails, settings
 from serving.exceptions import AccountSuspendedError
 from serving.schemas_auth import (
     LoginResponse,
+    PhoneBindRequest,
     PhoneCodeRequest,
     PhoneCodeResponse,
     PhoneSignupRequest,
     PhoneSignupResponse,
+    PhoneUnbindRequest,
     PhoneVerifyRequest,
     UserInfo,
 )
@@ -33,8 +35,17 @@ from serving.servers.deps import (
     user_audit_actor,
 )
 from serving.setup_state import refresh_setup_state
-from serving.storage.phone_auth import OWNER_PURPOSES, UNRESOLVED_IP
-from serving.utils.email import is_email_enabled, send_new_registration_admin_email
+from serving.storage.phone_auth import (
+    OWNER_PURPOSES,
+    PHONE_LAST_SIGN_IN,
+    PHONE_NOT_FOUND,
+    UNRESOLVED_IP,
+)
+from serving.utils.email import (
+    is_email_enabled,
+    send_new_registration_admin_email,
+    send_phone_bound_email,
+)
 from serving.utils.jwt import (
     create_access_token,
     create_refresh_token,
@@ -420,7 +431,12 @@ async def phone_login(
         await record("failure", "account_inactive")
         raise HTTPException(403, "Account is not active. Please contact support.")
     await complete_sign_in(
-        op_store, response, browser, user_id=user["id"], auth_session_id=auth_session_id
+        op_store,
+        response,
+        browser,
+        user_id=user["id"],
+        auth_session_id=auth_session_id,
+        request=request,
     )
     return LoginResponse(
         access_token=token,
@@ -447,21 +463,119 @@ async def phone_login(
 @router.post("/bind")
 async def bind_phone(
     request: Request,
-    body: PhoneVerifyRequest,
+    body: PhoneBindRequest,
+    background_tasks: BackgroundTasks,
     current_user=Depends(get_current_user),
     op_store=Depends(get_operational_store),
     db_logger=Depends(get_db_logger),
 ) -> dict[str, str]:
-    """Bind a phone explicitly to the authenticated account without merging users."""
+    """Bind a phone explicitly to the authenticated account without merging users.
+
+    A bound number signs the account in with a code alone, so the owner
+    confirms first (``confirm_account_owner``, purpose ``bind_phone``): a
+    session lifted from a browser must not turn into a lasting way in. The
+    owner is asked before the code is spent, so a wrong password leaves the
+    code good for another try, and the account's verified email is told.
+    """
+    # Imported here: ``reauth`` spends owner codes through this module.
+    from serving.servers.routers.reauth import confirm_account_owner
+
     _require_enabled(op_store)
-    await verify_phone_code(request, body, "bind", op_store, current_user["user_id"])
-    if not await op_store.bind_user_phone(current_user["user_id"], body.phone):
+    user_id = current_user["user_id"]
+    user_row = await op_store.get_user_by_id(user_id)
+    if not user_row or user_row.get("status") != "active":
+        raise HTTPException(403, "Account is not active. Please contact support.")
+    if user_row.get("phone") and user_row.get("phone_verified"):
+        raise HTTPException(409, "This account already has a verified phone number.")
+    await confirm_account_owner(
+        request,
+        op_store,
+        user_row,
+        password=body.password,
+        phone_code=None,
+        purpose="bind_phone",
+        sid=current_user.get("sid"),
+    )
+    await verify_phone_code(request, body, "bind", op_store, user_id)
+    if not await op_store.bind_user_phone(user_id, body.phone):
         raise HTTPException(409, "Phone number cannot be bound to this account.")
     await log_admin_action(
         db_logger,
         action="bind_phone",
         details={"phone": body.phone},
         actor=user_audit_actor(request, current_user),
-        target=AuditTarget.user(current_user["user_id"]),
+        target=AuditTarget.user(user_id),
     )
+    if user_row.get("email") and user_row.get("email_verified") and is_email_enabled():
+        background_tasks.add_task(send_phone_bound_email, user_row["email"], body.phone)
     return {"message": "Phone number bound successfully."}
+
+
+#: Why the owner may not remove the number that is the account's only way in:
+#: no single sign-on, and no email or login name to sign in with its password.
+ONLY_WAY_IN = (
+    "This phone number is the only way to sign in to this account. Add an email "
+    "address and a password, or connect single sign-on, before removing it."
+)
+
+
+@router.post("/unbind")
+async def unbind_phone(
+    request: Request,
+    body: PhoneUnbindRequest,
+    current_user=Depends(get_current_user),
+    op_store=Depends(get_operational_store),
+    db_logger=Depends(get_db_logger),
+) -> dict[str, str]:
+    """Remove the signed-in account's phone, confirmed by its owner.
+
+    The owner confirms with the account's password; a member of an
+    organization, whose phone signs nothing in, confirms at its identity
+    provider. A code sent to the number is not accepted: the number being
+    removed proves nothing about the owner, and one someone else bound must
+    be removable without them. An account whose only proof is its phone sets
+    a password first, and the number that is the account's only way in stays.
+    Every other session of the account is signed out, so one that signed in
+    with the number goes with it. Works with SMS off, when the number signs
+    nothing in either.
+    """
+    # Imported here: ``reauth`` spends owner codes through this module.
+    from serving.servers.routers.reauth import confirm_account_owner
+
+    if not op_store:
+        raise HTTPException(503, "Database not available")
+    user_id = current_user["user_id"]
+    user_row = await op_store.get_user_by_id(user_id)
+    if not user_row or user_row.get("status") != "active":
+        raise HTTPException(403, "Account is not active. Please contact support.")
+    phone = user_row.get("phone")
+    if not phone:
+        raise HTTPException(404, "This account has no phone number.")
+    if not user_row.get("password_hash") and not await organizations.signs_in_through_sso_only(
+        op_store, user_row
+    ):
+        raise HTTPException(400, "Set a password before removing your phone number.")
+    await confirm_account_owner(
+        request,
+        op_store,
+        # Never the number's own code: the password, or the identity provider.
+        {**user_row, "phone": None, "phone_verified": False},
+        password=body.password,
+        phone_code=None,
+        purpose="unbind_phone",
+        sid=current_user.get("sid"),
+    )
+    outcome = await op_store.unbind_user_phone(user_id, phone, keep_last_sign_in=True)
+    if outcome == PHONE_NOT_FOUND:
+        raise HTTPException(404, "This account has no phone number.")
+    if outcome == PHONE_LAST_SIGN_IN:
+        raise HTTPException(409, ONLY_WAY_IN)
+    revoked = await op_store.revoke_user_sessions(user_id, except_sid=current_user.get("sid"))
+    await log_admin_action(
+        db_logger,
+        action="unbind_phone",
+        details={"phone": phone, "sessions_revoked": revoked},
+        actor=user_audit_actor(request, current_user),
+        target=AuditTarget.user(user_id),
+    )
+    return {"message": "Phone number removed."}

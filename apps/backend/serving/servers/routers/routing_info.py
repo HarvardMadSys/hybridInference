@@ -182,12 +182,26 @@ def merge_adapter_routing(
             {"routewise": routewise},
         )
 
+    # When a hedge backup (or late endpoint switch) overrides endpoint_id
+    # without embedding its own pricing snapshot, discard any prior endpoint's
+    # pricing so PricingLookup resolves the winning endpoint's actual pricing.
+    incoming_endpoint_id = known.get("endpoint_id")
+    endpoint_switched = (
+        incoming_endpoint_id is not None
+        and base.endpoint_id is not None
+        and incoming_endpoint_id != base.endpoint_id
+    )
+    if endpoint_switched and "pricing" not in adapter_routing:
+        extra.pop("pricing", None)
+
     import dataclasses as _dc
 
     replacements: dict[str, Any] = {}
     for fname in field_names:
         if fname in known:
             replacements[fname] = known[fname]
+    if endpoint_switched and "pricing" not in adapter_routing and base.pricing is not None:
+        replacements["pricing"] = None
     if strategy_metadata != base.strategy_metadata:
         replacements["strategy_metadata"] = strategy_metadata
     if extra != base.extra:

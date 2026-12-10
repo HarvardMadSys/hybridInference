@@ -84,7 +84,7 @@ reference path; the other inference surfaces reuse its parts.
 
 ### 1. Middleware
 
-`create_app()` in `apps/backend/serving/servers/app.py` registers ten
+`create_app()` in `apps/backend/serving/servers/app.py` registers eleven
 middlewares. From the outside in:
 
 1. `NoSniffMiddleware`: adds `X-Content-Type-Options: nosniff`.
@@ -109,7 +109,19 @@ middlewares. From the outside in:
     256 KiB (`/auth/`, `/user/`, `/internal/`, `/v1/identity/`, `/v1/auth/`,
     `/v1/batch_webhook`) or 1 MiB (`/admin/`), because FastAPI decodes a body
     before authentication runs. The few routes that need a large body read it
-    only after authentication.
+    only after authentication. The docs assistant (`/v1/rag/`) gets 1 MiB, its
+    largest conversation being far smaller.
+11. `RequestBodyUnicodeMiddleware`: `400` for a body that holds a lone
+    surrogate (U+D800 to U+DFFF without the other half of its pair, such as a
+    `\ud800` escape), before the route has all of it. UTF-8 cannot encode one,
+    so the route would fail wherever it next stored, hashed or repeated that
+    text. An escaped pair, as JSON writes an emoji, is one character and
+    passes. The `400` has the shape of any HTTP error on its path, even on a
+    route that shapes its other errors itself, and it also replaces the `422`
+    (`string_unicode`) that a field with a length or pattern limit answered
+    before: a client that acts on a `422` should take this `400` as a refused
+    body too. The batch routes and the alert-history ingest check their own
+    bodies and answer in their own contracts.
 
 Never add a middleware that buffers response bodies: it breaks Server-Sent
 Events streaming.
@@ -137,15 +149,62 @@ It also enforces the key's budgets and the project's and account's quotas,
 answering `429` from one shared builder (`apps/backend/serving/quota.py`).
 `enforce_user_concurrency` then holds a per-user in-flight slot for the whole
 request. It reads the body first (a concurrency-exempt model draws on its own
-budget), and a caller may have at most four bodies being read at once.
+budget), and a caller may have at most four bodies being read at once. A body
+that holds more JSON values than any request needs is refused with `413` before
+it is decoded, as one over the size limit is (`body_values_problem` in
+`apps/backend/serving/protocols/request_limits.py`). The refusal says that the
+quotes, commas, colons and brackets of text count too, and to send structured
+text as a file or attachment where the API takes one. The body is decoded once:
+the handler gets the value the gate decoded, or the error it kept, and then
+leaves the request no copy of the body
+(`apps/backend/serving/servers/request_body.py`).
+
+What the request keeps of the body while it is served, for minutes if it
+streams or its upstream is slow to start, depends on the route. The chat routes
+keep the validated request, which holds a message's content parts and the tools
+as they were sent, unknown keys included, and what their log row stores, built
+before they dispatch (`served_chat_body` in
+`apps/backend/serving/storage/bounded_log.py`). `/v1/responses` keeps besides
+what its answer echoes, and the conversation only when it stores the turn; it
+refuses with `400` a `metadata` or `truncation` that the Responses API does not
+allow. Its chat request joins the instructions and every system or developer
+item into one system message, and where that makes a new string, the echoed
+instructions and the stored conversation keep their places in it rather than
+copies of their own (`turn_messages` in
+`apps/backend/serving/protocols/responses_translator.py`).
+
+`/v1/messages` keeps the body it was sent, unknown fields included, since a
+native route forwards them, and a copy of its objects and arrays for the log
+row, which shares its text and numbers. A route that translates the request for
+an OpenAI-style upstream also holds the translated chat request, which joins a
+system prompt, or a message, sent as several text blocks into a new string: a
+second copy of that text while the request is served.
+
+The validated chat request also holds options that a route may drop: `thinking`
+and `reasoning_effort` reach only a route that declares them, and `tool_choice`
+only one that takes tools. So they are bounded in size, as are `response_format`
+and each stop sequence, and a request past a bound is refused with `400` before
+it is served: `reasoning_effort` holds at most 32 characters, a stop sequence at
+most 1,024, `thinking` and `tool_choice` at most 64 Ki characters of JSON each,
+and `response_format` at most 1 Mi
+(`apps/backend/serving/protocols/request_limits.py`). A Responses request's
+`reasoning.effort`, `tool_choice` and `text.format` become these options, and
+are bounded alike.
 
 The quota check reads the counter tables (`user_daily_cost`,
 `api_key_daily_cost`). The spend ledger (`apps/backend/serving/spend_ledger.py`)
 adds what they do not show yet:
 
 - **Requests in flight.** Admission reserves each request's estimated cost and
-  releases it when the request ends. A request is refused only when not even
-  `ESTIMATED_REQUEST_COST_USD` fits; an admitted one reserves up to
+  releases it when the request ends. The estimate is the prompt and the output
+  the request allows, at its model's prices. The output is the one limit the
+  request's API forwards: `max_tokens` for Chat Completions and Messages,
+  `max_output_tokens` for Responses. A limit field the API ignores does not
+  lower the estimate, and without the forwarded one the model's output limit
+  counts. An auto model's is at the dearest model its tier may serve the
+  caller, because the tier chooses only after admission, and a batch request
+  is estimated the same way as any other. A request is refused only when not
+  even `ESTIMATED_REQUEST_COST_USD` fits; an admitted one reserves up to
   `MAX_RESERVED_REQUEST_COST_USD`, so concurrent requests cannot all spend the
   same remaining budget.
 - **Costs not yet written.** One writer per store adds finished costs to the
@@ -164,7 +223,99 @@ it on, keeps reservations in PostgreSQL for all processes; see
 
 A response cut off by the client or the request timeout is billed for what the
 upstream already did: its reported usage, or an estimate marked
-`metadata.usage_estimated`. A request the upstream fails is not billed.
+`metadata.usage_estimated`. The Gemini adapter reads the usage metadata a frame
+carries before it relays the frame, so a Gemini stream cut off after such a
+frame is billed the counts it last carried, thinking included. In case a
+frame's count trails its answer, the completion billed is at least an estimate
+of the output relayed. A Gemini stream whose frames carry no usage is estimated
+like any other, which leaves its thinking out. A request the upstream fails is
+not billed.
+
+The estimate counts the output the stream relayed, and generated text a stream
+processor kept from the client: the `<think>` blocks the `think_block` processor
+strips, which a route gets when its `processor` names it or, by default, when
+the model name it sends upstream contains `minimax`. The upstream bills that
+text as output, so it counts on a cut-off stream and on a finished stream whose
+upstream reported no usage.
+
+Reasoning a stream does not show at all is not in the estimate: Anthropic
+thinking, whether omitted, summarized or redacted, and the reasoning of an
+OpenAI-compatible route that has the upstream reason and streams no reasoning
+text before its answer. A route has the upstream reason when the body it sends,
+its `extra_body` included, carries a `reasoning_effort` other than `none`, a
+`reasoning` object that does not turn reasoning off with `"enabled": false` or
+`"effort": "none"` (`"exclude": true` only hides it), or a `thinking` object
+whose `type` is not `disabled`; a control that turns reasoning on outweighs one
+that turns it off. When the body carries none of these, the route's
+[`hides_reasoning`](adding-models.md#route-configuration) decides. The upstream
+bills that reasoning as output but reports it only in the usage that ends the
+stream.
+
+A stream cut off after such reasoning and part of what it generated (its
+answer, a tool call, even one that is only a name, or a summary of its
+thinking), before that usage, is therefore billed at least a floor: as much
+output as the upstream can have generated by then. The floor is the output cap
+the request was sent with, or, when less, `HIDDEN_REASONING_TOKENS_PER_SECOND`
+tokens for each second the attempt had been running, rounded up. The cap is the
+`max_tokens` the adapter sent (on an OpenAI-compatible route, the larger of it
+and `max_completion_tokens`), or the route's `max_output_length` when it sent
+neither. The native `/v1/messages` passthrough forwards the client's
+`max_tokens` unchanged; the other routes clamp it to `max_output_length`. A
+field the client sent that the gateway does not forward, such as its
+`max_completion_tokens`, plays no part. The output billed is the larger of the
+floor and the estimate. When the floor is what it was billed at,
+`metadata.usage_output_floor` records the floor, and
+`metadata.usage_output_floor_bound` the bound that set it: `output_cap` or
+`decode_time`.
+
+An attempt's time runs from when the outbound limiter gave it a slot, right
+before its request left the gateway, so time spent waiting for one is not
+counted. It is the time of the attempt whose answer the client read: a fallback
+after a failed attempt starts afresh, and a stream from a RouteWise hedged race
+is billed for the leg it relayed, with that leg's reported usage, withheld text
+and floor, never the other leg's. An attempt with no recorded send time is
+floored at its cap.
+
+`HIDDEN_REASONING_TOKENS_PER_SECOND` is set in **Admin → Settings → Routing**,
+under **Advanced settings**, as **Fastest hidden reasoning**. It is read as each
+cut-off stream is billed, so a change applies within about ten seconds, and one
+value applies to every route. The default, 2,000 tokens a second, errs high:
+public measurements put the hosted models that hide their reasoning under about
+1,000 output tokens a second for one stream, most of them at a few hundred.
+Keep it at or above the real speed of the fastest such route. Some providers
+serve models on hardware built for speed at a few thousand tokens a second, and
+below a route's speed a stream cut off there is billed less than the upstream
+charges.
+
+The floor is the price of not reading the rest of the stream: when the client
+leaves, the gateway stops the upstream rather than let it run on to learn the
+real count. A client that stops such a stream three seconds after it was sent
+is billed at least 6,000 output tokens at the default, or the cap if that is
+less, and one that stops after the upstream could have reached its cap is
+billed the cap. A client that wants to stop cheaply stops early or sends a
+smaller `max_tokens`.
+
+A stream cut off before it relayed anything generated, or whose reasoning the
+gateway saw as text, keeps the estimate. So does reasoning the gateway cannot
+see happening: an OpenAI-compatible route that reasons with no reasoning
+control in its body and is not marked `hides_reasoning`, or one that streams a
+summary of its reasoning as text. The floor also assumes the upstream counts
+its reasoning within the cap it was sent, as Anthropic does; one whose limit
+leaves reasoning out can reason past it unbilled. A thinking block counts as
+hidden whatever it holds, so an Anthropic-format provider that streams its
+thinking in full is floored too.
+
+The floor applies only to a stream cut off before its usage. A stream that
+runs to its end is billed the usage it ends with or, when the upstream reports
+none, the adapter's estimate of the text it read, which leaves hidden reasoning
+out. A route to a provider that hides its reasoning therefore needs stream
+usage on, with `include_usage_in_stream: true`. The `deepseek`, `zai`, `kimi`,
+`minimax`, `vllm` and `sglang` kinds ask for it by default and OpenRouter always
+does; generic OpenAI-compatible routes do not, and without it their finished
+streams are billed for their visible text alone. A route marked
+`hides_reasoning` that does not ask for usage is refused: by the model catalog,
+and by Admin's route editor for a route it adds or moves, which keeps the flag
+but not `include_usage_in_stream`.
 
 Read-only endpoints such as `/v1/models` use `optional_verify_api_key`: a
 missing or invalid key is anonymous, and the key only decides what is listed.

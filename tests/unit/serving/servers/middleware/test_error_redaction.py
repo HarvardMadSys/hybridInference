@@ -24,12 +24,13 @@ from __future__ import annotations
 import ast
 import logging
 import pathlib
+from typing import Any
 
 import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.exceptions import RequestValidationError
 from fastapi.testclient import TestClient
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from serving import quota
@@ -78,6 +79,24 @@ class Body(BaseModel):
 
     model: str
     max_tokens: int
+
+
+class NamedBody(BaseModel):
+    """A length-checked string: pydantic refuses a lone surrogate in it (``string_unicode``)."""
+
+    name: str = Field(max_length=50)
+
+
+class ListBody(BaseModel):
+    """An unbounded list, as ``UpdateUserRequest.disabled_models`` is, and a map of the caller's keys."""
+
+    names: list[str] = []
+    counts: dict[str, int] = {}
+
+
+#: A JSON body whose string holds a ``\ud800`` escape, which decodes to a lone
+#: surrogate: half of a UTF-16 pair, which UTF-8 cannot encode.
+LONE_SURROGATE_BODY = b'{"name": "Al\\ud800ice"}'
 
 
 def _wire_like_create_app(app: FastAPI) -> None:
@@ -148,6 +167,24 @@ def client() -> TestClient:
     def validate(body: Body) -> dict:
         return {"ok": True}
 
+    def validate_name(body: NamedBody) -> dict:
+        return {"ok": True}
+
+    def hand_raised_validation() -> None:
+        # A validation error raised by hand, with a field path that holds a
+        # key the caller chose as it was sent. Pydantic replaces a lone
+        # surrogate in its own paths; nothing makes a hand-raised one do so.
+        raise RequestValidationError(
+            [
+                {
+                    "type": "extra_forbidden",
+                    "loc": ("body", "k\ud800"),
+                    "msg": "Extra inputs are not permitted",
+                    "input": "v\ud800",
+                }
+            ]
+        )
+
     def domain_user_not_found() -> None:
         raise UserNotFoundError("usr_01H8INTERNALID")
 
@@ -168,6 +205,8 @@ def client() -> TestClient:
     add("/quota", quota_dict_detail)
     add("/status/{code}", status_probe)
     add("/validate", validate, methods=["POST"])
+    add("/validate-name", validate_name, methods=["POST"])
+    add("/hand-raised-validation", hand_raised_validation, methods=["POST"])
     add("/domain/user-not-found", domain_user_not_found)
     add("/domain/user-exists", domain_user_exists)
     add("/domain/quota", domain_quota)
@@ -481,6 +520,50 @@ class TestEnvelope5RequestValidation:
         assert body["error"]["type"] == "validation_error"
         assert "body.max_tokens" in body["error"]["message"]
 
+    @pytest.mark.parametrize("prefix", ["/v1/messages/probe", "/probe"])
+    def test_a_lone_surrogate_in_a_field_is_a_422(self, client: TestClient, prefix: str) -> None:
+        """A ``\\ud800`` escape in a string is refused on its field, as a 422.
+
+        Pydantic refuses the lone surrogate it decodes to (``string_unicode``).
+        FastAPI's own 422 echoes that in ``input``, which UTF-8 cannot encode,
+        so its client gets a 500 instead; this handler publishes no input.
+        """
+        resp = client.post(
+            f"{prefix}/validate-name",
+            content=LONE_SURROGATE_BODY,
+            headers={"content-type": "application/json"},
+        )
+
+        assert resp.status_code == 422
+        body = resp.json()
+        assert body["error"]["message"] == "Invalid request: body.name"
+        # Each surface keeps its own envelope.
+        if prefix.startswith("/v1/messages"):
+            assert body["type"] == "error"
+        else:
+            assert body["error"]["code"] == 422
+
+    @pytest.mark.parametrize("prefix", ["/v1/messages/probe", "/probe"])
+    def test_a_field_path_utf8_cannot_encode_is_still_a_422(
+        self, client: TestClient, prefix: str
+    ) -> None:
+        """A lone surrogate in a published field path is escaped, not a 500.
+
+        The field paths are the one thing a 422 repeats from a request, and a
+        path can hold a key the caller chose. Sent as it came, the body could
+        not be encoded.
+        """
+        resp = client.post(f"{prefix}/hand-raised-validation")
+
+        assert resp.status_code == 422
+        body = resp.json()
+        assert body["error"]["message"] == "Invalid request: body.k\\ud800"
+        # Each surface keeps its own envelope.
+        if prefix.startswith("/v1/messages"):
+            assert body["type"] == "error"
+        else:
+            assert body["error"]["code"] == 422
+
     def test_the_field_list_is_bounded(self, client: TestClient) -> None:
         """A caller controls the error count; it must not control the body size."""
         paths = anthropic_messages._validation_field_paths(
@@ -488,6 +571,78 @@ class TestEnvelope5RequestValidation:
         )
         assert len(paths) == anthropic_messages._MAX_REPORTED_VALIDATION_FIELDS
         assert not any("sk-secret" in p for p in paths)
+
+    def test_the_log_line_renders_a_bounded_number_of_errors(
+        self, client: TestClient, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A body fails once per element it holds, and the line keeps 2,000 characters.
+
+        Every error was rendered, and the text cut to that length afterwards.
+        """
+        rendered = 0
+
+        class _Loc(tuple):
+            def __repr__(self) -> str:
+                nonlocal rendered
+                rendered += 1
+                return super().__repr__()
+
+        errors = [
+            {"type": "missing", "loc": _Loc(("body", "items", i)), "msg": "Field required"}
+            for i in range(5_000)
+        ]
+
+        def fail() -> None:
+            raise RequestValidationError(errors)
+
+        client.app.add_api_route("/probe/many-errors", fail, methods=["POST"])  # type: ignore[attr-defined]
+        with caplog.at_level(logging.WARNING, logger="serving.servers.routers.anthropic_messages"):
+            response = client.post("/probe/many-errors")
+
+        assert response.status_code == 422
+        assert rendered == anthropic_messages._MAX_LOGGED_VALIDATION_ERRORS
+        records = [r for r in caplog.records if r.msg == "request_validation_error"]
+        assert "'items', 0)" in records[0].detail
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            # One error per element: a few dozen fill the log line.
+            {"names": [1] * 100_000},
+            # One error, whose path holds the caller's key, as long as the body.
+            {"counts": {"k" * 1_000_000: "not-an-int"}},
+        ],
+        ids=["many-errors", "long-key"],
+    )
+    def test_a_body_model_route_answers_a_bounded_422(
+        self, client: TestClient, caplog: pytest.LogCaptureFixture, body: dict[str, Any]
+    ) -> None:
+        """However the body fails, the 422 names a few short paths."""
+
+        def validate(payload: ListBody) -> None:  # pragma: no cover - refused
+            return None
+
+        client.app.add_api_route("/probe/list-body", validate, methods=["POST"])  # type: ignore[attr-defined]
+        with caplog.at_level(logging.WARNING, logger="serving.servers.routers.anthropic_messages"):
+            response = client.post("/probe/list-body", json=body)
+
+        assert response.status_code == 422
+        assert len(response.text) < 4_000
+        assert "body." in response.json()["error"]["message"]
+        records = [r for r in caplog.records if r.msg == "request_validation_error"]
+        assert "'body'" in records[0].detail
+
+    def test_one_error_renders_a_bounded_line(self) -> None:
+        """A ``loc`` segment can be a caller's key of any length, and a ``loc`` as deep as the body."""
+        key = "k" * 1_000_000
+        error = {"type": "int_parsing", "loc": ("body", "counts", key), "msg": "m" * 100_000}
+        deep = {"type": "missing", "loc": ("body", *range(10_000)), "msg": "Field required"}
+
+        assert len(str(anthropic_messages._logged_validation_error(error))) < 1_000
+        assert len(str(anthropic_messages._logged_validation_error(deep))) < 1_000
+        (path,) = anthropic_messages._validation_field_paths([error])
+        assert path.startswith("body.counts.kkk")
+        assert len(path) < 300
 
     @pytest.mark.parametrize(
         "path",

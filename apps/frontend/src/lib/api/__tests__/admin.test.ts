@@ -9,6 +9,7 @@ import {
   updateProviderRouteCapabilities,
   deleteProviderRoute,
   deleteProviderRouteCandidate,
+  removeProviderRoute,
   getGeoAnalytics,
   getRoutewiseDecisions,
   listProviderKeyProviders,
@@ -39,8 +40,18 @@ import {
   updateBatchModelLimit,
   listAdminOrganizations,
   listUsers,
+  deleteExperiment,
+  getExperiment,
+  getExperimentPair,
+  getExperimentSummary,
+  listExperimentPairs,
+  listExperiments,
+  saveExperiment,
+  stopExperiment,
+  surfacesServedBy,
+  updateExperimentSettings,
 } from '../admin';
-import type { RuntimeModelCapabilities } from '../admin';
+import type { RuntimeModelCapabilities, SaveExperimentPayload } from '../admin';
 import { setAccessToken } from '../client';
 
 const ROUTE_CAPABILITIES: RuntimeModelCapabilities = {
@@ -689,6 +700,170 @@ describe('offload route client', () => {
   });
 });
 
+describe('experiment surfaces', () => {
+  it('serves every API to a route target, and every API but Messages to a router target', () => {
+    expect(surfacesServedBy('route')).toEqual(['chat', 'completions', 'messages', 'responses']);
+    expect(surfacesServedBy('router')).toEqual(['chat', 'completions', 'responses']);
+  });
+});
+
+describe('experiments client', () => {
+  const ok = (body: unknown) =>
+    new Response(JSON.stringify(body), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  const payload: SaveExperimentPayload = {
+    expected_version: 3,
+    name: 'Candidate engine',
+    notes: '',
+    source_model: 'org/chat-a',
+    variant: {
+      kind: 'engine',
+      target: { mode: 'route', model: 'org/chat-a', route_id: 'org/chat-a:candidate' },
+    },
+    rate: 0.1,
+    sample_by: 'conversation',
+    salt: null,
+    filters: {
+      include_roles: [],
+      exclude_roles: ['admin'],
+      exclude_users: [],
+      exclude_projects: [],
+      exclude_organizations: [],
+      research_consent_only: false,
+      stream: 'any',
+      source: 'interactive',
+      max_prompt_chars: null,
+      surfaces: ['chat', 'responses'],
+    },
+    caps: { max_in_flight: 4, daily_budget_usd: 10, daily_requests: null, timeout_s: 300 },
+    priority: 'lowest',
+    store_text: false,
+    state: 'running',
+    expires_at: null,
+    allow_shared_capacity: false,
+  };
+
+  it('lists the experiments from their own admin path', async () => {
+    fetchMock.mockResolvedValueOnce(
+      ok({ settings: {}, snapshot_fresh: true, experiments: [], unreadable: [], limits: {} }),
+    );
+
+    const out = await listExperiments();
+
+    expect(out.snapshot_fresh).toBe(true);
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(String(url)).toMatch(/\/admin\/experiments$/);
+    expect((init.headers as Headers).get('Authorization')).toMatch(/^Bearer /);
+  });
+
+  it('reads one experiment by its escaped id', async () => {
+    fetchMock.mockResolvedValueOnce(ok({ experiment_id: 'cand/1' }));
+
+    await getExperiment('cand/1');
+
+    expect(String(fetchMock.mock.calls[0][0])).toMatch(/\/admin\/experiments\/cand%2F1$/);
+  });
+
+  it('sends a save without a password until the gateway asks for one', async () => {
+    fetchMock.mockImplementation(async () => ok({ experiment_id: 'cand-1' }));
+
+    await saveExperiment('cand/1', payload);
+    await saveExperiment('cand/1', payload, 'hunter2');
+    // An empty password: a code or a fresh single sign-on confirms instead.
+    await saveExperiment('cand/1', payload, '');
+
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(String(url)).toContain('/admin/experiments/cand%2F1');
+    expect(init.method).toBe('PUT');
+    expect(JSON.parse(init.body as string)).toEqual(payload);
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body as string)).toEqual({
+      ...payload,
+      password: 'hunter2',
+    });
+    expect(JSON.parse(fetchMock.mock.calls[2][1].body as string)).toEqual({
+      ...payload,
+      password: '',
+    });
+  });
+
+  it('patches only the settings it changes', async () => {
+    fetchMock.mockImplementation(async () =>
+      ok({ enabled: false, max_in_flight: 8, retention_days: 30 }),
+    );
+
+    await updateExperimentSettings({ enabled: false });
+    await updateExperimentSettings({ enabled: true, max_in_flight: 16 }, 'pw');
+
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(String(url)).toMatch(/\/admin\/experiments\/settings$/);
+    expect(init.method).toBe('PATCH');
+    expect(JSON.parse(init.body as string)).toEqual({ enabled: false });
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body as string)).toEqual({
+      enabled: true,
+      max_in_flight: 16,
+      password: 'pw',
+    });
+  });
+
+  it('stops with a POST and deletes with a DELETE', async () => {
+    fetchMock.mockImplementation(async () => ok({ experiment_id: 'cand-1' }));
+
+    await stopExperiment('cand-1');
+    await deleteExperiment('cand-1');
+
+    expect(String(fetchMock.mock.calls[0][0])).toMatch(/\/experiments\/cand-1\/stop$/);
+    expect(fetchMock.mock.calls[0][1].method).toBe('POST');
+    expect(String(fetchMock.mock.calls[1][0])).toMatch(/\/experiments\/cand-1$/);
+    expect(fetchMock.mock.calls[1][1].method).toBe('DELETE');
+  });
+
+  it('asks for a summary window and version, and skips the cache only on refresh', async () => {
+    fetchMock.mockImplementation(async () => ok({ experiment_id: 'cand-1' }));
+
+    await getExperimentSummary('cand-1');
+    await getExperimentSummary('cand-1', { hours: 168, version: 4, refresh: true });
+
+    const query = (call: number) =>
+      new URL(String(fetchMock.mock.calls[call][0]), 'http://console.test').searchParams;
+    expect(String(fetchMock.mock.calls[0][0])).toContain('/experiments/cand-1/summary?');
+    expect(query(0).get('hours')).toBe('24');
+    expect(query(0).has('version')).toBe(false);
+    expect(query(0).has('refresh')).toBe(false);
+    expect(query(1).get('hours')).toBe('168');
+    expect(query(1).get('version')).toBe('4');
+    expect(query(1).get('refresh')).toBe('true');
+  });
+
+  it("pages samples by outcome, version and cursor, and reads one by its shadow's id", async () => {
+    fetchMock.mockImplementation(async () => ok({ experiment_id: 'cand-1', samples: [] }));
+
+    await listExperimentPairs('cand-1');
+    await listExperimentPairs('cand-1', {
+      outcome: 'shadow_failed',
+      limit: 50,
+      cursor: 'abc_-',
+      hours: 6,
+      version: 2,
+    });
+    await getExperimentPair('cand-1', 'shd 1&2');
+
+    const url = (call: number) => new URL(String(fetchMock.mock.calls[call][0]), 'http://c.test');
+    expect(url(0).pathname).toMatch(/\/experiments\/cand-1\/pairs$/);
+    expect(Object.fromEntries(url(0).searchParams)).toEqual({ outcome: 'all' });
+    expect(Object.fromEntries(url(1).searchParams)).toEqual({
+      outcome: 'shadow_failed',
+      limit: '50',
+      cursor: 'abc_-',
+      hours: '6',
+      version: '2',
+    });
+    expect(url(2).pathname).toMatch(/\/experiments\/cand-1\/pair$/);
+    expect(url(2).searchParams.get('shadow_request_id')).toBe('shd 1&2');
+  });
+});
+
 describe('provider route client', () => {
   it('listProviderRoutes hits the provider routes endpoint', async () => {
     fetchMock.mockResolvedValueOnce(
@@ -1288,6 +1463,37 @@ describe('provider route client', () => {
       '/admin/routing/provider-route-candidates/minimax-fast/minimax-fast%3Aopenrouter%5Bparasail%5D-api',
     );
     expect(init.method).toBe('DELETE');
+    // Nothing to confirm: no body at all, so the gateway asks if it must.
+    expect(init.body).toBeUndefined();
+  });
+
+  it('sends the confirmation of removing a catalog model in the delete body', async () => {
+    const gone = () =>
+      new Response(
+        JSON.stringify({
+          model_id: 'minimax-fast',
+          strategy: 'routewise',
+          provider_options: [],
+          routes: [],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    fetchMock.mockResolvedValueOnce(gone()).mockResolvedValueOnce(gone());
+
+    await deleteProviderRouteCandidate('minimax-fast', 'minimax-fast:minimax-api', 'pw');
+    await removeProviderRoute('minimax-fast', 'minimax-fast:featherless-api', '');
+
+    const [candidateUrl, candidateInit] = fetchMock.mock.calls[0];
+    expect(String(candidateUrl)).toContain(
+      '/admin/routing/provider-route-candidates/minimax-fast/minimax-fast%3Aminimax-api',
+    );
+    expect(candidateInit.method).toBe('DELETE');
+    expect(JSON.parse(String(candidateInit.body))).toEqual({ password: 'pw' });
+    const [removalUrl, removalInit] = fetchMock.mock.calls[1];
+    expect(String(removalUrl)).toContain('/admin/routing/provider-route-removals/minimax-fast/');
+    expect(removalInit.method).toBe('POST');
+    // An empty password: a code or a fresh single sign-on confirms instead.
+    expect(JSON.parse(String(removalInit.body))).toEqual({ password: '' });
   });
 
   it('updateProviderRouteStrategy PATCHes model route strategy', async () => {

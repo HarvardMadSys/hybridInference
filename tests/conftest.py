@@ -284,6 +284,39 @@ def _reset_password_work_state():
 
 
 @pytest.fixture(autouse=True)
+def _reset_auth_failure_block():
+    """Give each test an empty auth-failure blocklist.
+
+    A wrong API key, admin token or internal token counts against its source
+    in a process-wide table (``serving.utils.auth_failure_blocklist``), and
+    the test client is one source: without this, the failures one test sends
+    on purpose add up across the tests sharing its worker, until an unrelated
+    one is answered 429.
+    """
+    from serving.utils.auth_failure_blocklist import reset_auth_failure_block_state
+
+    reset_auth_failure_block_state()
+    yield
+    reset_auth_failure_block_state()
+
+
+@pytest.fixture(autouse=True)
+def _unhurried_structured_output_checks(monkeypatch):
+    """Let every reply check against a ``response_format`` schema finish.
+
+    The checks of one request share a few milliseconds
+    (``serving.protocols.structured_output``), and on a loaded runner the
+    thread can wait longer than that between two steps of an ordinary check,
+    which then holds its reply only to being JSON: a test expecting a mismatch
+    would fail at random. The tests of those limits set them again
+    (``tests.fixtures.structured_output``).
+    """
+    from tests.fixtures.structured_output import lift_limits
+
+    lift_limits(monkeypatch)
+
+
+@pytest.fixture(autouse=True)
 def _reset_request_context():
     """Start each test with an empty request context, and restore it afterwards.
 

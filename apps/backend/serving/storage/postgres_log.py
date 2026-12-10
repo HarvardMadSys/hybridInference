@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import datetime as dt
 import json
 import time
@@ -15,10 +16,13 @@ from serving.analytics.duplicate_accounts import (
     ScannedWindow,
     gather_duplicate_scan,
 )
+from serving.experiments import isolation
 from serving.storage import (
     admin_view_results,
     alert_history_store,
     daily_activity_rollup,
+    experiment_store,
+    user_activity,
     user_usage_rollup,
 )
 from serving.storage.base import LogStore, Row
@@ -105,6 +109,14 @@ USER_USAGE_CACHE_TTL_SEC = 30.0
 #: Users whose usage is kept at once; the least recently computed goes first.
 USER_USAGE_CACHE_ENTRIES = 4096
 
+#: How long a user's dashboard activity (``get_user_activity``) is answered from
+#: memory. Its figures are by the day, and its breakdown reads up to
+#: ``user_activity.BREAKDOWN_WINDOW`` request rows: a minute bounds what a user
+#: refreshing the dashboard, or a script polling it, costs the database to one
+#: read per period. An answer whose breakdown or previous totals were stopped at
+#: their timeout is kept as well, rather than read again at once.
+USER_ACTIVITY_CACHE_TTL_SEC = 60.0
+
 #: How long a duplicate-account scan's result is reused for the same window and
 #: bounds: repeated clicks and a second administrator cost one scan, not two.
 DUPLICATE_SCAN_CACHE_TTL_SEC = 30.0
@@ -166,6 +178,9 @@ class PostgresLogStore(LogStore):
         self.fence_secret = fence_secret
         self._user_usage: SingleFlightCache[dict[str, Any]] = SingleFlightCache(
             USER_USAGE_CACHE_TTL_SEC, max_entries=USER_USAGE_CACHE_ENTRIES
+        )
+        self._user_activity: SingleFlightCache[dict[str, Any]] = SingleFlightCache(
+            USER_ACTIVITY_CACHE_TTL_SEC, max_entries=USER_USAGE_CACHE_ENTRIES
         )
         # A window's scan, by its ``days``: a report's other bounds only
         # filter it. Few are kept, since each holds the whole scan.
@@ -254,7 +269,12 @@ class PostgresLogStore(LogStore):
         diverges from the client-requested ``model_id`` (aliasing / rerouting).
         Defaults to ``model_id``. The served endpoint is recovered from the
         routing ``metadata`` and stored alongside it.
+
+        Nothing is written under an experiment's shadow, which keeps its row
+        (:mod:`serving.experiments.isolation`).
         """
+        if isolation.breach(isolation.API_LOG):
+            return
         normalized_usage = normalize_usage(usage)
         usage = normalized_usage if normalized_usage is not None else usage
 
@@ -262,6 +282,10 @@ class PostgresLogStore(LogStore):
             store_full_content if store_full_content is not None else self.store_full_prompts
         )
         sanitized_error = strip_null_bytes(error)
+        # The model a client named is its text too, kept even on a request
+        # refused for naming no model the gateway serves.
+        model_id = strip_null_bytes(model_id)
+        served_model_id = strip_null_bytes(served_model_id)
         # Keep only the response identity even when full-content logging is
         # disabled. This joins a native agent message to its measured request;
         # a caller-supplied metadata value must never impersonate that identity.
@@ -650,6 +674,23 @@ class PostgresLogStore(LogStore):
         # nor, many at once, takes the pool from the log writers.
         async with history_read_connection(self.pool) as conn:
             return await user_usage_rollup.fetch_usage_windows(conn, user_id, windows)
+
+    async def get_user_activity(self, user_id: str, days: int) -> dict[str, Any]:
+        """Return the user's days and breakdown for the dashboard (:mod:`.user_activity`).
+
+        The answer is kept for :data:`USER_ACTIVITY_CACHE_TTL_SEC` per user and
+        period, and concurrent calls for the same share one read.
+        """
+        activity = await self._user_activity.get(
+            (user_id, days), lambda: self._read_user_activity(user_id, days)
+        )
+        # Callers get their own copy: the cached one answers the next caller.
+        return copy.deepcopy(activity)
+
+    async def _read_user_activity(self, user_id: str, days: int) -> dict[str, Any]:
+        # A history read, as the usage above.
+        async with history_read_connection(self.pool) as conn:
+            return await user_activity.fetch_activity(conn, user_id, days)
 
     async def get_batch_usage(
         self,
@@ -1240,7 +1281,9 @@ class PostgresLogStore(LogStore):
         active, so those days are dropped too, to be counted again without them
         (:func:`daily_activity_rollup.invalidate_days`), and the admin views'
         stored results, computed over every row, are dropped
-        (:func:`admin_view_results.clear`).  ``email_broadcast_recipients`` is created
+        (:func:`admin_view_results.clear`).  Experiment results naming the
+        account as caller or credential owner are deleted too
+        (:func:`experiment_store.purge_user`).  ``email_broadcast_recipients`` is created
         by ``DatabaseLogger.initialize`` (``database.py``) — when the
         broadcast subsystem hasn't been provisioned, that DELETE is skipped
         via a savepoint and the key is omitted from the result.
@@ -1346,6 +1389,16 @@ class PostgresLogStore(LogStore):
                     history_count = await alert_history_store.purge_subject(conn, _fence_key)
             except _asyncpg.UndefinedTableError:
                 history_count = None
+            # Experiment results name the account as the caller or the
+            # credential's owner, as api_logs rows do; their writes check the
+            # tombstone under its lock (experiment_store), so one still in
+            # flight committed before the fence and goes here, or writes nothing.
+            experiment_count: int | None
+            try:
+                async with conn.transaction():
+                    experiment_count = await experiment_store.purge_user(conn, user_id)
+            except _asyncpg.UndefinedTableError:
+                experiment_count = None
             # Language and client checkpoints name the account only by digest.
             # A missing table means the stats job has never run.
             retained_count: int | None
@@ -1380,6 +1433,8 @@ class PostgresLogStore(LogStore):
             counts["user_usage_daily"] = usage_count
         if history_count is not None:
             counts["alert_history_events"] = history_count
+        if experiment_count is not None:
+            counts["experiment_results"] = experiment_count
         if retained_count:
             counts["api_log_retained"] = retained_count
         if recipients_count is not None:

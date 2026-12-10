@@ -2,7 +2,6 @@
 
 import { useCallback, useEffect, useRef } from 'react';
 import Link from 'next/link';
-import { useRouter } from 'next/navigation';
 import { ProtectedRoute } from '@/components/features/auth/ProtectedRoute';
 import { OrganizationTabNav } from '@/components/features/organization/OrganizationTabNav';
 import { OrganizationPeriodProvider } from '@/components/features/organization/parts';
@@ -22,7 +21,6 @@ import { useOrganization, useOrganizationRefused } from '@/lib/hooks';
  */
 export default function OrganizationLayout({ children }: { children: React.ReactNode }) {
   const { state, refreshUser } = useAuth();
-  const router = useRouter();
   const t = useT();
   const { features } = useSiteConfig();
   const organization = state.user?.organization;
@@ -60,25 +58,30 @@ export default function OrganizationLayout({ children }: { children: React.React
   }, [refreshUser]);
   useOrganizationRefused(refused, allowed);
 
-  useEffect(() => {
-    if (!state.loading && state.isAuthenticated && !allowed) {
-      router.replace('/dashboard');
-    }
-  }, [state.loading, state.isAuthenticated, allowed, router]);
+  // A direct link keeps this page, so the reason is shown instead of a silent
+  // trip to the Dashboard that looks like a broken link.
+  const organizationsOff = !features.organizations;
 
   return (
     <ProtectedRoute>
       {!allowed || !organization ? (
         <div className="flex min-h-[50vh] flex-col items-center justify-center text-center">
           <h1 className="text-lg font-semibold text-gray-900">
-            {t('organization.guard.title', 'Organization administrator access required')}
+            {organizationsOff
+              ? t('organization.unavailable.title', 'Organizations are not available')
+              : t('organization.guard.title', 'Organization administrator access required')}
           </h1>
           <p className="mt-1 text-sm text-gray-500">
-            {t('organization.guard.body', "You don't have permission to view this page.")}
+            {organizationsOff
+              ? t(
+                  'organization.unavailable.body',
+                  'Organizations are turned off on this deployment. Use the Dashboard to continue.',
+                )
+              : t('organization.guard.body', "You don't have permission to view this page.")}
           </p>
           <Link
             href="/dashboard"
-            className="mt-5 text-sm font-medium text-gray-900 underline decoration-gray-300 underline-offset-4 transition hover:decoration-gray-900"
+            className="mt-5 inline-flex h-9 items-center rounded-md px-3 text-sm font-medium text-gray-900 underline decoration-gray-300 underline-offset-4 transition hover:decoration-gray-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gray-400"
           >
             {t('organization.guard.back', 'Back to Dashboard')}
           </Link>

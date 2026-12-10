@@ -2,6 +2,12 @@
 
 import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
 
+import { useNarrow } from '@/components/features/admin/useNarrow';
+import {
+  ReauthPassword,
+  useConfirmsWithoutPassword,
+} from '@/components/features/admin/confirm/ReauthPassword';
+import { useSpendAdminSso } from '@/components/features/admin/confirm/adminSsoReauth';
 import { useConfirmAction } from '@/components/features/admin/confirm/useConfirmAction';
 import { AlertTypeMute, listAlertMutes, muteAlertType, unmuteAlertType } from '@/lib/api/admin';
 import { getErrorMessage } from '@/lib/utils/errors';
@@ -27,6 +33,16 @@ const MUTE_OPTIONS: { value: string; label: string; seconds: number | null }[] =
   { value: '7d', label: '7 days', seconds: 7 * 24 * 60 * 60 },
   { value: 'forever', label: 'Until unmuted', seconds: null },
 ];
+
+/**
+ * The durations a type can be muted for: within its `max_mute_seconds`, and
+ * never until unmuted when it has one.
+ */
+function muteOptionsFor(type: AlertTypeMute) {
+  const max = type.max_mute_seconds;
+  if (max == null) return MUTE_OPTIONS;
+  return MUTE_OPTIONS.filter((option) => option.seconds !== null && option.seconds <= max);
+}
 
 // A mute can run for 30 days, but setTimeout fires at once for any delay past
 // 2^31-1 ms (~24.8 days), so the check for a lapsed mute waits in bounded steps.
@@ -67,7 +83,11 @@ export function AlertMutesSection({ onToast }: AlertMutesSectionProps) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [writeError, setWriteError] = useState<string | null>(null);
+  const narrow = useNarrow(767);
   const writes = useConfirmAction();
+  const password = useRef('');
+  const withoutPassword = useConfirmsWithoutPassword();
+  const spendSso = useSpendAdminSso();
 
   // Same guard as AlertSnoozeSection: a reload still in flight when the
   // section unmounts must not land its setState on a torn-down tree.
@@ -125,17 +145,53 @@ export function AlertMutesSection({ onToast }: AlertMutesSectionProps) {
   };
 
   const onMute = (type: AlertTypeMute, optionValue: string) => {
-    const option = MUTE_OPTIONS.find((o) => o.value === optionValue);
+    const option = muteOptionsFor(type).find((o) => o.value === optionValue);
     if (!option) return;
-    void apply(async () => {
-      const updated = await muteAlertType(type.alert_type, option.seconds);
-      if (!mounted.current) return;
+    const muted = (updated: AlertTypeMute) => {
       replaceRow(updated);
       onToast(
         option.seconds === null
           ? `Muted "${type.label}" until unmuted`
           : `Muted "${type.label}" for ${option.label}`,
       );
+    };
+    if (!type.mute_needs_confirmation) {
+      void apply(async () => {
+        const updated = await muteAlertType(type.alert_type, option.seconds);
+        if (!mounted.current) return;
+        muted(updated);
+      });
+      return;
+    }
+    // These alerts report what administrator credentials do, so whoever holds
+    // one cannot quietly switch them off: the administrator confirms a mute.
+    setWriteError(null);
+    password.current = '';
+    writes.request({
+      title: `Mute "${type.label}" for ${option.label}?`,
+      confirmLabel: 'Mute',
+      busyLabel: 'Muting…',
+      body: (
+        <div className="space-y-2">
+          <p>
+            These alerts report what administrator credentials do. While the mute lasts they are
+            held, and what was found is reported once it ends.
+            {withoutPassword ? null : ' Confirm the mute with your password.'}
+          </p>
+          <ReauthPassword valueRef={password} label="Your password" />
+        </div>
+      ),
+      run: async () => {
+        const given = password.current;
+        if (!given && !withoutPassword) throw new Error('Enter your password to mute.');
+        // '' says a code or a fresh single sign-on confirms instead of a password.
+        const updated = await spendSso(() =>
+          muteAlertType(type.alert_type, option.seconds, withoutPassword ? '' : given),
+        );
+        password.current = '';
+        if (!mounted.current) return;
+        muted(updated);
+      },
     });
   };
 
@@ -184,6 +240,66 @@ export function AlertMutesSection({ onToast }: AlertMutesSectionProps) {
         <AdminLoading size="sm" />
       ) : types.length === 0 ? (
         !error && <AdminEmptyState title="No alert types available." />
+      ) : narrow ? (
+        <div className={`${PANEL} divide-y divide-gray-100`}>
+          {groupTypes(types).map(([group, members]) => (
+            <div key={group} className="bg-white">
+              <p className="bg-gray-50 px-4 py-1.5 text-[11px] font-semibold uppercase tracking-wide text-gray-500">
+                {group}
+              </p>
+              <ul className="divide-y divide-gray-100">
+                {members.map((type) => {
+                  const isSaving = writes.busy;
+                  return (
+                    <li key={type.alert_type} className="p-4">
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="min-w-0">
+                          <p className="font-medium text-gray-900">{type.label}</p>
+                          <p className="mt-0.5 text-[12px] text-gray-500">{type.description}</p>
+                          <code className="mt-0.5 inline-block text-[11px] text-gray-500">
+                            {type.key_pattern}
+                          </code>
+                        </div>
+                        <span className="inline-flex shrink-0 items-center gap-2">
+                          <span
+                            className={`inline-block h-2 w-2 rounded-full ${
+                              type.muted ? 'bg-amber-500' : 'bg-emerald-500'
+                            }`}
+                          />
+                          <span className="text-[12px] text-gray-900">{statusText(type)}</span>
+                        </span>
+                      </div>
+                      {type.muted && type.muted_by && (
+                        <p className="mt-1 text-[11px] text-gray-500">by {type.muted_by}</p>
+                      )}
+                      <div className="mt-2 flex items-center gap-2">
+                        <Select
+                          aria-label={`Mute ${type.label}`}
+                          value=""
+                          placeholder={type.muted ? 'Change…' : 'Mute for…'}
+                          options={MUTE_OPTIONS}
+                          disabled={isSaving}
+                          onValueChange={(value) => onMute(type, value)}
+                          className="w-36"
+                        />
+                        {type.muted && (
+                          <button
+                            type="button"
+                            disabled={isSaving}
+                            onClick={() => onUnmute(type)}
+                            className={BUTTON_PRIMARY}
+                          >
+                            Unmute
+                          </button>
+                        )}
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          ))}
+        </div>
       ) : (
         <div className={`${PANEL} relative overflow-x-auto`}>
           <table className="w-full min-w-[40rem] text-[13px]">
@@ -213,7 +329,7 @@ export function AlertMutesSection({ onToast }: AlertMutesSectionProps) {
                         <td className="px-4 py-2.5">
                           <div className="font-medium text-gray-900">{type.label}</div>
                           <div className="mt-0.5 text-[12px] text-gray-500">{type.description}</div>
-                          <code className="mt-0.5 inline-block text-[11px] text-gray-400">
+                          <code className="mt-0.5 inline-block text-[11px] text-gray-500">
                             {type.key_pattern}
                           </code>
                         </td>
@@ -227,7 +343,7 @@ export function AlertMutesSection({ onToast }: AlertMutesSectionProps) {
                             <span className="text-gray-900">{statusText(type)}</span>
                           </span>
                           {type.muted && type.muted_by && (
-                            <div className="mt-0.5 text-[11px] text-gray-400">
+                            <div className="mt-0.5 text-[11px] text-gray-500">
                               by {type.muted_by}
                             </div>
                           )}
@@ -240,7 +356,7 @@ export function AlertMutesSection({ onToast }: AlertMutesSectionProps) {
                               aria-label={`Mute ${type.label}`}
                               value=""
                               placeholder={type.muted ? 'Change…' : 'Mute for…'}
-                              options={MUTE_OPTIONS}
+                              options={muteOptionsFor(type)}
                               disabled={isSaving}
                               onValueChange={(value) => onMute(type, value)}
                               className="w-36"
@@ -266,6 +382,7 @@ export function AlertMutesSection({ onToast }: AlertMutesSectionProps) {
           </table>
         </div>
       )}
+      {writes.dialog}
     </AdminSection>
   );
 }

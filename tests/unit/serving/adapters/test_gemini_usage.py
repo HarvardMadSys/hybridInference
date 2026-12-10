@@ -30,107 +30,92 @@ def _simple_messages():
 
 
 @pytest.mark.asyncio
-async def test_gemini_usage_normal_with_all_fields(monkeypatch):
+@pytest.mark.parametrize(
+    ("usage_metadata", "expected"),
+    [
+        pytest.param(
+            {
+                "promptTokenCount": 100,
+                "candidatesTokenCount": 50,
+                "totalTokenCount": 150,
+                "thoughtsTokenCount": 0,
+                "cachedContentTokenCount": 20,
+            },
+            {
+                "prompt_tokens": 100,
+                "completion_tokens": 50,
+                "total_tokens": 150,
+                "cache_read_tokens": 20,
+            },
+            id="normal-with-all-fields",
+        ),
+        pytest.param(
+            {"promptTokenCount": 100, "totalTokenCount": 150, "thoughtsTokenCount": 10},
+            {"completion_tokens": 40, "total_tokens": 150},
+            id="missing-candidates-token-count",
+        ),
+        pytest.param(
+            {
+                "promptTokenCount": "100",
+                "candidatesTokenCount": "50",
+                "totalTokenCount": "150",
+                "cachedContentTokenCount": "30",
+            },
+            {
+                "prompt_tokens": 100,
+                "completion_tokens": 50,
+                "total_tokens": 150,
+                "cache_read_tokens": 30,
+            },
+            id="type-safety",
+        ),
+    ],
+)
+async def test_gemini_usage(usage_metadata, expected):
     payload = {
         "candidates": [{"content": {"parts": [{"text": "Hello"}]}}],
-        "usageMetadata": {
-            "promptTokenCount": 100,
-            "candidatesTokenCount": 50,
-            "totalTokenCount": 150,
-            "thoughtsTokenCount": 0,
-            "cachedContentTokenCount": 20,
-        },
+        "usageMetadata": usage_metadata,
     }
 
     adapter = _make_adapter(payload)
     response = await adapter.chat_completion(_simple_messages())
 
     usage = response["usage"]
-    assert usage["prompt_tokens"] == 100
-    assert usage["completion_tokens"] == 50
-    assert usage["total_tokens"] == 150
-    assert usage["cache_read_tokens"] == 20
+    assert {key: usage[key] for key in expected} == expected
 
 
 @pytest.mark.asyncio
-async def test_gemini_usage_missing_candidates_token_count(monkeypatch):
-    payload = {
-        "candidates": [{"content": {"parts": [{"text": "Hello"}]}}],
-        "usageMetadata": {
-            "promptTokenCount": 100,
-            "totalTokenCount": 150,
-            "thoughtsTokenCount": 10,
-        },
-    }
-
-    adapter = _make_adapter(payload)
-    response = await adapter.chat_completion(_simple_messages())
-
-    usage = response["usage"]
-    assert usage["completion_tokens"] == 40
-    assert usage["total_tokens"] == 150
-
-
-@pytest.mark.asyncio
-async def test_gemini_usage_zero_total_with_content(monkeypatch):
-    monkeypatch.setattr("serving.adapters.gemini.estimate_text_tokens", lambda _: 12)
+@pytest.mark.parametrize(
+    ("usage_metadata", "estimate", "expected"),
+    [
+        pytest.param(
+            {"promptTokenCount": 100, "totalTokenCount": 0, "thoughtsTokenCount": 0},
+            12,
+            {"completion_tokens": 12, "total_tokens": 112},
+            id="zero-total-with-content",
+        ),
+        pytest.param(
+            {"promptTokenCount": 200, "totalTokenCount": 150, "thoughtsTokenCount": 0},
+            7,
+            {"completion_tokens": 7, "total_tokens": 150},
+            id="negative-calculated",
+        ),
+    ],
+)
+async def test_gemini_usage_estimates_the_completion(
+    monkeypatch, usage_metadata, estimate, expected
+):
+    monkeypatch.setattr("serving.adapters.gemini.estimate_text_tokens", lambda _: estimate)
     payload = {
         "candidates": [{"content": {"parts": [{"text": "Hello world"}]}}],
-        "usageMetadata": {
-            "promptTokenCount": 100,
-            "totalTokenCount": 0,
-            "thoughtsTokenCount": 0,
-        },
+        "usageMetadata": usage_metadata,
     }
 
     adapter = _make_adapter(payload)
     response = await adapter.chat_completion(_simple_messages())
 
     usage = response["usage"]
-    assert usage["completion_tokens"] == 12
-    assert usage["total_tokens"] == 112
-
-
-@pytest.mark.asyncio
-async def test_gemini_usage_negative_calculated(monkeypatch):
-    monkeypatch.setattr("serving.adapters.gemini.estimate_text_tokens", lambda _: 7)
-    payload = {
-        "candidates": [{"content": {"parts": [{"text": "Hi"}]}}],
-        "usageMetadata": {
-            "promptTokenCount": 200,
-            "totalTokenCount": 150,
-            "thoughtsTokenCount": 0,
-        },
-    }
-
-    adapter = _make_adapter(payload)
-    response = await adapter.chat_completion(_simple_messages())
-
-    usage = response["usage"]
-    assert usage["completion_tokens"] == 7
-    assert usage["total_tokens"] == 150
-
-
-@pytest.mark.asyncio
-async def test_gemini_usage_type_safety(monkeypatch):
-    payload = {
-        "candidates": [{"content": {"parts": [{"text": "Hi"}]}}],
-        "usageMetadata": {
-            "promptTokenCount": "100",
-            "candidatesTokenCount": "50",
-            "totalTokenCount": "150",
-            "cachedContentTokenCount": "30",
-        },
-    }
-
-    adapter = _make_adapter(payload)
-    response = await adapter.chat_completion(_simple_messages())
-
-    usage = response["usage"]
-    assert usage["prompt_tokens"] == 100
-    assert usage["completion_tokens"] == 50
-    assert usage["total_tokens"] == 150
-    assert usage["cache_read_tokens"] == 30
+    assert {key: usage[key] for key in expected} == expected
 
 
 @pytest.mark.asyncio

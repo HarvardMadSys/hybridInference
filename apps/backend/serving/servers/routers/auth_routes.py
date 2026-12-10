@@ -1,19 +1,21 @@
 """Authentication routes for user signup, login, logout, and email verification."""
 
-import secrets
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
 
 from serving import organizations
 from serving.audit import AuditActor, AuditTarget
 from serving.auth import research_consent, sso_accounts
+from serving.auth.admin_emails import seed_admin_role
 from serving.auth.browser_sessions import (
     MAX_ACCOUNTS_PER_BROWSER,
     BrowserSession,
     account_summaries,
     account_user_info,
+    clear_session_cookie,
     complete_sign_in,
     delete_refresh_token_cookie,
     email_verification_required,
@@ -22,11 +24,15 @@ from serving.auth.browser_sessions import (
     identity_unverified,
     issue_account_token,
     prepare_sign_in,
+    repeated_session_cookie,
     resolve_browser_session,
     rotate_cookie,
-    send_pending_cookie,
+    session_cookie_copies,
+    session_cookie_repeated,
     session_live,
 )
+from serving.auth.mail_links import hash_link_token, new_link_token
+from serving.auth.request_origin import require_console_origin
 from serving.auth.signup_policy import (
     allowlist_is_empty,
     is_domain_allowed,
@@ -44,8 +50,11 @@ from serving.schemas_auth import (
     AccountSummary,
     BindEmailRequest,
     BindEmailResponse,
+    ConfirmEmailBindRequest,
     DeleteAccountRequest,
     DeleteAccountResponse,
+    EmailBindAccount,
+    EmailBindLink,
     ForgotPasswordRequest,
     LoginRequest,
     LoginResponse,
@@ -59,6 +68,7 @@ from serving.schemas_auth import (
     SignupResponse,
     SwitchAccountRequest,
     UserInfo,
+    VerifyEmailRequest,
     VerifyEmailResponse,
 )
 from serving.servers.auth import log_admin_action
@@ -75,8 +85,10 @@ from serving.setup_state import refresh_setup_state
 from serving.utils import password as password_utils
 from serving.utils.device_cookie import recognized_device, remember_device
 from serving.utils.email import (
+    bind_requester,
     is_email_enabled,
     send_account_deleted_email,
+    send_bind_email_verification,
     send_email_changed_email,
     send_new_registration_admin_email,
     send_sso_sign_in_email,
@@ -103,7 +115,11 @@ from serving.utils.request_ip import get_client_ip_info
 from serving.utils.signup_rate_limit import check_and_record_signup
 from serving.utils.turnstile import verify_turnstile_token
 
-router = APIRouter(prefix="/auth", tags=["Authentication"])
+# Every request here that changes anything must come from the console, the
+# phone routes included below as well: see serving.auth.request_origin.
+router = APIRouter(
+    prefix="/auth", tags=["Authentication"], dependencies=[Depends(require_console_origin)]
+)
 router.include_router(phone_auth_router)
 logger = get_logger(__name__)
 
@@ -120,17 +136,63 @@ def get_base_url(request: Request) -> str:
     return f"{request.url.scheme}://{request.url.netloc}"
 
 
-async def _refuse_mail_flood(request: Request, kind: MailKind, email: str) -> None:
-    """Raise 429 when *email* or this client has asked for too much mail of *kind*.
+#: The answer to a bind of an address that may not be bound to the account: one
+#: for an address another account holds and for an ``ADMIN_EMAILS`` address, so
+#: it says nothing about which addresses are listed.
+_BIND_REFUSED = "Email address cannot be bound to this account."
 
-    One answer for either window, decided before any account is looked up, so
+
+#: The answer to a bind link confirmed by an account other than the one that asked.
+_BIND_OTHER_ACCOUNT = (
+    "This link adds the address to another account. Sign in to the account that asked "
+    "for it, then open the link again."
+)
+
+
+def _bind_link(owner: dict[str, Any], pending_email: str) -> EmailBindLink:
+    """What a bind link asks, for the page it opens: the address and the account that asked.
+
+    The account is named as the bind mail names it (:func:`bind_requester`):
+    the mail already told whoever holds the link as much.
+    """
+    requester = bind_requester(
+        email=owner.get("email"),
+        login_name=owner.get("login_name"),
+        phone=owner.get("phone") if owner.get("phone_verified") else None,
+    )
+    return EmailBindLink(
+        email=pending_email,
+        account=EmailBindAccount(kind=requester[0], value=requester[1]) if requester else None,
+    )
+
+
+def _binding_promotes(account: dict[str, Any] | None, email: str) -> bool:
+    """Whether binding *email* would make *account* an administrator it is not yet.
+
+    An ``ADMIN_EMAILS`` address promotes the account that holds it on its next
+    token. A bind is asked for by the account, whose password its requester
+    chose; the address's owner only follows a link. So, as single sign-on never
+    creates an account for a listed address (``serving.auth.sso_accounts``), a
+    listed address is bound only to an account that has the admin role already.
+    """
+    return is_admin_email(email) and (account is None or (account.get("role") or "free") != "admin")
+
+
+async def _refuse_mail_flood(
+    request: Request, kind: MailKind, email: str, *, account: str | None = None
+) -> None:
+    """Raise 429 when *email*, this client or *account* has asked for too much mail.
+
+    One answer for every window, decided before any account is looked up, so
     it says nothing about whether the address has one. A client whose address
-    could not be resolved is limited per address alone: counting every such
-    client together would let any one of them stop everyone's mail.
+    could not be resolved is not limited per client: counting every such
+    client together would let any one of them stop everyone's mail. *account*
+    is the signed-in account that asks, on a route that has one; it is limited
+    whatever its client.
     """
     client = get_client_ip_info(request)
     allowed, _reason = await check_and_record_mail_request(
-        kind, email, client.client_ip if client.resolved else None
+        kind, email, client.client_ip if client.resolved else None, account=account
     )
     if not allowed:
         raise HTTPException(
@@ -147,21 +209,33 @@ async def start_user_session(
     user_row: dict[str, Any],
     *,
     user_role: str,
-    request: Request | None = None,
-) -> LoginResponse:
+    request: Request,
+    password_hash: str | None = None,
+) -> LoginResponse | None:
     """Sign *user_row* in: open a session and return the login response body.
 
-    Shared by ``POST /auth/login`` and first-run setup, so both issue the same
-    access token and store the same session. The session joins *browser*, the
-    caller's ``prepare_sign_in`` result, as its active account; the accounts
-    already signed in there stay signed in. *user_role* is the role the caller
-    has settled on (login may just have promoted an ``ADMIN_EMAILS`` account).
+    Shared by ``POST /auth/login``, single sign-on and first-run setup, so
+    each issues the same access token and stores the same session. The
+    session joins *browser*, the caller's ``prepare_sign_in`` result for
+    *request*, as its active account; the accounts already signed in there
+    stay signed in. *user_role* is the role the caller has settled on (login
+    may just have promoted an ``ADMIN_EMAILS`` account).
+
+    *password_hash*, for a sign-in with a password, is the hash the password
+    was checked against. The session is stored only while the account still
+    has it (``OperationalStore.create_session``): a reset or a change that
+    committed after the check ended every session, and this one must not
+    outlive it. None is returned then, with no session stored and nothing
+    sent to the browser, and the caller answers as for a wrong password.
 
     The response also gives the browser a device cookie entry for the account,
     which exempts its later sign-ins from limits other clients' attempts can
     exhaust (:mod:`serving.utils.device_cookie`). The entries for other
-    accounts that *request* carries are kept; without it (first-run setup,
-    where no other account exists yet) the cookie holds this one alone.
+    accounts that *request* carries are kept.
+
+    Raises:
+        HTTPException: 401 when the browser's cookie was rotated after
+            *request* read it (:func:`~serving.auth.browser_sessions.complete_sign_in`).
     """
     session_id = generate_session_id()
     is_admin = user_role == "admin"
@@ -176,17 +250,24 @@ async def start_user_session(
     # session's own refresh hash is a value no browser holds.
     auth_session_id = generate_ulid()
     session_expires = datetime.now(UTC) + timedelta(days=get_refresh_token_expire_days())
-    await op_store.create_session(
+    if not await op_store.create_session(
         session_id=auth_session_id,
         user_id=user_row["id"],
         refresh_token_hash=hash_refresh_token(create_refresh_token()),
         jti=jti,
         sid=session_id,
         expires_at=session_expires,
-    )
+        password_hash=password_hash,
+    ):
+        return None
 
     await complete_sign_in(
-        op_store, response, browser, user_id=user_row["id"], auth_session_id=auth_session_id
+        op_store,
+        response,
+        browser,
+        user_id=user_row["id"],
+        auth_session_id=auth_session_id,
+        request=request,
     )
     remember_device(response, user_row, request)
 
@@ -223,8 +304,16 @@ async def signup(
 ) -> SignupResponse:
     """Register a new user account.
 
-    Creates a new user with email and password. Sends verification email if SMTP is configured.
-    User must verify email before they can generate an API key.
+    Creates a new user with email and password, its address unverified. While
+    the deployment requires verification (``SIGNUP_REQUIRE_EMAIL_VERIFICATION``)
+    and mail is configured, a verification link is sent, and the account signs
+    in once it is followed. Without the requirement it signs in at once, and its
+    address is still proven only by such a link.
+
+    An address another account holds is refused with 409, and so is an
+    ``ADMIN_EMAILS`` address, with the same answer: an administrator's account
+    is made another way (``docs/developer/deployment.md``), never with a
+    password whoever reached this endpoint first chose.
 
     Per-IP signup rate limits are configurable via
     settings.signup_rate_limit_per_hour and signup_rate_limit_per_day.
@@ -296,9 +385,14 @@ async def signup(
     if not op_store:
         raise HTTPException(status_code=500, detail="Database not available")
 
-    # Check if email already exists
+    # Check if email already exists. An ADMIN_EMAILS address gets the same
+    # answer: its account becomes an administrator once the address is
+    # proven, and here whoever signs up chooses its password, not the
+    # address's owner, whose click on the verification link would then raise
+    # it. Decided after the lookup either way, so neither the answer nor its
+    # timing tells a listed address from a taken one.
     existing_user = await op_store.get_user_by_email(body.email)
-    if existing_user:
+    if existing_user or is_admin_email(body.email):
         raise HTTPException(status_code=409, detail="Registration failed. Please try again.")
 
     # Determine initial status from the admin-editable signup domain
@@ -322,10 +416,13 @@ async def signup(
         initial_status = "pending_approval"
     require_approval = initial_status == "pending_approval"
 
-    # Create user. When email verification is not required there is no
-    # verification flow, so mark the email verified up front. Otherwise users
-    # created while verification is disabled would be stuck as unverified and
-    # locked out if verification is later re-enabled.
+    # Create user. The address is unproven until its owner follows a link
+    # mailed to it, whether or not the deployment asks for that before sign-in:
+    # whoever signs up can type any address. Without the requirement the
+    # account signs in all the same, and what trusts a proven address
+    # (ADMIN_EMAILS, application keys, identity tokens, account notices)
+    # waits for the link, which POST /auth/resend-verification sends. Turning
+    # the requirement on later asks such an account for it at sign-in.
     user_id = generate_ulid()
     password_hash_str = await password_utils.hash_password_async(body.password)
 
@@ -334,7 +431,7 @@ async def signup(
         email=body.email,
         password_hash=password_hash_str,
         user_name=body.user_name,
-        email_verified=not require_verification,
+        email_verified=False,
         status=initial_status,
         signup_reason=(body.use_case or "").strip() or None,
         signup_consent=signup_consent,
@@ -343,10 +440,10 @@ async def signup(
     # Send verification email only when verification is required and SMTP is configured.
     # Skipping when SIGNUP_REQUIRE_EMAIL_VERIFICATION=false avoids burning SMTP quota.
     if require_verification and is_email_enabled():
-        verification_token = secrets.token_urlsafe(32)
+        verification_token, token_hash = new_link_token()
         expires_at = datetime.now(UTC) + timedelta(hours=24)
         await op_store.create_verification_token(
-            token=verification_token, user_id=user_id, expires_at=expires_at
+            token_hash=token_hash, user_id=user_id, expires_at=expires_at
         )
 
         # Send email in background so signup returns even if SMTP is slow
@@ -607,23 +704,51 @@ async def login(
         await _record("failure", failure_reason="browser_account_limit", user_id=user_row["id"])
         raise exc
 
+    # Bootstrap seed: an ADMIN_EMAILS account still at the default 'free',
+    # whose address is verified, is made an administrator, once it has an
+    # authenticator where they need one. Only while the account still has the
+    # password checked above, as for the session below: a sign-in whose
+    # password was reset or changed before this write raises nothing.
+    user_role = await seed_admin_role(
+        op_store,
+        user_id=user_row["id"],
+        email=user_row["email"],
+        role=user_row["role"],
+        email_verified=user_row["email_verified"],
+        trigger="sign_in",
+        password_hash=user_row["password_hash"],
+    )
+
+    # Stored only while the account still has the password checked above. A
+    # reset or a change that committed since then ended every session, and
+    # one stored after it would outlive them: by now the password is a wrong
+    # one, and it is answered and recorded as one.
+    try:
+        login_response = await start_user_session(
+            op_store,
+            response,
+            browser,
+            user_row,
+            user_role=user_role,
+            request=request,
+            password_hash=user_row["password_hash"],
+        )
+    except HTTPException as exc:
+        if exc.status_code == 401:
+            # The browser's cookie was rotated after this request read it: the
+            # sign-in added the account nowhere, so it is recorded as refused.
+            await _record(
+                "failure", failure_reason="browser_session_changed", user_id=user_row["id"]
+            )
+        raise
+    if login_response is None:
+        await _record("failure", failure_reason="invalid_password", user_id=user_row["id"])
+        raise await _wrong_credentials(op_store, identifier)
+
     await _record("success", failure_reason=None, user_id=user_row["id"])
 
     # Update last login timestamp
     await op_store.update_user_last_login(user_row["id"])
-
-    user_role = user_row["role"] or "free"
-
-    # Bootstrap seed: promote ADMIN_EMAILS users to admin when their role is
-    # still at the default 'free'. An account without an email never matches.
-    if user_row["email"] and is_admin_email(user_row["email"]) and user_role == "free":
-        user_role = "admin"
-        await op_store.update_user_fields(user_row["id"], role="admin")
-        logger.info(f"Bootstrap-seeded user {user_row['id']} to admin (ADMIN_EMAILS)")
-
-    login_response = await start_user_session(
-        op_store, response, browser, user_row, user_role=user_role, request=request
-    )
 
     logger.info(f"User logged in: {user_row['id']} ({identifier})")
 
@@ -642,8 +767,6 @@ async def _sign_out_of_browser(
     remaining = await op_store.detach_browser_session_account(browser.id, user_id)
     if remaining == 0:
         delete_refresh_token_cookie(response)
-    else:
-        send_pending_cookie(response, browser)
     return remaining
 
 
@@ -668,7 +791,10 @@ async def logout(
     which takes it off every browser first, logout cannot tell which browser
     still holds the account when the cookie was rotated by another tab, and
     leaving it would let the account be chosen again without a password;
-    signing the browser's other accounts out is the safe way to fail.
+    signing the browser's other accounts out is the safe way to fail. So is
+    a cookie the request carries more than once, whose every copy is
+    cleared: one left behind, set by another host, would be the browser's
+    session once the browser's own was gone.
 
     The session the access token was issued for (its ``sid``) is revoked
     either way. A cookie that no longer resolves may have been rotated by
@@ -682,7 +808,7 @@ async def logout(
     if browser is not None:
         await _sign_out_of_browser(op_store, response, browser, current_user["user_id"])
     else:
-        delete_refresh_token_cookie(response)
+        clear_session_cookie(request, response)
     if current_user.get("sid"):
         await op_store.revoke_session_by_sid(current_user["user_id"], current_user["sid"])
 
@@ -691,29 +817,41 @@ async def logout(
     return LogoutResponse(message="Logged out successfully")
 
 
+async def _revoke_what_cookie_names(op_store: Any, secret: str) -> None:
+    """Sign out the browser session a cookie value names."""
+    row = await op_store.get_browser_session(hash_refresh_token(secret))
+    if row is not None:
+        await op_store.revoke_browser_session(row["id"])
+
+
 @router.post("/logout-all", response_model=LogoutResponse)
 async def logout_all(
     request: Request,
     response: Response,
     op_store=Depends(get_operational_store),
 ) -> LogoutResponse:
-    """Sign every account out of this browser and drop its cookie."""
+    """Sign every account out of this browser and drop its cookie.
+
+    A cookie the request carries more than once has a copy another host set,
+    and which copy is the browser's own cannot be told. Signing out acts as
+    no account, so every session a copy names is signed out, and every copy
+    is expired. Only so many copies are looked up
+    (:func:`~serving.auth.browser_sessions.session_cookie_copies`); one
+    beyond them is expired unread.
+    """
     if not op_store:
         raise HTTPException(status_code=500, detail="Database not available")
 
-    browser = await resolve_browser_session(op_store, request, upgrade=False)
+    if session_cookie_repeated(request):
+        for secret in session_cookie_copies(request):
+            await _revoke_what_cookie_names(op_store, secret)
+        clear_session_cookie(request, response)
+        return LogoutResponse(message="Logged out of all accounts")
+
+    browser = await resolve_browser_session(op_store, request)
     if browser is not None:
         await op_store.revoke_browser_session(browser.id)
-    else:
-        # A cookie from before browser sessions: revoke the one session it names.
-        refresh_token = get_refresh_token_cookie(request)
-        if refresh_token:
-            session_row = await op_store.get_session_by_token_hash(
-                hash_refresh_token(refresh_token)
-            )
-            if session_row:
-                await op_store.revoke_session(session_row["id"])
-    delete_refresh_token_cookie(response)
+    clear_session_cookie(request, response)
     return LogoutResponse(message="Logged out of all accounts")
 
 
@@ -838,14 +976,17 @@ async def refresh(
     request: Request,
     response: Response,
     op_store=Depends(get_operational_store),
-) -> RefreshResponse:
+) -> RefreshResponse | JSONResponse:
     """Issue a new access token for the browser's active account.
 
     The cookie is rotated on every refresh. Returns 401 when the browser has
     no active account any more — after signing that account out, say — even
     while other accounts are signed in on it; the console then shows the
-    account chooser.
+    account chooser. Also when the request carries the cookie more than
+    once, whose every copy is then expired (``repeated_session_cookie``).
     """
+    if session_cookie_repeated(request):
+        return repeated_session_cookie(request)
     if not get_refresh_token_cookie(request):
         raise HTTPException(
             status_code=401,
@@ -899,18 +1040,19 @@ async def _with_sso_providers(
 @router.get("/accounts", response_model=AccountsResponse)
 async def list_accounts(
     request: Request,
-    response: Response,
     op_store=Depends(get_operational_store),
-) -> AccountsResponse:
+) -> AccountsResponse | JSONResponse:
     """List the accounts signed in on this browser, for the account chooser.
 
     Authenticated by the browser's cookie alone, because the chooser is shown
-    when no account is active. A browser without one answers an empty list.
+    when no account is active. A browser without one answers an empty list,
+    and one that sends it more than once a 401 that expires every copy.
     """
     if not op_store:
         raise HTTPException(status_code=500, detail="Database not available")
+    if session_cookie_repeated(request):
+        return repeated_session_cookie(request)
     browser = await resolve_browser_session(op_store, request)
-    send_pending_cookie(response, browser)
     return AccountsResponse(
         active_user_id=browser.active_user_id if browser else None,
         accounts=await _with_sso_providers(
@@ -928,7 +1070,7 @@ async def switch_account(
     request: Request,
     response: Response,
     op_store=Depends(get_operational_store),
-) -> LoginResponse:
+) -> LoginResponse | JSONResponse:
     """Issue a token for another account already signed in on this browser.
 
     No password: the account signed in here earlier and its session is still
@@ -936,9 +1078,14 @@ async def switch_account(
     account, and every other console tab is told to reload. Without, only the
     token is issued, which is how the consent page signs the Cloud Agent in as
     an account the console is not currently using.
+
+    A request that carries the cookie more than once is refused, and every
+    copy expired (``repeated_session_cookie``).
     """
     if not op_store:
         raise HTTPException(status_code=500, detail="Database not available")
+    if session_cookie_repeated(request):
+        return repeated_session_cookie(request)
     browser = await resolve_browser_session(op_store, request)
     if browser is None:
         raise HTTPException(
@@ -952,8 +1099,6 @@ async def switch_account(
         await op_store.set_browser_session_active(browser.id, account["user_id"])
         await rotate_cookie(op_store, response, browser)
         logger.info(f"Browser {browser.id} switched to user {account['user_id']}")
-    else:
-        send_pending_cookie(response, browser)
 
     return LoginResponse(
         access_token=access_token,
@@ -978,14 +1123,18 @@ async def remove_account(
     request: Request,
     response: Response,
     op_store=Depends(get_operational_store),
-) -> AccountsResponse:
+) -> AccountsResponse | JSONResponse:
     """Sign one account out of this browser and drop it from the chooser.
 
     Works for an account whose session has already ended, so the chooser can
-    forget it; the cookie goes with the last account.
+    forget it; the cookie goes with the last account. A request that carries
+    the cookie more than once is refused, and every copy expired
+    (``repeated_session_cookie``).
     """
     if not op_store:
         raise HTTPException(status_code=500, detail="Database not available")
+    if session_cookie_repeated(request):
+        return repeated_session_cookie(request)
     browser = await resolve_browser_session(op_store, request)
     if browser is None or browser.account(user_id) is None:
         raise HTTPException(status_code=404, detail="That account is not signed in here.")
@@ -1011,20 +1160,82 @@ async def remove_account(
 @router.get("/verify-email", response_model=VerifyEmailResponse)
 async def verify_email(
     token: str,
-    background_tasks: BackgroundTasks,
     op_store=Depends(get_operational_store),
 ) -> VerifyEmailResponse:
     """Verify user email address using token from email.
 
     Marks user's email as verified, allowing them to generate API keys. A
-    token issued by ``POST /auth/email/bind`` carries the address it proves;
-    following it makes that the account's address and tells the address it
-    replaced. Such a token applies once: following it again changes nothing.
+    token issued by ``POST /auth/email/bind`` carries the address it proves,
+    and opening its link changes nothing: the answer names the address and the
+    account that asked (``bind``), and that account adds it signed in, with
+    ``POST /auth/email/bind/confirm``. A mail scanner, or anyone the address's
+    owner passes the link to, opens it too, and the account that asked may not
+    be theirs. A used one only reports what happened.
+
+    The console does not call this when its page opens: it describes the link
+    with ``POST /auth/verify-email/preview`` and verifies a sign-up link with
+    ``POST /auth/verify-email`` when its owner asks. This stays for the
+    clients that call it, and verifies as it always did.
+    """
+    return await _follow_verification_link(op_store, token, verify=True)
+
+
+@router.post("/verify-email", response_model=VerifyEmailResponse)
+async def confirm_email_verification(
+    body: VerifyEmailRequest,
+    op_store=Depends(get_operational_store),
+) -> VerifyEmailResponse:
+    """Verify the address a sign-up link was mailed to, as its owner asked.
+
+    What the console sends when the owner presses its button, after
+    ``POST /auth/verify-email/preview`` named the address: answered as
+    ``GET /auth/verify-email`` answers, with the token in the body rather than
+    in an address that logs keep.
+    """
+    return await _follow_verification_link(op_store, body.token, verify=True)
+
+
+@router.post("/verify-email/preview", response_model=VerifyEmailResponse)
+async def preview_email_verification(
+    body: VerifyEmailRequest,
+    op_store=Depends(get_operational_store),
+) -> VerifyEmailResponse:
+    """Say what a verification link does, changing nothing.
+
+    The page a link opens calls this when it loads, and a mail scanner loads
+    it too. A sign-up link that has not been followed comes back with the
+    address it verifies (``email``) and ``email_verified`` false; the owner
+    then verifies it with ``POST /auth/verify-email``, and someone who did not
+    sign up with the address leaves it. A link that adds an address to an
+    account (``bind``) and every refusal are answered as
+    ``GET /auth/verify-email`` answers them.
+    """
+    return await _follow_verification_link(op_store, body.token, verify=False)
+
+
+def _verification_asked(account: dict[str, Any]) -> VerifyEmailResponse:
+    """The answer to a sign-up link that would verify *account*'s address."""
+    return VerifyEmailResponse(
+        message="Verify this address if you signed up with it.",
+        email_verified=False,
+        email=account.get("email"),
+    )
+
+
+async def _follow_verification_link(
+    op_store: Any, token: str, *, verify: bool
+) -> VerifyEmailResponse:
+    """Answer a verification link: verify its address only when *verify* is set.
+
+    Without *verify* nothing is written, so loading the page a link opens
+    proves nothing: only its owner's request does.
     """
     if not op_store:
         raise HTTPException(status_code=500, detail="Database not available")
 
-    token_row = await op_store.get_verification_token(token)
+    # Links are stored by the hash of their token (serving.auth.mail_links).
+    token_hash = hash_link_token(token)
+    token_row = await op_store.get_verification_token(token_hash)
 
     if not token_row:
         raise HTTPException(status_code=400, detail="Invalid verification token.")
@@ -1054,6 +1265,8 @@ async def verify_email(
                     status_code=400,
                     detail="Verification token has expired. Please request a new one.",
                 )
+            if not verify:
+                return _verification_asked(user_row)
 
             await op_store.mark_user_email_verified(token_row["user_id"])
             logger.warning(
@@ -1073,29 +1286,123 @@ async def verify_email(
         )
 
     if pending_email:
+        # Binds nothing: what the link asks, for the account that asked to confirm.
         owner = await op_store.get_user_by_id(token_row["user_id"])
-        previous_email = owner.get("email") if owner else None
-        if owner and await organizations.signs_in_through_sso_only(op_store, owner):
-            # Asked for before the account became a member; it cannot change now.
-            raise HTTPException(status_code=403, detail=organizations.MEMBER_EMAIL_DETAIL)
-        if not await op_store.bind_user_email(token_row["user_id"], pending_email):
-            raise HTTPException(
-                status_code=409,
-                detail="Email address cannot be bound to this account.",
+        if not owner:
+            raise HTTPException(status_code=400, detail="Invalid verification token.")
+        return VerifyEmailResponse(
+            message="Sign in to the account that asked for this address to add it.",
+            email_verified=False,
+            bind=_bind_link(owner, pending_email),
+        )
+
+    if not verify:
+        account = await op_store.get_user_by_id(token_row["user_id"])
+        if not account:
+            raise HTTPException(status_code=400, detail="Invalid verification token.")
+        if account.get("email_verified"):
+            return VerifyEmailResponse(
+                message="Your email has already been verified. You can log in now.",
+                email_verified=True,
             )
-        # Reset links already sent to the replaced address go with it, as the
-        # notice below tells that address.
-        await op_store.delete_user_reset_tokens(token_row["user_id"])
-        if previous_email and previous_email.lower() != pending_email.lower():
-            background_tasks.add_task(send_email_changed_email, previous_email, pending_email)
-    else:
-        await op_store.mark_user_email_verified(token_row["user_id"])
-    await op_store.mark_verification_used(token)
+        return _verification_asked(account)
+
+    await op_store.mark_user_email_verified(token_row["user_id"])
+    await op_store.mark_verification_used(token_hash)
 
     logger.info(f"Email verified for user: {token_row['user_id']}")
 
     return VerifyEmailResponse(
         message="Email verified successfully. You can now generate your API key.",
+        email_verified=True,
+    )
+
+
+@router.post("/email/bind/confirm", response_model=BindEmailResponse)
+async def confirm_email_bind(
+    request: Request,
+    body: ConfirmEmailBindRequest,
+    background_tasks: BackgroundTasks,
+    current_user=Depends(get_current_user),
+    op_store=Depends(get_operational_store),
+    db_logger=Depends(get_db_logger),
+) -> BindEmailResponse:
+    """Add the address of a link ``POST /auth/email/bind`` sent to the account that asked.
+
+    Only that account, signed in, adds it, as only an account's owner accepts
+    a single sign-on identity waiting for it: the link proves the address, the
+    session proves the account, and a bind needs both from one person. Whoever
+    else holds the link -- the address's owner, when someone else's account
+    asked for it, or a mail scanner -- adds nothing. The address then signs in
+    and receives the account's password resets, reset links already sent to
+    the address it replaced are retired, and that address is told. A link
+    applies once.
+
+    Decided against ``ADMIN_EMAILS`` and the account's role as they are now,
+    as the request was (:func:`_binding_promotes`): the list or the role may
+    have changed since the link was sent.
+
+    Raises:
+        HTTPException: 400 for an unknown, used or expired link; 409 when the
+            signed-in account is not the one that asked, or the address may not
+            be bound to it; 403 for a member of an organization.
+    """
+    if not op_store:
+        raise HTTPException(status_code=500, detail="Database not available")
+
+    # Links are stored by the hash of their token (serving.auth.mail_links).
+    token_hash = hash_link_token(body.token)
+    token_row = await op_store.get_verification_token(token_hash)
+    pending_email = token_row.get("pending_email") if token_row else None
+    if not token_row or not pending_email:
+        raise HTTPException(status_code=400, detail="Invalid verification token.")
+    if token_row["user_id"] != current_user["user_id"]:
+        raise HTTPException(status_code=409, detail=_BIND_OTHER_ACCOUNT)
+    owner = await op_store.get_user_by_id(token_row["user_id"])
+    if not owner:
+        raise HTTPException(status_code=400, detail="Invalid verification token.")
+
+    if token_row["used_at"]:
+        # Applying a used link again could put back an address the account
+        # has since replaced; it only reports what already happened.
+        if owner.get("email") == pending_email and owner.get("email_verified"):
+            return BindEmailResponse(
+                message="This email address is already bound to your account.",
+                email=pending_email,
+                email_verified=True,
+            )
+        raise HTTPException(status_code=400, detail="This verification link has already been used.")
+    if token_row["expires_at"] < datetime.now(UTC):
+        raise HTTPException(
+            status_code=400,
+            detail="Verification token has expired. Please request a new one.",
+        )
+
+    if await organizations.signs_in_through_sso_only(op_store, owner):
+        # Asked for before the account became a member; it cannot change now.
+        raise HTTPException(status_code=403, detail=organizations.MEMBER_EMAIL_DETAIL)
+    previous_email = owner.get("email")
+    if _binding_promotes(owner, pending_email) or not await op_store.bind_user_email(
+        owner["id"], pending_email
+    ):
+        raise HTTPException(status_code=409, detail=_BIND_REFUSED)
+    # Reset links already sent to the replaced address go with it, as the
+    # notice below tells that address.
+    await op_store.delete_user_reset_tokens(owner["id"])
+    if previous_email and previous_email.lower() != pending_email.lower():
+        background_tasks.add_task(send_email_changed_email, previous_email, pending_email)
+    await op_store.mark_verification_used(token_hash)
+    await log_admin_action(
+        db_logger,
+        action="bind_email",
+        details={"email": pending_email},
+        actor=user_audit_actor(request, current_user),
+        target=AuditTarget.user(owner["id"]),
+    )
+    logger.info(f"Email bound for user: {owner['id']}")
+    return BindEmailResponse(
+        message="Email address added to your account.",
+        email=pending_email,
         email_verified=True,
     )
 
@@ -1112,9 +1419,10 @@ async def forgot_password(
     Sends a password reset link to the user's email if the account exists.
     Always returns success to prevent email enumeration. Rate limited per
     address and per client (:mod:`serving.utils.mail_rate_limit`) before the
-    account is looked up, so a 429 does not depend on it either. A link that
-    is still good for at least half its lifetime is sent again rather than a
-    new one minted.
+    account is looked up, so a 429 does not depend on it either. Each request
+    let through mints a new link, and the links mailed before it stay good
+    until they expire: only the hash of a link's token is stored, so a link
+    cannot be sent again.
     """
     if not op_store:
         raise HTTPException(status_code=500, detail="Database not available")
@@ -1146,18 +1454,15 @@ async def forgot_password(
             message="If an account exists with this email, a password reset link has been sent."
         )
 
-    # Every request let through mails a link that works, the same one while it
-    # has most of its life left: repeated requests add no rows, and someone
-    # asking for another person's reset only sends that person working links.
-    now = datetime.now(UTC)
-    reset_token = await op_store.get_live_reset_token(
-        user_row["id"], valid_until=now + _RESET_LINK_LIFETIME / 2
+    # Every request let through mails a new link that works, and retires none
+    # sent before it: someone asking for another person's reset only sends
+    # that person working links. The mail limiter bounds how many are made.
+    reset_token, token_hash = new_link_token()
+    await op_store.create_reset_token(
+        token_hash=token_hash,
+        user_id=user_row["id"],
+        expires_at=datetime.now(UTC) + _RESET_LINK_LIFETIME,
     )
-    if reset_token is None:
-        reset_token = secrets.token_urlsafe(32)
-        await op_store.create_reset_token(
-            token=reset_token, user_id=user_row["id"], expires_at=now + _RESET_LINK_LIFETIME
-        )
 
     # Send reset email if SMTP is configured
     if is_email_enabled():
@@ -1210,7 +1515,9 @@ async def reset_password(
     if not is_valid:
         raise HTTPException(status_code=400, detail=error_msg)
 
-    token_row = await op_store.get_reset_token(body.token)
+    # Links are stored by the hash of their token (serving.auth.mail_links).
+    token_hash = hash_link_token(body.token)
+    token_row = await op_store.get_reset_token(token_hash)
 
     if not token_row:
         raise _reset_refused("invalid")
@@ -1222,7 +1529,7 @@ async def reset_password(
         raise _reset_refused("expired")
 
     password_hash_str = await password_utils.hash_password_async(body.new_password)
-    redemption = await op_store.redeem_reset_token(body.token, password_hash=password_hash_str)
+    redemption = await op_store.redeem_reset_token(token_hash, password_hash=password_hash_str)
     if redemption.outcome == "sso_only":
         # The link is good; the account became a member of an organization
         # after it was sent, and has no password any more.
@@ -1248,8 +1555,8 @@ async def resend_verification(
 
     Sends a verification email if the user exists and is not verified. Rate
     limited and enumeration-safe like ``POST /auth/forgot-password``, and
-    likewise sends a link that still has half its lifetime again rather than
-    minting another.
+    likewise mints a new link for each request let through, leaving the links
+    sent before it good until they expire.
     """
     if not op_store:
         raise HTTPException(status_code=500, detail="Database not available")
@@ -1268,17 +1575,12 @@ async def resend_verification(
     if user_row["email_verified"]:
         return generic_response
 
-    now = datetime.now(UTC)
-    verification_token = await op_store.get_live_verification_token(
-        user_row["id"], valid_until=now + _VERIFICATION_LINK_LIFETIME / 2
+    verification_token, token_hash = new_link_token()
+    await op_store.create_verification_token(
+        token_hash=token_hash,
+        user_id=user_row["id"],
+        expires_at=datetime.now(UTC) + _VERIFICATION_LINK_LIFETIME,
     )
-    if verification_token is None:
-        verification_token = secrets.token_urlsafe(32)
-        await op_store.create_verification_token(
-            token=verification_token,
-            user_id=user_row["id"],
-            expires_at=now + _VERIFICATION_LINK_LIFETIME,
-        )
 
     # Send email in background so the request returns even if SMTP is slow
     if is_email_enabled():
@@ -1307,9 +1609,18 @@ async def bind_email(
     becomes a way in: it signs in and it receives password resets. The new
     address is then always proven by a link sent to it, whatever the signup
     verification setting -- an address nobody proved must never be recorded as
-    verified, not least because an ``ADMIN_EMAILS`` address is promoted to
-    administrator on its next token. The current address stays until the link
-    is followed, and it is told when it is replaced.
+    verified. The mail names the account that asked, so the address's owner
+    can tell a request for someone else's account from their own, and its link
+    adds nothing by being opened: the account that asked confirms it, signed in
+    (:func:`confirm_email_bind`). The current address stays until then, and it
+    is told when it is replaced. The link is limited per address, per client
+    and per account (:mod:`serving.utils.mail_rate_limit`), so no account, nor
+    several, can flood an inbox with it.
+
+    An ``ADMIN_EMAILS`` address is refused unless the account is an
+    administrator already (:func:`_binding_promotes`): it would promote the
+    account on its next token, an account whose password the address's owner
+    never chose. The refusal is the one an address another account holds gets.
     """
     if not op_store:
         raise HTTPException(status_code=500, detail="Database not available")
@@ -1351,24 +1662,34 @@ async def bind_email(
         purpose="bind_email",
         sid=current_user.get("sid"),
     )
+    # Counted once the owner has confirmed, so a session without the password
+    # cannot use up an address's window and hold back its owner's own bind,
+    # and before the lookup, so a refusal does not say whether it is taken.
+    await _refuse_mail_flood(request, "bind_email", normalized_email, account=user_id)
 
     existing_user = await op_store.get_user_by_email(normalized_email)
-    if existing_user and existing_user["id"] != user_id:
-        raise HTTPException(
-            status_code=409, detail="Email address cannot be bound to this account."
-        )
+    if (existing_user and existing_user["id"] != user_id) or _binding_promotes(
+        user_row, normalized_email
+    ):
+        raise HTTPException(status_code=409, detail=_BIND_REFUSED)
 
-    verification_token = secrets.token_urlsafe(32)
+    verification_token, token_hash = new_link_token()
     expires_at = datetime.now(UTC) + timedelta(hours=24)
     await op_store.delete_user_verification_tokens(user_id)
     await op_store.create_verification_token(
-        token=verification_token,
+        token_hash=token_hash,
         user_id=user_id,
         expires_at=expires_at,
         pending_email=normalized_email,
     )
     background_tasks.add_task(
-        send_verification_email, normalized_email, verification_token, get_base_url(request)
+        send_bind_email_verification,
+        normalized_email,
+        verification_token,
+        get_base_url(request),
+        account_email=user_row.get("email"),
+        account_login_name=user_row.get("login_name"),
+        account_phone=user_row.get("phone") if user_row.get("phone_verified") else None,
     )
     await log_admin_action(
         db_logger,
@@ -1378,7 +1699,8 @@ async def bind_email(
         target=AuditTarget.user(user_id),
     )
     return BindEmailResponse(
-        message="Verification email sent. Please check your inbox to complete binding.",
+        message="We sent a link to this address. Open it where you are signed in to this "
+        "account to add the address.",
         email=normalized_email,
         email_verified=False,
     )

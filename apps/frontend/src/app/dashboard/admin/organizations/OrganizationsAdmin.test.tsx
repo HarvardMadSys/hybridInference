@@ -367,7 +367,7 @@ describe('a new organization', () => {
     fireEvent.click(screen.getByRole('button', { name: 'New organization' }));
     const dialog = await screen.findByRole('dialog', { name: 'New organization' });
     expect(
-      within(dialog).getByText(/Each SSO_PROVIDERS entry belongs to an organization/),
+      within(dialog).getByText(/Each SSO provider entry belongs to an organization/),
     ).toBeVisible();
     expect(within(dialog).getByRole('button', { name: 'Create organization' })).toBeDisabled();
   });

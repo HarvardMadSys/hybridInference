@@ -1,15 +1,25 @@
 'use client';
 
 import { useState, type KeyboardEvent, type PointerEvent } from 'react';
+import { useTheme } from '@/components/providers/ThemeProvider';
 import type { ModelTraffic, PublicStats } from '@/lib/api/publicStats';
 import { fill } from '@/lib/utils/interpolate';
-import { KIND_COLORS } from './format';
+import { KIND_COLORS, type Appearance } from './format';
 import { useStatsFormat, type StatsFormat } from './useStatsFormat';
 
 type Metric = 'tokens' | 'requests';
 
+/**
+ * The columns of the table, shared by every row so they line up: on a phone the
+ * model and its total, with the day bars across the row below; from `sm` the
+ * model, total, share and bars side by side.
+ */
+const COLUMNS =
+  'grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 sm:grid-cols-[minmax(0,13rem)_5.5rem_4rem_minmax(0,1fr)]';
+
 const BAR = KIND_COLORS.coding;
-const BAR_ACTIVE = '#1b4f8f';
+/** The day under the pointer stands out from the card: darker on light, lighter on dark. */
+const BAR_ACTIVE: Record<Appearance, string> = { light: '#1b4f8f', dark: '#9dc8f7' };
 
 function daily(series: ModelTraffic, metric: Metric): number[] {
   return metric === 'tokens' ? series.daily_tokens : series.daily_requests;
@@ -32,6 +42,7 @@ function DailyBars({
 }) {
   const f = useStatsFormat();
   const { t } = f;
+  const appearance = useTheme().resolvedTheme;
   const [active, setActive] = useState<number | null>(null);
   const n = values.length;
   const max = Math.max(...values, 1);
@@ -94,7 +105,7 @@ function DailyBars({
               y={100 - h}
               width={1 - gap}
               height={h}
-              fill={i === active ? BAR_ACTIVE : BAR}
+              fill={i === active ? BAR_ACTIVE[appearance] : BAR}
               // The first and last days are cut by the window, as in the daily chart.
               fillOpacity={i === 0 || i === n - 1 ? 0.35 : 1}
             />
@@ -212,7 +223,7 @@ export function ModelTrafficSection({
         {open && (
           <div className="min-w-0 rounded-2xl border border-gray-200 bg-white p-5 shadow-sm sm:p-6">
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-              <h3 className="text-sm font-semibold text-gray-900">
+              <h3 id="stats-models-table" className="text-sm font-semibold text-gray-900">
                 {metric === 'tokens'
                   ? t('stats.models.tokens_per_day', 'Tokens per day, by model')
                   : t('stats.models.requests_per_day', 'Requests per day, by model')}
@@ -237,55 +248,69 @@ export function ModelTrafficSection({
                 ))}
               </div>
             </div>
-            <div className="overflow-x-auto">
-              <table className="w-full text-sm">
-                <thead>
-                  <tr className="border-b border-gray-200 text-left text-xs uppercase tracking-wide text-gray-500">
-                    <th className="py-2 pr-4 font-medium">{t('stats.model', 'Model')}</th>
-                    <th className="py-2 pr-4 text-right font-medium">
-                      {metric === 'tokens'
-                        ? t('stats.tokens', 'Tokens')
-                        : t('stats.requests', 'Requests')}
-                    </th>
-                    <th className="hidden py-2 pr-4 text-right font-medium sm:table-cell">
-                      {t('stats.models.share', 'Share')}
-                    </th>
-                    <th className="w-1/2 py-2 font-medium">
-                      {t('stats.models.per_day', 'Per day')}
-                    </th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {rows.map((r) => (
-                    <tr key={r.key} className="border-b border-gray-100">
-                      <td
-                        className={`py-2 pr-4 ${r.key === '__other__' ? 'text-gray-600' : 'font-mono text-[13px] text-gray-900'}`}
-                      >
-                        {r.label}
-                      </td>
-                      <td className="py-2 pr-4 text-right tabular-nums text-gray-700">
-                        {f.compact(r.series[metric])}
-                      </td>
-                      <td className="hidden py-2 pr-4 text-right tabular-nums text-gray-600 sm:table-cell">
-                        {f.percent(all(metric) ? r.series[metric] / all(metric) : 0)}
-                      </td>
-                      <td className="py-2">
-                        <DailyBars
-                          label={r.label}
-                          dates={dates}
-                          values={daily(r.series, metric)}
-                          metric={metric}
-                        />
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+            {/* A table by role, so each row can wrap its bars below it on a phone. */}
+            <div role="table" aria-labelledby="stats-models-table" className="text-sm">
+              <div role="rowgroup">
+                <div
+                  role="row"
+                  className={`${COLUMNS} border-b border-gray-200 py-2 text-left text-xs uppercase tracking-wide text-gray-500`}
+                >
+                  <span role="columnheader" className="font-medium">
+                    {t('stats.model', 'Model')}
+                  </span>
+                  <span role="columnheader" className="text-right font-medium">
+                    {metric === 'tokens'
+                      ? t('stats.tokens', 'Tokens')
+                      : t('stats.requests', 'Requests')}
+                  </span>
+                  <span role="columnheader" className="hidden text-right font-medium sm:block">
+                    {t('stats.models.share', 'Share')}
+                  </span>
+                  {/* On a phone the bars sit below each row, under no heading of
+                      their own; a screen reader still hears the column's name. */}
+                  <span role="columnheader" className="sr-only font-medium sm:not-sr-only">
+                    {t('stats.models.per_day', 'Per day')}
+                  </span>
+                </div>
+              </div>
+              <div role="rowgroup">
+                {rows.map((r) => (
+                  <div
+                    key={r.key}
+                    role="row"
+                    className={`${COLUMNS} gap-y-1.5 border-b border-gray-100 py-2`}
+                  >
+                    <span
+                      role="cell"
+                      className={`break-words ${r.key === '__other__' ? 'text-gray-600' : 'font-mono text-[13px] text-gray-900'}`}
+                    >
+                      {r.label}
+                    </span>
+                    <span role="cell" className="text-right tabular-nums text-gray-700">
+                      {f.compact(r.series[metric])}
+                    </span>
+                    <span
+                      role="cell"
+                      className="hidden text-right tabular-nums text-gray-600 sm:block"
+                    >
+                      {f.percent(all(metric) ? r.series[metric] / all(metric) : 0)}
+                    </span>
+                    <span role="cell" className="col-span-2 sm:col-span-1">
+                      <DailyBars
+                        label={r.label}
+                        dates={dates}
+                        values={daily(r.series, metric)}
+                        metric={metric}
+                      />
+                    </span>
+                  </div>
+                ))}
+              </div>
             </div>
             <p className="mt-3 text-xs text-gray-500">
               {t(
                 'stats.models.footnote',
-                "Each row is scaled to that model's busiest day. The first and last days are partial and drawn lighter. Hover or focus a row's bars for a day's value.",
+                "Each row is scaled to that model's busiest day. The first and last days are partial and drawn fainter. Hover or focus a row's bars for a day's value.",
               )}
             </p>
           </div>

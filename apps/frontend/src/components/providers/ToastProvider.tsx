@@ -2,6 +2,7 @@
 
 import { useSyncExternalStore } from 'react';
 import toast, { ToastBar, Toaster } from 'react-hot-toast';
+import { useTheme } from './ThemeProvider';
 import { useT } from './useT';
 
 // Tailwind's `sm` breakpoint: below it the console lays itself out for a phone.
@@ -24,6 +25,26 @@ const isWideViewport = () => wideViewport()?.matches ?? false;
 // so the guess only has to be a valid one.
 const isWideOnServer = () => false;
 
+const LIGHT_TOAST_STYLE = {
+  background: '#fff',
+  color: '#363636',
+  boxShadow: '0 4px 6px -1px rgb(0 0 0 / 0.1), 0 2px 4px -2px rgb(0 0 0 / 0.1)',
+  border: '1px solid #e5e7eb',
+  borderRadius: '0.5rem',
+  padding: '12px 16px',
+};
+
+// Matches --console-surface / --console-text / --console-border in console-theme.css
+// because the toaster mounts outside `.console-theme`.
+const DARK_TOAST_STYLE = {
+  background: '#182230',
+  color: '#eef2f7',
+  boxShadow: '0 4px 12px -1px rgb(0 0 0 / 0.45), 0 2px 6px -2px rgb(0 0 0 / 0.35)',
+  border: '1px solid #354356',
+  borderRadius: '0.5rem',
+  padding: '12px 16px',
+};
+
 /**
  * Toasts sit along the bottom edge, never the top.
  *
@@ -38,6 +59,9 @@ const isWideOnServer = () => false;
 export function ToastProvider() {
   // `t` is each toast below; the catalog check reads `translate(...)` too.
   const translate = useT();
+  const { resolvedTheme } = useTheme();
+  const isDark = resolvedTheme === 'dark';
+  const toastStyle = isDark ? DARK_TOAST_STYLE : LIGHT_TOAST_STYLE;
   const wide = useSyncExternalStore(subscribeToViewport, isWideViewport, isWideOnServer);
 
   return (
@@ -45,30 +69,23 @@ export function ToastProvider() {
       position={wide ? 'bottom-right' : 'bottom-center'}
       toastOptions={{
         duration: 4000,
-        style: {
-          background: '#fff',
-          color: '#363636',
-          boxShadow: '0 4px 6px -1px rgb(0 0 0 / 0.1), 0 2px 4px -2px rgb(0 0 0 / 0.1)',
-          border: '1px solid #e5e7eb',
-          borderRadius: '0.5rem',
-          padding: '12px 16px',
-        },
+        style: toastStyle,
         success: {
           iconTheme: {
             primary: '#10b981',
-            secondary: '#fff',
+            secondary: isDark ? '#182230' : '#fff',
           },
         },
         error: {
           iconTheme: {
             primary: '#ef4444',
-            secondary: '#fff',
+            secondary: isDark ? '#182230' : '#fff',
           },
         },
       }}
     >
       {(t) => (
-        <ToastBar toast={t}>
+        <ToastBar toast={t} style={toastStyle}>
           {({ icon, message }) => (
             <>
               {icon}
@@ -80,7 +97,11 @@ export function ToastProvider() {
                 type="button"
                 onClick={() => toast.remove(t.id)}
                 aria-label={translate('chrome.toast.dismiss', 'Dismiss notification')}
-                className="-mr-1 shrink-0 rounded-md p-1 text-gray-400 transition-colors hover:bg-gray-100 hover:text-gray-700"
+                className={`-mr-1 shrink-0 rounded-md p-1 transition-colors ${
+                  isDark
+                    ? 'text-[#b0bdce] hover:bg-[#273549] hover:text-[#eef2f7]'
+                    : 'text-gray-500 hover:bg-gray-100 hover:text-gray-700'
+                }`}
               >
                 <svg className="h-4 w-4" viewBox="0 0 20 20" fill="currentColor" aria-hidden>
                   <path d="M6.28 5.22a.75.75 0 0 0-1.06 1.06L8.94 10l-3.72 3.72a.75.75 0 1 0 1.06 1.06L10 11.06l3.72 3.72a.75.75 0 1 0 1.06-1.06L11.06 10l3.72-3.72a.75.75 0 0 0-1.06-1.06L10 8.94 6.28 5.22Z" />

@@ -52,6 +52,14 @@ function catalogEntry(value: unknown = CATALOG): ConfigEntry {
     updated_at: null,
     updated_by: null,
     document: true,
+    locked: false,
+    choices: [],
+    case_sensitive: false,
+    applies_when: null,
+    origin: 'static',
+    security_relevant: false,
+    group: null,
+    apply_mode: 'restart',
   };
 }
 

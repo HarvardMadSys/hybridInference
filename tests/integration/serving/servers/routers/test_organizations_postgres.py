@@ -19,6 +19,7 @@ import pytest
 from fastapi import HTTPException, Request
 
 from serving import organizations as organization_rules, quota
+from serving.auth.mail_links import hash_link_token
 from serving.servers.auth import generate_api_key, hash_api_key, verify_api_key
 from serving.storage.base import CostIncrement
 from tests.fixtures import organizations_app as fixtures
@@ -389,7 +390,7 @@ async def test_a_member_neither_deletes_its_account_nor_changes_its_email(
     # A change asked for before the account joined, whose link comes after.
     token = secrets.token_urlsafe(32)
     await store.create_verification_token(
-        token=token,
+        token_hash=hash_link_token(token),
         user_id=alice_id,
         expires_at=datetime.now(UTC) + timedelta(hours=1),
         pending_email="alice@elsewhere.org",
@@ -401,12 +402,17 @@ async def test_a_member_neither_deletes_its_account_nor_changes_its_email(
     bound = await alice.post(
         "/auth/email/bind", json={"email": "alice@elsewhere.org"}, headers=alice_headers
     )
-    followed = await alice.get("/auth/verify-email", params={"token": token})
+    # Opening the link changes nothing; confirming it is refused.
+    opened = await alice.get("/auth/verify-email", params={"token": token})
+    confirmed = await alice.post(
+        "/auth/email/bind/confirm", json={"token": token}, headers=alice_headers
+    )
 
     assert deleted.status_code == 403
     assert "administrator of the organization" in deleted.json()["detail"]
     assert bound.status_code == 403
-    assert followed.status_code == 403
+    assert (opened.status_code, opened.json()["email_verified"]) == (200, False)
+    assert confirmed.status_code == 403
     account = await store.get_user_by_id(alice_id)
     assert (account["status"], account["email"]) == ("active", EMAIL)
 
@@ -540,9 +546,9 @@ async def test_giving_the_role_asks_the_platform_administrator_to_confirm(
     """The role stays after the session that gave it: a session alone does not give it."""
     from serving.config.settings import get_settings
 
-    monkeypatch.setenv("ADMIN_TOKEN", "org-itest-admin-token")
+    monkeypatch.setenv("ADMIN_TOKEN", "org-itest-admin-token-0123456789abc")
     get_settings.cache_clear()
-    token = {"Authorization": "Bearer org-itest-admin-token"}
+    token = {"Authorization": "Bearer org-itest-admin-token-0123456789abc"}
     root, headers, _ = await _platform_admin(app, store)
     made = await _make_organization(root, headers)
     organization_id = made["organization"]["id"]
@@ -670,10 +676,12 @@ async def test_an_administrator_sees_the_usage_of_the_members_and_never_their_co
         "key_name",
         "model_id",
         "status_code",
+        "model_queued",
         "prompt_tokens",
         "completion_tokens",
         "cost_usd",
     }
+    assert one["model_queued"] is False
     rest = await alice.get(
         f"/user/organization/usage/requests?limit=4&before={page['next_before']}", headers=headers
     )

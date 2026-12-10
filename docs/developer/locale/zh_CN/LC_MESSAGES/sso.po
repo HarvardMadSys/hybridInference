@@ -96,6 +96,22 @@ msgstr ""
 
 #: ../developer/sso.md:46
 msgid ""
+"No other host of the site may set these cookies: one that could would finish "
+"its own sign-in in someone else's browser. Behind HTTPS (`COOKIE_SECURE` "
+"on) their names take the `__Host-` prefix, which a browser accepts only "
+"from the host itself. With `COOKIE_DOMAIN` they take `__Secure-`, which "
+"every host under that domain can set, so name a domain whose every host "
+"you trust. A callback that carries one of these cookies more than once completes "
+"nothing and ends as **The sign-in took too long**. So, once, does a sign-in "
+"still in progress when the gateway is upgraded to these names."
+msgstr ""
+"站点的任何其他主机都不能设置这些 cookie：能设置它们的主机，就能在别人的浏览器里完成它自己发起的登录。在 HTTPS 之后（`COOKIE_SECURE` "
+"开启），它们的名字带 `__Host-` 前缀，浏览器只接受本主机设置的这种 cookie。设置了 `COOKIE_DOMAIN` 时，它们带 "
+"`__Secure-` 前缀，该域下的每个主机都能设置，因此只应填写其下每个主机都可信的域。回调若携带其中某个 cookie 超过一份，就什么也"
+"不完成，并以 **登录已超时** 结束。网关升级到这些名字时仍在进行中的登录，也会这样结束一次。"
+
+#: ../developer/sso.md:46
+msgid ""
 "The sign-in page shows **Log in with SSO** once the provider is saved; "
 "until the secret is stored and the gateway restarted, it reports that "
 "single sign-on is unavailable. A user enters their work or school email "
@@ -308,6 +324,72 @@ msgid "Role of an account created at first sign-in: `free`, `pro` or `internal`"
 msgstr "第一次登录时创建的账号的角色：`free`、`pro` 或 `internal`"
 
 #: ../developer/sso.md:76
+msgid "Where the gateway connects"
+msgstr "网关连接到哪里"
+
+#: ../developer/sso.md:78
+msgid ""
+"The gateway calls the provider itself: it reads the discovery document at"
+" the issuer, exchanges the sign-in code at the token endpoint, fetches "
+"the signing keys from `jwks_uri`, and may ask the UserInfo endpoint for "
+"the email. These requests connect directly, never through `HTTP_PROXY` or"
+" `HTTPS_PROXY`, follow no redirect, and are checked against the address "
+"each connection reaches, after the name is resolved:"
+msgstr ""
+"网关会自己调用身份提供方：从 issuer 读取 discovery 文档，在 token 接口用登录码换取 token，从 `jwks_uri` "
+"获取签名密钥，还可能向 UserInfo 接口查询邮箱。这些请求直接建立连接，从不经过 `HTTP_PROXY` 或 "
+"`HTTPS_PROXY`，不跟随重定向，并且在域名解析之后，按每个连接实际到达的地址进行检查："
+
+#: ../developer/sso.md:85
+msgid "A cloud metadata address is always refused."
+msgstr "云实例元数据地址一律拒绝。"
+
+#: ../developer/sso.md:86
+msgid ""
+"The issuer may be on a private or loopback address, such as a provider on"
+" the organization's own network, while "
+"`ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS` is on, as it is by default. With "
+"it off, the issuer must be on a public address: see [Routing "
+"tab](configuration.md#routing-tab)."
+msgstr ""
+"`ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS` 开启时（默认开启），issuer 可以位于私有地址或 loopback "
+"地址，例如机构自己网络中的身份提供方。关闭后，issuer 必须位于公网地址：见 [Routing "
+"标签页](configuration.md#routing-tab)。"
+
+#: ../developer/sso.md:90
+msgid ""
+"The token, JWKS and UserInfo endpoints may be on a private or loopback "
+"address only when the issuer answered from one. A discovery document "
+"served from a public address cannot send the gateway, and the client "
+"secret with it, into the gateway's own network."
+msgstr ""
+"只有当 issuer 本身是从私有地址或 loopback 地址应答的，token、JWKS 和 UserInfo "
+"接口才可以位于这类地址。从公网地址提供的 discovery 文档无法把网关连同 client secret 一起引向网关自己所在的网络。"
+
+#: ../developer/sso.md:94
+msgid ""
+"Those endpoints must use `https`. `http` on `localhost` is accepted only "
+"when the issuer itself is `http` on `localhost`."
+msgstr ""
+"这些接口必须使用 `https`。只有当 issuer 本身是 `localhost` 上的 `http` 时，才接受 `localhost` 上的 "
+"`http`。"
+
+#: ../developer/sso.md:97
+msgid ""
+"The authorization endpoint is only where the browser is sent, and follows"
+" the issuer's rule. TLS trusts the public certificate authorities of the "
+"backend's `certifi` bundle; for a private authority, set `SSL_CERT_FILE` "
+"in the backend's environment to a bundle that includes it and the public "
+"authorities. A refused discovery, token or JWKS request makes the "
+"provider unavailable, a refused UserInfo request leaves the sign-in "
+"without an email, and the gateway's log names the refused address."
+msgstr ""
+"authorization 接口只是浏览器被转去的地方，遵循与 issuer 相同的规则。TLS "
+"信任后端 `certifi` 证书包中的公共证书颁发机构；使用私有证书颁发机构时，请在后端环境中把 `SSL_CERT_FILE` "
+"设为一个同时包含该机构和这些公共机构的证书包。discovery、token 或 JWKS 请求被拒绝时，该身份提供方不可用；UserInfo "
+"请求被拒绝时，这次登录不带邮箱继续；网关日志会写明被拒绝的地址。"
+
+#: ../developer/sso.md:76
 msgid "What a sign-in does"
 msgstr "一次登录会发生什么"
 
@@ -382,21 +464,50 @@ msgstr ""
 "`\"require_approval\": false`。"
 
 #: ../developer/sso.md:97
+msgid ""
+"The account's display name is the provider's `name` claim. Characters "
+"that [no display name may hold](database.md#settings-and-first-run-setup)"
+" are cleaned out rather than refused, so the member still signs in: a "
+"tab, a line break or another separator becomes a space, the others are "
+"dropped, as is a lone surrogate (U+D800 to U+DFFF), which the database "
+"cannot store, and the name is cut to 50 characters. Only the claim's "
+"first 1,000 characters are read, and a name shorter than 2 characters "
+"once cleaned is not kept."
+msgstr ""
+"账号的显示名称取自身份提供方的 `name` claim。其中[任何显示名称都不能含有的字符](database.md#settings-and-"
+"first-run-setup)会被清理掉而不是拒绝，成员照常登录：制表符、换行符或其他分隔符变成空格，其余的直接删除，数据库无法存储的孤立代理项（U+D800"
+" 到 U+DFFF）也一并删除，名称截断为 50 个字符。只读取该 claim 的前 1,000 个字符；清理后不足 2 个字符的名称不予保存。"
+
+#: ../developer/sso.md:97
 msgid "Link existing accounts without asking"
 msgstr "不询问就关联已有账号"
 
-#: ../developer/sso.md:99
+#: ../developer/sso.md:135
 msgid ""
 "With `auto_link` on, an active account with the same email is linked at "
-"once when the deployment requires email verification, the account's email"
-" is verified, and the account is not an administrator. Leave it off if "
-"the deployment has ever run without email verification (accounts "
-"registered then were marked verified without proof), or if the "
-"organization reassigns email addresses (a new member would get the "
-"previous holder's account)."
+"once when the deployment requires email verification, the account's email "
+"is verified, and the account is not an administrator. Leave it off if the "
+"deployment ran without email verification on an earlier release (sign-up "
+"then marked every address verified without proof), or if the organization "
+"reassigns email addresses (a new member would get the previous holder's "
+"account)."
 msgstr ""
 "开启 `auto_link` "
-"后，当部署要求邮箱验证、账号邮箱已验证且账号不是管理员时，邮箱相同的活跃账号会被立即关联。以下两种情况请保持关闭：部署曾在不要求邮箱验证的情况下运行过（那段时间注册的账号未经验证就被标记为已验证）；或者组织会把邮箱地址重新分配给别人（新成员会拿到前任持有者的账号）。"
+"后，当部署要求邮箱验证、账号邮箱已验证且账号不是管理员时，邮箱相同的活跃账号会被立即关联。以下两种情况请保持关闭：部署在早期版本上曾不要求邮箱验证运行过（那时注册会不经验证就把每个地址标记为已验证）；或者组织会把邮箱地址重新分配给别人（新成员会拿到前任持有者的账号）。"
+
+#: ../developer/sso.md:106
+msgid ""
+"An address added to an existing account in **Account Settings** counts as "
+"verified once that account, signed in, confirms the link mailed to it. "
+"Earlier releases added it as soon as anyone opened the link, a mail "
+"scanner included, so an address added then may not be its account "
+"owner's. If the deployment ran one of them, check the accounts that the "
+"`request_bind_email` entries of the audit log name before you turn "
+"`auto_link` on."
+msgstr ""
+"在 **Account Settings** "
+"中给已有账号添加的地址，要等该账号在登录状态下确认了发到这个地址的链接，才算已验证。早先的版本只要有人打开链接（包括邮件扫描程序）就会添加这个地址，所以那时添加的地址未必属于账号的主人。如果部署运行过这样的版本，请在开启 "
+"`auto_link` 之前，先检查审计日志中 `request_bind_email` 条目所指的账号。"
 
 #: ../developer/sso.md:106
 msgid "Providers that do not report a verified email"
@@ -569,6 +680,14 @@ msgstr ""
 "`http://localhost:8081/realms/<realm>`，`domains` 覆盖该用户的邮箱；存好 client "
 "secret，重启网关，再用 **Log in with SSO** 登录。"
 
+#: ../developer/sso.md:229
+msgid ""
+"The gateway reaches Keycloak on `localhost` only while "
+"`ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS` is on, as it is by default."
+msgstr ""
+"只有在 `ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS` 开启时（默认开启），网关才能访问 `localhost`"
+" 上的 Keycloak。"
+
 #: ../developer/sso.md:201
 msgid "When a sign-in is refused"
 msgstr "登录被拒绝时"
@@ -593,10 +712,13 @@ msgstr "SSO 登录暂时不可用"
 
 #: ../developer/sso.md
 msgid ""
-"The provider cannot be reached, the client secret setting is empty, the "
-"gateway has not restarted since the secret was stored, or `FRONTEND_URL` "
-"is not an absolute URL"
-msgstr "连不上身份提供方，client secret 设置为空，保存密钥之后网关还没有重启，或者 `FRONTEND_URL` 不是绝对地址"
+"The provider cannot be reached, its address or an endpoint it names is "
+"refused (see [Where the gateway connects](#where-the-gateway-connects)), "
+"the client secret setting is empty, the gateway has not restarted since "
+"the secret was stored, or `FRONTEND_URL` is not an absolute URL"
+msgstr ""
+"连不上身份提供方，它的地址或它指定的某个接口被拒绝（见[网关连接到哪里](#where-the-gateway-"
+"connects)），client secret 设置为空，保存密钥之后网关还没有重启，或者 `FRONTEND_URL` 不是绝对地址"
 
 #: ../developer/sso.md
 msgid "The sign-in took too long"

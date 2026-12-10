@@ -164,39 +164,28 @@ async def test_declared_effort_reaches_upstream(effort_client, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_undeclared_effort_is_dropped_not_forwarded(effort_client, monkeypatch):
-    """``medium`` is a real Anthropic level and not a glm-5.3 one.
-
-    Forwarding it would make the upstream 400 a request whose only fault is a
-    CLI flag nobody can trace; clamping it to a neighbour would silently change
-    what the user asked for. It is dropped, and the turn still runs.
-    """
-    captured = _patch_upstream(monkeypatch)
-    body = _body(REASONING_MODEL, output_config={"effort": "medium"})
-
-    r = await effort_client.post("/v1/messages", json=body, headers=_auth())
-
-    assert r.status_code == 200
-    assert "reasoning_effort" not in captured["json"]
-
-
-@pytest.mark.asyncio
-async def test_effort_dropped_for_model_without_the_parameter(effort_client, monkeypatch):
-    captured = _patch_upstream(monkeypatch)
-    body = _body(PLAIN_MODEL, output_config={"effort": "low"})
-
-    r = await effort_client.post("/v1/messages", json=body, headers=_auth())
-
-    assert r.status_code == 200
-    assert "reasoning_effort" not in captured["json"]
-
-
-@pytest.mark.asyncio
-async def test_no_effort_sends_no_parameter(effort_client, monkeypatch):
-    """Auto stays auto: an unset effort adds nothing to the upstream body."""
+@pytest.mark.parametrize(
+    ("model", "extra"),
+    [
+        # medium is a real Anthropic level and not a glm-5.3 one. Forwarding it
+        # would make the upstream 400 a request whose only fault is a CLI flag;
+        # clamping it would silently change what the user asked for.
+        pytest.param(
+            REASONING_MODEL, {"output_config": {"effort": "medium"}}, id="undeclared-level"
+        ),
+        pytest.param(
+            PLAIN_MODEL, {"output_config": {"effort": "low"}}, id="model-without-the-parameter"
+        ),
+        # Auto stays auto: an unset effort adds nothing to the upstream body.
+        pytest.param(REASONING_MODEL, {}, id="no-effort"),
+    ],
+)
+async def test_the_effort_is_dropped_and_the_turn_still_runs(
+    effort_client, monkeypatch, model, extra
+):
     captured = _patch_upstream(monkeypatch)
 
-    r = await effort_client.post("/v1/messages", json=_body(REASONING_MODEL), headers=_auth())
+    r = await effort_client.post("/v1/messages", json=_body(model, **extra), headers=_auth())
 
     assert r.status_code == 200
     assert "reasoning_effort" not in captured["json"]

@@ -23,7 +23,7 @@ from .protocols import RouterProtocol, RouteTableRefreshable, RoutingRequestOpti
 from .route_scope import RouteScopeView, scope_view_for_endpoints
 from .route_table import EffectiveRoute, RouteTableView
 from .routers import FixedRouter, RoutingObservation
-from .strategies import FixedRatioStrategy
+from .strategies.weight import FixedRatioStrategy
 
 __all__ = [
     "BackendDispatch",

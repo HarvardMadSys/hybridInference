@@ -12,11 +12,11 @@ from httpx import ASGITransport, AsyncClient
 
 from routing.routers import FixedRouter
 from serving.adapters.base import BaseAdapter, ModelConfig
-from serving.servers import registry
 from serving.servers.auth import optional_verify_api_key
 from serving.servers.deps import AppServices, get_current_user
 from serving.servers.routers import models, user_routes
 from serving.utils import context as req_ctx
+from tests.fixtures.model_catalog import register_models_file
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -236,7 +236,7 @@ async def test_models_openai_provider_is_preserved_for_gpt_style_entry(tmp_path,
     monkeypatch.setenv("CLI_PROXY_API_KEY", "sk-test")
 
     router = FixedRouter()
-    registry.register_from_models_yaml(router, p)
+    register_models_file(router, p)
 
     app = FastAPI()
     app.state.services = AppServices(router=router, db_logger=None)  # type: ignore[attr-defined]
@@ -267,7 +267,7 @@ async def test_example_chat_is_public_but_unpriced_external_route_stays_restrict
     example_models = (
         Path(__file__).resolve().parents[5] / "distributions/example/config/models.json"
     )
-    registry.register_from_models_yaml(router, example_models)
+    register_models_file(router, example_models)
 
     remote_models = tmp_path / "remote-models.yaml"
     remote_models.write_text(
@@ -282,7 +282,7 @@ async def test_example_chat_is_public_but_unpriced_external_route_stays_restrict
         "        api_key: test-key\n"
         "        provider_model_id: upstream-model\n"
     )
-    registry.register_from_models_yaml(router, remote_models)
+    register_models_file(router, remote_models)
 
     assert router.routes["example-chat"].required_role == "free"
     assert router.routes["unconfigured-remote"].required_role == "pro"
@@ -427,33 +427,40 @@ def _build_admin_app(user_ctx: dict | None) -> FastAPI:
 
 
 @pytest.mark.asyncio
-async def test_admin_only_hidden_no_auth():
-    """Admin-only route not listed when user_ctx is None (unauthenticated)."""
-    app = _build_admin_app(user_ctx=None)
+@pytest.mark.parametrize(
+    ("user_ctx", "secret_listed"),
+    [
+        pytest.param(None, False, id="hidden-without-auth"),
+        pytest.param(
+            {"is_admin": True, "role": "admin", "user_id": "admin-user"},
+            True,
+            id="visible-to-admin",
+        ),
+    ],
+)
+async def test_admin_only_route_listing(user_ctx, secret_listed):
+    """An admin-only route is listed only when user_ctx has is_admin=True."""
+    app = _build_admin_app(user_ctx=user_ctx)
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.get("/v1/models")
         assert resp.status_code == status.HTTP_200_OK
         ids = [m["id"] for m in resp.json()["data"]]
         assert "public-model" in ids
-        assert "secret-model" not in ids
+        assert ("secret-model" in ids) is secret_listed
 
 
 @pytest.mark.asyncio
-async def test_admin_only_visible_to_admin():
-    """Admin-only route listed when user_ctx has is_admin=True."""
-    app = _build_admin_app(user_ctx={"is_admin": True, "role": "admin", "user_id": "admin-user"})
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.get("/v1/models")
-        assert resp.status_code == status.HTTP_200_OK
-        ids = [m["id"] for m in resp.json()["data"]]
-        assert "public-model" in ids
-        assert "secret-model" in ids
-
-
-@pytest.mark.asyncio
-async def test_models_runtime_visibility_override_hides_model_for_free_user():
+@pytest.mark.parametrize(
+    ("auth_dependency", "surface", "path"),
+    [
+        pytest.param(optional_verify_api_key, models.router, "/v1/models", id="v1-models"),
+        pytest.param(get_current_user, user_routes.router, "/user/models", id="user-models"),
+    ],
+)
+async def test_runtime_visibility_override_hides_model_for_free_user(
+    auth_dependency, surface, path
+):
     router = FixedRouter()
     visible = _Adapter(_cfg(id="visible-model"))
     hidden = _Adapter(_cfg(id="runtime-hidden-model"))
@@ -466,16 +473,16 @@ async def test_models_runtime_visibility_override_hides_model_for_free_user():
         db_logger=None,
         model_visibility_resolver=_VisibilityResolver({"runtime-hidden-model": "admin"}),
     )
-    app.dependency_overrides[optional_verify_api_key] = lambda: {
+    app.dependency_overrides[auth_dependency] = lambda: {
         "authenticated": True,
         "role": "free",
         "user_id": "free-user",
     }
-    app.include_router(models.router)
+    app.include_router(surface)
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.get("/v1/models")
+        resp = await client.get(path)
 
     assert resp.status_code == status.HTTP_200_OK
     ids = [m["id"] for m in resp.json()["data"]]
@@ -509,37 +516,6 @@ async def test_models_runtime_visibility_override_uses_canonical_model_id_for_al
     assert resp.status_code == status.HTTP_200_OK
     ids = [m["id"] for m in resp.json()["data"]]
     assert "canonical-model" not in ids
-
-
-@pytest.mark.asyncio
-async def test_user_models_runtime_visibility_override_hides_model_for_free_user():
-    router = FixedRouter()
-    visible = _Adapter(_cfg(id="visible-model"))
-    hidden = _Adapter(_cfg(id="runtime-hidden-model"))
-    router.register_route("visible-model", [(visible, 1.0)])
-    router.register_route("runtime-hidden-model", [(hidden, 1.0)])
-
-    app = FastAPI()
-    app.state.services = AppServices(  # type: ignore[attr-defined]
-        router=router,
-        db_logger=None,
-        model_visibility_resolver=_VisibilityResolver({"runtime-hidden-model": "admin"}),
-    )
-    app.dependency_overrides[get_current_user] = lambda: {
-        "authenticated": True,
-        "role": "free",
-        "user_id": "free-user",
-    }
-    app.include_router(user_routes.router)
-
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.get("/user/models")
-
-    assert resp.status_code == status.HTTP_200_OK
-    ids = [m["id"] for m in resp.json()["data"]]
-    assert "visible-model" in ids
-    assert "runtime-hidden-model" not in ids
 
 
 @pytest.mark.asyncio
@@ -693,3 +669,54 @@ async def test_embedding_model_list_hides_admin_only_model_from_free_user():
 
     assert response.status_code == status.HTTP_200_OK
     assert response.json()["data"] == []
+
+
+@pytest.mark.asyncio
+async def test_models_never_name_a_routes_lab_machine():
+    """A lab route's machine is an admin's business: /v1/models says nothing of it."""
+    router = FixedRouter()
+    cloud = _Adapter(_cfg(id="batchy"))
+    lab_cfg = _cfg(id="batchy", provider="labprov")
+    lab_cfg.route_metadata = {"lab_machine": "lab-secret-box"}
+    router.register_route("batchy", [(cloud, 1.0), (_Adapter(lab_cfg), 1.0)])
+    app = FastAPI()
+    app.state.services = AppServices(router=router, db_logger=None)  # type: ignore[attr-defined]
+    app.include_router(models.router)
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.get("/v1/models")
+
+    assert resp.status_code == status.HTTP_200_OK
+    assert any(model["id"] == "batchy" for model in resp.json()["data"])
+    assert "lab_machine" not in resp.text
+    assert "lab-secret-box" not in resp.text
+
+
+@pytest.mark.asyncio
+async def test_a_model_is_described_by_a_route_interactive_requests_reach():
+    """A lab route listed first does not lend the model its provider or media support."""
+    router = FixedRouter()
+    lab_cfg = _cfg(id="batchy", provider="labprov")
+    lab_cfg.route_metadata = {"lab_machine": "lab-a"}
+    lab_cfg.input_modalities = ["text", "image"]
+    cloud_cfg = _cfg(id="batchy", provider="cloudprov")
+    cloud_cfg.input_modalities = ["text"]
+    router.register_route("batchy", [(_Adapter(lab_cfg), 1.0), (_Adapter(cloud_cfg), 1.0)])
+    lab_only_cfg = _cfg(id="lab-only", provider="labprov")
+    lab_only_cfg.route_metadata = {"lab_machine": "lab-a"}
+    router.register_route("lab-only", [(_Adapter(lab_only_cfg), 1.0)])
+    app = FastAPI()
+    app.state.services = AppServices(router=router, db_logger=None)  # type: ignore[attr-defined]
+    app.include_router(models.router)
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.get("/v1/models")
+
+    assert resp.status_code == status.HTTP_200_OK
+    listed = {model["id"]: model for model in resp.json()["data"]}
+    assert listed["batchy"]["owned_by"] == "cloudprov"
+    assert listed["batchy"]["input_modalities"] == ["text"]
+    # A model with nothing but lab routes is still described by one.
+    assert listed["lab-only"]["owned_by"] == "labprov"

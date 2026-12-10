@@ -8,35 +8,14 @@ import { useAuth } from '@/components/providers';
 import { useLocale } from '@/components/providers/LocaleProvider';
 import { useChooseLocale } from '@/components/providers/localeChoice';
 import { useTheme } from '@/components/providers/ThemeProvider';
-import type { Locale } from '@/lib/i18n/locales';
+import { LOCALE_NAMES, SUPPORTED_LOCALES, type Locale } from '@/lib/i18n/locales';
 import { useT } from '@/components/providers/useT';
 import type { AccountSummary } from '@/lib/api/auth';
+import { UserAvatar } from '@/components/ui/UserAvatar';
 import { getErrorMessage } from '@/lib/utils/errors';
 import { fill } from '@/lib/utils/interpolate';
 import { userAccountLabel, userDisplayName } from '@/lib/utils/userLabel';
 import { roleLabel } from '@/lib/utils/roleLabel';
-
-function Initial({ name, avatarUrl }: { name: string; avatarUrl?: string | null }) {
-  if (avatarUrl && avatarUrl.startsWith('data:image/')) {
-    return (
-      // eslint-disable-next-line @next/next/no-img-element
-      <img
-        src={avatarUrl}
-        alt=""
-        aria-hidden="true"
-        className="h-7 w-7 shrink-0 rounded-full object-cover ring-1 ring-gray-900/10"
-      />
-    );
-  }
-  return (
-    <span
-      aria-hidden="true"
-      className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-gray-900 text-xs font-semibold uppercase text-white"
-    >
-      {name.slice(0, 1) || '?'}
-    </span>
-  );
-}
 
 function MenuIcon({ kind }: { kind: 'settings' | 'appearance' | 'language' }) {
   const paths = {
@@ -280,7 +259,7 @@ export function AccountMenu() {
       >
         <MenuIcon kind={kind} />
         <span className="flex-1">{label}</span>
-        <span aria-hidden="true" className="rotate-90 text-gray-400 sm:rotate-180">
+        <span aria-hidden="true" className="rotate-90 text-gray-500 sm:rotate-180">
           ›
         </span>
       </button>
@@ -322,12 +301,7 @@ export function AccountMenu() {
                     )}
                   </button>
                 ))
-              : (
-                  [
-                    ['en', 'English'],
-                    ['zh-CN', '简体中文'],
-                  ] as const
-                ).map(([value, name]) => (
+              : SUPPORTED_LOCALES.map((value) => (
                   <button
                     key={value}
                     type="button"
@@ -338,7 +312,7 @@ export function AccountMenu() {
                     onClick={() => void selectLocale(value)}
                     className={itemClass}
                   >
-                    <span className="flex-1">{name}</span>
+                    <span className="flex-1">{LOCALE_NAMES[value]}</span>
                     {locale === value && (
                       <span aria-hidden="true" className="text-crimson">
                         ✓
@@ -381,7 +355,9 @@ export function AccountMenu() {
         }}
         className="flex items-center gap-2 rounded-md px-2 py-1.5 text-sm font-medium text-gray-600 transition-colors hover:bg-gray-100 hover:text-gray-900"
       >
-        <Initial name={userDisplayName(user)} avatarUrl={user.avatar_url} />
+        <span aria-hidden="true" className="inline-flex shrink-0">
+          <UserAvatar user={user} size="sm" />
+        </span>
         <span className="hidden max-w-[10rem] truncate sm:inline">{userDisplayName(user)}</span>
       </button>
       {open && (
@@ -410,13 +386,16 @@ export function AccountMenu() {
           className="absolute right-0 z-40 mt-2 max-h-[calc(100dvh-7rem)] w-72 max-w-[calc(100vw-2rem)] overflow-y-auto rounded-xl sm:max-h-none sm:overflow-visible bg-white p-2 shadow-lg ring-1 ring-gray-200"
         >
           <div className="flex items-center gap-3 px-3 py-2">
-            <Initial name={userDisplayName(user)} avatarUrl={user.avatar_url} />
+            <span aria-hidden="true" className="inline-flex shrink-0">
+              <UserAvatar user={user} size="sm" />
+            </span>
             <div className="min-w-0">
               <p className="truncate text-sm font-semibold text-gray-900">
                 {userDisplayName(user)}
               </p>
               <p className="truncate text-xs text-gray-500">
-                {userAccountLabel(user)} · {roleLabel(user.role, t)}
+                {userAccountLabel(user)} ·{' '}
+                <span className="capitalize">{roleLabel(user.role, t)}</span>
               </p>
             </div>
           </div>
@@ -453,7 +432,9 @@ export function AccountMenu() {
                   onClick={() => choose(account)}
                   className={itemClass}
                 >
-                  <Initial name={userDisplayName(account)} />
+                  <span aria-hidden="true" className="inline-flex shrink-0">
+                    <UserAvatar user={account} size="sm" />
+                  </span>
                   <span className="min-w-0 flex-1">
                     <span className="block truncate">{userDisplayName(account)}</span>
                     <span className="block truncate text-xs text-gray-500">

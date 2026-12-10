@@ -77,6 +77,11 @@ UNGUARDED = {
     "routewise_latency_slo_sec",
     "routewise_probe_enabled",
     "routewise_probe_interval_sec",
+    # So do the experiments' settings, and that endpoint asks for confirmation
+    # before experiments are turned on (never before they are turned off).
+    "experiments_enabled",
+    "experiments_max_in_flight",
+    "experiments_retention_days",
 }
 
 

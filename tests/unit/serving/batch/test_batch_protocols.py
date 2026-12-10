@@ -346,11 +346,191 @@ def test_messages_batch_requests_refuse_what_is_not_accepted_yet(body):
     assert targets.native_messages_problem(full) is not None
 
 
+_HOUR = {"type": "ephemeral", "ttl": "1h"}
+
+
+@pytest.mark.parametrize(
+    ("extra", "path"),
+    [
+        ({"system": [{"type": "text", "text": "s", "cache_control": _HOUR}]}, "system.0"),
+        ({"tools": [{"name": "t", "input_schema": {}, "cache_control": _HOUR}]}, "tools.0"),
+        (
+            {
+                "messages": [
+                    {"role": "user", "content": [{"type": "text", "text": "hi"}]},
+                    {"role": "assistant", "content": "ok"},
+                    {
+                        "role": "user",
+                        "content": [{"type": "text", "text": "x", "cache_control": _HOUR}],
+                    },
+                ]
+            },
+            "messages.2.content.0",
+        ),
+        (
+            {
+                "messages": [
+                    {"role": "user", "content": "run it"},
+                    {
+                        "role": "assistant",
+                        "content": [{"type": "tool_use", "id": "t1", "name": "t", "input": {}}],
+                    },
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": "t1",
+                                "content": [{"type": "text", "text": "r", "cache_control": _HOUR}],
+                            }
+                        ],
+                    },
+                ]
+            },
+            "messages.2.content.0.content.0",
+        ),
+    ],
+    ids=["system", "tool", "message", "tool-result"],
+)
+def test_messages_batch_requests_refuse_a_cache_lifetime_above_five_minutes(extra, path):
+    """A route prices cache writes at the five-minute rate; a one-hour write is billed above it."""
+    body = {
+        "model": "m",
+        "max_tokens": 10,
+        "messages": [{"role": "user", "content": "hi"}],
+        **extra,
+    }
+
+    assert targets.native_messages_problem(body) == (
+        f"{path}.cache_control.ttl: a cache lifetime '1h' is not supported in batches; "
+        "leave ttl out for the default 5 minutes"
+    )
+    five_minutes = json.loads(json.dumps(body).replace('"1h"', '"5m"'))
+    assert targets.native_messages_problem(five_minutes) is None
+
+
+@pytest.mark.parametrize(
+    ("marker", "refusal"),
+    [
+        (
+            "ephemeral",
+            "`system.0.cache_control` must be an object, not a string: this gateway checks "
+            "every cache marker before it forwards a request.",
+        ),
+        (
+            {"type": "persistent"},
+            "`system.0.cache_control.type` 'persistent' is not available through this "
+            "gateway, which forwards only `ephemeral` cache markers.",
+        ),
+        (
+            {"type": "ephemeral", "pin": True},
+            "`system.0.cache_control.pin` is not available through this gateway, which "
+            "forwards only a cache marker's `type`, `ttl` and `scope`.",
+        ),
+        (
+            {"type": "ephemeral", "scope": "organization"},
+            "`system.0.cache_control.scope` 'organization' is not available through this "
+            "gateway, which forwards only the `global` scope.",
+        ),
+    ],
+    ids=["not-an-object", "another-type", "another-key", "another-scope"],
+)
+def test_messages_batch_requests_refuse_a_cache_marker_the_passthrough_refuses(marker, refusal):
+    """Refused when the batch is created, not only when the item runs."""
+    body = {
+        "model": "m",
+        "max_tokens": 10,
+        "messages": [{"role": "user", "content": "hi"}],
+        "system": [{"type": "text", "text": "s", "cache_control": marker}],
+    }
+
+    assert targets.native_messages_problem(body) == refusal
+    global_scope = {"type": "ephemeral", "ttl": "5m", "scope": "global"}
+    body["system"][0]["cache_control"] = global_scope
+    assert targets.native_messages_problem(body) is None
+
+
+@pytest.mark.parametrize(
+    ("ttl", "named"),
+    [
+        ({"hours": 1}, "a cache lifetime of JSON type dict"),
+        (3600, "a cache lifetime of JSON type int"),
+        ("1h\n[ERROR] forged", "a cache lifetime '1h\\n[ERROR] forged'"),
+    ],
+    ids=["object", "number", "control-characters"],
+)
+def test_a_cache_lifetime_in_a_batch_is_named_once_whatever_its_type(ttl, named):
+    """A lifetime that is not a string is named by its JSON type; a string, escaped."""
+    body = {
+        "model": "m",
+        "max_tokens": 10,
+        "messages": [{"role": "user", "content": "hi"}],
+        "system": [
+            {"type": "text", "text": "s", "cache_control": {"type": "ephemeral", "ttl": ttl}}
+        ],
+    }
+
+    assert targets.native_messages_problem(body) == (
+        f"system.0.cache_control.ttl: {named} is not supported in batches; "
+        "leave ttl out for the default 5 minutes"
+    )
+
+
+@pytest.mark.parametrize("tier", ["priority", "flex", "", 1, {"tier": "auto"}])
+def test_messages_batch_requests_refuse_a_service_tier_the_passthrough_refuses(tier):
+    """Refused when the batch is created, not only when the item runs."""
+    body = {
+        "model": "m",
+        "max_tokens": 10,
+        "messages": [{"role": "user", "content": "hi"}],
+        "service_tier": tier,
+    }
+
+    assert targets.native_messages_problem(body) == (
+        f"`service_tier` {tier!r} is not available through this gateway, which forwards "
+        "only `auto` and `standard_only`."
+    )
+    for accepted in ("auto", "standard_only", None):
+        assert targets.native_messages_problem({**body, "service_tier": accepted}) is None
+
+
+_FORGED_KEY = "x\n[ERROR] forged"
+
+
+def test_a_refused_key_is_named_escaped_and_the_rest_counted():
+    """A key is the caller's text: one that is not a plain name cannot add a line."""
+    body = {"model": "m", "max_tokens": 10, "messages": [{"role": "user", "content": "hi"}]}
+    seven = {_FORGED_KEY: 1, **{f"k{n}": 1 for n in range(6)}}
+    long_key = "k" * 65
+
+    assert targets.native_messages_problem({**body, **seven}) == (
+        "k0, k1, k2, k3, k4, and 2 more: not supported in Messages batch requests"
+    )
+    assert targets.native_messages_problem({**body, _FORGED_KEY: 1}) == (
+        "'x\\n[ERROR] forged': not supported in Messages batch requests"
+    )
+    assert targets.openai_translation_problem({**body, _FORGED_KEY: 1}) == (
+        "'x\\n[ERROR] forged': needs a native Anthropic route"
+    )
+    assert targets.native_messages_problem({**body, long_key: 1}) == (
+        f"'{'k' * 62}…: not supported in Messages batch requests"
+    )
+
+
 async def _admit_responses(body: dict[str, Any]) -> None:
     ctx = SimpleNamespace(
         _models={}, routes={}, services=None, user_ctx={}, visibility_resolver=None
     )
     await targets._admit_responses({"model": "m", "input": "hi", **body}, ctx)
+
+
+async def test_a_refused_responses_key_is_named_escaped():
+    with pytest.raises(targets.ItemRejected) as refused:
+        await _admit_responses({_FORGED_KEY: 1})
+
+    assert refused.value.message == (
+        "'x\\n[ERROR] forged': not supported in batch Responses requests"
+    )
 
 
 @pytest.mark.parametrize(
@@ -371,6 +551,32 @@ async def _admit_responses(body: dict[str, Any]) -> None:
 async def test_responses_batches_refuse_stateful_and_untranslatable_requests(body):
     with pytest.raises(targets.ItemRejected):
         await _admit_responses(body)
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        [0],
+        {"k": ["v"]},
+        {"k": "v" * 513},
+        {"k" * 65: "v"},
+        {f"k{i}": "v" for i in range(17)},
+    ],
+)
+async def test_responses_batches_refuse_metadata_the_api_does_not_define(metadata):
+    """Refused by item, as /v1/responses refuses it: the answer echoes it as sent."""
+    with pytest.raises(targets.ItemRejected) as refused:
+        await _admit_responses({"metadata": metadata})
+    assert refused.value.param == "metadata"
+    assert refused.value.message.startswith("Invalid 'metadata': expected an object of at most 16")
+
+
+async def test_responses_batches_take_metadata_the_api_defines():
+    metadata = {f"k{i}": "v" * 512 for i in range(15)} | {"k" * 64: "v"}
+    # Admitted as far as the model, which this test does not route.
+    with pytest.raises(targets.ItemRejected) as refused:
+        await _admit_responses({"metadata": metadata})
+    assert refused.value.param == "model"
 
 
 # -- webhooks ----------------------------------------------------------------------

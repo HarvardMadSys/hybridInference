@@ -16,11 +16,25 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 
 from serving import organizations
 from serving.adapters import dynamic_keys, provider_registry
+from serving.adapters.upstream_limiter import (
+    infer_deployment_type,
+    resolve_deployment_classification,
+)
 from serving.auth.signup_policy import (
     invalidate_allowlist_cache,
     invalidate_signup_policy_cache,
 )
 from serving.config import app_config
+from serving.config.experiments import (
+    EXPERIMENT_SETTING_PREFIX,
+    EXPERIMENT_SETTINGS_KEYS,
+    EXPERIMENT_VALUE_TYPE,
+    decode_experiment,
+    id_from_setting_key,
+    inactive_reason,
+    validate_for_save,
+)
+from serving.config.lab_machines import LAB_MACHINES_SETTING_KEY
 from serving.config.offload_routes import (
     MODEL_OFFLOAD_ROUTE_SETTING_PREFIX,
     OFFLOAD_ROUTE_VALUE_TYPE,
@@ -57,6 +71,10 @@ from serving.audit import AuditActor, AuditTarget
 from serving.config.settings import VALID_ROLES
 from serving.observability import alert_mutes
 from serving.observability.alert_snooze import SNOOZE_SETTING_KEY, init_alert_snooze
+from serving.observability.alert_types import (
+    ADMIN_ACTIVITY_ALERT_TYPES,
+    ADMIN_ACTIVITY_MAX_MUTE_SECONDS,
+)
 from serving.schemas_admin import PROVIDER_DISPLAY_NAME_MAX_LENGTH
 from serving.schemas_config import (
     ConfigBackupAppConfigRow,
@@ -89,12 +107,14 @@ from serving.servers.deps import (
     get_services,
     verify_admin_access,
 )
+from serving.servers.registry import normalize_legacy_catalog_deployment_types
 from serving.servers.request_body import json_body_after, json_body_schema
 from serving.servers.routers.admin.provider_definitions import (
     PROVIDER_SLUG_RE,
     _config_managed_provider_names,
     _configured_provider_specs,
     config_route_provider_labels,
+    warn_of_custom_providers_under_reserved_names,
 )
 from serving.servers.routers.admin.provider_routes import (
     MODEL_REQUIRED_ROLE_SETTING_PREFIX,
@@ -131,18 +151,23 @@ _SECRET_SITE_SETTING_KEYS: frozenset[str] = frozenset({USAGE_INSIGHTS_API_KEY})
 # ``site_settings``, every runtime setting its registry marks security-relevant
 # (:func:`runtime_setting_security_relevant`, which ``PATCH /admin/settings``
 # guards too), these keys and the keys under these prefixes: a runtime
-# model's required role, and an alert type's mute. The plan also lists a
-# change to who may use a model or a provider key, and to where and how a
-# route sends requests and keys (:func:`_restore_plan`).
+# model's required role, an alert type's mute, and the experiments and their
+# global settings, which run users' requests again in shadow. The plan also
+# lists a change to who may use a model or a provider key, and to where and how
+# a route sends requests and keys (:func:`_restore_plan`).
 _SECURITY_SITE_SETTING_KEYS: frozenset[str] = frozenset(
     {
         SNOOZE_SETTING_KEY,
+        # Whether batch work goes to lab machines, and their proxies' addresses.
+        LAB_MACHINES_SETTING_KEY,
         *_SECRET_SITE_SETTING_KEYS,
+        *EXPERIMENT_SETTINGS_KEYS,
     }
 )
 _SECURITY_SITE_SETTING_PREFIXES: tuple[str, ...] = (
     MODEL_REQUIRED_ROLE_SETTING_PREFIX,
     alert_mutes.MUTE_SETTING_PREFIX,
+    EXPERIMENT_SETTING_PREFIX,
 )
 
 #: The longest a restored alert snooze may run: what ``POST /admin/alerts/snooze``
@@ -274,6 +299,26 @@ def _validate_site_setting(item: ConfigBackupSiteSetting) -> tuple[str, str | No
             raise HTTPException(status_code=400, detail=f"{key}: {exc}") from exc
         return key, value, OFFLOAD_ROUTE_VALUE_TYPE
 
+    if key.startswith(EXPERIMENT_SETTING_PREFIX):
+        # Read as the gateway reads it: a row it could not read would never run,
+        # and is refused here rather than restored as an experiment that silently
+        # does nothing. An experiment that would run must end in time, as a save
+        # requires; one already expired runs nothing and restores as it was.
+        experiment_id = id_from_setting_key(key)
+        try:
+            experiment = decode_experiment(value)
+            now = datetime.now(UTC)
+            if inactive_reason(experiment, now) is None:
+                validate_for_save(experiment, now=now)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"{key}: {exc}") from exc
+        if experiment.experiment_id != experiment_id:
+            raise HTTPException(
+                status_code=400,
+                detail=f"{key}: the row holds experiment {experiment.experiment_id!r}",
+            )
+        return key, value, EXPERIMENT_VALUE_TYPE
+
     if key.startswith(MODEL_ROUTER_STRATEGY_SETTING_PREFIX):
         model_id = key[len(MODEL_ROUTER_STRATEGY_SETTING_PREFIX) :]
         if not model_id or value not in MODEL_ROUTER_STRATEGIES:
@@ -297,9 +342,20 @@ def _validate_site_setting(item: ConfigBackupSiteSetting) -> tuple[str, str | No
         if not alert_type:
             raise HTTPException(status_code=400, detail=f"invalid alert mute key: {key!r}")
         try:
-            alert_mutes.decode_mute_until(value)
+            until = alert_mutes.decode_mute_until(value)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=f"{key}: {exc}") from exc
+        # Held to what ``PUT /admin/alerts/mutes/{type}`` allows, with a minute
+        # for clocks that disagree: the administrator-activity alerts are muted
+        # for at most a day, and never until unmuted.
+        if alert_type in ADMIN_ACTIVITY_ALERT_TYPES and (
+            until is None or until > time.time() + ADMIN_ACTIVITY_MAX_MUTE_SECONDS + 60
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=f"{key}: the administrator-activity alerts are muted for at most "
+                f"{ADMIN_ACTIVITY_MAX_MUTE_SECONDS // 3600} hours, and not until unmuted",
+            )
         return key, value, alert_mutes.MUTE_VALUE_TYPE
 
     if key == SNOOZE_SETTING_KEY:
@@ -324,7 +380,7 @@ def _validate_site_setting(item: ConfigBackupSiteSetting) -> tuple[str, str | No
         return key, value, value_type
 
     if key.startswith(DISPLAY_NAME_SETTING_PREFIX):
-        # Held to what Admin → Providers accepts when it stores the name.
+        # Held to what Admin → Routing → Providers accepts when it stores the name.
         provider = provider_from_display_name_setting_key(key)
         name = value.strip()
         if (
@@ -638,7 +694,16 @@ async def _build_backup(
             route_type=str(row["route_type"]),
             provider=str(row["provider"]),
             openrouter_sort=row.get("openrouter_sort"),
-            deployment_type=str(row.get("deployment_type") or "auto"),
+            deployment_type=resolve_deployment_classification(
+                row.get("deployment_type"),
+                str(row["base_url"]),
+                inferred=bool(row.get("deployment_type_inferred", False)),
+            )[0],
+            deployment_type_inferred=resolve_deployment_classification(
+                row.get("deployment_type"),
+                str(row["base_url"]),
+                inferred=bool(row.get("deployment_type_inferred", False)),
+            )[1],
             base_url=str(row["base_url"]),
             api_key_id=row.get("api_key_id"),
             provider_model_id=str(row["provider_model_id"]),
@@ -664,7 +729,18 @@ async def _build_backup(
             route_id=str(row["route_id"]),
             provider=str(row["provider"]),
             openrouter_sort=row.get("openrouter_sort"),
-            deployment_type=row.get("deployment_type"),
+            deployment_type=(
+                infer_deployment_type(str(row["base_url"]))
+                if row.get("deployment_type") == "auto"
+                else row.get("deployment_type")
+            ),
+            deployment_type_inferred=(
+                True
+                if row.get("deployment_type") == "auto"
+                else bool(row.get("deployment_type_inferred", False))
+                if row.get("deployment_type") is not None
+                else False
+            ),
             base_url=str(row["base_url"]),
             api_key_id=row.get("api_key_id"),
             provider_model_id=str(row["provider_model_id"]),
@@ -866,9 +942,32 @@ def _security_relevant_setting(key: str) -> bool:
     return app_config.security_relevant(key)
 
 
-def _route_target_changed(
-    current: Any, target: Any, *, default_deployment_type: str | None
-) -> bool:
+def _normalized_backup_deployment_classification(
+    deployment_type: str | None,
+    base_url: str,
+    *,
+    inferred: bool = False,
+    allow_none: bool,
+) -> tuple[str | None, bool]:
+    if allow_none and deployment_type is None:
+        return None, False
+    return resolve_deployment_classification(deployment_type, base_url, inferred=inferred)
+
+
+def _normalized_app_config_rows(payload: ConfigBackupPayload) -> list[dict[str, Any]]:
+    """Serialize backup ``app_config`` rows, normalizing legacy ``MODEL_CATALOG`` ``auto`` entries."""
+    rows: list[dict[str, Any]] = []
+    for row in payload.app_config:
+        dumped = row.model_dump()
+        if dumped.get("key") == "MODEL_CATALOG" and isinstance(dumped.get("value"), str):
+            rewritten = normalize_legacy_catalog_deployment_types(dumped["value"])
+            if rewritten is not None:
+                dumped["value"] = rewritten
+        rows.append(dumped)
+    return rows
+
+
+def _route_target_changed(current: Any, target: Any, *, allow_none_deployment_type: bool) -> bool:
     """Whether a route would send requests, or a key, somewhere or some way it does not now.
 
     The deployment type decides whether a route is the gateway's own engine,
@@ -878,12 +977,23 @@ def _route_target_changed(
     """
     if current is None:
         return True
+    current_base_url = str(current.get("base_url") or "")
     return (
-        str(current.get("base_url") or "") != target.base_url
+        current_base_url != target.base_url
         or str(current.get("provider") or "") != target.provider
         or current.get("api_key_id") != target.api_key_id
-        or (current.get("deployment_type") or default_deployment_type)
-        != (target.deployment_type or default_deployment_type)
+        or _normalized_backup_deployment_classification(
+            current.get("deployment_type"),
+            current_base_url,
+            inferred=bool(current.get("deployment_type_inferred", False)),
+            allow_none=allow_none_deployment_type,
+        )
+        != _normalized_backup_deployment_classification(
+            target.deployment_type,
+            target.base_url,
+            inferred=bool(getattr(target, "deployment_type_inferred", False)),
+            allow_none=allow_none_deployment_type,
+        )
     )
 
 
@@ -900,9 +1010,7 @@ async def _restore_plan(
     Raises:
         app_config.ConfigUpdateError: the ``app_config`` rows cannot be restored.
     """
-    summary = await app_config.preview_restore_rows(
-        [row.model_dump() for row in payload.app_config]
-    )
+    summary = await app_config.preview_restore_rows(_normalized_app_config_rows(payload))
     changes, not_restored = await _restore_labels(payload, op_store, summary)
     return changes, not_restored, summary
 
@@ -1002,19 +1110,19 @@ async def _restore_labels(
         if full is None or full[1] != k.api_key:
             changes.add(label)
 
-    for domain, method, routes, default_deployment_type in (
+    for domain, method, routes, allow_none_deployment_type in (
         (
             "provider_route_candidates",
             "list_all_provider_route_candidates",
             payload.provider_route_candidates,
-            "auto",
+            False,
         ),
         (
             # A route override without a deployment type keeps the route's own.
             "provider_route_configs",
             "list_all_provider_route_configs",
             payload.provider_route_configs,
-            None,
+            True,
         ),
     ):
         current_routes = {
@@ -1025,7 +1133,7 @@ async def _restore_labels(
             if _route_target_changed(
                 current_routes.get((route.model_id, route.route_id)),
                 route,
-                default_deployment_type=default_deployment_type,
+                allow_none_deployment_type=allow_none_deployment_type,
             ):
                 changes.add(f"{domain}:{route.model_id}/{route.route_id}")
 
@@ -1333,6 +1441,11 @@ async def _apply_operational_and_batch_stores(
                 str(row["route_id"]),
             )
         for cand in payload.provider_route_candidates:
+            cand_deployment_type, cand_deployment_inferred = resolve_deployment_classification(
+                cand.deployment_type,
+                cand.base_url,
+                inferred=bool(cand.deployment_type_inferred),
+            )
             await _call_store(
                 op_store,
                 "upsert_provider_route_candidate",
@@ -1350,7 +1463,8 @@ async def _apply_operational_and_batch_stores(
                 cand.pricing,
                 cand.capabilities,
                 admin_id,
-                deployment_type=cand.deployment_type or "auto",
+                deployment_type=cand_deployment_type,
+                deployment_type_inferred=cand_deployment_inferred,
                 endpoint_id=cand.endpoint_id,
             )
 
@@ -1366,6 +1480,14 @@ async def _apply_operational_and_batch_stores(
             if key not in target_configs:
                 await _call_store(op_store, "delete_provider_route_config", key[0], key[1])
         for cfg in payload.provider_route_configs:
+            cfg_deployment_type, cfg_deployment_inferred = (
+                _normalized_backup_deployment_classification(
+                    cfg.deployment_type,
+                    cfg.base_url,
+                    inferred=bool(cfg.deployment_type_inferred),
+                    allow_none=True,
+                )
+            )
             await _call_store(
                 op_store,
                 "upsert_provider_route_config",
@@ -1379,7 +1501,8 @@ async def _apply_operational_and_batch_stores(
                 cfg.quota_limit,
                 cfg.concurrency_limit,
                 admin_id,
-                deployment_type=cfg.deployment_type,
+                deployment_type=cfg_deployment_type,
+                deployment_type_inferred=cfg_deployment_inferred,
             )
 
         # 10. provider_route_capabilities
@@ -1529,6 +1652,9 @@ async def _refresh_live_caches(services: Any, op_store: Any) -> None:
                     reserved_providers=_config_managed_provider_names(config_specs),
                     config_label_providers=config_route_provider_labels(config_specs),
                 )
+                # A backup taken before a name was reserved can hold a custom
+                # provider under it.
+                warn_of_custom_providers_under_reserved_names()
             except Exception:
                 logger.warning(
                     "Failed to refresh provider definitions after restore", exc_info=True
@@ -1554,6 +1680,10 @@ async def _refresh_live_caches(services: Any, op_store: Any) -> None:
     if batch_route_resolver is not None:
         await _call_store(batch_route_resolver, "load_all")
 
+    lab_machine_resolver = getattr(services, "lab_machine_resolver", None)
+    if lab_machine_resolver is not None:
+        await _call_store(lab_machine_resolver, "load_all")
+
     weight_resolver = getattr(services, "weight_override_resolver", None)
     if weight_resolver is not None:
         await _call_store(weight_resolver, "load_all")
@@ -1565,6 +1695,10 @@ async def _refresh_live_caches(services: Any, op_store: Any) -> None:
     offload_resolver = getattr(services, "offload_route_resolver", None)
     if offload_resolver is not None:
         await _call_store(offload_resolver, "load_all")
+
+    experiment_resolver = getattr(services, "experiment_resolver", None)
+    if experiment_resolver is not None:
+        await _call_store(experiment_resolver, "load_all")
 
     if op_store is not None and getattr(services, "router", None) is not None:
         try:
@@ -1688,7 +1822,7 @@ async def restore_config_backup(
         )
 
     batch_store = getattr(services, "batch_store", None)
-    app_config_dicts = [row.model_dump() for row in payload.app_config]
+    app_config_dicts = _normalized_app_config_rows(payload)
     admin_user_id = get_admin_user_id(request)
     for row in payload.app_config:
         if row.key == organizations.SITE_CONFIGURATION_KEY:

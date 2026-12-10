@@ -10,7 +10,11 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from serving.accounting import get_accounting_policy
 from serving.accounting_api import native_amount, native_quota_updates, primary_amounts
 from serving.audit import AuditActor, AuditTarget
-from serving.exceptions import KeyOwnerSuspendedError, ProjectNotFoundError
+from serving.exceptions import (
+    AccountKeysExpiredError,
+    KeyOwnerSuspendedError,
+    ProjectNotFoundError,
+)
 from serving.quota import resolve_quota
 from serving.schemas_admin import (
     APIKeyDetailResponse,
@@ -57,6 +61,11 @@ async def create_api_key(
     session, so minting one needs the signed-in administrator's ``password``:
     400 when it is missing or wrong, 403 for the admin token, which has no
     account of its own.
+
+    The status and expiry set on the account's keys (``PATCH``) are the
+    account's: 409 while they are suspended or once that expiry has passed,
+    and the key expires no later than they do. ``expires_at`` in the answer is
+    the expiry the key got.
 
     Requires: Admin authentication (JWT)
     """
@@ -123,11 +132,15 @@ async def create_api_key(
         )
     except ProjectNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Project not found") from exc
-    except KeyOwnerSuspendedError as exc:
+    except (KeyOwnerSuspendedError, AccountKeysExpiredError) as exc:
         # A suspension revokes every key of the account. A key made after it
         # would be live on an account that nothing else admits. Make the
-        # account active first.
-        raise HTTPException(status_code=409, detail=KeyOwnerSuspendedError.MESSAGE) from exc
+        # account active first. Suspended keys (AccountKeysSuspendedError) are
+        # not active ones, so the check above let this through: a new key would
+        # undo their suspension. Resume or revoke them first. An expiry of the
+        # account's keys that has passed (AccountKeysExpiredError, on a key
+        # made since the check above) would be the new key's: extend it first.
+        raise HTTPException(status_code=409, detail=exc.MESSAGE) from exc
 
     await log_admin_action(
         op_store,
@@ -146,7 +159,8 @@ async def create_api_key(
         key_prefix=key_prefix,
         quota_daily_cost_usd=payload.quota_daily_cost_usd,
         quota_monthly_cost_usd=payload.quota_monthly_cost_usd,
-        expires_at=payload.expires_at,
+        # The account's keys may expire sooner than the payload asked.
+        expires_at=row.get("expires_at", payload.expires_at),
         created_at=row["created_at"],
         project_id=project_id,
         project_name=project_name,
@@ -340,6 +354,24 @@ async def update_api_key(
 
     All fields are optional - only provided fields will be updated.
 
+    The fields describe the account and are written to every unrevoked key it
+    holds. ``status`` and ``expires_at`` also bind the keys it gets later:
+    while its keys are suspended it gets none and its owner revokes none of
+    them, and a new or regenerated key expires no later than they do. Once
+    that expiry has passed it gets none at all, as the key would be expired
+    from the start: a new key (``POST /user/api-keys``, ``POST /admin/api-keys``)
+    and a new secret for one (the owner's regenerate routes,
+    ``POST /admin/service-accounts/{user_id}/rotate-key``) are refused with
+    409, and API key authorization refuses the account with 403
+    (``keys_expired`` when the consent page asks for a code, ``access_denied``
+    at the exchange and for an application account). Its owner can still
+    rename the keys and change their limits. ``status: active`` lifts a
+    suspension, and an ``expires_at`` still ahead, or ``expires_at: null``, an
+    expiry. Revoked keys hold neither, so an account whose keys are all
+    revoked, by its owner too, starts afresh: an expiry binds new keys only
+    while a key carries it. Only a suspension, of the keys or of the account,
+    is a cut-off its owner cannot undo.
+
     Requires: Authorization: Bearer {ADMIN_TOKEN}
     """
     if not op_store:
@@ -410,8 +442,11 @@ async def revoke_api_key(
     else:
         action_type = "revoke_key"
         response_action = "revoked"
+        # Revoked keys hold nothing: the account may make a new key, unless
+        # it is suspended.
         message = (
-            f"API key for user '{user_id}' has been revoked. User can no longer access the API."
+            f"API key for user '{user_id}' has been revoked. The user can still create "
+            "a new key unless the account is suspended."
         )
 
     await log_admin_action(

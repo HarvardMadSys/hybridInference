@@ -76,7 +76,8 @@ ALERT_TYPES: tuple[AlertType, ...] = (
         label="Client-error burst relayed from upstream",
         description=(
             "Client errors relayed from upstreams, which bypass the circuit breaker, piled "
-            "up within the window."
+            "up within the window. Held for the daily report unless daily_report.report_only "
+            "leaves out client_error."
         ),
         group="Request errors",
         key_pattern="client_error_burst",
@@ -323,3 +324,20 @@ def alert_type_of(key: str) -> str:
 def get_alert_type(type_id: str) -> AlertType | None:
     """Return the catalog entry for ``type_id``, or None for an unknown type."""
     return _BY_ID.get(type_id)
+
+
+#: The administrator-activity monitor's own types
+#: (``serving.admin.admin_activity_monitor``). They watch what an administrator
+#: credential does, so that credential alone must not quiet them: the global
+#: snooze does not hold them (``alert_slack`` sends them through it), and
+#: muting one asks the signed-in administrator to confirm, for a bounded time,
+#: and only holds its findings back; the monitor reports them once the mute ends.
+ADMIN_ACTIVITY_ALERT_TYPES: frozenset[str] = frozenset(
+    {"admin_new_address", "admin_dangerous_action"}
+)
+
+#: The longest mute those types take, in seconds, also when a configuration
+#: restore writes it: well inside what one of the monitor's cards lists one by
+#: one (``MAX_ITEMIZED``, a week), so what a mute held back is listed when it
+#: ends.
+ADMIN_ACTIVITY_MAX_MUTE_SECONDS = 24 * 60 * 60

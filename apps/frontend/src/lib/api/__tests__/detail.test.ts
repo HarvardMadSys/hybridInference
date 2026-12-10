@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 
-import { describeErrorBody } from '../detail';
+import { getErrorMessage } from '@/lib/utils/errors';
+
+import { apiErrorFromResponse, describeErrorBody } from '../detail';
 
 /** The gateway's 422 body for `message`. */
 function gateway(message: string) {
@@ -52,5 +54,38 @@ describe('describeErrorBody', () => {
         login_name: 'String should match pattern',
       },
     });
+  });
+});
+
+describe('apiErrorFromResponse', () => {
+  function response(status: number, body: unknown) {
+    return new Response(JSON.stringify(body), {
+      status,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }
+
+  it('keeps the code of a refusal the console answers, and shows its sentence', async () => {
+    // The gateway's body for AdminConfirmationRequiredError.
+    const message =
+      'Approving ann@example.test with the internal role needs your confirmation: your password, ' +
+      'or the code or single sign-on your account confirms with.';
+    const error = await apiErrorFromResponse(
+      response(403, { error_code: 'ADMIN_CONFIRMATION_REQUIRED', message, detail: message }),
+    );
+
+    expect(error.code).toBe('ADMIN_CONFIRMATION_REQUIRED');
+    expect(error.statusCode).toBe(403);
+    expect(error.message).toBe(message);
+    expect(getErrorMessage(error)).toBe(message);
+  });
+
+  it('codes any other refusal by its status alone', async () => {
+    const error = await apiErrorFromResponse(
+      response(403, { error_code: 'ACCOUNT_SUSPENDED', detail: 'Not now.' }),
+    );
+
+    expect(error.code).toBe('HTTP_403');
+    expect(getErrorMessage(error)).toBe('Not now.');
   });
 });

@@ -76,45 +76,43 @@ def test_pricing_lookup_picks_up_embedded_dict_from_extra():
     assert pricing.cache_write_price == 0.0
 
 
-def test_pricing_lookup_fetches_from_registered_adapter_by_endpoint_id():
+def _registered_openai(endpoint_id: str | None) -> tuple[Any, PricingLookup, RoutingInfo]:
+    """One priced adapter, a lookup over it, and a routing that targets it."""
     adapter = _make_adapter(
         provider="openai",
         base_url="https://api.openai.com/v1",
         pricing={"prompt": "3.0", "completion": "15.0"},
-        endpoint_id="openai-prod",
+        endpoint_id=endpoint_id,
     )
-    router = _make_router({"gpt-4": [adapter]})
-    lookup = PricingLookup(router=router)
+    lookup = PricingLookup(router=_make_router({"gpt-4": [adapter]}))
     routing = RoutingInfo(
         request_id="rid",
         model="gpt-4",
         provider="openai",
         base_url="https://api.openai.com/v1",
-        endpoint_id="openai-prod",
+        endpoint_id=endpoint_id,
     )
+    return adapter, lookup, routing
+
+
+_LOOKUP_PATHS = [
+    pytest.param("openai-prod", id="by-endpoint-id"),
+    pytest.param(None, id="provider-base-url-fallback"),
+]
+
+
+@pytest.mark.parametrize("endpoint_id", _LOOKUP_PATHS)
+def test_pricing_lookup_fetches_from_the_registered_adapter(endpoint_id):
+    _adapter, lookup, routing = _registered_openai(endpoint_id)
     pricing = lookup.for_routing(routing)
     assert pricing is not None
     assert pricing.prompt_price == 3.0
     assert pricing.completion_price == 15.0
 
 
-def test_pricing_lookup_caches_by_endpoint_id():
-    adapter = _make_adapter(
-        provider="openai",
-        base_url="https://api.openai.com/v1",
-        pricing={"prompt": "3.0", "completion": "15.0"},
-        endpoint_id="openai-prod",
-    )
-    router = _make_router({"gpt-4": [adapter]})
-    # Use a counter to detect repeated walks.
-    lookup = PricingLookup(router=router)
-    routing = RoutingInfo(
-        request_id="rid",
-        model="gpt-4",
-        provider="openai",
-        base_url="https://api.openai.com/v1",
-        endpoint_id="openai-prod",
-    )
+@pytest.mark.parametrize("endpoint_id", _LOOKUP_PATHS)
+def test_pricing_lookup_caches(endpoint_id):
+    adapter, lookup, routing = _registered_openai(endpoint_id)
 
     # Prime the cache.
     first = lookup.for_routing(routing)
@@ -122,28 +120,6 @@ def test_pricing_lookup_caches_by_endpoint_id():
     adapter.config.pricing = {"prompt": "999.0", "completion": "999.0"}
     second = lookup.for_routing(routing)
     assert first == second
-
-
-def test_pricing_lookup_falls_back_to_provider_base_url_when_no_endpoint_id():
-    adapter = _make_adapter(
-        provider="anthropic",
-        base_url="https://api.anthropic.com/v1",
-        pricing={"prompt": "8.0", "completion": "24.0"},
-        endpoint_id=None,
-    )
-    router = _make_router({"claude-sonnet": [adapter]})
-    lookup = PricingLookup(router=router)
-    routing = RoutingInfo(
-        request_id="rid",
-        model="claude-sonnet",
-        provider="anthropic",
-        base_url="https://api.anthropic.com/v1",
-        endpoint_id=None,
-    )
-    pricing = lookup.for_routing(routing)
-    assert pricing is not None
-    assert pricing.prompt_price == 8.0
-    assert pricing.completion_price == 24.0
 
 
 def test_pricing_lookup_returns_none_when_adapter_has_no_pricing():
@@ -277,29 +253,6 @@ def test_pricing_lookup_for_routing_handles_invalid_dict_gracefully():
     assert lookup.for_routing(routing) is None
 
 
-def test_pricing_lookup_caches_provider_base_url_fallback():
-    """Cache hits even on the (provider, base_url) fallback path."""
-    adapter = _make_adapter(
-        provider="anthropic",
-        base_url="https://api.anthropic.com/v1",
-        pricing={"prompt": "8.0", "completion": "24.0"},
-        endpoint_id=None,
-    )
-    router = _make_router({"claude-sonnet": [adapter]})
-    lookup = PricingLookup(router=router)
-    routing = RoutingInfo(
-        request_id="rid",
-        model="claude-sonnet",
-        provider="anthropic",
-        base_url="https://api.anthropic.com/v1",
-        endpoint_id=None,
-    )
-    first = lookup.for_routing(routing)
-    adapter.config.pricing = {"prompt": "999.0", "completion": "999.0"}
-    second = lookup.for_routing(routing)
-    assert first == second
-
-
 @pytest.mark.parametrize("old_pricing", [{"prompt": "1", "completion": "2"}, None])
 def test_pricing_lookup_follows_an_adapter_replaced_under_the_same_endpoint_id(old_pricing):
     """An admin route edit installs a new adapter and keeps the endpoint id.
@@ -394,7 +347,8 @@ async def test_cost_tracker_uses_typed_routing_pricing_first(op_store, empty_loo
         {"prompt_tokens": 1000, "completion_tokens": 500},
         {"prompt": "0.5", "completion": "1.5"},
     )
-    assert enriched.upstream_cost_usd == pytest.approx(expected)
+    assert enriched.charged == pytest.approx(expected)
+    assert enriched.upstream_cost_usd is None
     for _ in range(10):
         await asyncio.sleep(0)
     op_store.increment_user_cost.assert_awaited_once()
@@ -421,7 +375,8 @@ async def test_cost_tracker_zero_cost_does_not_schedule_increment(op_store, empt
         prompt_tokens=0,
         completion_tokens=0,
     )
-    assert enriched.upstream_cost_usd in (None, 0.0)
+    assert enriched.charged == pytest.approx(0.0)
+    assert enriched.upstream_cost_usd is None
     for _ in range(10):
         await asyncio.sleep(0)
     op_store.increment_user_cost.assert_not_awaited()
@@ -456,7 +411,8 @@ async def test_cost_tracker_falls_back_to_lookup_when_routing_pricing_none(op_st
         {"prompt_tokens": 1000, "completion_tokens": 500},
         {"prompt": "0.5", "completion": "1.5"},
     )
-    assert enriched.upstream_cost_usd == pytest.approx(expected)
+    assert enriched.charged == pytest.approx(expected)
+    assert enriched.upstream_cost_usd is None
 
 
 @pytest.mark.asyncio
@@ -471,7 +427,8 @@ async def test_cost_tracker_swallows_increment_errors(op_store, empty_lookup, ca
         prompt_tokens=1000,
         completion_tokens=500,
     )
-    assert enriched.upstream_cost_usd is not None
+    assert enriched.charged is not None
+    assert enriched.upstream_cost_usd is None
     # Drain the background task; should not raise.
     for _ in range(10):
         await asyncio.sleep(0)
@@ -489,7 +446,8 @@ async def test_cost_tracker_no_op_store_skips_increment(empty_lookup):
         completion_tokens=500,
     )
     # Cost is still computed (so the log row gets it) but no DB call.
-    assert enriched.upstream_cost_usd is not None
+    assert enriched.charged is not None
+    assert enriched.upstream_cost_usd is None
 
 
 # ---------------------------------------------------------------------------
@@ -639,7 +597,7 @@ async def test_cost_tracker_unknown_cache_uses_full_prompt_rate(op_store, empty_
         cache_read_tokens=None,
     )
     # Full input rate: no discount, because there is no cached count to discount.
-    assert enriched.upstream_cost_usd == pytest.approx(259400 * 0.60 / 1_000_000)
+    assert enriched.charged == pytest.approx(259400 * 0.60 / 1_000_000)
 
 
 @pytest.mark.asyncio
@@ -667,7 +625,7 @@ async def test_cost_tracker_reported_zero_and_unknown_cost_the_same(op_store, em
         completion_tokens=0,
         cache_read_tokens=None,
     )
-    assert zero.upstream_cost_usd == pytest.approx(unknown.upstream_cost_usd)
+    assert zero.charged == pytest.approx(unknown.charged)
 
 
 @pytest.mark.asyncio
@@ -683,20 +641,23 @@ async def test_cost_tracker_reported_cache_hit_earns_the_discount(op_store, empt
         cache_read_tokens=900,
     )
     expected = (100 * 0.60 / 1_000_000) + (900 * 0.03 / 1_000_000)
-    assert enriched.upstream_cost_usd == pytest.approx(expected)
+    assert enriched.charged == pytest.approx(expected)
+    assert enriched.upstream_cost_usd is None
 
 
-def test_calculate_cost_unknown_cache_uses_full_prompt_rate():
+@pytest.mark.parametrize(
+    "usage",
+    [
+        pytest.param({"prompt_tokens": 1000, "completion_tokens": 0}, id="no-cache-key"),
+        # An explicit None (not merely absent) must not raise.
+        pytest.param(
+            {"prompt_tokens": 1000, "completion_tokens": 0, "cache_read_tokens": None},
+            id="explicit-none-cache",
+        ),
+    ],
+)
+def test_calculate_cost_unknown_cache_uses_full_prompt_rate(usage):
     """The billing function applies no cache discount without a reported count."""
-    usage = {"prompt_tokens": 1000, "completion_tokens": 0}  # no cache key at all
-    pricing = {"prompt": "0.60", "completion": "2.40", "input_cache_reads": "0.03"}
-    cost = calculate_cost(usage, pricing)
-    assert cost == pytest.approx(1000 * 0.60 / 1_000_000)
-
-
-def test_calculate_cost_explicit_none_cache_does_not_crash():
-    """An explicit None (not merely absent) must not raise."""
-    usage = {"prompt_tokens": 1000, "completion_tokens": 0, "cache_read_tokens": None}
     pricing = {"prompt": "0.60", "completion": "2.40", "input_cache_reads": "0.03"}
     cost = calculate_cost(usage, pricing)
     assert cost == pytest.approx(1000 * 0.60 / 1_000_000)
@@ -774,7 +735,26 @@ def test_charge_keeps_what_it_computed_on_the_routing(op_store, empty_lookup):
 
     assert routing.charged is None
     assert enriched.charged == pytest.approx(0.00125)
-    assert enriched.charged == enriched.upstream_cost_usd
+    assert enriched.upstream_cost_usd is None
+
+
+def test_charge_preserves_upstream_reported_cost(op_store, empty_lookup):
+    """OpenRouter's usage.cost on upstream_cost_usd must survive CostTracker.charge."""
+    tracker = CostTracker(op_store=op_store, pricing=empty_lookup)
+    routing = RoutingInfo(
+        request_id="rid",
+        model="glm-5.3-flash",
+        provider="openrouter",
+        pricing=Pricing(prompt_price=0.5, completion_price=1.5),
+        upstream_cost_usd=0.00342,
+    )
+
+    enriched = tracker.charge(
+        user_id="u1", routing=routing, prompt_tokens=1000, completion_tokens=500
+    )
+
+    assert enriched.charged == pytest.approx(0.00125)
+    assert enriched.upstream_cost_usd == pytest.approx(0.00342)
 
 
 def test_an_unpriced_request_has_no_charge_or_quote(op_store, empty_lookup):

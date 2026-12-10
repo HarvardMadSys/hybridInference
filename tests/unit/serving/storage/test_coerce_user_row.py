@@ -10,50 +10,31 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from serving.storage.postgres_operational import _coerce_user_row
+
+_PREFS = {"disabled_models": ["gpt-4o", "claude-3-opus"]}
 
 
 def test_coerce_user_row_returns_none_for_none():
     assert _coerce_user_row(None) is None
 
 
-def test_coerce_user_row_preferences_as_dict():
-    prefs = {"disabled_models": ["gpt-4o"]}
-    row = {"id": "u1", "email": "a@b.com", "preferences": prefs}
-    result = _coerce_user_row(row)
-    assert result["preferences"] == prefs
-
-
-def test_coerce_user_row_preferences_as_json_string():
-    """Regression: asyncpg may return JSONB as a raw JSON string."""
-    prefs = {"disabled_models": ["gpt-4o", "claude-3-opus"]}
-    row = {"id": "u1", "email": "a@b.com", "preferences": json.dumps(prefs)}
-    result = _coerce_user_row(row)
-    assert result["preferences"] == prefs
-
-
-def test_coerce_user_row_preferences_missing_key_becomes_empty_dict():
-    row = {"id": "u1", "email": "a@b.com"}
-    result = _coerce_user_row(row)
-    assert result["preferences"] == {}
-
-
-def test_coerce_user_row_preferences_none_becomes_empty_dict():
-    row = {"id": "u1", "email": "a@b.com", "preferences": None}
-    result = _coerce_user_row(row)
-    assert result["preferences"] == {}
-
-
-def test_coerce_user_row_preferences_malformed_json_becomes_empty_dict():
-    row = {"id": "u1", "email": "a@b.com", "preferences": "not-valid-json"}
-    result = _coerce_user_row(row)
-    assert result["preferences"] == {}
-
-
-def test_coerce_user_row_preferences_json_array_becomes_empty_dict():
-    row = {"id": "u1", "email": "a@b.com", "preferences": json.dumps(["a", "b"])}
-    result = _coerce_user_row(row)
-    assert result["preferences"] == {}
+@pytest.mark.parametrize(
+    ("row", "preferences"),
+    [
+        pytest.param({"id": "u1", "preferences": _PREFS}, _PREFS, id="dict"),
+        # Regression: asyncpg may return JSONB as a raw JSON string.
+        pytest.param({"id": "u1", "preferences": json.dumps(_PREFS)}, _PREFS, id="json-string"),
+        pytest.param({"id": "u1"}, {}, id="missing-key"),
+        pytest.param({"id": "u1", "preferences": None}, {}, id="none"),
+        pytest.param({"id": "u1", "preferences": "not-valid-json"}, {}, id="malformed-json"),
+        pytest.param({"id": "u1", "preferences": json.dumps(["a", "b"])}, {}, id="json-array"),
+    ],
+)
+def test_coerce_user_row_preferences(row, preferences):
+    assert _coerce_user_row(row)["preferences"] == preferences
 
 
 def test_coerce_user_row_does_not_mutate_original():

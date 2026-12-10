@@ -6,6 +6,7 @@ import socket
 import ssl
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
+from typing import Literal
 from urllib.parse import quote, urlparse
 
 from markdown_it import MarkdownIt
@@ -354,7 +355,13 @@ def render_test_email(transport: str) -> tuple[str, str, str]:
 
 
 def send_verification_email(to_email: str, verification_token: str, base_url: str) -> bool:
-    """Send email verification link to user.
+    """Mail the link that verifies the address an account signed up with.
+
+    Whoever signs up types the address, so the mail says that someone signed
+    up with it and tells a reader who did not to ignore it. Opening the link
+    verifies nothing: the page it opens verifies the address only when its
+    reader asks (``POST /auth/verify-email``). Sign-up sends it, and so does
+    ``POST /auth/resend-verification``.
 
     Args:
         to_email: Recipient email address.
@@ -388,21 +395,29 @@ def send_verification_email(to_email: str, verification_token: str, base_url: st
     ):
         logger.warning(f"Using insecure http protocol for verification email: {base_url}")
 
-    # Link to frontend page (not backend API)
-    # Frontend will call backend API to verify the token
+    # Link to the console page (not the backend API), which names the address
+    # and verifies it when its reader asks.
     verification_url = f"{settings.frontend_url}/verify-email?token={verification_token}"
 
     site_name = get_site_identity().name
-    subject = f"Verify your {site_name} account"
+    subject = f"Verify your email address for {site_name}"
+    # Whoever signs up types the address, so the mail does not assume its
+    # reader did: it says what happened and how to leave it.
+    asked = (
+        f"Someone signed up for {site_name} with this email address. If that was you, "
+        "verify the address to finish signing up:"
+    )
+    ignore = "If it was not you, ignore this email and do not verify the address."
+    safe_url = html_lib.escape(verification_url)
 
     html_body = f"""
     <html>
     <body style="font-family: Arial, sans-serif; line-height: 1.6; color: #333;">
         <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
-            <h2 style="color: #2563eb;">Welcome to {site_name}!</h2>
-            <p>Thank you for signing up. Please verify your email address by clicking the link below:</p>
+            <h2 style="color: #2563eb;">Verify your email address</h2>
+            <p>{html_lib.escape(asked)}</p>
             <p style="margin: 30px 0;">
-                <a href="{verification_url}"
+                <a href="{safe_url}"
                    style="background-color: #2563eb; color: white; padding: 12px 24px;
                           text-decoration: none; border-radius: 4px; display: inline-block;">
                     Verify Email Address
@@ -410,30 +425,180 @@ def send_verification_email(to_email: str, verification_token: str, base_url: st
             </p>
             <p style="color: #666; font-size: 14px;">
                 Or copy and paste this link into your browser:<br>
-                <a href="{verification_url}">{verification_url}</a>
+                <a href="{safe_url}">{safe_url}</a>
             </p>
             <p style="color: #666; font-size: 14px;">
                 This link will expire in 24 hours.
             </p>
             <hr style="border: none; border-top: 1px solid #eee; margin: 30px 0;">
-            <p style="color: #999; font-size: 12px;">
-                If you didn't create an account, you can safely ignore this email.
-            </p>
+            <p style="color: #999; font-size: 12px;">{html_lib.escape(ignore)}</p>
         </div>
     </body>
     </html>
     """
 
     text_body = f"""
-Welcome to {site_name}!
+Verify your email address
 
-Thank you for signing up. Please verify your email address by visiting:
+{asked}
 
 {verification_url}
 
 This link will expire in 24 hours.
 
-If you didn't create an account, you can safely ignore this email.
+{ignore}
+    """
+
+    return send_email(
+        to_email,
+        subject,
+        html_body,
+        text_body,
+        template="verification",
+        template_data={"site_name": site_name, "token": quote(verification_token, safe="")},
+    )
+
+
+#: How a bind link names the account that asked: what it signs in with, and its value.
+BindRequester = tuple[Literal["email", "login_name", "phone"], str]
+
+
+def bind_requester(
+    *, email: str | None, login_name: str | None, phone: str | None
+) -> BindRequester | None:
+    """Name the account that asked for an address by what it signs in with.
+
+    Its email, else its login name, else the last four digits of its phone,
+    which the caller passes only when it is verified; None for an account with
+    none of them. The bind mail and the page its link opens name it so.
+    """
+    if email:
+        return "email", email
+    if login_name:
+        return "login_name", login_name
+    if phone:
+        return "phone", _phone_ending(phone)
+    return None
+
+
+def _requester_phrase(requester: BindRequester | None) -> str:
+    """The words after "an existing account" that say which one."""
+    if requester is None:
+        return ""
+    kind, value = requester
+    if kind == "email":
+        return f", the one that signs in with {value}"
+    if kind == "login_name":
+        return f", the one that signs in with the username {value}"
+    return f", the one that signs in with the mobile number ending in {value}"
+
+
+def send_bind_email_verification(
+    to_email: str,
+    verification_token: str,
+    base_url: str,
+    *,
+    account_email: str | None = None,
+    account_login_name: str | None = None,
+    account_phone: str | None = None,
+) -> bool:
+    """Ask an address whether it may become the sign-in email of an existing account.
+
+    Sent by ``POST /auth/email/bind``. Not the sign-up mail: whoever asked
+    already has an account and chose its password, so the mail says that an
+    existing account asked for this address and names that account by what it
+    signs in with (:func:`bind_requester`). Opening the link adds nothing: the
+    page it opens asks that account, signed in, to confirm, so the mail tells
+    the address's owner to open it where they are signed in to that account,
+    and only if it is their own. Ignored, it changes nothing.
+
+    Template transports get the verification template and its data, as for
+    :func:`send_verification_email`: the link is the same kind of link.
+
+    Args:
+        to_email: The address the account asked for.
+        verification_token: The token of the link.
+        base_url: Backend base URL or request origin, validated as for
+            :func:`send_verification_email`.
+        account_email: The email the account signs in with now, if any.
+        account_login_name: The account's login name, if it has one.
+        account_phone: The account's phone, only when it is verified.
+
+    Returns:
+        True if email sent successfully, False otherwise.
+    """
+    parsed = urlparse(base_url)
+    if not parsed.scheme or not parsed.netloc:
+        logger.error(f"Invalid base_url format: {base_url}")
+        return False
+    if (
+        parsed.scheme == "http"
+        and "localhost" not in parsed.netloc
+        and "127.0.0.1" not in parsed.netloc
+    ):
+        logger.warning(f"Using insecure http protocol for email binding: {base_url}")
+
+    verification_url = f"{settings.frontend_url}/verify-email?token={verification_token}"
+    site_name = get_site_identity().name
+    subject = f"Confirm adding this address to an existing {site_name} account"
+    which = _requester_phrase(
+        bind_requester(email=account_email, login_name=account_login_name, phone=account_phone)
+    )
+    asked = (
+        f"Someone asked to add this address to an existing {site_name} account{which}. "
+        "Once it is added, that account signs in with this address and its password "
+        "resets are sent here."
+    )
+    confirm = (
+        "Only if that is your own account and you asked for this, open the link in a "
+        "browser where you are signed in to it, and confirm there:"
+    )
+    ignore = (
+        "If you did not ask for this, ignore this email: the address is added only when "
+        "that account confirms it, and nothing changes."
+    )
+    safe_url = html_lib.escape(verification_url)
+
+    html_body = f"""
+    <html>
+    <body style="font-family: Arial, sans-serif; line-height: 1.6; color: #333;">
+        <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
+            <h2 style="color: #2563eb;">Add this address to an account?</h2>
+            <p>{html_lib.escape(asked)}</p>
+            <p>{html_lib.escape(confirm)}</p>
+            <p style="margin: 30px 0;">
+                <a href="{safe_url}"
+                   style="background-color: #2563eb; color: white; padding: 12px 24px;
+                          text-decoration: none; border-radius: 4px; display: inline-block;">
+                    Review the request
+                </a>
+            </p>
+            <p style="color: #666; font-size: 14px;">
+                Or copy and paste this link into your browser:<br>
+                <a href="{safe_url}">{safe_url}</a>
+            </p>
+            <p style="color: #666; font-size: 14px;">
+                This link will expire in 24 hours.
+            </p>
+            <hr style="border: none; border-top: 1px solid #eee; margin: 30px 0;">
+            <p style="color: #999; font-size: 12px;">{html_lib.escape(ignore)}</p>
+        </div>
+    </body>
+    </html>
+    """
+
+    text_body = f"""
+Add this address to an account?
+
+{asked}
+
+{confirm}
+
+{verification_url}
+
+This link will expire in 24 hours.
+
+{ignore}
     """
 
     return send_email(
@@ -803,6 +968,67 @@ and {contact} right away.
     return send_email(to_email, subject, html_body, text_body)
 
 
+def _phone_ending(phone: str) -> str:
+    """The last four digits of a number, the way a notice names it."""
+    digits = "".join(char for char in phone if char.isdigit())
+    return digits[-4:]
+
+
+def send_phone_bound_email(to_email: str, phone: str) -> bool:
+    """Tell an account's owner that a mobile number now signs in to it.
+
+    A bound number signs the account in with a code sent to it, so an owner
+    whose session was used to bind one hears about it. The notice names only
+    the number's last four digits.
+
+    Args:
+        to_email: The account's verified email address.
+        phone: The number that was bound, in canonical form.
+
+    Returns:
+        True if email sent successfully, False otherwise.
+    """
+    identity = get_site_identity()
+    site_name = identity.name
+    subject = f"A mobile number was added to your {site_name} account"
+    contact = (
+        f"contact {identity.support_email}"
+        if identity.support_email
+        else "contact the administrator"
+    )
+    ending = _phone_ending(phone)
+    settings_url = f"{settings.frontend_url}/dashboard/settings"
+    safe_contact = html_lib.escape(contact)
+    safe_settings_url = html_lib.escape(settings_url)
+
+    html_body = f"""
+    <html>
+    <body style="font-family: Arial, sans-serif; line-height: 1.6; color: #333;">
+        <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
+            <h2 style="color: #ef4444;">Mobile Number Added</h2>
+            <p>The mobile number ending in {ending} was added to your {site_name} account.
+               It can now sign in to the account with a code sent to it.</p>
+            <p>If you did not do this, remove it in your
+               <a href="{safe_settings_url}">account settings</a>
+               and {safe_contact} right away.</p>
+        </div>
+    </body>
+    </html>
+    """
+
+    text_body = f"""
+Mobile Number Added
+
+The mobile number ending in {ending} was added to your {site_name} account.
+It can now sign in to the account with a code sent to it.
+
+If you did not do this, remove it in your account settings at {settings_url}
+and {contact} right away.
+    """
+
+    return send_email(to_email, subject, html_body, text_body)
+
+
 def send_sso_sign_in_email(to_email: str, organization_name: str) -> bool:
     """Tell a member of an organization that asked for a reset link how its account signs in.
 
@@ -854,6 +1080,21 @@ If you did not ask for this, you can ignore this email.
     return send_email(to_email, subject, html_body, text_body)
 
 
+#: What starts each further line of a field in a plain-text mail.
+_PLAIN_TEXT_CONTINUATION = "\n    "
+
+
+def _plain_text_field(value: str) -> str:
+    """``value`` for a plain-text mail, each line after its first indented.
+
+    No line of what someone supplied then starts a line of the mail, where it
+    could pass for one of the mail's own. Every boundary :meth:`str.splitlines`
+    knows counts, since a mail client may start a line at any of them: CR, LF,
+    VT, FF, NEL, U+2028 and U+2029 among them.
+    """
+    return _PLAIN_TEXT_CONTINUATION.join(value.splitlines())
+
+
 def send_new_registration_admin_email(
     to_email: str,
     user_email: str,
@@ -879,7 +1120,9 @@ def send_new_registration_admin_email(
     # Every field below comes from an anonymous signup form, and this mail goes
     # out from the deployment's own domain to its admins: escaped, a display
     # name like ``<a href=...>`` reads as text instead of planting a link or a
-    # tracking pixel. The use case also keeps its line breaks.
+    # tracking pixel. The use case also keeps its line breaks; in the
+    # plain-text part, each further line of a field is indented, so none of
+    # them passes for a line of the mail's own, such as a review link.
     safe_email = html_lib.escape(user_email)
     safe_name = html_lib.escape(display_name)
     safe_user_id = html_lib.escape(user_id)
@@ -930,10 +1173,10 @@ New Registration Pending Approval
 
 A new user has registered and is waiting for approval:
 
-Email: {user_email}
-Name: {display_name}
+Email: {_plain_text_field(user_email)}
+Name: {_plain_text_field(display_name)}
 User ID: {user_id}
-Use case: {use_case_text}
+Use case: {_plain_text_field(use_case_text)}
 
 Review at: {admin_url}
     """

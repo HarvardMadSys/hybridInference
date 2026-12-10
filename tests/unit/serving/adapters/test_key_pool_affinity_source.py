@@ -90,22 +90,6 @@ async def test_two_callers_get_independent_affinity_entries():
     assert set(pool._affinity) == {"hash-a", "ip:198.51.100.4"}
 
 
-async def test_unresolved_callers_do_not_create_a_shared_entry():
-    """Explicitly unresolved callers bypass pool affinity entirely."""
-    adapter = _make_adapter(["k1", "k2"])
-
-    unresolved_context = {
-        "affinity_key": None,
-        "auth_key_hash": "auth-hash-must-not-fallback",
-    }
-    await _chat_as(adapter, unresolved_context)
-    await _chat_as(adapter, unresolved_context)
-
-    pool = adapter._key_pool
-    assert pool is not None
-    assert pool.affinity_count() == 0
-
-
 @pytest.mark.unit
 async def test_unresolved_identity_stays_nonsticky_across_key_rotation():
     """A credential hash cannot replace explicitly unresolved provenance."""

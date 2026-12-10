@@ -91,29 +91,18 @@ const STAT_LABELS = ['Mean', 'Median', 'P10', 'P90'] as const;
 const COLUMN_COUNT = 3 + METRIC_COLUMNS.length * STAT_LABELS.length;
 
 /** Mean / median / P10 / P90 cells for one metric of one served route. */
-function MetricCells({
-  dist,
-  kind,
-}: {
-  // Undefined when the gateway predates the metric.
-  dist: AdminRequestPerfDistribution | undefined;
-  kind: MetricKind;
-}) {
+function MetricCells({ dist, kind }: { dist: AdminRequestPerfDistribution; kind: MetricKind }) {
   // A group can have traffic but no measurable samples (e.g. every response
   // decoded in under the throughput floor), so render the whole metric as
   // undefined rather than four zeros.
   const values: Array<number | null> =
-    dist && dist.count > 0 ? [dist.mean, dist.p50, dist.p10, dist.p90] : [null, null, null, null];
+    dist.count > 0 ? [dist.mean, dist.p50, dist.p10, dist.p90] : [null, null, null, null];
   return (
     <>
       {values.map((value, index) => (
         <td
           key={index}
-          title={
-            dist && index === 0
-              ? `Measured on ${dist.count.toLocaleString()} request(s)`
-              : undefined
-          }
+          title={index === 0 ? `Measured on ${dist.count.toLocaleString()} request(s)` : undefined}
           className={`whitespace-nowrap px-2 py-2 text-right text-[11px] tabular-nums text-gray-700 ${
             index === 0 ? 'border-l border-gray-100' : ''
           }`}
@@ -142,14 +131,9 @@ function sampleSummary(group: AdminRequestPerfGroup): string {
   const parts = [
     `TTFT measured on ${group.ttft_ms.count.toLocaleString()}`,
     `decode throughput on ${group.decode_throughput_tps.count.toLocaleString()}`,
+    `token usage on ${group.prompt_tokens.count.toLocaleString()}`,
+    `cached tokens on ${group.cache_read_tokens.count.toLocaleString()}`,
   ];
-  // A gateway older than the request shape sends neither figure.
-  if (group.prompt_tokens) {
-    parts.push(
-      `token usage on ${group.prompt_tokens.count.toLocaleString()}`,
-      `cached tokens on ${(group.cache_read_tokens?.count ?? 0).toLocaleString()}`,
-    );
-  }
   return `${group.request_count.toLocaleString()} successful streaming request(s); ${parts.join(', ')}`;
 }
 
@@ -160,8 +144,9 @@ function sampleSummary(group: AdminRequestPerfGroup): string {
  * TTFT and decode throughput swing with load over hours, so the tab's default
  * week averages a bad afternoon away, and its 7/30/90d trends bucket six hours
  * to a day wide — too coarse to see the swing at all. The panel therefore
- * defaults to a day (an hourly trend), offers one or six hours for a spike
- * happening now (5- and 15-minute buckets), and a week to compare against.
+ * defaults to the last hour (5-minute buckets), so it opens on what is
+ * happening now, and offers six hours (15-minute buckets), a day (an hourly
+ * trend) and a week to compare against.
  *
  * No longer window: these scans hold the backend's one perf lock with no
  * statement budget, so a month-wide percentile scan would queue every other
@@ -174,7 +159,7 @@ const PERF_WINDOWS: readonly PerfWindow[] = [
   { value: '24h', label: '24h', days: 1 },
   { value: '7d', label: '7d', days: 7 },
 ];
-const DEFAULT_WINDOW = PERF_WINDOWS[2];
+const DEFAULT_WINDOW = PERF_WINDOWS[0];
 const WINDOW_OPTIONS = PERF_WINDOWS.map(({ value, label }) => ({ value, label }));
 
 /** The query a window sends: `hours` for a sub-day window, otherwise `days`. */
@@ -190,7 +175,7 @@ function windowParams(perfWindow: PerfWindow): { days?: number; hours?: number }
  *
  * Follows the tab's user / model / type filters so the summary describes the
  * rows below it, but not its lookback: this panel measures over its own window
- * (`PERF_WINDOWS`, a day by default). The outcome filter is not applied either: the backend always
+ * (`PERF_WINDOWS`, an hour by default). The outcome filter is not applied either: the backend always
  * scopes this view to successful streaming requests, since a failed, abandoned
  * or non-streamed request has no meaningful first-token or decode timing.
  */
@@ -379,7 +364,7 @@ export function RequestPerformancePanel({
           <h2 className="text-[14px] font-semibold text-gray-900">
             Per-endpoint TTFT, decode throughput &amp; request shape
           </h2>
-          <p className="text-[11px] text-gray-400">
+          <p className="text-[11px] text-gray-500">
             Successful streaming requests over the last {perfWindow.label}, split by the model and
             endpoint that served them, with the tokens each request read and wrote. Select a route
             to see its timings over time
@@ -412,7 +397,7 @@ export function RequestPerformancePanel({
         </p>
       ) : groups.length === 0 ? (
         !loading && (
-          <p className="px-4 py-6 text-center text-[13px] text-gray-400">
+          <p className="px-4 py-6 text-center text-[13px] text-gray-500">
             No streaming requests matched these filters.
           </p>
         )
@@ -460,7 +445,7 @@ export function RequestPerformancePanel({
                     STAT_LABELS.map((label, index) => (
                       <th
                         key={`${metric.key}-${label}`}
-                        className={`px-2 pb-2 text-right text-[10px] font-medium uppercase tracking-wider text-gray-400 ${
+                        className={`px-2 pb-2 text-right text-[10px] font-medium uppercase tracking-wider text-gray-500 ${
                           index === 0 ? 'border-l border-gray-200' : ''
                         }`}
                       >
@@ -522,7 +507,7 @@ export function RequestPerformancePanel({
                         <tr className="border-b border-gray-100 bg-gray-50/40">
                           <td colSpan={COLUMN_COUNT} className="px-4 py-3">
                             {trendLoading.has(routeKey) && !routeTrend ? (
-                              <p className="py-6 text-center text-[12px] text-gray-400">
+                              <p className="py-6 text-center text-[12px] text-gray-500">
                                 Loading trend…
                               </p>
                             ) : routeError && !routeTrend ? (
@@ -536,7 +521,7 @@ export function RequestPerformancePanel({
                                 days={routeTrend.days}
                               />
                             ) : (
-                              <p className="py-6 text-center text-[12px] text-gray-400">
+                              <p className="py-6 text-center text-[12px] text-gray-500">
                                 No measurable traffic for this route in the window.
                               </p>
                             )}
@@ -550,7 +535,7 @@ export function RequestPerformancePanel({
             </table>
           </div>
           {truncated && (
-            <p className="border-t border-gray-100 px-4 py-2 text-[11px] text-gray-400">
+            <p className="border-t border-gray-100 px-4 py-2 text-[11px] text-gray-500">
               Showing the {groups.length.toLocaleString()} busiest model/endpoint pairs; quieter
               ones are omitted.
             </p>

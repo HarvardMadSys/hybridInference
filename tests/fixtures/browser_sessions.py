@@ -6,13 +6,12 @@ store working versions of those methods, backed by dicts, joined to the store's
 own ``get_user_by_id`` the way the Postgres query joins ``users``.
 
 A browser lists the auth sessions the routes created, read back from the
-``create_session`` / ``create_phone_session`` mocks' calls, and a legacy one the
-store's ``get_session_by_token_hash`` mock answers with. The store's own mocks
-are left in place, so a test can still change what they return; one that hands
-out a legacy session some other way calls ``remember_session``. The same
-sessions answer ``session_is_live``, which an access token's ``sid`` is
-checked against, so a token the routes issued keeps working until a sign-out
-revokes its session.
+``create_session`` / ``create_phone_session`` mocks' calls. The store's own
+mocks are left in place, so a test can still change what they return; one that
+makes a session some other way calls ``remember_session``. The same sessions
+answer ``session_is_live``, which an access token's ``sid`` is checked against,
+so a token the routes issued keeps working until a sign-out revokes its
+session.
 """
 
 from __future__ import annotations
@@ -54,11 +53,6 @@ class BrowserSessionFake:
                         }
                     )
                     return self.sessions[auth_session_id]
-        lookup = getattr(self.store, "get_session_by_token_hash", None)
-        legacy = getattr(lookup, "return_value", None)
-        if isinstance(legacy, dict) and legacy.get("id") == auth_session_id:
-            self.remember_session(dict(legacy))
-            return self.sessions[auth_session_id]
         return None
 
     def _sessions_with_sid(self, sid: str) -> list[dict[str, Any]]:
@@ -69,10 +63,6 @@ class BrowserSessionFake:
             for call in mock.await_args_list:
                 if call.kwargs.get("sid") == sid and call.kwargs.get("session_id"):
                     self._session(call.kwargs["session_id"])
-        lookup = getattr(self.store, "get_session_by_token_hash", None)
-        legacy = getattr(lookup, "return_value", None)
-        if isinstance(legacy, dict) and legacy.get("sid") == sid and legacy.get("id"):
-            self._session(legacy["id"])
         return [row for row in self.sessions.values() if row.get("sid") == sid]
 
     # -- store methods ---------------------------------------------------------
@@ -163,6 +153,29 @@ class BrowserSessionFake:
         browser["active_user_id"] = user_id
         return True
 
+    async def sign_in_to_browser_session(
+        self,
+        browser_session_id: str,
+        *,
+        user_id: str,
+        auth_session_id: str,
+        current_secret_hash: str,
+        new_secret_hash: str,
+        expires_at: datetime,
+    ) -> str:
+        browser = self.browsers.get(browser_session_id)
+        if browser is None or browser["revoked"]:
+            return "retired"
+        if browser["secret_hash"] != current_secret_hash:
+            return "changed"
+        await self.attach_browser_session_account(
+            browser_session_id, user_id=user_id, auth_session_id=auth_session_id
+        )
+        browser["secret_hash"] = new_secret_hash
+        if expires_at > browser["expires_at"]:
+            browser["expires_at"] = expires_at
+        return "signed_in"
+
     async def set_browser_session_active(
         self, browser_session_id: str, user_id: str | None
     ) -> None:
@@ -179,6 +192,10 @@ class BrowserSessionFake:
         if remaining == 0:
             browser.update(revoked=True, active_user_id=None)
         return remaining
+
+    async def revoke_session(self, auth_session_id: str) -> None:
+        if self._session(auth_session_id):
+            self.sessions[auth_session_id]["revoked"] = True
 
     async def revoke_session_by_sid(self, user_id: str, sid: str) -> bool:
         revoked = False
@@ -207,6 +224,7 @@ def install(store: Any) -> BrowserSessionFake:
         "rotate_browser_session",
         "list_browser_session_accounts",
         "attach_browser_session_account",
+        "sign_in_to_browser_session",
         "set_browser_session_active",
         "detach_browser_session_account",
         "revoke_browser_session",
@@ -217,4 +235,6 @@ def install(store: Any) -> BrowserSessionFake:
 
     if not isinstance(getattr(store, "rotate_session", None), AsyncMock):
         store.rotate_session = AsyncMock()
+    if not isinstance(getattr(store, "revoke_session", None), AsyncMock):
+        store.revoke_session = AsyncMock(side_effect=fake.revoke_session)
     return fake

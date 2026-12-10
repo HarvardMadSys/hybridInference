@@ -83,11 +83,35 @@ afterEach(() => {
 });
 
 describe('RoutewiseSettingsSection', () => {
-  it('offers only RouteWise models, opens on the first, and switches model', async () => {
+  it('opens on the first eligible model and offers only active cloud probes for Nimbus', async () => {
     vi.mocked(listProviderRoutes).mockResolvedValue({
       provider_options: [],
       routes: [
-        route({ model_id: 'model-b', route_id: 'model-b:api', endpoint_id: 'model-b:api' }),
+        route({ model_id: 'model-b', strategy: 'nimbus', route_id: 'api', endpoint_id: 'api' }),
+        route({
+          model_id: 'model-b',
+          strategy: 'nimbus',
+          route_type: 'quota',
+          route_id: 'disabled-api',
+          endpoint_id: 'disabled-api',
+          disabled: true,
+        }),
+        route({
+          model_id: 'model-b',
+          strategy: 'nimbus',
+          route_type: 'on_demand',
+          route_id: 'removed-api',
+          endpoint_id: 'removed-api',
+          removed: true,
+        }),
+        route({
+          model_id: 'model-b',
+          strategy: 'nimbus',
+          admission: 'nimbus',
+          route_type: 'on_demand',
+          route_id: 'engine',
+          endpoint_id: 'engine',
+        }),
         route({ model_id: 'model-a' }),
         route({
           model_id: 'fixed-model',
@@ -113,6 +137,10 @@ describe('RoutewiseSettingsSection', () => {
 
     chooseValue(picker, 'model-b');
     await waitFor(() => expect(listRoutewiseSettings).toHaveBeenLastCalledWith('model-b'));
+    fireEvent.click(await screen.findByRole('combobox', { name: 'Endpoint' }));
+    expect(screen.getByRole('option', { name: /^concurrency/ })).toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: /^quota/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: /^on_demand/ })).not.toBeInTheDocument();
   });
 
   it('holds the model picker while a parameter draft is unsaved and reports it', async () => {

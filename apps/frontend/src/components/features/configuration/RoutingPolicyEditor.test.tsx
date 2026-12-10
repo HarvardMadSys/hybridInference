@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { ConfigEntry } from '@/lib/api/config';
 
 import { ConfigEntryField } from './ConfigEntryField';
+import { chooseValue } from '@/test-utils/select';
 import { buildPatch, type ConfigDraft } from './configDrafts';
 
 function policyEntry(value: string | null, overrides: Partial<ConfigEntry> = {}): ConfigEntry {
@@ -34,6 +35,14 @@ function policyEntry(value: string | null, overrides: Partial<ConfigEntry> = {})
     updated_at: null,
     updated_by: null,
     document: true,
+    locked: false,
+    choices: [],
+    case_sensitive: false,
+    applies_when: null,
+    origin: 'static',
+    security_relevant: false,
+    group: null,
+    apply_mode: 'restart',
     ...overrides,
   };
 }
@@ -86,10 +95,10 @@ describe('RoutingPolicyEditor', () => {
   it('writes the chosen router into the policy, and back out on Default', () => {
     renderPolicy(policyEntry(null));
     const router = screen.getByRole('combobox', { name: /Router/ });
-    fireEvent.change(router, { target: { value: 'routewise' } });
+    chooseValue(router, 'routewise');
     expect(saved()).toEqual({ default_router: 'routewise' });
     expect(screen.getByText('Models that name no router use RouteWise.')).toBeInTheDocument();
-    fireEvent.change(router, { target: { value: '' } });
+    chooseValue(router, '');
     // Back to what is saved: nothing to save.
     expect(latest).toBeUndefined();
   });

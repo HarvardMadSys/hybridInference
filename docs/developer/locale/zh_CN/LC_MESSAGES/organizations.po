@@ -144,10 +144,16 @@ msgid ""
 "and every way in, so that it can sign in when the identity provider is "
 "not available. An address in `ADMIN_EMAILS` counts when the account has "
 "the role. The account gets it at the next start of the gateway or at its "
-"next sign-in, while its role is still `free`."
+"next sign-in or token refresh, while its role is still `free` and its "
+"address is verified. With `ADMIN_TWO_FACTOR_REQUIRED` on it also needs an "
+"authenticator first, which a member cannot add without a password: give a "
+"member the role on the host with `ops/admin/create_admin.py`, after which "
+"it can set a password and add one."
 msgstr ""
 "拥有 `admin` 角色的账号是例外。它保留密码和所有登录方式，这样在身份提供方不可用时仍能登录。`ADMIN_EMAILS` "
-"里的地址，要等账号拥有这个角色后才算数。角色仍为 `free` 时，账号会在网关下次启动或它下次登录时获得这个角色。"
+"里的地址，要等账号拥有这个角色后才算数。角色仍为 `free` 且地址已验证时，账号会在网关下次启动、它下次登录或下次刷新令牌时获得这个角色。开启 "
+"`ADMIN_TWO_FACTOR_REQUIRED` 时，它还必须先拥有身份验证器，而成员没有密码就无法添加：请在主机上用 "
+"`ops/admin/create_admin.py` 给成员授予这个角色，之后它就可以设置密码并添加身份验证器。"
 
 #: ../developer/organizations.md:63
 msgid ""
@@ -275,9 +281,9 @@ msgstr "设置、修改或重置密码，以及命令行重置"
 
 #: ../developer/organizations.md
 msgid ""
-"Change the email (`POST /auth/email/bind`, and a link sent before the "
-"account became a member)"
-msgstr "修改邮箱（`POST /auth/email/bind`，以及账号成为成员之前发出的链接）"
+"Change the email (`POST /auth/email/bind`, and confirming a link sent "
+"before the account became a member)"
+msgstr "修改邮箱（`POST /auth/email/bind`，以及确认账号成为成员之前发出的链接）"
 
 #: ../developer/organizations.md
 msgid "Refused (403): the email keeps the account in the organization's domains"
@@ -315,9 +321,15 @@ msgstr "两步验证"
 
 #: ../developer/organizations.md
 msgid ""
-"Allowed. It adds a step to the sign-in. Turning it off is confirmed at "
-"the identity provider"
-msgstr "允许。它为登录多加一步。关闭它需要在身份提供方确认"
+"Not added here: adding an authenticator takes a password, and the "
+"identity provider asks for its own second factor. One added before the "
+"account joined stays, and removing it takes a recent code. No sign-in "
+"asks for a code; see [Requiring two-factor authentication of "
+"administrators](deployment.md#requiring-two-factor-authentication-of-"
+"administrators) for where one is asked"
+msgstr ""
+"不能在这里添加：添加验证器需要密码，而身份提供方会要求它自己的第二因素。账号加入机构前添加的验证器会保留，删除它需要一个最近的验证码。登录时不会要求验证码；验证码在哪些场合需要，见"
+"[要求管理员使用双因素认证](deployment.md#requiring-two-factor-authentication-of-administrators)。"
 
 #: ../developer/organizations.md
 msgid "Name and avatar"
@@ -910,12 +922,14 @@ msgid ""
 "off. `GET /user/organization/members/{user_id}/models` returns the models"
 " that you let the member use, and the two lists. The organization can "
 "turn off only those models. Its list does not apply to an organization "
-"administrator or to an account with the `admin` role."
+"administrator or to an account with the `admin` role, and for these "
+"accounts the `GET` answers 409 as the change does."
 msgstr ""
 "**模型。** 机构管理员可以对单个成员关闭某个模型。机构为此有自己的一份清单。你在 **Admin → Users** "
 "里设置的是另一份清单：机构能看到，但不能修改。两份清单里任何一份有的模型，网关都会拒绝。所以机构不能把你关掉的模型打开。`GET "
 "/user/organization/members/{user_id}/models` "
-"返回你允许这个成员使用的模型，以及这两份清单。机构只能关闭这些模型。机构的清单不作用于机构管理员，也不作用于拥有 `admin` 角色的账号。"
+"返回你允许这个成员使用的模型，以及这两份清单。机构只能关闭这些模型。机构的清单不作用于机构管理员，也不作用于拥有 `admin` "
+"角色的账号；对这些账号，`GET` 和修改一样返回 409。"
 
 #: ../developer/organizations.md:276
 msgid ""
@@ -1981,4 +1995,3 @@ msgstr "要重新开启机构功能，打开 **Organizations** 开关（这会�
 #~ "stop its members and to change "
 #~ "nothing else:"
 #~ msgstr "停用一个机构，就是让它的成员停下来，其他什么都不改："
-

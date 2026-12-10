@@ -161,7 +161,7 @@ RUNTIME_SETTINGS_REGISTRY: dict[str, dict[str, Any]] = {
         "default": False,
         "description": (
             "Serve the auto models (auto, auto-<tier>) defined in the auto: section "
-            "of models.yaml: each request is sent to a model the tier chooses for it. "
+            "of the model catalog: each request is sent to a model the tier chooses for it. "
             "With this off, or with no auto: section, the auto models do not exist "
             "and requests naming them get 404. Requests naming a model are never "
             "affected. Off by default."
@@ -245,7 +245,7 @@ RUNTIME_SETTINGS_REGISTRY: dict[str, dict[str, Any]] = {
         "type": "float",
         "default": 3.0,
         "min": 0.1,
-        "description": "Latency SLO in seconds for Routewise LP decisions",
+        "description": "Target TTFT SLO in seconds for RouteWise hedging checkpoints",
     },
     "routewise_probe_enabled": {
         "type": "bool",
@@ -257,6 +257,32 @@ RUNTIME_SETTINGS_REGISTRY: dict[str, dict[str, Any]] = {
         "default": 300.0,
         "min": 10.0,
         "description": "Seconds between RouteWise background probe cycles",
+    },
+    # Experiments (serving.config.experiments). Edited through the Experiments
+    # API, which asks the administrator to confirm turning the switch on, and
+    # kept off the general Settings page.
+    "experiments_enabled": {
+        "type": "bool",
+        "default": False,
+        "description": (
+            "Run the sampled requests of running experiments again in shadow. "
+            "Off stops every shadow within seconds; the experiments and their results "
+            "are kept."
+        ),
+    },
+    "experiments_max_in_flight": {
+        "type": "int",
+        "default": 8,
+        "min": 1,
+        "max": 256,
+        "description": "Shadows one process runs at once, across every experiment",
+    },
+    "experiments_retention_days": {
+        "type": "int",
+        "default": 30,
+        "min": 1,
+        "max": 365,
+        "description": "Days an experiment result is kept",
     },
 }
 

@@ -66,7 +66,7 @@ def op_store() -> MagicMock:
     store.update_user_fields = AsyncMock()
     store.set_user_password = AsyncMock(return_value=True)
     store.delete_user_reset_tokens = AsyncMock()
-    store.create_session = AsyncMock()
+    store.create_session = AsyncMock(return_value=True)
     fake = browser_sessions.install(store)
 
     def sessions_of(user_id: str) -> list[dict[str, Any]]:
@@ -88,7 +88,7 @@ def op_store() -> MagicMock:
         for row in sessions_of(user_id):
             row["revoked"] = True
 
-    async def redeem_reset_token(token: str, *, password_hash: str) -> ResetRedemption:
+    async def redeem_reset_token(token_hash: str, *, password_hash: str) -> ResetRedemption:
         # The emailed link is live; spending it ends the account's sessions.
         await delete_user_sessions(USER_ID)
         return ResetRedemption("reset", USER_ID)
@@ -231,8 +231,6 @@ async def test_signing_out_ends_the_session_a_stolen_cookie_keeps_refreshing(app
     Signing out now ends the session the owner's token was issued for, which
     is the session the copy refreshes.
     """
-    # A cookie naming no browser session is looked up as a legacy one, too.
-    op_store.get_session_by_token_hash = AsyncMock(return_value=None)
     async with _browser(app) as owner, _browser(app) as thief:
         token = await _sign_in(owner)
         thief.cookies.update(owner.cookies)

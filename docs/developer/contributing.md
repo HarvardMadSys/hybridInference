@@ -1,9 +1,41 @@
 # Contributing
 
-HybridInference is MIT-licensed (see `LICENSE`) and contributions are welcome.
-This page covers the checks a change must pass and how to propose it.
+HybridInference is MIT-licensed (see `LICENSE`), and bug reports, feature
+requests and design proposals are welcome in the
+[issue tracker](https://github.com/HarvardMadSys/hybridInference/issues). This
+page covers how to report an issue or propose a feature, and how maintainers,
+invited contributors and fork developers set up, test and submit changes.
+
+For security reasons, code changes in this repository are authored and reviewed
+by the maintainers and invited contributors. **Unsolicited pull requests are
+closed without review**; open an issue instead.
+
+## Reporting bugs and proposing features
+
+- **Bug reports**: open a
+  [Bug report](https://github.com/HarvardMadSys/hybridInference/issues/new?template=bug_report.yml)
+  with the commit SHA or image digest, redacted configuration, logs, and steps
+  a maintainer can replay without follow-up questions. If you have already
+  isolated the root cause or a failing test, include it in the issue.
+- **Feature requests**: open a
+  [Feature request](https://github.com/HarvardMadSys/hybridInference/issues/new?template=feature_request.yml)
+  describing the problem, the behavior you want, and any alternatives you
+  tried. Feel free to include a suggested design, affected modules, or a
+  detailed specification or prompt for a coding agent.
+- **Design proposals**: for a change that affects routing semantics, the
+  database schema or a public HTTP surface, open an
+  [RFC](https://github.com/HarvardMadSys/hybridInference/issues/new?template=rfc.yml)
+  so the design can be agreed on first.
+- **Questions and security**: ask usage questions in
+  [Discussions](https://github.com/HarvardMadSys/hybridInference/discussions),
+  and report security vulnerabilities privately through
+  [GitHub Security Advisories](https://github.com/HarvardMadSys/hybridInference/security/advisories/new)
+  rather than in a public issue.
 
 ## Getting set up
+
+The sections below cover local development, tests and pull-request checks for
+maintainers, invited contributors and anyone modifying their own fork.
 
 ```bash
 git clone <your-fork-url> hybridinference
@@ -27,6 +59,9 @@ that runs Python goes through `uv run`; override it if you need to, for example
 `make lint UV_RUN="uv run --active"`.
 
 ## Your first contribution
+
+This walkthrough is an onboarding exercise for new lab members and invited
+contributors (such as candidates completing an assigned task).
 
 Run the [Quickstart](router-tutorial.md) or the
 [source development setup](installation.md#development-checkout-no-docker)
@@ -260,6 +295,12 @@ links, and checks that no translation has fallen back to English. `make docs`
 builds the site alone. Add a new page to `docs/developer/index.rst`; an orphan
 page is a warning, and warnings fail the build.
 
+The build also publishes an [llms.txt](https://llmstxt.org) index for language
+models at the site root, `llms-full.txt` with every page's Markdown in one
+file, and each page as Markdown next to its HTML (`routing.md` beside
+`routing.html`). The [sphinx-llm](https://pypi.org/project/sphinx-llm/)
+extension writes them during `make docs`, so a new page needs nothing more.
+
 ### Writing a page
 
 Most readers arrive from a search or the sidebar with one task in mind:
@@ -291,6 +332,10 @@ each English paragraph. Update the Chinese in the same pull request;
 
 ## Proposing a change
 
+- **Pull requests are for maintainers and invited contributors.** Unsolicited
+  pull requests are closed without review; if a maintainer invited you to open
+  one from a fork, link the issue or name the inviting maintainer in the
+  description.
 - **Branch off `dev`, not `main`.** Pull requests target `dev`; CI runs on pull
   requests against `main` and `dev`.
 - **Name branches `<user>/<scope>/<feature-name>`**, e.g.

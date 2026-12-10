@@ -15,13 +15,15 @@ The docs assistant answers users' questions from the deployment's public user do
      → SSE: sources event, then the proxied OpenAI chunks, then [DONE]
 ```
 
-Both calls present `RAG_API_KEY`, so they go through the normal `/v1/embeddings` and `/v1/chat/completions` handlers and are logged and counted toward cost, quota and concurrency like any request. Calling the router in-process would skip those checks. The calls also carry `X-On-Behalf-Of: <user id>`, so the signed-in user is charged and their daily and monthly quotas apply (an account without an API key gets the daily quota its first key would). The gateway honors that header only on requests made with `RAG_API_KEY`. Log rows carry `metadata.user_agent = "doc_assistant"`. An upstream `429` is passed through and may mean the user's daily quota is spent.
+Both calls present `RAG_API_KEY`, so they go through the normal `/v1/embeddings` and `/v1/chat/completions` handlers and are logged and counted toward cost, quota and concurrency like any request. Calling the router in-process would skip those checks. The calls also carry `X-On-Behalf-Of: <user id>`, so the signed-in user is charged and their daily and monthly quotas apply (an account with no live API key is held to the quota it records, the one its next key would take; only an account with no daily quota recorded and no keys, revoked ones included, gets its role's default daily quota). Log rows carry `metadata.user_agent = "doc_assistant"`. An upstream `429` is passed through and may mean the user's daily quota is spent.
+
+`RAG_API_KEY` alone acts for no one. Each call also carries `X-On-Behalf-Of-Assertion`, which the gateway signs for that user, that route and the model the body names, with a key derived from `API_KEY_SECRET`; it lasts a minute. The gateway honors `X-On-Behalf-Of` only on `POST /v1/embeddings` and `POST /v1/chat/completions`, only from `RAG_API_KEY` and only with an assertion that holds. Without one, or for a user who is no longer active, the request is refused with `403`; the other routes that serve a request made with an API key, `/v1/rag/mcp` among them, refuse the header with `400`; and another key's header is ignored. A request made on a user's behalf runs with the lower of the user's role and the role of the `RAG_API_KEY` account, and never as an administrator, so it reaches no model that account cannot. Its `X-Route-Pin` is ignored, and its `X-Probe` marker is never honored, so it is always logged. The key's own model allowlist and budgets do not apply to it; the user's quotas, tags and organization do.
 
 The corpus is the active distribution overlay's `<overlay>/content/docs/docs/source/*.md`, the Markdown that builds its public doc site. The index is a JSON file searched with pure-Python cosine similarity, by default `<overlay>/content/rag/docs_index.json`. `RAG_CORPUS_DIR` and `RAG_INDEX_PATH` override these paths; without an overlay you must set them.
 
 ## Setting it up
 
-1. Set `RAG_API_KEY` to a user API key, and `RAG_API_BASE_URL` to the gateway's own address. The default, `http://localhost:8080/v1`, is the Compose backend's port; if your backend listens elsewhere, every RAG request fails until you set it. Both are on the admin console's **Settings** tab, under **Setup** → **Integrations**.
+1. Set `RAG_API_KEY` to the API key of an account kept for the assistant, and `RAG_API_BASE_URL` to the gateway's own address. The default, `http://localhost:8080/v1`, is the Compose backend's port; if your backend listens elsewhere, every RAG request fails until you set it. Both are on the admin console's **Settings** tab, under **Setup** → **Integrations**. A service account (Admin → Users) suits the key: it cannot sign in, and its key is shown only once. The account's role must reach `RAG_CHAT_MODEL` and the index's embedding model, because a request made for a signed-in user runs with no higher role than this account's.
 2. Build the index with a real embedding model, through a gateway:
 
    ```bash
@@ -48,10 +50,31 @@ Both authenticate with the dashboard JWT (`get_current_user`), so the Next.js ch
 
 - `GET /v1/rag/status` returns `index_loaded`, `num_chunks`, `embed_model`, `embedder_mode` and `chat_model`.
 - `POST /v1/rag/chat` takes `{ messages, top_k?, stream? }` (`top_k` 1–20). The model is `RAG_CHAT_MODEL`, fixed on the server, so the endpoint cannot reach role-gated models. Streaming (the default) sends a `{"type":"sources", ...}` event, the OpenAI-format chunks, then `[DONE]`; non-streaming returns `{ answer, sources, model }`. If the embedding or generation backend is unavailable, it answers `503`.
+- A chat body is at most 1 MiB (`413` beyond) and holds at most 50 messages of at most 32,000 characters each (`422` beyond). Every message is decoded and checked, but only the question, the last user message, and the six messages before it reach the prompt; the chat page sends no more. As on the inference routes, a caller may have at most four bodies being read at once; another is answered `429`.
+
+## MCP server
+
+`POST /v1/rag/mcp` serves the same index to MCP clients such as Claude Code, Cursor or Codex, over the streamable HTTP transport of the MCP Python SDK: stateless, one JSON response per message, no session. `GET` answers `405`. Callers authenticate with an API key, so a client adds it with an `Authorization: Bearer <key>` header:
+
+```bash
+claude mcp add --transport http docs https://<gateway>/v1/rag/mcp --header "Authorization: Bearer hyi-xxx"
+```
+
+It offers three read-only tools:
+
+- `list_docs` lists every page in the index, by file name and first heading.
+- `search_docs` takes `query` and `limit` (1–20, default `RAG_TOP_K`) and returns the closest chunks with their page and section. It is the retrieval step of `/v1/rag/chat` without the generation, since the client is a model already. The query is embedded on behalf of the caller, so the embedding is logged and billed to their account; it still needs `RAG_API_KEY`.
+- `read_doc` returns one page as Markdown, read from `RAG_CORPUS_DIR`. Only pages the index names can be read.
+
+A failed search (quota spent, embedding service down) comes back as a tool error the model can read. `features.rag: false` turns the server off with the other endpoints.
+
+A message is at most 1 MiB, and counts toward the four bodies a caller may have being read at once, as a chat body does.
+
+With `USER_AUTH_ENABLED` off there is no caller to name, so searches embed on the `RAG_API_KEY` account, as `/v1/rag/chat` does. Anyone who can reach such a gateway can spend that account's embeddings, including a browser page aimed at an internal-only deployment, since the server does not check the `Host` or `Origin` header.
 
 ## Turning it off
 
-`features.rag: false` in the `SITE_CONFIGURATION` setting turns both endpoints off for everyone, admins included: they answer `403` before reading the index or calling a model. `true`, `null` or no value keeps them on. An invalid site configuration makes both answer `503`; see [Distribution customization](distribution-customization.md#activating-a-manifest). The other model APIs are not affected.
+`features.rag: false` in the `SITE_CONFIGURATION` setting turns the endpoints off for everyone, admins included: they answer `403` before reading the index or calling a model. `true`, `null` or no value keeps them on. An invalid site configuration makes them answer `503`; see [Distribution customization](distribution-customization.md#activating-a-manifest). The other model APIs are not affected.
 
 ## Configuration
 
@@ -59,7 +82,7 @@ Only `RAG_API_KEY` is required. Each of these is a [stored setting](configuratio
 
 | Setting | Default | Purpose |
 |---|---|---|
-| `RAG_API_KEY` | _(unset)_ | User API key the assistant calls the gateway with |
+| `RAG_API_KEY` | _(unset)_ | API key the assistant calls the gateway with, of an account kept for it |
 | `RAG_API_BASE_URL` | `http://localhost:8080/v1` | Gateway the assistant calls |
 | `RAG_INDEX_PATH` | the overlay's `content/rag/docs_index.json` | Vector index |
 | `RAG_CORPUS_DIR` | the overlay's `content/docs/docs/source` | Markdown corpus |
@@ -88,6 +111,8 @@ Only `RAG_API_KEY` is required. Each of these is a [stored setting](configuratio
 | `apps/backend/serving/rag/store.py` | JSON vector store and cosine search |
 | `apps/backend/serving/rag/pipeline.py` | Prompt assembly and sources payload |
 | `apps/backend/serving/rag/ingest.py` | `python -m serving.rag.ingest` CLI |
-| `apps/backend/serving/servers/routers/rag.py` | `/v1/rag/status` and `/v1/rag/chat` |
+| `apps/backend/serving/rag/docs_mcp.py` | MCP tools, served with the MCP Python SDK |
+| `apps/backend/serving/servers/routers/rag.py` | `/v1/rag/status`, `/v1/rag/chat` and `/v1/rag/mcp` |
+| `apps/backend/serving/auth/on_behalf.py` | The assertion each call made for a user carries, and what such a call may do |
 | `apps/frontend/src/app/chat/page.tsx` | Chat UI (`/chat`, behind `ProtectedRoute`) |
 | `apps/frontend/src/lib/api/chat.ts` | Streaming SSE client |

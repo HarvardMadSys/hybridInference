@@ -25,7 +25,11 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from routing.endpoints import endpoint_id_for_adapter
-from routing.route_scope import adapter_in_endpoint_scope
+from routing.route_scope import (
+    CanonicalEndpointIds,
+    adapter_in_endpoint_scope,
+    freeze_endpoint_scope,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Collection
@@ -103,7 +107,7 @@ def _resolve_endpoint_scope(
     """
     if callable(spec):
         spec = spec()
-    return frozenset(spec) if spec is not None else None
+    return freeze_endpoint_scope(spec) if spec is not None else None
 
 
 @runtime_checkable
@@ -320,7 +324,7 @@ class RoutingBackendBase:
         that legitimately covers it -- the same range expressed two ways would
         read as disjoint.
         """
-        return frozenset(
+        return CanonicalEndpointIds(
             endpoint_id_for_adapter(adapter)
             for adapter in _adapters_in_router(self._router, model_id)
             if adapter_in_endpoint_scope(adapter, scope)

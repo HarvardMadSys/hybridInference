@@ -183,6 +183,15 @@ describe('a document kept signed out', () => {
     expect(sessionStorage.getItem('access_token')).toBeNull();
   });
 
+  // The password to OpenInfra's fine history, kept for the tab by that page.
+  it('drops the OpenInfra history password the tab kept as well', () => {
+    sessionStorage.setItem('openinfra.history_password', 'shared-secret');
+
+    client.keepDocumentSignedOut();
+
+    expect(sessionStorage.getItem('openinfra.history_password')).toBeNull();
+  });
+
   // A cookie the document request did not carry (SameSite=Strict, arriving
   // from another site) would otherwise be turned into a token right here.
   it('mints no token: a request that needs a session is refused unsent', async () => {

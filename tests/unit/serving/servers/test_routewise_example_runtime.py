@@ -25,7 +25,7 @@ from routing.routewise.config import RouteWiseConfig
 from routing.routewise.router import RouteWiseRouter
 from serving.admin import provider_quotas
 from serving.schemas_admin import ProviderQuotaResult, ProviderQuotaUsage
-from serving.servers.registry import register_from_models_yaml
+from tests.fixtures.model_catalog import register_models_file
 
 _REPO_ROOT = Path(__file__).resolve().parents[4]
 _EXAMPLE = _REPO_ROOT / "config" / "examples" / "models.routewise.json"
@@ -198,7 +198,7 @@ class TestRouteWiseExampleQuotaSourceChain:
         source = QuotaSource.from_raw(route["quota_source"])
         daily_cap = int(route["quota"]["limit"])
         fixed = FixedRouter()
-        register_from_models_yaml(fixed, _example_with_reference_routes_enabled(tmp_path))
+        register_models_file(fixed, _example_with_reference_routes_enabled(tmp_path))
         adapters = fixed.routes["routewise-demo"].adapters
         providers = {a.config.provider for a, _w in adapters}
         assert source.provider in providers, (
@@ -282,7 +282,7 @@ import json, os, time
 from fastapi.testclient import TestClient
 from serving.servers.app import app
 
-headers = {"Authorization": "Bearer local-quota-demo-only"}
+headers = {"Authorization": "Bearer local-quota-demo-only-not-for-production"}
 expected = os.environ["QUOTA_EXAMPLE_EXPECT"]
 answers = []
 with TestClient(app) as client:
@@ -345,7 +345,7 @@ def test_neutral_quota_example_boots_and_routes(mode, tmp_path):
             "EXAMPLE_QUOTA_BASE_URL": f"http://127.0.0.1:{quota_port}",
             "DB_ENABLED": "false",
             "USER_AUTH_ENABLED": "false",
-            "ADMIN_TOKEN": "local-quota-demo-only",
+            "ADMIN_TOKEN": "local-quota-demo-only-not-for-production",
             "JWT_SECRET_KEY": "local-quota-demo-signing-secret-not-for-production",
             "PYTHON_DOTENV_DISABLED": "1",
             "QUOTA_EXAMPLE_EXPECT": expected,

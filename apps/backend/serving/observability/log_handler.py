@@ -8,6 +8,8 @@ from __future__ import annotations
 import asyncio
 import logging
 
+from serving.experiments.isolation import BREACH_EVENT, shadow_run
+
 
 class AlertingLogHandler(logging.Handler):
     """Capture log records into a bounded asyncio.Queue (drop-oldest on overflow).
@@ -34,7 +36,15 @@ class AlertingLogHandler(logging.Handler):
             self._loop = None
 
     def emit(self, record: logging.LogRecord) -> None:
-        """Queue the record on its loop's thread, dropping the oldest on overflow."""
+        """Queue the record on its loop's thread, dropping the oldest on overflow.
+
+        A record an experiment's shadow emits raises no alert: the shadow's
+        failures are the experiment's results, never an incident. Only its
+        isolation breaches still reach the rules
+        (:mod:`serving.experiments.isolation`).
+        """
+        if shadow_run() is not None and getattr(record, "event", None) != BREACH_EVENT:
+            return
         try:
             try:
                 running: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()

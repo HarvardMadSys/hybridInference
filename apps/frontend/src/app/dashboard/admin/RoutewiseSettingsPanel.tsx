@@ -29,7 +29,7 @@ const SETTING_LABELS: Record<string, string> = {
 
 const SETTING_SOURCE_LABELS: Record<RoutewiseSettingItem['source'], string> = {
   runtime_override: 'Override',
-  model_config: 'models.yaml',
+  model_config: 'Model catalog',
   global_default: 'Global default',
 };
 
@@ -400,7 +400,7 @@ export function RoutewiseSettingsPanel({
     if (!stale()) setSaveError(failure);
   };
 
-  // One value back to what models.yaml or the global default gives it.
+  // One value back to what the model catalog or the global default gives it.
   const handleResetSetting = async (setting: RoutewiseSettingItem) => {
     if (!modelId) return;
     const requestedModelId = modelId;
@@ -436,7 +436,13 @@ export function RoutewiseSettingsPanel({
       });
       if (!current()) return;
       const failed = response.results.filter((result) => !result.ok);
-      if (failed.length === 0) {
+      if (response.results.length === 0) {
+        setProbeBanner({
+          kind: 'error',
+          text: 'No probeable endpoints available',
+        });
+        toast.error('No probeable endpoints available');
+      } else if (failed.length === 0) {
         const count = response.results.length;
         setProbeBanner({
           kind: 'success',
@@ -492,7 +498,7 @@ export function RoutewiseSettingsPanel({
       )}
 
       {loading ? (
-        <div className="rounded-lg border border-dashed border-gray-200 py-8 text-center text-sm text-gray-400">
+        <div className="rounded-lg border border-dashed border-gray-200 py-8 text-center text-sm text-gray-500">
           Loading RouteWise parameters...
         </div>
       ) : settings.length === 0 ? (
@@ -680,11 +686,11 @@ export function RoutewiseSettingsPanel({
               <div>Checked</div>
             </div>
             {probeLoading ? (
-              <div className="px-3 py-6 text-center text-[12px] text-gray-400">
+              <div className="px-3 py-6 text-center text-[12px] text-gray-500">
                 Loading probe samples...
               </div>
             ) : latestProbeSamples.length === 0 ? (
-              <div className="px-3 py-6 text-center text-[12px] text-gray-400">
+              <div className="px-3 py-6 text-center text-[12px] text-gray-500">
                 No probe samples in the last 24 hours.
               </div>
             ) : (
@@ -699,7 +705,7 @@ export function RoutewiseSettingsPanel({
                         {probeEndpointLabelById.get(sample.endpoint_id) ?? sample.endpoint_id}
                       </div>
                       {probeEndpointLabelById.has(sample.endpoint_id) && (
-                        <div className="mt-0.5 break-all font-mono text-[11px] leading-4 text-gray-400">
+                        <div className="mt-0.5 break-all font-mono text-[11px] leading-4 text-gray-500">
                           {sample.endpoint_id}
                         </div>
                       )}

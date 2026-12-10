@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import json
 import time
 from datetime import UTC
@@ -21,6 +22,16 @@ from routing.routewise.hedging import (
     HedgedAdapter,
     HedgeStreamRaceTimeout,
 )
+from serving.adapters.dispatch_watch import (
+    NO_FLOOR,
+    OUTPUT_CAP_BOUND,
+    DispatchRecord,
+    OutputFloor,
+    report_hidden_reasoning,
+    report_sent,
+    report_usage,
+)
+from serving.utils import context as req_ctx
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable
@@ -230,52 +241,37 @@ async def _within_loop_turns(condition: Callable[[], bool], turns: int = 100) ->
 @pytest.mark.unit
 class TestHedgedAdapterNonStreaming:
     @pytest.mark.asyncio
-    async def test_primary_fast_no_hedge_triggered(self):
-        """Primary returns before h* -> primary wins."""
+    @pytest.mark.parametrize(
+        ("primary_delay", "hedge_threshold_sec", "winner"),
+        [
+            # Primary returns before h*; the backup would also be fast, but
+            # h* is so long it never starts.
+            pytest.param(0.0, 10.0, "primary", id="primary-fast-no-hedge-triggered"),
+            # Primary is slow; the backup starts almost at once and wins the race.
+            pytest.param(1.0, 0.01, "backup", id="primary-slow-backup-wins"),
+        ],
+    )
+    async def test_the_first_leg_to_answer_wins(self, primary_delay, hedge_threshold_sec, winner):
         sink = _FakeEventSink()
         primary = _make_fake_adapter(
-            provider="fast-primary",
-            chat_delay=0.0,
+            provider="primary",
+            chat_delay=primary_delay,
             chat_result={"source": "primary"},
         )
         backup = _make_fake_adapter(
-            provider="slow-backup",
-            chat_delay=0.0,  # Backup would also be fast, but delayed by h*
-            chat_result={"source": "backup"},
-        )
-        hedged = HedgedAdapter(
-            primary=primary,
-            backup=backup,
-            hedge_threshold_sec=10.0,  # Very long delay -- backup won't start
-            event_sink=sink,
-        )
-        result = await hedged.chat_completion([{"role": "user", "content": "hi"}])
-        assert result["source"] == "primary"
-        assert "test:fast-primary" in sink.successes
-
-    @pytest.mark.asyncio
-    async def test_primary_slow_backup_wins(self):
-        """Primary is slow; backup wins the race."""
-        sink = _FakeEventSink()
-        primary = _make_fake_adapter(
-            provider="slow-primary",
-            chat_delay=1.0,
-            chat_result={"source": "primary"},
-        )
-        backup = _make_fake_adapter(
-            provider="fast-backup",
+            provider="backup",
             chat_delay=0.0,
             chat_result={"source": "backup"},
         )
         hedged = HedgedAdapter(
             primary=primary,
             backup=backup,
-            hedge_threshold_sec=0.01,  # Start backup almost immediately
+            hedge_threshold_sec=hedge_threshold_sec,
             event_sink=sink,
         )
         result = await hedged.chat_completion([{"role": "user", "content": "hi"}])
-        assert result["source"] == "backup"
-        assert "test:fast-backup" in sink.successes
+        assert result["source"] == winner
+        assert f"test:{winner}" in sink.successes
 
     @pytest.mark.asyncio
     async def test_primary_fails_backup_succeeds(self):
@@ -1864,61 +1860,43 @@ class TestWinnerAttribution:
     """Verify that HedgedAdapter swaps self.config to the real winner."""
 
     @pytest.mark.asyncio
-    async def test_nonstreaming_backup_wins_config_swapped(self):
-        """When backup wins non-streaming race, self.config points to backup."""
+    @pytest.mark.parametrize(
+        ("primary_delay", "hedge_threshold_sec", "winner"),
+        [
+            pytest.param(1.0, 0.01, "backup", id="nonstreaming-backup-wins-config-swapped"),
+            pytest.param(0.0, 10.0, "primary", id="nonstreaming-primary-wins-config-unchanged"),
+        ],
+    )
+    async def test_nonstreaming_config_is_the_winners(
+        self, primary_delay, hedge_threshold_sec, winner
+    ):
+        """After a non-streaming race, self.config points to the leg that won."""
         sink = _FakeEventSink()
         primary = _make_fake_adapter(
-            provider="slow-primary",
-            endpoint_id="ep:slow",
-            chat_delay=1.0,
+            provider="primary",
+            endpoint_id="ep:primary",
+            chat_delay=primary_delay,
             chat_result={"source": "primary"},
         )
         backup = _make_fake_adapter(
-            provider="fast-backup",
-            endpoint_id="ep:fast",
+            provider="backup",
+            endpoint_id="ep:backup",
             chat_delay=0.0,
             chat_result={"source": "backup"},
         )
         hedged = HedgedAdapter(
             primary=primary,
             backup=backup,
-            hedge_threshold_sec=0.01,
+            hedge_threshold_sec=hedge_threshold_sec,
             event_sink=sink,
         )
         # Before race, config is primary's.
-        assert hedged.config.provider == "slow-primary"
+        assert hedged.config.provider == "primary"
 
         result = await hedged.chat_completion([{"role": "user", "content": "hi"}])
-        assert result["source"] == "backup"
-        # After race, config must be swapped to backup's.
-        assert hedged.config.provider == "fast-backup"
-        assert hedged.config.endpoint_id == "ep:fast"
-
-    @pytest.mark.asyncio
-    async def test_nonstreaming_primary_wins_config_unchanged(self):
-        """When primary wins, self.config stays as primary."""
-        sink = _FakeEventSink()
-        primary = _make_fake_adapter(
-            provider="fast-primary",
-            endpoint_id="ep:fast",
-            chat_delay=0.0,
-            chat_result={"source": "primary"},
-        )
-        backup = _make_fake_adapter(
-            provider="slow-backup",
-            endpoint_id="ep:slow",
-            chat_delay=0.0,
-            chat_result={"source": "backup"},
-        )
-        hedged = HedgedAdapter(
-            primary=primary,
-            backup=backup,
-            hedge_threshold_sec=10.0,
-            event_sink=sink,
-        )
-        result = await hedged.chat_completion([{"role": "user", "content": "hi"}])
-        assert result["source"] == "primary"
-        assert hedged.config.provider == "fast-primary"
+        assert result["source"] == winner
+        assert hedged.config.provider == winner
+        assert hedged.config.endpoint_id == f"ep:{winner}"
 
     @pytest.mark.asyncio
     async def test_streaming_backup_wins_config_swapped(self):
@@ -1975,15 +1953,27 @@ class TestToolCallsWinnerDetection:
     """Verify content detection handles tool_calls and reasoning_content."""
 
     @pytest.mark.asyncio
-    async def test_tool_calls_detected_as_content(self):
-        """A stream chunk with tool_calls in delta counts as first content."""
+    @pytest.mark.parametrize(
+        ("first_chunk", "text"),
+        [
+            pytest.param(
+                'data: {"choices":[{"delta":{"tool_calls":[{"function":{"name":"get_weather"}}]}}]}\n\n',
+                "get_weather",
+                id="tool-calls",
+            ),
+            pytest.param(
+                'data: {"choices":[{"delta":{"reasoning_content":"thinking..."}}]}\n\n',
+                "thinking",
+                id="reasoning-content",
+            ),
+        ],
+    )
+    async def test_a_non_text_delta_counts_as_first_content(self, first_chunk, text):
+        """A stream chunk with tool_calls or reasoning_content in delta counts as first content."""
         sink = _FakeEventSink()
-        tool_chunk = (
-            'data: {"choices":[{"delta":{"tool_calls":[{"function":{"name":"get_weather"}}]}}]}\n\n'
-        )
         primary = _make_fake_adapter(
-            provider="tool-primary",
-            stream_chunks=[tool_chunk, "data: [DONE]\n\n"],
+            provider="primary",
+            stream_chunks=[first_chunk, "data: [DONE]\n\n"],
             stream_delay=0.0,
         )
         backup = _make_fake_adapter(
@@ -2000,43 +1990,12 @@ class TestToolCallsWinnerDetection:
             event_sink=sink,
         )
         chunks = []
-        async for chunk in hedged.stream_chat_completion([{"role": "user", "content": "weather?"}]):
+        async for chunk in hedged.stream_chat_completion([{"role": "user", "content": "hi"}]):
             chunks.append(chunk)
 
         combined = "".join(chunks)
-        assert "get_weather" in combined
-        assert "test:tool-primary" in sink.successes
-
-    @pytest.mark.asyncio
-    async def test_reasoning_content_detected(self):
-        """A stream chunk with reasoning_content counts as first content."""
-        sink = _FakeEventSink()
-        reasoning_chunk = 'data: {"choices":[{"delta":{"reasoning_content":"thinking..."}}]}\n\n'
-        primary = _make_fake_adapter(
-            provider="reasoning-primary",
-            stream_chunks=[reasoning_chunk, "data: [DONE]\n\n"],
-            stream_delay=0.0,
-        )
-        backup = _make_fake_adapter(
-            provider="backup",
-            stream_chunks=[
-                'data: {"choices":[{"delta":{"content":"fallback"}}]}\n\n',
-            ],
-            stream_delay=0.0,
-        )
-        hedged = HedgedAdapter(
-            primary=primary,
-            backup=backup,
-            hedge_threshold_sec=10.0,
-            event_sink=sink,
-        )
-        chunks = []
-        async for chunk in hedged.stream_chat_completion([{"role": "user", "content": "think"}]):
-            chunks.append(chunk)
-
-        combined = "".join(chunks)
-        assert "thinking" in combined
-        assert "test:reasoning-primary" in sink.successes
+        assert text in combined
+        assert "test:primary" in sink.successes
 
     @pytest.mark.asyncio
     async def test_reasoning_content_resolves_race_before_visible_content(self):
@@ -2282,6 +2241,132 @@ class TestStreamingReqCtxUpdate:
 
             assert ctx_snapshots[0]["provider"] == "fast-primary"
             assert ctx_snapshots[0]["endpoint_id"] == "ep:fast"
+
+
+# ===========================================================================
+# TestStreamingDispatchRecord
+# ===========================================================================
+
+#: Each leg's adapter streams these: an SSE chunk is yielded, anything else
+#: called (and awaited) -- the reports a real adapter makes as it reads.
+_Step = Any
+
+
+def _reporting_adapter(provider: str, steps: list[_Step]) -> MagicMock:
+    """A leg that reports to the request's dispatch record as it streams, like a real adapter."""
+    adapter = _make_fake_adapter(provider=provider)
+
+    async def _stream(*_args: Any, **_kwargs: Any) -> AsyncGenerator[str, None]:
+        for step in steps:
+            if isinstance(step, str):
+                yield step
+            else:
+                result = step()
+                if inspect.isawaitable(result):
+                    await result
+
+    adapter.stream_chat_completion = _stream
+    return adapter
+
+
+def _content(text: str) -> str:
+    return f'data: {{"choices":[{{"delta":{{"content":"{text}"}}}}]}}\n\n'
+
+
+def _hang() -> Any:
+    """Still generating: the client leaves first."""
+    return asyncio.Event().wait()
+
+
+@pytest.mark.unit
+class TestStreamingDispatchRecord:
+    """A stream the client cuts off is billed for the leg it relays (``dispatch_watch``).
+
+    Each leg's reports are its own, whatever task reads it, and once the race
+    is decided the loser's are forgotten: never its usage billed in place of
+    the winner's floor, nor its floor on the winner's answer.
+    """
+
+    @pytest.mark.asyncio
+    async def test_a_cut_after_the_backup_won_is_billed_for_the_backup(self):
+        clock = [0.0]
+        record = DispatchRecord(clock=lambda: clock[0])
+        primary = _reporting_adapter(
+            "slow-primary",
+            [
+                report_sent,
+                lambda: report_usage({"prompt_tokens": 900, "completion_tokens": 40}),
+                _hang,
+            ],
+        )
+        backup = _reporting_adapter(
+            "fast-backup",
+            [report_sent, lambda: report_hidden_reasoning(1500), _content("quick"), _hang],
+        )
+        hedged = HedgedAdapter(
+            primary=primary, backup=backup, hedge_threshold_sec=0.01, event_sink=_FakeEventSink()
+        )
+
+        with req_ctx.push(**{req_ctx.UPSTREAM_DISPATCH_RECORD: record}):
+            stream = hedged.stream_chat_completion([{"role": "user", "content": "hi"}])
+            async for chunk in stream:
+                if "quick" in chunk:
+                    break
+            clock[0] = 3600.0
+            usage, floor = record.reported_usage, record.output_floor(1000.0)
+            await stream.aclose()
+
+        assert hedged.backup_won
+        # Not the loser's usage, which would bill the cut for the text relayed.
+        assert usage is None
+        assert floor == OutputFloor(1500, OUTPUT_CAP_BOUND)
+
+    @pytest.mark.asyncio
+    async def test_a_cut_after_the_primary_won_bills_none_of_the_backups_reports(self):
+        clock = [0.0]
+        record = DispatchRecord(clock=lambda: clock[0])
+        primary = _reporting_adapter(
+            "primary",
+            [
+                report_sent,
+                lambda: asyncio.sleep(0.05),
+                _content("first"),
+                lambda: report_usage({"prompt_tokens": 900, "completion_tokens": 7}),
+                _content("more"),
+                _hang,
+            ],
+        )
+        ran: list[str] = []
+        backup = _reporting_adapter(
+            "backup",
+            [
+                lambda: ran.append("backup"),
+                report_sent,
+                lambda: report_usage({"prompt_tokens": 950, "completion_tokens": 1}),
+                lambda: report_hidden_reasoning(5000),
+                _hang,
+            ],
+        )
+        hedged = HedgedAdapter(
+            primary=primary, backup=backup, hedge_threshold_sec=0.01, event_sink=_FakeEventSink()
+        )
+
+        with req_ctx.push(**{req_ctx.UPSTREAM_DISPATCH_RECORD: record}):
+            stream = hedged.stream_chat_completion([{"role": "user", "content": "hi"}])
+            async for chunk in stream:
+                if "more" in chunk:
+                    break
+            clock[0] = 3600.0
+            usage, floor = record.reported_usage, record.output_floor(1000.0)
+            await stream.aclose()
+
+        assert not hedged.backup_won
+        assert ran == ["backup"]  # it was raced, and reported
+        # What the primary reported after it won, read in the caller's task, is
+        # its own; the backup's reasoning floors nothing it did not relay.
+        assert usage == {"prompt_tokens": 900, "completion_tokens": 7}
+        assert floor == NO_FLOOR
+        assert record.hidden_reasoning is False
 
 
 # ===========================================================================

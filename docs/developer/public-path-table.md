@@ -115,6 +115,14 @@ users, then links there, whatever the proxy targets are. Without it, the tile
 links to `/agents` only when both proxy targets are set. Unlike the private
 targets, the public URL is sent to the browser in the site configuration.
 
+The recommended setup serves the agent on its own hostname, points
+`AGENT_PUBLIC_URL` at it and leaves both proxy targets unset. Under `/agents`
+the agent shares the console's origin, so any script it serves, in a page or in
+a file it stores, can act as the console user signed in to that browser: mint
+their access tokens and create API keys. The proxy narrows what the agent's
+responses can do (below), but only a separate origin removes that shared
+authority.
+
 | Source | Destination | Note |
 |---|---|---|
 | `/agents/api/:path*` | `${AGENT_CONTROL_PLANE_INTERNAL_URL}/:path*` | prefix **stripped**: the control plane serves its routes at its own root |
@@ -127,11 +135,30 @@ targets, the public URL is sent to the browser in the site configuration.
   accept WebSocket upgrades. A WebSocket endpoint would need an upgrade-aware
   proxy in front of Next.js.
 - Hop-by-hop headers are removed, and redirects that name either internal
-  service are folded back through the public prefix. The agent's own cookies
-  pass both ways; the console's session cookie is never forwarded to it. A
-  cookie the agent sets under one of the console's names is dropped, and the
-  rest are confined to `/agents` (a `__Host-` cookie keeps the `Path=/` that
-  browsers require of it).
+  service are folded back through the public prefix. A relative redirect whose
+  path would leave that prefix is relayed as the agent sent it, and stays on the
+  console's origin. One that names an internal service on such a path becomes a
+  path on the console's origin instead, its leading slashes made one, so no
+  internal name reaches the browser. The agent's own cookies pass both ways; the
+  console's session cookie is never forwarded to it. A cookie the agent sets
+  under one of the console's names is dropped, and the rest are confined to
+  `/agents` (a `__Host-` cookie keeps the `Path=/` that browsers require of it).
+- Every response relayed from the agent gets
+  `X-Content-Type-Options: nosniff`, in place of any value the agent sent,
+  since any other leaves MIME sniffing on. The agent's `X-Frame-Options` is
+  kept only when it is `DENY` or `SAMEORIGIN`, the two values a browser
+  enforces; any other value, which would let any site frame the response, or
+  none, becomes `SAMEORIGIN`. A `frame-ancestors` policy to match follows the
+  agent's own `Content-Security-Policy`: a browser obeys that directive in
+  place of `X-Frame-Options` and enforces every policy a response sends, so
+  the agent's own cannot let another site frame the response.
+- `Service-Worker-Allowed` is the proxy's own, never the agent's: the directory
+  of the requested path, but never above `/agents/` (`/agents/api/` for the
+  control plane). A browser lets a service worker claim no wider a scope, so one
+  the agent serves cannot claim the console's pages, not even from the bare
+  `/agents`, whose own directory is `/`. Headers that act on the whole origin
+  are not relayed: `Clear-Site-Data`, `NEL`, `Report-To`,
+  `Strict-Transport-Security` and `Alt-Svc`.
 
 ### Gateway route handlers
 
@@ -156,15 +183,17 @@ none of it.
 | `/internal/users/:userId/agent-access` | `src/app/internal/users/[userId]/agent-access/route.ts` | whether one user may use the Cloud Agent, read by the standalone agent (see [Backend Extensions](backend-extensions.md#cloud-agent-access)) |
 | `/internal/agent-grants` | `src/app/internal/agent-grants/[[...path]]/route.ts` | mint an inference grant (`POST`) |
 | `/internal/agent-grants/:path*` | `src/app/internal/agent-grants/[[...path]]/route.ts` | renew / usage / revoke for one grant |
+| `/internal/research/:path*` | `src/app/internal/research/[[...path]]/route.ts` | the research API the research platform (openEval) calls (research credential, `404` while none is configured; see [Research Platform](research-platform.md)) |
 | `/internal/alert-history/events` | `src/app/internal/alert-history/events/route.ts` | alert-history ingestion from external sources (`POST`; scoped writer token, `404` while off; see [Alert history](alert-history.md)) |
 | `/internal/openinfra/ingest` | `src/app/internal/openinfra/ingest/route.ts` | OpenInfra snapshots from the reporters on the deployment's GPU servers (`POST`; ingest token, `404` while none is configured; see [OpenInfra](openinfra.md)) |
 
 Each published `/internal` path has a route file of its own. The prefix is
 shared with `/internal/verify-admin`, which authenticates a browser session by
 cookie, so a catch-all would publish whatever route lands under `/internal`
-next without anyone deciding it should be public. `/internal/agent-grants` is
-the one sub-prefix published whole, because every route on that router
-requires the dispatch token.
+next without anyone deciding it should be public. `/internal/agent-grants` and
+`/internal/research` are the sub-prefixes published whole, because every route
+on each router requires a credential: the dispatch token, and the research
+platform's credential.
 
 Each handler forwards to `${BACKEND_INTERNAL_URL}` plus the same path, if that
 path, with its dot segments resolved, is still under the handler's prefix;
@@ -227,9 +256,29 @@ choices apply to any authenticated proxy written as a route handler:
 - **Keep the app's cookies to the app.** pgAdmin shares the console's origin.
   `scopeProxiedSetCookie()` drops a cookie named like the console's and
   confines the rest to `/pgadmin`, without a `Domain`.
+- **Guard the app's headers, and keep them to its paths.** What pgAdmin serves
+  runs with the console session's authority. `guardProxiedAppHeaders()` always
+  sets `X-Content-Type-Options: nosniff`, in place of any value the app sent,
+  since any other leaves MIME sniffing on. It keeps the app's
+  `X-Frame-Options` only when it is one of the two values a browser enforces,
+  `DENY` or `SAMEORIGIN` (pgAdmin's default); any other value, which would let
+  any site frame the response, or none, becomes `SAMEORIGIN`. A
+  `frame-ancestors` policy to match follows the app's own
+  `Content-Security-Policy`, which a browser obeys in place of
+  `X-Frame-Options`; a browser enforces every policy a response sends, so the
+  app's own cannot let another site frame the response. It sets
+  `Service-Worker-Allowed` itself, to the directory of the requested path but
+  never above `/pgadmin/`: without it, a service worker served at the bare
+  `/pgadmin` could claim `/` and answer for every console page. It relays no
+  header that acts on the whole origin, such as `Clear-Site-Data` or `NEL`.
 - **Fold upstream-absolute redirects back to paths.** Werkzeug builds absolute
   redirects from the internal container name, which no browser can resolve;
-  `foldUpstreamRedirect()` rewrites them to paths, matching on the hostname.
+  `foldUpstreamRedirect()` rewrites them to paths, matching on the hostname. A
+  path under `/pgadmin` replaces the original as it is. A redirect that names
+  the container on a path outside `/pgadmin` becomes that path on the console's
+  origin, with its leading slashes made one: resolving dot segments can leave a
+  path that starts with `//`, which a browser reads as another site. A relative
+  redirect outside `/pgadmin` is relayed as pgAdmin sent it.
 - **Redirect with a bare path.** Behind a tunnel the app sees its bind address as
   `Host`, so an absolute URL would point at `https://0.0.0.0:3001/...`. The
   handler writes `Location` itself, because `NextResponse.redirect()` accepts

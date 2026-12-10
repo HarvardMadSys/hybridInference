@@ -3,6 +3,7 @@
 import textwrap
 from pathlib import Path
 
+import pytest
 import yaml
 
 from serving.observability.alert_config import AlertConfig, alert_config_from_data
@@ -47,81 +48,94 @@ def test_load_alert_config_minimal(tmp_path: Path):
     assert cfg.cost.user_overrun.thresholds_per_role["free"] == 5.0
 
 
-def test_circuit_open_page_on_usage_limit_defaults_to_paging(tmp_path: Path):
-    p = tmp_path / "alerts.yaml"
-    p.write_text(
-        textwrap.dedent(
-            """
-            state_changes:
-              circuit_open:
-                enabled: true
-                cooldown_sec: 300
-            """
-        )
-    )
-    assert load_alert_config(p).state_changes.circuit_open.page_on_usage_limit is True
-
-
-def test_circuit_open_page_on_usage_limit_can_be_turned_off(tmp_path: Path):
-    p = tmp_path / "alerts.yaml"
-    p.write_text(
-        textwrap.dedent(
-            """
-            state_changes:
-              circuit_open:
-                enabled: true
-                cooldown_sec: 300
-                page_on_usage_limit: false
-            """
-        )
-    )
-    assert load_alert_config(p).state_changes.circuit_open.page_on_usage_limit is False
+@pytest.mark.parametrize(
+    ("circuit_open", "pages"),
+    [
+        pytest.param({"enabled": True, "cooldown_sec": 300}, True, id="defaults-to-paging"),
+        pytest.param(
+            {"enabled": True, "cooldown_sec": 300, "page_on_usage_limit": False},
+            False,
+            id="can-be-turned-off",
+        ),
+    ],
+)
+def test_circuit_open_page_on_usage_limit(circuit_open: dict, pages: bool):
+    cfg = alert_config_from_data({"state_changes": {"circuit_open": circuit_open}})
+    assert cfg.state_changes.circuit_open.page_on_usage_limit is pages
 
 
 def test_auth_failure_spike_off_with_no_alerts_file(tmp_path: Path):
     assert load_alert_config(tmp_path / "missing.yaml").rules.auth_failure_spike.enabled is False
 
 
-def test_auth_failure_spike_stays_off_when_only_thresholds_are_tuned(tmp_path: Path):
-    """A partial rule block must not resurrect the page.
-
-    Pydantic builds the nested model from whatever mapping the YAML supplies,
-    so a field-level ``default_factory`` never runs here — the model's own
-    ``enabled`` default is what keeps this off.
-    """
-    p = tmp_path / "alerts.yaml"
-    p.write_text(
-        textwrap.dedent(
-            """
-            rules:
-              auth_failure_spike:
-                window_sec: 120
-                threshold_count: 100
-            """
-        )
-    )
-    cfg = load_alert_config(p)
-    assert cfg.rules.auth_failure_spike.enabled is False
-    # The tuning still lands — it is only the paging that stays off.
-    assert cfg.rules.auth_failure_spike.window_sec == 120
-    assert cfg.rules.auth_failure_spike.threshold_count == 100
-
-
-def test_auth_failure_spike_can_be_turned_back_on(tmp_path: Path):
-    p = tmp_path / "alerts.yaml"
-    p.write_text(
-        textwrap.dedent(
-            """
-            rules:
-              auth_failure_spike:
-                enabled: true
-                threshold_count: 100
-            """
-        )
-    )
-    cfg = load_alert_config(p)
-    assert cfg.rules.auth_failure_spike.enabled is True
-    assert cfg.rules.auth_failure_spike.threshold_count == 100
+@pytest.mark.parametrize(
+    ("rule", "block", "enabled"),
+    [
+        # Pydantic builds the nested model from whatever mapping the document
+        # supplies, so a field-level ``default_factory`` never runs here: the
+        # model's own ``enabled`` default is what keeps this page off.
+        pytest.param(
+            "auth_failure_spike",
+            {"window_sec": 120, "threshold_count": 100},
+            False,
+            id="auth-failure-spike-stays-off-when-only-tuned",
+        ),
+        pytest.param(
+            "auth_failure_spike",
+            {"enabled": True, "threshold_count": 100},
+            True,
+            id="auth-failure-spike-can-be-turned-back-on",
+        ),
+        pytest.param(
+            "auth_ip_blocked",
+            {"window_sec": 600, "threshold_count": 3},
+            True,
+            id="auth-ip-blocked-stays-on-when-only-tuned",
+        ),
+        pytest.param(
+            "auth_ip_blocked", {"enabled": False}, False, id="auth-ip-blocked-can-be-turned-off"
+        ),
+        pytest.param(
+            "client_error_burst",
+            {"threshold_count": 30},
+            True,
+            id="client-error-burst-stays-on-when-only-tuned",
+        ),
+        pytest.param(
+            "client_error_burst",
+            {"enabled": False},
+            False,
+            id="client-error-burst-can-be-turned-off",
+        ),
+        pytest.param(
+            "stream_failure_rate",
+            {"window_sec": 120},
+            True,
+            id="stream-failure-rate-stays-on-when-only-tuned",
+        ),
+        pytest.param(
+            "stream_failure_rate",
+            {"enabled": False},
+            False,
+            id="stream-failure-rate-can-be-turned-off",
+        ),
+        pytest.param(
+            "request_log_queue_saturation",
+            {"enabled": False, "window_sec": 120, "threshold_count": 3, "cooldown_sec": 60},
+            False,
+            id="request-log-queue-saturation-is-tunable-and-can-be-turned-off",
+        ),
+    ],
+)
+def test_a_rule_block_keeps_the_default_page_unless_it_sets_enabled(
+    rule: str, block: dict, enabled: bool
+):
+    """A partial rule block must neither resurrect a page nor silently turn one off."""
+    config = getattr(alert_config_from_data({"rules": {rule: block}}).rules, rule)
+    assert config.enabled is enabled
+    # The tuning still lands, whatever happens to the paging.
+    for field, value in block.items():
+        assert getattr(config, field) == value
 
 
 def test_auth_ip_blocked_on_with_no_alerts_file(tmp_path: Path):
@@ -135,40 +149,6 @@ def test_auth_ip_blocked_on_with_no_alerts_file(tmp_path: Path):
     # One block is a breach; see AuthIpBlockedConfig.
     assert cfg.rules.auth_ip_blocked.threshold_count == 1
     assert cfg.rules.auth_ip_blocked.window_sec == 300
-
-
-def test_auth_ip_blocked_stays_on_when_only_thresholds_are_tuned(tmp_path: Path):
-    """A partial rule block must not silently turn the page off."""
-    p = tmp_path / "alerts.yaml"
-    p.write_text(
-        textwrap.dedent(
-            """
-            rules:
-              auth_ip_blocked:
-                window_sec: 600
-                threshold_count: 3
-            """
-        )
-    )
-    cfg = load_alert_config(p)
-    assert cfg.rules.auth_ip_blocked.enabled is True
-    assert cfg.rules.auth_ip_blocked.window_sec == 600
-    assert cfg.rules.auth_ip_blocked.threshold_count == 3
-
-
-def test_auth_ip_blocked_can_be_turned_off(tmp_path: Path):
-    """A deployment that wants only the log record opts out explicitly."""
-    p = tmp_path / "alerts.yaml"
-    p.write_text(
-        textwrap.dedent(
-            """
-            rules:
-              auth_ip_blocked:
-                enabled: false
-            """
-        )
-    )
-    assert load_alert_config(p).rules.auth_ip_blocked.enabled is False
 
 
 def test_client_error_burst_on_with_no_alerts_file(tmp_path: Path):
@@ -204,27 +184,6 @@ def test_request_log_queue_saturation_on_with_no_alerts_file(tmp_path: Path):
     assert cfg.rules.request_log_queue_saturation.window_sec == 600
     assert cfg.rules.request_log_queue_saturation.threshold_count == 1
     assert cfg.rules.request_log_queue_saturation.cooldown_sec == 1800
-
-
-def test_request_log_queue_saturation_is_tunable_and_can_be_turned_off(tmp_path: Path):
-    p = tmp_path / "alerts.yaml"
-    p.write_text(
-        textwrap.dedent(
-            """
-            rules:
-              request_log_queue_saturation:
-                enabled: false
-                window_sec: 120
-                threshold_count: 3
-                cooldown_sec: 60
-            """
-        )
-    )
-    cfg = load_alert_config(p)
-    assert cfg.rules.request_log_queue_saturation.enabled is False
-    assert cfg.rules.request_log_queue_saturation.window_sec == 120
-    assert cfg.rules.request_log_queue_saturation.threshold_count == 3
-    assert cfg.rules.request_log_queue_saturation.cooldown_sec == 60
 
 
 def test_stream_failure_rate_on_with_no_alerts_file(tmp_path: Path):
@@ -281,46 +240,6 @@ def test_overlay_alerts_yaml_block_parses_exactly(tmp_path: Path):
         "threshold_count": 8,
         "cooldown_sec": 3600,
     }
-
-
-def test_new_rules_stay_on_when_only_thresholds_are_tuned(tmp_path: Path):
-    """A partial rule block must not silently turn either page off."""
-    p = tmp_path / "alerts.yaml"
-    p.write_text(
-        textwrap.dedent(
-            """
-            rules:
-              client_error_burst:
-                threshold_count: 30
-              stream_failure_rate:
-                window_sec: 120
-            """
-        )
-    )
-    cfg = load_alert_config(p)
-    assert cfg.rules.client_error_burst.enabled is True
-    assert cfg.rules.client_error_burst.threshold_count == 30
-    assert cfg.rules.stream_failure_rate.enabled is True
-    assert cfg.rules.stream_failure_rate.window_sec == 120
-
-
-def test_new_rules_can_be_turned_off(tmp_path: Path):
-    """A deployment that wants only the log records opts out explicitly."""
-    p = tmp_path / "alerts.yaml"
-    p.write_text(
-        textwrap.dedent(
-            """
-            rules:
-              client_error_burst:
-                enabled: false
-              stream_failure_rate:
-                enabled: false
-            """
-        )
-    )
-    cfg = load_alert_config(p)
-    assert cfg.rules.client_error_burst.enabled is False
-    assert cfg.rules.stream_failure_rate.enabled is False
 
 
 def test_a_registered_setting_falls_back_to_its_registered_default(tmp_path: Path, monkeypatch):

@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 
 from serving.adapters import dynamic_keys
 from serving.admin.provider_key_probe import (
@@ -44,6 +44,7 @@ from serving.servers.deps import (
     get_services,
     verify_admin_access,
 )
+from serving.servers.routers.admin.reauthentication import confirm_administrator
 from serving.utils.logging import get_logger
 
 router = APIRouter(prefix="/admin")
@@ -904,6 +905,7 @@ async def _resolve_env_key_id(
 
 @router.post("/provider-keys/min-role-env", response_model=SetProviderApiKeyMinRoleResponse)
 async def set_provider_env_key_min_role(
+    request: Request,
     payload: SetProviderEnvKeyMinRoleRequest,
     admin_id: str = Depends(verify_admin_access),
     actor: AuditActor = Depends(get_admin_audit_actor),
@@ -916,6 +918,9 @@ async def set_provider_env_key_min_role(
     one. The reservation therefore survives the key leaving rotation (disabled,
     or its env var temporarily removed) and is re-applied when it returns, and at
     boot before any request is served.
+
+    Confirmed as for the DB-key endpoint: an unknown key is refused first, then
+    the signed-in administrator confirms (``ADMIN_TOKEN`` cannot).
     """
     if not op_store:
         raise HTTPException(500, "Database not configured")
@@ -926,6 +931,12 @@ async def set_provider_env_key_min_role(
         op_store,
         payload.provider,
         payload.env_key_id,
+    )
+    await confirm_administrator(
+        request,
+        op_store,
+        payload.password,
+        action=f"Changing which roles {payload.provider} key {key_prefix} serves",
     )
 
     await op_store.set_provider_env_key_min_role(
@@ -1345,6 +1356,7 @@ async def enable_provider_key(
 
 @router.post("/provider-keys/{key_id}/min-role", response_model=SetProviderApiKeyMinRoleResponse)
 async def set_provider_key_min_role(
+    request: Request,
     key_id: str,
     payload: SetProviderApiKeyMinRoleRequest,
     actor: AuditActor = Depends(get_admin_audit_actor),
@@ -1358,6 +1370,12 @@ async def set_provider_key_min_role(
     pools immediately — no restart. Env-sourced keys go through
     ``POST /admin/provider-keys/min-role-env`` instead, since they are addressed
     by hash rather than by row id.
+
+    Which roles a key serves decides whose traffic draws on it, so the
+    signed-in administrator confirms the change (:func:`confirm_administrator`:
+    a recent authenticator code, ``password`` or a fresh single sign-on);
+    ``ADMIN_TOKEN`` cannot. An unknown key is refused first, so it spends no
+    sign-in attempt.
     """
     if not op_store:
         raise HTTPException(500, "Database not configured")
@@ -1366,6 +1384,12 @@ async def set_provider_key_min_role(
     if target is None:
         raise HTTPException(404, f"Provider key {key_id!r} not found")
     provider, raw_key = target
+    await confirm_administrator(
+        request,
+        op_store,
+        payload.password,
+        action=f"Changing which roles {provider} key {_mask(raw_key)} serves",
+    )
 
     updated = await op_store.set_provider_key_min_role(key_id, payload.min_role)
     if not updated:

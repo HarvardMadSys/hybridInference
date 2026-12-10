@@ -1,35 +1,10 @@
 'use client';
 
-import {
-  geoCentroid,
-  geoCircle,
-  geoDistance,
-  geoOrthographic,
-  geoPath,
-  scaleSqrt,
-  select,
-} from 'd3';
-import type { Feature, Geometry } from 'geojson';
+import { geoCircle, geoDistance, geoOrthographic, geoPath, scaleSqrt, select } from 'd3';
 import { useEffect, useId, useRef } from 'react';
-import { feature } from 'topojson-client';
-import type { GeometryCollection, Topology } from 'topojson-specification';
+import type { PreparedAtlas } from '@/lib/geo/atlas';
 import { ORIGIN_COLORS, type GeoMetric, type GeoMetricModel, type OriginSummary } from './geoMath';
 import { estimateLabelWidth, placeLabels } from './globeLabels';
-
-interface AtlasProperties {
-  id?: string;
-  name?: string;
-  name_long?: string;
-}
-
-type AtlasTopology = Topology<{ features: GeometryCollection<AtlasProperties> }>;
-type CountryFeature = Feature<Geometry, AtlasProperties>;
-
-export interface PreparedAtlas {
-  countries: CountryFeature[];
-  byId: Map<string, CountryFeature>;
-  coordinates: Map<string, [number, number]>;
-}
 
 export type GlobeSelection = { type: 'country'; country: string };
 
@@ -40,21 +15,6 @@ export interface GlobeViewRequest {
   /** Leave the view alone when this point is already comfortably in sight. */
   unlessVisible?: [number, number];
 }
-
-const COORDINATE_OVERRIDES: Readonly<Record<string, [number, number]>> = {
-  SGP: [103.82, 1.35],
-  HKG: [114.17, 22.3],
-  MAC: [113.55, 22.2],
-  BHR: [50.55, 26.05],
-  MLT: [14.44, 35.9],
-  MUS: [57.55, -20.3],
-  MDV: [73.5, 4.2],
-  AND: [1.52, 42.55],
-  LIE: [9.55, 47.15],
-  MCO: [7.42, 43.73],
-  SMR: [12.45, 43.94],
-  BRB: [-59.55, 13.18],
-};
 
 const NAME_OVERRIDES: Readonly<Record<string, string>> = {
   SGP: 'Singapore',
@@ -79,36 +39,6 @@ const VISIBLE_LIMIT_DEG = 80;
 /** A selection within this of the center is already in view: no fly-to. */
 const COMFORTABLE_VIEW_DEG = 55;
 const MAX_LABELS = 5;
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === 'object';
-}
-
-export function prepareAtlas(raw: unknown): PreparedAtlas {
-  if (!isRecord(raw) || raw.type !== 'Topology' || !isRecord(raw.objects)) {
-    throw new Error('The bundled world atlas is invalid');
-  }
-  const topology = raw as unknown as AtlasTopology;
-  if (!topology.objects.features) throw new Error('The bundled world atlas has no countries');
-  const collection = feature<AtlasProperties>(topology, topology.objects.features);
-  if (collection.type !== 'FeatureCollection') {
-    throw new Error('The bundled world atlas has an unexpected shape');
-  }
-  const countries = collection.features as CountryFeature[];
-  const byId = new Map<string, CountryFeature>();
-  const coordinates = new Map<string, [number, number]>();
-  for (const country of countries) {
-    const id = country.properties?.id;
-    if (!id) continue;
-    byId.set(id, country);
-    const centroid = geoCentroid(country);
-    if (centroid.every(Number.isFinite)) coordinates.set(id, centroid as [number, number]);
-  }
-  for (const [id, coordinate] of Object.entries(COORDINATE_OVERRIDES)) {
-    coordinates.set(id, coordinate);
-  }
-  return { countries, byId, coordinates };
-}
 
 export function atlasCountryName(atlas: PreparedAtlas, alpha3: string): string {
   return (
@@ -744,7 +674,7 @@ export function GlobeCanvas({
         className="relative block h-full w-full cursor-grab touch-none active:cursor-grabbing"
         role="group"
       />
-      <p className="pointer-events-none absolute bottom-3 right-4 text-right text-[11px] text-slate-500">
+      <p className="pointer-events-none absolute bottom-3 right-4 text-right text-[11px] text-slate-400">
         Glow size = {metricLabel(metricModel.metric)} · drag to turn
         {mode === 'hour' ? ' · lit land is in daylight' : ''}
       </p>

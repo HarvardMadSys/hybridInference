@@ -45,12 +45,8 @@ export interface ConsoleBatch {
   target: BatchTarget | null;
   endpoint: string | null;
   status: BatchStatus;
-  /**
-   * The console's group of `status` (see `BatchCategory`); what the page shows
-   * first. Absent from a gateway older than the categories (during a rolling
-   * upgrade): use `batchCategory`, which falls back to the same rule.
-   */
-  category?: BatchCategory;
+  /** The console's group of `status` (see `BatchCategory`); what the page shows first. */
+  category: BatchCategory;
   phase: string | null;
   models: string[];
   /** Requests in the batch, and how many have completed or failed (cancelled ones apart). */
@@ -63,18 +59,17 @@ export interface ConsoleBatch {
     total_tokens: number;
     /**
      * The part of `input_tokens` the upstream served from its prompt cache.
-     * Null for a batch stored before cache hits were recorded; absent from an
-     * older gateway.
+     * Null for a batch stored before cache hits were recorded.
      */
-    cached_input_tokens?: number | null;
+    cached_input_tokens: number | null;
   };
   /** What the batch's finished attempts were billed; attempts of unknown cost are not in it. */
   cost_usd: number;
   /** Attempts whose cost is unknown (an upstream may have run without reporting back). */
   cost_unknown_attempts: number;
   created_at: number | null;
-  /** When its requests began to run; null while it is validating. Absent from an older gateway. */
-  started_at?: number | null;
+  /** When its requests began to run; null while it is validating. */
+  started_at: number | null;
   expires_at: number | null;
   ended_at: number | null;
   results_expires_at: number | null;
@@ -158,22 +153,8 @@ export interface ConsoleBatchPage {
   data: ConsoleBatch[];
   has_more: boolean;
   last_id: string | null;
-  /** Present (true) from a gateway that filters by category; absent from an older one. */
-  category_filter?: boolean;
   /** The category this page was filtered by, as the gateway applied it (null: none). */
   category?: BatchCategory | null;
-}
-
-/**
- * The gateway that answered did not filter by the category asked for: one
- * older than the categories, which ignores the parameter and would return
- * every batch. Its page must not be shown as filtered.
- */
-export class BatchCategoryFilterUnavailable extends Error {
-  constructor() {
-    super('This gateway cannot filter batches by category yet.');
-    this.name = 'BatchCategoryFilterUnavailable';
-  }
 }
 
 /**
@@ -218,12 +199,7 @@ export async function listMyBatches(
   if (filters.category) params.set('category', filters.category);
   if (filters.q?.trim()) params.set('q', filters.q.trim());
   const resp = await fetchWithAuth(API_BASE, `/user/batches?${params.toString()}`);
-  const page = await jsonOrThrow<ConsoleBatchPage>(resp);
-  // Checked on every page: during an upgrade another gateway may answer the next one.
-  if (filters.category && (page.category_filter !== true || page.category !== filters.category)) {
-    throw new BatchCategoryFilterUnavailable();
-  }
-  return page;
+  return jsonOrThrow<ConsoleBatchPage>(resp);
 }
 
 /** One of the signed-in user's batches, with how it was created and whether it can be copied. */
@@ -437,11 +413,8 @@ export interface PreflightReport {
   };
   params: Partial<Record<'temperature' | 'max_tokens', ParamDistribution>>;
   other_params: Record<string, number>;
-  /**
-   * Lines carrying a parameter past the first 50 that `other_params` lists.
-   * Absent from a gateway older than that cap, which lists every parameter.
-   */
-  other_params_other_rows?: number;
+  /** Lines carrying a parameter past the first 50 that `other_params` lists. */
+  other_params_other_rows: number;
   model_resolution: { requested: string; canonical: string } | null;
   valid: boolean;
   request_count: number;
@@ -623,17 +596,17 @@ export interface AdminBatchUserSummary {
   cancelled: number;
   /**
    * Requests that never started before their batch's window closed: a part of
-   * `failed`, as in each batch's counts. Absent from a gateway older than it.
+   * `failed`, as in each batch's counts.
    */
-  expired?: number;
+  expired: number;
   cost_usd: number;
   prompt_tokens: number;
   completion_tokens: number;
   unknown_cost_attempts: number;
   /** Of `prompt_tokens`, those served from a prompt cache, over the batches that recorded it. */
-  cached_tokens?: number;
+  cached_tokens: number;
   /** Batches stored before cached input was recorded: left out of `cached_tokens`. */
-  cache_unrecorded_batches?: number;
+  cache_unrecorded_batches: number;
   last_created_at: number | null;
   /** The owner's display (or login) name and email, when the account has them. */
   user_name?: string | null;
@@ -953,4 +926,166 @@ export interface ModelQueue {
 export async function getModelQueue(): Promise<ModelQueue> {
   const resp = await fetchWithAuth(API_BASE, '/admin/batch/model-queue');
   return jsonOrThrow<ModelQueue>(resp);
+}
+
+// ----------------------------------------------------------------------------
+// Lab machines — lab GPUs that run batch work only, and give it up on demand (Admin → Batches)
+// ----------------------------------------------------------------------------
+
+/** A gateway route that names a lab machine (`route_metadata.lab_machine` in the catalog). */
+export interface LabMachineRoute {
+  model_id: string;
+  route_id: string;
+  base_url: string | null;
+  /**
+   * Whether batch work may use the route now: both switches and the route's own
+   * choice, and only for a model routed with the fixed strategy.
+   */
+  batch_allowed: boolean;
+  /** The choice stored for the route on Admin → Routing; null when none is stored. */
+  batch_choice: boolean | null;
+}
+
+/** Batch requests of one of the machine's models, on any of the model's routes. */
+export interface LabMachineBatch {
+  model_id: string;
+  /** Waiting to run; null when the gateway could not count them. */
+  queued: number | null;
+  /** Running now; null when the gateway could not count them. */
+  running: number | null;
+}
+
+/** One GPU as the machine's proxy reports it: counts only, never who uses it. */
+export interface LabProxyGpu {
+  /** The host's GPU index. */
+  index: number;
+  memory_used_mib: number | null;
+  memory_total_mib: number | null;
+  /** Compute processes on it that are not the proxy's own engines. */
+  foreign_processes: number;
+  /** Whether a lab member's hold file keeps batch engines off it. */
+  held: boolean;
+  /** Since when the proxy has seen it with no other process and no hold (ISO 8601); null if not. */
+  clean_since: string | null;
+}
+
+/** Why the proxy stopped a batch engine, and when. */
+export interface LabProxyPreemption {
+  reason: string;
+  /** ISO 8601, or epoch seconds. */
+  at: string | number | null;
+}
+
+/** One engine (model server) the proxy runs or can start. */
+export interface LabProxyBackend {
+  model: string;
+  /** A batch engine, which gives its GPUs up on demand. */
+  preemptible: boolean;
+  /** Usually `stopped`, `starting` or `ready`. */
+  state: string;
+  gpus: number[];
+  in_flight: number;
+  /** ISO 8601, or epoch seconds. */
+  last_activity: string | number | null;
+  preempted: LabProxyPreemption | null;
+}
+
+/**
+ * The machine proxy's `GET /admin/status`, passed through as it came. The page
+ * reads only these fields and checks each one's type, since another host sent it.
+ */
+export interface LabProxyStatus {
+  proxy?: string | null;
+  /** Whether the proxy starts batch engines at all. */
+  preemptible_enabled?: boolean;
+  /** The proxy's clock when it answered (ISO 8601). */
+  time?: string | null;
+  gpus?: LabProxyGpu[];
+  backends?: LabProxyBackend[];
+}
+
+export interface LabMachine {
+  /** The id routes name in `route_metadata.lab_machine`. */
+  id: string;
+  label: string | null;
+  /** The machine's own switch; batch work runs on it only while the global switch is on too. */
+  enabled: boolean;
+  /** Whether the gateway has settings for it; a machine only routes name is off. */
+  configured: boolean;
+  /** The proxy's status address, which the gateway reads with its local key. */
+  status_url: string | null;
+  routes: LabMachineRoute[];
+  batch: LabMachineBatch[];
+  /** The proxy's status; null without a status URL or when it could not be read. */
+  status: LabProxyStatus | null;
+  /** Why the status could not be read. */
+  status_error: string | null;
+}
+
+export interface LabMachines {
+  /** The global switch: whether lab machines run batch work at all. */
+  enabled: boolean;
+  /** False while the gateway could not read the switches; every machine then counts as off. */
+  ready: boolean;
+  /** The machines routes name, and those the gateway has settings for. */
+  machines: LabMachine[];
+}
+
+/** Whether the gateway could tell one machine's proxy that its switch changed. */
+export interface LabMachineProxySync {
+  machine: string;
+  ok: boolean;
+  error: string | null;
+}
+
+/** What a lab machine write answers; the page reads the machines again after it. */
+export interface LabMachinesWriteResult {
+  /** One entry per machine whose batch work started or stopped and that has a status URL. */
+  proxy_sync?: LabMachineProxySync[];
+}
+
+/** The settings a lab machine is saved with. */
+export interface LabMachineSettings {
+  enabled: boolean;
+  label: string | null;
+  status_url: string | null;
+}
+
+const LAB_MACHINES = '/admin/batch/lab-machines';
+
+/** The lab machines with their switches, routes, batch requests and live proxy status. */
+export async function getLabMachines(): Promise<LabMachines> {
+  const resp = await fetchWithAuth(API_BASE, LAB_MACHINES);
+  return jsonOrThrow<LabMachines>(resp);
+}
+
+/** Turn batch work on lab machines on or off, for every machine at once. */
+export async function setLabMachinesEnabled(enabled: boolean): Promise<LabMachinesWriteResult> {
+  const resp = await fetchWithAuth(API_BASE, LAB_MACHINES, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enabled }),
+  });
+  return jsonOrThrow<LabMachinesWriteResult>(resp);
+}
+
+/** Save one machine's settings, creating them if it has none. */
+export async function saveLabMachine(
+  machineId: string,
+  settings: LabMachineSettings,
+): Promise<LabMachinesWriteResult> {
+  const resp = await fetchWithAuth(API_BASE, `${LAB_MACHINES}/${encodeURIComponent(machineId)}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(settings),
+  });
+  return jsonOrThrow<LabMachinesWriteResult>(resp);
+}
+
+/** Remove one machine's settings, which turns it off. */
+export async function deleteLabMachine(machineId: string): Promise<LabMachinesWriteResult> {
+  const resp = await fetchWithAuth(API_BASE, `${LAB_MACHINES}/${encodeURIComponent(machineId)}`, {
+    method: 'DELETE',
+  });
+  return jsonOrThrow<LabMachinesWriteResult>(resp);
 }

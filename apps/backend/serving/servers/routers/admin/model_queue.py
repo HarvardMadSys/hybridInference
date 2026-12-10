@@ -35,6 +35,7 @@ from fastapi import APIRouter, Depends
 from pydantic import ValidationError
 
 from serving.config.app_config import config_value
+from serving.http import read_at_most
 from serving.schemas_admin import ModelQueueResponse
 from serving.servers.deps import get_batch_store, get_services, verify_admin_access
 from serving.utils.admin_upstreams import admin_upstream_socket
@@ -100,7 +101,7 @@ async def fetch_status(url: str, api_key: str) -> Any:
             # A redirect would carry the key to wherever it points.
             session.get(url, headers=headers, allow_redirects=False) as response,
         ):
-            body = await response.content.read(_MAX_STATUS_BYTES + 1)
+            body = await read_at_most(response, _MAX_STATUS_BYTES)
             status = response.status
     except TimeoutError:
         raise StatusUnavailable(

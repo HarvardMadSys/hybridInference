@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { useAuth } from '@/components/providers';
+import { isDocumentKeptSignedOut } from '@/lib/api/client';
 import {
   getOpenInfraDashboard,
   getOpenInfraHistory,
@@ -519,10 +520,19 @@ export function OpenInfraContent(): JSX.Element {
             {t('openinfra.title', 'OpenInfra')}
           </h1>
           <p className="max-w-3xl text-gray-600">
-            {t(
-              'openinfra.subtitle',
-              'Live numbers from the GPUs and models behind this site. Pick a model to see how fast it answers and how busy its GPUs are.',
-            )}
+            {phase === 'ready'
+              ? t(
+                  'openinfra.subtitle',
+                  'Live numbers from the GPUs and models behind this site. Pick a model to see how fast it answers and how busy its GPUs are.',
+                )
+              : phase === 'unavailable'
+                ? t('openinfra.unavailable', 'OpenInfra is not published for this site.')
+                : phase === 'error'
+                  ? t(
+                      'openinfra.error',
+                      'OpenInfra could not be loaded. Try again in a few minutes.',
+                    )
+                  : t('openinfra.loading', 'Loading OpenInfra…')}
           </p>
         </div>
         {phase === 'ready' && dash ? (
@@ -552,7 +562,10 @@ export function OpenInfraContent(): JSX.Element {
         ) : null}
       </header>
 
-      {ask ? (
+      {/* Never in a document that runs the analytics counter, which can read
+          the field: one that moves here reloads, and until it is gone it asks
+          for no password (see PublicAnalytics). */}
+      {ask && !isDocumentKeptSignedOut() ? (
         <GrainPasswordDialog
           wrong={ask.wrong}
           f={f}
@@ -577,19 +590,6 @@ export function OpenInfraContent(): JSX.Element {
         </p>
       ) : null}
 
-      {phase === 'loading' ? (
-        <p className="text-sm text-gray-500">{t('openinfra.loading', 'Loading OpenInfra…')}</p>
-      ) : null}
-      {phase === 'unavailable' ? (
-        <p className="text-sm text-gray-600">
-          {t('openinfra.unavailable', 'OpenInfra is not published for this site.')}
-        </p>
-      ) : null}
-      {phase === 'error' ? (
-        <p className="text-sm text-gray-600">
-          {t('openinfra.error', 'OpenInfra could not be loaded. Try again in a few minutes.')}
-        </p>
-      ) : null}
       {phase === 'ready' && problem ? (
         <p
           role="status"

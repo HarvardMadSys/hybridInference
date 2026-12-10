@@ -98,7 +98,7 @@ function UsersAndRequestsSection({ period }: { period: AnalyticsPeriod }) {
     <section>
       <div className="mb-4">
         <h2 className="text-[14px] font-semibold text-gray-900">Users and requests</h2>
-        <p className="text-[11px] text-gray-400">
+        <p className="text-[11px] text-gray-500">
           Who sends requests, and which models and providers serve them.
         </p>
       </div>

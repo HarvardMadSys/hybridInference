@@ -21,6 +21,7 @@ from routing.streaming import (
     has_non_empty_content,
 )
 from routing.telemetry import failed_attempt, routing_chunk
+from serving.adapters import dispatch_watch
 from serving.adapters.base import BaseAdapter
 from serving.observability import detached_tasks
 from serving.utils import context as req_ctx
@@ -147,6 +148,14 @@ class HedgedAdapter(BaseAdapter):
         self._stream_backup_released = False
         self._stream_backup_cleanup_task: asyncio.Task[None] | None = None
         self._stream_backup_cleanup_owns_generator = False
+        # Each stream leg's attempt, as the request's dispatch record tells
+        # them apart (``dispatch_watch.attempt``): a leg is read one step at a
+        # time, each step in a task of its own, and its winner then in the
+        # caller's task, so the task alone would split one leg's reports. New
+        # for every stream, so a stream run again never reports as an ended leg.
+        self._primary_leg = dispatch_watch.Attempt("hedge-primary")
+        self._backup_leg = dispatch_watch.Attempt("hedge-backup")
+        self._winner_leg: dispatch_watch.Attempt | None = None
         self.stream_race_deadline_sec = (
             None if stream_race_deadline_sec is None else max(0.0, float(stream_race_deadline_sec))
         )
@@ -476,8 +485,16 @@ class HedgedAdapter(BaseAdapter):
         5. Buffer pre-content chunks (role deltas); yield winner's buffer + rest.
         6. Close loser via aclose().
         7. Primary tiebreaker: if both produce content in same await, primary wins.
+
+        What each leg's adapter reports to the request's dispatch record is
+        kept for that leg (``dispatch_watch.attempt``), and the record is told
+        which leg is relayed and which ended, so a stream the client cuts off
+        is billed for the answer it read, not for the loser's usage.
         """
         primary_provider = self.primary.config.provider
+        self._primary_leg = dispatch_watch.Attempt("hedge-primary")
+        self._backup_leg = dispatch_watch.Attempt("hedge-backup")
+        self._winner_leg = None
 
         primary_gen: AsyncGenerator[str, None] | None = None
         winner_gen: AsyncGenerator[str, None] | None = None
@@ -516,8 +533,15 @@ class HedgedAdapter(BaseAdapter):
             for chunk in winner_buffer:
                 yield chunk
 
-            # Phase 3: yield remaining chunks from winner.
-            async for chunk in winner_gen:
+            # Phase 3: yield remaining chunks from winner, each read as the
+            # winning leg's step, so what its adapter reports stays the leg's.
+            winner_leg = self._winner_leg or self._primary_leg
+            while True:
+                with dispatch_watch.attempt(winner_leg):
+                    try:
+                        chunk = await winner_gen.__anext__()
+                    except StopAsyncIteration:
+                        break
                 yield chunk
 
         finally:
@@ -572,6 +596,22 @@ class HedgedAdapter(BaseAdapter):
         schedule_start = asyncio.get_running_loop().time()
         backup_start: float | None = None
         race_deadline_sec = self.stream_race_deadline_sec
+        primary_leg = self._primary_leg
+        backup_leg = self._backup_leg
+
+        def _next_step(
+            gen: AsyncGenerator[str, None], leg: dispatch_watch.Attempt
+        ) -> asyncio.Task[str]:
+            # The step's task copies the leg's scope: what the adapter reports
+            # while it reads is the leg's (dispatch_watch.attempt).
+            with dispatch_watch.attempt(leg):
+                return asyncio.ensure_future(gen.__anext__())
+
+        def _decided(winner: dispatch_watch.Attempt) -> None:
+            loser = backup_leg if winner is primary_leg else primary_leg
+            self._winner_leg = winner
+            dispatch_watch.report_attempt_ended(loser)
+            dispatch_watch.report_attempt_relayed(winner)
 
         def _record_first_content_ttft(
             adapter: BaseAdapter | None,
@@ -618,7 +658,7 @@ class HedgedAdapter(BaseAdapter):
             backup_gen = self._stream_backup_gen
             backup_provider = dispatch.backup.config.provider
             backup_endpoint = _endpoint_id_from_adapter(dispatch.backup)
-            backup_next_task = asyncio.ensure_future(backup_gen.__anext__())
+            backup_next_task = _next_step(backup_gen, backup_leg)
             return True
 
         primary_next_task: asyncio.Task[str] | None = None
@@ -632,7 +672,7 @@ class HedgedAdapter(BaseAdapter):
 
         try:
             # Start pulling from primary immediately.
-            primary_next_task = asyncio.ensure_future(primary_gen.__anext__())
+            primary_next_task = _next_step(primary_gen, primary_leg)
 
             while True:
                 wait_set: set[asyncio.Task[Any]] = set()
@@ -685,6 +725,8 @@ class HedgedAdapter(BaseAdapter):
                         primary_error = e
                         primary_done = True
                         primary_next_task = None
+                        # Its answer, if any, will not be relayed.
+                        dispatch_watch.report_attempt_ended(primary_leg)
                         self.event_sink.record_failure(
                             primary_endpoint, reason=e.__class__.__name__, exc=e
                         )
@@ -722,12 +764,14 @@ class HedgedAdapter(BaseAdapter):
                         ):
                             backup_has_content = True
                     except StopAsyncIteration:
+                        dispatch_watch.report_attempt_ended(backup_leg)
                         await self._finish_stream_backup(
                             next_task=backup_next_task,
                             close_generator=True,
                         )
                         backup_next_task = None
                     except Exception as e:
+                        dispatch_watch.report_attempt_ended(backup_leg)
                         await self._finish_stream_backup(
                             next_task=backup_next_task,
                             close_generator=True,
@@ -743,6 +787,7 @@ class HedgedAdapter(BaseAdapter):
                 # Decide winner.
                 if primary_has_content and backup_has_content:
                     # Tiebreaker: primary wins.
+                    _decided(primary_leg)
                     self.event_sink.record_success(primary_endpoint)
                     # self.config stays as primary.config (already correct).
                     self._winner_started_at = schedule_start
@@ -754,6 +799,7 @@ class HedgedAdapter(BaseAdapter):
                     _cancel_task(race_deadline_task)
                     return primary_gen, backup_gen, primary_buffer
                 elif primary_has_content:
+                    _decided(primary_leg)
                     self.event_sink.record_success(primary_endpoint)
                     self._winner_started_at = schedule_start
                     self._schedule_stream_backup_cleanup(
@@ -764,6 +810,7 @@ class HedgedAdapter(BaseAdapter):
                     _cancel_task(race_deadline_task)
                     return primary_gen, backup_gen, primary_buffer
                 elif backup_has_content:
+                    _decided(backup_leg)
                     endpoint = backup_endpoint or _endpoint_id_from_adapter(self.backup)
                     self.event_sink.record_success(endpoint)
                     # Swap config so RouteWise attributes to the real winner.
@@ -809,9 +856,9 @@ class HedgedAdapter(BaseAdapter):
 
                 # No content yet; continue pulling from active streams.
                 if primary_next_task in done and not primary_done:
-                    primary_next_task = asyncio.ensure_future(primary_gen.__anext__())
+                    primary_next_task = _next_step(primary_gen, primary_leg)
                 if backup_started and backup_next_task is not None and backup_next_task in done:
-                    backup_next_task = asyncio.ensure_future(backup_gen.__anext__())
+                    backup_next_task = _next_step(backup_gen, backup_leg)
 
             # Both streams exhausted without content.
             # If primary had an error, raise it.
@@ -819,12 +866,19 @@ class HedgedAdapter(BaseAdapter):
                 raise primary_error  # type: ignore[misc]
 
             # Return primary's buffer (even if empty -- no content from either).
+            _decided(primary_leg)
             self.event_sink.record_success(primary_endpoint)
             self._winner_started_at = schedule_start
             _cancel_task(race_deadline_task)
             return primary_gen, backup_gen, primary_buffer
 
-        except BaseException:
+        except BaseException as exc:
+            if not isinstance(exc, asyncio.CancelledError):
+                # The race failed: neither leg's answer is relayed, and a
+                # fallback answers afresh. A cancelled race keeps both: the
+                # client left while they ran, and what they did is billed.
+                dispatch_watch.report_attempt_ended(primary_leg)
+                dispatch_watch.report_attempt_ended(backup_leg)
             _cancel_task(primary_next_task)
             _cancel_task(backup_next_task)
             _cancel_task(hedge_timer_task)

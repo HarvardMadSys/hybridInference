@@ -13,9 +13,11 @@ arriving in one batch. For each account it
 2. draws a random sample of that day's stored user turns, rendered exactly as
    the on-demand Usage Insights analysis renders them
    (:mod:`serving.servers.routers.admin.usage_insights`);
-3. asks the analysis model -- a model this gateway serves, called through its
-   own API with the Usage Insights key and marked as a synthetic probe so the
-   call is neither logged nor re-sampled -- for a JSON answer: the account's
+3. asks the Usage Insights engine (:mod:`serving.admin.usage_insights_engine`)
+   -- by default a model this gateway serves, called through its own API with
+   the Usage Insights key and marked as a synthetic probe so the call is
+   neither logged nor re-sampled; or an external agent on the host, when an
+   administrator picks one -- for a JSON answer: the account's
    ``portrait`` (who it appears to be, refined from the previous portrait),
    ``labels`` for the account itself (refined from the previous labels), a
    ``summary`` of the day, the day's ``topics``, and a ``risk`` level with
@@ -33,9 +35,10 @@ failed model call is stored as ``error``; a sweep tries it again after
 or export reads ``user_portraits``, and the account itself never sees one.
 
 **Off until an administrator turns it on.** It sends account content to a
-model, so ``user_portraits_enabled`` defaults to false, and it needs the Usage
-Insights API key. ``user_portraits_model`` overrides the Usage Insights model
-for the portraits only.
+model, so ``user_portraits_enabled`` defaults to false, and it needs a Usage
+Insights engine that can run (the API key, or an agent through the bridge).
+``user_portraits_model`` overrides the Usage Insights model for the portraits
+only, when they run through this gateway.
 
 **One sweep at a time.** A sweep holds a session advisory lock for its whole
 length; a replica that cannot take it skips its turn. ``user_portrait_runs``
@@ -52,6 +55,8 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
+from serving.admin import usage_insights_engine as engines
+from serving.exceptions import not_model_queued_log_sql
 from serving.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -105,6 +110,8 @@ _UNLOCK_SQL = f"SELECT pg_advisory_unlock({_LOCK_KEY})"
 
 #: Rows that are real traffic: not this or any monitor's synthetic probes.
 _REAL = "(metadata->>'synthetic_probe') IS DISTINCT FROM 'true'"
+# A "model queued" 503 waited for capacity and nothing ran: not an error.
+_NOT_MODEL_QUEUED = not_model_queued_log_sql()
 
 SYSTEM_PROMPT = (
     "You are an analyst for an LLM inference gateway. For ONE account you are "
@@ -207,22 +214,13 @@ async def load_config(conn: Any) -> PortraitConfig:
     )
 
 
-async def _analysis_provider(conn: Any, config: PortraitConfig) -> tuple[str | None, str]:
-    """The Usage Insights API key, and the model the scan uses."""
-    from serving.servers.routers.admin import usage_insights
+async def analysis_engine(conn: Any, config: PortraitConfig) -> engines.AnalysisEngine:
+    """The Usage Insights engine the portraits run on.
 
-    rows = await conn.fetch(
-        "SELECT key, value FROM site_settings WHERE key = ANY($1::text[])",
-        [usage_insights._SETTING_API_KEY, usage_insights._SETTING_MODEL],
-    )
-    values = {row["key"]: row["value"] for row in rows if row["value"]}
-    api_key = values.get(usage_insights._SETTING_API_KEY)
-    model = (
-        config.model_override
-        or values.get(usage_insights._SETTING_MODEL)
-        or usage_insights._DEFAULT_MODEL
-    )
-    return api_key, model
+    The portraits' own model (``user_portraits_model``) replaces the gateway
+    model; it does not apply when an external agent writes them.
+    """
+    return await engines.from_conn(conn, model_override=config.model_override)
 
 
 def day_window(day: date) -> tuple[datetime, datetime]:
@@ -261,7 +259,9 @@ async def day_stats(conn: Any, user_id: str, day: date) -> dict[str, Any]:
     totals = await conn.fetchrow(
         f"""
         SELECT COUNT(*) AS requests,
-               COUNT(*) FILTER (WHERE status_code >= 400 OR error IS NOT NULL) AS errors,
+               COUNT(*) FILTER (
+                   WHERE (status_code >= 400 OR error IS NOT NULL) AND {_NOT_MODEL_QUEUED}
+               ) AS errors,
                COALESCE(SUM(prompt_tokens), 0)::bigint AS prompt_tokens,
                COALESCE(SUM(completion_tokens), 0)::bigint AS completion_tokens,
                COALESCE(SUM(cost_usd), 0)::float8 AS cost_usd,
@@ -506,11 +506,13 @@ async def _store(
     )
 
 
-async def portray_user(pool: Any, user_id: str, day: date, *, api_key: str, model: str) -> str:
+async def portray_user(
+    pool: Any, user_id: str, day: date, *, engine: engines.AnalysisEngine
+) -> str:
     """Write one account's portrait for *day*; return the stored status."""
     from fastapi import HTTPException
 
-    from serving.servers.routers.admin.usage_insights import _call_analysis_model, _render_samples
+    from serving.servers.routers.admin.usage_insights import _render_samples
 
     async with pool.acquire() as conn:
         stats = await day_stats(conn, user_id, day)
@@ -525,13 +527,13 @@ async def portray_user(pool: Any, user_id: str, day: date, *, api_key: str, mode
     content = build_content(day, stats, rendered, used, previous, previous_labels)
     status, result, error = "ok", None, None
     try:
-        text = await _call_analysis_model(
-            api_key,
-            model,
+        text = await engines.call(
+            engine,
             content,
             system_prompt=SYSTEM_PROMPT,
             max_tokens=MAX_OUTPUT_TOKENS,
             timeout_sec=MODEL_TIMEOUT_SEC,
+            interactive=False,
             user_agent="hybridinference-user-portraits/1.0",
         )
         result = parse_result(text)
@@ -546,7 +548,7 @@ async def portray_user(pool: Any, user_id: str, day: date, *, api_key: str, mode
             day,
             status=status,
             stats=stats,
-            model=model,
+            model=engine.label,
             sampled=used,
             result=result,
             error=error,
@@ -580,18 +582,17 @@ async def run_day(
     An administrator's run (*triggered_by* not ``schedule``) also retries
     accounts that failed too often, and with *force* writes every account over
     the line again. None when another sweep holds the lock. Raises
-    :class:`PortraitsUnavailable` when no API key is configured.
+    :class:`PortraitsUnavailable` when the Usage Insights engine cannot run
+    (no API key, or no agent bridge or agent).
     """
     async with pool.acquire() as lock_conn:
         if not await lock_conn.fetchval(_LOCK_SQL):
             return None
         try:
             config = await load_config(lock_conn)
-            api_key, model = await _analysis_provider(lock_conn, config)
-            if not api_key:
-                raise PortraitsUnavailable(
-                    "No analysis API key: set one in Admin → Settings → Usage Insights."
-                )
+            engine = await analysis_engine(lock_conn, config)
+            if engine.problem:
+                raise PortraitsUnavailable(engine.problem)
             manual = triggered_by != "schedule"
             users = await qualifying_users(lock_conn, day, config.min_daily_cost, config.max_users)
             ids = [u["user_id"] for u in users]
@@ -626,7 +627,7 @@ async def run_day(
             async def _one(user_id: str) -> None:
                 async with semaphore:
                     try:
-                        await portray_user(pool, user_id, day, api_key=api_key, model=model)
+                        await portray_user(pool, user_id, day, engine=engine)
                     except Exception:
                         logger.exception("user_portraits: account %s failed", user_id)
                     await _record_counts(pool, day, ids, result)

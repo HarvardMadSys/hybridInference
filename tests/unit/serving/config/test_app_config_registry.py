@@ -126,6 +126,20 @@ def test_flag_form_reads_a_boolean_spelling_as_1_or_0() -> None:
     assert flag_form("enabled") == "enabled"
 
 
+def test_is_switch_agrees_with_every_entry_without_building_the_registry() -> None:
+    # Every setting read asks it, including while modules still import: logging
+    # reads LOG_LEVEL then. Building the registry at that point imported the
+    # provider adapters half way, and the gateway did not start.
+    registry.invalidate_config_registry()
+    assert registry.is_switch("BATCH_ENABLED")
+    assert not registry.is_switch("LOG_LEVEL")
+    assert not registry.is_switch("NOT_A_SETTING")
+    assert registry.static_entries.cache_info().currsize == 0
+    # Provider keys included: the registry adds them when it is built.
+    for entry in registry.static_entries():
+        assert registry.is_switch(entry.key) is entry.flag, entry.key
+
+
 def test_flags_the_spec_names() -> None:
     by_key = {entry.key: entry for entry in registry.static_entries()}
     assert by_key["JWT_SECRET_KEY"].generated and by_key["JWT_SECRET_KEY"].secret
@@ -677,6 +691,7 @@ def test_the_secret_name_words() -> None:
         "CERT",
         "DSN",
         "SA_JSON",
+        "COOKIE",
     )
 
 
@@ -684,6 +699,8 @@ def test_the_secret_name_words() -> None:
     "name",
     [
         "MY_PROVIDER_API_KEY",
+        "MINIMAX_SESSION_COOKIE",
+        "session_cookies",
         "ACME_CREDENTIALS",
         "AZURE_OPENAI_CREDENTIAL",
         "GLM_PASS",
@@ -708,6 +725,34 @@ def test_names_that_look_like_a_credential(name: str) -> None:
 @pytest.mark.parametrize("name", ["ACME_REGION", "LOCAL_BOX_URL", "base_url", "embeddings_path"])
 def test_names_that_do_not(name: str) -> None:
     assert not registry.is_secret_name(name)
+
+
+@pytest.mark.parametrize("key", ["COOKIE_SECURE", "COOKIE_DOMAIN", "COOKIE_SAMESITE"])
+def test_the_session_cookies_attributes_stay_public(key: str) -> None:
+    """Built-in settings keep the registry's flag, whatever their name says."""
+    entry = registry.static_entry(key)
+    assert entry is not None
+    assert not entry.secret
+
+
+def test_a_variable_a_cookie_field_references_is_secret() -> None:
+    models = {
+        "models": [
+            {
+                "id": "chat",
+                "base_url": "${CHAT_BASE}",
+                "route": [{"kind": "openai_compat", "cookie": "${CHAT_SC}"}],
+                "extra_body": {"session_cookies": ["${POOL_ONE}"]},
+            }
+        ]
+    }
+    found = registry.discover_documents(models, None, None)
+
+    assert found["CHAT_SC"].credential and found["POOL_ONE"].credential
+    assert not found["CHAT_BASE"].credential
+    entries = registry.build_entries(found, {}, {})
+    assert entries["CHAT_SC"].secret and entries["POOL_ONE"].secret
+    assert not entries["CHAT_BASE"].secret
 
 
 def test_a_custom_entry_follows_its_name_unless_flagged() -> None:

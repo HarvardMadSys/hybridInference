@@ -21,6 +21,7 @@ from serving.auth.two_factor import admin_two_factor_required, require_session_t
 from serving.config.settings import get_settings
 from serving.config.site_identity import get_site_identity
 from serving.user_tags import tag_context
+from serving.utils import shared_secrets
 from serving.utils.logging import get_logger
 from serving.utils.phone_auth import phone_identity_unverified
 from serving.utils.request_ip import get_client_ip
@@ -74,12 +75,15 @@ if TYPE_CHECKING:
     from serving.batch.scheduler import BatchScheduler
     from serving.config.batch_routes import BatchRouteResolver
     from serving.config.disabled_providers import DisabledProviderResolver
+    from serving.config.experiments import ExperimentResolver
+    from serving.config.lab_machines import LabMachineResolver
     from serving.config.model_concurrency import ModelConcurrencyResolver
     from serving.config.model_visibility import ModelVisibilityResolver
     from serving.config.offload_routes import OffloadRouteResolver
     from serving.config.route_states import RouteStateResolver
     from serving.config.routewise_model_settings import RouteWiseSettingsResolver
     from serving.config.weight_overrides import WeightOverrideResolver
+    from serving.experiments.runner import ExperimentRunner
     from serving.observability.alert_rules import AlertEngine
     from serving.pricing_sources.sync import PricingSyncService
     from serving.servers.routers.completions_cost import CostTracker, PricingLookup
@@ -89,6 +93,7 @@ if TYPE_CHECKING:
     from serving.storage.batch_store import BatchStore
     from serving.storage.batch_webhook_store import BatchWebhookStore
     from serving.storage.database import DatabaseLogger
+    from serving.storage.experiment_store import ExperimentStore
     from serving.storage.responses_store import ResponseStore
 
     from .concurrency import UserConcurrencyLimiter
@@ -118,7 +123,18 @@ class AppServices:
     disabled_provider_resolver: DisabledProviderResolver | None = None
     route_state_resolver: RouteStateResolver | None = None
     offload_route_resolver: OffloadRouteResolver | None = None
+    # Experiments (serving/config/experiments.py) and their results
+    # (serving/storage/experiment_store.py); both absent without a database.
+    experiment_resolver: ExperimentResolver | None = None
+    experiment_store: ExperimentStore | None = None
+    # The experiments' shadows of this process's sampled requests
+    # (serving/experiments/), started once the services are built; absent
+    # without a database.
+    experiment_runner: ExperimentRunner | None = None
     batch_route_resolver: BatchRouteResolver | None = None
+    # The lab machine switches lab routes need for batch work (also held by
+    # ``batch_route_resolver``, which applies them).
+    lab_machine_resolver: LabMachineResolver | None = None
     user_concurrency_limiter: UserConcurrencyLimiter | None = None
     alert_engine: AlertEngine | None = None
     runtime_settings: Any | None = None
@@ -144,6 +160,7 @@ class AppServices:
     disabled_provider_refresh_task: Any | None = None
     route_state_refresh_task: Any | None = None
     offload_route_refresh_task: Any | None = None
+    experiment_refresh_task: Any | None = None
     routing_sync: Any | None = None
 
 
@@ -520,6 +537,8 @@ async def _session_account(
         "status": user_row["status"],
         # Per-user override of the role's concurrency cap (None: the role's).
         "max_concurrent_requests": user_row.get("max_concurrent_requests"),
+        # When the account consented to research use, or None.
+        "research_consent_at": user_row.get("research_consent_at"),
         # The auth session this token was issued for; ``auth_sessions.sid``.
         "sid": payload.get("sid"),
         # The account's user tags, with the concurrency cap and model
@@ -658,17 +677,35 @@ async def verify_admin_access(
 
     try:
         payload = verify_access_token(token)
-    except (jwt.ExpiredSignatureError, jwt.InvalidTokenError):
+    except jwt.ExpiredSignatureError:
+        # Signed by this gateway (PyJWT checks the signature before the
+        # expiry): a console session that ran out, not a guess at the token.
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid authentication token.",
+        ) from None
+    except jwt.InvalidTokenError:
         pass
     else:
         return await admit_admin_session(request, op_store, payload)
 
     # Fall back to ADMIN_TOKEN
-    admin_token = get_settings().admin_token
+    admin_token = get_settings().admin_token.strip()
     if not admin_token:
         raise HTTPException(
             status_code=401,
             detail="Invalid authentication token.",
+        )
+
+    # The token is one string with no account to lock, so wrong guesses count
+    # against their source as wrong API keys do, and a blocked source is
+    # refused before the comparison: a right guess teaches it nothing either.
+    blocked = await shared_secrets.blocked_source(request)
+    if blocked is not None:
+        raise HTTPException(
+            status_code=429,
+            detail=blocked.message,
+            headers={"Retry-After": str(blocked.retry_after)},
         )
 
     import hmac as _hmac
@@ -676,6 +713,7 @@ async def verify_admin_access(
     # As bytes: compare_digest refuses two str with non-ASCII characters, and
     # the header can carry any byte -- a TypeError there was a 500, not a 401.
     if not _hmac.compare_digest(token.encode(), admin_token.encode()):
+        await shared_secrets.record_wrong_secret(request, "ADMIN_TOKEN")
         raise HTTPException(
             status_code=401,
             detail="Invalid authentication token.",

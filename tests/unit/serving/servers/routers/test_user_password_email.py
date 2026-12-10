@@ -49,11 +49,19 @@ async def test_change_password_success(test_app, test_client, mock_operational_s
 
 
 @pytest.mark.asyncio
-async def test_change_password_wrong_old_password(test_app, test_client, mock_operational_store):
-    """Test password change with incorrect old password."""
+@pytest.mark.parametrize(
+    ("verified", "new_password", "detail"),
+    [
+        pytest.param([False], "NewPassword456", "incorrect", id="wrong-old-password"),
+        pytest.param([True, True], "OldPassword123", "different", id="same-as-old"),
+    ],
+)
+async def test_change_password_refused(
+    test_app, test_client, mock_operational_store, verified, new_password, detail
+):
     with (
         patch("serving.utils.jwt.verify_access_token") as mock_verify,
-        patch("serving.utils.password.verify_password", return_value=False),
+        patch("serving.utils.password.verify_password", side_effect=verified),
     ):
         mock_verify.return_value = {"sub": "user123", "email": "test@example.com", "sid": "sess"}
 
@@ -63,35 +71,12 @@ async def test_change_password_wrong_old_password(test_app, test_client, mock_op
 
         response = await test_client.post(
             "/user/change-password",
-            json={"old_password": "WrongPassword123", "new_password": "NewPassword456"},
+            json={"old_password": "OldPassword123", "new_password": new_password},
             headers={"Authorization": "Bearer fake_token"},
         )
 
     assert response.status_code == 400
-    assert "incorrect" in response.json()["detail"].lower()
-
-
-@pytest.mark.asyncio
-async def test_change_password_same_as_old(test_app, test_client, mock_operational_store):
-    """Test password change with new password same as old."""
-    with (
-        patch("serving.utils.jwt.verify_access_token") as mock_verify,
-        patch("serving.utils.password.verify_password", side_effect=[True, True]),
-    ):
-        mock_verify.return_value = {"sub": "user123", "email": "test@example.com", "sid": "sess"}
-
-        mock_operational_store.get_user_by_id.return_value = _mock_authenticated_user(
-            "test@example.com"
-        )
-
-        response = await test_client.post(
-            "/user/change-password",
-            json={"old_password": "SamePassword123", "new_password": "SamePassword123"},
-            headers={"Authorization": "Bearer fake_token"},
-        )
-
-    assert response.status_code == 400
-    assert "different" in response.json()["detail"].lower()
+    assert detail in response.json()["detail"].lower()
 
 
 @pytest.mark.asyncio

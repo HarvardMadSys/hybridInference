@@ -14,7 +14,7 @@ import type { AdminRequestPerfTrendSeries } from '@/lib/api/admin';
 
 // Two series per chart, so identity is never carried by color alone: both charts
 // ship a legend, and the tooltip names each value. Blue matches the TTFT chart
-// on the Providers tab; this amber is the nearest step to that chart's that
+// on Routing → Performance; this amber is the nearest step to that chart's that
 // still clears 3:1 against a white surface (#f59e0b does not).
 const P50_COLOR = '#3b82f6';
 const P90_COLOR = '#d97706';
@@ -95,7 +95,7 @@ function TrendChart({
             <LineChart data={points} margin={{ top: 4, right: 8, bottom: 0, left: 0 }}>
               <CartesianGrid stroke="#f1f5f9" strokeDasharray="3 3" />
               <XAxis dataKey="label" minTickGap={28} tick={{ fontSize: 10 }} stroke="#94a3b8" />
-              <YAxis tick={{ fontSize: 10 }} stroke="#94a3b8" width={44} />
+              <YAxis allowDecimals={false} tick={{ fontSize: 10 }} stroke="#94a3b8" width={44} />
               <Tooltip
                 formatter={(value, name) => [`${String(value)} ${unit}`, String(name)]}
                 labelFormatter={(label) => `Bucket starting ${String(label)}`}
@@ -128,7 +128,7 @@ function TrendChart({
           </ResponsiveContainer>
         </div>
       ) : (
-        <p className="py-10 text-center text-[12px] text-gray-400">
+        <p className="py-10 text-center text-[12px] text-gray-500">
           No measurable samples in this window.
         </p>
       )}

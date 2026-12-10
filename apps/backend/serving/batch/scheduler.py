@@ -62,6 +62,7 @@ import asyncio
 import contextlib
 import contextvars
 import dataclasses
+import json
 import os
 import random
 import secrets
@@ -79,8 +80,10 @@ from serving.batch.interactive_load import INTERACTIVE_LOAD, InteractiveLoad
 from serving.batch.validation import validate_file_batch
 from serving.batch.webhooks import deliver_due_events
 from serving.config.batch_routes import (
+    BATCH_PAUSED_RETRY_SECONDS,
     BATCH_ROUTE_UNAVAILABLE,
     batch_route_available,
+    batch_route_paused,
     batch_route_refusal,
 )
 from serving.observability import detached_tasks
@@ -95,6 +98,7 @@ from serving.servers.auth import (
 from serving.servers.concurrency import (
     UserConcurrencyLimiter,
     canonical_model_id,
+    request_cost_estimate,
     scope_concurrency_limits,
 )
 from serving.shared_spend.ledger import AccountErased
@@ -794,8 +798,16 @@ class BatchScheduler:
     async def _top_up(
         self, model_id: str, cfg: BatchConfig, now: float, interactive: dict[str, int] | None
     ) -> None:
-        """Claim as many of *model_id*'s items as its cap leaves room for."""
+        """Claim as many of *model_id*'s items as its cap leaves room for.
+
+        None while the model is paused for want of a lab machine
+        (``batch_route_paused``): each item claimed would only be handed back,
+        a claim and an attempt row apiece. Asked again every round, so claims
+        resume on the round after a machine is switched back on.
+        """
         if self._cooling_down(model_id, now):
+            return
+        if batch_route_paused(self._services, model_id):
             return
         cap = cfg.default_model_concurrency
         if self._limits is not None:
@@ -1273,6 +1285,13 @@ class BatchScheduler:
             return
 
         target = item.get("target") or TARGET_CHAT
+        if target != TARGET_EMBEDDINGS and batch_route_paused(self._services, entry.model_id):
+            # Its only batch routes are lab routes an administrator switched
+            # off: not a failure of the item or the model. It goes back, its
+            # attempt unspent, to wait for a machine to be switched back on;
+            # the model is neither held nor counted as failing.
+            await self._release(entry, delay=BATCH_PAUSED_RETRY_SECONDS)
+            return
         if not batch_route_available(
             self._services, entry.model_id, embeddings=target == TARGET_EMBEDDINGS
         ):
@@ -1309,7 +1328,10 @@ class BatchScheduler:
             check = spend_check_of(user_ctx)
             if check is not None:
                 try:
-                    reservation, refusal = await check.reserve(operation="batch")
+                    reservation, refusal = await check.reserve(
+                        self._estimated_cost(dispatch_body, entry.model_id, target),
+                        operation="batch",
+                    )
                 except (DatabaseBusyError, AccountErased):
                     # The shared admission could not be made (the database did
                     # not answer in time) or the owner was erased meanwhile:
@@ -1435,6 +1457,38 @@ class BatchScheduler:
             key_hash=item.get("key_hash"),
         )
 
+    def _estimated_cost(self, body: Any, model_id: str, target: str) -> float:
+        """What the item may cost, reserved while it runs: its own estimate, not the minimum.
+
+        Estimated as an interactive request to its target's API is
+        (:func:`~serving.servers.concurrency.request_cost_estimate`), from the
+        body the attempt sends, JSON-encoded, and the model it is pinned to:
+        the output it allows is the field that API forwards and no other
+        (:data:`~serving.servers.concurrency.OUTPUT_LIMIT_FIELDS`, by the
+        target's name). The flat minimum for a body that cannot be encoded.
+        Reserved at the flat minimum alone, an owner's items that may each
+        cost dollars would all run together on the cents a limit has left.
+
+        The encoding escapes characters beyond ASCII (six bytes each, twelve
+        for an emoji) on purpose: CJK text and emoji can make a token or more
+        a character, which a token for every four of their UTF-8 bytes (three
+        or four) would fall short of. An estimate that falls short lets
+        concurrent items spend past a limit; one that runs over only makes
+        them take turns near it.
+        """
+        try:
+            raw = json.dumps(body).encode()
+        except Exception:
+            raw = None
+        return request_cost_estimate(
+            raw,
+            body,
+            [model_id],
+            surface=target,
+            router=getattr(self._services, "router", None),
+            embedding_adapters=getattr(self._services, "embedding_adapters", None),
+        )
+
     def _dispatch_body(self, item: dict[str, Any], entry: _InFlight, target: str) -> Any:
         """The body to run: the stored one, its model pinned to the admitted canonical id.
 
@@ -1542,6 +1596,12 @@ class BatchScheduler:
                 cached_tokens=result.cached_tokens,
                 max_batch_result_bytes=cfg.max_results_per_batch_bytes or None,
             )
+            return
+        if result.paused:
+            # Its lab routes were switched off after the check in _attempt: the
+            # item goes back as it would have there, the model neither held nor
+            # counted as failing.
+            await self._release(entry, delay=result.requeue_after or BATCH_PAUSED_RETRY_SECONDS)
             return
         requeue = result.requeue_after
         if requeue is not None:

@@ -8,6 +8,9 @@ line of an input file now nests at most ``MAX_JSON_DEPTH`` levels, refused by
 line or with a 400 past it. The walk no longer recurses, a request the store
 still cannot encode is refused by name, and an admission check that recurses
 out is refused and logged.
+
+A line is also held to the JSON values a request body may hold, counted before
+it is decoded, as the create body is (``test_batches_router``).
 """
 
 from __future__ import annotations
@@ -23,6 +26,7 @@ from fastapi import HTTPException
 
 from serving.batch import admission, console_prepare, targets, validation
 from serving.batch.config import BatchConfig
+from serving.protocols.request_limits import MAX_BODY_VALUES
 from serving.storage import batch_store
 from serving.storage.batch_store import BatchItemUnstorable, BatchStore
 
@@ -293,3 +297,82 @@ async def test_a_line_the_store_cannot_encode_fails_validation_by_line(monkeypat
             "line": 2,
         }
     ]
+
+
+# -- the values a line may hold ----------------------------------------------------
+
+
+def _line_of_values(zeros: int, custom_id: str = "r2") -> bytes:
+    """A chat line whose body holds a list of *zeros* zeros, each after a comma, counting two."""
+    line = json.dumps(
+        {
+            "custom_id": custom_id,
+            "method": "POST",
+            "url": "/v1/chat/completions",
+            "body": {"model": "m", "metadata": "PAD"},
+        }
+    )
+    return line.replace('"PAD"', "[" + "0," * zeros + "0]").encode()
+
+
+class _Decodes:
+    """``json`` for the module under test, recording the length of what it decodes."""
+
+    def __init__(self) -> None:
+        self.decoded: list[int] = []
+
+    def loads(self, text: Any, **kwargs: Any) -> Any:
+        self.decoded.append(len(text))
+        return json.loads(text, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(json, name)
+
+
+_PAST_THE_BOUND = MAX_BODY_VALUES // 2 + 1
+_UNDER_THE_BOUND = MAX_BODY_VALUES // 2 - 1_000
+
+
+def test_a_line_of_too_many_values_is_refused_by_line_before_it_is_decoded(monkeypatch):
+    decodes = _Decodes()
+    monkeypatch.setattr(validation, "json", decodes)
+
+    with pytest.raises(validation._Invalid) as refused:
+        validation._parse_line(3, _line_of_values(_PAST_THE_BOUND), "/v1/chat/completions")
+
+    assert refused.value.entry == {
+        "code": "invalid_json_line",
+        "message": f"Line 3 holds too many JSON values: more than {MAX_BODY_VALUES}, the most"
+        " a request body may hold; its quotes, commas, colons and brackets count, in text too.",
+        "param": None,
+        "line": 3,
+    }
+    assert decodes.decoded == []
+    line = validation._parse_line(3, _line_of_values(_UNDER_THE_BOUND), "/v1/chat/completions")
+    assert len(line["body"]["metadata"]) == _UNDER_THE_BOUND + 1
+
+
+def test_the_console_preflight_refuses_a_line_of_too_many_values_alike(monkeypatch):
+    decodes = _Decodes()
+    monkeypatch.setattr(console_prepare, "json", decodes)
+
+    with pytest.raises(console_prepare._LineProblem) as refused:
+        console_prepare.parse_line(_line_of_values(_PAST_THE_BOUND), 1)
+
+    assert (refused.value.code, refused.value.message) == (
+        "invalid_json_line",
+        f"The line holds too many JSON values: more than {MAX_BODY_VALUES}, the most a request"
+        " body may hold; its quotes, commas, colons and brackets count, in text too",
+    )
+    assert decodes.decoded == []
+    assert console_prepare.parse_line(_line_of_values(_UNDER_THE_BOUND), 1)["custom_id"] == "r2"
+
+
+@pytest.mark.asyncio
+async def test_a_line_of_too_many_values_fails_validation_by_line(monkeypatch):
+    store = _Store()
+    lines = (_chat_line("r1"), _line_of_values(_PAST_THE_BOUND))
+    assert await _validate(monkeypatch, store, *lines) == "failed"
+    [error] = store.failed["data"]
+    assert (error["code"], error["line"]) == ("invalid_json_line", 2)
+    assert error["message"].startswith("Line 2 holds too many JSON values")

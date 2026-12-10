@@ -44,6 +44,11 @@ const LEI: OrganizationMember = {
   monthly_limit_usd: 80,
   monthly_limit_source: 'member',
   own_monthly_limit_usd: 80,
+  protected: false,
+  spent_today_usd: 0,
+  spent_7d_usd: 0,
+  spent_alltime_usd: 0,
+  spend_days: [],
 };
 
 const ORGANIZATION = {

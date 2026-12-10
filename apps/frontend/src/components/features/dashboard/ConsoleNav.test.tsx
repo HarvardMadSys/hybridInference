@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
-import { cleanup, render, screen, within } from '@testing-library/react';
+import { act, cleanup, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 let pathname = '/dashboard';
@@ -212,6 +212,26 @@ describe('ConsoleNav administration and feature access', () => {
     reveal.mockClear();
     rerender(<ConsoleNav />);
     expect(reveal).not.toHaveBeenCalled();
+  });
+
+  it('fades an edge only while the row has entries beyond it', () => {
+    render(<ConsoleNav />);
+    const nav = screen.getByRole('navigation', { name: 'Console' });
+    Object.defineProperty(nav, 'scrollWidth', { configurable: true, value: 700 });
+    Object.defineProperty(nav, 'clientWidth', { configurable: true, value: 390 });
+    Object.defineProperty(nav, 'scrollLeft', { configurable: true, value: 0, writable: true });
+    const edge = (side: 'left' | 'right') =>
+      nav.parentElement?.querySelector(`[data-nav-edge="${side}"]`);
+
+    act(() => void nav.dispatchEvent(new Event('scroll')));
+    expect(edge('right')).toBeInTheDocument();
+    expect(edge('left')).not.toBeInTheDocument();
+
+    // At the end of the row there is nothing more to the right.
+    nav.scrollLeft = 310;
+    act(() => void nav.dispatchEvent(new Event('scroll')));
+    expect(edge('right')).not.toBeInTheDocument();
+    expect(edge('left')).toBeInTheDocument();
   });
 
   it('shows no Batches entry while the capabilities are unknown', () => {

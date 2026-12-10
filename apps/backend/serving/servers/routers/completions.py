@@ -15,7 +15,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from pydantic import ValidationError
 
 from routing.endpoint_health import http_status_of
-from routing.endpoints import endpoint_id_for_adapter
+from routing.endpoints import endpoint_id_for_adapter, is_lab_route
 from routing.prefill_load import conversation_fingerprint
 from routing.protocols import RoutingRequestOptions
 from routing.routers import AllCircuitsOpenError, ProviderPinError, TargetUnavailableError
@@ -30,9 +30,17 @@ from serving.auto_mode import (
     openai_features,
     session_key,
 )
-from serving.config.batch_routes import batch_endpoint_scope, batch_route_refusal
+from serving.config.batch_routes import (
+    BatchRoutesPaused,
+    batch_endpoint_scope,
+    batch_lab_routes,
+    batch_route_paused_message,
+    batch_route_refusal,
+    batch_scope_paused,
+)
 from serving.config.runtime_settings import RuntimeSettings, get_runtime_settings
 from serving.exceptions import UpstreamModelQueued, scrub_error_for_user
+from serving.experiments.edge import capture_for
 from serving.grant_auth import ledger_attribution
 from serving.model_access import ModelAccessDenial, model_access_denial, route_canonical_model_id
 from serving.pricing import require_route_pricing
@@ -40,13 +48,14 @@ from serving.protocols.openai_chat_serializer import resolve_mode, sanitize_resp
 from serving.protocols.request_limits import chat_limit_problem
 from serving.protocols.structured_output import conform_reply, requested_format
 from serving.schemas import (
-    CONTENT_BLOCK_MODALITY,
     ChatCompletionRequest,
     ChatCompletionResponse,
     ErrorResponse,
+    block_modality,
+    required_modalities as _required_modalities,
 )
 from serving.servers.auth import verify_api_key
-from serving.servers.concurrency import enforce_user_concurrency
+from serving.servers.concurrency import enforce_user_concurrency, estimated_as
 from serving.servers.deps import (
     get_completions_logger,
     get_cost_tracker,
@@ -57,6 +66,7 @@ from serving.servers.deps import (
     get_router,
 )
 from serving.servers.model_availability import model_not_found_detail
+from serving.servers.request_body import take_json_body
 from serving.servers.routers.completions_cost import charge_kwargs
 from serving.servers.routers.completions_stream import StreamSession, ToolCallAccumulator
 from serving.servers.routers.routing_info import (
@@ -76,6 +86,7 @@ from serving.servers.surface_http import (
 )
 from serving.servers.usage_billing import spent_now, with_billing
 from serving.spend_ledger import spend_check_of
+from serving.storage.bounded_log import served_chat_body
 from serving.storage.utils import billable_output_tokens, json_safe
 from serving.stream import StreamQueue, pump_stream
 from serving.surfaces.context import ExecutionContext, admission_from, read_only
@@ -174,42 +185,10 @@ def _find_unsupported_modality(
         else:
             continue
         for block in blocks:
-            required = _block_modality(block)
+            required = block_modality(block)
             if required and required not in supported:
                 return required
     return None
-
-
-def _block_modality(block: Any) -> str | None:
-    """The modality a content block declares, or None.
-
-    A ``type`` that is not a string declares none: a client's list or object
-    there raised ``TypeError`` on the lookup, a 500 for the client's mistake.
-    """
-    kind = block.get("type") if isinstance(block, dict) else None
-    return CONTENT_BLOCK_MODALITY.get(kind) if isinstance(kind, str) else None
-
-
-def _required_modalities(messages: list[dict[str, Any]]) -> frozenset[str]:
-    """Return the set of non-text input modalities the messages require.
-
-    Passed to the router so media is dispatched only to routes that declare the
-    modality, never to a text-only fallback of an otherwise-capable model.
-    """
-    required: set[str] = set()
-    for msg in messages:
-        content = msg.get("content")
-        if isinstance(content, dict):
-            blocks: list[Any] = [content]
-        elif isinstance(content, list):
-            blocks = content
-        else:
-            continue
-        for block in blocks:
-            modality = _block_modality(block)
-            if modality and modality != "text":
-                required.add(modality)
-    return frozenset(required)
 
 
 async def _should_force_chat_completions_streaming(
@@ -1013,6 +992,7 @@ async def _render_chat_stream(
         503: {"model": ErrorResponse, "description": "Service Unavailable"},
     },
 )
+@estimated_as("chat")
 async def chat_completions(
     request: Request,
     http_response: Response,
@@ -1028,17 +1008,22 @@ async def chat_completions(
     cost_tracker: CostTracker = Depends(get_cost_tracker),
     _concurrency_slot=Depends(enforce_user_concurrency),
     _streams: list[ChatStream] = Depends(release_unstarted_chat_streams, scope="request"),
+    _experiment: None = Depends(capture_for("chat"), scope="request"),
 ) -> dict[str, Any]:
     """Handle chat completion requests with routing and fallback.
 
     Reads the request and serves it through :func:`execute_chat`, which the
     Responses API, the compatibility routes and the batch worker call too.
+    An experiment takes its copy of the request before this runs, once it is
+    admitted (``serving.experiments.edge``).
     """
     try:
-        body = await request.json()
+        body = await take_json_body(request)
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(400, unreadable_body_detail(e)) from e
-    return await serve_chat_http(
+    serving = serve_chat_http(
         body,
         request,
         http_response,
@@ -1058,6 +1043,12 @@ async def chat_completions(
         ),
         runtime_settings=runtime_settings,
     )
+    # The body is the call's now, and the call lets it go once it has built
+    # what it serves the request from (execute_chat): this frame keeps none of
+    # it while the answer is awaited, which an upstream can take minutes to
+    # start.
+    del body
+    return await serving
 
 
 async def serve_chat_http(
@@ -1078,7 +1069,7 @@ async def serve_chat_http(
     own concurrency dependency: *concurrency_slot* is what it yielded, and
     *streams* what :func:`release_unstarted_chat_streams` yielded.
     """
-    outcome = await execute_chat(
+    executing = execute_chat(
         body,
         ExecutionContext(
             user_ctx=read_only(user_ctx),
@@ -1090,6 +1081,9 @@ async def serve_chat_http(
         services,
         ChatOptions.online(runtime_settings),
     )
+    # As in chat_completions: the call holds the body, and this frame does not.
+    del body
+    outcome = await executing
     if isinstance(outcome, ChatStream):
         streams.append(outcome)
     return await render_chat_http(outcome, request, http_response)
@@ -1177,7 +1171,9 @@ async def execute_chat(
             len(roles),
         )
 
-    request_id = f"req_{uuid.uuid4().hex}"
+    # A shadow keeps the id it was sampled under, so its row and routing
+    # observations are named as its experiment result is.
+    request_id = ctx.shadow.request_id if ctx.shadow is not None else f"req_{uuid.uuid4().hex}"
     start_time = time.time()
     is_authenticated = bool(user_ctx.get("authenticated"))
     provider = "router"
@@ -1479,10 +1475,14 @@ async def execute_chat(
     # A model "supports" a modality if ANY of its routes declares it (the union
     # across routes). The modality-aware router then dispatches media only to
     # the routes that actually accept it, so this 400 fires only when no route
-    # can handle the modality at all.
+    # can handle the modality at all. A lab route serves batch work only, so
+    # what it accepts counts for a batch item alone: an interactive request
+    # that only a lab route could take would pass here and fail as a 503.
     supported_modalities: set[str] = set()
     if route_config and route_config.adapters:
         for _route_adapter, _ in route_config.adapters:
+            if ctx.batch is None and is_lab_route(_route_adapter):
+                continue
             supported_modalities.update(_route_adapter.config.input_modalities or ["text"])
     unsupported_modality = _find_unsupported_modality(messages, sorted(supported_modalities))
     if unsupported_modality:
@@ -1536,9 +1536,29 @@ async def execute_chat(
     # leaves the owner's affinity pin alone, so a batch on the local routes does
     # not re-pin the owner's interactive requests there. A model with no such
     # route is refused before anything runs (the batch worker fails such items
-    # before dispatch; this is the backstop).
-    batch_scope = batch_endpoint_scope(router_exec, model) if ctx.batch is not None else None
+    # before dispatch; this is the backstop). Lab routes serve batch work only,
+    # and only for a model the shared FixedRouter routes: ``lab_routes`` both
+    # lets them into the range and tells that router they may be selected. A
+    # model whose only batch routes are lab routes switched off since the worker
+    # looked is paused, not refused: the worker gives the item back to wait.
+    # An experiment's shadow of a batch item cannot ask which router serves the
+    # model, since its registry answers with the shadow's dispatch, so it takes
+    # the item's lab routes as served: the item already ran under this gate, and
+    # the dispatch drops these routing options, or clears ``batch`` and the
+    # range, before any router reads them (serving.experiments.variants).
+    lab_routes = ctx.batch is not None and (
+        ctx.shadow is not None or batch_lab_routes(router_exec, model_router_registry, model)
+    )
+    batch_scope = (
+        batch_endpoint_scope(router_exec, model, lab_routes=lab_routes)
+        if ctx.batch is not None
+        else None
+    )
     if batch_scope is not None and not batch_scope:
+        if batch_scope_paused(router_exec, model, lab_routes=lab_routes):
+            raise HTTPException(
+                status_code=503, detail=batch_route_paused_message(model)
+            ) from BatchRoutesPaused(model)
         raise HTTPException(status_code=400, detail=batch_route_refusal(model))
 
     # Per-model routing strategy via ModelRouterRegistry. Pinned requests still
@@ -1550,6 +1570,7 @@ async def execute_chat(
             required_modalities=required_modalities,
             endpoint_scope=batch_scope,
             affinity=ctx.batch is None,
+            batch=lab_routes,
         )
         if pin_provider or required_modalities or ctx.batch is not None
         else None
@@ -1561,6 +1582,14 @@ async def execute_chat(
         force_streaming = True
         effective_stream = True
         params["stream"] = True
+
+    # The request is served from here, for minutes if it streams, and the body
+    # is read only for its log row: what the row keeps of it is built now and
+    # the decoded body let go (serving.storage.bounded_log.served_chat_body).
+    # The row is marked as cut, as it would have been.
+    body, unlogged = served_chat_body(body, messages=messages, tools=params.get("tools"))
+    if unlogged:
+        metadata["payload_truncated"] = True
 
     # Thread the external request id into params so the router correlates its
     # routing metadata, prefix-cache stash, and observation under one id instead
@@ -1678,8 +1707,9 @@ async def execute_chat(
                 )
 
         # Increment daily cost counter for billed requests (non-streaming).
-        # Done before the log payload assembly so the row sees the
-        # cost-tracker-populated ``upstream_cost_usd`` on ``routing``.
+        # Done before response return so ``routing.charged`` is populated for
+        # usage billing while ``routing.upstream_cost_usd`` retains any
+        # upstream-reported dollar cost.
         # Unconditional — probes included: the ``x-probe`` header must be able
         # to affect log noise but never cost/quota (mirrors embeddings.py).
         billed_usage = (

@@ -34,6 +34,14 @@ function siteEntry(value: string | null): ConfigEntry {
     updated_at: null,
     updated_by: null,
     document: true,
+    locked: false,
+    choices: [],
+    case_sensitive: false,
+    applies_when: null,
+    origin: 'static',
+    security_relevant: false,
+    group: null,
+    apply_mode: 'live',
   };
 }
 
@@ -78,7 +86,7 @@ describe('SiteConfigurationEditor', () => {
       'aria-checked',
       'false',
     );
-    expect(card.getByRole('combobox', { name: /Ledger currency/ })).toHaveValue('USD');
+    expect(card.getByRole('combobox', { name: /Ledger currency/ })).toHaveTextContent('USD');
   });
 
   it('turns organizations off with a switch, writing a document the backend accepts', () => {

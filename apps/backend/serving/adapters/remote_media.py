@@ -38,14 +38,26 @@ Anything else is refused with :class:`RemoteMediaRefused`, a 400 raised before
 anything is sent upstream: the caller's input, never a fault of the endpoint.
 
 What the fetcher may use of the process is bounded too, since the URLs are the
-caller's choice. Host names are resolved on a small thread pool of its own
+caller's choice. Host names are resolved on a thread pool of its own
 (:class:`_MediaResolver`): a name whose DNS never answers holds a thread for as
 long as the system resolver waits, and on the event loop's default executor it
 held a thread every other lookup in the process -- provider hosts, database
 reconnects -- also needs. At most :data:`MAX_CALLER_FETCHES` fetches run at once
-for one caller and :data:`MAX_GLOBAL_FETCHES` for all of them. What a request
-fetched is kept for its later attempts (:class:`_MediaMemo`): a fallback to
-another self-hosted route, or a hedge, does not fetch it again.
+for one caller and :data:`MAX_GLOBAL_FETCHES` for all of them, and one caller
+has at most :data:`_DNS_LOOKUPS_PER_CALLER` of the :data:`_DNS_THREADS` lookup
+threads: a sixteenth of each, so it takes sixteen callers, not a handful, to
+hold them all. Requests with no caller identity share half of each. What the
+fetches hold of what they read is bounded apart, at
+:data:`MAX_BUFFERED_MEDIA_BYTES` for all of them and
+:data:`MAX_CALLER_BUFFERED_BYTES` for one caller's: a fetch that would take
+either past its bound is refused (:class:`_BufferedMedia`). A fetch gives up on
+a server that sends nothing for :data:`_READ_TIMEOUT_S`, before its response or
+within it, so a server that accepts the connection and never answers frees the
+fetch's slots within seconds; a slow download that keeps arriving runs to
+:data:`FETCH_TIMEOUT_S`. Route hosts are judged on lookup
+threads of their own, never counted against the caller who asked. What a
+request fetched is kept for its later attempts (:class:`_MediaMemo`): a fallback
+to another self-hosted route, or a hedge, does not fetch it again.
 """
 
 from __future__ import annotations
@@ -66,13 +78,14 @@ from urllib.parse import urlsplit
 import aiohttp
 from aiohttp.abc import AbstractResolver, ResolveResult
 
+from serving.experiments.isolation import shadow_run
 from serving.utils import context as req_ctx
 from serving.utils.ip_classification import is_public_unicast
 from serving.utils.logging import get_logger
 from serving.utils.metadata_addresses import is_metadata_address
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable
+    from collections.abc import AsyncIterator, Callable, Iterator
 
 logger = get_logger(__name__)
 
@@ -104,24 +117,60 @@ FETCH_TIMEOUT_S = 30.0
 #: Fetches running at once for one caller, across all of the caller's requests:
 #: as many as one request runs.
 MAX_CALLER_FETCHES = 4
-#: Fetches running at once in the process.
-MAX_GLOBAL_FETCHES = 16
+#: Fetches running at once in the process: sixteen callers' worth, so it takes
+#: sixteen callers holding theirs, not a handful, to keep everyone else's
+#: waiting. Each fetch buffers at most :data:`MAX_MEDIA_BYTES`; what they hold
+#: together is bounded apart (:data:`MAX_BUFFERED_MEDIA_BYTES`).
+MAX_GLOBAL_FETCHES = 16 * MAX_CALLER_FETCHES
+#: What all the process's fetches may hold at once of what they read: what
+#: sixteen fetches could hold when sixteen was the process's limit, a quarter
+#: of what its slots could now. A fetch holds what it read until it has made it
+#: a ``data:`` URL (:class:`_BufferedMedia`).
+MAX_BUFFERED_MEDIA_BYTES = 16 * MAX_MEDIA_BYTES
+#: What one caller's fetches may hold at once of what they read: all that one
+#: request may fetch (:data:`MAX_TOTAL_MEDIA_BYTES`), so one request's media
+#: fit, and a tenth of everyone's, so that it takes ten callers serving large
+#: files at once to hold it all, not the four whose four fetches of
+#: :data:`MAX_MEDIA_BYTES` each would.
+MAX_CALLER_BUFFERED_BYTES = MAX_TOTAL_MEDIA_BYTES
+#: Fetches running at once for all requests with no caller identity together
+#: (anonymous clients that cannot be told apart, internal requests): half the
+#: process's, so they never hold everyone's.
+_ANONYMOUS_FETCHES = MAX_GLOBAL_FETCHES // 2
+#: What all requests with no caller identity may hold together of what their
+#: fetches read: half of everyone's, as with the fetches.
+_ANONYMOUS_BUFFERED_BYTES = MAX_BUFFERED_MEDIA_BYTES // 2
 
+#: How long a fetch waits for its server to accept a connection: for the lookup
+#: and the attempts at every address of the host together, not for each one.
 _CONNECT_TIMEOUT_S = 10.0
+#: How long a fetch waits for its server to send anything: the first byte of
+#: the response, or the next one of its body. A server that accepts the
+#: connection and never answers, or stops in the middle, frees the fetch's
+#: slots this soon; a slow download that keeps arriving runs to
+#: :data:`FETCH_TIMEOUT_S`.
+_READ_TIMEOUT_S = 10.0
 _MAX_REDIRECTS = 3
 _CONCURRENT_FETCHES = 4
 _READ_CHUNK_BYTES = 64 * 1024
 _USER_AGENT = "hybridinference-media/1.0"
 
-#: Threads resolving media host names: the fetcher's own, never the event loop's
-#: default executor.
-_DNS_THREADS = 4
-#: How long a fetch waits for one host name to resolve.
-_DNS_TIMEOUT_S = 10.0
 #: Lookups one caller may have running -- including any whose fetch gave up and
 #: whose thread still waits on a resolver that does not answer -- so one caller
 #: cannot hold every thread.
 _DNS_LOOKUPS_PER_CALLER = 2
+#: Threads resolving media host names: the fetcher's own, never the event loop's
+#: default executor. Sixteen callers' worth, like the fetches; a thread blocked
+#: in the system resolver costs little.
+_DNS_THREADS = 16 * _DNS_LOOKUPS_PER_CALLER
+#: Lookups all requests with no caller identity may have running together.
+_DNS_ANONYMOUS_LOOKUPS = _DNS_THREADS // 2
+#: How long a fetch waits for one host name to resolve.
+_DNS_TIMEOUT_S = 5.0
+#: Threads judging route hosts (:func:`engine_reads_our_network`), whose names an
+#: admin configured: apart from the media fetches', so callers' lookups never
+#: delay a verdict.
+_ROUTE_HOST_DNS_THREADS = 4
 
 #: Bytes of media base64-encoded between two turns of the event loop: a
 #: multiple of 3, so the pieces' encodings join into the whole one's.
@@ -207,8 +256,16 @@ def _caller() -> str | None:
     """Return the identity the current request's media budgets are kept under, or None.
 
     The user, else the API key or client the request came from. None for a
-    request with no caller (an internal one), which only the global budget bounds.
+    request with no caller identity -- an internal one, or anonymous traffic
+    whose clients cannot be told apart -- and all of those share one budget,
+    larger than a caller's (:data:`_ANONYMOUS_FETCHES`,
+    :data:`_DNS_ANONYMOUS_LOOKUPS`). An experiment's shadow runs as its user,
+    but its fetches are kept under the experiment's own budget, so they never
+    take the user's.
     """
+    experiment_id = shadow_run()
+    if experiment_id is not None:
+        return f"experiment:{experiment_id}"
     ctx = req_ctx.get()
     for key in ("user_id", "affinity_key", "auth_key_hash"):
         value = ctx.get(key)
@@ -218,33 +275,36 @@ def _caller() -> str | None:
 
 
 class _MediaResolver(AbstractResolver):
-    """aiohttp's threaded resolver, on a small thread pool of the media fetcher's own.
+    """aiohttp's threaded resolver, on a thread pool of its own.
 
     ``getaddrinfo`` blocks its thread until the system resolver answers or gives
     up, which for a name whose DNS server never replies outlasts the fetch that
     asked. aiohttp's ``ThreadedResolver`` runs it on the event loop's default
     executor, which every other lookup in the process shares, so a few such
-    names stalled them all. Here a lookup runs on :data:`_DNS_THREADS` threads
-    no one else uses, and a fetch waits at most :data:`_DNS_TIMEOUT_S` for it.
+    names stalled them all. Here a lookup runs on *threads* no one else uses,
+    and a fetch waits at most :data:`_DNS_TIMEOUT_S` for it.
 
-    One caller has at most :data:`_DNS_LOOKUPS_PER_CALLER` lookups on those
-    threads, counted until the thread is done with a lookup -- also one whose
-    fetch has given up on it -- so names that never resolve hold no more than
-    that many threads: the caller's next lookups wait instead, and everyone
-    else's still run.
+    With *per_caller*, one caller has at most :data:`_DNS_LOOKUPS_PER_CALLER`
+    lookups on those threads, and all requests with no caller identity together
+    :data:`_DNS_ANONYMOUS_LOOKUPS`, counted until the thread is done with a
+    lookup -- also one whose fetch has given up on it. Names that never resolve
+    hold no more than that many threads: the caller's next lookups wait
+    instead. The media fetches' pool has :data:`_DNS_THREADS`, so everyone
+    else's lookups still run until sixteen callers hold all of theirs.
 
     Results are those of ``ThreadedResolver``, less scoped (link-local) IPv6
     addresses, which the connect-time guard refuses anyway.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, threads: int, name: str, *, per_caller: bool = True) -> None:
         self._executor = concurrent.futures.ThreadPoolExecutor(
-            max_workers=_DNS_THREADS, thread_name_prefix="media-dns"
+            max_workers=threads, thread_name_prefix=name
         )
+        self._per_caller = per_caller
         self._loop: asyncio.AbstractEventLoop | None = None
-        # Per caller: its semaphore, and how many lookups hold or await it, so
-        # the entry goes once none does.
-        self._callers: dict[str, tuple[asyncio.Semaphore, list[int]]] = {}
+        # Per caller (None: those with no identity): its semaphore, and how
+        # many lookups hold or await it, so the entry goes once none does.
+        self._callers: dict[str | None, tuple[asyncio.Semaphore, list[int]]] = {}
 
     async def resolve(
         self, host: str, port: int = 0, family: socket.AddressFamily = socket.AF_INET
@@ -297,15 +357,16 @@ class _MediaResolver(AbstractResolver):
 
     async def _admit(self, caller: str | None) -> Callable[[], None]:
         """Wait for one of *caller*'s lookups; return what gives it back, from any thread."""
+        if not self._per_caller:
+            return lambda: None
         loop = asyncio.get_running_loop()
         if loop is not self._loop:
             self._loop = loop
             self._callers = {}
-        if caller is None:
-            return lambda: None
         entry = self._callers.get(caller)
         if entry is None:
-            entry = self._callers[caller] = (asyncio.Semaphore(_DNS_LOOKUPS_PER_CALLER), [0])
+            limit = _DNS_LOOKUPS_PER_CALLER if caller is not None else _DNS_ANONYMOUS_LOOKUPS
+            entry = self._callers[caller] = (asyncio.Semaphore(limit), [0])
         entry[1][0] += 1
         try:
             await entry[0].acquire()
@@ -321,7 +382,7 @@ class _MediaResolver(AbstractResolver):
         return done
 
     def _leave(
-        self, caller: str, entry: tuple[asyncio.Semaphore, list[int]], release: bool
+        self, caller: str | None, entry: tuple[asyncio.Semaphore, list[int]], release: bool
     ) -> None:
         if release:
             entry[0].release()
@@ -333,24 +394,29 @@ class _MediaResolver(AbstractResolver):
         """Nothing to close: the resolver and its threads serve every fetch."""
 
 
-_RESOLVER = _MediaResolver()
+#: The media fetches' resolver: each caller's lookups counted.
+_RESOLVER = _MediaResolver(_DNS_THREADS, "media-dns")
+#: The route hosts' resolver: their names are an admin's, and their verdicts
+#: everyone's, so no caller's lookups are counted, or can hold its threads.
+_ROUTE_HOST_RESOLVER = _MediaResolver(_ROUTE_HOST_DNS_THREADS, "route-host-dns", per_caller=False)
 
 
 class _FetchSlots:
     """How many media fetches may run at once: per caller, and in the process.
 
     A caller waits for one of its own slots first, so a caller at its limit
-    queues behind itself without holding one of everyone's. Both waits count
-    against the request's :data:`FETCH_TIMEOUT_S`. Rebuilt for a new event loop,
-    as asyncio primitives belong to one.
+    queues behind itself without holding one of everyone's. All requests with
+    no caller identity count as one caller with :data:`_ANONYMOUS_FETCHES`
+    slots. Both waits count against the request's :data:`FETCH_TIMEOUT_S`.
+    Rebuilt for a new event loop, as asyncio primitives belong to one.
     """
 
     def __init__(self) -> None:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._all = asyncio.Semaphore(MAX_GLOBAL_FETCHES)
-        # Per caller: its semaphore and how many fetches hold or await it, so
-        # the entry goes once nobody does.
-        self._callers: dict[str, tuple[asyncio.Semaphore, list[int]]] = {}
+        # Per caller (None: those with no identity): its semaphore and how many
+        # fetches hold or await it, so the entry goes once nobody does.
+        self._callers: dict[str | None, tuple[asyncio.Semaphore, list[int]]] = {}
 
     @contextlib.asynccontextmanager
     async def slot(self, caller: str | None) -> AsyncIterator[None]:
@@ -360,13 +426,10 @@ class _FetchSlots:
             self._loop = loop
             self._all = asyncio.Semaphore(MAX_GLOBAL_FETCHES)
             self._callers = {}
-        if caller is None:
-            async with self._all:
-                yield
-            return
         entry = self._callers.get(caller)
         if entry is None:
-            entry = self._callers[caller] = (asyncio.Semaphore(MAX_CALLER_FETCHES), [0])
+            limit = MAX_CALLER_FETCHES if caller is not None else _ANONYMOUS_FETCHES
+            entry = self._callers[caller] = (asyncio.Semaphore(limit), [0])
         own, users = entry
         users[0] += 1
         try:
@@ -435,6 +498,62 @@ class _MediaMemo:
 
 
 _MEMO = _MediaMemo()
+
+
+class _BufferedMedia:
+    """The bytes the fetches hold: at most :data:`MAX_BUFFERED_MEDIA_BYTES` in all.
+
+    And at most :data:`MAX_CALLER_BUFFERED_BYTES` of one caller's fetches, or
+    :data:`_ANONYMOUS_BUFFERED_BYTES` of all those with no caller identity
+    together. Counted as each chunk arrives and given back when its fetch
+    ends. A fetch whose next chunk would take its caller or the process past
+    its bound is refused then, not queued: a queued fetch would keep what it
+    already read while it waited, and fetches waiting on each other's bytes
+    would all wait out the request's time.
+    """
+
+    def __init__(self) -> None:
+        self.held = 0
+        #: What each caller's fetches hold (None: those with no identity), while any do.
+        self.callers: dict[str | None, int] = {}
+
+    @contextlib.contextmanager
+    def held_by(self, caller: str | None, where: str) -> Iterator[Callable[[int], None]]:
+        """Count what one fetch of *caller* holds; the block's ``take(size)`` adds a chunk."""
+        most = MAX_CALLER_BUFFERED_BYTES if caller is not None else _ANONYMOUS_BUFFERED_BYTES
+        taken = 0
+
+        def take(size: int) -> None:
+            nonlocal taken
+            mine = self.callers.get(caller, 0)
+            if mine + size > most:
+                raise RemoteMediaRefused(
+                    f"{where} could not be fetched: the requests of this caller hold "
+                    f"{_mib(most)} of fetched media, as much as they may at once; send it as "
+                    "a data: URL, or try again."
+                )
+            if self.held + size > MAX_BUFFERED_MEDIA_BYTES:
+                raise RemoteMediaRefused(
+                    f"{where} could not be fetched: the gateway holds as much fetched media "
+                    "as it may right now; send it as a data: URL, or try again."
+                )
+            self.held += size
+            self.callers[caller] = mine + size
+            taken += size
+
+        try:
+            yield take
+        finally:
+            if taken:
+                self.held -= taken
+                left = self.callers[caller] - taken
+                if left:
+                    self.callers[caller] = left
+                else:
+                    del self.callers[caller]
+
+
+_BUFFERED = _BufferedMedia()
 
 
 class _Budget:
@@ -748,9 +867,12 @@ async def inline_remote_anthropic_media(
 #: Provider labels whose endpoint is an inference engine that fetches media
 #: itself, wherever its address is.
 _ENGINE_PROVIDERS = frozenset({"vllm", "sglang"})
-#: How long a route host's verdict is kept.
+#: How long a route host's verdict is kept; one from a lookup that failed or
+#: timed out only briefly, so a passing failure is soon looked up again.
 _ROUTE_HOST_TTL_S = 300.0
+_ROUTE_HOST_FAILURE_TTL_S = 15.0
 _ROUTE_HOST_MAX = 256
+#: Host -> (when its verdict expires, whether it is public).
 _ROUTE_HOSTS: dict[str, tuple[float, bool]] = {}
 
 
@@ -788,25 +910,33 @@ async def engine_reads_our_network(
 
 
 async def _host_is_public(host: str) -> bool:
-    """Whether *host* is a public address, or a name whose every address is public."""
+    """Whether *host* is a public address, or a name whose every address is public.
+
+    A name is looked up on the route hosts' own threads
+    (:data:`_ROUTE_HOST_RESOLVER`), never counted against the caller whose
+    request asked: what a caller's own lookups hold cannot fail the lookup and
+    turn a provider's host internal for everyone. One that fails or times out
+    still counts as internal, but only for :data:`_ROUTE_HOST_FAILURE_TTL_S`.
+    """
     try:
         ipaddress.ip_address(host)
     except ValueError:
         pass
     else:
         return is_public_address(host)
-    now = time.monotonic()
     kept = _ROUTE_HOSTS.get(host)
-    if kept is not None and now - kept[0] < _ROUTE_HOST_TTL_S:
+    if kept is not None and time.monotonic() < kept[0]:
         return kept[1]
     try:
-        resolved = await _RESOLVER.resolve(host, 0, socket.AF_UNSPEC)
-        public = bool(resolved) and all(is_public_address(r["host"]) for r in resolved)
+        resolved = await _ROUTE_HOST_RESOLVER.resolve(host, 0, socket.AF_UNSPEC)
     except OSError:
-        public = False
+        public, ttl = False, _ROUTE_HOST_FAILURE_TTL_S
+    else:
+        public = bool(resolved) and all(is_public_address(r["host"]) for r in resolved)
+        ttl = _ROUTE_HOST_TTL_S
     if len(_ROUTE_HOSTS) >= _ROUTE_HOST_MAX:
         _ROUTE_HOSTS.clear()
-    _ROUTE_HOSTS[host] = (now, public)
+    _ROUTE_HOSTS[host] = (time.monotonic() + ttl, public)
     return public
 
 
@@ -820,7 +950,16 @@ async def _fetch_all(wanted: dict[tuple[str, str], str]) -> dict[tuple[str, str]
         connector=aiohttp.TCPConnector(
             socket_factory=_public_socket, limit=_CONCURRENT_FETCHES, resolver=_RESOLVER
         ),
-        timeout=aiohttp.ClientTimeout(total=None, sock_connect=_CONNECT_TIMEOUT_S),
+        timeout=aiohttp.ClientTimeout(
+            total=None,
+            # sock_connect bounds one attempt, and aiohttp makes another at the
+            # addresses left when one times out: a host with three addresses
+            # that never accept held the fetch's slots for three timeouts.
+            # connect bounds the lookup and all the attempts together.
+            connect=_CONNECT_TIMEOUT_S,
+            sock_connect=_CONNECT_TIMEOUT_S,
+            sock_read=_READ_TIMEOUT_S,
+        ),
         trust_env=False,
         auto_decompress=False,
         headers={"User-Agent": _USER_AGENT, "Accept-Encoding": "identity"},
@@ -858,59 +997,81 @@ async def _fetch(
     """Fetch one media URL and return it as a ``data:`` URL.
 
     Holds one of the request's own fetch slots, one of the caller's and one of
-    the process's (:class:`_FetchSlots`) while it fetches.
+    the process's (:class:`_FetchSlots`) while it fetches, and counts what it
+    read against the caller's and everyone's (:class:`_BufferedMedia`) until it
+    is encoded.
     """
-    async with gate, _FETCH_SLOTS.slot(caller):
-        try:
-            async with session.get(
-                url,
-                headers={"Accept": f"{kind}/*"},
-                allow_redirects=True,
-                max_redirects=_MAX_REDIRECTS,
-            ) as resp:
-                if not 200 <= resp.status < 300:
-                    raise RemoteMediaRefused(f"{where} could not be fetched (HTTP {resp.status}).")
-                encoding = resp.headers.get("Content-Encoding", "identity").strip().lower()
-                if encoding not in ("", "identity"):
-                    raise RemoteMediaRefused(
-                        f"{where} was served with Content-Encoding {encoding}, "
-                        "which is not accepted."
-                    )
-                media_type = (resp.content_type or "").lower()
-                not_media = RemoteMediaRefused(
-                    f"{where} is not {_article(kind)} {kind} (content type {media_type})."
-                )
-                generic = kind == "image" and media_type in _GENERIC_TYPES
-                match = _MEDIA_TYPE_RE.fullmatch(media_type)
-                if not generic and (match is None or match.group(1) != kind):
-                    raise not_media
-                body = await _read_media(resp, where, budget)
-                if generic:
-                    media_type = _sniff_image(body) or ""
-                    if not media_type:
-                        raise not_media
-        except RemoteMediaRefused:
-            raise
-        except aiohttp.TooManyRedirects:
-            raise RemoteMediaRefused(
-                f"{where} redirected more than {_MAX_REDIRECTS} times."
-            ) from None
-        except aiohttp.ClientConnectorError as exc:
-            reason = getattr(exc.os_error, "errno", None)
-            if reason == errno.EACCES:
+    with _BUFFERED.held_by(caller, where) as take:
+        async with gate, _FETCH_SLOTS.slot(caller):
+            media_type, body = await _fetch_body(session, url, kind, where, budget, take)
+        return await _data_url(media_type, body)
+
+
+async def _fetch_body(
+    session: aiohttp.ClientSession,
+    url: str,
+    kind: str,
+    where: str,
+    budget: _Budget,
+    take: Callable[[int], None],
+) -> tuple[str, bytes]:
+    """Fetch one media URL: its media type and its bytes, read within the limits."""
+    try:
+        async with session.get(
+            url,
+            headers={"Accept": f"{kind}/*"},
+            allow_redirects=True,
+            max_redirects=_MAX_REDIRECTS,
+        ) as resp:
+            if not 200 <= resp.status < 300:
+                raise RemoteMediaRefused(f"{where} could not be fetched (HTTP {resp.status}).")
+            encoding = resp.headers.get("Content-Encoding", "identity").strip().lower()
+            if encoding not in ("", "identity"):
                 raise RemoteMediaRefused(
-                    f"{where} could not be fetched: its host is not a public address."
-                ) from None
-            raise RemoteMediaRefused(f"{where} could not be fetched: connection failed.") from None
-        except (aiohttp.ClientError, ValueError) as exc:
-            # InvalidURL is a ValueError; a redirect to a scheme other than
-            # http(s) is a ClientError.
-            logger.info(
-                "remote_media_fetch_failed",
-                extra={"event": "remote_media_fetch_failed", "error_type": type(exc).__name__},
+                    f"{where} was served with Content-Encoding {encoding}, which is not accepted."
+                )
+            media_type = (resp.content_type or "").lower()
+            not_media = RemoteMediaRefused(
+                f"{where} is not {_article(kind)} {kind} (content type {media_type})."
             )
-            raise RemoteMediaRefused(f"{where} could not be fetched.") from None
-    return await _data_url(media_type, body)
+            generic = kind == "image" and media_type in _GENERIC_TYPES
+            match = _MEDIA_TYPE_RE.fullmatch(media_type)
+            if not generic and (match is None or match.group(1) != kind):
+                raise not_media
+            body = await _read_media(resp, where, budget, take)
+            if generic:
+                media_type = _sniff_image(body) or ""
+                if not media_type:
+                    raise not_media
+    except RemoteMediaRefused:
+        raise
+    except aiohttp.TooManyRedirects:
+        raise RemoteMediaRefused(f"{where} redirected more than {_MAX_REDIRECTS} times.") from None
+    except aiohttp.SocketTimeoutError:
+        raise RemoteMediaRefused(
+            f"{where} could not be fetched: its server sent nothing for {_READ_TIMEOUT_S:g} s."
+        ) from None
+    except aiohttp.ConnectionTimeoutError:
+        raise RemoteMediaRefused(
+            f"{where} could not be fetched: its server did not accept a connection "
+            f"within {_CONNECT_TIMEOUT_S:g} s."
+        ) from None
+    except aiohttp.ClientConnectorError as exc:
+        reason = getattr(exc.os_error, "errno", None)
+        if reason == errno.EACCES:
+            raise RemoteMediaRefused(
+                f"{where} could not be fetched: its host is not a public address."
+            ) from None
+        raise RemoteMediaRefused(f"{where} could not be fetched: connection failed.") from None
+    except (aiohttp.ClientError, ValueError) as exc:
+        # InvalidURL is a ValueError; a redirect to a scheme other than
+        # http(s) is a ClientError.
+        logger.info(
+            "remote_media_fetch_failed",
+            extra={"event": "remote_media_fetch_failed", "error_type": type(exc).__name__},
+        )
+        raise RemoteMediaRefused(f"{where} could not be fetched.") from None
+    return media_type, body
 
 
 async def _data_url(media_type: str, body: bytes) -> str:
@@ -931,8 +1092,10 @@ async def _data_url(media_type: str, body: bytes) -> str:
     return "".join(pieces)
 
 
-async def _read_media(resp: aiohttp.ClientResponse, where: str, budget: _Budget) -> bytes:
-    """Read a media body within the per-file and per-request limits."""
+async def _read_media(
+    resp: aiohttp.ClientResponse, where: str, budget: _Budget, take: Callable[[int], None]
+) -> bytes:
+    """Read a media body within the per-file, per-request and process limits."""
     too_large = RemoteMediaRefused(f"{where} is larger than {_mib(MAX_MEDIA_BYTES)}.")
     declared = resp.content_length
     if declared is not None and declared > MAX_MEDIA_BYTES:
@@ -944,6 +1107,7 @@ async def _read_media(resp: aiohttp.ClientResponse, where: str, budget: _Budget)
         if size > MAX_MEDIA_BYTES:
             raise too_large
         budget.spend(len(chunk))
+        take(len(chunk))
         chunks.append(chunk)
     return b"".join(chunks)
 

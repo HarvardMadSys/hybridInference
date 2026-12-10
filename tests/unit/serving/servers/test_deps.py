@@ -309,3 +309,31 @@ class TestRequireRoleDependency:
 
         assert response.status_code == 200
         assert response.json() == {"role": role}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("consented", [None, "2026-11-01T00:00:00+00:00"])
+async def test_a_console_session_carries_its_accounts_research_consent(consented, monkeypatch):
+    """A mirror test limited to consenting accounts reads it (serving/mirroring/filters.py)."""
+    from datetime import datetime
+    from unittest.mock import AsyncMock
+
+    from serving.config.settings import get_settings
+    from serving.utils.jwt import create_access_token
+
+    monkeypatch.setattr(get_settings(), "jwt_secret_key", "test-secret-for-research-consent-long")
+    consent = None if consented is None else datetime.fromisoformat(consented)
+    op_store = AsyncMock()
+    op_store.get_user_by_id.return_value = {
+        "id": "u1",
+        "email": "u1@example.com",
+        "role": "free",
+        "status": "active",
+        "email_verified": True,
+        "research_consent_at": consent,
+    }
+    token, _ = create_access_token(user_id="u1", email="u1@example.com")
+
+    user = await get_current_user("Bearer " + token, op_store)
+
+    assert user["research_consent_at"] == consent

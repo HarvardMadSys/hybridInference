@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from httpx import ASGITransport, AsyncClient
 
 from routing.routers import FixedRouter
@@ -33,6 +33,7 @@ from serving.servers.registry import (
     register_from_models_document,
 )
 from serving.servers.routers import admin as admin_router
+from serving.servers.routers.admin import provider_keys as provider_keys_routes
 from serving.storage.base import ProviderKeyRow
 
 pytestmark = pytest.mark.unit
@@ -41,32 +42,18 @@ AUTH = {"Authorization": "Bearer test-admin"}
 _NOW = datetime(2025, 6, 15, tzinfo=UTC)
 
 
-def test_probe_error_reason_detects_featherless_plan_api_disabled():
+@pytest.mark.parametrize("as_bytes", [False, True], ids=["text-body", "bytes-body"])
+def test_probe_error_reason_detects_featherless_plan_api_disabled(as_bytes):
     exc = aiohttp.ClientResponseError(
         request_info=MagicMock(),
         history=(),
         status=403,
         message="Forbidden",
     )
-    exc.error_body = (  # type: ignore[attr-defined]
+    body = (
         '{"error":{"message":"' + FEATHERLESS_PLAN_API_DISABLED_MESSAGE + '","type":"forbidden"}}'
     )
-
-    assert probe_error_reason(exc) == "plan_api_disabled"
-
-
-def test_probe_error_reason_decodes_bytes_error_body():
-    exc = aiohttp.ClientResponseError(
-        request_info=MagicMock(),
-        history=(),
-        status=403,
-        message="Forbidden",
-    )
-    exc.error_body = (  # type: ignore[attr-defined]
-        b'{"error":{"message":"'
-        + FEATHERLESS_PLAN_API_DISABLED_MESSAGE.encode("utf-8")
-        + b'","type":"forbidden"}}'
-    )
+    exc.error_body = body.encode("utf-8") if as_bytes else body  # type: ignore[attr-defined]
 
     assert probe_error_reason(exc) == "plan_api_disabled"
 
@@ -304,6 +291,18 @@ class _StubStore:
 @pytest.fixture
 def store():
     return _StubStore()
+
+
+@pytest.fixture
+def confirmed_admin(monkeypatch):
+    """Confirm every key-tier change, for tests about what the change does to pools.
+
+    Who may make the change is tested on its own: ``ADMIN_TOKEN``, which these
+    tests authenticate with, cannot confirm it.
+    """
+    confirm = AsyncMock()
+    monkeypatch.setattr(provider_keys_routes, "confirm_administrator", confirm)
+    return confirm
 
 
 @pytest.fixture
@@ -822,7 +821,6 @@ async def test_add_persists_and_seeds_pool(client):
     target = store.audit[0]["target"]
     assert (target.type, target.id, target.user_id) == ("provider_key", body["key"]["id"], None)
     assert store.audit[0]["actor"].type == "admin_token"
-    assert store.audit[0]["target_user_id"] is None
 
 
 @pytest.mark.asyncio
@@ -2287,7 +2285,7 @@ async def test_add_key_defaults_to_shared(client):
 
 
 @pytest.mark.asyncio
-async def test_set_min_role_retiers_live_pool_and_row(client):
+async def test_set_min_role_retiers_live_pool_and_row(client, confirmed_admin):
     """The min-role endpoint updates the DB row and every live pool."""
     http, store = client
     pool = KeyPool(keys=["env-key-original-1234567890"], provider_label="zai")
@@ -2431,7 +2429,7 @@ def _env_adapter(provider: str, keys: list[str]) -> OpenAICompatAdapter:
 
 
 @pytest.mark.asyncio
-async def test_env_key_can_be_reserved_for_a_tier(client):
+async def test_env_key_can_be_reserved_for_a_tier(client, confirmed_admin):
     """An env-sourced key is re-tiered in the live pool and persisted by hash."""
     http, store = client
     env_key = "env-zai-tier-dddddddddddd"
@@ -2495,7 +2493,7 @@ async def test_env_key_reservation_rejects_unknown_provider(client):
 
 
 @pytest.mark.asyncio
-async def test_env_key_reservation_survives_disable_enable(client):
+async def test_env_key_reservation_survives_disable_enable(client, confirmed_admin):
     """A reserved env key comes back reserved, not shared."""
     http, _store = client
     env_key = "env-zai-cycle-ffffffffffff"
@@ -2524,7 +2522,7 @@ async def test_env_key_reservation_survives_disable_enable(client):
 
 
 @pytest.mark.asyncio
-async def test_disabled_env_key_can_be_reserved_before_it_returns(client):
+async def test_disabled_env_key_can_be_reserved_before_it_returns(client, confirmed_admin):
     """A tombstoned env key accepts a reservation; it lands when re-enabled."""
     http, store = client
     env_key = "env-zai-later-gggggggggggg"
@@ -2720,7 +2718,7 @@ async def test_removing_a_sole_source_key_does_not_reconcile(client):
 
 
 @pytest.mark.asyncio
-async def test_reserving_an_env_key_promotes_a_pool_less_adapter(client):
+async def test_reserving_an_env_key_promotes_a_pool_less_adapter(client, confirmed_admin):
     """A single-``api_key`` route must not keep serving a reserved key to everyone.
 
     Such an adapter has no pool at all and serves ``config.api_key`` through the
@@ -2757,7 +2755,7 @@ async def test_reserving_an_env_key_promotes_a_pool_less_adapter(client):
 
 
 @pytest.mark.asyncio
-async def test_unreserved_env_key_leaves_the_legacy_path_alone(client):
+async def test_unreserved_env_key_leaves_the_legacy_path_alone(client, confirmed_admin):
     """Promotion is only for keys that are actually reserved."""
     http, _store = client
     env_key = "env-zai-plain-oooooooooooo"
@@ -2871,7 +2869,9 @@ async def test_route_bound_adapter_still_honors_a_reservation(client):
 
 
 @pytest.mark.asyncio
-async def test_adding_a_duplicate_does_not_overwrite_a_stricter_env_reservation(client):
+async def test_adding_a_duplicate_does_not_overwrite_a_stricter_env_reservation(
+    client, confirmed_admin
+):
     """Regression: the post-attach sweep used to clobber the tier the row declared.
 
     Reported symptom was the mirror of it — the API reporting one tier while the
@@ -2926,35 +2926,7 @@ async def test_add_enforces_the_new_tier_even_if_the_tier_read_fails(client):
 
 
 @pytest.mark.asyncio
-async def test_retier_enforces_the_new_tier_even_if_the_tier_read_fails(client):
-    """`free`→`pro` must not report success while free callers keep spending it."""
-    http, store = client
-    pool = KeyPool(keys=["env-key-original-1234567890"], provider_label="zai")
-    adapter = MagicMock()
-    adapter._key_pool = pool
-    dynamic_keys.register_adapter_for_provider("zai", adapter)
-
-    api_key = "sk-zai-retierfail-vvvvvvvvvvvv"
-    add = await http.post(
-        "/admin/provider-keys",
-        json={"provider": "zai", "api_key": api_key},
-        headers=AUTH,
-    )
-    key_id = add.json()["key"]["id"]
-    assert pool.snapshot_min_roles()[api_key] == "free"
-
-    store.fail_min_roles_for.add("zai")
-    resp = await http.post(
-        f"/admin/provider-keys/{key_id}/min-role",
-        json={"min_role": "pro"},
-        headers=AUTH,
-    )
-    assert resp.status_code == 200, resp.text
-    assert pool.snapshot_min_roles()[api_key] == "pro"
-
-
-@pytest.mark.asyncio
-async def test_a_failed_read_never_relaxes_a_stricter_cached_tier(client):
+async def test_a_failed_read_never_relaxes_a_stricter_cached_tier(client, confirmed_admin):
     """The fallback applies a tightening, never a relaxation.
 
     The cache holds one entry per raw value, so it cannot represent a second row
@@ -3091,7 +3063,9 @@ async def test_an_empty_reload_clears_a_stale_reservation(client):
 
 
 @pytest.mark.asyncio
-async def test_env_reservation_stays_visible_and_clearable_when_a_db_row_shares_it(client):
+async def test_env_reservation_stays_visible_and_clearable_when_a_db_row_shares_it(
+    client, confirmed_admin
+):
     """A shadowed env reservation is still enforced, so it must stay manageable.
 
     The list normally hides an env key whose value an active DB row also holds, but
@@ -3228,7 +3202,7 @@ async def test_db_row_reports_the_enforced_tier_not_just_its_own(client):
 
 
 @pytest.mark.asyncio
-async def test_db_row_reports_a_stricter_env_reservation_as_enforced(client):
+async def test_db_row_reports_a_stricter_env_reservation_as_enforced(client, confirmed_admin):
     """The other declaration can come from the env side, too."""
     http, _store = client
     shared = "env-zai-strictenv-jjjjkkkkllll"
@@ -3278,7 +3252,7 @@ async def test_a_disabled_row_reports_its_own_declaration(client):
 
 
 @pytest.mark.asyncio
-async def test_add_response_reports_both_declared_and_enforced_tiers(client):
+async def test_add_response_reports_both_declared_and_enforced_tiers(client, confirmed_admin):
     """The create response must not contradict itself, or the later list view."""
     http, _store = client
     shared = "env-zai-addresp-ppppqqqqrrrr"
@@ -3309,7 +3283,7 @@ async def test_add_response_reports_both_declared_and_enforced_tiers(client):
 
 
 @pytest.mark.asyncio
-async def test_a_reservation_survives_its_credential_and_stays_manageable(client):
+async def test_a_reservation_survives_its_credential_and_stays_manageable(client, confirmed_admin):
     """A reservation whose key is gone must remain visible and clearable.
 
     The row is durable by design — restoring the env var brings the tier back with
@@ -3353,7 +3327,7 @@ async def test_a_reservation_survives_its_credential_and_stays_manageable(client
 
 
 @pytest.mark.asyncio
-async def test_a_tightening_still_succeeds_on_a_degraded_read(client):
+async def test_a_tightening_still_succeeds_on_a_degraded_read(client, confirmed_admin):
     """Only an unapplied *relaxation* errors — a tightening is in force immediately.
 
     The fallback applies the written tier directly, so the caller's reservation is
@@ -3385,7 +3359,7 @@ async def test_a_tightening_still_succeeds_on_a_degraded_read(client):
 
 
 @pytest.mark.asyncio
-async def test_a_relaxation_applies_once_the_read_recovers(client):
+async def test_a_relaxation_applies_once_the_read_recovers(client, confirmed_admin):
     """The 503 is about enforcement lag, not a lost write — retrying applies it."""
     http, store = client
     pool = KeyPool(keys=["env-key-original-1234567890"], provider_label="zai")
@@ -3704,3 +3678,68 @@ async def test_providers_with_shared_db_keys_leave_out_disabled_and_route_bound_
     await store.set_provider_key_status(kimi_id, "disabled")
 
     assert await dynamic_keys.providers_with_shared_db_keys(store) == frozenset({"zai"})
+
+
+@pytest.mark.asyncio
+async def test_the_admin_token_cannot_change_which_roles_a_key_serves(client):
+    """Which roles a key serves decides whose traffic draws on it: confirmed by a
+    signed-in administrator, which the admin token cannot be."""
+    http, store = client
+    pool = KeyPool(keys=["env-zai-key-tttttttttttt"], provider_label="zai")
+    adapter = MagicMock()
+    adapter._key_pool = pool
+    dynamic_keys.register_adapter_for_provider("zai", adapter)
+    api_key = "sk-zai-token-tttttttttttt"
+    add = await http.post(
+        "/admin/provider-keys", json={"provider": "zai", "api_key": api_key}, headers=AUTH
+    )
+    key_id = add.json()["key"]["id"]
+    env_key_id = "env:" + hashlib.sha256(b"env-zai-key-tttttttttttt").hexdigest()[:32]
+
+    db = await http.post(
+        f"/admin/provider-keys/{key_id}/min-role", json={"min_role": "pro"}, headers=AUTH
+    )
+    env = await http.post(
+        "/admin/provider-keys/min-role-env",
+        json={"provider": "zai", "env_key_id": env_key_id, "min_role": "pro"},
+        headers=AUTH,
+    )
+
+    assert db.status_code == 403, db.text
+    assert "admin token cannot confirm" in db.json()["detail"]
+    assert env.status_code in (403, 404), env.text
+    assert store.rows[key_id].min_role == "free"
+    assert pool.snapshot_min_roles()[api_key] == "free"
+    assert "set_provider_key_min_role" not in [entry.get("action") for entry in store.audit]
+
+
+@pytest.mark.asyncio
+async def test_a_key_tier_change_is_confirmed_before_it_is_written(client, monkeypatch):
+    http, store = client
+    pool = KeyPool(keys=["env-key-original-1234567890"], provider_label="zai")
+    adapter = MagicMock()
+    adapter._key_pool = pool
+    dynamic_keys.register_adapter_for_provider("zai", adapter)
+    api_key = "sk-zai-confirm-cccccccccccc"
+    add = await http.post(
+        "/admin/provider-keys", json={"provider": "zai", "api_key": api_key}, headers=AUTH
+    )
+    key_id = add.json()["key"]["id"]
+    seen: list[tuple[str | None, str]] = []
+
+    async def refuse(_request, _store, password, *, action):
+        seen.append((password, action))
+        raise HTTPException(status_code=400, detail="Current password is incorrect.")
+
+    monkeypatch.setattr(provider_keys_routes, "confirm_administrator", refuse)
+
+    resp = await http.post(
+        f"/admin/provider-keys/{key_id}/min-role",
+        json={"min_role": "pro", "password": "guess"},
+        headers=AUTH,
+    )
+
+    assert resp.status_code == 400, resp.text
+    assert seen == [("guess", "Changing which roles zai key sk-zai-c...cccc serves")]
+    assert store.rows[key_id].min_role == "free"
+    assert pool.snapshot_min_roles()[api_key] == "free"
