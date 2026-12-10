@@ -33,10 +33,10 @@ and answers in its own contract. The batch routes do it with
 ``serving.batch.admission.has_invalid_unicode``: the file uploads store their
 bytes unread, the lines of an input file are checked when a batch is created
 from it, which lists the lines at fault and refuses the whole batch, and an
-inline batch create refuses its whole body with a 400 of its own. The Files
-upload, the gateway's one multipart route, is among them. The alert-history
-ingest answers a 422 that names each event at fault, so that its source drops
-only those events.
+inline batch create refuses its whole body with a 400 of its own. The
+gateway's two multipart routes, the Files upload and the console's source-file
+upload, are among them. The alert-history ingest answers a 422 that names each
+event at fault, so that its source drops only those events.
 """
 
 from __future__ import annotations
