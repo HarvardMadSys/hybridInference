@@ -152,11 +152,17 @@ and thinking.
 Another version of Claude Code may send a beta the gateway has not reviewed
 yet. The message then opens as Anthropic's API refuses a beta it does not
 offer, ``Unexpected value(s) `<beta>` for the `anthropic-beta` header``.
-Claude Code 2.1.341 reads that sentence: it sends the request again without
-the beta, leaves the beta out of later requests and goes on without the
-feature. Claude Code 2.1.42 stops with the error. If Claude Code sends the beta
-by default, report it to whoever runs your gateway, so that it can be
-reviewed. If one of your settings turns it on, turn the setting off.
+Claude Code 2.1.341 reads that sentence in the conversation's requests: it
+sends the request again without the beta, leaves the beta out of later
+requests and goes on without the feature. Its classifier requests for auto
+mode do not recover that way. If they carry the refused beta too, as they do a
+beta set in `ANTHROPIC_BETAS` or one Claude Code sends on every request, auto
+mode cannot check actions until the beta is removed or reviewed: with `-p` the
+action does not run and Claude Code exits with `[auto_mode_unchecked]`, and in
+a terminal the action is denied. Claude Code 2.1.42 stops with the error. If
+Claude Code sends the beta by default, report it to whoever runs your gateway,
+so that it can be reviewed. If one of your settings turns it on, turn the
+setting off.
 
 ## Auto Mode
 
@@ -238,7 +244,8 @@ and some of them in a terminal too. The session's model was
 | Error | Cause | Fix |
 |-------|-------|-----|
 | `Auto mode can't check actions in this session` | Auto mode got no verdicts for its review of tool calls, and with feature-flag fetching turned off Claude Code has no classifier requests to fall back to | Set `CLAUDE_CODE_AUTO_MODE_SERVER` to `0` or `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS` to `1`; see [Auto Mode](#auto-mode) |
-| 400 ``Unexpected value(s) `...` for the `anthropic-beta` header`` | Claude Code sent a beta the gateway refuses or has not reviewed | Claude Code 2.1.341 goes on without it. Otherwise turn off the setting that sends it, or report the beta to whoever runs your gateway |
+| 400 ``Unexpected value(s) `...` for the `anthropic-beta` header`` | Claude Code sent a beta the gateway refuses or has not reviewed | Claude Code 2.1.341 goes on without it in the conversation's requests. Otherwise turn off the setting that sends it, or report the beta to whoever runs your gateway |
+| `Auto mode could not check some actions Claude tried` (`[auto_mode_unchecked]`) | Auto mode's classifier requests were refused, for example over a beta in `ANTHROPIC_BETAS` the gateway has not reviewed | Remove the beta from `ANTHROPIC_BETAS`, or report it to whoever runs your gateway; see [What the Gateway Refuses](#what-the-gateway-refuses) |
 | 400 `... is not available through this gateway` | The request asks for work the gateway cannot bill, on a route of kind `anthropic` | Turn off the option the message names; see [What the Gateway Refuses](#what-the-gateway-refuses) |
 | 400 `` `...` must be an object `` or `` `...` must be an array `` | A part of the request the gateway checks has another JSON type | Send it in the shape Anthropic's API takes |
 | 401 Authentication error | Bad API key | Check `ANTHROPIC_AUTH_TOKEN` in `~/.claude/settings.json` |
