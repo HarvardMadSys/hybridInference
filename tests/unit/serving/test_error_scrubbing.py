@@ -185,6 +185,39 @@ def test_operator_safe_error_redacts_spaced_and_prefixed_keys(body, secret):
     assert "[REDACTED]" in detail
 
 
+#: An opaque credential: no provider key shape, so only the header's own
+#: name or the word Bearer can tell the scrubbers it is one.
+_OPAQUE_TOKEN = "4f9c2a17e0b84d6c9a1b3e5f7d2c8a6b"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        f"upstream refused the request: Authorization: Bearer {_OPAQUE_TOKEN}",
+        f"upstream refused the request: authorization=Bearer {_OPAQUE_TOKEN}",
+        f'{{"error": {{"message": "bad header \\"authorization\\": \\"Bearer {_OPAQUE_TOKEN}\\""}}}}',
+    ],
+)
+def test_an_authorization_header_echoed_with_bearer_loses_its_credential(body):
+    """The header's value is read past ``Bearer``, as the stored rows' writer reads it.
+
+    Redacting only the word left the credential after it, and the pass that
+    keys on ``Bearer`` could not find it once the word was gone: users were
+    shown it, live and from their request log, and so were the alerts.
+    """
+    exc = _make_client_response_error(400, message="Bad Request", error_body=body)
+    shown = [
+        scrub_error_for_user(exc, "req_b", 400),
+        user_safe_upstream_error(body),
+        user_safe_error_for_log(body, 400),
+        operator_safe_error(RuntimeError(body)),
+        operator_safe_error(exc),
+        scrub_provider_identity(body),
+    ]
+    for text in shown:
+        assert _OPAQUE_TOKEN not in (text or "")
+
+
 def test_scrub_provider_identity_redacts_bare_key_token():
     assert "sk-abcdef123456" not in scrub_provider_identity("token sk-abcdef123456 invalid")
 

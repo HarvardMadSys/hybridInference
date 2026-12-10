@@ -506,9 +506,13 @@ _HOSTNAME_OR_LABELS_RE = re.compile(
 _PROVIDER_NAME_RE = re.compile(
     r"(?i)\b(?:" + "|".join(re.escape(t) for t in _PROVIDER_NAME_TOKENS) + r")\b"
 )
+# The value group consumes an optional ``Bearer`` before the value, as the
+# stored rows' writer does (``serving.utils.errors._SECRET_RE``): redacting
+# only the word left the credential after it, where _BEARER_RE could no longer
+# find it.
 _SECRET_RE = re.compile(
     r'(?i)("?(?:api[ _-]?key|access[ _-]?token|refresh[ _-]?token|secret|token|authorization)"?'
-    r'\s*[:=]\s*)("?)[^"\s,}]+("?)'
+    r'\s*[:=]\s*)("?)(?:bearer\s+)?[^"\s,}]+("?)'
 )
 _BEARER_RE = re.compile(r"(?i)bearer\s+[a-z0-9._~+/=-]+")
 # Provider API-key token shapes, redacted by value regardless of the surrounding
