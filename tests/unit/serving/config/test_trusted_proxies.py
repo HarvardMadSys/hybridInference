@@ -88,11 +88,20 @@ def test_an_invalid_network_entry_fails(field, value):
         Settings(**{field: value})
 
 
-def test_trusted_proxies_env_var_with_whitespace(monkeypatch):
-    """Whitespace is handled in env var parsing."""
-    monkeypatch.setenv("TRUSTED_PROXIES", " 172.16.0.0/12 , 10.0.0.0/8 ")
+@pytest.mark.parametrize(
+    ("value", "networks"),
+    [
+        # An empty TRUSTED_PROXIES env var, as operators write it in .env,
+        # produces no trusted networks.
+        pytest.param("", 0, id="empty"),
+        # Whitespace is handled in env var parsing.
+        pytest.param(" 172.16.0.0/12 , 10.0.0.0/8 ", 2, id="whitespace"),
+    ],
+)
+def test_trusted_proxies_env_var(monkeypatch, value, networks):
+    monkeypatch.setenv("TRUSTED_PROXIES", value)
     s = Settings()
-    assert len(s.trusted_proxies_parsed) == 2
+    assert len(s.trusted_proxies_parsed) == networks
 
 
 def test_both_settings_from_env(monkeypatch):
