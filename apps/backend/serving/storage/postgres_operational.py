@@ -26,6 +26,7 @@ from serving.audit import AuditTarget, audit_columns
 from serving.config.settings import (
     ROLE_RANK,
     VALID_ROLES,
+    admin_email_addresses,
     get_settings,
 )
 from serving.exceptions import (
@@ -2602,19 +2603,27 @@ class PostgresOperationalStore(
         admin_id: str,
         note: str | None = None,
     ) -> list[Row]:
-        """Approve the listed users still pending and not administrators, in one guarded UPDATE."""
+        """Approve the listed users still pending and approved as ``free``, in one guarded UPDATE."""
         if not user_ids:
             return []
+        # Approving an account with a role above free gives it that role, and
+        # an address in ADMIN_EMAILS (compared as at the promotion in
+        # ``initialize``) becomes an administrator at its next sign-in: each
+        # asks the administrator to confirm, one account at a time.
+        confirmed_roles = [role for role, rank in ROLE_RANK.items() if rank > ROLE_RANK["free"]]
         async with self._pool.acquire() as conn:
             rows = await conn.fetch(
                 "UPDATE users SET status = 'active', approval_note = $1, "
                 "reviewed_at = NOW(), reviewed_by = $2 "
                 "WHERE id = ANY($3::text[]) AND status = 'pending_approval' "
-                "AND role IS DISTINCT FROM 'admin' "
+                "AND NOT (role = ANY($4::text[])) "
+                "AND NOT COALESCE(lower(trim(email)) = ANY($5::text[]), FALSE) "
                 "RETURNING id, email, phone, login_name, role",
                 note,
                 admin_id,
                 list(user_ids),
+                confirmed_roles,
+                admin_email_addresses(),
             )
         return [dict(r) for r in rows]
 

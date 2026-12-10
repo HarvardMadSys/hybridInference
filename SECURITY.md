@@ -52,22 +52,27 @@ API keys and sign administrator tokens, so protect database access and backups.
   Admin is open to exactly the role it is created with: it drops a visibility
   override an earlier model of its id left, and a catalog model that may still
   own such an override refuses it.
-  It guards every action that takes administrator access away or gives it
-  back too: taking the admin role from another administrator, suspending,
-  deleting, permanently deleting or rejecting one, and reactivating, resuming
-  or approving an account that has the role. A batch approval leaves such an
+  It guards every action that takes administrator access away too: taking
+  the admin role from another administrator, and suspending, deleting,
+  permanently deleting or rejecting one. Giving an account its role back is
+  guarded as giving it the role is: reactivating, resuming or approving an
+  account that comes back with a role above `free`, or as an administrator
+  because its address is in `ADMIN_EMAILS`. A batch approval leaves such an
   account pending, and where administrators need an authenticator
-  (`ADMIN_TWO_FACTOR_REQUIRED`), one without it is not made active again.
-  Permanently deleting an account keeps the audit entries that gave it the
-  admin role or took it away, reduced to that change.
+  (`ADMIN_TWO_FACTOR_REQUIRED`), an administrator without one is not made
+  active again. Permanently deleting an account keeps the audit entries that
+  gave it the admin role or took it away, reduced to that change.
   Depending on the account, the administrator confirms with an authenticator
   code, the password, or a new single sign-on login (see
   [Configuration](docs/developer/configuration.md#confirming-a-security-relevant-change)).
-  `ADMIN_TOKEN` cannot confirm, so it can do none of these. The
-  administrator-activity alerts are muted for at most 24 hours, and what they
-  find while muted is reported when the mute ends. Snoozing all alerts does not
-  hold them, and no report skips what happened since the last one: past a
-  week, a card counts the older actions instead of listing them. On the host,
+  `ADMIN_TOKEN` cannot confirm, so it can do none of these: suspending or
+  demoting a compromised administrator takes another administrator who
+  confirms, or access to the host. It can still suspend, demote or delete any
+  other account at once. The administrator-activity alerts are muted for at
+  most 24 hours, and what they find while muted is reported when the mute
+  ends. Snoozing all alerts does not hold them, and no report skips what
+  happened since the last one: past a week, a card counts the older actions
+  instead of listing them. On the host,
   `python -m serving.config.manage` can still change any setting. Give it a
   secret on standard input (`set KEY --value-file -`): a value passed as an
   argument is visible in the process list and stays in shell history.

@@ -316,9 +316,10 @@ export default function UsersTab() {
   // is thrown, not toasted: UserTable shows it in the confirmation that asked
   // for the write or beside the save that made it, and toasts it otherwise.
   const labelOf = (id: string) => userAccountLabel(users.find((u) => u.id === id)) || id;
-  // A `password` confirms an action on an administrator (UserTable asks for
-  // it; '' when a code or a fresh single sign-on confirms). For any other
-  // account there is none, and the request is the one it always was.
+  // A `password` confirms an action that takes an administrator away, or one
+  // that makes an account with a role above free active again (UserTable asks
+  // for it; '' when a code or a fresh single sign-on confirms). For any other
+  // there is none, and the request is the one it always was.
   const handlers = {
     onApprove: async (id: string, password?: string) => {
       const label = labelOf(id);
@@ -330,14 +331,16 @@ export default function UsersTab() {
       const result = await batchApproveUsers(ids);
       void refreshUsers();
       // Users someone else approved, rejected or deleted meanwhile are left
-      // alone by the server and reported here. So is an administrator: one is
-      // approved on its own, which asks the administrator to confirm.
+      // alone by the server and reported here. So is one that approving would
+      // give a role above free: it is approved on its own, which asks the
+      // administrator to confirm.
       const skipped = result.skipped
-        .filter((s) => s.reason !== 'administrator')
+        .filter((s) => s.reason !== 'needs_confirmation')
         .map((s) => labelOf(s.user_id));
-      const administrators = result.skipped
-        .filter((s) => s.reason === 'administrator')
+      const confirmedAlone = result.skipped
+        .filter((s) => s.reason === 'needs_confirmation')
         .map((s) => labelOf(s.user_id));
+      const oneAtATime = confirmedAlone.length === 1 ? 'on its own' : 'one at a time';
       const approved = result.approved.length;
       if (approved === 0) {
         // Nothing was written: say so in the confirmation, as a failed write does.
@@ -345,12 +348,8 @@ export default function UsersTab() {
           ...(skipped.length > 0
             ? [`${listLabels(skipped)} ${skipped.length === 1 ? 'is' : 'are'} no longer pending`]
             : []),
-          ...(administrators.length > 0
-            ? [
-                `${listLabels(administrators)} ${
-                  administrators.length === 1 ? 'is an administrator' : 'are administrators'
-                }, approved one at a time`,
-              ]
+          ...(confirmedAlone.length > 0
+            ? [`approve ${listLabels(confirmedAlone)} ${oneAtATime}, which asks you to confirm`]
             : []),
         ];
         throw new Error(`None of the selected users was approved: ${why.join('; ')}.`);
@@ -363,9 +362,9 @@ export default function UsersTab() {
       if (skipped.length > 0) {
         toast.error(`Not approved, no longer pending: ${listLabels(skipped)}`);
       }
-      if (administrators.length > 0) {
+      if (confirmedAlone.length > 0) {
         toast.error(
-          `Not approved, an administrator: approve ${listLabels(administrators)} on its own`,
+          `Not approved, needs your confirmation: approve ${listLabels(confirmedAlone)} ${oneAtATime}`,
         );
       }
     },

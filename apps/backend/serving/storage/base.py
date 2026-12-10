@@ -905,8 +905,11 @@ class OperationalStore(ABC):
         Records reviewer and note as :meth:`approve_user` does, but only on
         rows whose status is ``pending_approval`` when the update runs, so a
         user rejected, deleted or already approved meanwhile is left as it is,
-        and never on an account that holds the admin role: approving one asks
-        an administrator to confirm, one account at a time.
+        and never on an account approved with a role above ``free``: one that
+        holds such a role, or whose address is in ``ADMIN_EMAILS``
+        (:func:`serving.config.settings.admin_email_addresses`), which makes it
+        an administrator. Approving one asks an administrator to confirm, one
+        account at a time.
         Returns ``id``, ``email``, ``phone``, ``login_name`` and ``role`` of
         every user approved, in no particular order; an ID that names no such
         user is absent. An empty list writes nothing.

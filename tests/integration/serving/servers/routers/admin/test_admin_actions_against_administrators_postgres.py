@@ -1,14 +1,15 @@
-"""Taking an administrator away, or giving one back, needs an administrator to confirm it.
+"""Taking an administrator away, or giving an account its role back, needs an administrator.
 
 ``tests/unit/serving/servers/routers/admin/test_admin_users.py`` checks each
 route's branches with the store mocked. Here the stores, the sign-in and the
 audit log are real (PostgreSQL), so what is asserted is what an attacker with
 the admin token, or with a stolen console session, would get: the token
 cannot demote, suspend, delete, reject, reactivate, resume or approve an
-administrator; a console session can, once its administrator confirms; a batch
-approval leaves an administrator pending; the audit rows record the role, as
-the administrator-activity alerts read it; and erasing an account keeps who
-made it an administrator.
+administrator, nor reactivate, resume or approve an account with any other
+role above free or an address in ADMIN_EMAILS; a console session can, once its
+administrator confirms; a batch approval leaves such an account pending; the
+audit rows record the role, as the administrator-activity alerts read it; and
+erasing an account keeps who made it an administrator.
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 from serving.admin.admin_activity_monitor import dangerous_description
+from serving.config import settings as settings_module
 from serving.config.settings import get_settings
 from serving.servers.deps import AppServices
 from serving.servers.middleware.exception_handler import install_exception_handlers
@@ -151,27 +153,101 @@ async def test_the_admin_token_cannot_take_an_administrator_away_or_give_one_bac
         assert await _audit(pool, account["id"]) == []
 
 
-async def test_a_batch_approval_leaves_an_administrator_pending(gateway):
+async def test_the_admin_token_cannot_give_an_account_its_role_back(gateway, monkeypatch):
+    """Not an internal or pro account, nor an address in ADMIN_EMAILS; a free one, still."""
+    client, browser, store, pool = gateway
+    deleted = await _account(store, role="internal", status="deleted")
+    suspended = await _account(store, role="pro", status="suspended")
+    pending = await _account(store, role="internal", status="pending_approval")
+    listed = await _account(store, status="suspended")
+    monkeypatch.setattr(settings_module.settings, "admin_emails", listed["email"])
+
+    for method, account, path, body in (
+        ("POST", deleted, "/resume", {}),
+        ("PATCH", suspended, "", {"status": "active", "admin_note": "back"}),
+        ("POST", pending, "/approve", {}),
+        ("PATCH", listed, "", {"status": "active"}),
+    ):
+        for sent in (body, {**body, "password": "anything"}):
+            response = await client.request(
+                method, f"/admin/users/{account['id']}{path}", headers=TOKEN_AUTH, json=sent
+            )
+            assert response.status_code == 403, (path, sent, response.text)
+            assert "admin token cannot confirm" in response.json()["detail"]
+
+    assert await _row(pool, deleted["id"]) == {"role": "internal", "status": "deleted"}
+    assert await _row(pool, suspended["id"]) == {"role": "pro", "status": "suspended"}
+    assert await _row(pool, pending["id"]) == {"role": "internal", "status": "pending_approval"}
+    assert await _row(pool, listed["id"]) == {"role": "free", "status": "suspended"}
+    for account in (deleted, suspended, pending, listed):
+        assert await _audit(pool, account["id"]) == []
+    # The owner of the deleted account it tried to resume is still refused at sign-in.
+    async with browser() as c:
+        refused = await c.post(
+            "/auth/login", json={"email": deleted["email"], "password": deleted["password"]}
+        )
+    assert refused.status_code != 200, refused.text
+
+    # A free account the token still makes active again, at once.
+    free = await _account(store, status="suspended")
+    response = await client.patch(
+        f"/admin/users/{free['id']}", headers=TOKEN_AUTH, json={"status": "active"}
+    )
+    assert response.status_code == 200, response.text
+    assert await _row(pool, free["id"]) == {"role": "free", "status": "active"}
+
+
+async def test_a_signed_in_administrator_confirms_giving_an_account_its_role_back(gateway):
+    client, browser, store, pool = gateway
+    actor = await _account(store, role="admin")
+    console = await _sign_in(browser, actor)
+    deleted = await _account(store, role="internal", status="deleted")
+    target = f"/admin/users/{deleted['id']}/resume"
+
+    asked = await client.post(target, headers=console, json={})
+    assert asked.status_code == 403, asked.text
+    assert asked.json()["error_code"] == "ADMIN_CONFIRMATION_REQUIRED"
+    assert "with the internal role needs your confirmation" in asked.json()["message"]
+    assert await _row(pool, deleted["id"]) == {"role": "internal", "status": "deleted"}
+
+    done = await client.post(target, headers=console, json={"password": actor["password"]})
+    assert done.status_code == 200, done.text
+    assert await _row(pool, deleted["id"]) == {"role": "internal", "status": "active"}
+    # Reported, as the administrator-activity alerts read the row.
+    assert [dangerous_description(*row) for row in await _audit(pool, deleted["id"])] == [
+        "resumed a deleted account with the internal role"
+    ]
+    await _sign_in(browser, deleted)
+
+
+async def test_a_batch_approval_leaves_pending_each_account_it_would_give_a_role(
+    gateway, monkeypatch
+):
     client, _browser, store, pool = gateway
-    administrator = await _account(store, role="admin", status="pending_approval")
+    with_a_role = [
+        await _account(store, role=role, status="pending_approval")
+        for role in ("admin", "internal", "pro")
+    ]
+    listed = await _account(store, status="pending_approval")
+    monkeypatch.setattr(settings_module.settings, "admin_emails", listed["email"].upper())
     member = await _account(store, status="pending_approval")
+    held = [*with_a_role, listed]
 
     response = await client.post(
         "/admin/users/batch-approve",
         headers=TOKEN_AUTH,
-        json={"user_ids": [administrator["id"], member["id"]]},
+        json={"user_ids": [account["id"] for account in (*held, member)]},
     )
 
     assert response.status_code == 200, response.text
     body = response.json()
     assert [user["user_id"] for user in body["approved"]] == [member["id"]]
     assert body["skipped"] == [
-        {"user_id": administrator["id"], "reason": "administrator", "status": "pending_approval"}
+        {"user_id": account["id"], "reason": "needs_confirmation", "status": "pending_approval"}
+        for account in held
     ]
-    assert await _row(pool, administrator["id"]) == {
-        "role": "admin",
-        "status": "pending_approval",
-    }
+    for account, role in zip(held, ("admin", "internal", "pro", "free"), strict=True):
+        assert await _row(pool, account["id"]) == {"role": role, "status": "pending_approval"}
     assert await _row(pool, member["id"]) == {"role": "free", "status": "active"}
 
 

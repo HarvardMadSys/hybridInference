@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { SiteConfigProvider } from '@/components/providers/SiteConfigProvider';
 import { buildTimeSiteConfig } from '@/config/site-config';
+import { APIError } from '@/lib/utils/errors';
 import { UserTable } from './UserTable';
 import type { UserRow } from './types';
 
@@ -1269,6 +1270,154 @@ describe('UserTable actions on an administrator', () => {
     clickInDialog('Reject');
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     expect(onReject).toHaveBeenCalledExactlyOnceWith('user-1', 'not on the team', 'my-password');
+  });
+});
+
+describe('UserTable giving an account its role back', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(listModelVisibility).mockResolvedValue({ models: [] });
+  });
+
+  afterEach(() => {
+    adminSso.current = null;
+    cleanup();
+  });
+
+  function typePassword(value: string) {
+    fireEvent.change(within(dialog()).getByLabelText('Your password'), { target: { value } });
+  }
+
+  /** The gateway's answer to a write it asks the administrator to confirm. */
+  const askedFor = (action: string) =>
+    new APIError(
+      'ADMIN_CONFIRMATION_REQUIRED',
+      `${action} needs your confirmation: your password, or the code or single sign-on your account confirms with.`,
+      403,
+    );
+
+  it.each(['pro', 'internal'] as const)(
+    'asks before approving, reactivating or resuming an account with the %s role',
+    async (role) => {
+      const withRole: UserRow = { ...baseUser, role };
+      const onApprove = vi.fn(async () => undefined);
+      renderTable({ ...withRole, status: 'pending_approval' }, { onApprove });
+
+      fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+      expect(dialog()).toHaveAccessibleName(`Approve user@example.com with the ${role} role?`);
+      expect(dialog()).toHaveTextContent(`The account has the ${role} role`);
+      clickInDialog('Approve');
+      expect(await within(dialog()).findByRole('alert')).toHaveTextContent(
+        'Enter your password to confirm.',
+      );
+      expect(onApprove).not.toHaveBeenCalled();
+      typePassword('my-password');
+      clickInDialog('Approve');
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+      expect(onApprove).toHaveBeenCalledExactlyOnceWith('user-1', 'my-password');
+      cleanup();
+
+      vi.mocked(getUserDetail).mockResolvedValue(detailFixture({ role, status: 'suspended' }));
+      const onUpdate = vi.fn(async () => undefined);
+      renderTable({ ...withRole, status: 'suspended' }, { onUpdate });
+      await expand();
+      fireEvent.click(screen.getByRole('button', { name: 'Reactivate' }));
+      expect(dialog()).toHaveAccessibleName(`Reactivate user@example.com with the ${role} role?`);
+      expect(onUpdate).not.toHaveBeenCalled();
+      typePassword('my-password');
+      clickInDialog('Reactivate');
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+      expect(onUpdate).toHaveBeenCalledExactlyOnceWith('user-1', {
+        status: 'active',
+        password: 'my-password',
+      });
+      cleanup();
+
+      vi.mocked(getUserDetail).mockResolvedValue(detailFixture({ role, status: 'deleted' }));
+      const onResume = vi.fn(async () => undefined);
+      renderTable({ ...withRole, status: 'deleted' }, { onResume });
+      await expand();
+      fireEvent.click(screen.getByRole('button', { name: 'Resume' }));
+      expect(dialog()).toHaveAccessibleName(`Resume user@example.com with the ${role} role?`);
+      expect(onResume).not.toHaveBeenCalled();
+      typePassword('my-password');
+      clickInDialog('Resume');
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+      expect(onResume).toHaveBeenCalledExactlyOnceWith('user-1', 'my-password');
+    },
+  );
+
+  it('asks when the gateway asks to confirm an approval, and approves with the password', async () => {
+    const asked = askedFor('Approving user@example.com as an administrator (ADMIN_EMAILS)');
+    const onApprove = vi
+      .fn<(userId: string, password?: string) => Promise<void>>()
+      .mockRejectedValueOnce(asked)
+      .mockResolvedValueOnce(undefined);
+    renderTable({ ...baseUser, status: 'pending_approval' }, { onApprove });
+
+    // Free in the list: written on the click, until the gateway asks.
+    fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+    expect(await screen.findByRole('dialog')).toHaveAccessibleName('Approve user@example.com?');
+    expect(dialog()).toHaveTextContent(asked.message);
+    expect(toast.error).not.toHaveBeenCalled();
+    expect(onApprove).toHaveBeenCalledExactlyOnceWith('user-1');
+
+    typePassword('my-password');
+    clickInDialog('Approve');
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(onApprove.mock.calls).toEqual([['user-1'], ['user-1', 'my-password']]);
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it('asks when the gateway asks to confirm a reactivation or a resume', async () => {
+    vi.mocked(getUserDetail).mockResolvedValue(detailFixture({ status: 'suspended' }));
+    const onUpdate = vi
+      .fn<(userId: string, patch: UpdateUserData) => Promise<void>>()
+      .mockRejectedValueOnce(askedFor('Reactivating user@example.com with the internal role'))
+      .mockResolvedValueOnce(undefined);
+    renderTable({ ...baseUser, status: 'suspended' }, { onUpdate });
+    await expand();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Reactivate' }));
+    expect(await screen.findByRole('dialog')).toHaveAccessibleName('Reactivate user@example.com?');
+    typePassword('my-password');
+    clickInDialog('Reactivate');
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(onUpdate.mock.calls).toEqual([
+      ['user-1', { status: 'active' }],
+      ['user-1', { status: 'active', password: 'my-password' }],
+    ]);
+    cleanup();
+
+    vi.mocked(getUserDetail).mockResolvedValue(detailFixture({ status: 'deleted' }));
+    const onResume = vi
+      .fn<(userId: string, password?: string) => Promise<void>>()
+      .mockRejectedValueOnce(askedFor('Resuming user@example.com with the pro role'))
+      .mockResolvedValueOnce(undefined);
+    renderTable({ ...baseUser, status: 'deleted' }, { onResume });
+    await expand();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Resume' }));
+    expect(await screen.findByRole('dialog')).toHaveAccessibleName('Resume user@example.com?');
+    typePassword('my-password');
+    clickInDialog('Resume');
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(onResume.mock.calls).toEqual([['user-1'], ['user-1', 'my-password']]);
+    // Asked in a dialog, never toasted. (The open panel's own reads may toast.)
+    expect(toast.error).not.toHaveBeenCalledWith(
+      expect.stringContaining('needs your confirmation'),
+    );
+  });
+
+  it('toasts any other refusal of a direct write, and asks nothing', async () => {
+    const onApprove = vi
+      .fn<(userId: string, password?: string) => Promise<void>>()
+      .mockRejectedValueOnce(new APIError('HTTP_409', 'User is not pending approval', 409));
+    renderTable({ ...baseUser, status: 'pending_approval' }, { onApprove });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith('User is not pending approval'));
+    expect(screen.queryByRole('dialog')).toBeNull();
   });
 });
 

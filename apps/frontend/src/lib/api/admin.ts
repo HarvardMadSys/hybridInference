@@ -268,12 +268,16 @@ export async function rotateServiceAccountKey(
 }
 
 /**
- * `password` confirms approving an administrator, as every action on one is
- * confirmed (`rejectUser`, `deleteUser`, `resumeUser`, `hardDeleteUser`, and
- * suspending, reactivating or demoting through `updateUser`): the signed-in
+ * `password` confirms approving an account that comes back with a role above
+ * free (its own, or the admin role an address in ADMIN_EMAILS is given), as
+ * giving that role is confirmed; so are reactivating one through `updateUser`
+ * and resuming one (`resumeUser`), and every action that takes an
+ * administrator away (`rejectUser`, `deleteUser`, `hardDeleteUser`, and
+ * suspending or demoting through `updateUser`). It is the signed-in
  * administrator's password, or `''` when a code or a fresh single sign-on
  * confirms instead. Sent only when given; the gateway asks for it
- * (`ADMIN_CONFIRMATION_REQUIRED`) when the account is an administrator.
+ * (`ADMIN_CONFIRMATION_REQUIRED`, which `readJson` keeps as the error's code)
+ * when the action needs it.
  */
 export async function approveUser(
   userId: string,
@@ -297,12 +301,13 @@ export async function approveUser(
 export interface BatchApproveUsersResponse {
   approved: { user_id: string; email: string | null; phone?: string | null }[];
   /**
-   * Requested users left unchanged: no such account, no longer pending, or an
-   * administrator, which is approved on its own (`approveUser`, confirmed).
+   * Requested users left unchanged: no such account, no longer pending, or one
+   * that approving would give a role above free (`needs_confirmation`), which
+   * is approved on its own (`approveUser`, confirmed).
    */
   skipped: {
     user_id: string;
-    reason: 'not_found' | 'not_pending' | 'administrator';
+    reason: 'not_found' | 'not_pending' | 'needs_confirmation';
     /** The account's status now; null when there is no such account. */
     status: string | null;
   }[];
@@ -701,9 +706,10 @@ export interface UpdateUserData {
   admin_note?: string | null;
   suspension_message?: string | null;
   /**
-   * The signed-in administrator's password: needed to raise `role`, and to
-   * lower the role of, suspend or reactivate an administrator, where `''`
-   * says a code or a fresh single sign-on confirms instead.
+   * The signed-in administrator's password: needed to raise `role`, to lower
+   * the role of or suspend an administrator, and to reactivate an account that
+   * comes back with a role above free (as in `approveUser`), where `''` says a
+   * code or a fresh single sign-on confirms instead.
    */
   password?: string;
 }
@@ -738,7 +744,7 @@ export async function deleteUser(
   return readJson<ApproveRejectResponse>(resp);
 }
 
-/** `password` confirms resuming an administrator, as in `approveUser`. */
+/** `password` confirms resuming an account with a role above free, as in `approveUser`. */
 export async function resumeUser(
   userId: string,
   reason?: string,

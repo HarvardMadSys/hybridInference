@@ -308,8 +308,9 @@ def dangerous_description(action: str, details: Mapping[str, Any] | None) -> str
     if action in DANGEROUS_ACTIONS:
         return DANGEROUS_ACTIONS[action]
     details = details or {}
-    # The account's role before the action (``role``), recorded on a status
-    # change, a resume and an approval; absent from older rows.
+    # The role the account has once the action is done (``role``): recorded on
+    # a status change (with the role the same request sets, if it sets one), a
+    # resume and an approval; absent from older rows.
     held = details.get("role")
     if action == "update_user":
         values = details.get("values")

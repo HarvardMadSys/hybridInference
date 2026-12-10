@@ -673,9 +673,10 @@ class ApproveUserRequest(BaseModel):
     password: str | None = Field(
         None,
         max_length=1024,
-        description="The signed-in administrator's password, when the account approved is an "
-        "administrator: sent empty, a recent authenticator code or a fresh single sign-on "
-        "confirms instead (403 for the admin token)",
+        description="The signed-in administrator's password, when the account is approved with "
+        "a role above free (an address in ADMIN_EMAILS is approved as an administrator): sent "
+        "empty, a recent authenticator code or a fresh single sign-on confirms instead (403 "
+        "for the admin token)",
     )
 
 
@@ -724,12 +725,14 @@ class BatchApprovedUser(BaseModel):
 class BatchApproveSkippedUser(BaseModel):
     """One requested account a batch approval left unchanged, and why.
 
-    ``administrator``: the account has the admin role, which a batch never
-    approves; approving it on its own asks the administrator to confirm.
+    ``needs_confirmation``: approving the account gives it a role above
+    ``free`` (its own, or ``admin`` for an address in ``ADMIN_EMAILS``), which
+    a batch never does; approving it on its own asks the administrator to
+    confirm.
     """
 
     user_id: str
-    reason: Literal["not_found", "not_pending", "administrator"]
+    reason: Literal["not_found", "not_pending", "needs_confirmation"]
     status: str | None = Field(
         None, description="The account's status now; null when there is no such account"
     )
@@ -915,9 +918,10 @@ class UpdateUserRequest(MoneyInput):
     suspension_message: str | None = Field(None, max_length=2000)
     password: str | None = Field(
         None,
-        description="The signed-in administrator's password: needed to raise the role, and "
-        "to lower the role of, suspend or reactivate an administrator (where it may be sent "
-        "empty, for a recent authenticator code or a fresh single sign-on to confirm)",
+        description="The signed-in administrator's password: needed to raise the role, to "
+        "lower the role of or suspend an administrator, and to reactivate an account with a "
+        "role above free (where it may be sent empty, for a recent authenticator code or a "
+        "fresh single sign-on to confirm)",
     )
 
     quota_daily_cost: Decimal | None = Field(default=None, ge=0, exclude=True)
@@ -1023,9 +1027,10 @@ class ResumeUserRequest(BaseModel):
     password: str | None = Field(
         None,
         max_length=1024,
-        description="The signed-in administrator's password, when the account resumed is an "
-        "administrator: sent empty, a recent authenticator code or a fresh single sign-on "
-        "confirms instead (403 for the admin token)",
+        description="The signed-in administrator's password, when the account resumed has a "
+        "role above free (an address in ADMIN_EMAILS comes back as an administrator): sent "
+        "empty, a recent authenticator code or a fresh single sign-on confirms instead (403 "
+        "for the admin token)",
     )
 
 

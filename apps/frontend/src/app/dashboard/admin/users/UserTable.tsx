@@ -17,6 +17,7 @@ import {
 } from '@/components/features/admin/confirm/ReauthPassword';
 import { useSpendAdminSso } from '@/components/features/admin/confirm/adminSsoReauth';
 import { useConfirmAction } from '@/components/features/admin/confirm/useConfirmAction';
+import { hasRole } from '@/components/providers/AuthProvider';
 import { useMoney } from '@/lib/hooks/useMoney';
 import type {
   AdminModelVisibilityItem,
@@ -30,7 +31,7 @@ import type {
 } from '@/lib/api/admin';
 import { getUserDetail, listModelVisibility, unlinkUserSsoIdentity } from '@/lib/api/admin';
 import { useAccountToast } from '@/lib/hooks/useAccountToast';
-import { getErrorMessage } from '@/lib/utils/errors';
+import { APIError, getErrorMessage } from '@/lib/utils/errors';
 import { userAccountLabel, userAccountLabelKind } from '@/lib/utils/userLabel';
 import type { CostHistoryPoint, Density, FilterState, UserRow as UserRowType } from './types';
 import { UserRow } from './UserRow';
@@ -67,12 +68,13 @@ interface UserTableProps {
   onOpenedFromLink?: () => void;
   // Write handlers. Each throws on failure: a confirmation the table opens
   // stays open with the error, and a direct write shows it where it was made.
-  // `password` confirms an action on an administrator: the signed-in
-  // administrator's password, or '' when a code or a fresh single sign-on
-  // confirms. It is passed only for an administrator (in `onUpdate`, in the
-  // patch), and never for any other account.
+  // `password` confirms the write: the signed-in administrator's password, or
+  // '' when a code or a fresh single sign-on confirms. It is passed (in
+  // `onUpdate`, in the patch) for an action that takes an administrator away,
+  // for one that makes an account with a role above free active again, and
+  // once the gateway asks for it; never otherwise.
   onApprove: (userId: string, password?: string) => Promise<void>;
-  /** Approves the selected pending users in one request; never an administrator. */
+  /** Approves the selected pending users in one request; never one that gets a role. */
   onApproveMany: (userIds: string[]) => Promise<void>;
   onReject: (userId: string, reason: string, password?: string) => Promise<void>;
   onUpdate: (userId: string, patch: UpdateUserData) => Promise<void>;
@@ -357,8 +359,18 @@ export function UserTable(props: UserTableProps) {
 
   const labelOf = (user: AdminUser | UserRowType) => userAccountLabel(user) || user.id;
 
-  /** Whether an action on `user` is confirmed: it holds the admin role. */
+  /** Whether an action that takes `user` away is confirmed: it holds the admin role. */
   const isAdministrator = (user: AdminUser | UserRowType) => user.role === 'admin';
+
+  /**
+   * Whether making `user` active again is confirmed: it comes back with a role
+   * above free, which is giving it that role.
+   */
+  const comesBackWithRole = (user: AdminUser | UserRowType) => hasRole(user.role, 'pro');
+
+  /** Whether the gateway asks the signed-in administrator to confirm the write. */
+  const asksForConfirmation = (err: unknown) =>
+    err instanceof APIError && err.code === 'ADMIN_CONFIRMATION_REQUIRED';
 
   /** What a dialog about an administrator adds: why it asks, and the password. */
   const administratorConfirmation = (why: string) => (
@@ -453,31 +465,38 @@ export function UserTable(props: UserTableProps) {
     toast.success('Single sign-on identity unlinked.');
   };
 
-  // Approve, Reactivate and Resume act on the click. A failure is toasted, as
-  // the handler toasts a success.
-  const apply = async (run: () => Promise<void>) => {
-    const failure = await confirmation.perform({ run });
-    if (failure) toast.error(failure);
-  };
+  type RestoreVerb = 'Approve' | 'Reactivate' | 'Resume';
 
-  // But an administrator's access comes back with its account, so for one
-  // they ask first, and the administrator confirms.
+  // An account's role comes back with it, so making one with a role above
+  // free active again asks first, and the administrator confirms, as giving
+  // it that role does. `asked` is the gateway's sentence when it asked for a
+  // role the list did not show: the admin role an address in ADMIN_EMAILS is
+  // given, or a role changed since the list was read.
   const requestRestore = (
     user: AdminUser | UserRowType,
-    verb: 'Approve' | 'Reactivate' | 'Resume',
+    verb: RestoreVerb,
     busyLabel: string,
-    write: (given: string) => Promise<void>,
+    write: (given?: string) => Promise<void>,
+    asked?: string,
   ) => {
     const label = labelOf(user);
+    const administrator = isAdministrator(user);
+    let title = `${verb} ${label}?`;
+    let why = asked ?? '';
+    if (asked === undefined && administrator) {
+      title = `${verb} the administrator ${label}?`;
+      why = 'The account has the admin role: it can change every setting and every account again.';
+    } else if (asked === undefined) {
+      title = `${verb} ${label} with the ${user.role} role?`;
+      why = `The account has the ${user.role} role: it reaches that role's models and the provider keys reserved for it again.`;
+    }
     password.current = '';
     confirmation.request({
-      title: `${verb} the administrator ${label}?`,
-      body: administratorConfirmation(
-        'The account has the admin role: it can change every setting and every account again.',
-      ),
+      title,
+      body: administratorConfirmation(why),
       confirmLabel: verb,
       busyLabel,
-      tone: 'danger',
+      tone: administrator || asked !== undefined ? 'danger' : 'default',
       run: async () => {
         ensureListed(user.id, label);
         await confirmed(write);
@@ -485,13 +504,44 @@ export function UserTable(props: UserTableProps) {
     });
   };
 
-  const approve = (user: UserRowType) => {
-    if (isAdministrator(user)) {
-      requestRestore(user, 'Approve', 'Approving…', (given) => props.onApprove(user.id, given));
+  /**
+   * Approve, reactivate or resume `user`. One that comes back free is written
+   * on the click, a failure toasted as the handler toasts a success; one with
+   * a role is asked first (`requestRestore`). When the gateway asks to confirm
+   * a write sent without asking, the same confirmation opens and sends it
+   * again with the answer.
+   */
+  const restore = async (
+    user: AdminUser | UserRowType,
+    verb: RestoreVerb,
+    busyLabel: string,
+    write: (given?: string) => Promise<void>,
+  ) => {
+    if (comesBackWithRole(user)) {
+      requestRestore(user, verb, busyLabel, write);
       return;
     }
-    void apply(() => props.onApprove(user.id));
+    const asked: { message?: string } = {};
+    const failure = await confirmation.perform({
+      run: async () => {
+        try {
+          await write();
+        } catch (err) {
+          if (!asksForConfirmation(err)) throw err;
+          asked.message = getErrorMessage(err);
+        }
+      },
+    });
+    if (failure) toast.error(failure);
+    else if (asked.message !== undefined) {
+      requestRestore(user, verb, busyLabel, write, asked.message);
+    }
   };
+
+  const approve = (user: UserRowType) =>
+    void restore(user, 'Approve', 'Approving…', (given) =>
+      given === undefined ? props.onApprove(user.id) : props.onApprove(user.id, given),
+    );
 
   // A batch approval names everyone it will approve before it does.
   const requestApproveSelected = () => {
@@ -619,33 +669,20 @@ export function UserTable(props: UserTableProps) {
     });
   };
 
-  const reactivate = (user: AdminUser) => {
-    if (isAdministrator(user)) {
-      requestRestore(user, 'Reactivate', 'Reactivating…', async (given) => {
-        await props.onUpdate(user.id, { status: 'active', password: given });
-        collapse();
-      });
-      return;
-    }
-    void apply(async () => {
-      await props.onUpdate(user.id, { status: 'active' });
+  const reactivate = (user: AdminUser) =>
+    void restore(user, 'Reactivate', 'Reactivating…', async (given) => {
+      await props.onUpdate(
+        user.id,
+        given === undefined ? { status: 'active' } : { status: 'active', password: given },
+      );
       collapse();
     });
-  };
 
-  const resume = (user: AdminUser) => {
-    if (isAdministrator(user)) {
-      requestRestore(user, 'Resume', 'Resuming…', async (given) => {
-        await props.onResume(user.id, given);
-        collapse();
-      });
-      return;
-    }
-    void apply(async () => {
-      await props.onResume(user.id);
+  const resume = (user: AdminUser) =>
+    void restore(user, 'Resume', 'Resuming…', async (given) => {
+      await (given === undefined ? props.onResume(user.id) : props.onResume(user.id, given));
       collapse();
     });
-  };
 
   const requestDelete = (user: AdminUser) => {
     const label = labelOf(user);

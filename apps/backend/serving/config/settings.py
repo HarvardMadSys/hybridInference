@@ -891,6 +891,11 @@ def _parse_admin_emails(raw: str) -> list[str]:
     return [e.lower() for e in _split_email_list(raw)]
 
 
+def admin_email_addresses() -> list[str]:
+    """The addresses in ``ADMIN_EMAILS``, trimmed and lowercased, as :func:`is_admin_email` reads them."""
+    return _parse_admin_emails(_shared_settings().admin_emails)
+
+
 def is_admin_email(email: str | None) -> bool:
     """Check if the given email is in the admin list.
 
@@ -899,7 +904,7 @@ def is_admin_email(email: str | None) -> bool:
     """
     if not email or not email.strip():
         return False
-    return email.strip().lower() in _parse_admin_emails(_shared_settings().admin_emails)
+    return email.strip().lower() in admin_email_addresses()
 
 
 def get_signup_notify_emails() -> list[str]:

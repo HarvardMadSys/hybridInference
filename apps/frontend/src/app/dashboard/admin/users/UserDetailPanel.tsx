@@ -748,7 +748,8 @@ interface UserDetailPanelProps {
   /** Unlink one single sign-on identity, then show what is left. Throws on failure. */
   onUnlinkSsoIdentity: (identityId: string, password?: string) => Promise<void>;
   // Lifecycle actions: Suspend and the deletes ask first; Reactivate and Resume act at
-  // once, but for an administrator, which every one of them asks to confirm.
+  // once, but for an account with a role above free, which they ask to confirm (and
+  // when the gateway asks). Every one of them asks an administrator to confirm.
   onSuspend: (user: AdminUser) => void;
   onReactivate: (user: AdminUser) => void;
   onResume: (user: AdminUser) => void;

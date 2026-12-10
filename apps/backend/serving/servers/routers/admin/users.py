@@ -20,7 +20,7 @@ from serving.audit import AuditActor, AuditTarget
 from serving.auth import sso_accounts
 from serving.auth.two_factor import admin_two_factor_required, has_authenticator
 from serving.config.provider_labels import provider_display_names
-from serving.config.settings import ROLE_RANK, get_settings
+from serving.config.settings import ROLE_RANK, get_settings, is_admin_email
 from serving.exceptions import (
     AccountKeysSuspendedError,
     AmbiguousAPIKeyError,
@@ -140,16 +140,67 @@ async def _confirm_against_administrator(
     """Ask the signed-in administrator to confirm *action*, when *user_row* is an administrator.
 
     Taking the admin role from another account, suspending, deleting,
-    permanently deleting or rejecting it, and reactivating, resuming or
-    approving one that holds the role, decide who administers the deployment,
-    as raising a role does: neither ``ADMIN_TOKEN`` (403) nor a session alone
-    may do it. Asked as :func:`ask_then_confirm_administrator` asks, so a
-    console request sent without ``password`` gets 403
+    permanently deleting or rejecting it, decide who administers the
+    deployment, as raising a role does: neither ``ADMIN_TOKEN`` (403) nor a
+    session alone may do it. Asked as :func:`ask_then_confirm_administrator`
+    asks, so a console request sent without ``password`` gets 403
     ``ADMIN_CONFIRMATION_REQUIRED`` and spends no sign-in attempt. Called last,
     once every other check has passed. Nothing is asked about an account that
-    is not an administrator.
+    is not an administrator. Giving an account back is
+    :func:`_confirm_restoring`'s.
     """
     if _is_administrator(user_row):
+        await ask_then_confirm_administrator(request, op_store, password, action=action)
+
+
+def _role_given_back(user_row: dict, role: str | None = None) -> str:
+    """The role an account has once it is active again: *role*, else its own.
+
+    But ``admin`` for an address in ``ADMIN_EMAILS`` at ``free``: the gateway
+    makes such an account an administrator at its next sign-in, at the next
+    token it is issued and at its own next start.
+    """
+    given = role or user_row.get("role") or "free"
+    if given == "free" and is_admin_email(user_row.get("email")):
+        return "admin"
+    return given
+
+
+def _restoring(verb: str, user_row: dict, role: str | None = None) -> str | None:
+    """What making *user_row* active again gives it, as the start of a sentence.
+
+    None when it comes back with no role above ``free``. Approving, reactivating
+    or resuming an account gives it its role again (:func:`_role_given_back`;
+    *role* when the request sets one), which is giving it that role: as raising
+    an account's role, any role above ``free`` needs the signed-in
+    administrator's confirmation. Otherwise the admin token, which cannot give
+    a role, could bring back an account it controls (a pending, suspended or
+    deleted one) with the role it held: the admin role, or the models,
+    provider keys and limits of ``internal`` or ``pro``.
+    """
+    given = _role_given_back(user_row, role)
+    if ROLE_RANK.get(given, 0) <= ROLE_RANK["free"]:
+        return None
+    label = _user_label(user_row)
+    if given != "admin":
+        return f"{verb} {label} with the {given} role"
+    if (role or user_row.get("role")) == "admin":
+        return f"{verb} the administrator {label}"
+    return f"{verb} {label} as an administrator (ADMIN_EMAILS)"
+
+
+async def _confirm_restoring(
+    request: Request, op_store: Any, user_row: dict, password: str | None, *, verb: str
+) -> None:
+    """Ask the signed-in administrator to confirm making *user_row* active, when it gives a role.
+
+    See :func:`_restoring`. Asked as :func:`_confirm_against_administrator`
+    asks: 403 for the admin token, 403 ``ADMIN_CONFIRMATION_REQUIRED`` for a
+    console request without ``password``. Called last, once every other check
+    has passed. Nothing is asked about an account that comes back ``free``.
+    """
+    action = _restoring(verb, user_row)
+    if action is not None:
         await ask_then_confirm_administrator(request, op_store, password, action=action)
 
 
@@ -945,9 +996,10 @@ async def approve_user(
     """Approve a pending user registration.
 
     Changes user status from pending_approval to active and notifies the user.
-    An account that holds the admin role (``ADMIN_EMAILS`` gives it before
-    approval) needs the signed-in administrator's confirmation, as every
-    action that decides who administers does (:func:`_confirm_against_administrator`).
+    An account approved with a role above ``free`` (a single sign-on provider's
+    default role, or ``admin``, which ``ADMIN_EMAILS`` gives before approval)
+    needs the signed-in administrator's confirmation, as giving it that role
+    does (:func:`_confirm_restoring`).
 
     Requires: Admin authentication (JWT or ADMIN_TOKEN)
     """
@@ -968,12 +1020,8 @@ async def approve_user(
     note = payload.note if payload else None
 
     await _refuse_restoring_without_authenticator(op_store, user_row)
-    await _confirm_against_administrator(
-        request,
-        op_store,
-        user_row,
-        payload.password if payload else None,
-        action=f"Approving the administrator {_user_label(user_row)}",
+    await _confirm_restoring(
+        request, op_store, user_row, payload.password if payload else None, verb="Approving"
     )
 
     await op_store.approve_user(user_id, admin_id=admin_id, note=note)
@@ -1019,10 +1067,11 @@ async def batch_approve_users(
     audit entry and approval email, as a single approval does. A listed user
     that does not exist or is no longer pending is left unchanged and
     reported under ``skipped``, so a selection made before another admin
-    acted never overrides that decision. So is one that holds the admin role
-    (``administrator``): it is approved on its own, which asks the signed-in
-    administrator to confirm. Up to ``BATCH_APPROVE_MAX_USERS`` IDs per
-    request; a repeated ID counts once.
+    acted never overrides that decision. So is one that approving would give a
+    role above ``free``, an address in ``ADMIN_EMAILS`` included
+    (``needs_confirmation``): it is approved on its own, which asks the
+    signed-in administrator to confirm (:func:`_confirm_restoring`). Up to
+    ``BATCH_APPROVE_MAX_USERS`` IDs per request; a repeated ID counts once.
 
     Requires: Admin authentication (JWT or ADMIN_TOKEN)
     """
@@ -1048,8 +1097,9 @@ async def batch_approve_users(
         current = await op_store.get_user_by_id(user_id)
         if not current:
             reason = "not_found"
-        elif current["status"] == "pending_approval" and _is_administrator(current):
-            reason = "administrator"
+        elif current["status"] == "pending_approval" and _restoring("Approving", current):
+            # The store's update leaves it pending, as this reads it.
+            reason = "needs_confirmation"
         else:
             reason = "not_pending"
         skipped.append(
@@ -1084,13 +1134,15 @@ async def batch_approve_users(
 
     count = len(approved)
     message = f"Approved {count} user{'' if count == 1 else 's'}."
-    administrators = sum(1 for user in skipped if user.reason == "administrator")
-    if len(skipped) > administrators:
-        message += f" {len(skipped) - administrators} not approved: no longer pending or not found."
-    if administrators:
+    confirmed_alone = sum(1 for user in skipped if user.reason == "needs_confirmation")
+    if len(skipped) > confirmed_alone:
         message += (
-            f" {administrators} not approved: an administrator is approved on its own, "
-            "which asks you to confirm."
+            f" {len(skipped) - confirmed_alone} not approved: no longer pending or not found."
+        )
+    if confirmed_alone:
+        message += (
+            f" {confirmed_alone} not approved: an account approved with a role above free is "
+            "approved on its own, which asks you to confirm."
         )
     return BatchApproveUsersResponse(approved=approved, skipped=skipped, message=message)
 
@@ -1437,9 +1489,11 @@ async def update_user(
     (400 when it is missing or wrong, 403 for the admin token): a role grants
     what no session should hand out on its own, and an administrator role is
     administrator access that outlives the session that granted it. So does
-    lowering the role of an administrator, suspending one or reactivating one
+    lowering the role of an administrator or suspending one
     (:func:`_confirm_against_administrator`): who administers the deployment
-    is not the admin token's to change, nor a session's alone.
+    is not the admin token's to change, nor a session's alone. And so does
+    reactivating an account that comes back with a role above ``free``
+    (:func:`_confirm_restoring`), which gives it that role.
 
     Requires: Admin authentication (JWT or ADMIN_TOKEN)
     """
@@ -1528,21 +1582,22 @@ async def update_user(
             "console page /dashboard/settings#two-factor.",
         )
     label = _user_label(user_row)
-    # What this request does to an administrator, if it is one: only an
-    # administrator asked to confirm may take that access away or give it back.
-    # The admin role is the highest, so a request that raises a role never
-    # targets one, and each request is confirmed once.
-    against_administrator: str | None = None
-    if current_role == "admin":
-        if new_role is not None and new_role != "admin":
-            against_administrator = f"Taking the admin role from {label}"
-        elif new_status == "suspended":
-            against_administrator = f"Suspending the administrator {label}"
-        elif new_status == "active":
-            against_administrator = f"Reactivating the administrator {label}"
-            # The role is given back with the account, so it needs what a
-            # grant needs.
-            await _refuse_restoring_without_authenticator(op_store, user_row)
+    # What else only an administrator asked to confirm may do: take an
+    # administrator's access away, or make an account active again with a role
+    # above free, which gives it that role. The admin role is the highest, so a
+    # request that raises a role never targets an administrator, and each
+    # request is confirmed once.
+    confirming: str | None = None
+    if current_role == "admin" and new_role is not None and new_role != "admin":
+        confirming = f"Taking the admin role from {label}"
+    elif current_role == "admin" and new_status == "suspended":
+        confirming = f"Suspending the administrator {label}"
+    elif new_status == "active":
+        # The role it comes back with: the one this request sets, else its own.
+        confirming = _restoring("Reactivating", user_row, new_role)
+        # An administrator's role comes back with the account, so it needs
+        # what a grant needs.
+        await _refuse_restoring_without_authenticator(op_store, user_row)
     if new_role is not None and ROLE_RANK.get(new_role, 0) > ROLE_RANK.get(current_role, 0):
         await confirm_administrator(
             request,
@@ -1550,10 +1605,8 @@ async def update_user(
             payload.password,
             action=f"Giving {label} the {new_role} role",
         )
-    elif against_administrator is not None:
-        await ask_then_confirm_administrator(
-            request, op_store, payload.password, action=against_administrator
-        )
+    elif confirming is not None:
+        await ask_then_confirm_administrator(request, op_store, payload.password, action=confirming)
 
     # Collect all users-table fields for a single round-trip
     user_table_updates: dict[str, object] = {}
@@ -1649,9 +1702,10 @@ async def update_user(
         # that sent the role it already had (the admin-activity alerts do).
         audit_details["previous_role"] = current_role
     if new_status is not None:
-        # The role of the account suspended or reactivated, as the alerts
-        # report an administrator's suspension and a privileged account's return.
-        audit_details["role"] = current_role
+        # The role of the account suspended or reactivated, as this request
+        # leaves it: the alerts report an administrator's suspension and a
+        # privileged account's return.
+        audit_details["role"] = new_role if new_role is not None else current_role
     await log_admin_action(
         op_store,
         action="update_user",
@@ -1940,9 +1994,10 @@ async def resume_user(
     new identifying rows from being created — reactivating it would produce
     an active account whose logs silently disappear.
 
-    Resuming an administrator gives its access back, so it needs the signed-in
-    administrator's confirmation (:func:`_confirm_against_administrator`), and
-    an authenticator on the account where administrators need one.
+    Resuming an account with a role above ``free`` gives it that role back, so
+    it needs the signed-in administrator's confirmation
+    (:func:`_confirm_restoring`), and an administrator an authenticator on the
+    account where administrators need one.
 
     Requires: Admin authentication (JWT or ADMIN_TOKEN)
     """
@@ -1968,13 +2023,7 @@ async def resume_user(
         )
 
     await _refuse_restoring_without_authenticator(op_store, user_row)
-    await _confirm_against_administrator(
-        request,
-        op_store,
-        user_row,
-        payload.password,
-        action=f"Resuming the administrator {_user_label(user_row)}",
-    )
+    await _confirm_restoring(request, op_store, user_row, payload.password, verb="Resuming")
 
     try:
         await op_store.resume_user(

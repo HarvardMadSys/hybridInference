@@ -216,6 +216,16 @@ def test_granting_a_privileged_role_is_dangerous(details, description) -> None:
         ({"values": {"status": "suspended"}, "role": "internal"}, None),
         ({"values": {"status": "active"}, "role": "pro"}, None),
         ({"values": {"status": "active"}}, None),
+        # Reactivated with the lower role the same request sets: ``role`` is
+        # the one it comes back with.
+        (
+            {
+                "values": {"status": "active", "role": "free"},
+                "previous_role": "internal",
+                "role": "free",
+            },
+            None,
+        ),
     ],
 )
 def test_taking_an_administrator_away_or_giving_a_privileged_account_back_is_dangerous(
