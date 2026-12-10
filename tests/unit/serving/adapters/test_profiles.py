@@ -82,40 +82,59 @@ def test_stream_first_byte_timeout_parses_positive_env(monkeypatch: pytest.Monke
 # ---------------------------------------------------------------------------
 
 
-def test_normalize_usage_default_nested_only_zai_minimax_shape() -> None:
-    """ZAI and MiniMax return reasoning/cached tokens only in nested details."""
-    usage_data = {
-        "prompt_tokens": 100,
-        "completion_tokens": 50,
-        "total_tokens": 150,
-        "completion_tokens_details": {"reasoning_tokens": 30},
-        "prompt_tokens_details": {"cached_tokens": 40},
-    }
+@pytest.mark.parametrize(
+    ("usage_data", "expected"),
+    [
+        # ZAI and MiniMax return reasoning/cached tokens only in nested details.
+        pytest.param(
+            {
+                "prompt_tokens": 100,
+                "completion_tokens": 50,
+                "total_tokens": 150,
+                "completion_tokens_details": {"reasoning_tokens": 30},
+                "prompt_tokens_details": {"cached_tokens": 40},
+            },
+            (100, 50, 150, 30, 40, 0),
+            id="nested-only-zai-minimax-shape",
+        ),
+        # Chutes-style: top-level reasoning_tokens with nested prompt_tokens_details.cached_tokens.
+        pytest.param(
+            {
+                "prompt_tokens": 200,
+                "completion_tokens": 80,
+                "total_tokens": 280,
+                "reasoning_tokens": 25,
+                "prompt_tokens_details": {"cached_tokens": 60},
+            },
+            (200, 80, 280, 25, 60, 0),
+            id="mixed-chutes-shape",
+        ),
+        # Anthropic-style: cache_creation_input_tokens populates cache_write_tokens.
+        pytest.param(
+            {
+                "prompt_tokens": 500,
+                "completion_tokens": 100,
+                "total_tokens": 600,
+                "cache_read_input_tokens": 120,
+                "cache_creation_input_tokens": 80,
+            },
+            (500, 100, 600, 0, 120, 80),
+            id="anthropic-cache-write-tokens",
+        ),
+        # An empty usage dict does not raise and yields all zeros.
+        pytest.param({}, (0, 0, 0, 0, 0, 0), id="empty-dict"),
+    ],
+)
+def test_normalize_usage_default_counts(usage_data, expected) -> None:
     info = normalize_usage_default(usage_data)
-    assert info.prompt_tokens == 100
-    assert info.completion_tokens == 50
-    assert info.total_tokens == 150
-    assert info.reasoning_tokens == 30
-    assert info.cache_read_tokens == 40
-    assert info.cache_write_tokens == 0
-
-
-def test_normalize_usage_default_mixed_chutes_shape() -> None:
-    """Chutes-style: top-level reasoning_tokens with nested prompt_tokens_details.cached_tokens."""
-    usage_data = {
-        "prompt_tokens": 200,
-        "completion_tokens": 80,
-        "total_tokens": 280,
-        "reasoning_tokens": 25,
-        "prompt_tokens_details": {"cached_tokens": 60},
-    }
-    info = normalize_usage_default(usage_data)
-    assert info.prompt_tokens == 200
-    assert info.completion_tokens == 80
-    assert info.total_tokens == 280
-    assert info.reasoning_tokens == 25
-    assert info.cache_read_tokens == 60
-    assert info.cache_write_tokens == 0
+    assert (
+        info.prompt_tokens,
+        info.completion_tokens,
+        info.total_tokens,
+        info.reasoning_tokens,
+        info.cache_read_tokens,
+        info.cache_write_tokens,
+    ) == expected
 
 
 def test_normalize_usage_default_absent_ollama_shape() -> None:
@@ -137,24 +156,6 @@ def test_normalize_usage_default_absent_ollama_shape() -> None:
     assert "cache_read_tokens" not in info.to_dict()
 
 
-def test_normalize_usage_default_anthropic_cache_write_tokens() -> None:
-    """Anthropic-style: cache_creation_input_tokens populates cache_write_tokens."""
-    usage_data = {
-        "prompt_tokens": 500,
-        "completion_tokens": 100,
-        "total_tokens": 600,
-        "cache_read_input_tokens": 120,
-        "cache_creation_input_tokens": 80,
-    }
-    info = normalize_usage_default(usage_data)
-    assert info.prompt_tokens == 500
-    assert info.completion_tokens == 100
-    assert info.total_tokens == 600
-    assert info.reasoning_tokens == 0
-    assert info.cache_read_tokens == 120
-    assert info.cache_write_tokens == 80
-
-
 def test_normalize_usage_default_sglang_cached_tokens_serializes_compat_field() -> None:
     """SGLang exposes cache hits as usage.cached_tokens; keep that public field."""
     usage_data = {
@@ -172,17 +173,6 @@ def test_normalize_usage_default_sglang_cached_tokens_serializes_compat_field() 
     # OpenAI-standard nested shape so SDK clients reading
     # usage.prompt_tokens_details.cached_tokens see the hit.
     assert result["prompt_tokens_details"]["cached_tokens"] == 913
-
-
-def test_normalize_usage_default_empty_dict() -> None:
-    """Empty usage dict should not raise and yield all zeros."""
-    info = normalize_usage_default({})
-    assert info.prompt_tokens == 0
-    assert info.completion_tokens == 0
-    assert info.total_tokens == 0
-    assert info.reasoning_tokens == 0
-    assert info.cache_read_tokens == 0
-    assert info.cache_write_tokens == 0
 
 
 def test_normalize_usage_default_explicit_zero_cache_recorded() -> None:

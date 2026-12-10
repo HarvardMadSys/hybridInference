@@ -242,22 +242,19 @@ async def test_an_expired_deadline_still_reads_as_plain_saturation():
     assert _http_status_of(excinfo.value) is None
 
 
-async def test_a_deadline_past_the_acquire_timeout_changes_nothing():
+@pytest.mark.parametrize(
+    "seconds_from_now",
+    [
+        pytest.param(60.0, id="deadline-past-the-acquire-timeout-changes-nothing"),
+        # FixedRouter pushes None on attempts it cannot offload; that means "no budget".
+        pytest.param(None, id="explicit-none-deadline-keeps-the-acquire-timeout"),
+    ],
+)
+async def test_the_acquire_timeout_still_applies(seconds_from_now: float | None):
     limiter = _limiter(initial_limit=1, acquire_timeout=0.02)
     await _acquire(limiter)
 
-    with _queue_deadline(60.0), pytest.raises(UpstreamSaturated) as excinfo:
-        await _acquire(limiter)
-
-    assert not isinstance(excinfo.value, UpstreamQueueWaitExpired)
-
-
-async def test_an_explicit_none_deadline_keeps_the_acquire_timeout():
-    """FixedRouter pushes None on attempts it cannot offload; that means "no budget"."""
-    limiter = _limiter(initial_limit=1, acquire_timeout=0.02)
-    await _acquire(limiter)
-
-    with _queue_deadline(None), pytest.raises(UpstreamSaturated) as excinfo:
+    with _queue_deadline(seconds_from_now), pytest.raises(UpstreamSaturated) as excinfo:
         await _acquire(limiter)
 
     assert not isinstance(excinfo.value, UpstreamQueueWaitExpired)
