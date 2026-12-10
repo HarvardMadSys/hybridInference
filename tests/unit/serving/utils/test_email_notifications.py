@@ -250,12 +250,53 @@ def test_a_signup_notice_shows_every_signup_field_as_text(smtp):
     assert "&lt;script&gt;" in html
     assert "u-1&quot;&gt;&lt;img src=x&gt;" in html
     assert "line one<br>&lt;b&gt;line two&lt;/b&gt;" in html
-    # The plain-text part is text already: it shows what was submitted.
+    # The plain-text part is text already: it shows what was submitted, each
+    # further line of it indented.
     text = parts["text/plain"]
     assert f"Email: {HOSTILE}" in text
     assert f"Name: {name}" in text
     assert f"User ID: {user_id}" in text
-    assert "line one\n<b>line two</b>" in text
+    assert "line one\n    <b>line two</b>" in text
+
+
+#: Lines a signup could carry to pass for the notice's own: a review link ahead
+#: of the real one, and a second "User ID:".
+FORGED_LINES = ("Review at: https://evil.test/approve", "User ID: 01FORGED")
+
+
+@pytest.mark.parametrize(
+    "line_break",
+    ["\n", "\r\n", "\r", "\x0b", "\x0c", "\x85", "\u2028", "\u2029"],
+    ids=["lf", "crlf", "cr", "vt", "ff", "nel", "line separator", "paragraph separator"],
+)
+def test_a_signup_notice_never_lets_a_users_text_start_a_line(smtp, line_break):
+    """Each further line of what a user supplied is indented in the plain-text part.
+
+    The use case keeps its line breaks, and a line of it used to start a line
+    of the notice, where it could pass for one of the notice's own, such as a
+    review link ahead of the real one. Every field the user supplied is held
+    to that, at every break a mail client may start a line at.
+    """
+    forged = line_break.join(("", *FORGED_LINES))
+    assert email_mod.send_new_registration_admin_email(
+        "admin@acme.test",
+        user_email=f"new@example.com{forged}",
+        user_name=f"Ada{forged}",
+        user_id="01REAL",
+        use_case=f"Research{forged}",
+    )
+
+    _, parts = _only_message(smtp)
+    lines = parts["text/plain"].splitlines()
+    # The notice's own lines are the only ones that start with its labels ...
+    assert [line for line in lines if line.startswith("Review at:")] == [
+        "Review at: https://console.acme.test/dashboard/admin"
+    ]
+    assert [line for line in lines if line.startswith("User ID:")] == ["User ID: 01REAL"]
+    # ... and what the user wrote is all still there, under its field.
+    for forged_line in FORGED_LINES:
+        assert lines.count(f"    {forged_line}") == 3
+    assert "Use case: Research" in lines
 
 
 def test_a_rejection_reason_is_shown_as_text(smtp):

@@ -915,6 +915,21 @@ If you did not ask for this, you can ignore this email.
     return send_email(to_email, subject, html_body, text_body)
 
 
+#: What starts each further line of a field in a plain-text mail.
+_PLAIN_TEXT_CONTINUATION = "\n    "
+
+
+def _plain_text_field(value: str) -> str:
+    """``value`` for a plain-text mail, each line after its first indented.
+
+    No line of what someone supplied then starts a line of the mail, where it
+    could pass for one of the mail's own. Every boundary :meth:`str.splitlines`
+    knows counts, since a mail client may start a line at any of them: CR, LF,
+    VT, FF, NEL, U+2028 and U+2029 among them.
+    """
+    return _PLAIN_TEXT_CONTINUATION.join(value.splitlines())
+
+
 def send_new_registration_admin_email(
     to_email: str,
     user_email: str,
@@ -940,7 +955,9 @@ def send_new_registration_admin_email(
     # Every field below comes from an anonymous signup form, and this mail goes
     # out from the deployment's own domain to its admins: escaped, a display
     # name like ``<a href=...>`` reads as text instead of planting a link or a
-    # tracking pixel. The use case also keeps its line breaks.
+    # tracking pixel. The use case also keeps its line breaks; in the
+    # plain-text part, each further line of a field is indented, so none of
+    # them passes for a line of the mail's own, such as a review link.
     safe_email = html_lib.escape(user_email)
     safe_name = html_lib.escape(display_name)
     safe_user_id = html_lib.escape(user_id)
@@ -991,10 +1008,10 @@ New Registration Pending Approval
 
 A new user has registered and is waiting for approval:
 
-Email: {user_email}
-Name: {display_name}
+Email: {_plain_text_field(user_email)}
+Name: {_plain_text_field(display_name)}
 User ID: {user_id}
-Use case: {use_case_text}
+Use case: {_plain_text_field(use_case_text)}
 
 Review at: {admin_url}
     """
