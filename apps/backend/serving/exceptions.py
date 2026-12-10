@@ -876,12 +876,15 @@ def _scrub_start(text: str, limit: int, scrub: Callable[[str], str], *, cut: boo
     few. What is left is then the start of what scrubbing the whole text shows;
     a pattern that reads further in its own shape needs more dropped. Text in a
     shape no library prints can still show what scrubbing it whole removes: a
-    host name with spaces in it, quoted or in a socket address, a socket
-    address with spaces between its parts or between a host and the
-    ``timed out`` after it, or a name longer than :data:`_CUT_CHARS_DROPPED`
-    characters. A cut text that scrubs to no more than
-    :data:`_CUT_WORDS_DROPPED` words and :data:`_CUT_CHARS_DROPPED` characters
-    shows nothing.
+    host name with spaces in it, quoted or in a socket address, or a name
+    longer than :data:`_CUT_CHARS_DROPPED` characters. More whitespace than a
+    library prints is no such shape. Scrubbing closes it up before the last
+    words are counted, a run of it to one space and none before a comma, so a
+    socket address padded with it still loses its host, though its opening
+    bracket can stay. A host before ``timed out`` is removed only across a
+    single space, in a whole text as in a cut one. A cut text that scrubs to
+    no more than :data:`_CUT_WORDS_DROPPED` words and
+    :data:`_CUT_CHARS_DROPPED` characters shows nothing.
     """
     if len(text) <= limit and not cut:
         return scrub(text)

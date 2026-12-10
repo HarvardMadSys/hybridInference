@@ -433,6 +433,22 @@ def test_a_cut_that_leaves_a_few_short_words_shows_nothing():
     assert user_safe_upstream_error(cut) is None
 
 
+def test_a_cut_in_a_socket_address_with_more_whitespace_shows_none_of_its_host():
+    """A socket address padded with more whitespace than Python prints still loses its host.
+
+    Scrubbing closes the whitespace up before the last words are counted, so
+    the host is among them wherever the cut falls. A bracket standing apart can
+    stay, though scrubbing the whole message removes it: it holds nothing.
+    """
+    text = "Connect call failed (\t'gpu-node-7' ,\n 8000 ,  0 ,\t0 ) end"
+    assert user_safe_upstream_error(LEAD + text) == LEAD + "Connect call failed end"
+
+    for back in range(len(text) + 1):
+        shown = user_safe_upstream_error(_padded(text, end=LOGGED_ERROR_MAX_CHARS + back))
+
+        assert shown is not None and "gpu" not in shown
+
+
 @pytest.mark.parametrize(
     ("raw", "shown"),
     [
