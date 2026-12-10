@@ -330,6 +330,12 @@ class LogoutResponse(BaseModel):
     message: str
 
 
+class VerifyEmailRequest(BaseModel):
+    """A verification link's token, sent in the body rather than the address."""
+
+    token: str = Field(..., min_length=1, max_length=256)
+
+
 class VerifyEmailResponse(BaseModel):
     """Email verification response.
 
@@ -337,11 +343,17 @@ class VerifyEmailResponse(BaseModel):
     (``POST /auth/email/bind``): opening it changes nothing, ``email_verified``
     is false, and the account that asked adds the address signed in, with
     ``POST /auth/email/bind/confirm``.
+
+    ``email`` is set, with ``email_verified`` false, when
+    ``POST /auth/verify-email/preview`` describes a sign-up link not yet
+    followed: the address it verifies once its owner asks, with
+    ``POST /auth/verify-email``.
     """
 
     message: str
     email_verified: bool
     bind: EmailBindLink | None = None
+    email: str | None = None
 
 
 # User info schemas

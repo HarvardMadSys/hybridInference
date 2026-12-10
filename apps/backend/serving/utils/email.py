@@ -355,7 +355,13 @@ def render_test_email(transport: str) -> tuple[str, str, str]:
 
 
 def send_verification_email(to_email: str, verification_token: str, base_url: str) -> bool:
-    """Send email verification link to user.
+    """Mail the link that verifies the address an account signed up with.
+
+    Whoever signs up types the address, so the mail says that someone signed
+    up with it and tells a reader who did not to ignore it. Opening the link
+    verifies nothing: the page it opens verifies the address only when its
+    reader asks (``POST /auth/verify-email``). Sign-up sends it, and so does
+    ``POST /auth/resend-verification``.
 
     Args:
         to_email: Recipient email address.
@@ -389,21 +395,29 @@ def send_verification_email(to_email: str, verification_token: str, base_url: st
     ):
         logger.warning(f"Using insecure http protocol for verification email: {base_url}")
 
-    # Link to frontend page (not backend API)
-    # Frontend will call backend API to verify the token
+    # Link to the console page (not the backend API), which names the address
+    # and verifies it when its reader asks.
     verification_url = f"{settings.frontend_url}/verify-email?token={verification_token}"
 
     site_name = get_site_identity().name
-    subject = f"Verify your {site_name} account"
+    subject = f"Verify your email address for {site_name}"
+    # Whoever signs up types the address, so the mail does not assume its
+    # reader did: it says what happened and how to leave it.
+    asked = (
+        f"Someone signed up for {site_name} with this email address. If that was you, "
+        "verify the address to finish signing up:"
+    )
+    ignore = "If it was not you, ignore this email and do not verify the address."
+    safe_url = html_lib.escape(verification_url)
 
     html_body = f"""
     <html>
     <body style="font-family: Arial, sans-serif; line-height: 1.6; color: #333;">
         <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
-            <h2 style="color: #2563eb;">Welcome to {site_name}!</h2>
-            <p>Thank you for signing up. Please verify your email address by clicking the link below:</p>
+            <h2 style="color: #2563eb;">Verify your email address</h2>
+            <p>{html_lib.escape(asked)}</p>
             <p style="margin: 30px 0;">
-                <a href="{verification_url}"
+                <a href="{safe_url}"
                    style="background-color: #2563eb; color: white; padding: 12px 24px;
                           text-decoration: none; border-radius: 4px; display: inline-block;">
                     Verify Email Address
@@ -411,30 +425,28 @@ def send_verification_email(to_email: str, verification_token: str, base_url: st
             </p>
             <p style="color: #666; font-size: 14px;">
                 Or copy and paste this link into your browser:<br>
-                <a href="{verification_url}">{verification_url}</a>
+                <a href="{safe_url}">{safe_url}</a>
             </p>
             <p style="color: #666; font-size: 14px;">
                 This link will expire in 24 hours.
             </p>
             <hr style="border: none; border-top: 1px solid #eee; margin: 30px 0;">
-            <p style="color: #999; font-size: 12px;">
-                If you didn't create an account, you can safely ignore this email.
-            </p>
+            <p style="color: #999; font-size: 12px;">{html_lib.escape(ignore)}</p>
         </div>
     </body>
     </html>
     """
 
     text_body = f"""
-Welcome to {site_name}!
+Verify your email address
 
-Thank you for signing up. Please verify your email address by visiting:
+{asked}
 
 {verification_url}
 
 This link will expire in 24 hours.
 
-If you didn't create an account, you can safely ignore this email.
+{ignore}
     """
 
     return send_email(

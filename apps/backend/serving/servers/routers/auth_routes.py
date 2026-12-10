@@ -68,6 +68,7 @@ from serving.schemas_auth import (
     SignupResponse,
     SwitchAccountRequest,
     UserInfo,
+    VerifyEmailRequest,
     VerifyEmailResponse,
 )
 from serving.servers.auth import log_admin_action
@@ -1157,6 +1158,64 @@ async def verify_email(
     ``POST /auth/email/bind/confirm``. A mail scanner, or anyone the address's
     owner passes the link to, opens it too, and the account that asked may not
     be theirs. A used one only reports what happened.
+
+    The console does not call this when its page opens: it describes the link
+    with ``POST /auth/verify-email/preview`` and verifies a sign-up link with
+    ``POST /auth/verify-email`` when its owner asks. This stays for the
+    clients that call it, and verifies as it always did.
+    """
+    return await _follow_verification_link(op_store, token, verify=True)
+
+
+@router.post("/verify-email", response_model=VerifyEmailResponse)
+async def confirm_email_verification(
+    body: VerifyEmailRequest,
+    op_store=Depends(get_operational_store),
+) -> VerifyEmailResponse:
+    """Verify the address a sign-up link was mailed to, as its owner asked.
+
+    What the console sends when the owner presses its button, after
+    ``POST /auth/verify-email/preview`` named the address: answered as
+    ``GET /auth/verify-email`` answers, with the token in the body rather than
+    in an address that logs keep.
+    """
+    return await _follow_verification_link(op_store, body.token, verify=True)
+
+
+@router.post("/verify-email/preview", response_model=VerifyEmailResponse)
+async def preview_email_verification(
+    body: VerifyEmailRequest,
+    op_store=Depends(get_operational_store),
+) -> VerifyEmailResponse:
+    """Say what a verification link does, changing nothing.
+
+    The page a link opens calls this when it loads, and a mail scanner loads
+    it too. A sign-up link that has not been followed comes back with the
+    address it verifies (``email``) and ``email_verified`` false; the owner
+    then verifies it with ``POST /auth/verify-email``, and someone who did not
+    sign up with the address leaves it. A link that adds an address to an
+    account (``bind``) and every refusal are answered as
+    ``GET /auth/verify-email`` answers them.
+    """
+    return await _follow_verification_link(op_store, body.token, verify=False)
+
+
+def _verification_asked(account: dict[str, Any]) -> VerifyEmailResponse:
+    """The answer to a sign-up link that would verify *account*'s address."""
+    return VerifyEmailResponse(
+        message="Verify this address if you signed up with it.",
+        email_verified=False,
+        email=account.get("email"),
+    )
+
+
+async def _follow_verification_link(
+    op_store: Any, token: str, *, verify: bool
+) -> VerifyEmailResponse:
+    """Answer a verification link: verify its address only when *verify* is set.
+
+    Without *verify* nothing is written, so loading the page a link opens
+    proves nothing: only its owner's request does.
     """
     if not op_store:
         raise HTTPException(status_code=500, detail="Database not available")
@@ -1193,6 +1252,8 @@ async def verify_email(
                     status_code=400,
                     detail="Verification token has expired. Please request a new one.",
                 )
+            if not verify:
+                return _verification_asked(user_row)
 
             await op_store.mark_user_email_verified(token_row["user_id"])
             logger.warning(
@@ -1221,6 +1282,17 @@ async def verify_email(
             email_verified=False,
             bind=_bind_link(owner, pending_email),
         )
+
+    if not verify:
+        account = await op_store.get_user_by_id(token_row["user_id"])
+        if not account:
+            raise HTTPException(status_code=400, detail="Invalid verification token.")
+        if account.get("email_verified"):
+            return VerifyEmailResponse(
+                message="Your email has already been verified. You can log in now.",
+                email_verified=True,
+            )
+        return _verification_asked(account)
 
     await op_store.mark_user_email_verified(token_row["user_id"])
     await op_store.mark_verification_used(token_hash)

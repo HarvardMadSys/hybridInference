@@ -802,17 +802,25 @@ its next token refresh and when the gateway restarts, as long as it still has
 the default `free` role and its address is verified. You do not need it for the
 first administrator.
 
-An address is verified once its owner follows a verification link mailed to it
-or confirms it in **Account Settings → Email Address**, and so is the address of
-an account that single sign-on or `ops/admin/create_admin.py` created. Sign-up
-never marks an address verified. With `signup_require_email_verification` off an
-account signs in without proving its address, and its **Account Settings** page
-offers to mail it the link.
+An address is verified once its owner opens a verification link mailed to it
+and presses **Verify this address** on the page it opens, or confirms it in
+**Account Settings → Email Address**, and so is the address of an account that
+single sign-on or `ops/admin/create_admin.py` created. Opening the link verifies
+nothing, so a mail scanner that opens it proves nothing, and the mail says that
+someone signed up with the address and tells a reader who did not to ignore it.
+Sign-up never marks an address verified. With
+`signup_require_email_verification` off an account signs in without proving its
+address, and its **Account Settings** page offers to mail it the link.
+
+The console's page describes a link with `POST /auth/verify-email/preview`,
+which changes nothing, and verifies it with `POST /auth/verify-email`.
+`GET /auth/verify-email` still verifies a sign-up link, for clients that call
+it.
 
 Public sign-up refuses a listed address, whether or not verification is on, and
 answers as it answers an address another account holds: whoever signs up
-chooses the password, and the owner's click on the verification link would make
-that account an administrator. Give a new administrator an account another way:
+chooses the password, and the owner, verifying the address, would make that
+account an administrator. Give a new administrator an account another way:
 
 - create it on the host with `ops/admin/create_admin.py`;
 - let its owner sign up and verify the address, then list the address;

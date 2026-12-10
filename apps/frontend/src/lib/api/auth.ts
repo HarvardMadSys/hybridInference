@@ -448,11 +448,34 @@ export interface VerifyEmailResponse {
    * changed nothing, and that account confirms it with `confirmEmailBind`.
    */
   bind?: EmailBindLink | null;
+  /**
+   * The address a sign-up link verifies, when `describeVerificationLink` finds
+   * it not yet followed: `verifyEmail` verifies it, once its owner asks.
+   */
+  email?: string | null;
 }
 
+/**
+ * What a verification link does, changing nothing: what the page reads as it
+ * loads, which a mail scanner may make it do.
+ */
+export async function describeVerificationLink(token: string): Promise<VerifyEmailResponse> {
+  const resp = await safeFetch(`${API_BASE}/auth/verify-email/preview`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token }),
+    credentials: 'include',
+  });
+
+  return jsonOrThrow(resp);
+}
+
+/** Verify the address of a sign-up link: only when its owner asks for it. */
 export async function verifyEmail(token: string): Promise<VerifyEmailResponse> {
-  const resp = await safeFetch(`${API_BASE}/auth/verify-email?token=${encodeURIComponent(token)}`, {
-    method: 'GET',
+  const resp = await safeFetch(`${API_BASE}/auth/verify-email`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token }),
     credentials: 'include',
   });
 

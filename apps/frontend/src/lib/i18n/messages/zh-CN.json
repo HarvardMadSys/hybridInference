@@ -1275,6 +1275,30 @@
     "source": "Already Verified",
     "text": "已验证"
   },
+  "auth.verify.ask_body": {
+    "source": "Opening this link verified nothing. The address is verified only if you ask.",
+    "text": "打开这个链接并没有验证任何东西。只有你确认之后，这个地址才会被验证。"
+  },
+  "auth.verify.ask_confirm": {
+    "source": "Verify this address",
+    "text": "验证这个地址"
+  },
+  "auth.verify.ask_not_you": {
+    "source": "If it was not you, close this page: the address stays unverified.",
+    "text": "如果不是你，直接关闭本页面，这个地址会保持未验证。"
+  },
+  "auth.verify.ask_request": {
+    "source": "Someone signed up for an account with {email}. If that was you, verify the address to finish signing up.",
+    "text": "有人用 {email} 注册了账户。如果是你本人，请验证这个地址以完成注册。"
+  },
+  "auth.verify.ask_this_address": {
+    "source": "this address",
+    "text": "这个地址"
+  },
+  "auth.verify.ask_title": {
+    "source": "Verify This Address?",
+    "text": "验证这个邮箱地址？"
+  },
   "auth.verify.back_to_login": {
     "source": "Back to Login",
     "text": "返回登录"

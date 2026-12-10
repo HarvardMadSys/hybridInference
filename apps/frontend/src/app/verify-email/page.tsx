@@ -1,10 +1,11 @@
 'use client';
 
-import { Suspense, useEffect, useState } from 'react';
+import { Suspense, useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
 import toast from 'react-hot-toast';
 import {
   confirmEmailBind,
+  describeVerificationLink,
   resendVerification,
   verifyEmail,
   type EmailBindAccount,
@@ -68,9 +69,15 @@ function VerifyEmailContent(): JSX.Element {
   // Taken out of the address once read: see useLinkToken.
   const token = useLinkToken();
   const [status, setStatus] = useState<
-    'loading' | 'success' | 'error' | 'already_verified' | 'bind' | 'bound'
+    'loading' | 'ask' | 'success' | 'error' | 'already_verified' | 'bind' | 'bound'
   >('loading');
   const [message, setMessage] = useState('');
+  // A sign-up link names the address it verifies. Opening it verifies
+  // nothing: whoever signs up types the address, and a mail scanner opens the
+  // link too, so the address is verified only when its reader presses the
+  // button.
+  const [address, setAddress] = useState('');
+  const [isVerifying, setIsVerifying] = useState(false);
   // A link that adds an address to an existing account. Opening it adds
   // nothing: the account that asked confirms it here, signed in, with a press
   // of the button, so neither a mail scanner nor the address's owner adds the
@@ -108,6 +115,34 @@ function VerifyEmailContent(): JSX.Element {
     }
   };
 
+  // A link that cannot be used, or was: what the gateway's refusal says.
+  const showRefusal = useCallback(
+    (err: unknown): void => {
+      // Check if token was already used (user already verified)
+      if (err instanceof APIError && err.code === 'TOKEN_ALREADY_USED') {
+        setStatus('already_verified');
+        setMessage(
+          t(
+            'auth.verify.already_message',
+            'Your email has already been verified. You can login now.',
+          ),
+        );
+      } else {
+        setStatus('error');
+        // Name the link, not an internal "token"; the gateway's code says
+        // the credential itself was refused.
+        const unusableLink =
+          err instanceof APIError && ['INVALID_TOKEN', 'TOKEN_EXPIRED'].includes(err.code);
+        setMessage(
+          unusableLink
+            ? t('auth.verify.invalid_link', 'This verification link is invalid or has expired.')
+            : getErrorMessage(err),
+        );
+      }
+    },
+    [t],
+  );
+
   useEffect(() => {
     if (!token) {
       setStatus('error');
@@ -117,21 +152,15 @@ function VerifyEmailContent(): JSX.Element {
       return;
     }
 
-    verifyEmail(token)
+    // Only described here, which changes nothing.
+    describeVerificationLink(token)
       .then((response) => {
         if (response.bind) {
           setBind(response.bind);
           setStatus('bind');
           return;
         }
-        setStatus('success');
-        setMessage(
-          response.message || t('auth.verify.success_fallback', 'Email verified successfully!'),
-        );
-      })
-      .catch((err) => {
-        // Check if token was already used (user already verified)
-        if (err instanceof APIError && err.code === 'TOKEN_ALREADY_USED') {
+        if (response.email_verified) {
           setStatus('already_verified');
           setMessage(
             t(
@@ -139,20 +168,29 @@ function VerifyEmailContent(): JSX.Element {
               'Your email has already been verified. You can login now.',
             ),
           );
-        } else {
-          setStatus('error');
-          // Name the link, not an internal "token"; the gateway's code says
-          // the credential itself was refused.
-          const unusableLink =
-            err instanceof APIError && ['INVALID_TOKEN', 'TOKEN_EXPIRED'].includes(err.code);
-          setMessage(
-            unusableLink
-              ? t('auth.verify.invalid_link', 'This verification link is invalid or has expired.')
-              : getErrorMessage(err),
-          );
+          return;
         }
-      });
-  }, [token, t]);
+        setAddress(response.email ?? '');
+        setStatus('ask');
+      })
+      .catch(showRefusal);
+  }, [token, t, showRefusal]);
+
+  const handleVerify = async (): Promise<void> => {
+    if (!token) return;
+    setIsVerifying(true);
+    try {
+      const response = await verifyEmail(token);
+      setStatus('success');
+      setMessage(
+        response.message || t('auth.verify.success_fallback', 'Email verified successfully!'),
+      );
+    } catch (err) {
+      showRefusal(err);
+    } finally {
+      setIsVerifying(false);
+    }
+  };
 
   const handleConfirmBind = async (): Promise<void> => {
     if (!token) return;
@@ -174,6 +212,7 @@ function VerifyEmailContent(): JSX.Element {
 
   const titles: Record<typeof status, string> = {
     loading: t('auth.verify.loading_title', 'Verifying Email'),
+    ask: t('auth.verify.ask_title', 'Verify This Address?'),
     success: t('auth.verify.success_title', 'Email Verified'),
     already_verified: t('auth.verify.already_title', 'Already Verified'),
     error: t('auth.verify.error_title', 'Verification Failed'),
@@ -182,6 +221,10 @@ function VerifyEmailContent(): JSX.Element {
   };
   const bodies: Record<typeof status, string> = {
     loading: t('auth.verify.loading_body', 'Please wait while we verify your email address.'),
+    ask: t(
+      'auth.verify.ask_body',
+      'Opening this link verified nothing. The address is verified only if you ask.',
+    ),
     success: t(
       'auth.verify.success_body',
       'Your account is now active. You can log in to continue.',
@@ -218,6 +261,38 @@ function VerifyEmailContent(): JSX.Element {
         {status === 'error' && message ? <AuthNotice tone="error">{message}</AuthNotice> : null}
 
         {verified && message ? <AuthNotice tone="ok">{message}</AuthNotice> : null}
+
+        {status === 'ask' && (
+          <>
+            <AuthNotice>
+              <p>
+                {fill(
+                  t(
+                    'auth.verify.ask_request',
+                    'Someone signed up for an account with {email}. If that was you, verify the address to finish signing up.',
+                  ),
+                  { email: address || t('auth.verify.ask_this_address', 'this address') },
+                )}
+              </p>
+              <p>
+                {t(
+                  'auth.verify.ask_not_you',
+                  'If it was not you, close this page: the address stays unverified.',
+                )}
+              </p>
+            </AuthNotice>
+            <button
+              type="button"
+              onClick={handleVerify}
+              className={skin.submit}
+              data-auth="submit"
+              disabled={isVerifying}
+              aria-busy={isVerifying}
+            >
+              {t('auth.verify.ask_confirm', 'Verify this address')}
+            </button>
+          </>
+        )}
 
         {verified && (
           <Link href={loginHref(next)} className={skin.submit} data-auth="submit" prefetch={false}>

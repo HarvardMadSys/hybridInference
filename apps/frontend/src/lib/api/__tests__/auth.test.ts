@@ -1,6 +1,7 @@
 import { describe, expect, it, vi, afterEach, beforeEach } from 'vitest';
 import {
   AGENT_LOGOUT_TIMEOUT_MS,
+  describeVerificationLink,
   endAgentSession,
   bindPhone,
   login,
@@ -10,6 +11,7 @@ import {
   resendVerification,
   sendPhoneCode,
   signupPhone,
+  verifyEmail,
 } from '../auth';
 import { getAccessToken, setAccessToken } from '../client';
 import { APIError } from '@/lib/utils/errors';
@@ -136,6 +138,39 @@ describe('resendVerification', () => {
     expect(url).toMatch(/\/auth\/resend-verification$/);
     expect(init).toMatchObject({ method: 'POST' });
     expect(JSON.parse(init.body as string)).toEqual({ email: 'user@example.com' });
+  });
+});
+
+describe('a verification link', () => {
+  function respond(data: unknown) {
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify(data), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+  }
+
+  it('is described without being followed, its token in the body', async () => {
+    respond({ message: 'Verify this address if you signed up with it.', email_verified: false });
+
+    await describeVerificationLink('link-token');
+
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toMatch(/\/auth\/verify-email\/preview$/);
+    expect(init).toMatchObject({ method: 'POST' });
+    expect(JSON.parse(init.body as string)).toEqual({ token: 'link-token' });
+  });
+
+  it('is followed with a POST, its token kept out of the address', async () => {
+    respond({ message: 'Email verified successfully.', email_verified: true });
+
+    await verifyEmail('link-token');
+
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toMatch(/\/auth\/verify-email$/);
+    expect(init).toMatchObject({ method: 'POST' });
+    expect(JSON.parse(init.body as string)).toEqual({ token: 'link-token' });
   });
 });
 
