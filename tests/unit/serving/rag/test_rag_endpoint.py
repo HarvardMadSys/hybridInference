@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import httpx
@@ -15,6 +16,12 @@ from serving.rag.chunker import Chunk
 from serving.rag.config import load_rag_settings
 from serving.rag.embedder import HashEmbedder
 from serving.rag.store import VectorStore
+from serving.servers.concurrency import (
+    INTAKE_USER_CONCURRENCY_LIMIT,
+    UserConcurrencyLimiter,
+    intake_slot_key,
+    static_limits_provider,
+)
 from serving.servers.deps import get_current_user
 from serving.servers.routers import rag as rag_module
 from tests.fixtures.application_documents import seed_site
@@ -552,3 +559,192 @@ def test_chat_body_is_still_described_in_the_api_schema(client):
         schema = spec["components"]["schemas"][schema["$ref"].rsplit("/", 1)[-1]]
     assert schema["properties"]["messages"]["type"] == "array"
     assert schema["required"] == ["messages"]
+
+
+# --------------------------------------------------------------------------- #
+# Bounded bodies: how many turns, how long each, how much history is read and  #
+# the intake slot the body is read under.                                      #
+# --------------------------------------------------------------------------- #
+
+
+def _conversation(count: int) -> list[dict[str, str]]:
+    """*count* turns, alternating, that end with the question."""
+    turns = [
+        {"role": "user" if i % 2 == 0 else "assistant", "content": f"turn {i}"}
+        for i in range(count - 1)
+    ]
+    return [*turns, {"role": "user", "content": "How do I get an API key?"}]
+
+
+@pytest.mark.parametrize(
+    "turn",
+    [{"role": "user", "content": "hi"}, {"role": "user"}],
+    ids=["valid-turns", "invalid-turns"],
+)
+def test_chat_refuses_more_turns_than_a_request_carries_before_reading_them(
+    client, monkeypatch, turn
+):
+    """A long list of turns is refused whole, with one error, not one per turn.
+
+    Every turn used to become a model and, if invalid, an error of its own: a
+    1 MiB body holds tens of thousands of them.
+    """
+    monkeypatch.setattr(rag_module, "_gateway_chat_json", _fake_chat_json({}))
+    response = client.post("/v1/rag/chat", json={"messages": [turn] * 20_000, "stream": False})
+    assert response.status_code == 422
+    assert [error["loc"] for error in response.json()["detail"]] == [["body", "messages"]]
+
+
+def test_chat_takes_as_many_turns_as_a_request_carries(client, monkeypatch):
+    monkeypatch.setattr(rag_module, "_gateway_chat_json", _fake_chat_json({}))
+    turns = _conversation(rag_module.MAX_CHAT_MESSAGES)
+    accepted = client.post("/v1/rag/chat", json={"messages": turns, "stream": False})
+    refused = client.post(
+        "/v1/rag/chat",
+        json={"messages": [*turns, {"role": "user", "content": "one more"}], "stream": False},
+    )
+    assert accepted.status_code == 200
+    assert refused.status_code == 422
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        # Twenty thousand brackets, 40 KB: deeper than the JSON decoder goes.
+        b'{"messages":' + b"[" * 20_000 + b"]" * 20_000 + b"}",
+        b'{"messages":[{"role":"user","content":"hi"}],"n":1' + b"1" * 5_000 + b"}",
+        b'{"messages":"\xff"}',
+    ],
+    ids=["nested", "long-number", "not-utf-8"],
+)
+def test_chat_answers_a_body_the_decoder_gives_up_on_as_invalid_json(client, monkeypatch, raw):
+    """Not a 500: a body the decoder cannot finish is not valid JSON to the route."""
+    monkeypatch.setattr(rag_module, "_gateway_chat_json", _fake_chat_json({}))
+    response = client.post(
+        "/v1/rag/chat", content=raw, headers={"content-type": "application/json"}
+    )
+    assert response.status_code == 422
+    assert [error["type"] for error in response.json()["detail"]] == ["json_invalid"]
+
+
+def test_chat_refuses_a_turn_over_its_length_limit(client, monkeypatch):
+    monkeypatch.setattr(rag_module, "_gateway_chat_json", _fake_chat_json({}))
+    limit = rag_module.MAX_MESSAGE_CHARS
+    turns = [
+        {"role": "assistant", "content": "a" * limit},
+        {"role": "user", "content": "q" * limit},
+    ]
+    accepted = client.post("/v1/rag/chat", json={"messages": turns, "stream": False})
+    turns[0]["content"] += "a"
+    refused = client.post("/v1/rag/chat", json={"messages": turns, "stream": False})
+    assert accepted.status_code == 200
+    assert refused.status_code == 422
+    assert [error["loc"] for error in refused.json()["detail"]] == [
+        ["body", "messages", 0, "content"]
+    ]
+
+
+def test_chat_refuses_a_role_longer_than_any_a_turn_names(client, monkeypatch):
+    """A role was unbounded: a turn's 32,000 characters of content, and any number more."""
+    monkeypatch.setattr(rag_module, "_gateway_chat_json", _fake_chat_json({}))
+    turns = [
+        {"role": "r" * rag_module.MAX_ROLE_CHARS, "content": "aside"},
+        {"role": "user", "content": "How do I get an API key?"},
+    ]
+    accepted = client.post("/v1/rag/chat", json={"messages": turns, "stream": False})
+    turns[0]["role"] += "r"
+    refused = client.post("/v1/rag/chat", json={"messages": turns, "stream": False})
+    assert accepted.status_code == 200
+    assert refused.status_code == 422
+    assert [error["loc"] for error in refused.json()["detail"]] == [["body", "messages", 0, "role"]]
+
+
+@pytest.mark.parametrize("trailing", [[], [{"role": "assistant", "content": "partial"}]])
+def test_chat_reads_only_the_history_its_prompt_keeps(client, monkeypatch, trailing):
+    """Only the turns the prompt keeps reach it, and the prompt is unchanged."""
+    capture: dict = {}
+    seen: dict = {}
+    build_messages = rag_module.build_messages
+
+    def _recording(query, results, history=None):
+        seen["history"] = history
+        return build_messages(query, results, history)
+
+    monkeypatch.setattr(rag_module, "build_messages", _recording)
+    monkeypatch.setattr(rag_module, "_gateway_chat_json", _fake_chat_json(capture))
+    turns = _conversation(rag_module.MAX_CHAT_MESSAGES - len(trailing))
+    response = client.post("/v1/rag/chat", json={"messages": [*turns, *trailing], "stream": False})
+    assert response.status_code == 200
+    assert seen["history"] == turns[-7:-1]
+    assert capture["messages"][1:-1] == turns[-7:-1]
+    assert capture["messages"][-1]["content"].endswith("Question: How do I get an API key?")
+
+
+def _install_limiter(client) -> UserConcurrencyLimiter:
+    limiter = UserConcurrencyLimiter(static_limits_provider({"free": 8, "admin": 0}))
+    client.app.state.services = SimpleNamespace(user_concurrency_limiter=limiter)
+    return limiter
+
+
+def _intake_in_use(limiter: UserConcurrencyLimiter) -> int:
+    slot = limiter._slots.get(intake_slot_key("u1"))
+    return -1 if slot is None else slot.in_use
+
+
+@pytest.mark.asyncio
+async def test_chat_refuses_a_body_once_the_callers_intake_budget_is_spent(client):
+    limiter = _install_limiter(client)
+    for _ in range(INTAKE_USER_CONCURRENCY_LIMIT):
+        granted, _, _ = await limiter.try_acquire(
+            intake_slot_key("u1"), "user", False, INTAKE_USER_CONCURRENCY_LIMIT
+        )
+        assert granted
+    read = []
+
+    async def body():
+        read.append(True)
+        yield json.dumps({"messages": [{"role": "user", "content": "hi"}]}).encode()
+
+    transport = httpx.ASGITransport(app=client.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as async_client:
+        response = await async_client.post(
+            "/v1/rag/chat", content=body(), headers={"content-type": "application/json"}
+        )
+    assert response.status_code == 429
+    assert response.json()["detail"]["error"]["code"] == "concurrency_limit_exceeded"
+    assert response.headers["retry-after"] == "1"
+    assert read == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("turns", "status"),
+    [([{"role": "user", "content": "hi"}], 200), ([{"role": "user"}], 422)],
+    ids=["answered", "invalid"],
+)
+async def test_chat_holds_the_intake_slot_only_while_it_reads_the_body(
+    client, monkeypatch, turns, status
+):
+    """The slot covers the body; the model calls, which take slots of their own, do not."""
+    limiter = _install_limiter(client)
+    during: dict[str, int] = {}
+
+    async def _generate(settings, model, messages, on_behalf_of=None):
+        during["generation"] = _intake_in_use(limiter)
+        return "answer"
+
+    monkeypatch.setattr(rag_module, "_gateway_chat_json", _generate)
+
+    async def body():
+        during["read"] = _intake_in_use(limiter)
+        yield json.dumps({"messages": turns, "stream": False}).encode()
+
+    transport = httpx.ASGITransport(app=client.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as async_client:
+        response = await async_client.post(
+            "/v1/rag/chat", content=body(), headers={"content-type": "application/json"}
+        )
+    assert response.status_code == status
+    assert during["read"] == 1
+    assert during.get("generation", 0) == 0
+    assert _intake_in_use(limiter) == 0

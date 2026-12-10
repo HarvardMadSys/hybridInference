@@ -109,7 +109,8 @@ middlewares. From the outside in:
     256 KiB (`/auth/`, `/user/`, `/internal/`, `/v1/identity/`, `/v1/auth/`,
     `/v1/batch_webhook`) or 1 MiB (`/admin/`), because FastAPI decodes a body
     before authentication runs. The few routes that need a large body read it
-    only after authentication.
+    only after authentication. The docs assistant (`/v1/rag/`) gets 1 MiB, its
+    largest conversation being far smaller.
 11. `RequestBodyUnicodeMiddleware`: `400` for a body that holds a lone
     surrogate (U+D800 to U+DFFF without the other half of its pair, such as a
     `\ud800` escape), before the route has all of it. UTF-8 cannot encode one,

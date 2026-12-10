@@ -31,7 +31,10 @@ authentication included, so on these routes an anonymous caller's body is
 decoded before the 401; none of them takes more than a few KiB from a
 legitimate caller. The few control routes that do take a large body read it
 only once the caller is authenticated (:mod:`serving.servers.request_body`)
-and keep the general limit (:data:`AUTHENTICATED_BODY_PATHS`).
+and keep the general limit (:data:`AUTHENTICATED_BODY_PATHS`). The docs
+assistant under ``/v1/rag/`` gets a small limit of its own too
+(:data:`RAG_MAX_BODY_BYTES`): its bodies are a short conversation or one MCP
+message, decoded whole on the event loop.
 
 Registered inside every middleware but
 :mod:`~serving.servers.middleware.body_unicode`, which judges only a body this
@@ -76,6 +79,12 @@ CONTROL_MAX_BODY_BYTES = 256 * 1024
 #: a broadcast email, a site update.
 ADMIN_MAX_BODY_BYTES = _MIB
 
+#: The limit under ``/v1/rag/``: the docs assistant's chat and its MCP server.
+#: The console sends a question with the six turns before it, a few KiB to tens
+#: of KiB, and under 700 KiB even with every turn at the chat's length limit in
+#: three-byte characters; an MCP message names a tool and a query.
+RAG_MAX_BODY_BYTES = _MIB
+
 #: Path prefixes of the control routes, each with its limit.
 CONTROL_PREFIXES: tuple[tuple[str, int], ...] = (
     ("/admin/", ADMIN_MAX_BODY_BYTES),
@@ -84,6 +93,7 @@ CONTROL_PREFIXES: tuple[tuple[str, int], ...] = (
     ("/internal/", CONTROL_MAX_BODY_BYTES),
     ("/v1/identity/", CONTROL_MAX_BODY_BYTES),
     ("/v1/auth/", CONTROL_MAX_BODY_BYTES),
+    ("/v1/rag/", RAG_MAX_BODY_BYTES),
 )
 
 #: Control routes outside those prefixes, matched exactly.

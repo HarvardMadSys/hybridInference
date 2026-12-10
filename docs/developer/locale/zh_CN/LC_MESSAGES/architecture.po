@@ -215,9 +215,10 @@ msgid ""
 " 256 KiB (`/auth/`, `/user/`, `/internal/`, `/v1/identity/`, `/v1/auth/`,"
 " `/v1/batch_webhook`) or 1 MiB (`/admin/`), because FastAPI decodes a "
 "body before authentication runs. The few routes that need a large body "
-"read it only after authentication."
+"read it only after authentication. The docs assistant (`/v1/rag/`) gets 1"
+" MiB, its largest conversation being far smaller."
 msgstr ""
-"`RequestBodyLimitMiddleware`：请求体超过 `REQUEST_MAX_BODY_MB`（默认 32 MiB）时返回 `413`，先按 `Content-Length` 检查，字节到达时再检查一次。批量上传改用 `BATCH_MAX_BODY_MB`。控制类路由的上限是 256 KiB（`/auth/`、`/user/`、`/internal/`、`/v1/identity/`、`/v1/auth/`、`/v1/batch_webhook`）或 1 MiB（`/admin/`），因为 FastAPI 会在认证之前解码请求体。少数需要大请求体的路由只在认证之后才读取它。"
+"`RequestBodyLimitMiddleware`：请求体超过 `REQUEST_MAX_BODY_MB`（默认 32 MiB）时返回 `413`，先按 `Content-Length` 检查，字节到达时再检查一次。批量上传改用 `BATCH_MAX_BODY_MB`。控制类路由的上限是 256 KiB（`/auth/`、`/user/`、`/internal/`、`/v1/identity/`、`/v1/auth/`、`/v1/batch_webhook`）或 1 MiB（`/admin/`），因为 FastAPI 会在认证之前解码请求体。少数需要大请求体的路由只在认证之后才读取它。文档助手（`/v1/rag/`）的上限是 1 MiB，它最长的对话也远小于这个值。"
 
 #: ../developer/architecture.md:113
 msgid ""

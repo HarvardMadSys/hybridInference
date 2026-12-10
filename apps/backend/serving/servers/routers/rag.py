@@ -24,6 +24,15 @@ call's user, route and model) and billed to them.
 
 ``/v1/rag/mcp`` serves the same index to MCP clients, authenticated by the
 caller's API key: the retrieval step alone, since the client is a model already.
+
+Both routes read their body under the caller's intake slot
+(:func:`serving.servers.concurrency._take_intake_slot`), as the inference
+routes do, within the request body limit of ``/v1/rag/``
+(:data:`serving.servers.middleware.body_limit.RAG_MAX_BODY_BYTES`). A chat
+request carries at most :data:`MAX_CHAT_MESSAGES` turns of at most
+:data:`MAX_MESSAGE_CHARS` characters each. Every turn is decoded and validated,
+and the prompt keeps only the last
+:data:`~serving.rag.pipeline.MAX_HISTORY_MESSAGES` before the question.
 """
 
 from __future__ import annotations
@@ -46,9 +55,10 @@ from serving.config.distribution import DistributionConfigError, get_active_dist
 from serving.rag import docs_mcp
 from serving.rag.config import RagSettings, load_rag_settings
 from serving.rag.embedder import HashEmbedder
-from serving.rag.pipeline import build_messages, sources_payload
+from serving.rag.pipeline import MAX_HISTORY_MESSAGES, build_messages, sources_payload
 from serving.rag.store import Record, VectorStore
 from serving.servers.auth import verify_api_key
+from serving.servers.concurrency import _take_intake_slot
 from serving.servers.deps import get_current_user
 from serving.servers.streaming_response import ClosingStreamingResponse
 from serving.utils.logging import get_logger
@@ -57,7 +67,9 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
     from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
-    from starlette.types import Receive, Scope, Send
+    from starlette.types import Message, Receive, Scope, Send
+
+    from serving.servers.concurrency import UserConcurrencyLimiter
 
 logger = get_logger(__name__)
 router = APIRouter(prefix="/v1/rag", tags=["RAG"])
@@ -112,17 +124,34 @@ async def _load_store() -> VectorStore | None:
     return _store
 
 
+#: The most turns a chat request may carry. Each is decoded and validated, but
+#: the prompt keeps only the last
+#: :data:`~serving.rag.pipeline.MAX_HISTORY_MESSAGES` before the question, and
+#: the console sends no more than those; a client that sends a whole
+#: conversation has room for 25 questions and their answers.
+MAX_CHAT_MESSAGES = 50
+
+#: The longest role a turn may name. The prompt keeps ``user`` and
+#: ``assistant`` turns and passes over any other; no role is longer than this.
+MAX_ROLE_CHARS = 32
+
+#: The longest a turn may be, in characters: about 8,000 tokens, far past a
+#: typed question and an answer at ``RAG_MAX_TOKENS`` (1,024 tokens unless
+#: set). The question is embedded and sent to the model on the caller's account.
+MAX_MESSAGE_CHARS = 32_000
+
+
 class RagMessage(BaseModel):
     """One chat turn."""
 
-    role: str
-    content: str
+    role: str = Field(max_length=MAX_ROLE_CHARS)
+    content: str = Field(max_length=MAX_MESSAGE_CHARS)
 
 
 class RagChatRequest(BaseModel):
     """Request body for the RAG chat endpoint."""
 
-    messages: list[RagMessage] = Field(..., min_length=1)
+    messages: list[RagMessage] = Field(..., min_length=1, max_length=MAX_CHAT_MESSAGES)
     top_k: int | None = Field(default=None, ge=1, le=20)
     stream: bool = True
 
@@ -371,9 +400,45 @@ def _is_json_content_type(content_type: str) -> bool:
     )
 
 
+def _concurrency_limiter(request: Request) -> UserConcurrencyLimiter | None:
+    """The application's per-user limiter, or None in an application without one."""
+    services = getattr(request.app.state, "services", None)
+    return getattr(services, "user_concurrency_limiter", None)
+
+
+@asynccontextmanager
+async def _intake_slot(
+    request: Request, user: dict[str, Any], limiter: UserConcurrencyLimiter | None
+) -> AsyncIterator[None]:
+    """Hold one of the caller's intake slots while its body is read.
+
+    The budget the inference routes read their bodies under
+    (:data:`~serving.servers.concurrency.INTAKE_USER_CONCURRENCY_LIMIT`), taken
+    before anything of the body is read, so a caller has only a few bodies
+    arriving and being decoded at once; past that the request is refused with
+    the concurrency 429, its body unread. It is given back before the request
+    embeds or generates anything: those calls take the caller's slots of
+    their own, and must not wait on this one.
+    """
+    key = None if limiter is None else await _take_intake_slot(request, user, limiter)
+    try:
+        yield
+    finally:
+        if limiter is not None and key is not None:
+            limiter.release(key)
+
+
+async def _read_body(request: Request) -> bytes:
+    try:
+        return await request.body()
+    except Exception:
+        raise HTTPException(status_code=400, detail="There was an error parsing the body") from None
+
+
 async def _authenticated_chat_body(
     request: Request,
-    _user: dict[str, Any] = Depends(_require_rag_enabled),
+    user: dict[str, Any] = Depends(_require_rag_enabled),
+    limiter: UserConcurrencyLimiter | None = Depends(_concurrency_limiter),
 ) -> RagChatRequest:
     """Read and validate the chat body once the caller is authenticated.
 
@@ -382,18 +447,22 @@ async def _authenticated_chat_body(
     request could make the server parse whatever it sent before refusing it.
     This dependency depends on authentication, so the body is not read until
     the caller is known; it answers an invalid body the way FastAPI would, with
-    a 422 that names the fields.
+    a 422 that names the fields. The body is read, decoded and validated under
+    the caller's intake slot (:func:`_intake_slot`).
     """
-    try:
-        raw = await request.body()
-    except Exception:
-        raise HTTPException(status_code=400, detail="There was an error parsing the body") from None
+    async with _intake_slot(request, user, limiter):
+        return _validated_chat_body(request, await _read_body(request))
+
+
+def _validated_chat_body(request: Request, raw: bytes) -> RagChatRequest:
     payload: Any = None
     if raw:
         if _is_json_content_type(request.headers.get("content-type", "")):
             try:
                 payload = json.loads(raw)
-            except ValueError as exc:
+            # A body nested deeper than the decoder goes, ten thousand brackets,
+            # raises RecursionError: not valid JSON to this route either.
+            except (ValueError, RecursionError) as exc:
                 position = exc.pos if isinstance(exc, json.JSONDecodeError) else 0
                 raise RequestValidationError(
                     [
@@ -407,6 +476,14 @@ async def _authenticated_chat_body(
                 ) from None
         else:
             payload = raw
+    # Counted before any turn is validated, as the inference routes count
+    # theirs (serving.protocols.request_limits).
+    messages = payload.get("messages") if isinstance(payload, dict) else None
+    if isinstance(messages, list) and len(messages) > MAX_CHAT_MESSAGES:
+        message = f"List should have at most {MAX_CHAT_MESSAGES} items, not {len(messages)}"
+        raise RequestValidationError(
+            [{"type": "too_long", "loc": ("body", "messages"), "msg": message}]
+        )
     try:
         return RagChatRequest.model_validate(payload)
     except ValidationError as exc:
@@ -451,9 +528,10 @@ async def rag_chat(
             detail="RAG index not built. Run `python -m serving.rag.ingest` first.",
         )
 
-    # The query is the most recent user turn; history is every turn strictly
+    # The query is the most recent user turn; history is the turns strictly
     # before it, so the query is never duplicated into history when the request
-    # ends with a non-user (assistant/system) turn.
+    # ends with a non-user (assistant/system) turn. The prompt keeps only the
+    # last MAX_HISTORY_MESSAGES of them, so no earlier turn is read.
     query_idx = next(
         (i for i in range(len(body.messages) - 1, -1, -1) if body.messages[i].role == "user"),
         None,
@@ -463,7 +541,8 @@ async def rag_chat(
     query = body.messages[query_idx].content.strip()
     if not query:
         raise HTTPException(status_code=400, detail="Empty user message.")
-    history = [m.model_dump() for m in body.messages[:query_idx]]
+    recent = body.messages[max(0, query_idx - MAX_HISTORY_MESSAGES) : query_idx]
+    history = [m.model_dump() for m in recent]
 
     query_vec = await _embed_query(store, query, settings, on_behalf_of)
     if store.dim and len(query_vec) != store.dim:
@@ -563,20 +642,35 @@ class _IndexedDocs:
 
 
 class _TransportResponse(Response):
-    """Hand the request to the MCP transport, which writes the response itself."""
+    """Hand the request to the MCP transport, which writes the response itself.
 
-    def __init__(self, manager: StreamableHTTPSessionManager) -> None:
+    The route has read the body already, under the caller's intake slot; the
+    transport is handed it as the request's one message.
+    """
+
+    def __init__(self, manager: StreamableHTTPSessionManager, message: bytes) -> None:
         super().__init__()
         self._manager = manager
+        self._message = message
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        await self._manager.handle_request(scope, receive, send)
+        replayed = False
+
+        async def replay() -> Message:
+            nonlocal replayed
+            if replayed:
+                return await receive()
+            replayed = True
+            return {"type": "http.request", "body": self._message, "more_body": False}
+
+        await self._manager.handle_request(scope, replay, send)
 
 
 @router.post("/mcp", include_in_schema=False)
 async def rag_mcp(
     request: Request,
     user: dict[str, Any] = Depends(verify_api_key),
+    limiter: UserConcurrencyLimiter | None = Depends(_concurrency_limiter),
 ) -> Response:
     """Serve the docs index over MCP's streamable HTTP transport."""
     _require_rag_enabled(user)
@@ -591,7 +685,9 @@ async def rag_mcp(
     # for the signed-in user; with user auth off there is no account to name.
     on_behalf_of = user.get("user_id") if user.get("authenticated") else None
     request.state.docs_index = _IndexedDocs(store, settings, on_behalf_of)
-    return _TransportResponse(manager)
+    async with _intake_slot(request, user, limiter):
+        message = await _read_body(request)
+    return _TransportResponse(manager, message)
 
 
 @asynccontextmanager

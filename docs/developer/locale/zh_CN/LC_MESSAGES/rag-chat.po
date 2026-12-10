@@ -221,7 +221,20 @@ msgstr ""
 "`{\"type\":\"sources\", ...}` 事件，再发送 OpenAI 格式的分块，最后是 `[DONE]`；非流式模式返回 `{"
 " answer, sources, model }`。embedding 或生成后端不可用时，返回 `503`。"
 
-#: ../developer/rag-chat.md:54
+#: ../developer/rag-chat.md:53
+msgid ""
+"A chat body is at most 1 MiB (`413` beyond) and holds at most 50 messages"
+" of at most 32,000 characters each (`422` beyond). Every message is "
+"decoded and checked, but only the question, the last user message, and "
+"the six messages before it reach the prompt; the chat page sends no more."
+" As on the inference routes, a caller may have at most four bodies being "
+"read at once; another is answered `429`."
+msgstr ""
+"聊天请求体最大 1 MiB（超出返回 `413`），最多包含 50 条消息，每条最多 32,000 "
+"个字符（超出返回 `422`）。每条消息都会被解码和校验，但只有问题（最后一条用户消息）及其之前的六条消息会进入提示词；聊天页面也只发送这些。与推理路由一样，每个调用方同时最多只能有四个请求体在读取，再多的会得到"
+" `429`。"
+
+#: ../developer/rag-chat.md:55
 msgid "MCP server"
 msgstr "MCP 服务器"
 
@@ -274,7 +287,13 @@ msgstr ""
 "搜索失败（配额用完、embedding 服务不可用）时，以模型能读到的工具错误返回。`features.rag: false` "
 "会和其他端点一起关闭这个服务器。"
 
-#: ../developer/rag-chat.md:70
+#: ../developer/rag-chat.md:71
+msgid ""
+"A message is at most 1 MiB, and counts toward the four bodies a caller "
+"may have being read at once, as a chat body does."
+msgstr "每条消息最大 1 MiB，并和聊天请求体一样，计入调用方同时最多读取的四个请求体。"
+
+#: ../developer/rag-chat.md:73
 msgid ""
 "With `USER_AUTH_ENABLED` off there is no caller to name, so searches embed"
 " on the `RAG_API_KEY` account, as `/v1/rag/chat` does. Anyone who can "

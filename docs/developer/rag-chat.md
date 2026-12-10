@@ -50,6 +50,7 @@ Both authenticate with the dashboard JWT (`get_current_user`), so the Next.js ch
 
 - `GET /v1/rag/status` returns `index_loaded`, `num_chunks`, `embed_model`, `embedder_mode` and `chat_model`.
 - `POST /v1/rag/chat` takes `{ messages, top_k?, stream? }` (`top_k` 1–20). The model is `RAG_CHAT_MODEL`, fixed on the server, so the endpoint cannot reach role-gated models. Streaming (the default) sends a `{"type":"sources", ...}` event, the OpenAI-format chunks, then `[DONE]`; non-streaming returns `{ answer, sources, model }`. If the embedding or generation backend is unavailable, it answers `503`.
+- A chat body is at most 1 MiB (`413` beyond) and holds at most 50 messages of at most 32,000 characters each (`422` beyond). Every message is decoded and checked, but only the question, the last user message, and the six messages before it reach the prompt; the chat page sends no more. As on the inference routes, a caller may have at most four bodies being read at once; another is answered `429`.
 
 ## MCP server
 
@@ -66,6 +67,8 @@ It offers three read-only tools:
 - `read_doc` returns one page as Markdown, read from `RAG_CORPUS_DIR`. Only pages the index names can be read.
 
 A failed search (quota spent, embedding service down) comes back as a tool error the model can read. `features.rag: false` turns the server off with the other endpoints.
+
+A message is at most 1 MiB, and counts toward the four bodies a caller may have being read at once, as a chat body does.
 
 With `USER_AUTH_ENABLED` off there is no caller to name, so searches embed on the `RAG_API_KEY` account, as `/v1/rag/chat` does. Anyone who can reach such a gateway can spend that account's embeddings, including a browser page aimed at an internal-only deployment, since the server does not check the `Host` or `Origin` header.
 
