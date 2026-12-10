@@ -564,6 +564,27 @@ async def test_a_listed_account_is_told_administrator_access_waits_for_an_authen
 
 
 @pytest.mark.asyncio
+async def test_a_listed_account_whose_address_is_unproven_waits_for_no_authenticator(
+    gateway, required, monkeypatch
+):
+    # ADMIN_EMAILS raises an account only once its address is verified, so an
+    # authenticator alone would not make this one an administrator, and its
+    # settings must not say it would; it removes one like any account.
+    settings = get_settings()
+    monkeypatch.setattr(settings_module, "settings", settings)
+    monkeypatch.setattr(settings, "admin_emails", "U-Member@example.test")
+    gateway.accounts[MEMBER]["email_verified"] = False
+    headers = gateway.sign_in(MEMBER)
+    await gateway.enroll(MEMBER, headers)
+
+    status = await gateway.client.get("/auth/two-factor", headers=headers)
+
+    assert (status.json()["enabled"], status.json()["required"]) == (True, False)
+    removed = await gateway.client.delete("/auth/two-factor", headers=headers)
+    assert removed.status_code == 200, removed.text
+
+
+@pytest.mark.asyncio
 async def test_each_session_gives_a_code_before_it_is_an_administrators(gateway, required):
     await gateway.enroll(ADMIN, gateway.sign_in(ADMIN))
     laptop = gateway.sign_in(ADMIN, sid="sess_laptop")

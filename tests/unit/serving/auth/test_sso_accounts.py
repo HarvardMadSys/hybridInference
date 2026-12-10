@@ -312,7 +312,8 @@ async def test_automatic_linking_needs_every_condition(store, monkeypatch, case)
         # On the ADMIN_EMAILS list, still at the default role.
         email = "root@example.edu"
     else:
-        # Every new account is then marked verified without proof.
+        # An address may then be marked verified without proof: sign-up marked
+        # every one so on earlier releases, and those accounts keep the mark.
         monkeypatch.setattr(
             sso_accounts, "email_verification_required", AsyncMock(return_value=False)
         )

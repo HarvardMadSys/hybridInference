@@ -146,9 +146,9 @@ read, and a name shorter than 2 characters once cleaned is not kept.
 With `auto_link` on, an active account with the same email is linked at once
 when the deployment requires email verification, the account's email is
 verified, and the account is not an administrator. Leave it off if the
-deployment has ever run without email verification (accounts registered then
-were marked verified without proof), or if the organization reassigns email
-addresses (a new member would get the previous holder's account).
+deployment ran without email verification on an earlier release (sign-up then
+marked every address verified without proof), or if the organization reassigns
+email addresses (a new member would get the previous holder's account).
 
 An address added to an existing account in **Account Settings** counts as
 verified once that account, signed in, confirms the link mailed to it. Earlier

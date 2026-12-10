@@ -799,7 +799,15 @@ a setting marked **Restart required**.
 `ADMIN_EMAILS` (under **Security** in **Admin → Settings → Sign-in & security**)
 makes the account with a listed address an administrator when it signs in, at
 its next token refresh and when the gateway restarts, as long as it still has
-the default `free` role. You do not need it for the first administrator.
+the default `free` role and its address is verified. You do not need it for the
+first administrator.
+
+An address is verified once its owner follows a verification link mailed to it
+or confirms it in **Account Settings → Email Address**, and so is the address of
+an account that single sign-on or `ops/admin/create_admin.py` created. Sign-up
+never marks an address verified. With `signup_require_email_verification` off an
+account signs in without proving its address, and its **Account Settings** page
+offers to mail it the link.
 
 With `ADMIN_TWO_FACTOR_REQUIRED` on, a listed account is made an administrator
 only once it has an authenticator, as **Admin → Users** gives the role only
@@ -835,14 +843,19 @@ account can use up an inbox's three for an hour, and so keep its owner from
 adding the address for that hour; each request it spends mails the owner a
 link.
 
-```{warning}
-Never combine open signup (`signup_enabled`), disabled email verification
-(`signup_require_email_verification` off) and `ADMIN_EMAILS` on an instance
-others can reach. Without verification, `POST /auth/signup` marks any address
-verified, and the backend promotes a listed address to `admin` on login and on
-every token refresh. Anyone who guesses an `ADMIN_EMAILS` value becomes an
-administrator.
+Earlier releases marked an address verified at sign-up whenever verification
+was off, and **Admin → Users** shows such an address as verified although
+nobody proved it. If your deployment signed accounts up that way, have the
+account prove its address before you list it:
+
+```sql
+UPDATE users SET email_verified = FALSE WHERE id = '<the account id>';
 ```
+
+Its owner then verifies the address with the link its **Account Settings** page
+sends. Turning `signup_require_email_verification` on stops every account whose
+address is unverified, those that signed up while it was off among them, until
+its owner follows such a link, so turn it on only with working mail.
 
 Email verification is on by default and needs working mail: set `SMTP_HOST`,
 `SMTP_USER` and `SMTP_PASSWORD` with `EMAIL_PROVIDER=smtp`, or

@@ -428,7 +428,11 @@ async def issue_account_token(op_store: Any, account: dict[str, Any]) -> tuple[s
     """Mint an access token for one signed-in account; return it and the role it carries."""
     # Bootstrap seed, by the rule login applies (serving.auth.admin_emails).
     user_role = await seed_admin_role(
-        op_store, user_id=account["user_id"], email=account["email"], role=account["role"]
+        op_store,
+        user_id=account["user_id"],
+        email=account["email"],
+        role=account["role"],
+        email_verified=account.get("email_verified"),
     )
     access_token, jti = create_access_token(
         user_id=account["user_id"],

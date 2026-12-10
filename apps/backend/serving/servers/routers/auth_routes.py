@@ -303,8 +303,11 @@ async def signup(
 ) -> SignupResponse:
     """Register a new user account.
 
-    Creates a new user with email and password. Sends verification email if SMTP is configured.
-    User must verify email before they can generate an API key.
+    Creates a new user with email and password, its address unverified. While
+    the deployment requires verification (``SIGNUP_REQUIRE_EMAIL_VERIFICATION``)
+    and mail is configured, a verification link is sent, and the account signs
+    in once it is followed. Without the requirement it signs in at once, and its
+    address is still proven only by such a link.
 
     Per-IP signup rate limits are configurable via
     settings.signup_rate_limit_per_hour and signup_rate_limit_per_day.
@@ -402,10 +405,13 @@ async def signup(
         initial_status = "pending_approval"
     require_approval = initial_status == "pending_approval"
 
-    # Create user. When email verification is not required there is no
-    # verification flow, so mark the email verified up front. Otherwise users
-    # created while verification is disabled would be stuck as unverified and
-    # locked out if verification is later re-enabled.
+    # Create user. The address is unproven until its owner follows a link
+    # mailed to it, whether or not the deployment asks for that before sign-in:
+    # whoever signs up can type any address. Without the requirement the
+    # account signs in all the same, and what trusts a proven address
+    # (ADMIN_EMAILS, application keys, identity tokens, account notices)
+    # waits for the link, which POST /auth/resend-verification sends. Turning
+    # the requirement on later asks such an account for it at sign-in.
     user_id = generate_ulid()
     password_hash_str = await password_utils.hash_password_async(body.password)
 
@@ -414,7 +420,7 @@ async def signup(
         email=body.email,
         password_hash=password_hash_str,
         user_name=body.user_name,
-        email_verified=not require_verification,
+        email_verified=False,
         status=initial_status,
         signup_reason=(body.use_case or "").strip() or None,
         signup_consent=signup_consent,
@@ -687,10 +693,15 @@ async def login(
         await _record("failure", failure_reason="browser_account_limit", user_id=user_row["id"])
         raise exc
 
-    # Bootstrap seed: an ADMIN_EMAILS account still at the default 'free' is
-    # made an administrator, once it has an authenticator where they need one.
+    # Bootstrap seed: an ADMIN_EMAILS account still at the default 'free',
+    # whose address is verified, is made an administrator, once it has an
+    # authenticator where they need one.
     user_role = await seed_admin_role(
-        op_store, user_id=user_row["id"], email=user_row["email"], role=user_row["role"]
+        op_store,
+        user_id=user_row["id"],
+        email=user_row["email"],
+        role=user_row["role"],
+        email_verified=user_row["email_verified"],
     )
 
     # Stored only while the account still has the password checked above. A

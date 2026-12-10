@@ -1342,10 +1342,11 @@ class PostgresOperationalStore(
         The tables come from the schema migrations. This is configuration, so
         it runs at every start: an address added to the setting promotes its
         account the next time the gateway starts, as long as the account still
-        has the default role. An account without an email never matches.
-        While ``ADMIN_TWO_FACTOR_REQUIRED`` is on, only an account with a
-        confirmed authenticator is promoted: the rule sign-in and every token
-        apply (``serving.auth.admin_emails``), here in one statement.
+        has the default role and its address is verified. An account without
+        an email never matches. While ``ADMIN_TWO_FACTOR_REQUIRED`` is on, only
+        an account with a confirmed authenticator is promoted: the rule sign-in
+        and every token apply (``serving.auth.admin_emails``), here in one
+        statement.
         """
         settings = get_settings()
         admin_emails = _parse_admin_emails(settings.admin_emails or "")
@@ -1355,7 +1356,7 @@ class PostgresOperationalStore(
             tag = await conn.execute(
                 "UPDATE users SET role = 'admin' "
                 "WHERE lower(trim(email)) = ANY($1::text[]) "
-                "AND role IN ('free') "
+                "AND role IN ('free') AND email_verified "
                 "AND (NOT $2::boolean OR EXISTS ("
                 "SELECT 1 FROM user_two_factor t "
                 "WHERE t.user_id = users.id AND t.confirmed_at IS NOT NULL))",

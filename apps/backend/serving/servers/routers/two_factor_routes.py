@@ -109,13 +109,17 @@ def _required(current_user: dict[str, Any]) -> bool:
     """Whether administrator access waits on this account's authenticator.
 
     Where the deployment requires a second factor of administrators: for an
-    administrator, and for an ``ADMIN_EMAILS`` account still at its own role,
-    which is made one only once it has an authenticator
-    (:mod:`serving.auth.admin_emails`).
+    administrator, and for an ``ADMIN_EMAILS`` account still at its own role
+    with a verified address, which is made one only once it has an
+    authenticator (:mod:`serving.auth.admin_emails`).
     """
     return admin_two_factor_required() and (
         bool(current_user["is_admin"])
-        or awaits_promotion(current_user.get("email"), current_user.get("role"))
+        or awaits_promotion(
+            current_user.get("email"),
+            current_user.get("role"),
+            current_user.get("email_verified"),
+        )
     )
 
 

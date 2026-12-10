@@ -1,8 +1,8 @@
 """The ``ADMIN_EMAILS`` seed at a gateway start, against real PostgreSQL.
 
 ``PostgresOperationalStore.initialize`` gives the admin role to the listed
-accounts still at ``free``, in one statement, by the rule
-``serving.auth.admin_emails`` applies at sign-in and at every token: while
+accounts still at ``free`` whose address is verified, in one statement, by the
+rule ``serving.auth.admin_emails`` applies at sign-in and at every token: while
 ``ADMIN_TWO_FACTOR_REQUIRED`` is on, only an account with a confirmed
 authenticator is raised. The setting is read from the environment alone, so
 turning it on means a restart, and that restart runs this seed.
@@ -23,6 +23,7 @@ pytest_plugins = ["tests.fixtures.auth_backend"]
 pytestmark = [pytest.mark.dbtest, pytest.mark.asyncio]
 
 ENROLLED = "enrolled@example.edu"
+UNPROVEN = "unproven@example.edu"
 PENDING = "pending@example.edu"
 WITHOUT = "without@example.edu"
 GIVEN = "given@example.edu"
@@ -39,30 +40,39 @@ def listed(auth_env, monkeypatch):
     """Every address but ``UNLISTED`` is on ``ADMIN_EMAILS``, one of them in capitals."""
     settings = get_settings()
     monkeypatch.setattr(
-        settings, "admin_emails", ", ".join([ENROLLED.upper(), PENDING, WITHOUT, GIVEN])
+        settings,
+        "admin_emails",
+        ", ".join([ENROLLED.upper(), UNPROVEN, PENDING, WITHOUT, GIVEN]),
     )
     return settings
 
 
 async def _accounts(store: PostgresOperationalStore) -> None:
-    """One account for each case: an authenticator, a setup never confirmed, neither."""
-    emails = (ENROLLED, PENDING, WITHOUT, GIVEN, UNLISTED)
-    ids = {email: (await seed_test_user(store, email=email))["id"] for email in emails}
+    """One account for each case: an authenticator, a setup never confirmed, neither.
+
+    ``UNPROVEN`` has an authenticator too, and an address nobody proved.
+    """
+    emails = (ENROLLED, UNPROVEN, PENDING, WITHOUT, GIVEN, UNLISTED)
+    ids = {
+        email: (await seed_test_user(store, email=email, email_verified=email != UNPROVEN))["id"]
+        for email in emails
+    }
     await store.update_user_fields(ids[GIVEN], role="internal")
     shown = {}
-    for email in (PENDING, ENROLLED):
+    for email in (PENDING, ENROLLED, UNPROVEN):
         shown[email] = tf.encrypt_secret(tf.generate_secret())
         await store.set_pending_two_factor(
             ids[email], shown[email], sid="enrolling", ttl_seconds=600, attempts=5
         )
-    assert await store.confirm_two_factor(
-        ids[ENROLLED],
-        pending_secret_encrypted=shown[ENROLLED],
-        step=tf.current_step(),
-        recovery_code_hashes=[],
-        sid="enrolling",
-        environment="browser",
-    )
+    for email in (ENROLLED, UNPROVEN):
+        assert await store.confirm_two_factor(
+            ids[email],
+            pending_secret_encrypted=shown[email],
+            step=tf.current_step(),
+            recovery_code_hashes=[],
+            sid="enrolling",
+            environment="browser",
+        )
 
 
 async def _roles(pool) -> dict[str, str]:
@@ -82,6 +92,7 @@ async def test_with_a_second_factor_required_only_an_account_with_an_authenticat
 
     assert await _roles(pool) == {
         ENROLLED: "admin",
+        UNPROVEN: "free",
         PENDING: "free",
         WITHOUT: "free",
         GIVEN: "internal",
@@ -89,7 +100,7 @@ async def test_with_a_second_factor_required_only_an_account_with_an_authenticat
     }
 
 
-async def test_without_the_requirement_every_listed_free_account_is_raised(
+async def test_without_the_requirement_every_listed_free_proven_account_is_raised(
     pool, listed, monkeypatch
 ):
     monkeypatch.setattr(listed, "admin_two_factor_required", False)
@@ -100,6 +111,7 @@ async def test_without_the_requirement_every_listed_free_account_is_raised(
 
     assert await _roles(pool) == {
         ENROLLED: "admin",
+        UNPROVEN: "free",
         PENDING: "admin",
         WITHOUT: "admin",
         GIVEN: "internal",

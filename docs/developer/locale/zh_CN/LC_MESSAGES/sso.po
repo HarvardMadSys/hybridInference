@@ -482,18 +482,18 @@ msgstr ""
 msgid "Link existing accounts without asking"
 msgstr "不询问就关联已有账号"
 
-#: ../developer/sso.md:99
+#: ../developer/sso.md:135
 msgid ""
 "With `auto_link` on, an active account with the same email is linked at "
-"once when the deployment requires email verification, the account's email"
-" is verified, and the account is not an administrator. Leave it off if "
-"the deployment has ever run without email verification (accounts "
-"registered then were marked verified without proof), or if the "
-"organization reassigns email addresses (a new member would get the "
-"previous holder's account)."
+"once when the deployment requires email verification, the account's email "
+"is verified, and the account is not an administrator. Leave it off if the "
+"deployment ran without email verification on an earlier release (sign-up "
+"then marked every address verified without proof), or if the organization "
+"reassigns email addresses (a new member would get the previous holder's "
+"account)."
 msgstr ""
 "开启 `auto_link` "
-"后，当部署要求邮箱验证、账号邮箱已验证且账号不是管理员时，邮箱相同的活跃账号会被立即关联。以下两种情况请保持关闭：部署曾在不要求邮箱验证的情况下运行过（那段时间注册的账号未经验证就被标记为已验证）；或者组织会把邮箱地址重新分配给别人（新成员会拿到前任持有者的账号）。"
+"后，当部署要求邮箱验证、账号邮箱已验证且账号不是管理员时，邮箱相同的活跃账号会被立即关联。以下两种情况请保持关闭：部署在早期版本上曾不要求邮箱验证运行过（那时注册会不经验证就把每个地址标记为已验证）；或者组织会把邮箱地址重新分配给别人（新成员会拿到前任持有者的账号）。"
 
 #: ../developer/sso.md:106
 msgid ""

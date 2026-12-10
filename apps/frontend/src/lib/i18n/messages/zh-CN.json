@@ -387,6 +387,10 @@
     "source": "Confirms that this change is yours.",
     "text": "用来确认这次修改是你本人操作的。"
   },
+  "auth.email_bind.not_verified": {
+    "source": "Not verified",
+    "text": "未验证"
+  },
   "auth.email_bind.password_required": {
     "source": "Enter your current password to confirm this change.",
     "text": "请输入当前密码，确认是你本人在操作。"
@@ -407,9 +411,21 @@
     "source": "We sent a link to {email}. Open it in a browser where you are signed in to this account, and confirm there to add the address.",
     "text": "链接已发送到 {email}。请在登录了当前账户的浏览器里打开它，并在页面上确认，地址才会添加。"
   },
+  "auth.email_bind.send_verification": {
+    "source": "Send a verification link",
+    "text": "发送验证链接"
+  },
+  "auth.email_bind.unverified_hint": {
+    "source": "This address is not verified yet.",
+    "text": "这个地址还没有验证。"
+  },
   "auth.email_bind.updated": {
     "source": "Email address updated successfully.",
     "text": "邮箱地址已更新。"
+  },
+  "auth.email_bind.verification_sent": {
+    "source": "We sent a verification link to {email}. Follow it to verify the address.",
+    "text": "验证链接已发送到 {email}。打开链接即可验证这个地址。"
   },
   "auth.forgot.back_to_login": {
     "source": "Back to Login",
@@ -6864,6 +6880,10 @@
   "settings.email.description_unbound": {
     "source": "Bind an email address to receive notifications and sign in with email.",
     "text": "绑定邮箱后，可以收到账户通知，也能用邮箱登录。"
+  },
+  "settings.email.description_unverified": {
+    "source": "The email address you sign in with. Verify it to receive account notifications.",
+    "text": "你用来登录的邮箱。验证之后才会收到账户通知。"
   },
   "settings.email.title": {
     "source": "Email Address",

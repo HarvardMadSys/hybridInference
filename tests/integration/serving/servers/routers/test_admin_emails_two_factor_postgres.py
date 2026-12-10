@@ -166,6 +166,21 @@ async def test_sign_in_raises_a_listed_account_that_has_an_authenticator(
     assert (owed.status_code, owed.json()["error_code"]) == (403, "TWO_FACTOR_REQUIRED")
 
 
+async def test_an_authenticator_does_not_raise_a_listed_account_whose_address_is_unproven(
+    auth_client, require_db, listed
+):
+    # Whoever signed up typed the address, and with verification off nothing
+    # proved it: the role waits for its owner, whoever added the authenticator.
+    user = await seed_test_user(require_db, email=listed, email_verified=False)
+    await _enroll(require_db, user["id"])
+
+    signed_in = await _sign_in(auth_client, user)
+
+    assert (signed_in["user"]["role"], signed_in["user"]["is_admin"]) == ("free", False)
+    await _refresh(auth_client)
+    assert await _role(require_db, user["id"]) == "free"
+
+
 async def test_switching_to_a_listed_account_without_an_authenticator_keeps_its_role(
     auth_client, require_db, listed
 ):

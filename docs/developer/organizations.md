@@ -59,11 +59,11 @@ account, so its identity provider decides who can sign in.
   every way in, so that it can sign in when the identity provider is not
   available. An address in `ADMIN_EMAILS` counts when the account has the
   role. The account gets it at the next start of the gateway or at its next
-  sign-in or token refresh, while its role is still `free`. With
-  `ADMIN_TWO_FACTOR_REQUIRED` on it also needs an authenticator first, which a
-  member cannot add without a password: give a member the role on the host
-  with `ops/admin/create_admin.py`, after which it can set a password and add
-  one.
+  sign-in or token refresh, while its role is still `free` and its address is
+  verified. With `ADMIN_TWO_FACTOR_REQUIRED` on it also needs an authenticator
+  first, which a member cannot add without a password: give a member the role
+  on the host with `ops/admin/create_admin.py`, after which it can set a
+  password and add one.
 - An API key is not a sign-in. The keys of a member work until the member is
   removed or a key is revoked.
 - `python -m serving.auth.reset_password` refuses a member too.

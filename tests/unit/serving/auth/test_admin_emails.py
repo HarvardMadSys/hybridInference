@@ -1,9 +1,9 @@
 """Which accounts ``ADMIN_EMAILS`` makes administrators, and when (``serving.auth.admin_emails``).
 
-It is a seed: only a listed account still at ``free`` is raised. While
-``ADMIN_TWO_FACTOR_REQUIRED`` is on, it is raised only once it has a confirmed
-authenticator, as **Admin → Users** gives the role only then; the
-authenticator is read only when that is the question.
+It is a seed: only a listed account still at ``free``, whose address is
+verified, is raised. While ``ADMIN_TWO_FACTOR_REQUIRED`` is on, it is raised
+only once it has a confirmed authenticator, as **Admin → Users** gives the role
+only then; the authenticator is read only when that is the question.
 """
 
 from __future__ import annotations
@@ -47,8 +47,10 @@ def _store(two_factor=None):
     return store
 
 
-async def _seed(store, *, email=LISTED, role="free"):
-    return await admin_emails.seed_admin_role(store, user_id="u-1", email=email, role=role)
+async def _seed(store, *, email=LISTED, role="free", email_verified=True):
+    return await admin_emails.seed_admin_role(
+        store, user_id="u-1", email=email, role=role, email_verified=email_verified
+    )
 
 
 @pytest.mark.asyncio
@@ -89,6 +91,23 @@ async def test_any_other_account_keeps_its_role_and_is_not_read(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("email_verified", [False, None], ids=["unverified", "unset"])
+@pytest.mark.parametrize("two_factor_required", [False, True], ids=["optional", "required"])
+async def test_a_listed_account_whose_address_is_unproven_keeps_its_role(
+    deployment, two_factor_required, email_verified
+):
+    # Whoever signs up types the address: the role waits for its owner to
+    # prove it, whatever the account's authenticator.
+    deployment(two_factor_required=two_factor_required)
+    store = _store(CONFIRMED)
+
+    assert await _seed(store, email_verified=email_verified) == "free"
+
+    store.update_user_fields.assert_not_awaited()
+    store.get_two_factor.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("row", "expected"),
     [(None, "free"), (SHOWN_ONLY, "free"), (CONFIRMED, "admin")],
@@ -110,15 +129,17 @@ async def test_with_a_second_factor_required_only_an_authenticator_raises_it(
 
 
 @pytest.mark.parametrize(
-    ("email", "role", "expected"),
+    ("email", "role", "email_verified", "expected"),
     [
-        (LISTED.upper(), "free", True),
-        (LISTED, None, True),
-        (LISTED, "internal", False),
-        (LISTED, "admin", False),
-        ("nobody@example.edu", "free", False),
-        (None, "free", False),
+        (LISTED.upper(), "free", True, True),
+        (LISTED, None, True, True),
+        (LISTED, "free", False, False),
+        (LISTED, "free", None, False),
+        (LISTED, "internal", True, False),
+        (LISTED, "admin", True, False),
+        ("nobody@example.edu", "free", True, False),
+        (None, "free", True, False),
     ],
 )
-def test_awaits_promotion(deployment, email, role, expected):
-    assert admin_emails.awaits_promotion(email, role) is expected
+def test_awaits_promotion(deployment, email, role, email_verified, expected):
+    assert admin_emails.awaits_promotion(email, role, email_verified) is expected

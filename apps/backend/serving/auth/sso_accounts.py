@@ -120,17 +120,22 @@ def email_trusted(provider: SsoProvider, identity: ExternalIdentity) -> bool:
 
 
 def is_administrator(user: dict[str, Any]) -> bool:
-    """Whether an account is an administrator, or will become one on its next token."""
+    """Whether an account is an administrator, or has an ``ADMIN_EMAILS`` address.
+
+    Such an address makes the account one on its next token once the address
+    is verified (:mod:`serving.auth.admin_emails`).
+    """
     return user.get("role") == "admin" or is_admin_email(user.get("email"))
 
 
 async def may_auto_link(provider: SsoProvider, user: dict[str, Any]) -> bool:
     """Whether an identity may be linked to *user* without its owner accepting.
 
-    The account's ``email_verified`` flag alone is not proof: a deployment
-    that does not require verification marks every new account verified. So
-    the deployment must require verification now, and an administrator is
-    never linked without accepting.
+    The account's ``email_verified`` flag alone is not proof: sign-up used to
+    mark every new address verified while the deployment did not require
+    verification, and older accounts keep that mark. So the deployment must
+    require verification now, and an administrator is never linked without
+    accepting.
     """
     return bool(
         provider.auto_link
