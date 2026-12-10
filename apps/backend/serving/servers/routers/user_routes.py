@@ -26,7 +26,6 @@ from serving.audit import AuditTarget
 from serving.auth import research_consent, sso_accounts
 from serving.auth.signup_policy import research_consent_required
 from serving.exceptions import (
-    AmbiguousAPIKeyError,
     APIKeyLimitReachedError,
     KeyOwnerSuspendedError,
     PreferencesTooLargeError,
@@ -42,7 +41,6 @@ from serving.schemas import ModelList
 from serving.schemas_auth import (
     APIKeyCreateRequest,
     APIKeyDeleteResponse,
-    APIKeyInfo,
     APIKeyListItem,
     APIKeyListResponse,
     APIKeyRegenerateResponse,
@@ -757,38 +755,6 @@ async def create_api_key(
     )
 
 
-@router.get("/api-keys", response_model=APIKeyInfo)
-async def get_api_key_info(
-    current_user=Depends(get_current_user),
-    op_store=Depends(get_operational_store),
-) -> APIKeyInfo:
-    """Get current user's newest active API key information.
-
-    Kept for clients written when an account held one key; the console lists
-    every key through ``GET /user/api-keys/all``. Full keys are only returned
-    at creation/regeneration time.
-    """
-    if not op_store:
-        raise HTTPException(status_code=500, detail="Database not available")
-
-    key_row = await op_store.get_active_key_by_account(current_user["user_id"])
-
-    if not key_row:
-        raise HTTPException(status_code=404, detail="No active API key found")
-
-    return APIKeyInfo(
-        has_key=True,
-        api_key=None,
-        key_prefix=key_row["key_prefix"],
-        key_masked=mask_key_prefix(key_row["key_prefix"]),
-        created_at=key_row["created_at"],
-        last_used_at=key_row["last_used_at"],
-        status=key_row["status"],
-        project_id=key_row.get("project_id"),
-        project_name=key_row.get("project_name"),
-    )
-
-
 @router.get("/api-keys/all", response_model=APIKeyListResponse)
 async def list_api_keys(
     current_user=Depends(get_current_user),
@@ -1197,7 +1163,7 @@ async def delete_api_key(
 async def _rotate_api_key(
     request: Request,
     current_user: dict[str, Any],
-    old_key_prefix: str | None,
+    old_key_prefix: str,
     op_store: Any,
     db_logger: Any,
 ) -> APIKeyRegenerateResponse:
@@ -1205,26 +1171,18 @@ async def _rotate_api_key(
 
     It stays the same key: its name, limits, the account's quota (a rotation
     is not a reason to reset a limit an admin granted), what it has spent
-    against its budgets and its request history all carry on. An *old_key_prefix* of
-    None means the account's only active key, which the store picks under
-    the account lock; 409 when there are several. 404 when the account has
-    no such active key.
+    against its budgets and its request history all carry on. 404 when the
+    account has no such active key.
     """
     api_key = generate_api_key()
     key_prefix = api_key[:12]
-    try:
-        rotated = await op_store.rotate_key(
-            current_user["user_id"],
-            old_key_prefix,
-            new_key_hash=hash_api_key(api_key),
-            new_key_prefix=key_prefix,
-            api_key_encrypted=encrypt_api_key(api_key),
-        )
-    except AmbiguousAPIKeyError as exc:
-        raise HTTPException(
-            status_code=409,
-            detail="You have several active API keys; regenerate one by its prefix.",
-        ) from exc
+    rotated = await op_store.rotate_key(
+        current_user["user_id"],
+        old_key_prefix,
+        new_key_hash=hash_api_key(api_key),
+        new_key_prefix=key_prefix,
+        api_key_encrypted=encrypt_api_key(api_key),
+    )
     if not rotated:
         raise HTTPException(status_code=404, detail="No active API key found")
     old_key_prefix = rotated["old_key_prefix"]
@@ -1248,25 +1206,6 @@ async def _rotate_api_key(
         warning="Save this API key now. It will not be shown again.",
         old_key_prefix=old_key_prefix,
     )
-
-
-@router.post("/api-keys/regenerate", response_model=APIKeyRegenerateResponse)
-async def regenerate_api_key(
-    request: Request,
-    current_user=Depends(get_current_user),
-    op_store=Depends(get_operational_store),
-    db_logger=Depends(get_db_logger),
-) -> APIKeyRegenerateResponse:
-    """Regenerate the current user's only active API key.
-
-    Kept for clients written when an account held one key. With several
-    active keys it cannot tell which one is meant and answers 409; use
-    ``POST /user/api-keys/{key_prefix}/regenerate`` instead.
-    """
-    if not op_store:
-        raise HTTPException(status_code=500, detail="Database not available")
-
-    return await _rotate_api_key(request, current_user, None, op_store, db_logger)
 
 
 @router.post("/api-keys/{key_prefix}/regenerate", response_model=APIKeyRegenerateResponse)

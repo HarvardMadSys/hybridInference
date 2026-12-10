@@ -152,10 +152,6 @@ Limit validation on write:
   An id the account cannot use, or an empty list, is rejected with 422. `null`
   means all models.
 
-The legacy `POST /user/api-keys/regenerate` rotates the only active key and
-answers 409 when the account has several. `GET /user/api-keys` returns the
-newest active key.
-
 The console has a key detail page (`/dashboard/keys/{key_prefix}`) with spend
 against budgets and the limits form, and a project list and editor.
 

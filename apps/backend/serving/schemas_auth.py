@@ -512,20 +512,6 @@ class APIKeyResponse(BaseModel):
     created_at: datetime
 
 
-class APIKeyInfo(BaseModel):
-    """API key information (masked)."""
-
-    has_key: bool
-    api_key: str | None = None
-    key_prefix: str | None = None
-    key_masked: str | None = None
-    created_at: datetime | None = None
-    last_used_at: datetime | None = None
-    status: str | None = None
-    project_id: str | None = None
-    project_name: str | None = None
-
-
 class APIKeyListItem(MoneyResponse):
     """Single API key record for the current user."""
 
