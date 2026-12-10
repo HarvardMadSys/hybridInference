@@ -42,32 +42,18 @@ AUTH = {"Authorization": "Bearer test-admin"}
 _NOW = datetime(2025, 6, 15, tzinfo=UTC)
 
 
-def test_probe_error_reason_detects_featherless_plan_api_disabled():
+@pytest.mark.parametrize("as_bytes", [False, True], ids=["text-body", "bytes-body"])
+def test_probe_error_reason_detects_featherless_plan_api_disabled(as_bytes):
     exc = aiohttp.ClientResponseError(
         request_info=MagicMock(),
         history=(),
         status=403,
         message="Forbidden",
     )
-    exc.error_body = (  # type: ignore[attr-defined]
+    body = (
         '{"error":{"message":"' + FEATHERLESS_PLAN_API_DISABLED_MESSAGE + '","type":"forbidden"}}'
     )
-
-    assert probe_error_reason(exc) == "plan_api_disabled"
-
-
-def test_probe_error_reason_decodes_bytes_error_body():
-    exc = aiohttp.ClientResponseError(
-        request_info=MagicMock(),
-        history=(),
-        status=403,
-        message="Forbidden",
-    )
-    exc.error_body = (  # type: ignore[attr-defined]
-        b'{"error":{"message":"'
-        + FEATHERLESS_PLAN_API_DISABLED_MESSAGE.encode("utf-8")
-        + b'","type":"forbidden"}}'
-    )
+    exc.error_body = body.encode("utf-8") if as_bytes else body  # type: ignore[attr-defined]
 
     assert probe_error_reason(exc) == "plan_api_disabled"
 
