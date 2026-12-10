@@ -66,12 +66,15 @@ async def seed_admin_role(
     """Return the role to sign *user_id* in with, raising it to ``admin`` first if listed.
 
     The answer is *role* (``free`` when unset), unless :func:`awaits_promotion`
-    holds and the store raises the account
+    holds. Then the store tries to raise the account
     (:meth:`~serving.storage.base.OperationalStore.promote_listed_account`,
     told what *trigger* it is for the audit row): a write that requires again
     the address, its verification, the default role and, while administrators
-    need a second factor, a confirmed authenticator. Only then is the answer
-    ``admin``. Nothing is read or written for any other account.
+    need a second factor, a confirmed authenticator. If it raised the account
+    the answer is ``admin``; if not, the account is read again and the answer
+    is the role it holds now, which another sign-in or the start-up seed may
+    have raised, or an administrator changed, since *role* was read. Nothing
+    is read or written for any other account.
     """
     user_role = role or "free"
     if not awaits_promotion(email, user_role, email_verified):
@@ -86,16 +89,21 @@ async def seed_admin_role(
         logger.info(f"Bootstrap-seeded user {user_id} to admin (ADMIN_EMAILS)")
         return "admin"
     # Not raised: the account has no authenticator while administrators need
-    # one, or it changed after it was read (another role, another address).
-    # Administrator access needs a code from an authenticator, so the role
-    # waits for the account to have one. Whose it is, this cannot tell: anyone
-    # with the account's password who adds theirs is raised too, which is why
+    # one, or it changed after it was read (another role, another address, or
+    # raised already by another sign-in or the start-up seed). Administrator
+    # access needs a code from an authenticator, so the role waits for the
+    # account to have one. Whose it is, this cannot tell: anyone with the
+    # account's password who adds theirs is raised too, which is why
     # deployment.md asks the owner to add one before the address is listed.
-    # Debug: it is decided again at every sign-in and token refresh.
+    # The token carries the role the account holds now, not the one read
+    # before the write. Debug: it is decided again at every sign-in and token
+    # refresh.
+    current = await op_store.get_user_by_id(user_id)
+    current_role = (current or {}).get("role") or user_role
     logger.debug(
-        "ADMIN_EMAILS account %s stays %s (no authenticator while one is required, "
-        "or the account changed)",
+        "ADMIN_EMAILS account %s not raised here; it holds %s (no authenticator while one "
+        "is required, or the account changed)",
         user_id,
-        user_role,
+        current_role,
     )
-    return user_role
+    return current_role

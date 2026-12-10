@@ -65,8 +65,10 @@ def not_platform_administrator(account: str) -> str:
     :data:`_SSO_ONLY_ACCOUNT`, :func:`is_protected` and
     :func:`serving.organizations.is_platform_administrator`. *account* is the
     alias of the account's row. An ``ADMIN_EMAILS`` address is one once it has
-    the role: an account whose role is ``free`` gets it at the next start of the
-    gateway or at its next sign-in. An account with a listed address and
+    the role: an account whose role is ``free`` and whose address is verified
+    gets it at the next start of the gateway or at its next sign-in or token,
+    while ``ADMIN_TWO_FACTOR_REQUIRED`` is on only once it has an authenticator
+    (:mod:`serving.auth.admin_emails`). An account with a listed address and
     another role does not get it, and a suspension applies to it.
 
     Two rules of an organization leave a platform administrator out, and so
@@ -482,8 +484,9 @@ async def lock_for_sign_in(conn: Any) -> None:
 #: A member that is not a platform administrator, as ``users u``: the account
 #: that signs in through single sign-on only. The role decides, as everywhere an
 #: organization asks (:func:`is_protected`): an ``ADMIN_EMAILS`` address is a
-#: platform administrator once it has the role, which it gets at the next start
-#: of the gateway or at its next sign-in.
+#: platform administrator once it has the role, which a verified address gets
+#: at the next start of the gateway or at its next sign-in or token
+#: (:mod:`serving.auth.admin_emails`).
 _SSO_ONLY_ACCOUNT = "u.role IS DISTINCT FROM 'admin'"
 
 

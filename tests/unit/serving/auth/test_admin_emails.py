@@ -5,8 +5,9 @@ verified, is raised. For such an account, as it was read, ``seed_admin_role``
 asks the store for one conditional write
 (``OperationalStore.promote_listed_account``), saying whether an
 authenticator is required (``ADMIN_TWO_FACTOR_REQUIRED``) and what the token
-is for; it signs the account in as an administrator only when that write
-raised it. Any other account is answered without the store. What the write
+is for; it signs the account in as an administrator when that write raised
+it. When it did not, the account is read again and signs in at the role it
+holds then. Any other account is answered without the store. What the write
 decides, the audit row it leaves and a role changed in between are covered
 against PostgreSQL (``tests/integration/serving/storage/test_admin_emails_seed_postgres.py``).
 """
@@ -43,10 +44,11 @@ def deployment(monkeypatch):
     return configure
 
 
-def _store(*, raised: bool = True):
-    """A store whose conditional write answers *raised*; it has no other method."""
+def _store(*, raised: bool = True, row: dict | None = None):
+    """A store whose conditional write answers *raised* and whose account read gives *row*."""
     store = MagicMock(spec=OperationalStore)
     store.promote_listed_account = AsyncMock(return_value=raised)
+    store.get_user_by_id = AsyncMock(return_value=row)
     return store
 
 
@@ -88,19 +90,31 @@ async def test_a_listed_free_account_is_raised_by_one_conditional_write(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("row", "expected"),
+    [
+        ({"role": "free"}, "free"),
+        ({"role": "internal"}, "internal"),
+        ({"role": "admin"}, "admin"),
+        (None, "free"),
+    ],
+    ids=["not-raised", "given-another-role", "raised-elsewhere", "gone"],
+)
 @pytest.mark.parametrize("two_factor_required", [False, True], ids=["optional", "required"])
-async def test_an_account_the_write_does_not_raise_signs_in_at_the_role_it_was_read_with(
-    deployment, two_factor_required
+async def test_an_account_the_write_does_not_raise_signs_in_at_the_role_it_holds_now(
+    deployment, two_factor_required, row, expected
 ):
     # No authenticator while one is required, or the account changed after it
-    # was read: an administrator gave it another role, or its address changed.
-    # Its token must not carry a role the account does not hold.
+    # was read: an administrator gave it another role, or another sign-in or
+    # the start-up seed raised it first. Its token carries neither a role the
+    # account does not hold nor the stale one read before the write.
     deployment(two_factor_required=two_factor_required)
-    store = _store(raised=False)
+    store = _store(raised=False, row=row)
 
-    assert await _seed(store) == "free"
+    assert await _seed(store) == expected
 
     store.promote_listed_account.assert_awaited_once()
+    store.get_user_by_id.assert_awaited_once_with("u-1")
 
 
 @pytest.mark.asyncio

@@ -860,15 +860,21 @@ refused like an address another account holds, and so is its confirmation if
 the address was listed in the meantime. To make an existing account an
 administrator, give it the role in **Admin → Users**. Before you list an address
 that already belongs to an account, check there whose account it is: the role
-goes to whichever account holds the address.
+goes to whichever account holds the address. List it only once that account
+has verified the address and you know the account is its owner's: the account
+is made an administrator as soon as its address is verified, whoever asked for
+the link.
 
 **Account Settings → Email Address** mails one inbox at most three links an
 hour, however its address is spelled (with a `+tag`, or with dots at Gmail),
 and one account can ask for at most five an hour. Each client address shares
 ten an hour with the password-reset and verification mail. Any signed-in
 account can use up an inbox's three for an hour, and so keep its owner from
-adding the address for that hour; each request it spends mails the owner a
-link.
+adding the address for that hour. A request counts before the address is
+looked up, so that a refusal does not say whether the address is taken: a
+request for an address no other account holds mails the owner a link, but one
+for an address another account holds, or a listed one, mails nothing, and the
+owner is not told.
 
 Earlier releases marked an address verified at sign-up whenever verification
 was off, and **Admin → Users** shows such an address as verified although

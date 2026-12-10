@@ -33,8 +33,11 @@ that person's own inbox (a new one each time, and the links mailed before it
 stay good until they expire). The per-address window also bounds how many
 links an account collects. A signed-in account can use up the bind window of
 someone else's inbox, and so hold back that person's own bind of the address
-for an hour; each request it spends mails that person a link, which adds
-nothing unless the account that asked confirms it.
+for an hour. A bind is counted before the address is looked up, so that a
+refusal does not say whether it is taken: a request for an address no other
+account holds mails that person a link, which adds nothing unless the account
+that asked confirms it, but one for an address another account holds, or an
+``ADMIN_EMAILS`` address, mails nothing, and that person is not told.
 
 A request whose client address could not be resolved -- every browser behind
 the console's proxy without trusted-proxy settings is ``"unknown"`` -- is not

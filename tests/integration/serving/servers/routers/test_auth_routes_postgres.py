@@ -879,11 +879,60 @@ class TestRoleBootstrap:
             )
 
         assert response.status_code == 200, response.text
-        # The token is not an administrator's, and the role given stays.
+        # The token is not an administrator's: it carries the role given, which stays.
         claims = verify_access_token(response.json()["access_token"])
-        assert (claims["role"], claims.get("is_admin", False)) == ("free", False)
+        assert (claims["role"], claims.get("is_admin", False)) == ("internal", False)
         assert await _get_user_role(operational_store, user_id) == "internal"
         assert await _promotions(operational_store, user_id) == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("path", ["sign-in", "refresh"])
+    async def test_bootstrap_signs_in_an_account_another_request_raised_first_as_admin(
+        self,
+        auth_app_client: AsyncClient,
+        auth_backend,
+        auth_test_user,
+        monkeypatch,
+        path,
+    ) -> None:
+        """A promotion that lands between the read and the write is the one recorded.
+
+        The route read the account listed and at ``free``, and another sign-in
+        raised it before this write: this write finds nothing to raise and
+        records nothing, and the token carries the role the account holds.
+        """
+        operational_store, _, _, _ = auth_backend
+        user_id = auth_test_user["id"]
+        monkeypatch.setattr(settings_module.settings, "admin_emails", auth_test_user["email"])
+        await _set_user_role(operational_store, user_id, "free")
+        write = operational_store.promote_listed_account
+
+        async def another_sign_in_raises_it_first(*args, **kwargs):
+            assert await write(*args, **{**kwargs, "trigger": "startup"})
+            return await write(*args, **kwargs)
+
+        monkeypatch.setattr(
+            operational_store, "promote_listed_account", another_sign_in_raises_it_first
+        )
+
+        if path == "sign-in":
+            response = await auth_app_client.post(
+                "/auth/login",
+                json={"email": auth_test_user["email"], "password": auth_test_user["password"]},
+            )
+        else:
+            refresh_token, _sid = await sign_in_on_new_browser(operational_store, user_id)
+            response = await auth_app_client.post(
+                "/auth/refresh", cookies={"refresh_token": refresh_token}
+            )
+
+        assert response.status_code == 200, response.text
+        claims = verify_access_token(response.json()["access_token"])
+        assert (claims["role"], claims.get("is_admin", False)) == ("admin", True)
+        assert await _get_user_role(operational_store, user_id) == "admin"
+        # One promotion, the other request's: this one recorded none.
+        promotions = await _promotions(operational_store, user_id)
+        assert [details["trigger"] for *_, details in promotions] == ["startup"]
 
 
 class TestEmailVerification:
