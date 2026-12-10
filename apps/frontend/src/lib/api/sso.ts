@@ -275,7 +275,7 @@ export async function unlinkSsoIdentity(
  * What a refused single sign-on request said. The gateway's sentence is the
  * one to show for these: it tells which rule refused -- another email, an
  * identity already in use, the only way to sign in -- where the console's own
- * text for the status would not (a 409 reads as "already registered").
+ * text for the status would not.
  */
 export function ssoRefusalMessage(error: unknown): string | null {
   if (!(error instanceof APIError) || !error.message) return null;

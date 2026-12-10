@@ -615,8 +615,14 @@ export async function jsonOrThrow<T>(resp: Response): Promise<T> {
         errorCode = 'INVALID_TOKEN';
       } else if (error.type === 'validation_error') {
         errorCode = 'VALIDATION_ERROR';
-      } else if (resp.status === 409) {
+      } else if (resp.status === 409 && lowerMessage.includes('registration failed')) {
+        // Sign-up's refusal of an address or number already taken, as the
+        // gateway words it ("Registration failed. Please try again."). Any
+        // other 409 keeps the gateway's sentence, which says which rule
+        // refused: keys that expired, a name in use, a row that changed.
         errorCode = 'USER_ALREADY_EXISTS';
+      } else if (resp.status === 409 && !errorMessage) {
+        errorCode = 'CONFLICT';
       } else if (resp.status === 401) {
         errorCode = 'INVALID_CREDENTIALS';
       } else if (

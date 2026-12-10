@@ -23,8 +23,8 @@ export { OWN_ORGANIZATION_ROOT, organizationRootFor } from './organizationRoots'
  * suffix, with `currency`. Read an amount with `moneyAmount(source, field)`.
  *
  * A refusal keeps the sentence of the gateway, for the page to show as it is
- * (`readJson`). `jsonOrThrow` is for the sign-in pages: it reads every 409 as
- * "This email is already registered".
+ * (`readJson`). `jsonOrThrow` is for the sign-in pages: it puts their own text
+ * in place of some sentences, "Invalid email or password" for a 401.
  */
 
 const API_BASE = config.apiBase;

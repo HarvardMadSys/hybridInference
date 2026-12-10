@@ -201,9 +201,10 @@ const MODEL_ROLE_OPTIONS: Array<{ value: Role; label: string }> = [
   { value: 'free', label: 'All users' },
 ];
 
-// The gateway's own reason. The shared mapping reads any 409 as a signup
-// conflict ("This email is already registered"), which would hide why a route
-// edit, disable or delete was refused.
+// The gateway's own reason. The shared mapping puts the sign-in pages' text in
+// place of some sentences (one that names an invalid token reads "Invalid or
+// expired token"), which would hide why a route edit, disable or delete was
+// refused.
 function routeErrorMessage(err: unknown) {
   return err instanceof APIError && err.message ? err.message : getErrorMessage(err);
 }

@@ -236,8 +236,7 @@ function AddProviderModal({ open, onClose, onCreated }: AddProviderModalProps) {
     const failure = await writes.perform({
       run: async () => {
         await spendSso(() => createProviderDefinition(payload)).catch((err: unknown) => {
-          // A refused name says why in the gateway's own words: the shared
-          // text for a 409 is about sign-up ("already registered").
+          // A refused name says why in the gateway's own words.
           const reason = conflictMessage(err) ?? getErrorMessage(err);
           throw new Error(withoutSecret(reason, payload.api_key));
         });
