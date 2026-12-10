@@ -729,6 +729,8 @@ class TestBodyCollectionScoping:
         ("url", "raw"),
         [
             ("collections/mine/points/recommend", b'{"lookup_from":"victim_docs"}'),
+            # Qdrant reads an array by position: its first element is the collection.
+            ("collections/mine/points/recommend", b'{"lookup_from":["victim_docs","text"]}'),
             ("collections/mine/points/recommend", b'{"lookup_from":{"vector":"text"}}'),
             ("collections/mine/points/recommend", b'{"lookup_from":{"collection":7}}'),
             ("collections/mine/points/recommend", b'{"lookup_from":{"collection":["a"]}}'),
@@ -970,6 +972,71 @@ class TestTenantLimits:
             "hnsw_config": {},
             "vectors": {"code": {"hnsw_config": {}}},
         }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("key", ["m", "payload_m", "ef_construct"])
+    @pytest.mark.parametrize(
+        "value",
+        [
+            pytest.param(64.0, id="float"),
+            pytest.param(1e9, id="large-float"),
+            pytest.param("100000", id="text"),
+            pytest.param(True, id="boolean"),
+            pytest.param([64], id="list"),
+        ],
+    )
+    async def test_an_hnsw_size_that_is_not_a_whole_number_is_refused(
+        self, client: AsyncClient, mock_upstream, key: str, value
+    ):
+        """Only a whole number can be held to its limit: anything else would pass unbounded."""
+        hnsw = {key: value}
+        vector = {"size": 1024, "distance": "Cosine"}
+        bodies = [
+            ("PUT", {"vectors": vector, "hnsw_config": hnsw}),
+            ("PUT", {"vectors": {**vector, "hnsw_config": hnsw}}),
+            ("PUT", {"vectors": {"code": {**vector, "hnsw_config": hnsw}}}),
+            ("PATCH", {"hnsw_config": hnsw}),
+            ("PATCH", {"vectors": {"": {"hnsw_config": hnsw}}}),
+        ]
+
+        for method, body in bodies:
+            resp = await client.request(method, "/v1/qdrant/collections/ws-1", json=body)
+
+            assert resp.status_code == status.HTTP_403_FORBIDDEN, (method, body)
+            assert resp.json()["detail"] == f"An HNSW graph's {key} must be a whole number"
+        assert mock_upstream.requests == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("key", ["m", "payload_m", "ef_construct"])
+    async def test_an_hnsw_size_left_unset_is_dropped(
+        self, client: AsyncClient, mock_upstream, key: str
+    ):
+        """Qdrant reads a null as not given: it is dropped, and the graph keeps what it has."""
+        hnsw = {key: None, "on_disk": True}
+        vector = {"size": 1024, "distance": "Cosine"}
+        # Each body, and where in it the graph's options are.
+        cases = [
+            ("PUT", {"vectors": vector, "hnsw_config": hnsw}, ["hnsw_config"]),
+            ("PUT", {"vectors": {**vector, "hnsw_config": hnsw}}, ["vectors", "hnsw_config"]),
+            (
+                "PUT",
+                {"vectors": {"code": {**vector, "hnsw_config": hnsw}}},
+                ["vectors", "code", "hnsw_config"],
+            ),
+            ("PATCH", {"hnsw_config": hnsw}, ["hnsw_config"]),
+            ("PATCH", {"vectors": {"": {"hnsw_config": hnsw}}}, ["vectors", "", "hnsw_config"]),
+        ]
+
+        for i, (method, body, where) in enumerate(cases):
+            name = f"ws-{i}"
+            resp = await client.request(method, f"/v1/qdrant/collections/{name}", json=body)
+
+            assert resp.status_code == status.HTTP_200_OK, (method, body)
+            [forwarded] = mock_upstream.requests_to(method, f"/collections/{_scoped(name)}")
+            graph = json.loads(forwarded["data"])
+            for step in where:
+                graph = graph[step]
+            assert graph == {"on_disk": True}, (method, body)
 
     @pytest.mark.asyncio
     async def test_points_are_forwarded_unchanged(self, client: AsyncClient, mock_upstream):
@@ -1240,6 +1307,236 @@ class TestOnDisk:
         }
 
 
+#: One vector's options on a create.
+_A_VECTOR = {"size": 1024, "distance": "Cosine"}
+
+
+class TestOptionsThatAreNotObjects:
+    """Options Qdrant reads as a struct reach it only as an object.
+
+    Qdrant fills a struct from a JSON array by position: ``[100000, 100000]``
+    for an HNSW graph's options is an ``m`` and an ``ef_construct`` of 100,000.
+    The proxy holds an object's options to its bounds by name, so options sent
+    in any other form would pass those bounds unread.
+    """
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "graph",
+        [
+            # An m and an ef_construct of 100,000.
+            pytest.param([100000, 100000], id="sizes"),
+            # An m of 0, which builds no graph, kept in memory.
+            pytest.param([0, None, None, None, False], id="no-graph-in-memory"),
+            pytest.param([100000, 100000, 1000000000, 64, False], id="every-option"),
+            pytest.param("m=100000", id="text"),
+            pytest.param(100000, id="number"),
+            pytest.param(True, id="boolean"),
+        ],
+    )
+    async def test_an_hnsw_graph_that_is_not_an_object_is_refused(
+        self, client: AsyncClient, mock_upstream, graph
+    ):
+        """A collection's graph or a vector's, unnamed or named, on a create or an update."""
+        bodies = [
+            ("PUT", {"vectors": _A_VECTOR, "hnsw_config": graph}),
+            ("PUT", {"vectors": {**_A_VECTOR, "hnsw_config": graph}}),
+            ("PUT", {"vectors": {"code": {**_A_VECTOR, "hnsw_config": graph}}}),
+            ("PATCH", {"hnsw_config": graph}),
+            ("PATCH", {"vectors": {"": {"hnsw_config": graph}}}),
+            ("PATCH", {"vectors": {"code": {"on_disk": True, "hnsw_config": graph}}}),
+            # Qdrant reads an update's vectors by name only: this is a vector
+            # named "distance", not the unnamed vector's options.
+            ("PATCH", {"vectors": {"distance": {"hnsw_config": graph}}}),
+        ]
+
+        with patch("serving.servers.routers.qdrant_proxy.logger") as mock_logger:
+            for method, body in bodies:
+                resp = await client.request(method, "/v1/qdrant/collections/ws-1", json=body)
+
+                assert resp.status_code == status.HTTP_403_FORBIDDEN, (method, body)
+                assert resp.json()["detail"] == (
+                    "An HNSW graph's options (hnsw_config) must be an object"
+                )
+
+        assert mock_upstream.requests == []
+        blocked = [call.args[0] for call in mock_logger.warning.call_args_list]
+        assert blocked == ["qdrant_proxy body_blocked"] * len(bodies)
+
+    @pytest.mark.asyncio
+    async def test_an_hnsw_graph_left_unset_is_dropped(self, client: AsyncClient, mock_upstream):
+        """Qdrant reads a null as not given: the graph keeps what it has, or the collection's."""
+        on_disk = {**_A_VECTOR, "on_disk": True}
+        # Each body, and what of it Qdrant gets.
+        cases = [
+            ("PUT", {"vectors": _A_VECTOR, "hnsw_config": None}, {"vectors": on_disk}),
+            ("PUT", {"vectors": {**_A_VECTOR, "hnsw_config": None}}, {"vectors": on_disk}),
+            (
+                "PUT",
+                {"vectors": {"code": {**_A_VECTOR, "hnsw_config": None}}},
+                {"vectors": {"code": on_disk}},
+            ),
+            ("PATCH", {"hnsw_config": None}, {}),
+            (
+                "PATCH",
+                {"vectors": {"": {"on_disk": True, "hnsw_config": None}}},
+                {"vectors": {"": {"on_disk": True}}},
+            ),
+        ]
+        # What the proxy adds to every create.
+        added = {
+            "hnsw_config": {"on_disk": True},
+            "on_disk_payload": True,
+            "strict_mode_config": STRICT_MODE,
+        }
+
+        for i, (method, body, sent) in enumerate(cases):
+            name = f"ws-{i}"
+            resp = await client.request(method, f"/v1/qdrant/collections/{name}", json=body)
+
+            assert resp.status_code == status.HTTP_200_OK, (method, body)
+            [forwarded] = mock_upstream.requests_to(method, f"/collections/{_scoped(name)}")
+            expected = {**sent, **added} if method == "PUT" else sent
+            assert json.loads(forwarded["data"]) == expected, (method, body)
+
+    @pytest.mark.asyncio
+    async def test_an_update_is_read_by_vector_name_as_qdrant_reads_it(
+        self, client: AsyncClient, mock_upstream
+    ):
+        """Vectors named "size" and "distance" are bounded as any other vector is."""
+        asked = {"on_disk": False, "hnsw_config": {"m": 100000, "ef_construct": 100000}}
+        bounded = {"on_disk": True, "hnsw_config": {"m": 64, "ef_construct": 512}}
+
+        resp = await client.patch(
+            "/v1/qdrant/collections/ws-1", json={"vectors": {"size": asked, "distance": asked}}
+        )
+
+        assert resp.status_code == status.HTTP_200_OK
+        assert json.loads(mock_upstream.last_request["data"]) == {
+            "vectors": {"size": bounded, "distance": bounded}
+        }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("method", "endpoint", "body", "reason"),
+        [
+            # A collection's vectors: the unnamed vector's options, by position.
+            pytest.param(
+                "PUT", "", {"vectors": [1024, "Cosine"]}, "vectors must be an object", id="vectors"
+            ),
+            pytest.param(
+                "PATCH",
+                "",
+                {"vectors": [{"on_disk": False}]},
+                "vectors must be an object",
+                id="updated-vectors",
+            ),
+            pytest.param("PUT", "", {"vectors": None}, "vectors must be an object", id="null"),
+            pytest.param(
+                "PATCH", "", {"vectors": None}, "vectors must be an object", id="updated-null"
+            ),
+            # One vector's options.
+            pytest.param(
+                "PUT",
+                "",
+                {"vectors": {"code": [1024, "Cosine", [100000, 100000]]}},
+                "options must be an object",
+                id="vector",
+            ),
+            pytest.param(
+                "PATCH",
+                "",
+                {"vectors": {"": [[100000, 100000], None, False]}},
+                "options must be an object",
+                id="updated-vector",
+            ),
+            pytest.param(
+                "PUT",
+                "",
+                {"vectors": {**_A_VECTOR, "multivector_config": ["max_sim"]}},
+                "Multivectors",
+                id="multivector",
+            ),
+            pytest.param(
+                "PUT",
+                "",
+                {"vectors": _A_VECTOR, "sparse_vectors": [{"modifier": "idf"}]},
+                "Sparse vectors",
+                id="sparse-vectors",
+            ),
+            # A whole body the proxy reads.
+            pytest.param("PUT", "", [[1024, "Cosine"]], "JSON object", id="create"),
+            pytest.param("PATCH", "", [{"": {"on_disk": False}}], "JSON object", id="update"),
+            pytest.param(
+                "POST", "/points/payload", [{"note": "x"}, [1]], "JSON object", id="payload-set"
+            ),
+            pytest.param(
+                "PUT", "/points/payload", [{"note": "x"}, [1]], "JSON object", id="payload-put"
+            ),
+            pytest.param("PUT", "/index", ["path", "keyword"], "JSON object", id="index"),
+            pytest.param(
+                "POST", "/points/recommend", [[1], [], None, 10], "JSON object", id="recommend"
+            ),
+            # Within one.
+            pytest.param(
+                "POST",
+                "/points/payload",
+                {"payload": [["note", "x"]], "points": [1]},
+                "payload object",
+                id="payload",
+            ),
+            pytest.param(
+                "PUT",
+                "/index",
+                {"field_name": "path", "field_schema": ["keyword", None, False]},
+                "field_schema",
+                id="index-schema",
+            ),
+        ],
+    )
+    async def test_other_options_that_are_not_objects_are_refused(
+        self, client: AsyncClient, mock_upstream, method: str, endpoint: str, body, reason: str
+    ):
+        """What the proxy reads to bound a request must be an object, as it reads it."""
+        resp = await client.request(method, f"/v1/qdrant/collections/ws-1{endpoint}", json=body)
+
+        assert resp.status_code == status.HTTP_403_FORBIDDEN
+        assert reason in resp.json()["detail"]
+        assert mock_upstream.requests == []
+
+    @pytest.mark.asyncio
+    async def test_options_the_proxy_drops_are_dropped_in_any_form(
+        self, client: AsyncClient, mock_upstream
+    ):
+        """Strict mode, quantization, the optimizer and the write-ahead log, sent as arrays."""
+        arrays = {
+            "strict_mode_config": [False, 10**12],
+            "quantization_config": [["int8", None, True]],
+            "optimizers_config": [0.0, 0, 0, None, None, 0],
+            "wal_config": [100000],
+        }
+        vector = {**_A_VECTOR, "quantization_config": [["int8", None, True]]}
+
+        created = await client.put(
+            "/v1/qdrant/collections/ws-1", json={"vectors": vector, **arrays}
+        )
+        updated = await client.patch(
+            "/v1/qdrant/collections/ws-1",
+            json={"vectors": {"": {"quantization_config": [["int8"]]}}, "params": [9], **arrays},
+        )
+
+        assert [created.status_code, updated.status_code] == [200, 200]
+        [create] = mock_upstream.requests_to("PUT", f"/collections/{_scoped('ws-1')}")
+        assert json.loads(create["data"]) == {
+            "vectors": {**_A_VECTOR, "on_disk": True},
+            "hnsw_config": {"on_disk": True},
+            "on_disk_payload": True,
+            "strict_mode_config": STRICT_MODE,
+        }
+        [update] = mock_upstream.requests_to("PATCH", f"/collections/{_scoped('ws-1')}")
+        assert json.loads(update["data"]) == {"vectors": {"": {}}}
+
+
 class TestStrictMode:
     """Qdrant itself bounds what a collection holds, and the proxy checks that it does."""
 
@@ -1253,10 +1550,12 @@ class TestStrictMode:
                 {**STRICT_MODE, "max_points_count": 10**12, "upsert_max_batchsize": 10**6},
                 id="loosened",
             ),
+            # Read by position: disabled, and a limit of 10**12 points.
+            pytest.param([False, 10**12], id="array"),
         ],
     )
     async def test_every_collection_is_created_with_the_proxys_strict_mode(
-        self, client: AsyncClient, mock_upstream, asked: dict | None
+        self, client: AsyncClient, mock_upstream, asked: dict | list | None
     ):
         body = dict(IDE_COLLECTION)
         if asked is not None:
@@ -1389,6 +1688,14 @@ class TestStrictMode:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
+        "held",
+        [
+            pytest.param(None, id="none"),
+            # What Qdrant reports as anything but an object bounds nothing.
+            pytest.param(list(STRICT_MODE.values()), id="array"),
+        ],
+    )
+    @pytest.mark.parametrize(
         ("method", "endpoint", "body"),
         [
             ("PUT", "points", {"points": [{"id": 1, "vector": [0.1, 0.2]}]}),
@@ -1397,10 +1704,18 @@ class TestStrictMode:
         ],
     )
     async def test_a_write_to_a_collection_qdrant_cannot_bound_is_refused(
-        self, client: AsyncClient, mock_upstream, method: str, endpoint: str, body: dict
+        self,
+        client: AsyncClient,
+        mock_upstream,
+        method: str,
+        endpoint: str,
+        body: dict,
+        held: list | None,
     ):
         name = _scoped("old")
         mock_upstream.add_collection(name)
+        if held is not None:
+            mock_upstream.collections[name]["config"]["strict_mode_config"] = held
         mock_upstream.applies_strict_mode = False
 
         resp = await client.request(method, f"/v1/qdrant/collections/old/{endpoint}", json=body)

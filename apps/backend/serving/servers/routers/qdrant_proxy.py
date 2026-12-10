@@ -38,8 +38,12 @@ is bounded:
   data (:func:`_sanitize_collection_options`): the ones that size the shared
   instance -- shards, replication, the optimizer, the write-ahead log,
   quantization, strict mode -- are dropped, the HNSW graph is always built and
-  held to what IDE indexers ask for, and vectors, the graph and payloads are
-  kept on disk;
+  held to what IDE indexers ask for (a size that is not a whole number is
+  refused, and one left unset dropped), and vectors, the graph and payloads
+  are kept on disk. What the proxy holds to these bounds -- a collection's
+  vectors, each vector's options, an HNSW graph's -- must be an object (a
+  graph's may be null, and is dropped): Qdrant fills options from an array by
+  position, which would pass every bound unread;
 - what a collection holds is bounded by Qdrant itself: every collection the
   proxy creates carries :data:`STRICT_MODE` (how many points, how many bytes of
   vectors and of payload, how many points an upsert carries, what a search may
@@ -380,12 +384,17 @@ _INDEX_PATH_RE = re.compile(r"^collections/[^/]+/index$")
 #: a tenant sends. ``on_disk_payload`` is set on every create.
 _TENANT_OPTIONS = frozenset({"vectors", "hnsw_config", "on_disk_payload", "sparse_vectors"})
 
-#: The HNSW options a tenant may set, each up to the value IDE indexers ask for
-#: (Roo Code builds its index with ``m`` 64 and ``ef_construct`` 512); a larger
-#: graph costs the shared instance memory and indexing CPU for every point. An
-#: ``m`` of 0 builds no graph at all, so that every search would read the whole
-#: collection, whatever strict mode allows: it is dropped, and the graph keeps
-#: the ``m`` it has, or Qdrant's default.
+#: The HNSW options a tenant may set, each a whole number up to the value IDE
+#: indexers ask for (Roo Code builds its index with ``m`` 64 and
+#: ``ef_construct`` 512); a larger graph costs the shared instance memory and
+#: indexing CPU for every point. A null, which Qdrant reads as not given, is
+#: dropped; any other value is refused rather than forwarded past a bound it
+#: was never held to. An ``m`` of 0 builds no graph at all, so that every
+#: search would read the whole collection, whatever strict mode allows: it is
+#: dropped, and the graph keeps the ``m`` it has, or Qdrant's default. The
+#: options themselves, a collection's or a vector's, must be an object, or a
+#: null (dropped): Qdrant fills them from an array by position, which would
+#: pass every bound here unread.
 _HNSW_LIMITS = {"m": 64, "payload_m": 64, "ef_construct": 512}
 _HNSW_FLAGS = frozenset({"on_disk"})
 
@@ -400,45 +409,76 @@ class _Refused(Exception):
     """A request the proxy will not forward; the message tells the client why."""
 
 
-def _sanitize_hnsw(config: Any) -> Any:
+def _sanitize_hnsw(config: Any) -> dict[str, Any]:
+    """The HNSW options a tenant may set, from *config*, each size held to its limit.
+
+    Options not in :data:`_HNSW_LIMITS` or :data:`_HNSW_FLAGS` are dropped, as
+    are a size left unset (null, which Qdrant reads as not given) and an
+    ``m`` below 1. Raises :class:`_Refused` for options that are not an object
+    -- Qdrant fills them from an array by position -- and for a size that is
+    not a whole number (a float, a string, a boolean): the proxy could hold
+    neither to its limits.
+    """
     if not isinstance(config, dict):
-        return config
+        raise _Refused("An HNSW graph's options (hnsw_config) must be an object")
     kept: dict[str, Any] = {}
     for key, value in config.items():
         if key in _HNSW_FLAGS:
             kept[key] = value
-        elif key == "m" and isinstance(value, int) and value < 1:
-            continue
         elif key in _HNSW_LIMITS:
-            limit = _HNSW_LIMITS[key]
-            kept[key] = min(value, limit) if isinstance(value, int) else value
+            if value is None:
+                continue
+            if not isinstance(value, int) or isinstance(value, bool):
+                raise _Refused(f"An HNSW graph's {key} must be a whole number")
+            if key == "m" and value < 1:
+                continue
+            kept[key] = min(value, _HNSW_LIMITS[key])
     return kept
 
 
-def _sanitize_vector_params(params: Any) -> Any:
-    """One vector's options, without its own quantization and with a bounded HNSW graph."""
-    if not isinstance(params, dict):
-        return params
-    kept = {key: value for key, value in params.items() if key != "quantization_config"}
-    if "hnsw_config" in kept:
-        kept["hnsw_config"] = _sanitize_hnsw(kept["hnsw_config"])
-    return kept
+def _bound_hnsw(options: dict[str, Any]) -> bool:
+    """Hold, in place, the HNSW graph that *options* -- a collection's or a vector's -- ask for.
+
+    A graph left unset (null) is dropped: Qdrant reads it as not given.
+    Returns whether a graph that was asked for changed.
+    """
+    if "hnsw_config" not in options:
+        return False
+    asked = options.pop("hnsw_config")
+    if asked is None:
+        return False
+    options["hnsw_config"] = _sanitize_hnsw(asked)
+    return options["hnsw_config"] != asked
 
 
-def _named(vectors: dict[str, Any]) -> bool:
-    """Whether a collection's ``vectors`` are named, rather than one unnamed vector's options."""
-    return not ("size" in vectors or "distance" in vectors)
+def _sanitize_vector_params(params: dict[str, Any]) -> bool:
+    """Drop, in place, one vector's own quantization and bound its graph; whether either changed."""
+    dropped = params.pop("quantization_config", None) is not None
+    return _bound_hnsw(params) or dropped
 
 
-def _vector_options(vectors: Any) -> list[dict[str, Any]]:
-    """The options of each vector in a collection's ``vectors``: the unnamed one, or the named ones."""
+def _vector_entries(vectors: dict[str, Any], *, creating: bool) -> list[Any]:
+    """What a collection body's ``vectors`` give for each vector, as Qdrant reads them.
+
+    A create gives one unnamed vector's options, with its ``size`` and
+    ``distance``, or named vectors, each with its own. An update names each
+    vector it changes, the unnamed one as ``""``: Qdrant reads its ``vectors``
+    by name only, so one named ``distance`` is a vector like any other.
+    """
+    if creating and ("size" in vectors or "distance" in vectors):
+        return [vectors]
+    return list(vectors.values())
+
+
+def _vector_options(vectors: Any, *, creating: bool) -> list[dict[str, Any]]:
+    """The options of each vector in a collection body's ``vectors`` (:func:`_vector_entries`)."""
     if not isinstance(vectors, dict):
         return []
-    found = list(vectors.values()) if _named(vectors) else [vectors]
-    return [params for params in found if isinstance(params, dict)]
+    entries = _vector_entries(vectors, creating=creating)
+    return [params for params in entries if isinstance(params, dict)]
 
 
-def _sanitize_collection_options(data: dict[str, Any]) -> list[str]:
+def _sanitize_collection_options(data: dict[str, Any], *, creating: bool) -> list[str]:
     """Drop or bound, in place, the options of a collection body that size the shared instance.
 
     Returns what was dropped or bounded, for the log. What shapes the tenant's
@@ -448,22 +488,14 @@ def _sanitize_collection_options(data: dict[str, Any]) -> list[str]:
     changed = sorted(key for key in data if key not in _TENANT_OPTIONS)
     for key in changed:
         del data[key]
-    if "hnsw_config" in data:
-        bounded = _sanitize_hnsw(data["hnsw_config"])
-        if bounded != data["hnsw_config"]:
-            changed.append("hnsw_config")
-        data["hnsw_config"] = bounded
-    vectors = data.get("vectors")
-    if isinstance(vectors, dict):
-        # One unnamed vector's options, or named vectors, each with its own.
-        bounded_vectors = (
-            {name: _sanitize_vector_params(params) for name, params in vectors.items()}
-            if _named(vectors)
-            else _sanitize_vector_params(vectors)
-        )
-        if bounded_vectors != vectors:
-            changed.append("vectors")
-        data["vectors"] = bounded_vectors
+    if _bound_hnsw(data):
+        changed.append("hnsw_config")
+    vectors_changed = False
+    for params in _vector_options(data.get("vectors"), creating=creating):
+        # Every vector is bounded, not only those up to the first that changed.
+        vectors_changed = _sanitize_vector_params(params) or vectors_changed
+    if vectors_changed:
+        changed.append("vectors")
     return changed
 
 
@@ -472,9 +504,10 @@ def _check_collection_shape(data: dict[str, Any], *, creating: bool) -> None:
 
     A create needs a size for each vector, within :data:`MAX_VECTOR_SIZE`; an
     update carries none, and is held to the same bounds for what it does carry.
-    Multivectors and sparse vectors are refused: how much one point of either
-    holds has no limit the proxy can set and check. ``init_from`` is refused:
-    it copies a whole collection in one request.
+    A collection's vectors, and each vector's options, must be an object, as
+    the proxy reads them. Multivectors and sparse vectors are refused: how much
+    one point of either holds has no limit the proxy can set and check.
+    ``init_from`` is refused: it copies a whole collection in one request.
     """
     if data.get("init_from") is not None:
         raise _Refused(
@@ -483,12 +516,12 @@ def _check_collection_shape(data: dict[str, Any], *, creating: bool) -> None:
         )
     if data.get("sparse_vectors"):
         raise _Refused("Sparse vectors are not allowed through this proxy")
-    vectors = data.get("vectors")
-    if vectors is None:
+    if "vectors" not in data:
         return
+    vectors = data["vectors"]
     if not isinstance(vectors, dict):
         raise _Refused("A collection's vectors must be an object")
-    options = list(vectors.values()) if _named(vectors) else [vectors]
+    options = _vector_entries(vectors, creating=creating)
     if len(options) > MAX_NAMED_VECTORS:
         raise _Refused(f"A collection may have at most {MAX_NAMED_VECTORS} named vectors")
     for params in options:
@@ -521,7 +554,7 @@ def _keep_on_disk(data: dict[str, Any], *, creating: bool) -> None:
         data["hnsw_config"] = {**(hnsw if isinstance(hnsw, dict) else {}), "on_disk": True}
     elif isinstance(hnsw, dict) and "on_disk" in hnsw:
         hnsw["on_disk"] = True
-    for params in _vector_options(data.get("vectors")):
+    for params in _vector_options(data.get("vectors"), creating=creating):
         if creating or "on_disk" in params:
             params["on_disk"] = True
         vector_hnsw = params.get("hnsw_config")
@@ -621,7 +654,7 @@ def _scope_body(
     if configures:
         creating = method == "PUT"
         _check_collection_shape(data, creating=creating)
-        dropped = _sanitize_collection_options(data)
+        dropped = _sanitize_collection_options(data, creating=creating)
         if changed is not None:
             changed.extend(dropped)
         _keep_on_disk(data, creating=creating)
