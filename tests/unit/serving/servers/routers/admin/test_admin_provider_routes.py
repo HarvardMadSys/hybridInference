@@ -8777,12 +8777,14 @@ def _minimax_catalog(*, include_minimax: bool = True) -> dict:
     return {"auto": {"enabled": False}, "models": models}
 
 
-async def _store_catalog(document: dict, *, attach: bool = True):
+async def _store_catalog(document: dict | str, *, attach: bool = True):
+    """Store *document* as ``MODEL_CATALOG``; text is kept as given, as the Settings tab keeps it."""
     from serving.config import app_config
     from serving.config.documents import encode
     from tests.fixtures.app_config_store import FakeAppConfigStore, row
 
-    store = FakeAppConfigStore([row("MODEL_CATALOG", encode(document))])
+    text = document if isinstance(document, str) else encode(document)
+    store = FakeAppConfigStore([row("MODEL_CATALOG", text)])
     await app_config.load(store, bootstrap=False)
     if attach:
         app_config.attach(store)
@@ -8843,6 +8845,34 @@ async def test_deleting_the_last_config_route_removes_the_model_from_the_catalog
         "route_id": DEEPINFRA,
         "source": "config",
     }
+
+
+@pytest.mark.asyncio
+async def test_removing_a_model_keeps_the_catalog_in_the_order_it_was_written(console_admin):
+    """Removing a model leaves the rest of the catalog as it was written, effort levels included."""
+    client, op_store, route_executor, _fake_routewise, _verify_mock = console_admin
+    _RouteStateTable(client, op_store, route_executor)
+    effort_map = {"none": "none", "low": "low", "medium": "high", "high": "high", "xhigh": "max"}
+    document = _minimax_catalog()
+    document["models"][-1] = {
+        "id": "keep-me",
+        "route": [
+            {
+                "kind": "vllm",
+                "base_url": "http://localhost:9/v1",
+                "reasoning_effort_map": effort_map,
+            }
+        ],
+    }
+    store = await _store_catalog(json.dumps(document))
+    for route_id in (CHUTES, FEATHERLESS):
+        assert (await _remove(client, route_id)).status_code == 200
+
+    response = await _remove(client, DEEPINFRA, password=ADMIN_PASSWORD)
+
+    assert response.status_code == 200, response.text
+    (kept,) = _stored_document(store)["models"]
+    assert list(kept["route"][0]["reasoning_effort_map"]) == list(effort_map)
 
 
 @pytest.mark.asyncio

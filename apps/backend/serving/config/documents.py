@@ -160,14 +160,19 @@ def without_model(document: dict[str, Any], model_id: str) -> tuple[dict[str, An
 
 
 def encode(value: dict[str, Any]) -> str:
-    """Encode JSON, preserving legacy YAML dates and rejecting non-finite numbers."""
+    """Encode JSON, preserving legacy YAML dates and rejecting non-finite numbers.
+
+    Keys keep the document's own order. A route's ``reasoning_effort_map``
+    publishes its levels in that order; sorting the keys would reorder them on
+    every save that goes through here.
+    """
 
     def scalar(item: Any) -> str:
         if isinstance(item, date):
             return item.isoformat()
         raise TypeError("Unsupported application document value")
 
-    return json.dumps(value, sort_keys=True, ensure_ascii=False, allow_nan=False, default=scalar)
+    return json.dumps(value, ensure_ascii=False, allow_nan=False, default=scalar)
 
 
 def get(kind: str, *, configured: bool = False) -> dict[str, Any]:
