@@ -302,18 +302,22 @@ seconds), and sends a matching `Cache-Control`.
   series (one-second points over a day) is never served (`400`).
 
   A fine history needs `OPENINFRA_HISTORY_PASSWORD` in the
-  `X-OpenInfra-Password` header: `401` without it or with another, `403`
-  while the deployment has set none. A wrong password counts against the
-  reader's address as a wrong API key does, and once the address is blocked
-  this read answers `429` whatever password comes with it; a read without one
-  is not counted. The page asks for it once and keeps it for the browser tab.
-  The deployment's analytics counter never runs on this page. A page that runs
-  it asks for no password and sends or keeps none; it drops a kept one when it
-  loads, and again whenever the browser shows it from its back-forward cache.
-  It is one shared password that anyone given it can pass on, there to keep the
-  costly reads to people you told, not to protect data: the same samples are
-  public at coarser spacings. A fine history is computed at most once every 30
-  seconds and sent as `Cache-Control: private`. To change the password, see
+  `X-OpenInfra-Password` header: `401` without it or with another, `403` while
+  the deployment has set none. A wrong password counts against the reader's
+  address as a wrong API key does, and once the address is blocked this read
+  answers `429` whatever password comes with it; a read without one is not
+  counted. The page asks for it once and keeps it for the browser tab. The
+  deployment's analytics counter never runs on this page. A page that runs it
+  asks for no password and sends or keeps none; it drops a kept one when it
+  loads, and again when the browser shows it from its back-forward cache, before
+  any handler the counter added for the `resume`, `visibilitychange` or
+  `pageshow` event runs. The page cannot hold back a timer the counter set
+  before it was cached; Chrome runs such timers only after those events, once
+  the password is gone. It is one shared password that anyone given it can pass
+  on, there to keep the costly reads to people you told, not to protect data:
+  the same samples are public at coarser spacings. A fine history is computed at
+  most once every 30 seconds and sent as `Cache-Control: private`. To change the
+  password, see
   [Changing a shared token](deployment.md#changing-a-shared-token).
 
 Administrators can download the data with the **Export** button on the page, or

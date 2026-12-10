@@ -17,6 +17,12 @@ let isAnalyticsPath: Module['isAnalyticsPath'];
 let client: Client;
 let address: { pathname: string; reload: ReturnType<typeof vi.fn> };
 let idle: (() => void)[];
+// Each test is a fresh document, but jsdom keeps one window for them all: what
+// a document listens for there goes when the test ends, as it would with the
+// document.
+const windowListeners = vi.spyOn(window, 'addEventListener');
+// And what a test listens for itself.
+let testListeners: AbortController;
 
 function analytics(signedOut = true) {
   return (
@@ -47,6 +53,61 @@ function token(sub: string): string {
   return `${encode({ alg: 'HS256' })}.${encode({ sub, exp })}.signature`;
 }
 
+/**
+ * What Chrome fires at a page it shows again from its back-forward cache, in
+ * its order: `resume`, then `visibilitychange`, at the document, which reach
+ * the window's capturing listeners first; then `pageshow` at the window.
+ */
+function restoreFromCache(): void {
+  document.dispatchEvent(new Event('resume'));
+  document.dispatchEvent(new Event('visibilitychange', { bubbles: true }));
+  window.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }));
+}
+
+/** Every handler `listenForRestore` adds that a restore runs, in the order it runs them. */
+const RESTORE_HANDLERS = [
+  'resume on window, capturing',
+  'resume on document, capturing',
+  'resume on document',
+  'visibilitychange on window, capturing',
+  'visibilitychange on document, capturing',
+  'visibilitychange on document',
+  'visibilitychange on window',
+  'pageshow on window, capturing',
+  'pageshow on window',
+];
+
+/**
+ * Listen, as a script added after the page mounted could, for each event a
+ * restore fires: on the window and on the document, capturing and not. Each
+ * handler records whether the tab's sessionStorage held a token and the
+ * history password when it ran.
+ */
+function listenForRestore(): string[] {
+  const seen: string[] = [];
+  for (const type of ['resume', 'visibilitychange', 'pageshow']) {
+    for (const [name, target] of [
+      ['window', window],
+      ['document', document],
+    ] as const) {
+      for (const capture of [true, false]) {
+        target.addEventListener(
+          type,
+          () => {
+            const held = [
+              sessionStorage.getItem('access_token') ? 'token' : 'no token',
+              sessionStorage.getItem('openinfra.history_password') ? 'password' : 'no password',
+            ];
+            seen.push(`${type} on ${name}${capture ? ', capturing' : ''}: ${held.join(', ')}`);
+          },
+          { capture, signal: testListeners.signal },
+        );
+      }
+    }
+  }
+  return seen;
+}
+
 beforeEach(async () => {
   // What a document decides, and the session it holds, are module state: a
   // fresh pair of modules is a fresh document.
@@ -62,12 +123,18 @@ beforeEach(async () => {
   vi.stubGlobal('cancelIdleCallback', (handle: number) => {
     idle[handle - 1] = () => undefined;
   });
+  testListeners = new AbortController();
 });
 
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
   for (const script of document.querySelectorAll('script')) script.remove();
+  testListeners.abort();
+  for (const [type, listener, options] of windowListeners.mock.calls) {
+    window.removeEventListener(type, listener, options);
+  }
+  windowListeners.mockClear();
 });
 
 describe('PublicAnalytics', () => {
@@ -279,16 +346,45 @@ describe('a document that runs the counter', () => {
     expect(client.getAccessToken()).toBeNull();
   });
 
-  it('leaves them alone when the browser shows a document that does not run it from its cache', () => {
-    render(analytics(false));
+  // Chrome fires resume and visibilitychange at a page it restores, before
+  // pageshow. A handler the counter added for any of them -- capturing or not,
+  // on the window or the document -- must find neither value.
+  it('drops them before any handler added after it mounted can read them', async () => {
+    render(analytics());
+    await settle();
+    expect(counter()).not.toBeNull();
+    const seen = listenForRestore();
     sessionStorage.setItem('access_token', token('user-a'));
     sessionStorage.setItem('openinfra.history_password', 'shared-secret');
 
-    window.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }));
+    restoreFromCache();
 
-    expect(sessionStorage.getItem('access_token')).not.toBeNull();
-    expect(sessionStorage.getItem('openinfra.history_password')).toBe('shared-secret');
+    expect(seen).toEqual(RESTORE_HANDLERS.map((handler) => `${handler}: no token, no password`));
+    expect(client.getAccessToken()).toBeNull();
   });
+
+  it.each([
+    ['a visitor with a session', '/', false],
+    ['the OpenInfra page', '/openinfra', true],
+  ])(
+    'leaves them alone when the browser shows a document that does not run it from its cache: %s',
+    (_, path, signedOut) => {
+      nav.pathname = path;
+      address.pathname = path;
+      render(analytics(signedOut));
+      const seen = listenForRestore();
+      sessionStorage.setItem('access_token', token('user-a'));
+      sessionStorage.setItem('openinfra.history_password', 'shared-secret');
+
+      restoreFromCache();
+
+      expect(seen).toEqual(RESTORE_HANDLERS.map((handler) => `${handler}: token, password`));
+      expect(sessionStorage.getItem('access_token')).not.toBeNull();
+      expect(sessionStorage.getItem('openinfra.history_password')).toBe('shared-secret');
+      expect(client.getAccessToken()).not.toBeNull();
+      expect(client.isDocumentKeptSignedOut()).toBe(false);
+    },
+  );
 
   // Every change of account remounts the pages, this component with them.
   it('is decided by the first page the document draws, not again on a remount', async () => {

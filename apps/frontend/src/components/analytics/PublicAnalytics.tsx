@@ -8,7 +8,6 @@ import {
   keepDocumentSignedOut,
   reloadDocument,
 } from '@/lib/api/client';
-import { usePageRestored } from '@/lib/hooks/usePageRestored';
 
 /**
  * The public pages a visitor may be counted on: ones that hold no credential
@@ -35,14 +34,49 @@ let analyticsDocument: boolean | undefined;
 // Once per document: the counter counts the page view it loads on.
 let counterStarted = false;
 
+/**
+ * What Chrome fires at a page it shows again from its back-forward cache, in
+ * this order. Only Chromium browsers fire `resume`.
+ */
+const RESTORE_EVENTS = ['resume', 'visibilitychange', 'pageshow'] as const;
+
+/**
+ * Drop the token and the history password again whenever the browser shows
+ * this document from its back-forward cache, the counter still in it: the
+ * pages the tab showed meanwhile shared its sessionStorage, and one may have
+ * signed in or been given the password.
+ *
+ * Waiting for `pageshow` would be too late: Chrome fires `resume` and
+ * `visibilitychange` first, and a handler the counter added for either would
+ * read both values. These listeners are added on window in the capture phase,
+ * before the counter can be added: an event fired at the document reaches them
+ * before any listener on it, and any listener the counter adds on window comes
+ * after them. They drop both values on every such event -- a counted document
+ * never keeps either itself, so a needless drop costs nothing -- and last as
+ * long as the document, as the counter does once added.
+ *
+ * Nothing here holds back a timer or other task the counter scheduled before
+ * the page was cached. Chrome runs those only after all three events, so they
+ * find nothing either; but that order is the browser's, not this page's.
+ */
+function keepSignedOutOnRestore(): void {
+  for (const type of RESTORE_EVENTS) {
+    window.addEventListener(type, () => keepDocumentSignedOut(), { capture: true });
+  }
+}
+
 function decideDocument(signedOut: boolean, pathname: string | null): boolean {
   const eligible = signedOut && isAnalyticsPath(pathname);
   if (typeof window === 'undefined') return eligible;
   if (analyticsDocument === undefined) {
     analyticsDocument = eligible;
     // From the first render, which runs before any effect: before
-    // AuthProvider's first look for a session, or anyone else's.
-    if (eligible) keepDocumentSignedOut();
+    // AuthProvider's first look for a session, or anyone else's, and before
+    // the counter can be added.
+    if (eligible) {
+      keepDocumentSignedOut();
+      keepSignedOutOnRestore();
+    }
   }
   return analyticsDocument;
 }
@@ -101,7 +135,9 @@ function startCounter(project: number, securityKey: string, nonce: string | unde
  * - it drops the token and the OpenInfra history password an earlier page in
  *   the tab may have left in `sessionStorage`, and drops them again whenever
  *   the browser shows it from its back-forward cache, since a later page in
- *   the tab may have left them there meanwhile;
+ *   the tab may have left them there meanwhile, before any handler the counter
+ *   added for `resume`, `visibilitychange` or `pageshow` runs
+ *   (keepSignedOutOnRestore);
  * - it mints no token and installs none: a sign-in answered anyway, or a
  *   session signed in from another tab, is taken up by reloading the page;
  * - leaving the public pages -- for the sign-in form, say -- reloads it too,
@@ -126,12 +162,6 @@ export function PublicAnalytics({
   const pathname = usePathname();
   // Decided once, for the page this document was served as.
   const [eligible] = useState(() => decideDocument(signedOut, pathname));
-
-  // Back from the back-forward cache, with the counter still in it: the tab's
-  // sessionStorage is the one the pages since then wrote to.
-  usePageRestored(() => {
-    if (eligible) keepDocumentSignedOut();
-  });
 
   useEffect(() => {
     if (eligible && !isAnalyticsPath(pathname)) reloadDocument();
