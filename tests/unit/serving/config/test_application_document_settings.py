@@ -347,3 +347,57 @@ async def test_an_environment_catalog_holding_a_cookie_inline_applies_without_be
     entry = _described("MODEL_CATALOG")
     assert entry["source"] == "environment"
     assert COOKIE not in entry["value"]
+
+
+# --- the site configuration keeps the rule it had --------------------------------
+
+#: Its ``site`` section keeps a cookie policy under a key the schema ignores,
+#: named like a cookie: no credential, in the one document that holds none.
+COOKIE_POLICY_SITE = json.dumps(
+    {
+        "schema_version": 1,
+        "distribution": {"id": "example-site", "display_name": "Example"},
+        "site": {"public_base_url": "https://example.test", "cookies": "essential-only"},
+        "features": {"public_signup": False},
+    }
+)
+
+
+async def test_a_stored_site_configuration_with_a_key_named_like_a_cookie_still_applies(caplog):
+    """Stored before cookies counted as credentials, it is served, shown and saved as before.
+
+    Refused, the site would have the neutral identity and closed signup.
+    """
+    with caplog.at_level("WARNING"):
+        store = await load([row("SITE_CONFIGURATION", COOKIE_POLICY_SITE)])
+
+    assert app_config.validation_problem("SITE_CONFIGURATION") is None
+    config = get_active_distribution_config()
+    assert (config.distribution.id, config.features.public_signup) == ("example-site", False)
+    entry = _described("SITE_CONFIGURATION")
+    assert (entry["source"], entry["invalid"], entry["value"]) == (
+        "database",
+        None,
+        COOKIE_POLICY_SITE,
+    )
+    assert "Ignoring stored SITE_CONFIGURATION" not in caplog.text
+    assert "public site configuration is not valid" not in caplog.text
+
+    changed = COOKIE_POLICY_SITE.replace('"Example"', '"Changed"')
+    await app_config.update({"SITE_CONFIGURATION": changed}, updated_by="admin")
+    assert store.rows["SITE_CONFIGURATION"].value == changed
+    exported = await app_config.export_rows()
+    [site] = [item for item in exported if item["key"] == "SITE_CONFIGURATION"]
+    assert (site["secret"], site["value"]) == (False, changed)
+
+
+async def test_an_environment_site_configuration_with_a_key_named_like_a_cookie_is_imported(
+    monkeypatch,
+):
+    """Refused, it would stop the gateway from starting, with nothing stored in its place."""
+    monkeypatch.setenv("SITE_CONFIGURATION", COOKIE_POLICY_SITE)
+    store = await load(bootstrap=True)
+    app_config.require_valid_environment()
+
+    assert store.rows["SITE_CONFIGURATION"].value == COOKIE_POLICY_SITE
+    assert get_active_distribution_config().distribution.id == "example-site"

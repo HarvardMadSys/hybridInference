@@ -112,17 +112,24 @@ credentials and take `${NAME}` references, so an ordinary backup holds the
 catalog without the secrets. A value is a credential by the key it sits under:
 one with `api_key`, `token`, `password`, `secret`, `authorization` or `headers`
 among its words, or one whose last word is `cookie` or `cookies`, such as
-`session_cookies` but not `session_cookie_url`. [Adding a model](adding-models.md)
-is the field reference.
+`session_cookies` but not `session_cookie_url`. Only a whole `${NAME}` is a
+reference: `${NAME:-default}` counts as a value typed inline.
+`SITE_CONFIGURATION` takes no reference at all and refuses a value under such a
+key, except a key named like a cookie, which it accepts as it always has.
+[Adding a model](adding-models.md) is the field reference.
 
 A document saved before cookies counted as credentials may still hold one
 inline. It keeps working, and each start logs where each such cookie is, never
 its value. Admin shows `(withheld: ...)` in its place, backups and the audit
 log withhold the document as they withhold a secret, and no save, restore or
-import from the environment stores it again. Add the cookie as a secret
-setting, such as `CHAT_SESSION_COOKIE`, and write `${CHAT_SESSION_COOKIE}` in
-its place. A setting whose name contains `COOKIE` is secret by its name, as one
-containing `KEY` or `TOKEN` is.
+import from the environment stores it again. Until the cookie moves, Admin also
+refuses (`409`) the changes that rewrite the catalog for you, such as removing
+a model or deleting a provider. Admin never shows the cookie, and backups and
+audit entries made before the upgrade still hold it, so sign that session out
+at the vendor and sign in again. Add the new cookie as a secret setting, such
+as `CHAT_SESSION_COOKIE`, and write `${CHAT_SESSION_COOKIE}` in its place. A
+setting whose name contains `COOKIE` is secret by its name, as one containing
+`KEY` or `TOKEN` is.
 
 ## The routing file
 

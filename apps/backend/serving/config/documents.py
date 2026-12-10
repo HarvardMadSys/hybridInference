@@ -10,7 +10,10 @@ last word is ``cookie`` or ``cookies``: a browser session's cookie signs in as
 whoever it was copied from. A document saved before cookies counted may hold
 one inline. It stays in force (:func:`validate` with ``in_force``), but no write
 stores one again (:func:`inline_cookies`), and the Settings tab, backups and the
-audit log never show it (:func:`withhold_inline_cookies`).
+audit log never show it (:func:`withhold_inline_cookies`). The public site
+configuration, which holds no credential at all, keeps the rule it had before
+cookies counted: a key there named like a cookie is not refused
+(:func:`_credentials`).
 """
 
 from __future__ import annotations
@@ -201,8 +204,14 @@ def _credentials(
     """Refuse a credential stored inline instead of in a secret setting.
 
     With *references* false the document holds no credentials at all, not even
-    a ``${NAME}`` reference: nothing would expand it. With *in_force*, a cookie
-    typed inline is let through (:func:`validate`).
+    a ``${NAME}`` reference: nothing would expand it. That is the public site
+    configuration, whose rule predates cookies and stays as it was: a value
+    under a key named like a cookie (and like no other credential), such as a
+    section's cookie policy, is left to its schema, which ignores a key it does
+    not define. Refused, a site configuration stored or set in the environment
+    before cookies counted would stop applying, and with it the site's identity
+    and its restrictions. With *in_force*, a cookie typed inline is let through
+    (:func:`validate`).
     """
     if isinstance(value, dict):
         for key, item in value.items():
@@ -220,6 +229,8 @@ def _credentials(
             )
     elif kind and value:
         if not references:
+            if kind == "cookie":
+                return
             raise DocumentError(f"{path} names a credential, and this document holds none")
         if not _is_reference(value) and not (in_force and kind == "cookie"):
             raise DocumentError(_INLINE.format(path=path))
@@ -372,7 +383,8 @@ def _check(kind: str, value: dict[str, Any], *, in_force: bool = False) -> None:
         if problem := declared_currency_problem(currency):
             raise DocumentError(problem)
         # A public document: no credential belongs in it, not even under a
-        # key a section ignores.
+        # key a section ignores. A key named like a cookie is not refused
+        # here, as before cookies counted (see _credentials).
         _credentials(value, references=False)
     elif kind == "branding":
         from serving.config.branding import BrandingConfig

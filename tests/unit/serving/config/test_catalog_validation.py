@@ -338,6 +338,22 @@ def test_a_routing_policy_naming_a_known_strategy_is_accepted(name):
             {"schema_version": 1, "distribution": {"id": "x"}, "secrets": {"a": "b"}},
             "/secrets Extra inputs are not permitted",
         ),
+        (
+            {
+                "schema_version": 1,
+                "distribution": {"id": "x"},
+                "site": {"headers": {"Cookie": _SECRET}},
+            },
+            "/site/headers/Cookie names a credential",
+        ),
+        (
+            {
+                "schema_version": 1,
+                "distribution": {"id": "x"},
+                "site": {"cookies": {"token": _SECRET}},
+            },
+            "/site/cookies/token names a credential",
+        ),
     ],
 )
 def test_the_site_configuration_refuses_credentials_and_unknown_keys(document, reason):
@@ -357,4 +373,24 @@ def test_a_site_configuration_without_credentials_is_still_accepted():
                 "features": {"public_signup": False},
             }
         ),
+    )
+
+
+@pytest.mark.parametrize("in_force", [False, True])
+@pytest.mark.parametrize("field_name", ["cookies", "cookie", "consent_cookie", "Session-Cookies"])
+@pytest.mark.parametrize("value", ["essential-only", True, ["analytics", "essential"]])
+def test_a_site_configuration_key_named_like_a_cookie_is_accepted_as_before(
+    field_name, value, in_force
+):
+    """The site document's rule predates cookies as credentials, and stays as it was.
+
+    A section ignores a key it does not define, such as a cookie policy. One
+    stored or set in the environment before cookies counted keeps applying:
+    refused, the site would lose its identity and restrictions, and one from
+    the environment would stop the gateway from starting.
+    """
+    validate(
+        "SITE_CONFIGURATION",
+        json.dumps({"schema_version": 1, "distribution": {"id": "x"}, "site": {field_name: value}}),
+        in_force=in_force,
     )
