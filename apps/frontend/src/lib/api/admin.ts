@@ -266,22 +266,47 @@ export async function rotateServiceAccountKey(
   return jsonOrThrow<RotateServiceAccountKeyResponse>(resp);
 }
 
-export async function approveUser(userId: string, note?: string): Promise<ApproveRejectResponse> {
+/**
+ * `password` confirms approving an account that comes back with a role above
+ * free (its own, or the admin role an address in ADMIN_EMAILS is given), as
+ * giving that role is confirmed; so are reactivating one through `updateUser`
+ * and resuming one (`resumeUser`), and every action that takes an
+ * administrator away (`rejectUser`, `deleteUser`, `hardDeleteUser`, and
+ * suspending or demoting through `updateUser`). It is the signed-in
+ * administrator's password, or `''` when a code or a fresh single sign-on
+ * confirms instead. Sent only when given; the gateway asks for it
+ * (`ADMIN_CONFIRMATION_REQUIRED`, which `readJson` keeps as the error's code)
+ * when the action needs it.
+ */
+export async function approveUser(
+  userId: string,
+  note?: string,
+  password?: string,
+): Promise<ApproveRejectResponse> {
   const resp = await fetchWithAuth(API_BASE, `/admin/users/${encodeURIComponent(userId)}/approve`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(note ? { note } : {}),
+    body: JSON.stringify({
+      ...(note ? { note } : {}),
+      ...(password !== undefined ? { password } : {}),
+    }),
   });
-  return jsonOrThrow<ApproveRejectResponse>(resp);
+  // The gateway's own sentence: the shared mapping reads any 409 (not pending
+  // any more, an administrator without an authenticator) as a signup conflict.
+  return readJson<ApproveRejectResponse>(resp);
 }
 
 /** What a batch approval did with each requested user, in request order. */
 export interface BatchApproveUsersResponse {
   approved: { user_id: string; email: string | null; phone?: string | null }[];
-  /** Requested users left unchanged: no such account, or no longer pending. */
+  /**
+   * Requested users left unchanged: no such account, no longer pending, or one
+   * that approving would give a role above free (`needs_confirmation`), which
+   * is approved on its own (`approveUser`, confirmed).
+   */
   skipped: {
     user_id: string;
-    reason: 'not_found' | 'not_pending';
+    reason: 'not_found' | 'not_pending' | 'needs_confirmation';
     /** The account's status now; null when there is no such account. */
     status: string | null;
   }[];
@@ -304,13 +329,19 @@ export async function batchApproveUsers(
   return jsonOrThrow<BatchApproveUsersResponse>(resp);
 }
 
-export async function rejectUser(userId: string, reason: string): Promise<ApproveRejectResponse> {
+/** `password` confirms rejecting an administrator, as in `approveUser`. */
+export async function rejectUser(
+  userId: string,
+  reason: string,
+  password?: string,
+): Promise<ApproveRejectResponse> {
   const resp = await fetchWithAuth(API_BASE, `/admin/users/${encodeURIComponent(userId)}/reject`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ reason }),
+    body: JSON.stringify({ reason, ...(password !== undefined ? { password } : {}) }),
   });
-  return jsonOrThrow<ApproveRejectResponse>(resp);
+  // The gateway's own sentence, as in `approveUser`.
+  return readJson<ApproveRejectResponse>(resp);
 }
 
 // ========================================
@@ -672,7 +703,12 @@ export interface UpdateUserData {
   max_concurrent_requests?: number | null;
   admin_note?: string | null;
   suspension_message?: string | null;
-  /** The signed-in administrator's password: needed to raise `role`. */
+  /**
+   * The signed-in administrator's password: needed to raise `role`, to lower
+   * the role of or suspend an administrator, and to reactivate an account that
+   * comes back with a role above free (as in `approveUser`), where `''` says a
+   * code or a fresh single sign-on confirms instead.
+   */
   password?: string;
 }
 
@@ -691,22 +727,37 @@ export async function updateUser(
   return readJson<{ user_id: string; updated_fields: string[]; message: string }>(resp);
 }
 
-export async function deleteUser(userId: string, reason: string): Promise<ApproveRejectResponse> {
+/** `password` confirms deleting an administrator, as in `approveUser`. */
+export async function deleteUser(
+  userId: string,
+  reason: string,
+  password?: string,
+): Promise<ApproveRejectResponse> {
   const resp = await fetchWithAuth(API_BASE, `/admin/users/${encodeURIComponent(userId)}/delete`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ reason }),
+    body: JSON.stringify({ reason, ...(password !== undefined ? { password } : {}) }),
   });
-  return jsonOrThrow<ApproveRejectResponse>(resp);
+  // The gateway's own sentence, as in `approveUser`.
+  return readJson<ApproveRejectResponse>(resp);
 }
 
-export async function resumeUser(userId: string, reason?: string): Promise<ApproveRejectResponse> {
+/** `password` confirms resuming an account with a role above free, as in `approveUser`. */
+export async function resumeUser(
+  userId: string,
+  reason?: string,
+  password?: string,
+): Promise<ApproveRejectResponse> {
   const resp = await fetchWithAuth(API_BASE, `/admin/users/${encodeURIComponent(userId)}/resume`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ reason: reason ?? null }),
+    body: JSON.stringify({
+      reason: reason ?? null,
+      ...(password !== undefined ? { password } : {}),
+    }),
   });
-  return jsonOrThrow<ApproveRejectResponse>(resp);
+  // The gateway's own sentence, as in `approveUser`.
+  return readJson<ApproveRejectResponse>(resp);
 }
 
 interface HardDeleteUserResponse {
@@ -716,9 +767,11 @@ interface HardDeleteUserResponse {
   message: string;
 }
 
+/** `password` confirms permanently deleting an administrator, as in `approveUser`. */
 export async function hardDeleteUser(
   userId: string,
   reason?: string,
+  password?: string,
 ): Promise<HardDeleteUserResponse> {
   const resp = await fetchWithAuth(
     API_BASE,
@@ -726,10 +779,15 @@ export async function hardDeleteUser(
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ confirm: true, reason: reason ?? null }),
+      body: JSON.stringify({
+        confirm: true,
+        reason: reason ?? null,
+        ...(password !== undefined ? { password } : {}),
+      }),
     },
   );
-  return jsonOrThrow<HardDeleteUserResponse>(resp);
+  // The gateway's own sentence, as in `approveUser`.
+  return readJson<HardDeleteUserResponse>(resp);
 }
 
 // ========================================
@@ -4205,9 +4263,10 @@ type RouteCapabilityEdit =
 
 /**
  * The signed-in administrator's confirmation of a route save that sends the
- * provider's stored keys to a host, port or scheme none of its routes uses:
- * the password, or `''` when a code or a fresh single sign-on confirms
- * instead. Sent only once the gateway asks (`ADMIN_CONFIRMATION_REQUIRED`).
+ * provider's stored keys to a host, port or scheme none of its routes uses, or
+ * that creates a model accounts other than administrators may use: the
+ * password, or `''` when a code or a fresh single sign-on confirms instead.
+ * Sent only once the gateway asks (`ADMIN_CONFIRMATION_REQUIRED`).
  */
 interface RouteSaveConfirmation {
   password?: string;
@@ -4573,19 +4632,38 @@ export async function updateProviderRouteBatch(
 }
 
 /**
+ * The request that deletes a route, carrying the administrator's confirmation
+ * when there is one: deleting a catalog model's last route removes the model
+ * from the model catalog, which the gateway asks to confirm
+ * (`ADMIN_CONFIRMATION_REQUIRED`) until it is sent with `password`, or `''`
+ * when a code or a fresh single sign-on confirms instead.
+ */
+function routeDeletion(method: 'POST' | 'DELETE', password?: string): RequestInit {
+  return password === undefined
+    ? { method }
+    : {
+        method,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password }),
+      };
+}
+
+/**
  * Delete a catalog route from this deployment.
  *
  * While the model has another route, Restore brings this one back. Deleting
- * the model's last route removes the model from the stored catalog.
+ * the model's last route removes the model from the stored catalog, once the
+ * administrator confirms it with `password`.
  */
 export async function removeProviderRoute(
   modelId: string,
   routeId: string,
+  password?: string,
 ): Promise<ListProviderRoutesResponse> {
   const resp = await fetchWithAuth(
     API_BASE,
     providerRoutePath('provider-route-removals', modelId, routeId),
-    { method: 'POST' },
+    routeDeletion('POST', password),
   );
   return jsonOrThrow<ListProviderRoutesResponse>(resp);
 }
@@ -4603,16 +4681,20 @@ export async function restoreProviderRoute(
   return jsonOrThrow<ListProviderRoutesResponse>(resp);
 }
 
+/**
+ * Delete a runtime-added route. When it is the last route of a catalog model,
+ * the model leaves the model catalog with it, once the administrator confirms
+ * that with `password`; a runtime model's last route needs no confirmation.
+ */
 export async function deleteProviderRouteCandidate(
   modelId: string,
   routeId: string,
+  password?: string,
 ): Promise<ListProviderRoutesResponse> {
   const resp = await fetchWithAuth(
     API_BASE,
     `/admin/routing/provider-route-candidates/${encodeURIComponent(modelId)}/${encodeURIComponent(routeId)}`,
-    {
-      method: 'DELETE',
-    },
+    routeDeletion('DELETE', password),
   );
   return jsonOrThrow<ListProviderRoutesResponse>(resp);
 }
@@ -4661,6 +4743,13 @@ interface CreateProviderDefinitionPayload extends ProbeProviderDefinitionPayload
   display_name: string;
   adapter_kind: ProviderDefinitionAdapterKind;
   api_key_label?: string | null;
+  /**
+   * The administrator's password, confirming the new provider: its Base URL
+   * receives the requests routed to it and the key stored for it. `''` when a
+   * code or a fresh sign-on confirms instead; without one the gateway asks first
+   * (`ADMIN_CONFIRMATION_REQUIRED`).
+   */
+  password?: string;
 }
 
 export interface UpdateProviderDefinitionPayload {
@@ -4726,13 +4815,26 @@ export async function updateProviderDefinition(
   return jsonOrThrow<ProviderDefinitionItem>(resp);
 }
 
+/**
+ * Delete a provider. A built-in provider's routes leave the model catalog with
+ * it, so the administrator confirms that: `password`, or `''` when a code or a
+ * fresh sign-on confirms instead; without one the gateway asks first
+ * (`ADMIN_CONFIRMATION_REQUIRED`). Deleting a custom provider needs none.
+ */
 export async function deleteProviderDefinition(
   provider: string,
+  password?: string,
 ): Promise<DeleteProviderDefinitionResponse> {
   const resp = await fetchWithAuth(
     API_BASE,
     `/admin/provider-definitions/${encodeURIComponent(provider)}`,
-    { method: 'DELETE' },
+    password === undefined
+      ? { method: 'DELETE' }
+      : {
+          method: 'DELETE',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ password }),
+        },
   );
   return jsonOrThrow<DeleteProviderDefinitionResponse>(resp);
 }

@@ -558,6 +558,16 @@ def handle_stream_event(
     """Dispatch a single Claude SSE event and return typed result.
 
     Returns a StreamEventResult with the relevant delta populated.
+
+    The chat stream leaves out ``thinking`` and ``redacted_thinking`` blocks,
+    whose text is empty or a summary. The start of one sets
+    ``hidden_reasoning``, for the adapter to report with the ``max_tokens`` it
+    sent (``dispatch_watch.report_hidden_reasoning``): the upstream bills that
+    thinking as output but counts it only when the message ends, so a stream
+    cut off before then is billed for the output the request let it generate,
+    or what the time it ran allows when less
+    (``dispatch_watch.DispatchRecord.output_floor``), rather than for the text
+    it relayed.
     """
     event_type = event.get("type")
 
@@ -581,6 +591,8 @@ def handle_stream_event(
                 tool_id=block.get("id", ""),
                 tool_name=block.get("name", ""),
             )
+        elif block.get("type") in ("thinking", "redacted_thinking"):
+            return StreamEventResult(hidden_reasoning=True)
         return StreamEventResult()
 
     if event_type == "content_block_delta":
@@ -652,13 +664,18 @@ def stream_error(error: Any) -> Exception:
 
 
 class StreamEventResult:
-    """Result from processing a single Claude SSE event."""
+    """Result from processing a single Claude SSE event.
+
+    ``hidden_reasoning`` marks the start of a ``thinking`` or
+    ``redacted_thinking`` block, which the chat stream leaves out.
+    """
 
     __slots__ = (
         "cache_read_reported",
         "cache_read_tokens",
         "cache_write_tokens",
         "finish_reason",
+        "hidden_reasoning",
         "input_tokens",
         "is_done",
         "output_tokens",
@@ -676,6 +693,7 @@ class StreamEventResult:
         cache_read_reported: bool = False,
         finish_reason: str | None = None,
         is_done: bool = False,
+        hidden_reasoning: bool = False,
     ) -> None:
         self.text_delta = text_delta
         self.input_tokens = input_tokens
@@ -685,6 +703,7 @@ class StreamEventResult:
         self.cache_read_reported = cache_read_reported
         self.finish_reason = finish_reason
         self.is_done = is_done
+        self.hidden_reasoning = hidden_reasoning
 
 
 def build_final_usage(

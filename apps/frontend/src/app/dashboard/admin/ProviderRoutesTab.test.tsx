@@ -1407,10 +1407,12 @@ describe('ProviderRoutesTab', () => {
     expect(message).not.toContain('models.yaml');
     expect(message).toContain('Restore');
     expect(message).toContain('Reset config is different');
+    // The model keeps another route, so nothing leaves the catalog: no password.
+    expect(within(screen.getByRole('dialog')).queryByLabelText('Your password')).toBeNull();
     expect(removeProviderRoute).not.toHaveBeenCalled();
     confirmAction('Delete');
     await waitFor(() => {
-      expect(removeProviderRoute).toHaveBeenCalledWith('minimax-fast', route.route_id);
+      expect(removeProviderRoute).toHaveBeenCalledWith('minimax-fast', route.route_id, undefined);
     });
     expect(deleteProviderRouteCandidate).not.toHaveBeenCalled();
 
@@ -1447,19 +1449,222 @@ describe('ProviderRoutesTab', () => {
 
     fireEvent.click(await screen.findByRole('button', { name: 'Delete' }));
 
-    const message = screen.getByRole('dialog').textContent!;
+    const dialog = screen.getByRole('dialog');
+    const message = dialog.textContent!;
     expect(message).toContain('removed from the configuration');
     expect(message).toContain('stays gone after restarts');
     expect(message).toContain('cannot be undone');
+    expect(message).toContain('Confirm with your password.');
     expect(message).not.toContain('models.yaml');
     expect(message).not.toContain('Restore');
+    // The model leaves the model catalog, so the password confirms it.
+    confirmAction('Delete');
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(
+      'Enter your password to remove this model.',
+    );
+    expect(removeProviderRoute).not.toHaveBeenCalled();
+    fireEvent.change(within(dialog).getByLabelText('Your password'), {
+      target: { value: 'admin-password' },
+    });
     confirmAction('Delete');
 
     await waitFor(() => {
-      expect(removeProviderRoute).toHaveBeenCalledWith('minimax-fast', route.route_id);
+      expect(removeProviderRoute).toHaveBeenCalledWith(
+        'minimax-fast',
+        route.route_id,
+        'admin-password',
+      );
     });
     expect(deleteProviderRouteCandidate).not.toHaveBeenCalled();
     expect(toast.success).toHaveBeenCalledWith('Model removed from the configuration');
+  });
+
+  describe('deleting the last route of a catalog model', () => {
+    const addedRoute = {
+      ...route,
+      route_id: 'minimax-fast:openrouter[parasail]-api',
+      endpoint_id: 'minimax-fast:openrouter[parasail]-api',
+      provider: 'openrouter',
+      upstream_provider: 'openrouter',
+      openrouter_provider: 'parasail',
+      key_provider: 'openrouter',
+      base_url: 'https://openrouter.ai/api/v1',
+      deployment_type: 'provider_api' as const,
+      source: 'runtime' as const,
+    };
+    const gone = {
+      model_id: 'minimax-fast',
+      strategy: 'routewise' as const,
+      provider_options: providerOptions,
+      openrouter_provider_options: openRouterProviderOptions,
+      routes: [],
+    };
+    const asked = () =>
+      new APIError(
+        'ADMIN_CONFIRMATION_REQUIRED',
+        'Removing a model from the model catalog with its last route needs your confirmation: ' +
+          'your password, or the code or single sign-on your account confirms with.',
+        403,
+      );
+
+    function showRoutes(routes: ProviderRoute[]) {
+      vi.mocked(listProviderRoutes).mockResolvedValue({
+        provider_options: providerOptions,
+        openrouter_provider_options: openRouterProviderOptions,
+        routes,
+      });
+      vi.mocked(listProviderKeys).mockResolvedValue({ provider: 'openrouter', keys: [] });
+    }
+
+    async function deleteAddedRoute() {
+      const row = (await screen.findAllByText(addedRoute.route_id, { selector: 'div' }))[0]
+        .parentElement!.parentElement as HTMLElement;
+      fireEvent.click(within(row).getByRole('button', { name: 'Delete' }));
+      return screen.getByRole('dialog', { name: `Delete runtime route ${addedRoute.route_id}?` });
+    }
+
+    beforeEach(() => {
+      twoFactor.enabled = false;
+      vi.mocked(deleteProviderRouteCandidate).mockReset();
+    });
+
+    it('confirms removing the model with the password', async () => {
+      // The catalog route was deleted earlier and is still listed, to restore.
+      showRoutes([{ ...route, removed: true }, addedRoute]);
+      vi.mocked(deleteProviderRouteCandidate).mockResolvedValue(gone);
+      render(<ProviderRoutesTab />);
+
+      const dialog = await deleteAddedRoute();
+
+      expect(dialog).toHaveTextContent('so the model is removed from the configuration');
+      fireEvent.change(within(dialog).getByLabelText('Your password'), {
+        target: { value: 'admin-password' },
+      });
+      confirmAction('Delete');
+
+      await waitFor(() => {
+        expect(deleteProviderRouteCandidate).toHaveBeenCalledWith(
+          'minimax-fast',
+          addedRoute.route_id,
+          'admin-password',
+        );
+      });
+      expect(removeProviderRoute).not.toHaveBeenCalled();
+      expect(toast.success).toHaveBeenCalledWith('Model removed from the configuration');
+    });
+
+    it('lets an authenticator confirm without a password', async () => {
+      twoFactor.enabled = true;
+      showRoutes([{ ...route, removed: true }, addedRoute]);
+      vi.mocked(deleteProviderRouteCandidate).mockResolvedValue(gone);
+      render(<ProviderRoutesTab />);
+
+      const dialog = await deleteAddedRoute();
+
+      expect(within(dialog).queryByLabelText('Your password')).toBeNull();
+      expect(
+        within(dialog).getByText(/A code from your authenticator app confirms this/),
+      ).toBeVisible();
+      confirmAction('Delete');
+
+      await waitFor(() => {
+        expect(deleteProviderRouteCandidate).toHaveBeenCalledWith(
+          'minimax-fast',
+          addedRoute.route_id,
+          '',
+        );
+      });
+    });
+
+    it('deletes a console-created model with its last route unconfirmed', async () => {
+      showRoutes([addedRoute]);
+      vi.mocked(deleteProviderRouteCandidate).mockResolvedValue(gone);
+      render(<ProviderRoutesTab />);
+
+      const dialog = await deleteAddedRoute();
+
+      expect(dialog).toHaveTextContent('so the model is deleted too');
+      expect(within(dialog).queryByLabelText('Your password')).toBeNull();
+      confirmAction('Delete');
+
+      await waitFor(() => {
+        expect(deleteProviderRouteCandidate).toHaveBeenCalledWith(
+          'minimax-fast',
+          addedRoute.route_id,
+          undefined,
+        );
+      });
+      expect(toast.success).toHaveBeenCalledWith('Provider route deleted');
+    });
+
+    it('asks for the password next time once the gateway says the model is in the catalog', async () => {
+      // Listed without its catalog routes, the model looks created in the console.
+      showRoutes([addedRoute]);
+      vi.mocked(deleteProviderRouteCandidate)
+        .mockRejectedValueOnce(asked())
+        .mockResolvedValueOnce(gone);
+      render(<ProviderRoutesTab />);
+
+      const first = await deleteAddedRoute();
+      confirmAction('Delete');
+      expect(await within(first).findByRole('alert')).toHaveTextContent(
+        'Removing this model from the model catalog needs your password.',
+      );
+      fireEvent.click(within(first).getByRole('button', { name: 'Cancel' }));
+
+      const second = await deleteAddedRoute();
+      expect(second).toHaveTextContent('so the model is removed from the configuration');
+      fireEvent.change(within(second).getByLabelText('Your password'), {
+        target: { value: 'admin-password' },
+      });
+      confirmAction('Delete');
+
+      await waitFor(() => expect(deleteProviderRouteCandidate).toHaveBeenCalledTimes(2));
+      expect(vi.mocked(deleteProviderRouteCandidate).mock.calls).toEqual([
+        ['minimax-fast', addedRoute.route_id, undefined],
+        ['minimax-fast', addedRoute.route_id, 'admin-password'],
+      ]);
+    });
+
+    it('asks next time when another route was deleted elsewhere meanwhile', async () => {
+      const otherRoute = {
+        ...route,
+        route_id: 'minimax-fast:openrouter[deepinfra]-api',
+        endpoint_id: 'minimax-fast:openrouter[deepinfra]-api',
+      };
+      // The console still lists the other route; the gateway has it deleted.
+      showRoutes([route, otherRoute]);
+      vi.mocked(removeProviderRoute).mockReset();
+      vi.mocked(removeProviderRoute).mockRejectedValueOnce(asked()).mockResolvedValueOnce(gone);
+      render(<ProviderRoutesTab />);
+
+      const deleteRoute = async () => {
+        const row = (await screen.findAllByText(route.route_id, { selector: 'div' }))[0]
+          .parentElement!.parentElement as HTMLElement;
+        fireEvent.click(within(row).getByRole('button', { name: 'Delete' }));
+        return screen.getByRole('dialog', { name: `Delete config route ${route.route_id}?` });
+      };
+      const first = await deleteRoute();
+      expect(within(first).queryByLabelText('Your password')).toBeNull();
+      confirmAction('Delete');
+      expect(await within(first).findByRole('alert')).toHaveTextContent(
+        'Removing this model from the model catalog needs your password.',
+      );
+      fireEvent.click(within(first).getByRole('button', { name: 'Cancel' }));
+
+      const second = await deleteRoute();
+      fireEvent.change(within(second).getByLabelText('Your password'), {
+        target: { value: 'admin-password' },
+      });
+      confirmAction('Delete');
+
+      await waitFor(() => expect(removeProviderRoute).toHaveBeenCalledTimes(2));
+      expect(vi.mocked(removeProviderRoute).mock.calls).toEqual([
+        ['minimax-fast', route.route_id, undefined],
+        ['minimax-fast', route.route_id, 'admin-password'],
+      ]);
+      expect(toast.success).toHaveBeenCalledWith('Model removed from the configuration');
+    });
   });
 
   it('asks before deleting and does nothing when the admin cancels', async () => {
@@ -3220,6 +3425,7 @@ describe('ProviderRoutesTab', () => {
       expect(deleteProviderRouteCandidate).toHaveBeenCalledWith(
         'minimax-fast',
         'minimax-fast:openrouter[parasail]-api',
+        undefined,
       );
     });
     await waitFor(() => {
@@ -5451,6 +5657,131 @@ describe('ProviderRoutesTab', () => {
       expect(first[1].base_url).toBe(newHost);
       expect(second).toEqual(['minimax-fast', { ...first[1], password: 'admin-password' }]);
       expect(await screen.findByText('Runtime added')).toBeInTheDocument();
+    });
+  });
+
+  describe('creating a model accounts other than administrators may use', () => {
+    const prompt = 'Create a model other accounts may use?';
+    const asked = () =>
+      new APIError(
+        'ADMIN_CONFIRMATION_REQUIRED',
+        'Creating a model that accounts other than administrators may use needs your ' +
+          'confirmation: your password, or the code or single sign-on your account confirms with.',
+        403,
+      );
+    const created = {
+      ...route,
+      model_id: 'deepseek-v4-flash',
+      strategy: 'fixed' as const,
+      route_id: 'deepseek-v4-flash:openrouter-api',
+      route_type: 'on_demand' as const,
+      provider: 'openrouter',
+      upstream_provider: 'openrouter',
+      key_provider: 'openrouter',
+      base_url: 'https://openrouter.ai/api/v1',
+      provider_model_id: 'deepseek/deepseek-v4-flash',
+      endpoint_id: 'deepseek-v4-flash:openrouter-api',
+      source: 'runtime' as const,
+    };
+
+    beforeEach(() => {
+      twoFactor.enabled = false;
+      vi.mocked(createProviderRouteModel).mockReset();
+      vi.mocked(listProviderRoutes).mockResolvedValue({
+        provider_options: providerOptions,
+        openrouter_provider_options: openRouterProviderOptions,
+        routes: [route],
+      });
+      vi.mocked(listProviderKeys).mockResolvedValue({ provider: 'openrouter', keys: [] });
+    });
+
+    async function createModelFor(role: string) {
+      render(<ProviderRoutesTab />);
+      fireEvent.click(await screen.findByRole('button', { name: 'Create model' }));
+      fireEvent.change(screen.getByLabelText('Model ID'), {
+        target: { value: 'deepseek-v4-flash' },
+      });
+      chooseValue(screen.getByLabelText('Visibility'), role);
+      fireEvent.change(screen.getByLabelText('Provider model ID'), {
+        target: { value: 'deepseek/deepseek-v4-flash' },
+      });
+      fillRuntimeModelPricing();
+      fillRuntimeModelCapabilities();
+      fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+    }
+
+    const sentPayloads = () =>
+      vi.mocked(createProviderRouteModel).mock.calls.map((call) => call[0]);
+
+    it('asks for the password, then creates the model with it', async () => {
+      vi.mocked(createProviderRouteModel)
+        .mockRejectedValueOnce(asked())
+        .mockResolvedValueOnce(created);
+
+      await createModelFor('free');
+      const dialog = await screen.findByRole('dialog', { name: prompt });
+
+      expect(dialog).toHaveTextContent('deepseek-v4-flash is visible to all users');
+      expect(dialog).toHaveTextContent('https://openrouter.ai/api/v1');
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Create model' }));
+      expect(
+        await within(dialog).findByText('Enter your password to create this model.'),
+      ).toBeInTheDocument();
+      expect(createProviderRouteModel).toHaveBeenCalledTimes(1);
+
+      fireEvent.change(within(dialog).getByLabelText('Your password'), {
+        target: { value: 'admin-password' },
+      });
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Create model' }));
+
+      await waitFor(() => expect(createProviderRouteModel).toHaveBeenCalledTimes(2));
+      const [first, second] = sentPayloads();
+      expect(first).not.toHaveProperty('password');
+      expect(first.required_role).toBe('free');
+      expect(second).toEqual({ ...first, password: 'admin-password' });
+      await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+      expect(toast.success).toHaveBeenCalledWith('Model created');
+    });
+
+    // The gateway asks to confirm an admin-only model when its route sends the
+    // keys somewhere new, or when an application has its id reserved, whose
+    // users reach it whatever its role.
+    it.each([
+      [
+        'its route sends the keys somewhere new',
+        "Sending the provider's stored API keys where none of its routes sends them needs " +
+          'your confirmation: your password, or the code or single sign-on your account ' +
+          'confirms with.',
+      ],
+      [
+        'an application has its id reserved',
+        'Creating a model that accounts other than administrators may use needs your ' +
+          'confirmation: your password, or the code or single sign-on your account confirms with.',
+      ],
+    ])('asks to confirm an admin-only model when %s, naming both reasons', async (_why, detail) => {
+      vi.mocked(createProviderRouteModel)
+        .mockRejectedValueOnce(new APIError('ADMIN_CONFIRMATION_REQUIRED', detail, 403))
+        .mockResolvedValueOnce(created);
+
+      await createModelFor('admin');
+      const dialog = await screen.findByRole('dialog', { name: 'Confirm creating this model?' });
+
+      expect(screen.queryByRole('dialog', { name: prompt })).toBeNull();
+      expect(dialog).toHaveTextContent('https://openrouter.ai/api/v1');
+      expect(dialog).toHaveTextContent("none of the provider's routes uses yet");
+      expect(dialog).toHaveTextContent('an application has deepseek-v4-flash reserved');
+      fireEvent.change(within(dialog).getByLabelText('Your password'), {
+        target: { value: 'admin-password' },
+      });
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Create model' }));
+
+      await waitFor(() => expect(createProviderRouteModel).toHaveBeenCalledTimes(2));
+      const [first, second] = sentPayloads();
+      expect(first).not.toHaveProperty('password');
+      expect(first.required_role).toBe('admin');
+      expect(second).toEqual({ ...first, password: 'admin-password' });
+      await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+      expect(toast.success).toHaveBeenCalledWith('Model created');
     });
   });
 });

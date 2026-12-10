@@ -1736,7 +1736,7 @@ def sglang_targets(args: argparse.Namespace) -> list[dict[str, Any]]:
                     "url": url,
                     "id": f"{args.node_id}:{host}:{urlparse(url).port or i}",
                     "name": f"sglang-{i}",
-                    "endpoint": url.rsplit("/", 1)[0],
+                    "endpoint": "",
                 }
             )
         return out
@@ -2474,13 +2474,18 @@ def _fillable(metrics: dict[str, Any], measured: frozenset[str], key: str, *empt
 def engine_identity(
     args: argparse.Namespace, target: dict[str, Any], sid: str, metrics: dict[str, Any]
 ) -> dict[str, Any]:
-    """The ``server`` part of an engine's body: which engine it is, where, on which GPUs."""
+    """The ``server`` part of an engine's body: which engine it is, where, on which GPUs.
+
+    ``endpoint`` is the address the node configuration gives, or ``None``: never
+    the scrape ``url``, an address on the host's own network that the gateway
+    has no reason to keep.
+    """
     gpu_indexes = target.get("gpu_indexes") or []
     return {
         "id": target.get("id") or sid,
         "node_id": args.node_id,
         "name": target.get("name") or target.get("id"),
-        "endpoint": target.get("endpoint") or target.get("url"),
+        "endpoint": target.get("endpoint") or None,
         "model_name": metrics.get("model_name")
         or target.get("model_name")
         or target.get("name")

@@ -10,11 +10,15 @@ from __future__ import annotations
 import ipaddress
 import json
 import re
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import aiohttp
 
 from serving.utils import context as req_ctx
+from serving.utils.errors import TRUNCATED_SUFFIX
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 class HybridInferenceError(Exception):
@@ -200,6 +204,41 @@ class KeyOwnerSuspendedError(UserFacingError):
         super().__init__(self.MESSAGE)
 
 
+class AccountKeysSuspendedError(KeyOwnerSuspendedError):
+    """An administrator suspended the account's API keys, so it gets no new one.
+
+    The status an administrator sets on an account's keys is the account's
+    (``update_key``): until they are resumed or revoked, no key is added to the
+    account, none of its keys is given a new secret, and its owner revokes none
+    of the suspended ones, by archiving their project either.
+    """
+
+    MESSAGE = (
+        "This account's API keys are suspended, so it cannot be given a new one until "
+        "an administrator resumes or revokes them."
+    )
+
+
+class AccountKeysExpiredError(UserFacingError):
+    """The expiry an administrator set on the account's API keys has passed, so it gets no new one.
+
+    That expiry is the account's (``update_key``), and a key the account gets
+    later expires no later than it. Once it has passed, a key added to the
+    account, or one given a new secret, would be expired from the start, so
+    none is until an administrator extends the account's keys. The account
+    itself is not suspended.
+    """
+
+    #: What a route answers with. Fixed text, as for :class:`KeyOwnerSuspendedError`.
+    MESSAGE = (
+        "This account's API keys have expired, so it cannot be given a new one until "
+        "an administrator extends them."
+    )
+
+    def __init__(self) -> None:
+        super().__init__(self.MESSAGE)
+
+
 class AmbiguousAPIKeyError(UserFacingError):
     """The account holds several active API keys and the request named none."""
 
@@ -334,7 +373,8 @@ def _upstream_error_code(body: str | None) -> str | None:
         return None
     try:
         data = json.loads(body)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):
+        # RecursionError: nested deeper than the parser goes (_message_from_json).
         return None
     error = data.get("error") if isinstance(data, dict) else None
     code = error.get("code") if isinstance(error, dict) else None
@@ -439,23 +479,40 @@ _PROVIDER_NAME_TOKENS: tuple[str, ...] = (
     "grok",
 )
 
+# Every pattern below runs over text a caller can make long (an upstream's
+# message quoting the request, a stored "Model '...' not found"), so each finds
+# its matches in one pass over the text. A pattern that can start anywhere in a
+# run of spaces or of dotted labels, and scans the rest of the run before it
+# fails, takes time quadratic in the run's length; such a pattern starts only
+# where the run starts (``(?<!\s)``), or consumes a run it found nothing in.
+
 # Full URLs, e.g. https://api.anthropic.com/v1/messages
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 # aiohttp's ClientResponseError renders the request URL as ", url='https://...'"
-# (and occasionally ", url=URL('https://...')"). Drop the whole segment.
-_AIOHTTP_URL_RE = re.compile(r",?\s*url=(?:URL\()?['\"]?[^'\"\s)]+['\"]?\)?", re.IGNORECASE)
+# (and occasionally ", url=URL('https://...')"). Drop the whole segment, with
+# the comma and spaces before it.
+_AIOHTTP_URL_RE = re.compile(
+    r"(?:,|(?<!\s))\s*url=(?:URL\()?['\"]?[^'\"\s)]+['\"]?\)?", re.IGNORECASE
+)
 # Bare hostnames (no scheme), restricted to common TLDs to avoid mangling
-# model names / file references that merely contain a dot.
-_HOSTNAME_RE = re.compile(
-    r"\b(?:[a-z0-9-]+\.)+(?:com|ai|org|net|io|co|dev|app|cloud|gov|cn|us|me|xyz)\b",
+# model names / file references that merely contain a dot; the second
+# alternative matches any other run of labels. Use it only through
+# :func:`_strip_public_hostnames`.
+_HOSTNAME_OR_LABELS_RE = re.compile(
+    r"\b(?:[a-z0-9-]+\.)+(?:com|ai|org|net|io|co|dev|app|cloud|gov|cn|us|me|xyz)\b"
+    r"|(\b[a-z0-9-]+(?:\.[a-z0-9-]+)*)",
     re.IGNORECASE,
 )
 _PROVIDER_NAME_RE = re.compile(
     r"(?i)\b(?:" + "|".join(re.escape(t) for t in _PROVIDER_NAME_TOKENS) + r")\b"
 )
+# The value group consumes an optional ``Bearer`` before the value, as the
+# stored rows' writer does (``serving.utils.errors._SECRET_RE``): redacting
+# only the word left the credential after it, where _BEARER_RE could no longer
+# find it.
 _SECRET_RE = re.compile(
     r'(?i)("?(?:api[ _-]?key|access[ _-]?token|refresh[ _-]?token|secret|token|authorization)"?'
-    r'\s*[:=]\s*)("?)[^"\s,}]+("?)'
+    r'\s*[:=]\s*)("?)(?:bearer\s+)?[^"\s,}]+("?)'
 )
 _BEARER_RE = re.compile(r"(?i)bearer\s+[a-z0-9._~+/=-]+")
 # Provider API-key token shapes, redacted by value regardless of the surrounding
@@ -587,6 +644,10 @@ _INTERNAL_HOSTNAME_RE = re.compile(
     re.IGNORECASE,
 )
 _ENDPOINT_LOCATION_RE = re.compile(r"(?<![\w-])(?:local-\d{2,5}|\d{1,3}-api)(?![\w-])")
+# What the removals leave behind: spaces before a closing bracket or before
+# punctuation, matched from where the spaces start.
+_SPACE_BEFORE_CLOSE_RE = re.compile(r"(?<!\s)\s+([\])])")
+_SPACE_BEFORE_PUNCT_RE = re.compile(r"(?<!\s)\s+([.,:;])")
 
 
 def _drop_ip_literal(match: re.Match[str]) -> str:
@@ -626,13 +687,38 @@ def _strip_internal_addresses(text: str) -> str:
     text = _INTERNAL_HOSTNAME_RE.sub("", text)
     text = _ENDPOINT_LOCATION_RE.sub("", text)
     # What the removals leave between the words they stood among.
-    text = re.sub(r"\s+([\])])", r"\1", text)
+    text = _SPACE_BEFORE_CLOSE_RE.sub(r"\1", text)
     return re.sub(r"([,;])(?:\s*[,;])+", r"\1", text)
 
 
 _UPSTREAM_BODY_MARKER = "upstream_body="
-_AIOHTTP_MESSAGE_RE = re.compile(r"message=(['\"])(?P<msg>.*?)\1(?:,\s*url=|$)", re.DOTALL)
+_AIOHTTP_MESSAGE_START = "message="
+# Where the message of aiohttp's ``message='...', url=...`` ends, for each quote.
+_AIOHTTP_MESSAGE_END_RE = {
+    quote: re.compile(re.escape(quote) + r"(?:,\s*url=|$)") for quote in ("'", '"')
+}
 _CLAUDE_WRAPPER_PREFIX = "Upstream API error:"
+
+
+def _aiohttp_message(text: str) -> str | None:
+    """Return the message of an aiohttp ``ClientResponseError`` text, or None.
+
+    The first ``message='`` (or ``message="``) whose closing quote is followed by
+    ``, url=`` or ends the text; the message runs to the first such quote. A
+    later ``message=`` with the same quote cannot end where the first did not,
+    so only the first of each quote is tried: one pass over the text, however
+    often it repeats ``message='``.
+    """
+    found: tuple[int, str] | None = None
+    for quote, end_re in _AIOHTTP_MESSAGE_END_RE.items():
+        start = text.find(_AIOHTTP_MESSAGE_START + quote)
+        if start < 0 or (found is not None and found[0] < start):
+            continue
+        body = start + len(_AIOHTTP_MESSAGE_START) + 1
+        end = end_re.search(text, body)
+        if end is not None:
+            found = (start, text[body : end.start()])
+    return found[1] if found is not None else None
 
 
 def _message_from_json(text: str) -> str | None:
@@ -640,10 +726,15 @@ def _message_from_json(text: str) -> str | None:
 
     Handles the common OpenAI/Anthropic-style shapes:
     ``{"error": {"message": ...}}``, ``{"error": "..."}``, ``{"message": ...}``.
+    Text that is not JSON has none, and neither has text nested deeper than the
+    parser goes, which raises ``RecursionError``. The parser stops at about a
+    thousand levels on Python 3.11 and ten thousand on 3.12 and 3.13: an
+    upstream's 64 KiB body can nest that deep on any of them, and a stored row
+    of 4096 characters on 3.11.
     """
     try:
         data = json.loads(text)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         return None
     if not isinstance(data, dict):
         return None
@@ -678,9 +769,9 @@ def _extract_upstream_message(raw: str) -> str:
     if _UPSTREAM_BODY_MARKER in text:
         text = text.split(_UPSTREAM_BODY_MARKER, 1)[1].strip()
 
-    match = _AIOHTTP_MESSAGE_RE.search(text)
-    if match:
-        text = match.group("msg").strip()
+    message = _aiohttp_message(text)
+    if message is not None:
+        text = message.strip()
 
     if text.startswith(_CLAUDE_WRAPPER_PREFIX):
         text = text[len(_CLAUDE_WRAPPER_PREFIX) :].strip()
@@ -690,6 +781,20 @@ def _extract_upstream_message(raw: str) -> str:
         text = json_msg
 
     return text.strip()
+
+
+def _strip_public_hostnames(text: str) -> str:
+    """Remove from *text* the bare host names that end in a common top-level domain.
+
+    One pass, however long the runs of labels in *text*. Where the first
+    alternative of :data:`_HOSTNAME_OR_LABELS_RE` finds no name at the start of
+    a run, the second matches the whole run, which the substitution puts back:
+    a search that failed at a run's first label would otherwise start again at
+    each later one, and none of those can match where the first did not. The
+    pattern is right for this substitution only: a ``search`` or ``findall``
+    with it also finds every run of labels it keeps.
+    """
+    return _HOSTNAME_OR_LABELS_RE.sub(r"\1", text)
 
 
 def scrub_provider_identity(text: str, *, strip_vendor_names: bool = True) -> str:
@@ -709,34 +814,124 @@ def scrub_provider_identity(text: str, *, strip_vendor_names: bool = True) -> st
     """
     text = _AIOHTTP_URL_RE.sub("", text)
     text = _URL_RE.sub("", text)
-    text = _HOSTNAME_RE.sub("", text)
+    text = _strip_public_hostnames(text)
     if strip_vendor_names:
         text = _PROVIDER_NAME_RE.sub("", text)
     text = _SECRET_RE.sub(r"\1\2[REDACTED]\3", text)
     text = _API_KEY_TOKEN_RE.sub("[REDACTED]", text)
     text = _BEARER_RE.sub("Bearer [REDACTED]", text)
     # Tidy up artefacts left behind by the removals above.
-    text = re.sub(r"\s+([.,:;])", r"\1", text)
+    text = _SPACE_BEFORE_PUNCT_RE.sub(r"\1", text)
     text = re.sub(r"\s{2,}", " ", text)
-    return text.strip(" \t\n\r,:;-")
+    return text.strip(_TIDIED_EDGE_CHARS)
 
 
-def user_safe_upstream_error(raw: str | None, *, max_len: int = 500) -> str | None:
+#: What the scrubbers trim from both ends of a message.
+_TIDIED_EDGE_CHARS = " \t\n\r,:;-"
+#: Longest message scrubbed whole for a user, in characters: as long as the
+#: longest error a row of the request log keeps
+#: (``serving.storage.bounded_log.LOGGED_ERROR_MAX_CHARS``), so that a row
+#: within that bound shows what scrubbing all of it shows. Scrubbing that much
+#: takes a few milliseconds at worst. A longer message is scrubbed from its
+#: start (:func:`_scrub_start`).
+_USER_SCRUB_MAX_CHARS = 4096
+#: Words a cut text loses once it is scrubbed (:func:`_scrub_start`): a word a
+#: pattern removes, and the three words after it that can decide whether it
+#: does, in the shapes the patterns are written for.
+_CUT_WORDS_DROPPED = 4
+#: Characters a cut text loses once it is scrubbed, where its last
+#: :data:`_CUT_WORDS_DROPPED` words are longer (:func:`_scrub_start`): more
+#: than a pattern reads of a name, an address or a key it removes, with the
+#: words that decide whether it goes, in the shapes the patterns are written
+#: for.
+_CUT_CHARS_DROPPED = 512
+#: How much of a long text :func:`operator_safe_error` scrubs: this many times
+#: the longest message it returns, room for what the scrubbing removes, and
+#: :data:`_CUT_CHARS_DROPPED` more, the most a cut loses.
+_OPERATOR_SCRUB_FACTOR = 4
+#: Longest quota marker: how far past a cut the quota check reads.
+_QUOTA_MARKER_MAX_CHARS = max(len(marker) for marker in _UPSTREAM_QUOTA_MARKERS)
+
+
+def _scrub_start(text: str, limit: int, scrub: Callable[[str], str], *, cut: bool = False) -> str:
+    """Return what *scrub* shows of *text*, scrubbing at most its first *limit* characters.
+
+    Only the start of a long text can be shown, and scrubbing all of it would
+    cost time in proportion to what a caller sent or an upstream quoted, on the
+    event loop. A text no longer than *limit* is scrubbed whole, unless it is
+    *cut*: the start of a longer text, which ends where a length fell rather
+    than where the text did (a stored error its writer cut,
+    :func:`user_safe_error_for_log`). A longer text is cut here. Once scrubbed,
+    a cut text loses what the cut leaves in doubt: its last
+    :data:`_CUT_WORDS_DROPPED` words, or its last :data:`_CUT_CHARS_DROPPED`
+    characters where those words are longer, as in a text of a few long words.
+    Whether a pattern removes a word can depend on what follows it. A name, an
+    address or a key the cut falls in can lose the shape that removes it;
+    ``Connection to engine-a`` loses its host only when ``timed out`` follows,
+    and a socket address as Python prints one, ``('fe80::1', 8000, 0, 0)``,
+    goes whole only once it is closed.
+
+    Scrubbing never splits a word in two, so what the last words of a cut text
+    become is among the last words it scrubs to. In the shapes the patterns are
+    written for, whether a pattern removes a word depends on at most the three
+    words after it, and what the pattern reads of the name, address or key it
+    removes, with those words, is shorter than :data:`_CUT_CHARS_DROPPED`
+    characters: a host name has at most 253, and a key is known by its first
+    few. What is left is then the start of what scrubbing the whole text shows;
+    a pattern that reads further in its own shape needs more dropped. Text in a
+    shape no library prints can still show what scrubbing it whole removes: a
+    host name with spaces in it, quoted or in a socket address, or a name
+    longer than :data:`_CUT_CHARS_DROPPED` characters. More whitespace than a
+    library prints is no such shape. Scrubbing closes it up before the last
+    words are counted, a run of it to one space and none before a comma, so a
+    socket address padded with it still loses its host, though its opening
+    bracket can stay. A host before ``timed out`` is removed only across a
+    single space, in a whole text as in a cut one. A cut text that scrubs to
+    no more than :data:`_CUT_WORDS_DROPPED` words and
+    :data:`_CUT_CHARS_DROPPED` characters shows nothing.
+    """
+    if len(text) <= limit and not cut:
+        return scrub(text)
+    scrubbed = scrub(text[:limit])
+    words = scrubbed.rsplit(None, _CUT_WORDS_DROPPED)
+    without_words = words[0] if len(words) > _CUT_WORDS_DROPPED else ""
+    without_chars = scrubbed[: max(0, len(scrubbed) - _CUT_CHARS_DROPPED)]
+    return max(without_words, without_chars, key=len).rstrip(_TIDIED_EDGE_CHARS)
+
+
+def _scrub_for_user(text: str) -> str:
+    """Remove from *text* what no user is shown: addresses, provider identity, secrets."""
+    return scrub_provider_identity(_strip_internal_addresses(text))
+
+
+def user_safe_upstream_error(
+    raw: str | None, *, max_len: int = 500, cut: bool = False
+) -> str | None:
     """Return the upstream provider's message, with provider identity removed.
 
     Returns ``None`` when there is no usable message after scrubbing, or when the
     message would reveal that the operator's own upstream account has hit a
     quota/balance/billing limit, so callers can fall back to a generic
-    status-based message.
+    status-based message. A message longer than :data:`_USER_SCRUB_MAX_CHARS`
+    is read from its start only: a quota is looked for there and in a marker the
+    cut falls in, and the start is scrubbed without what the cut leaves in
+    doubt (:func:`_scrub_start`).
+
+    *cut* says that *raw* is itself only the start of a message, cut where a
+    length fell (:func:`user_safe_error_for_log`). What follows that cut is
+    gone, so a quota marker it split cannot be read whole; the end of *raw*
+    loses what the cut leaves in doubt, as a long message's start does, and
+    with it any part of such a marker.
     """
     if not raw:
         return None
     extracted = _extract_upstream_message(raw)
     # Never reveal that the operator's upstream account has hit a quota/balance
     # limit — fall back to the caller's generic status-based message instead.
-    if _reveals_upstream_quota(extracted):
+    # A marker the cut falls in is read whole.
+    if _reveals_upstream_quota(extracted[: _USER_SCRUB_MAX_CHARS + _QUOTA_MARKER_MAX_CHARS]):
         return None
-    msg = scrub_provider_identity(_strip_internal_addresses(extracted))
+    msg = _scrub_start(extracted, _USER_SCRUB_MAX_CHARS, _scrub_for_user, cut=cut)
     if not msg:
         return None
     if len(msg) > max_len:
@@ -869,6 +1064,13 @@ def user_safe_error_for_log(raw: str | None, status_code: int | None) -> str | N
     message is empty or would reveal an upstream quota/balance limit -- so a
     failed row never renders blank. Text a handler stored itself, which has no
     class name in front (``Model 'x' not found``), is shown scrubbed.
+
+    The writer keeps the start of a long error and ends it in
+    ``utils.errors.TRUNCATED_SUFFIX``. Its cut falls where the length does:
+    inside a name, an address, a key or a quota marker as readily as between
+    two words, and before the ``timed out`` that gets a host removed. Such a
+    row is read as the start of a longer message, which loses what the cut
+    leaves in doubt (``cut`` in :func:`user_safe_upstream_error`).
     """
     if not raw or not raw.strip():
         return None
@@ -876,6 +1078,9 @@ def user_safe_error_for_log(raw: str | None, status_code: int | None) -> str | N
         generic_message_for_status(status_code) if status_code is not None else "Request failed"
     )
     text = raw.strip()
+    cut = text.endswith(TRUNCATED_SUFFIX)
+    if cut:
+        text = text[: -len(TRUNCATED_SUFFIX)]
     stored = _STORED_EXCEPTION_RE.match(text)
     if stored is not None and _UPSTREAM_BODY_MARKER not in text:
         message = text[stored.end() :].strip()
@@ -885,7 +1090,7 @@ def user_safe_error_for_log(raw: str | None, status_code: int | None) -> str | N
             return message or generic
         if not _STORED_UPSTREAM_ANSWER_RE.match(message):
             return generic
-    return user_safe_upstream_error(text, max_len=_LOG_MESSAGE_MAX_CHARS) or generic
+    return user_safe_upstream_error(text, max_len=_LOG_MESSAGE_MAX_CHARS, cut=cut) or generic
 
 
 def scrub_error_for_user(
@@ -919,6 +1124,11 @@ def scrub_error_for_user(
     return base
 
 
+def _scrub_for_operator(text: str) -> str:
+    """Remove URLs and secrets from *text*, keeping the vendor names operators need."""
+    return scrub_provider_identity(text, strip_vendor_names=False)
+
+
 def operator_safe_error(exc: BaseException | None, *, max_len: int = 500) -> str | None:
     """Return operator-facing error text with secrets and provider URLs removed.
 
@@ -938,7 +1148,8 @@ def operator_safe_error(exc: BaseException | None, *, max_len: int = 500) -> str
     (e.g. ``KeyPoolExhausted``) legitimately name the provider in text that
     isn't an upstream response body at all.
 
-    Returns ``None`` when there is no usable text after scrubbing.
+    Returns ``None`` when there is no usable text after scrubbing, as for a long
+    text whose cut leaves a few short words (:func:`_scrub_start`).
     """
     if exc is None:
         return None
@@ -959,10 +1170,11 @@ def operator_safe_error(exc: BaseException | None, *, max_len: int = 500) -> str
     # Bound before scrubbing: error_body can hold a full upstream response body
     # (e.g. a large HTML 5xx page), and running every regex substitution over
     # it on each failed attempt is wasted work since only ``max_len`` chars are
-    # ever surfaced. A margin above ``max_len`` keeps scrubbing context intact.
-    if len(raw) > max_len * 4:
-        raw = raw[: max_len * 4]
-    cleaned = scrub_provider_identity(raw, strip_vendor_names=False)
+    # ever surfaced. The margin above ``max_len`` is room for what the
+    # scrubbing removes and for what a cut leaves in doubt, which is dropped.
+    cleaned = _scrub_start(
+        raw, max_len * _OPERATOR_SCRUB_FACTOR + _CUT_CHARS_DROPPED, _scrub_for_operator
+    )
     if not cleaned:
         return None
     if len(cleaned) > max_len:

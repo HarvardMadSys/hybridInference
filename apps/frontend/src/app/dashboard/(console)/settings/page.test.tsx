@@ -14,6 +14,7 @@ vi.mock('@/components/providers', () => ({
 }));
 const api = vi.hoisted(() => ({
   bindEmail: vi.fn(),
+  resendVerification: vi.fn(),
   sendPhoneCode: vi.fn(),
   unbindPhone: vi.fn(),
   updatePassword: vi.fn(),
@@ -44,6 +45,7 @@ vi.mock('react-hot-toast', () => ({ default: { success: vi.fn(), error: vi.fn() 
 vi.mock('@/lib/api/auth', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/api/auth')>()),
   bindEmail: api.bindEmail,
+  resendVerification: api.resendVerification,
   sendPhoneCode: api.sendPhoneCode,
   unbindPhone: api.unbindPhone,
 }));
@@ -68,6 +70,7 @@ beforeEach(() => {
     email: 'new@e2e-mail.org',
     email_verified: false,
   });
+  api.resendVerification.mockReset().mockResolvedValue({ message: 'sent' });
   api.sendPhoneCode.mockReset().mockResolvedValue({ message: 'sent', retry_after: 60 });
   api.unbindPhone.mockReset().mockResolvedValue({ message: 'Phone number removed.' });
   api.updatePassword.mockReset().mockResolvedValue({ message: 'Password changed successfully.' });
@@ -299,6 +302,52 @@ describe('a member of an organization, who signs in through single sign-on only'
     expect(screen.getByRole('heading', { name: 'Danger Zone' })).toBeInTheDocument();
     const email = screen.getByRole('heading', { name: 'Email Address' }).closest('section')!;
     expect(within(email).getByRole('textbox')).toBeInTheDocument();
+  });
+});
+
+describe('the email address of an account', () => {
+  const emailSection = () =>
+    screen.getByRole('heading', { name: 'Email Address' }).closest('section')!;
+
+  it('is marked verified only once its owner proved it', () => {
+    user = { ...user, email_verified: true };
+    renderSettings(false);
+    const section = emailSection();
+
+    expect(within(section).getByText('Verified')).toBeInTheDocument();
+    expect(
+      within(section).getByText(
+        'Your verified email address for signing in and receiving account notifications.',
+      ),
+    ).toBeInTheDocument();
+    expect(
+      within(section).queryByRole('button', { name: 'Send a verification link' }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('is marked unverified while nobody proved it, and gets a link on request', async () => {
+    // Signed up while the deployment did not ask for verification.
+    user = { ...user, email_verified: false };
+    renderSettings(false);
+    const section = emailSection();
+
+    expect(within(section).getByText('Not verified')).toBeInTheDocument();
+    expect(within(section).queryByText('Verified')).not.toBeInTheDocument();
+    expect(
+      within(section).getByText(
+        'The email address you sign in with. Verify it to receive account notifications.',
+      ),
+    ).toBeInTheDocument();
+
+    fireEvent.click(within(section).getByRole('button', { name: 'Send a verification link' }));
+
+    await waitFor(() => expect(api.resendVerification).toHaveBeenCalledWith('user@example.test'));
+    expect(
+      await within(section).findByText(
+        'We sent a verification link to user@example.test. Follow it to verify the address.',
+      ),
+    ).toBeInTheDocument();
+    expect(api.bindEmail).not.toHaveBeenCalled();
   });
 });
 

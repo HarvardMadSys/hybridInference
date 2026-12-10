@@ -153,6 +153,29 @@ class BrowserSessionFake:
         browser["active_user_id"] = user_id
         return True
 
+    async def sign_in_to_browser_session(
+        self,
+        browser_session_id: str,
+        *,
+        user_id: str,
+        auth_session_id: str,
+        current_secret_hash: str,
+        new_secret_hash: str,
+        expires_at: datetime,
+    ) -> str:
+        browser = self.browsers.get(browser_session_id)
+        if browser is None or browser["revoked"]:
+            return "retired"
+        if browser["secret_hash"] != current_secret_hash:
+            return "changed"
+        await self.attach_browser_session_account(
+            browser_session_id, user_id=user_id, auth_session_id=auth_session_id
+        )
+        browser["secret_hash"] = new_secret_hash
+        if expires_at > browser["expires_at"]:
+            browser["expires_at"] = expires_at
+        return "signed_in"
+
     async def set_browser_session_active(
         self, browser_session_id: str, user_id: str | None
     ) -> None:
@@ -169,6 +192,10 @@ class BrowserSessionFake:
         if remaining == 0:
             browser.update(revoked=True, active_user_id=None)
         return remaining
+
+    async def revoke_session(self, auth_session_id: str) -> None:
+        if self._session(auth_session_id):
+            self.sessions[auth_session_id]["revoked"] = True
 
     async def revoke_session_by_sid(self, user_id: str, sid: str) -> bool:
         revoked = False
@@ -197,6 +224,7 @@ def install(store: Any) -> BrowserSessionFake:
         "rotate_browser_session",
         "list_browser_session_accounts",
         "attach_browser_session_account",
+        "sign_in_to_browser_session",
         "set_browser_session_active",
         "detach_browser_session_account",
         "revoke_browser_session",
@@ -207,4 +235,6 @@ def install(store: Any) -> BrowserSessionFake:
 
     if not isinstance(getattr(store, "rotate_session", None), AsyncMock):
         store.rotate_session = AsyncMock()
+    if not isinstance(getattr(store, "revoke_session", None), AsyncMock):
+        store.revoke_session = AsyncMock(side_effect=fake.revoke_session)
     return fake

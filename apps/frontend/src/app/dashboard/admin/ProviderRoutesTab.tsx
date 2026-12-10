@@ -3,7 +3,15 @@
 import { useRouter } from 'next/navigation';
 
 import { useMoney } from '@/lib/hooks/useMoney';
-import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  FormEvent,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
 import { useAccountToast } from '@/lib/hooks/useAccountToast';
 import {
   OffloadRoute,
@@ -193,20 +201,35 @@ const MODEL_ROLE_OPTIONS: Array<{ value: Role; label: string }> = [
   { value: 'free', label: 'All users' },
 ];
 
-// The gateway's own reason. The shared mapping reads any 409 as a signup
-// conflict ("This email is already registered"), which would hide why a route
-// edit, disable or delete was refused.
+// The gateway's own reason. The shared mapping puts the sign-in pages' text in
+// place of some sentences (one that names an invalid token reads "Invalid or
+// expired token"), which would hide why a route edit, disable or delete was
+// refused.
 function routeErrorMessage(err: unknown) {
   return err instanceof APIError && err.message ? err.message : getErrorMessage(err);
 }
 
 /**
- * Whether the gateway asks the administrator to confirm a route save: it would
- * send the provider's stored keys to a host, port or scheme none of the
- * provider's routes uses.
+ * Whether the gateway asks the administrator to confirm a route write: a save
+ * would send the provider's stored keys to a host, port or scheme none of the
+ * provider's routes uses, a new model would be open to accounts other than
+ * administrators, or a deletion would take a model out of the model catalog.
  */
 function asksForConfirmation(err: unknown) {
   return err instanceof APIError && err.code === 'ADMIN_CONFIRMATION_REQUIRED';
+}
+
+/**
+ * What a route save's confirmation says when the save changes more than where
+ * the provider's keys go. Without one, it asks about the keys' new address.
+ */
+interface RouteSavePrompt {
+  title: string;
+  /** What the save does, in a sentence or two the password request follows. */
+  body: ReactNode;
+  confirmLabel: string;
+  /** Why Confirm did nothing: no password was entered. */
+  missingPassword: string;
 }
 
 function routeKey(route: Pick<ProviderRoute, 'model_id' | 'route_id'>) {
@@ -783,6 +806,12 @@ export function ProviderRoutesTab() {
   // A save that sends a provider's keys to a new host is confirmed in a
   // dialog; the password typed there, if any.
   const savePassword = useRef('');
+  // Deleting a catalog model's last route takes the model out of the model
+  // catalog, which is confirmed in the delete dialog: the password typed there.
+  const deletePassword = useRef('');
+  // Models whose route the gateway asked to confirm deleting although the
+  // console did not take it for a catalog model's last: asked for next time.
+  const catalogRemovalAsked = useRef(new Set<string>());
   const confirmsWithoutPassword = useConfirmsWithoutPassword();
   const spendSso = useSpendAdminSso();
   // Fixed weights, the routing policy and a concurrency limit are edited in
@@ -1859,14 +1888,16 @@ export function ProviderRoutesTab() {
   /**
    * Save a route, with `save(password)` making the write. When the gateway asks
    * the administrator to confirm -- the route would send the provider's stored
-   * keys to a host, port or scheme none of its routes uses -- the dialog asks
-   * for the password, or the code or single sign-on the account confirms with,
-   * and saves again with the answer; its failures stay in the dialog. Resolves
-   * to why the first save failed otherwise, as `confirmation.perform` does.
+   * keys to a host, port or scheme none of its routes uses, or `prompt` says
+   * what else the save changes -- the dialog asks for the password, or the
+   * code or single sign-on the account confirms with, and saves again with the
+   * answer; its failures stay in the dialog. Resolves to why the first save
+   * failed otherwise, as `confirmation.perform` does.
    */
   const performRouteSave = async (
     save: (password?: string) => Promise<void>,
     baseUrl: string,
+    prompt?: RouteSavePrompt,
   ): Promise<string | null> => {
     let asked = false;
     const failure = await confirmation.perform({
@@ -1882,15 +1913,21 @@ export function ProviderRoutesTab() {
     if (!asked) return failure;
     savePassword.current = '';
     confirmation.request({
-      title: "Send the provider's keys to a new address?",
-      confirmLabel: 'Save route',
+      title: prompt?.title ?? "Send the provider's keys to a new address?",
+      confirmLabel: prompt?.confirmLabel ?? 'Save route',
       busyLabel: 'Saving…',
       body: (
         <div className="space-y-2">
           <p>
-            Saving checks the route at <code className="text-[12px]">{baseUrl}</code>, which sends
-            the provider&apos;s stored API keys to a host, port or scheme none of its routes uses
-            yet.
+            {prompt ? (
+              prompt.body
+            ) : (
+              <>
+                Saving checks the route at <code className="text-[12px]">{baseUrl}</code>, which
+                sends the provider&apos;s stored API keys to a host, port or scheme none of its
+                routes uses yet.
+              </>
+            )}
             {confirmsWithoutPassword ? null : ' Confirm with your password.'}
           </p>
           <ReauthPassword valueRef={savePassword} label="Your password" />
@@ -1899,7 +1936,7 @@ export function ProviderRoutesTab() {
       run: async () => {
         const given = savePassword.current;
         if (!given && !confirmsWithoutPassword) {
-          throw new Error('Enter your password to save this route.');
+          throw new Error(prompt?.missingPassword ?? 'Enter your password to save this route.');
         }
         try {
           // An empty password: a code or a fresh single sign-on confirms instead.
@@ -2028,7 +2065,49 @@ export function ProviderRoutesTab() {
       setVerifiedCreateSignature(null);
       toast.success(model ? 'Model created' : 'Provider route added');
     };
-    const failure = await performRouteSave(save, routePayload.base_url);
+    // A model accounts other than administrators may use is confirmed whether
+    // or not its route sends the provider's keys somewhere new. An admin-only
+    // model is confirmed too when an application has its id reserved, whose
+    // users reach it whatever its role, as well as when its route sends the
+    // keys somewhere new. Both come back with the same error code, and the
+    // console goes by the code, not by the words of the gateway's message, so
+    // its prompt names both.
+    const visibleTo = MODEL_ROLE_OPTIONS.find((option) => option.value === newModelRequiredRole);
+    const prompt: RouteSavePrompt | undefined =
+      modelPayload && newModelRequiredRole !== 'admin'
+        ? {
+            title: 'Create a model other accounts may use?',
+            body: (
+              <>
+                Once it is created, <code className="text-[12px]">{modelPayload.model_id}</code> is
+                visible to {(visibleTo?.label ?? newModelRequiredRole).toLowerCase()}: accounts
+                other than administrators may use it at once. Saving also checks its route at{' '}
+                <code className="text-[12px]">{routePayload.base_url}</code> with the
+                provider&apos;s stored API keys.
+              </>
+            ),
+            confirmLabel: 'Create model',
+            missingPassword: 'Enter your password to create this model.',
+          }
+        : modelPayload
+          ? {
+              title: 'Confirm creating this model?',
+              body: (
+                <>
+                  Saving checks the route at{' '}
+                  <code className="text-[12px]">{routePayload.base_url}</code> with the
+                  provider&apos;s stored API keys. Creating the model needs your confirmation when
+                  that sends the keys to a host, port or scheme none of the provider&apos;s routes
+                  uses yet, or when an application has{' '}
+                  <code className="text-[12px]">{modelPayload.model_id}</code> reserved: a reserved
+                  model serves every user of that application, whatever role it requires.
+                </>
+              ),
+              confirmLabel: 'Create model',
+              missingPassword: 'Enter your password to create this model.',
+            }
+          : undefined;
+    const failure = await performRouteSave(save, routePayload.base_url, prompt);
     if (failure) setCreateError(failure);
   };
 
@@ -2208,48 +2287,78 @@ export function ProviderRoutesTab() {
     }
     const runtime = route.source === 'runtime';
     const lastRoute = selectedRoutes.filter((item) => !item.removed).length === 1;
-    const removesModel = !runtime && lastRoute;
+    // A catalog model lists its catalog routes, deleted ones too; a model
+    // created in the console lists runtime routes only. Deleting a catalog
+    // model's last route takes the model out of the model catalog, with who
+    // may use it, so the administrator confirms it.
+    const removesModel =
+      (lastRoute && selectedRoutes.some((item) => item.source !== 'runtime')) ||
+      catalogRemovalAsked.current.has(route.model_id);
     const restoredSettings =
       isNimbus && !(usesNimbusAdmission(route) && nimbusShowLocalWeights)
         ? 'saved settings'
         : 'edits and weight';
+    deletePassword.current = '';
     confirmation.request({
       title: `Delete ${runtime ? 'runtime' : 'config'} route ${route.route_id}?`,
       body: (
-        <p>
-          {runtime
-            ? lastRoute
-              ? `It is the last route of ${route.model_id}, so the model is deleted too. This cannot be undone.`
-              : 'It stops serving now and its saved configuration is deleted from the database. This cannot be undone: add the route again to bring it back.'
-            : lastRoute
+        <div className="space-y-2">
+          <p>
+            {removesModel
               ? `It is the last route of ${route.model_id}, so the model is removed from the configuration. It stops serving now, stays gone after restarts, and cannot be undone.`
-              : `It stops serving now and stays deleted after restarts. You can bring it back with Restore, together with its ${restoredSettings}. Reset config is different: it only discards edits.`}
-        </p>
+              : runtime
+                ? lastRoute
+                  ? `It is the last route of ${route.model_id}, so the model is deleted too. This cannot be undone.`
+                  : 'It stops serving now and its saved configuration is deleted from the database. This cannot be undone: add the route again to bring it back.'
+                : `It stops serving now and stays deleted after restarts. You can bring it back with Restore, together with its ${restoredSettings}. Reset config is different: it only discards edits.`}
+            {removesModel && !confirmsWithoutPassword ? ' Confirm with your password.' : null}
+          </p>
+          {removesModel ? <ReauthPassword valueRef={deletePassword} label="Your password" /> : null}
+        </div>
       ),
       confirmLabel: 'Delete',
       busyLabel: 'Deleting…',
       tone: 'danger',
       run: async () => {
+        const given = deletePassword.current;
+        if (removesModel && !given && !confirmsWithoutPassword) {
+          throw new Error('Enter your password to remove this model.');
+        }
+        // An empty password: a code or a fresh single sign-on confirms instead.
+        const password = removesModel ? given : undefined;
+        const remove = () =>
+          runtime
+            ? deleteProviderRouteCandidate(route.model_id, route.route_id, password)
+            : removeProviderRoute(route.model_id, route.route_id, password);
         const key = routeKey(route);
         setDeletingKey(key);
         try {
-          const updated = runtime
-            ? await deleteProviderRouteCandidate(route.model_id, route.route_id)
-            : await removeProviderRoute(route.model_id, route.route_id);
+          const updated = removesModel ? await spendSso(remove) : await remove();
+          deletePassword.current = '';
+          catalogRemovalAsked.current.delete(route.model_id);
           replaceModelRoutes(updated.model_id ?? route.model_id, updated.routes);
           setEditingRoute((current) => (current && routeKey(current) === key ? null : current));
           // A deleted route has no weight or limit to edit; Restore starts it afresh.
           dropWeightDraft(weightKeyFor(route));
           dropConcurrencyDraft(key);
           toast.success(
-            runtime
-              ? 'Provider route deleted'
-              : removesModel
-                ? 'Model removed from the configuration'
+            // The gateway's answer, not the console's view, says whether the model went.
+            removesModel && updated.routes.length === 0
+              ? 'Model removed from the configuration'
+              : runtime
+                ? 'Provider route deleted'
                 : 'Config route deleted; Restore brings it back',
           );
           refreshAfterRouteChange();
         } catch (err) {
+          if (!removesModel && asksForConfirmation(err)) {
+            // The route was the catalog model's last after all, which the
+            // console's view did not show: the next delete asks.
+            catalogRemovalAsked.current.add(route.model_id);
+            throw new Error(
+              'Removing this model from the model catalog needs your password. Cancel, then delete the route again to confirm it.',
+            );
+          }
           throw new Error(routeErrorMessage(err));
         } finally {
           setDeletingKey(null);

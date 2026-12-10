@@ -17,6 +17,12 @@ from serving.rag.chunker import Chunk
 from serving.rag.embedder import HashEmbedder
 from serving.rag.store import VectorStore
 from serving.servers.auth import verify_api_key
+from serving.servers.concurrency import (
+    INTAKE_USER_CONCURRENCY_LIMIT,
+    UserConcurrencyLimiter,
+    intake_slot_key,
+    static_limits_provider,
+)
 from serving.servers.routers import rag as rag_module
 from tests.fixtures.application_documents import seed_site
 
@@ -269,3 +275,52 @@ async def test_transport_stops_from_another_task():
     manager = await asyncio.create_task(lifetime.__aenter__())
     assert manager is not None
     await asyncio.create_task(lifetime.__aexit__(None, None, None))
+
+
+def _install_limiter(client: TestClient) -> UserConcurrencyLimiter:
+    limiter = UserConcurrencyLimiter(static_limits_provider({"free": 8, "admin": 0}))
+    client.app.state.services = SimpleNamespace(user_concurrency_limiter=limiter)
+    return limiter
+
+
+def _intake_in_use(limiter: UserConcurrencyLimiter) -> int:
+    slot = limiter._slots.get(intake_slot_key("u1"))
+    return -1 if slot is None else slot.in_use
+
+
+def test_refuses_a_message_once_the_callers_intake_budget_is_spent(client):
+    limiter = _install_limiter(client)
+
+    async def spend() -> None:
+        for _ in range(INTAKE_USER_CONCURRENCY_LIMIT):
+            granted, _, _ = await limiter.try_acquire(
+                intake_slot_key("u1"), "free", False, INTAKE_USER_CONCURRENCY_LIMIT
+            )
+            assert granted
+
+    asyncio.run(spend())
+    response = _rpc(client, "tools/list")
+    assert response.status_code == 429
+    assert response.json()["detail"]["error"]["code"] == "concurrency_limit_exceeded"
+
+
+def test_holds_the_intake_slot_only_while_it_reads_the_message(client, monkeypatch):
+    """The slot covers the body; a search's embedding call, which takes slots of its own, does not."""
+    limiter = _install_limiter(client)
+    during: dict[str, int] = {}
+    read_body = rag_module._read_body
+
+    async def _reading(request):
+        during["read"] = _intake_in_use(limiter)
+        return await read_body(request)
+
+    async def _embed(store, query, settings, on_behalf_of=None):
+        during["search"] = _intake_in_use(limiter)
+        return HashEmbedder(dim=256, model="hash-256").embed_query(query)
+
+    monkeypatch.setattr(rag_module, "_read_body", _reading)
+    monkeypatch.setattr(rag_module, "_embed_query", _embed)
+    result = _call(client, "search_docs", {"query": "create a key", "limit": 1})
+    assert result["isError"] is False
+    assert during == {"read": 1, "search": 0}
+    assert _intake_in_use(limiter) == 0

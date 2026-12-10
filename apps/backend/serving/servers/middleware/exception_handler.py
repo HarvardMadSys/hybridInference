@@ -30,6 +30,7 @@ import json
 import time
 from datetime import UTC, datetime
 
+from asyncpg.exceptions import CharacterNotInRepertoireError, UntranslatableCharacterError
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exception_handlers import http_exception_handler
 from fastapi.responses import JSONResponse
@@ -65,6 +66,12 @@ from serving.utils.password import PASSWORD_BUSY_RETRY_AFTER_SEC, PasswordWorkBu
 from serving.utils.request_ip import get_client_ip
 
 logger = get_logger(__name__)
+
+#: What a request is told when PostgreSQL cannot store a character of its text.
+UNSTORABLE_TEXT_DETAIL = (
+    "The request holds text with a character that cannot be stored, such as NUL "
+    "(U+0000). Remove it and try again."
+)
 
 
 def _log_domain_exception(
@@ -411,6 +418,30 @@ def install_exception_handlers(app: FastAPI) -> None:
             headers={"Retry-After": str(DATABASE_BUSY_RETRY_AFTER_SEC)},
         )
         return await _http_exception_handler(request.app)(request, busy)
+
+    async def unstorable_text_handler(request: Request, exc: Exception):
+        # Text the request carried holds a character PostgreSQL cannot store:
+        # a NUL (U+0000) in a text column (CharacterNotInRepertoireError), or
+        # the \u0000 escape a NUL becomes in a jsonb value
+        # (UntranslatableCharacterError). The request is what is wrong, on
+        # whichever route passed the text on: a 400 that says so instead of a
+        # 500, shaped like every other HTTP error on its path. The log names
+        # the error only; its message can quote the text that was sent.
+        logger.warning(
+            "unstorable_text",
+            extra={
+                "error_code": "UNSTORABLE_TEXT",
+                "status_code": 400,
+                "path": request.url.path,
+                "method": request.method,
+                "detail": f"{type(exc).__name__} (SQLSTATE {getattr(exc, 'sqlstate', None)})",
+            },
+        )
+        refused = HTTPException(status_code=400, detail=UNSTORABLE_TEXT_DETAIL)
+        return await _http_exception_handler(request.app)(request, refused)
+
+    for unstorable in (CharacterNotInRepertoireError, UntranslatableCharacterError):
+        app.add_exception_handler(unstorable, unstorable_text_handler)
 
     @app.exception_handler(PasswordWorkBusyError)
     async def password_work_busy_handler(request: Request, exc: PasswordWorkBusyError):

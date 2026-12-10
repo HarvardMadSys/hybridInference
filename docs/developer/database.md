@@ -44,6 +44,20 @@ The bundled stack runs `postgres:16.16` (`-E UTF8 --locale=C.UTF-8`) and
 publishes it on `127.0.0.1:${DB_PORT:-5432}` only. Use an SSH tunnel to reach it
 from another machine rather than widening the binding.
 
+PostgreSQL cannot store a NUL character (U+0000) in text, nor the `\u0000`
+escape it becomes in `jsonb`. On any route, a request whose text brings one to
+the database gets a 400 instead of a 500, saying that the text holds a
+character that cannot be stored. The log names the database error, never the
+text.
+
+Nor can it store a lone surrogate (U+D800 to U+DFFF without the other half of
+its pair): UTF-8 cannot encode one, and `jsonb` refuses its escape. A request
+body that holds one, as a `\ud800` escape or as raw bytes, gets a 400 before
+its route has all of it, unless the route checks its body itself, as the batch
+routes and the alert-history ingest do; see
+[the middleware list](architecture.md#1-middleware). An escaped pair, the way
+JSON writes an emoji, is one character and is stored as before.
+
 ## How the schema is created
 
 The migrations in `apps/backend/migrations/` create and change every table. A
@@ -99,7 +113,7 @@ a migration would block request logging. The design record is
 | Request history | `api_logs`, `api_stats_hourly`, `provider_hourly_*`, `request_volume_hourly`, `user_usage_daily*`, `daily_activity`, `admin_view_*` | One row per request (model, provider, tokens, latency, TTFT, status, cost), the hourly and daily rollups behind the dashboards, and cached results of the slowest admin views |
 | Public statistics | `public_stats_snapshots`, `api_log_retained_*` | The snapshots behind `GET /public-stats`, and totals kept for requests pruned from `api_logs`, without account ids |
 | Settings | `app_config`, `site_settings`, `config_*`, `routing_config_revisions` | Stored settings and documents, secrets included; runtime switches and the setup marker; and the counters that carry changes to every process. See [Settings and first-run setup](#settings-and-first-run-setup) |
-| Accounts and sign-in | `users`, `projects`, `api_keys`, `account_quotas`, `auth_sessions`, `browser_session*`, `login_events`, `email_verification_tokens`, `password_reset_tokens`, `identity_auth_codes`, `api_key_authorization_codes`, `application_accounts`, `phone_auth_*`, `user_two_factor`, `two_factor_recovery_codes`, `user_identities`, `sso_*`, `orgs`, `org_sso_connections`, `org_memberships` | Accounts, their projects and API keys with budgets and model allowlists, sessions, sign-in history, phone codes, authenticators and recovery codes, single sign-on identities, the [organizations](organizations.md) that own SSO connections with their members, the hashed one-time codes of [API key authorization](api-key-authorization.md), and the accounts applications had made for their users, by the hash of each user's handle |
+| Accounts and sign-in | `users`, `projects`, `api_keys`, `account_quotas`, `auth_sessions`, `browser_session*`, `login_events`, `email_verification_tokens`, `password_reset_tokens`, `identity_auth_codes`, `api_key_authorization_codes`, `application_accounts`, `phone_auth_*`, `user_two_factor`, `two_factor_recovery_codes`, `user_identities`, `sso_*`, `orgs`, `org_sso_connections`, `org_memberships` | Accounts, their projects and API keys with budgets and model allowlists, sessions, sign-in history, email verification and password reset links (each kept as the hash of its token), phone codes, authenticators and recovery codes, single sign-on identities, the [organizations](organizations.md) that own SSO connections with their members, the hashed one-time codes of [API key authorization](api-key-authorization.md), and the accounts applications had made for their users, by the hash of each user's handle |
 | User tags | `user_tags`, `user_tag_members` | Named groups of accounts and the limits their members get |
 | User portraits | `user_portraits`, `user_portrait_runs`, `user_portrait_summaries` | The model-written portrait of each account whose spend in a day crossed the line, each day's latest sweep, and each account's latest summary of its past month; see [User portraits](user-portraits.md) |
 | Admin | `admin_audit_log`, `signup_allowed_domains`, `site_updates`, `email_broadcast*` | Audited admin changes, signup policy, announcements and broadcasts |
@@ -134,6 +148,15 @@ a migration would block request logging. The design record is
   their key (Admin → Users, or `POST /admin/service-accounts/{id}/rotate-key`):
   the key keeps its row, limits and history, and the old secret stops working
   at once.
+- `users.user_name` is the display name. Sign-up, the profile, first-run setup
+  and a new service account refuse a name that holds a control character (a
+  tab or a line break among them), a line or paragraph separator, or a
+  bidirectional embedding, override or isolate control: in a report or an
+  administrator's view, these forge a line or reorder text.
+  [Single sign-on](sso.md#what-a-sign-in-does) cleans them out of the
+  provider's name instead. Names stored before this rule are kept; this lists
+  the accounts that hold one:
+  `SELECT id FROM users WHERE user_name ~ '[\x01-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]'`.
 - `users.signup_consent` is what an account confirmed when it was created:
   `terms`, `research` (the terms and research consent, asked while
   `signup_research_consent` is on) or `none` (single sign-on, first-run setup,
@@ -157,7 +180,9 @@ Turning it on stores full prompts and responses; weigh that against your users'
 expectations. Rows stay bounded: a conversation is stored up to 4 Mi characters,
 the rest of the body shares 64 Ki characters (smallest fields first), and a
 refused request (a 4xx other than 499) keeps at most 64 Ki characters of each
-part. `metadata.payload_truncated` marks a row that was cut.
+part. On the chat routes the conversation is the messages and tools, which they
+read; a field they do not read, such as `system` or `input`, is part of the
+rest. `metadata.payload_truncated` marks a row that was cut.
 
 ### Which session a request belongs to
 
@@ -310,7 +335,20 @@ pgAdmin and the agent web app (`/agents`) are served on the console's origin, so
 a script either app serves runs with the authority of the console session open
 in that browser. The proxies keep each app's cookies under its own path and
 refuse cookies named like the console's, which stops an app from replacing the
-console's session; only a separate origin would remove the shared authority.
+console's session. On every response they relay from an app they send
+`X-Content-Type-Options: nosniff`, in place of any value the app sent, so a
+file served without a type is not run as a page, and
+`X-Frame-Options: SAMEORIGIN` unless the app sent `DENY`, since a browser
+ignores any value but those two. A `frame-ancestors` policy to match follows
+the app's own Content-Security-Policy, which a browser obeys in place of that
+header, so no app can let another site frame its pages. They set
+`Service-Worker-Allowed` themselves, which keeps a service worker an app serves
+under that app's prefix, away from the console's pages, and relay no header
+that acts on the whole origin, such as `Clear-Site-Data` or `NEL`. Only a
+separate origin removes the shared authority: serve the agent on its own
+hostname and point `AGENT_PUBLIC_URL` at it, with both proxy targets unset, as
+[The cloud agent proxy](public-path-table.md#the-cloud-agent-proxy)
+recommends.
 ```
 
 ### Registering the database

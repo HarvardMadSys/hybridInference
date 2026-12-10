@@ -19,7 +19,7 @@ import Link from 'next/link';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { useAuth } from '@/components/providers';
 import { useBranding } from '@/components/providers/SiteConfigProvider';
-import { useT } from '@/components/providers/useT';
+import { useT, type Translate } from '@/components/providers/useT';
 import { AuthorizeAccountPicker } from '@/components/auth/AuthorizeAccountPicker';
 import { Button } from '@/components/ui/Button';
 import { Card } from '@/components/ui/Card';
@@ -75,7 +75,12 @@ type Check =
   | { status: 'refused'; reason: 'invalid' | 'not_offered' }
   | { status: 'failed'; message: string };
 
-type Refusal = 'suspended' | 'pending' | 'inactive';
+/**
+ * Why an account gets no key: its status, or, on an account that is itself
+ * active, what an administrator set on its API keys (`keys_suspended`,
+ * `keys_expired`, named by the gateway's `error.type`).
+ */
+type Refusal = 'suspended' | 'pending' | 'inactive' | 'keys_suspended' | 'keys_expired';
 
 /** Whether one account may go ahead, as far as this page has learned. */
 type Gate =
@@ -98,6 +103,10 @@ function refusalFromStatus(status: string): Refusal {
 }
 
 function refusalFromError(error: unknown): Refusal {
+  // Read before the message: a refusal about the account's keys says
+  // "suspended" too, though the account itself is not.
+  const type = keyAuthorizationErrorType(error);
+  if (type === 'keys_suspended' || type === 'keys_expired') return type;
   const message = error instanceof Error ? error.message.toLowerCase() : '';
   if (
     (error instanceof APIError && error.code === 'ACCOUNT_SUSPENDED') ||
@@ -107,6 +116,37 @@ function refusalFromError(error: unknown): Refusal {
   }
   if (message.includes('pending')) return 'pending';
   return 'inactive';
+}
+
+/** What the page says to an account refused for *reason*. */
+function refusalMessage(t: Translate, reason: Refusal): string {
+  switch (reason) {
+    case 'suspended':
+      return t(
+        'auth.key_authorize.refused_suspended',
+        'The account is suspended, so no application can get an API key for it.',
+      );
+    case 'pending':
+      return t(
+        'auth.key_authorize.refused_pending',
+        'The account is waiting for an administrator to approve it. Once it is approved, start again from the application.',
+      );
+    case 'keys_suspended':
+      return t(
+        'auth.key_authorize.refused_keys_suspended',
+        'This account’s API keys are suspended, so no application can get a new one until an administrator resumes or revokes them.',
+      );
+    case 'keys_expired':
+      return t(
+        'auth.key_authorize.refused_keys_expired',
+        'This account’s API keys have expired, so no application can get a new one until an administrator extends them.',
+      );
+    case 'inactive':
+      return t(
+        'auth.key_authorize.refused_inactive',
+        'The account is not active, so no application can get an API key for it.',
+      );
+  }
 }
 
 function isUnverified(error: unknown): boolean {
@@ -556,22 +596,7 @@ function KeyAuthorizeContent() {
           <p className="font-medium">
             {t('auth.key_authorize.refused_title', 'This account cannot create API keys')}
           </p>
-          <p className="mt-1">
-            {gate.reason === 'suspended'
-              ? t(
-                  'auth.key_authorize.refused_suspended',
-                  'The account is suspended, so no application can get an API key for it.',
-                )
-              : gate.reason === 'pending'
-                ? t(
-                    'auth.key_authorize.refused_pending',
-                    'The account is waiting for an administrator to approve it. Once it is approved, start again from the application.',
-                  )
-                : t(
-                    'auth.key_authorize.refused_inactive',
-                    'The account is not active, so no application can get an API key for it.',
-                  )}
-          </p>
+          <p className="mt-1">{refusalMessage(t, gate.reason)}</p>
         </div>
         {cancelButton}
       </div>

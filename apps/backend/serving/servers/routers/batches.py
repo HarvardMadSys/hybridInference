@@ -86,6 +86,7 @@ from serving.batch.schemas import (
     BatchUsage,
 )
 from serving.batch.targets import TARGET_URLS, AdmissionContext, check_item
+from serving.protocols.request_limits import MAX_BODY_VALUES, holds_too_many_values
 from serving.servers.auth import (
     enforce_daily_quota,
     reads_every_owner,
@@ -355,8 +356,26 @@ def _nested_too_deeply() -> HTTPException:
     )
 
 
+def _too_many_values() -> HTTPException:
+    """The 413 for a create body of more JSON values than a request body may hold."""
+    return HTTPException(
+        413,
+        f"Request body holds too many JSON values: more than {MAX_BODY_VALUES}, as any "
+        "request body may hold; split the requests into several batches, or upload them "
+        "as a JSONL file and create the batch with its input_file_id",
+    )
+
+
 def _parse_create_body(raw: bytes | bytearray) -> tuple[BatchCreateRequest, Any]:
-    """Decode and validate the create body, parsing the JSON once."""
+    """Decode and validate the create body, parsing the JSON once.
+
+    The body is decoded whole, on the event loop, so it is first held to the
+    JSON values any request body may hold, counted on its bytes
+    (:func:`~serving.protocols.request_limits.holds_too_many_values`). A larger
+    batch comes as an input file, which is read a line at a time.
+    """
+    if holds_too_many_values(raw):
+        raise _too_many_values()
     try:
         decoded = json.loads(
             raw,

@@ -109,8 +109,27 @@ other catalog metadata:
 
 Add `TEAM_PROVIDER_KEY` as a secret setting first. Documents refuse embedded
 credentials and take `${NAME}` references, so an ordinary backup holds the
-catalog without the secrets. [Adding a model](adding-models.md) is the field
-reference.
+catalog without the secrets. A value is a credential by the key it sits under:
+one with `api_key`, `token`, `password`, `secret`, `authorization` or `headers`
+among its words, or one whose last word is `cookie` or `cookies`, such as
+`session_cookies` but not `session_cookie_url`. Only a whole `${NAME}` is a
+reference: `${NAME:-default}` counts as a value typed inline.
+`SITE_CONFIGURATION` takes no reference at all and refuses a value under such a
+key, except a key named like a cookie, which it accepts as it always has.
+[Adding a model](adding-models.md) is the field reference.
+
+A document saved before cookies counted as credentials may still hold one
+inline. It keeps working, and each start logs where each such cookie is, never
+its value. Admin shows `(withheld: ...)` in its place, backups and the audit
+log withhold the document as they withhold a secret, and no save, restore or
+import from the environment stores it again. Until the cookie moves, Admin also
+refuses (`409`) the changes that rewrite the catalog for you, such as removing
+a model or deleting a provider. Admin never shows the cookie, and backups and
+audit entries made before the upgrade still hold it, so sign that session out
+at the vendor and sign in again. Add the new cookie as a secret setting, such
+as `CHAT_SESSION_COOKIE`, and write `${CHAT_SESSION_COOKIE}` in its place. A
+setting whose name contains `COOKIE` is secret by its name, as one containing
+`KEY` or `TOKEN` is.
 
 ## The routing file
 
@@ -180,8 +199,21 @@ below.
 
 Saving a route whose base URL would send the provider's stored keys to a host,
 port or scheme none of its routes uses asks you to confirm first, with a code,
-your password or a new single sign-on, as for the other guarded changes. See
+your password or a new single sign-on, as for the other guarded changes. So do
+creating a model whose visibility is wider than admins only, and deleting a
+catalog model's last route, which takes the model out of the model catalog with
+its required role. A model whose id `API_KEY_AUTHORIZATION_RESERVED_MODELS`
+reserves for an application is wider than admins only whatever its role, since
+every user of the application reaches it (see [Reserve models for an
+application](api-key-authorization.md#reserve-models-for-an-application)). See
 [Routing](routing.md#api-endpoints).
+
+A required role set on **Models** is kept by the model's id and can outlive the
+model. A model you create is open to exactly the role you give it: a role an
+earlier model of its id left there is dropped, or, while the model catalog
+still lists the id, refuses the new model. A model removed from the catalog
+loses a role set there that opened it to more accounts than its catalog entry
+did, once the processes serving it drop it.
 
 The **Reasoning effort levels** summary shows the route's client choices and
 where they come from. **Advanced mapping** changes what each public level sends
@@ -204,8 +236,17 @@ delete one there. Below the list are three sections:
 **Admin → Routing → Performance** shows each model's providers' latency,
 errors, cache hits and throughput.
 
-Credentials are write-only. Built-in adapter kinds and catalog-owned provider
-names are reserved.
+Credentials are write-only. Built-in adapter kinds, catalog-owned provider
+names and the names of providers whose keys come from the environment
+(`deepseek`, which `DEEPSEEK_API_KEY` serves, for example) are reserved, so a
+new custom provider is not handed the gateway's own keys; Admin says so when it
+refuses a name. A custom provider added under such a name before it was
+reserved keeps loading, and the gateway names it in a warning at start: add it
+again under another name, move its routes and delete it. Adding a custom
+provider, whose Base URL then receives the requests routed to it and the key
+stored for it, and deleting a built-in provider, which takes its routes out of
+the model catalog, ask you to confirm first, with a code, your password or a new
+single sign-on.
 
 Editing a built-in provider, one the catalog or the gateway declares or that
 only routes added in **Routing** use, renames it in every Admin view. Every
@@ -229,9 +270,12 @@ address the redirect names.
 
 To keep Admin off the gateway's own network, set
 `ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS=0` (**Admin → Settings → Network**). Base
-URLs saved or probed in Admin, and the model queue status address, must then resolve to public addresses, at validation and at every
-connection. Routes saved earlier keep serving, so restrict the gateway's egress
-at the network layer as well.
+URLs saved or probed in Admin, and the model queue status address, must then
+resolve to public addresses, at validation and at every connection. So must a
+single sign-on provider, at every connection: see
+[Where the gateway connects](sso.md#where-the-gateway-connects). Routes saved
+earlier keep serving, so restrict the gateway's egress at the network layer as
+well.
 
 ### Experiments tab
 
@@ -266,13 +310,14 @@ weights and availability apply on top; changing them never edits the catalog.
 
 ### Confirming a security-relevant change
 
-Changing a secret, an application document, or a switch that decides who may
-sign in, whether inference needs a key, what is logged or what an account may
-spend asks the administrator to confirm who they are: with an authenticator
-code if the account has one, otherwise with its password. An account that
-signs in only through single sign-on signs in there again, which confirms one
-change within five minutes. `ADMIN_TOKEN` cannot confirm. A save that would
-need two confirmations sends nothing; save the changes one at a time.
+Changing a secret, an application document, a sign-up setting or abuse limit,
+or a switch that decides who may sign in, whether inference needs a key, what is
+logged or what an account may spend asks the administrator to confirm who they
+are: with an authenticator code if the account has one, otherwise with its
+password. An account that signs in only through single sign-on signs in there
+again, which confirms one change within five minutes. `ADMIN_TOKEN` cannot
+confirm. A save that would need two confirmations sends nothing; save the
+changes one at a time.
 
 Saves are conditional: if someone else saved after you started editing, yours
 is refused and the tab reloads the latest values, keeping your unsaved changes.
@@ -487,6 +532,11 @@ the verification and reset links must match `FRONTEND_URL`. Template data is
 limited to 800 UTF-8 bytes, so an oversized or HTML-only notice fails; use SMTP
 for long or free-form HTML mail. A failed SES send never falls back to SMTP and
 is not retried.
+
+The verification template also carries the link that adds an address to an
+account that already exists (**Account Settings → Email Address**), under a
+subject that says so. Word it for both, as the reference template is: whoever
+receives that link did not sign up, and a welcome would tell them they had.
 
 The SMS template takes the code and its lifetime in minutes, in that order. It
 sends to mainland China numbers only: set `SMS_ALLOWED_PREFIXES=+86`, and

@@ -6,18 +6,27 @@ params, non-streaming response shaping, and the streaming event state machine.
 
 from __future__ import annotations
 
+import copy
 import json
 import re
+from typing import Any
 
 import pytest
 
+from serving.protocols import responses_translator
 from serving.protocols.responses_translator import (
+    MAX_DROPPED_TOOL_TYPE_CHARS,
     ResponsesStreamTranslator,
+    SharedText,
     assistant_message_from_chat,
     chat_response_to_responses,
     merge_leading_system_messages,
+    request_echo,
     responses_input_to_messages,
     responses_request_to_chat_params,
+    turn_messages,
+    written,
+    written_messages,
 )
 
 # --- request: input -> messages -------------------------------------------
@@ -261,6 +270,26 @@ def test_params_full_mapping():
     ]
     assert params["tool_choice"] == {"type": "function", "function": {"name": "f"}}
     assert dropped == ["web_search"]
+
+
+@pytest.mark.parametrize(
+    ("ttype", "named"),
+    [
+        ("web_search", "web_search"),
+        ("x" * MAX_DROPPED_TOOL_TYPE_CHARS, "x" * MAX_DROPPED_TOOL_TYPE_CHARS),
+        ("x" * (MAX_DROPPED_TOOL_TYPE_CHARS + 1), "<string>"),
+        (["web_search"], "<array>"),
+        ({"name": "web_search"}, "<object>"),
+        (1, "<number>"),
+        (1.5, "<number>"),
+        (True, "<boolean>"),
+        (None, "<null>"),
+    ],
+)
+def test_a_dropped_hosted_tool_is_named_by_a_short_type_or_its_kind(ttype: Any, named: str):
+    """A ``type`` may be any JSON value: the route keeps and logs a short name for it."""
+    _, dropped = responses_request_to_chat_params({"tools": [{"type": ttype}]})
+    assert dropped == [named]
 
 
 def test_params_json_object_format():
@@ -857,3 +886,225 @@ class TestCacheEvidenceStates:
             )
             v = out["usage"]["input_tokens_details"]["cached_tokens"]
             assert isinstance(v, int) and v >= 0
+
+
+# --- what a stream holds of its request ------------------------------------
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {},
+        {"model": "m", "input": "hi", "pad": [0] * 1_000},
+        {
+            "model": "m",
+            "input": [{"role": "user", "content": "hi"}],
+            "instructions": "Be brief.",
+            "max_output_tokens": 64,
+            "temperature": 0.2,
+            "top_p": 0.9,
+            "tools": [{"type": "function", "name": "f", "parameters": {}}],
+            "tool_choice": "required",
+            "parallel_tool_calls": False,
+            "text": {"format": {"type": "json_object"}},
+            "reasoning": {"effort": "low"},
+            "metadata": {"k": "v"},
+            "truncation": "auto",
+            "store": False,
+        },
+        # Present but empty: each falls back to its default from the echo, too.
+        {"tools": None, "text": None, "reasoning": None, "metadata": None, "tool_choice": None},
+    ],
+    ids=["empty", "unknown-fields", "every-echoed-field", "empty-values"],
+)
+def test_a_stream_echoes_the_same_from_its_request_echo_as_from_the_request(body):
+    """A stream holds its request for as long as it runs, and echoes only these fields."""
+    events = [
+        'data: {"id":"c","choices":[{"delta":{"content":"Hi"}}]}\n\n',
+        'data: {"id":"c","choices":[{"delta":{},"finish_reason":"stop"}]}\n\n',
+        "data: [DONE]\n\n",
+    ]
+
+    def completed(request_body: dict) -> dict:
+        translator = ResponsesStreamTranslator(
+            response_id="resp_1", created_at=1, model="m", request_body=request_body
+        )
+        for event in events:
+            list(translator.feed(event))
+        list(translator.finalize())
+        response = translator.final_response
+        for item in response["output"]:
+            item.pop("id")  # a fresh one for each translator
+        return response
+
+    echo = request_echo(body)
+
+    assert completed(echo) == completed(body)
+    assert "pad" not in echo
+    assert "input" not in echo
+
+
+# --- what a turn holds of its system text ----------------------------------
+
+
+def _shared_texts(value: Any) -> list[SharedText]:
+    """Every :class:`SharedText` in *value*, however deep."""
+    if isinstance(value, SharedText):
+        return [value]
+    if isinstance(value, dict):
+        return [text for item in value.values() for text in _shared_texts(item)]
+    if isinstance(value, list):
+        return [text for item in value for text in _shared_texts(item)]
+    return []
+
+
+_IMAGE = {"type": "image_url", "image_url": {"url": "https://example.test/a.png"}}
+_HI = {"role": "user", "content": "hi"}
+
+
+@pytest.mark.parametrize(
+    ("instructions", "conversation"),
+    [
+        # The shape agent clients send: instructions, and a developer item.
+        ("Be brief.", [{"role": "system", "content": "Use tools."}, _HI]),
+        # Two system items, and no instructions.
+        (None, [{"role": "system", "content": "A"}, {"role": "system", "content": "B"}, _HI]),
+        # One left mid-transcript, with a key of its own.
+        (
+            "I",
+            [
+                _HI,
+                {"role": "assistant", "content": "ok"},
+                {"role": "system", "content": "late", "name": "policy"},
+            ],
+        ),
+        # Parts in each shape the join reads text from, a lone part, and what it skips.
+        (
+            "I",
+            [
+                {
+                    "role": "system",
+                    "content": [
+                        {"type": "text", "text": "A"},
+                        {"type": "text", "text": ""},
+                        _IMAGE,
+                        "B",
+                        {"type": "text", "text": None},
+                        {"text": "C", "cache_control": {"type": "ephemeral"}},
+                    ],
+                },
+                {"role": "system", "content": {"type": "text", "text": "D"}},
+                _HI,
+            ],
+        ),
+        # Content the join reads as text, or skips, before the text it shares.
+        (
+            "I",
+            [
+                {"role": "system", "content": 5},
+                {"role": "system", "content": None},
+                {"role": "system", "content": ""},
+                {"role": "system", "content": []},
+                {"role": "system", "content": "P"},
+                _HI,
+            ],
+        ),
+        # A join of one text: the instructions themselves.
+        ("I", [{"role": "system", "content": ""}, _HI]),
+    ],
+    ids=["instructions-developer", "two-system", "stray", "parts", "skipped", "one-text"],
+)
+def test_a_turn_holds_each_joined_text_once_and_writes_it_as_sent(
+    instructions: Any, conversation: list[dict[str, Any]]
+) -> None:
+    """What the answer echoes and a stored turn keeps share the chat request's joined text."""
+    sent = copy.deepcopy(conversation)
+    chat = [{"role": "system", "content": instructions}] if instructions else []
+
+    turn = turn_messages(instructions, conversation)
+
+    assert turn.chat == merge_leading_system_messages([*chat, *conversation])
+    shared = _shared_texts(turn.conversation) + _shared_texts(turn.instructions)
+    assert shared
+    assert all(text.source is turn.chat[0]["content"] for text in shared)
+    if instructions:
+        assert isinstance(turn.instructions, SharedText)
+        assert written(turn.instructions) == instructions
+    else:
+        assert turn.instructions is None
+    assert written_messages(turn.conversation) == sent
+    assert conversation == sent
+
+
+@pytest.mark.parametrize(
+    ("instructions", "conversation"),
+    [
+        ("Be brief.", [_HI]),
+        (None, [{"role": "system", "content": "A"}, _HI]),
+        (None, [_HI, {"role": "system", "content": "late"}]),
+        ("", [{"role": "system", "content": "A"}, _HI]),
+    ],
+    ids=["instructions", "one-system", "one-stray", "empty-instructions"],
+)
+def test_a_turn_of_one_system_text_joins_nothing(
+    instructions: Any, conversation: list[dict[str, Any]]
+) -> None:
+    """The chat request carries the text as sent, so nothing else needs a place in it."""
+    turn = turn_messages(instructions, conversation)
+
+    assert turn.instructions is None
+    assert turn.conversation is conversation
+    assert _shared_texts(turn.chat) == []
+
+
+def test_a_text_the_join_did_not_put_where_expected_is_held_as_sent(monkeypatch) -> None:
+    """Should the join and the places drift apart, a turn holds a copy, never another text."""
+
+    def joined_otherwise(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        merged = merge_leading_system_messages(messages)
+        texts = [m["content"] for m in messages if m.get("role") == "system"]
+        return [{**merged[0], "content": " | ".join(texts)}, *merged[1:]]
+
+    monkeypatch.setattr(responses_translator, "merge_leading_system_messages", joined_otherwise)
+    conversation = [{"role": "system", "content": "Use tools."}, _HI]
+
+    turn = turn_messages("Be brief.", conversation)
+
+    assert turn.chat[0]["content"] == "Be brief. | Use tools."
+    # The instructions start the join, where they were looked for.
+    assert written(turn.instructions) == "Be brief."
+    assert turn.conversation[0]["content"] == "Use tools."
+    assert not isinstance(turn.conversation[0]["content"], SharedText)
+    assert written_messages(turn.conversation) == conversation
+
+
+def test_an_answer_echoes_shared_instructions_as_sent() -> None:
+    body = {
+        "model": "m",
+        "instructions": "Be brief.",
+        "input": [{"role": "developer", "content": "Use tools."}, _HI],
+    }
+    turn = turn_messages(body["instructions"], responses_input_to_messages(body["input"]))
+    echo = request_echo(body, shared_instructions=turn.instructions)
+    chat = {
+        "id": "c",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}}],
+    }
+
+    answer = chat_response_to_responses(
+        chat, response_id="resp_1", created_at=1, model="m", request_body=echo
+    )
+    translator = ResponsesStreamTranslator(
+        response_id="resp_1", created_at=1, model="m", request_body=echo
+    )
+    events = [
+        *translator.feed('data: {"id":"c","choices":[{"delta":{"content":"ok"}}]}\n\n'),
+        *translator.finalize(),
+    ]
+
+    assert isinstance(echo["instructions"], SharedText)
+    assert turn.chat[0]["content"] == "Be brief.\n\nUse tools."
+    assert answer["instructions"] == "Be brief."
+    assert translator.final_response["instructions"] == "Be brief."
+    created = json.loads(events[0].split("data: ", 1)[1])
+    assert created["response"]["instructions"] == "Be brief."

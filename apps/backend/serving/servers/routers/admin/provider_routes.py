@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 from urllib.parse import quote, urlparse, urlsplit, urlunsplit
 
 import aiohttp
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 
 from routing.endpoints import endpoint_id_for_adapter, is_lab_route, route_id_for_adapter
 from routing.model_router_registry import StaleRouterStrategyChangeError
@@ -23,7 +23,7 @@ from routing.model_selection import is_auto_model_id
 from routing.protocols import RouteTableRefreshable
 from routing.routers import ManagedRouter
 from serving.accounting import USD, get_accounting_policy
-from serving.adapters import ModelConfig, dynamic_keys, provider_registry
+from serving.adapters import ModelConfig, OpenAICompatAdapter, dynamic_keys, provider_registry
 from serving.adapters.openrouter import openrouter_attribution_headers
 from serving.adapters.reasoning_effort import (
     EFFORT_MAP_FIELD,
@@ -49,6 +49,7 @@ from serving.config.offload_routes import offload_route_setting_key
 from serving.config.reasoning_effort_presets import find_reasoning_effort_preset
 from serving.config.route_states import ENABLED, RouteState
 from serving.config.settings import (
+    ROLE_RANK,
     ROUTE_TYPE_ORDER,
     VALID_ROLES,
     get_settings,
@@ -56,7 +57,9 @@ from serving.config.settings import (
 )
 from serving.exceptions import AdminConfirmationRequiredError
 from serving.http import UpstreamRedirectRefused, probe_session
+from serving.model_access import baseline_required_role
 from serving.model_effort_capabilities import adapter_effort_domain
+from serving.reserved_models import reserved_for
 from serving.schemas_admin import (
     CreateProviderRouteModelRequest,
     CreateProviderRouteRequest,
@@ -67,6 +70,7 @@ from serving.schemas_admin import (
     ProviderRouteApiKeyRef,
     ProviderRouteItem,
     ProviderRouteOption,
+    RemoveProviderRouteRequest,
     RouteCapabilitiesItem,
     RouteCapabilityEdit,
     RouteEffortPresetItem,
@@ -90,8 +94,17 @@ from serving.servers.deps import (
     model_router_transition_lock,
     verify_admin_access,
 )
-from serving.servers.registry import _make_adapter, _make_provider_id, parse_openrouter_kind
-from serving.servers.routers.admin.reauthentication import confirm_administrator
+from serving.servers.registry import (
+    HIDES_REASONING_NEEDS_STREAM_USAGE,
+    _make_adapter,
+    _make_provider_id,
+    adapter_asks_for_stream_usage,
+    parse_openrouter_kind,
+)
+from serving.servers.routers.admin.reauthentication import (
+    ask_then_confirm_administrator,
+    confirm_administrator,
+)
 from serving.servers.routewise_compat import (
     EnvelopeNotCalibratedError,
     apply_routewise_settings_to_router,
@@ -1907,6 +1920,10 @@ def _config_to_dict(config: Any, *, strip_route_capabilities: bool = False) -> d
     for name in _UNCLONEABLE_ENDPOINT_FACTS:
         values.pop(name, None)
     if strip_route_capabilities:
+        # Whether another endpoint takes stream_options is unknown. Whether the
+        # model reasons out of sight (``hides_reasoning``) is kept: a route the
+        # admin adds serves the same model, and without it a stream cut off
+        # there would be billed for its visible text alone.
         values.pop("include_usage_in_stream", None)
     return values
 
@@ -2722,6 +2739,33 @@ def _validate_route_for_strategy(adapter, strategy: str) -> None:
             )
 
 
+def _validate_hidden_reasoning(adapter) -> None:
+    """Refuse a route that would hide its reasoning without asking for stream usage.
+
+    A route the editor adds keeps the model's ``hides_reasoning``, and a route it
+    moves keeps its own, but neither keeps ``include_usage_in_stream``
+    (:func:`_config_to_dict`): whether another endpoint takes ``stream_options``
+    is unknown, so the new provider's default applies. Where that default asks
+    for no usage, a stream that runs to its end would be billed for its visible
+    text alone, less than one cut off before its end. The model catalog refuses
+    the same declaration (``registry._check_route``), with the same reason, and
+    only the catalog can declare the flag. An adapter that is not
+    OpenAI-compatible reads its reasoning from the stream and ignores the flag.
+    """
+    if getattr(adapter.config, "hides_reasoning", False) is not True:
+        return
+    if not isinstance(adapter, OpenAICompatAdapter) or adapter_asks_for_stream_usage(adapter):
+        return
+    raise HTTPException(
+        status_code=422,
+        detail=(
+            f"{HIDES_REASONING_NEEDS_STREAM_USAGE}. This route keeps hides_reasoning from the "
+            "model catalog, and the route editor cannot set include_usage_in_stream: declare "
+            "the route in the model catalog instead"
+        ),
+    )
+
+
 def _ensure_route_id_available(
     entries: list[tuple[object, float, str]],
     route_id: str,
@@ -3011,6 +3055,7 @@ async def _prepare_route_candidate(
 
     adapter = _make_adapter(target.kind, cfg)
     _validate_route_for_strategy(adapter, strategy)
+    _validate_hidden_reasoning(adapter)
     _drop_unmappable_effort(adapter)
     if restoring:
         await _withhold_disabled_keys(
@@ -3385,6 +3430,7 @@ async def _prepare_route_update(
 
     adapter = _make_adapter(adapter_kind, cfg)
     _validate_route_for_strategy(adapter, strategy or _strategy_for_model(services, model_id))
+    _validate_hidden_reasoning(adapter)
     _drop_unmappable_effort(adapter)
     if restoring:
         await _withhold_disabled_keys(
@@ -3567,6 +3613,39 @@ def _candidate_target(adapter: Any) -> RouteCandidateTarget:
         provider_model_id=str(
             getattr(adapter.config, "provider_model_id", "") or adapter.config.id
         ),
+    )
+
+
+def _catalog_route_target_changed(
+    context: PreparedRouteUpdateContext, served_row: Mapping[str, Any] | None
+) -> bool:
+    """Whether a catalog route edit sends the route's requests somewhere new.
+
+    Somewhere new is what a runtime route edit's ``target_changed`` compares: an
+    upstream provider, base URL, OpenRouter sort, stored key or upstream model
+    other than the route's. *served_row* is the route's stored edit while it is
+    what the route serves, which names the key it sends. What cannot be
+    compared counts as a change.
+    """
+    old_adapter = context.old_adapter
+    update = context.update
+    try:
+        same_provider = _same_upstream_target(
+            _target_for_provider(update.upstream_provider), context.old_upstream_provider
+        )
+    except HTTPException:
+        same_provider = False
+    new_url = _canonical_base_url(update.base_url)
+    old_api_key_id = served_row.get("api_key_id") if served_row is not None else None
+    return not (
+        same_provider
+        and update.endpoint_id == context.old_endpoint_id
+        and new_url is not None
+        and new_url == _canonical_base_url(str(old_adapter.config.base_url))
+        and update.openrouter_sort == _openrouter_sort(old_adapter)
+        and update.api_key_id == (str(old_api_key_id) if old_api_key_id is not None else None)
+        and update.provider_model_id
+        == str(getattr(old_adapter.config, "provider_model_id", None) or old_adapter.config.id)
     )
 
 
@@ -4176,7 +4255,13 @@ def _origin_text(origin: _Origin) -> str:
     return f"{scheme}://{shown}" if port == _DEFAULT_PORTS[scheme] else f"{scheme}://{shown}:{port}"
 
 
-def _origins_given_keys(prepared: PreparedRouteUpdate | PreparedRouteCandidate) -> set[_Origin]:
+def _url_origins(urls: Sequence[str]) -> set[_Origin]:
+    return {origin for url in urls if (origin := _url_origin(url)) is not None}
+
+
+async def _origins_given_keys(
+    op_store, prepared: PreparedRouteUpdate | PreparedRouteCandidate
+) -> set[_Origin]:
     """Where the gateway already sends *prepared*'s keys: scheme, host and port.
 
     The provider's own default base URL (which a deployment's ``*_BASE_URL``
@@ -4184,25 +4269,38 @@ def _origins_given_keys(prepared: PreparedRouteUpdate | PreparedRouteCandidate) 
     live route that draws on the same provider's keys. The scheme and the port
     count as well as the host: plain http to the provider's host would send the
     keys unencrypted, and another port on it is another server.
+
+    A custom provider's own URLs count only for the keys stored for it on the
+    Keys tab. Whoever added the provider chose its Base URL, not the
+    deployment's environment keys, yet a ``*_API_KEY`` setting by the same name
+    pools under it all the same, and so does the key of a catalog route
+    labelled with its name. Such a key already goes only where a live route
+    sends it, so a route that would send it anywhere else is credited with no
+    origin: Verify refuses it, and a save asks the signed-in administrator to
+    confirm first.
     """
-    origins = {
-        origin
-        for url in dynamic_keys.get_registered_base_urls(prepared.key_provider)
-        if (origin := _url_origin(url)) is not None
-    }
+    origins = _url_origins(dynamic_keys.get_registered_base_urls(prepared.key_provider))
     try:
         own = _url_origin(_target_for_provider(prepared.upstream_provider).default_base_url)
     except HTTPException:
         own = None
     if own is not None:
         origins.add(own)
+    if provider_registry.get_provider_definition(prepared.key_provider) is None:
+        return origins
+    stored = await _active_db_keys(op_store, prepared.key_provider)
+    for key in _route_secrets(prepared.adapter):
+        if key not in stored:
+            origins &= _url_origins(
+                dynamic_keys.get_registered_base_urls_sending(prepared.key_provider, key)
+            )
     return origins
 
 
-def _keys_go_to(prepared: PreparedRouteUpdate | PreparedRouteCandidate) -> bool:
+async def _keys_go_to(op_store, prepared: PreparedRouteUpdate | PreparedRouteCandidate) -> bool:
     """Whether the gateway already sends *prepared*'s keys where its base URL points."""
     origin = _url_origin(prepared.base_url)
-    return origin is not None and origin in _origins_given_keys(prepared)
+    return origin is not None and origin in await _origins_given_keys(op_store, prepared)
 
 
 async def _audit_check(
@@ -4282,7 +4380,7 @@ async def _verify_dry_run(
         HTTPException: 422 for a scheme, host or port the keys do not go to;
             400 when the upstream refuses the check.
     """
-    if not _keys_go_to(prepared):
+    if not await _keys_go_to(op_store, prepared):
         await _audit_check(
             op_store,
             actor,
@@ -4302,6 +4400,35 @@ async def _verify_dry_run(
     await _audited_check(op_store, actor, model_id=model_id, route_id=route_id, prepared=prepared)
 
 
+#: What a save that would send a provider's keys somewhere new asks to confirm.
+#: Like every action raised to the console, it names no provider, model or
+#: host: the console tells the request for a confirmation by its error code,
+#: which a message matching another code's words would hide.
+_KEYS_ELSEWHERE = "Sending the provider's stored API keys where none of its routes sends them"
+#: What creating a model accounts other than administrators may use asks to confirm:
+#: one whose role is not ``admin``, or one reserved for an application, whose
+#: users reach it whatever its role (:mod:`serving.reserved_models`).
+_MODEL_FOR_OTHER_ACCOUNTS = "Creating a model that accounts other than administrators may use"
+#: What removing a catalog model with its last route asks to confirm.
+_CATALOG_MODEL_REMOVAL = "Removing a model from the model catalog with its last route"
+
+
+@dataclass(frozen=True, slots=True)
+class _AlsoConfirm:
+    """A change a route save makes beyond the route, which the administrator confirms.
+
+    It is confirmed together with the keys' new address when the route needs
+    that too, since a fresh single sign-on confirms one change only.
+    """
+
+    #: What the administrator is asked to confirm, in fixed words.
+    action: str
+    #: The audit action a refused confirmation is recorded as, failed.
+    audited_as: str
+    #: What that record holds, beside the error.
+    details: dict[str, Any]
+
+
 async def _verify_for_save(
     request: Request,
     op_store,
@@ -4311,6 +4438,7 @@ async def _verify_for_save(
     route_id: str | None,
     prepared: PreparedRouteUpdate | PreparedRouteCandidate,
     password: str | None,
+    also_confirm: _AlsoConfirm | None = None,
 ) -> None:
     """Check the route a save writes against its upstream before anything is saved.
 
@@ -4330,6 +4458,10 @@ async def _verify_for_save(
     ``ADMIN_CONFIRMATION_REQUIRED``, or a code the session owes -- is the
     console's ordinary way to a confirmed save and is not audited.
 
+    *also_confirm* is a change the save makes beyond the route, which needs
+    the same confirmation wherever the keys go: one confirmation covers both,
+    and a refused one is audited as that change's action too.
+
     Raises:
         AdminConfirmationRequiredError: 403, asking the signed-in administrator
             to confirm.
@@ -4337,25 +4469,40 @@ async def _verify_for_save(
             confirmation; 400 when the upstream refuses the check.
         TwoFactorRequiredError: 403 when the session owes a code.
     """
-    if not _keys_go_to(prepared):
-        # No provider name or host in it: the console tells this refusal by its
-        # error code, which a message matching another code's words would hide.
-        action = "Sending the provider's stored API keys where none of its routes sends them"
+    keys_elsewhere = not await _keys_go_to(op_store, prepared)
+    if keys_elsewhere or also_confirm is not None:
+        if also_confirm is None:
+            action = _KEYS_ELSEWHERE
+        elif keys_elsewhere:
+            action = f"{also_confirm.action}, and {_KEYS_ELSEWHERE[0].lower()}{_KEYS_ELSEWHERE[1:]}"
+        else:
+            action = also_confirm.action
         if password is None and get_admin_user_id(request) is not None:
             raise AdminConfirmationRequiredError(action)
         try:
             await confirm_administrator(request, op_store, password or None, action=action)
         except HTTPException as exc:
             # The admin token, a wrong password, too many attempts: nothing was
-            # sent, but the attempt to send the keys somewhere new is on record.
-            await _audit_check(
-                op_store,
-                actor,
-                model_id=model_id,
-                route_id=route_id,
-                prepared=prepared,
-                error=f"the confirmation was refused (HTTP {exc.status_code})",
-            )
+            # sent or saved, but the attempt is on record.
+            error = f"the confirmation was refused (HTTP {exc.status_code})"
+            if keys_elsewhere:
+                await _audit_check(
+                    op_store,
+                    actor,
+                    model_id=model_id,
+                    route_id=route_id,
+                    prepared=prepared,
+                    error=error,
+                )
+            if also_confirm is not None:
+                await log_admin_action(
+                    op_store,
+                    action=also_confirm.audited_as,
+                    actor=actor,
+                    target=AuditTarget.model(model_id),
+                    details={**also_confirm.details, "error": error},
+                    success=False,
+                )
             raise
     await _audited_check(op_store, actor, model_id=model_id, route_id=route_id, prepared=prepared)
 
@@ -4613,6 +4760,19 @@ async def _delete_weight_overrides_for_model(
         )
 
 
+def _invalidate_model_visibility(services, model_id: str) -> None:
+    """Drop this process's cached visibility override of *model_id*.
+
+    The resolver keeps an override for up to its TTL. A model that leaves this
+    process drops it, so a model later created or restored under the same id
+    is not served with the earlier model's access for that long.
+    """
+    resolver = getattr(services, "model_visibility_resolver", None)
+    invalidate = getattr(resolver, "invalidate_model", None)
+    if callable(invalidate):
+        invalidate(model_id)
+
+
 async def _teardown_runtime_model_locked(
     services,
     op_store,
@@ -4686,11 +4846,7 @@ async def _teardown_runtime_model_locked(
                 exc,
             )
 
-    resolver = getattr(services, "model_visibility_resolver", None)
-    if resolver is not None:
-        invalidate = getattr(resolver, "invalidate_model", None)
-        if callable(invalidate):
-            invalidate(model_id)
+    _invalidate_model_visibility(services, model_id)
 
     if not persistence_cleared:
         try:
@@ -5252,6 +5408,70 @@ async def update_provider_route_strategy(
     )
 
 
+async def _refuse_persisted_runtime_model_state(op_store, model_id: str) -> None:
+    """Refuse to create *model_id* while rows of an earlier runtime model of that id remain.
+
+    A crash can leave them behind, and the new model would take them over.
+
+    Raises:
+        HTTPException: 409 when a route, a route edit or a model setting is
+            still stored under the id.
+    """
+    persisted_candidates = await op_store.list_provider_route_candidates_for_model(model_id)
+    persisted_configs = await op_store.list_provider_route_configs_for_model(model_id)
+    persisted_settings = [
+        await op_store.get_setting(setting_key)
+        for setting_key in _config_model_setting_keys(model_id)
+    ]
+    if persisted_candidates or persisted_configs or any(persisted_settings):
+        raise HTTPException(
+            status_code=409,
+            detail=f"Persisted runtime model state already exists: {model_id}",
+        )
+
+
+async def _visibility_override_to_discard(op_store, model_id: str) -> dict[str, Any] | None:
+    """A visibility override that an earlier model of *model_id* left, which a new one drops.
+
+    Who may use a model is its override when it has one, else its own role
+    (:class:`~serving.config.model_visibility.ModelVisibilityResolver`), and an
+    override is keyed by the model's id alone. Removing a model from the model
+    catalog leaves its override stored, so a model created under the same id
+    would be open to whom that override opened the earlier one, whatever role
+    it was created with. The new model drops it instead, as it drops the
+    earlier model's capability overrides, so it is open to exactly the role it
+    is created with, which the administrator confirms unless it is ``admin``
+    and the model is reserved for no application.
+
+    An override stays while the stored model catalog lists the id, or cannot be
+    read to show it does not: it may belong to a catalog model of that id that
+    this process does not serve, which takes a runtime model of the same id
+    over at the next start, and dropping its override would open it unconfirmed.
+    Creating the model is refused then.
+
+    Returns:
+        The override row to drop, or None when none is stored.
+
+    Raises:
+        HTTPException: 409 when an override is stored and the catalog lists
+            the id or cannot be read.
+    """
+    row = await op_store.get_model_visibility_override(model_id)
+    if row is None:
+        return None
+    listed = _stored_catalog_model_ids()
+    if listed is None or model_id in listed:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"A visibility override is stored for {model_id}, and the model catalog lists "
+                f"{model_id} or cannot be read: the override may be a catalog model's. Remove "
+                f"{model_id} from the model catalog, or create the model under another id."
+            ),
+        )
+    return row
+
+
 @router.post("/routing/provider-route-models", response_model=ProviderRouteItem)
 async def create_provider_route_model(
     request: Request,
@@ -5264,6 +5484,19 @@ async def create_provider_route_model(
     """Create a DB-backed runtime model with its first provider route.
 
     Its route is checked against the upstream first (:func:`_verify_for_save`).
+    A model that accounts other than administrators may use is confirmed by
+    the signed-in administrator first, as changing who may use a model is
+    (``PATCH /admin/models/{model_id}/visibility``): otherwise removing a
+    model's last route and creating it again would widen who may use it
+    unconfirmed. That is a model whose ``required_role`` is not ``admin``, and
+    one whose id ``API_KEY_AUTHORIZATION_RESERVED_MODELS`` reserves for an
+    application, which serves every user of that application whatever the
+    role (:mod:`serving.reserved_models`). ``ADMIN_TOKEN`` cannot confirm, so
+    it creates only admin-only models that no application has reserved. A
+    visibility override an earlier model of the same id left is dropped, so
+    the model is open to exactly that role
+    (:func:`_visibility_override_to_discard`). What would refuse the model is
+    checked before the confirmation, so a refused model spends none.
     """
     if op_store is None:
         raise HTTPException(status_code=500, detail="Database not configured")
@@ -5276,6 +5509,11 @@ async def create_provider_route_model(
         payload=payload,
     )
     model_id = candidate.adapter.config.id
+    # Checked again under the model's transition lock, once confirmed.
+    await _refuse_persisted_runtime_model_state(op_store, model_id)
+    await _visibility_override_to_discard(op_store, model_id)
+    # The applications whose users the model serves whatever its role.
+    reserved = reserved_for(model_id)
     await _verify_for_save(
         request,
         op_store,
@@ -5284,6 +5522,22 @@ async def create_provider_route_model(
         route_id=candidate.route_id,
         prepared=candidate,
         password=payload.password,
+        also_confirm=(
+            None
+            if payload.required_role == "admin" and not reserved
+            else _AlsoConfirm(
+                action=_MODEL_FOR_OTHER_ACCOUNTS,
+                audited_as="routing.provider_routes.model.create",
+                details={
+                    "model_id": model_id,
+                    "required_role": payload.required_role,
+                    **({"reserved_for": reserved} if reserved else {}),
+                    "route_id": candidate.route_id,
+                    "upstream_provider": candidate.upstream_provider,
+                    "base_url": candidate.base_url,
+                },
+            )
+        ),
     )
 
     installed = False
@@ -5291,6 +5545,8 @@ async def create_provider_route_model(
     persisted_setting_keys: list[str] = []
     transition_committed = False
     model_published = False
+    # Read again under the model's transition lock.
+    discarded_override: dict[str, Any] | None = None
 
     async def persist_model() -> None:
         nonlocal persisted_candidate
@@ -5298,6 +5554,12 @@ async def create_provider_route_model(
         # overrides can leave rows behind; the new model declares its own.
         for row in await op_store.list_route_capability_overrides_for_model(model_id):
             await op_store.delete_route_capability_override(model_id, str(row["route_id"]))
+        # Before the role marker commits the model, so no start serves it with
+        # the earlier model's override. A create that fails later does not put
+        # the override back: no model had the id to open.
+        if discarded_override is not None:
+            await op_store.delete_model_visibility_override(model_id)
+            _invalidate_model_visibility(services, model_id)
         persisted_candidate = True
         await op_store.upsert_provider_route_candidate(
             model_id,
@@ -5349,27 +5611,32 @@ async def create_provider_route_model(
         transition_committed = True
 
     async def audit_model_create() -> None:
+        details: dict[str, Any] = {
+            "model_id": model_id,
+            "strategy": payload.strategy,
+            "required_role": payload.required_role,
+            "route_id": candidate.route_id,
+            "route_type": candidate.route_type,
+            "upstream_provider": candidate.upstream_provider,
+            "openrouter_sort": candidate.openrouter_sort,
+            "endpoint_id": candidate.endpoint_id,
+            "api_key_id": candidate.api_key_id,
+            "quota_limit": candidate.quota_limit,
+            "concurrency_limit": candidate.concurrency_limit,
+            "weight": candidate.weight,
+            "capabilities": _declared_capabilities(candidate.adapter),
+            "deployment_type": candidate.adapter.config.deployment_type,
+        }
+        if reserved:
+            details["reserved_for"] = reserved
+        if discarded_override is not None:
+            details["discarded_override_required_role"] = discarded_override.get("required_role")
         await log_admin_action(
             op_store,
             action="routing.provider_routes.model.create",
             actor=actor,
             target=AuditTarget.model(model_id),
-            details={
-                "model_id": model_id,
-                "strategy": payload.strategy,
-                "required_role": payload.required_role,
-                "route_id": candidate.route_id,
-                "route_type": candidate.route_type,
-                "upstream_provider": candidate.upstream_provider,
-                "openrouter_sort": candidate.openrouter_sort,
-                "endpoint_id": candidate.endpoint_id,
-                "api_key_id": candidate.api_key_id,
-                "quota_limit": candidate.quota_limit,
-                "concurrency_limit": candidate.concurrency_limit,
-                "weight": candidate.weight,
-                "capabilities": _declared_capabilities(candidate.adapter),
-                "deployment_type": candidate.adapter.config.deployment_type,
-            },
+            details=details,
         )
 
     async def persist_and_publish_without_registry() -> None:
@@ -5381,22 +5648,8 @@ async def create_provider_route_model(
 
     async with model_router_transition_lock(services, model_id):
         try:
-            persisted_candidates = await op_store.list_provider_route_candidates_for_model(model_id)
-            persisted_configs = await op_store.list_provider_route_configs_for_model(model_id)
-            persisted_settings = [
-                await op_store.get_setting(setting_key)
-                for setting_key in (
-                    _model_required_role_setting_key(model_id),
-                    _model_strategy_setting_key(model_id),
-                    *model_routewise_setting_keys(model_id),
-                    offload_route_setting_key(model_id),
-                )
-            ]
-            if persisted_candidates or persisted_configs or any(persisted_settings):
-                raise HTTPException(
-                    status_code=409,
-                    detail=f"Persisted runtime model state already exists: {model_id}",
-                )
+            await _refuse_persisted_runtime_model_state(op_store, model_id)
+            discarded_override = await _visibility_override_to_discard(op_store, model_id)
             _install_provider_route_model(
                 services,
                 candidate,
@@ -6382,6 +6635,11 @@ async def update_provider_route(
         raw_stored_deployment_type = (
             override_snapshot.get("deployment_type") if same_snapshot_endpoint else None
         )
+        # Audited, so the administrator-activity alert reports a save that sends
+        # the route's requests somewhere new and not one that changes a limit.
+        target_changed = _catalog_route_target_changed(
+            context, override_snapshot if same_snapshot_endpoint else None
+        )
         if raw_stored_deployment_type == "auto":
             stored_deployment_type: str | None = infer_deployment_type(update.base_url)
             stored_deployment_inferred = True
@@ -6478,6 +6736,7 @@ async def update_provider_route(
                     "openrouter_sort": update.openrouter_sort,
                     "new_endpoint_id": update.endpoint_id,
                     "api_key_id": update.api_key_id,
+                    "target_changed": target_changed,
                     "quota_limit": update.quota_limit,
                     "concurrency_limit": update.concurrency_limit,
                     "old_deployment_type": resolve_deployment_type(
@@ -6670,13 +6929,20 @@ async def delete_provider_route_override(
     response_model=ListProviderRoutesResponse,
 )
 async def delete_provider_route_candidate(
+    request: Request,
     model_route_path: str,
+    payload: RemoveProviderRouteRequest | None = Body(None),
     admin_id: str = Depends(verify_admin_access),
     actor: AuditActor = Depends(get_admin_audit_actor),
     services=Depends(get_services),
     op_store=Depends(get_operational_store),
 ) -> ListProviderRoutesResponse:
-    """Delete a DB-backed runtime provider route candidate."""
+    """Delete a DB-backed runtime provider route candidate.
+
+    When it is the last live route of a catalog model, the model leaves the
+    model catalog with it, which the signed-in administrator confirms first
+    (:func:`_remove_config_model_locked`): ``password`` in the optional body.
+    """
     if op_store is None:
         raise HTTPException(status_code=500, detail="Database not configured")
 
@@ -6701,6 +6967,7 @@ async def delete_provider_route_candidate(
             # catalog entry is what a restart would serve, so it has to go too.
             await _finish_router_transition_on_cancellation(
                 _remove_config_model_locked(
+                    request,
                     services,
                     op_store,
                     model_id=model_id,
@@ -6708,6 +6975,7 @@ async def delete_provider_route_candidate(
                     route_id=route_id,
                     admin_id=admin_id,
                     actor=actor,
+                    password=payload.password if payload is not None else None,
                 )
             )
             return _gone_model_response(services, model_id)
@@ -7335,6 +7603,7 @@ def _config_model_setting_keys(model_id: str) -> tuple[str, ...]:
 
 
 async def _remove_config_model_locked(
+    request: Request,
     services,
     op_store,
     *,
@@ -7343,14 +7612,40 @@ async def _remove_config_model_locked(
     route_id: str,
     admin_id: str,
     actor: AuditActor,
+    password: str | None,
 ) -> None:
     """Remove a catalog model from the stored catalog and from this process.
 
-    The caller holds the model's transition lock. The catalog is updated
-    first, and a refusal leaves the model serving. Once the catalog no longer
-    lists it, the live model is dropped even when a later cleanup fails, so a
+    The caller holds the model's transition lock. The removal rewrites
+    ``MODEL_CATALOG`` and deletes the model's overrides, its required role
+    among them, so the signed-in administrator confirms it first
+    (:func:`ask_then_confirm_administrator`): a request without ``password``
+    is asked for one, and ``ADMIN_TOKEN``, which cannot confirm, is refused.
+    A refused confirmation is audited as a failed
+    ``routing.provider_routes.model.delete``. The catalog is updated next,
+    and a refusal leaves the model serving. Once the catalog no longer lists
+    it, the live model is dropped even when a later cleanup fails, so a
     removal that was saved is not left serving until restart.
     """
+    try:
+        await ask_then_confirm_administrator(
+            request, op_store, password, action=_CATALOG_MODEL_REMOVAL
+        )
+    except HTTPException as exc:
+        await log_admin_action(
+            op_store,
+            action="routing.provider_routes.model.delete",
+            actor=actor,
+            target=AuditTarget.model(model_id),
+            details={
+                "model_id": model_id,
+                "route_id": route_id,
+                "source": "config",
+                "error": f"the confirmation was refused (HTTP {exc.status_code})",
+            },
+            success=False,
+        )
+        raise
     await _remove_model_from_catalog(model_id, updated_by=admin_id)
     setting_keys = _config_model_setting_keys(model_id)
 
@@ -7397,12 +7692,65 @@ async def _remove_config_model_locked(
     await _finish_router_transition_on_cancellation(persist_and_remove())
 
 
+def _role_rank(role: object) -> int:
+    """How few accounts *role* admits: a role nobody holds ranks above admin."""
+    return ROLE_RANK.get(role, len(ROLE_RANK)) if isinstance(role, str) else len(ROLE_RANK)
+
+
+async def _drop_override_that_opened_a_removed_model(services, model_id: str, route) -> None:
+    """Delete a retired catalog model's visibility override when it opened the model wider.
+
+    The override is keyed by the model's id and outlives the model. One that
+    let more accounts use the model than its catalog entry did would open the
+    next model under that id, a catalog entry added back or a model created in
+    Admin, to the same accounts unasked, so it goes. One that narrowed the
+    model stays: another process serves the model until its own next refresh,
+    and deleting a narrowing override would open the model there meanwhile. So
+    does any override once a model has been created in Admin under the id (its
+    ``model_required_role:`` marker is stored), as that model's own.
+
+    A model that leaves the catalog while no process runs to retire it keeps
+    its override; a model created under the id drops it
+    (:func:`_visibility_override_to_discard`).
+    """
+    op_store = getattr(services, "operational_store", None)
+    if op_store is None:
+        return
+    try:
+        row = await op_store.get_model_visibility_override(model_id)
+        if row is None:
+            return
+        override = row.get("required_role")
+        # The resolver serves an unknown override as admin.
+        override_rank = _role_rank(override) if override in VALID_ROLES else ROLE_RANK["admin"]
+        if override_rank >= _role_rank(baseline_required_role(route)):
+            return
+        if await op_store.get_setting(_model_required_role_setting_key(model_id)) is not None:
+            return
+        await op_store.delete_model_visibility_override(model_id)
+        logger.info(
+            "Deleted the visibility override that opened removed catalog model=%s to role=%s",
+            model_id,
+            override,
+        )
+    except Exception:
+        logger.warning(
+            "Failed to delete the visibility override of removed catalog model=%s",
+            model_id,
+            exc_info=True,
+        )
+    finally:
+        _invalidate_model_visibility(services, model_id)
+
+
 async def retire_models_removed_from_catalog(services) -> None:
     """Drop catalog models this process still serves that the stored catalog lacks.
 
     Runtime-created models are not in the catalog and stay. A catalog that
     cannot be read drops nothing. Each model is retired under its transition
-    lock, and checked again there, so an edit that put it back is kept.
+    lock, and checked again there, so an edit that put it back is kept. An
+    override that opened a retired model to more accounts than its catalog
+    entry did goes with it (:func:`_drop_override_that_opened_a_removed_model`).
     """
     present = _stored_catalog_model_ids()
     if present is None:
@@ -7433,6 +7781,7 @@ async def retire_models_removed_from_catalog(services) -> None:
                 "Stopped serving catalog model removed from configuration model=%s",
                 model_id,
             )
+            await _drop_override_that_opened_a_removed_model(services, model_id, route)
 
 
 @router.post(
@@ -7440,7 +7789,9 @@ async def retire_models_removed_from_catalog(services) -> None:
     response_model=ListProviderRoutesResponse,
 )
 async def remove_config_provider_route(
+    request: Request,
     model_route_path: str,
+    payload: RemoveProviderRouteRequest | None = Body(None),
     admin_id: str = Depends(verify_admin_access),
     actor: AuditActor = Depends(get_admin_audit_actor),
     services=Depends(get_services),
@@ -7452,9 +7803,11 @@ async def remove_config_provider_route(
     mark: the catalog is not edited, and Restore brings the route back with
     its edits and weight. (Reset is different: it discards the edit and keeps
     the route.) Deleting the model's last route removes the model from the
-    stored catalog. It stops serving now and is not registered on the next
-    start, which is what lets a deployment stop shipping a model file.
-    Runtime-added routes are deleted as candidates instead.
+    stored catalog, once the signed-in administrator confirms it
+    (``password`` in the optional body; :func:`_remove_config_model_locked`).
+    It stops serving now and is not registered on the next start, which is
+    what lets a deployment stop shipping a model file. Runtime-added routes
+    are deleted as candidates instead.
     """
     if op_store is None:
         raise HTTPException(status_code=500, detail="Database not configured")
@@ -7473,6 +7826,7 @@ async def remove_config_provider_route(
             )
         if len(entries) == 1:
             await _remove_config_model_locked(
+                request,
                 services,
                 op_store,
                 model_id=model_id,
@@ -7480,6 +7834,7 @@ async def remove_config_provider_route(
                 route_id=route_id,
                 admin_id=admin_id,
                 actor=actor,
+                password=payload.password if payload is not None else None,
             )
             return _gone_model_response(services, model_id)
         if _offload_route_id(services, model_id) == route_id:
@@ -8318,6 +8673,7 @@ async def _retire_runtime_model(services, model_id: str, route) -> None:
     entries = _raw_route_entries(route)
     previous_router = _detach_model_router_strategy_override(services, model_id)
     _mutate_router_routes(services, lambda: services.router.routes.pop(model_id, None))
+    _invalidate_model_visibility(services, model_id)
     for adapter, _weight, _endpoint_id in entries:
         _unregister_dynamic_adapter(adapter)
     try:
@@ -8352,6 +8708,9 @@ async def _install_runtime_model(
 
     def publish() -> None:
         nonlocal published
+        # Who may use it is read afresh: a model another process created under
+        # the id of one this process served may have dropped that one's override.
+        _invalidate_model_visibility(services, model_id)
         _publish_provider_route_model(
             services,
             staged[0],

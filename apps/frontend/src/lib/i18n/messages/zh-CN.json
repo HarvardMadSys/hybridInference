@@ -387,6 +387,10 @@
     "source": "Confirms that this change is yours.",
     "text": "用来确认这次修改是你本人操作的。"
   },
+  "auth.email_bind.not_verified": {
+    "source": "Not verified",
+    "text": "未验证"
+  },
   "auth.email_bind.password_required": {
     "source": "Enter your current password to confirm this change.",
     "text": "请输入当前密码，确认是你本人在操作。"
@@ -404,12 +408,24 @@
     "text": "发送中…"
   },
   "auth.email_bind.sent": {
-    "source": "Verification email sent to {email}. Click the link in your inbox to finish verifying.",
-    "text": "验证邮件已发送到 {email}，点开邮件里的链接就能完成验证。"
+    "source": "We sent a link to {email}. Open it in a browser where you are signed in to this account, and confirm there to add the address.",
+    "text": "链接已发送到 {email}。请在登录了当前账户的浏览器里打开它，并在页面上确认，地址才会添加。"
+  },
+  "auth.email_bind.send_verification": {
+    "source": "Send a verification link",
+    "text": "发送验证链接"
+  },
+  "auth.email_bind.unverified_hint": {
+    "source": "This address is not verified yet.",
+    "text": "这个地址还没有验证。"
   },
   "auth.email_bind.updated": {
     "source": "Email address updated successfully.",
     "text": "邮箱地址已更新。"
+  },
+  "auth.email_bind.verification_sent": {
+    "source": "We sent a verification link to {email}. Follow it to verify the address.",
+    "text": "验证链接已发送到 {email}。打开链接即可验证这个地址。"
   },
   "auth.forgot.back_to_login": {
     "source": "Back to Login",
@@ -518,6 +534,14 @@
   "auth.key_authorize.refused_inactive": {
     "source": "The account is not active, so no application can get an API key for it.",
     "text": "这个账户当前不可用，任何应用都不能为它获取 API key。"
+  },
+  "auth.key_authorize.refused_keys_expired": {
+    "source": "This account’s API keys have expired, so no application can get a new one until an administrator extends them.",
+    "text": "这个账户的 API key 已过期，在管理员延长它们的有效期之前，任何应用都不能为它获取新的 API key。"
+  },
+  "auth.key_authorize.refused_keys_suspended": {
+    "source": "This account’s API keys are suspended, so no application can get a new one until an administrator resumes or revokes them.",
+    "text": "这个账户的 API key 已被停用，在管理员恢复或吊销它们之前，任何应用都不能为它获取新的 API key。"
   },
   "auth.key_authorize.refused_pending": {
     "source": "The account is waiting for an administrator to approve it. Once it is approved, start again from the application.",
@@ -1227,6 +1251,10 @@
     "source": "Use case cannot exceed 2000 characters",
     "text": "用途不能超过 2000 个字符"
   },
+  "auth.validation.username_characters": {
+    "source": "Nickname cannot contain control characters, line breaks or text-direction controls",
+    "text": "昵称不能包含控制字符、换行符或文字方向控制符"
+  },
   "auth.validation.username_max": {
     "source": "Nickname cannot exceed 50 characters",
     "text": "昵称不能超过 50 个字符"
@@ -1247,9 +1275,93 @@
     "source": "Already Verified",
     "text": "已验证"
   },
+  "auth.verify.ask_body": {
+    "source": "Opening this link verified nothing. The address is verified only if you ask.",
+    "text": "打开这个链接并没有验证任何东西。只有你确认之后，这个地址才会被验证。"
+  },
+  "auth.verify.ask_confirm": {
+    "source": "Verify this address",
+    "text": "验证这个地址"
+  },
+  "auth.verify.ask_not_you": {
+    "source": "If it was not you, close this page: the address stays unverified.",
+    "text": "如果不是你，直接关闭本页面，这个地址会保持未验证。"
+  },
+  "auth.verify.ask_request": {
+    "source": "Someone signed up for an account with {email}. If that was you, verify the address to finish signing up.",
+    "text": "有人用 {email} 注册了账户。如果是你本人，请验证这个地址以完成注册。"
+  },
+  "auth.verify.ask_this_address": {
+    "source": "this address",
+    "text": "这个地址"
+  },
+  "auth.verify.ask_title": {
+    "source": "Verify This Address?",
+    "text": "验证这个邮箱地址？"
+  },
   "auth.verify.back_to_login": {
     "source": "Back to Login",
     "text": "返回登录"
+  },
+  "auth.verify.bind_account_email": {
+    "source": "the account that signs in with {value}",
+    "text": "用 {value} 登录的账户"
+  },
+  "auth.verify.bind_account_login_name": {
+    "source": "the account that signs in with the username {value}",
+    "text": "用用户名 {value} 登录的账户"
+  },
+  "auth.verify.bind_account_phone": {
+    "source": "the account that signs in with the mobile number ending in {value}",
+    "text": "用尾号为 {value} 的手机号登录的账户"
+  },
+  "auth.verify.bind_account_unnamed": {
+    "source": "an existing account",
+    "text": "一个已有账户"
+  },
+  "auth.verify.bind_body": {
+    "source": "Opening this link added nothing. Only the account that asked can add the address.",
+    "text": "打开这个链接并没有添加任何东西。只有发起请求的账户才能添加这个地址。"
+  },
+  "auth.verify.bind_confirm": {
+    "source": "Add the address to this account",
+    "text": "把这个地址添加到当前账户"
+  },
+  "auth.verify.bind_only_yours": {
+    "source": "Add it only if that is your own account and you asked for this. If not, close this page: nothing changes.",
+    "text": "只有那是你自己的账户、并且是你本人发起的请求时，才添加它。否则直接关闭本页面，什么都不会改变。"
+  },
+  "auth.verify.bind_other_account": {
+    "source": "You are signed in as {account}, which is not the account that asked. If that one is yours, sign in to it in this browser, then open the link in the email again.",
+    "text": "你当前登录的是 {account}，不是发起请求的账户。如果那个账户是你的，请先在这个浏览器里登录它，再重新打开邮件里的链接。"
+  },
+  "auth.verify.bind_request": {
+    "source": "This link adds {email} to {account}. That account then signs in with the address, and its password resets are sent there.",
+    "text": "这个链接会把 {email} 添加到{account}。之后该账户用这个地址登录，它的密码重置邮件也会发到这个地址。"
+  },
+  "auth.verify.bind_sign_in": {
+    "source": "If it is your account, sign in to it in this browser, then open the link in the email again.",
+    "text": "如果那是你的账户，请先在这个浏览器里登录它，再重新打开邮件里的链接。"
+  },
+  "auth.verify.bind_signed_in": {
+    "source": "You are signed in as {account}.",
+    "text": "你当前登录的账户是 {account}。"
+  },
+  "auth.verify.bind_title": {
+    "source": "Add This Address?",
+    "text": "添加这个邮箱地址？"
+  },
+  "auth.verify.bound_body": {
+    "source": "Your account now signs in with this address.",
+    "text": "你的账户现在用这个邮箱地址登录。"
+  },
+  "auth.verify.bound_fallback": {
+    "source": "Email address added.",
+    "text": "邮箱地址已添加。"
+  },
+  "auth.verify.bound_title": {
+    "source": "Address Added",
+    "text": "邮箱地址已添加"
   },
   "auth.verify.email_label": {
     "source": "Email",
@@ -1266,6 +1378,10 @@
   "auth.verify.go_to_login": {
     "source": "Go to Login",
     "text": "前往登录"
+  },
+  "auth.verify.go_to_settings": {
+    "source": "Go to Account Settings",
+    "text": "前往账户设置"
   },
   "auth.verify.kicker": {
     "source": "EMAIL VERIFICATION",
@@ -6788,6 +6904,10 @@
   "settings.email.description_unbound": {
     "source": "Bind an email address to receive notifications and sign in with email.",
     "text": "绑定邮箱后，可以收到账户通知，也能用邮箱登录。"
+  },
+  "settings.email.description_unverified": {
+    "source": "The email address you sign in with. Verify it to receive account notifications.",
+    "text": "你用来登录的邮箱。验证之后才会收到账户通知。"
   },
   "settings.email.title": {
     "source": "Email Address",

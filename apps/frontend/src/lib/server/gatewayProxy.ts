@@ -50,6 +50,10 @@
  * only from a peer listed in TRUSTED_PROXIES; behind Cloudflare the caller
  * always sends all three, so nothing changes there.
  *
+ * `Origin` and `Sec-Fetch-Site` travel as the browser sent them, and are never
+ * added: by them the gateway refuses a request under `/auth` that a page of
+ * another origin sent (serving/auth/request_origin.py).
+ *
  * A caller's own `X-Forwarded-For`, `X-Real-IP` and `CF-Connecting-IP` travel
  * unchanged, and this proxy adds no address to them: Next gives a route handler
  * no way to see the connection's address once the caller has sent

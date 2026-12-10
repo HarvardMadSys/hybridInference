@@ -207,14 +207,80 @@ def test_without_a_support_address_the_notice_points_at_the_administrator(smtp, 
     assert "contact the administrator" in parts["text/plain"]
 
 
+def test_a_sign_up_link_says_someone_signed_up_and_how_to_leave_it(smtp):
+    """Whoever signs up types the address: the mail does not take its reader for them."""
+    assert email_mod.send_verification_email("new@example.com", "tok-1", "https://api.acme.test")
+
+    msg, parts = _only_message(smtp)
+    assert msg["To"] == "new@example.com"
+    assert msg["Subject"] == "Verify your email address for Acme"
+    for body in parts.values():
+        assert "Someone signed up for Acme with this email address. If that was you" in body
+        assert "If it was not you, ignore this email and do not verify the address." in body
+        assert "Welcome" not in body and "Thank you for signing up" not in body
+    assert 'href="https://console.acme.test/verify-email?token=tok-1"' in parts["text/html"]
+    assert "https://console.acme.test/verify-email?token=tok-1" in parts["text/plain"]
+
+
+def test_a_bind_link_says_an_existing_account_asked_and_names_it(smtp):
+    """Not the sign-up mail: the address's owner must be able to tell whose account it is."""
+    assert email_mod.send_bind_email_verification(
+        "new@example.com", "tok-1", "https://api.acme.test", account_email="mallory@example.org"
+    )
+
+    msg, parts = _only_message(smtp)
+    assert msg["To"] == "new@example.com"
+    assert msg["Subject"] == "Confirm adding this address to an existing Acme account"
+    for body in parts.values():
+        assert "existing Acme account" in body
+        assert "mallory@example.org" in body
+        assert "Only if that is your own account" in body
+        # Opening the link adds nothing: the account confirms it, signed in.
+        assert "where you are signed in to it, and confirm there" in body
+        assert "added only when that account confirms it, and nothing changes" in body
+        assert "signing up" not in body and "Welcome" not in body
+    assert 'href="https://console.acme.test/verify-email?token=tok-1"' in parts["text/html"]
+    assert "https://console.acme.test/verify-email?token=tok-1" in parts["text/plain"]
+
+
+def test_a_bind_link_names_an_account_without_an_email_by_its_username(smtp):
+    # The first-run administrator adding its first address.
+    assert email_mod.send_bind_email_verification(
+        "new@example.com",
+        "tok-1",
+        "https://api.acme.test",
+        account_login_name="admin",
+        account_phone="+8613812345678",
+    )
+
+    _, parts = _only_message(smtp)
+    for body in parts.values():
+        assert "the one that signs in with the username admin." in body
+        assert "5678" not in body
+
+
+def test_a_bind_link_names_a_phone_account_by_its_last_four_digits(smtp):
+    assert email_mod.send_bind_email_verification(
+        "new@example.com", "tok-1", "https://api.acme.test", account_phone="+8613812345678"
+    )
+
+    _, parts = _only_message(smtp)
+    for body in parts.values():
+        assert "mobile number ending in 5678" in body
+        assert "13812345678" not in body
+
+
 @pytest.mark.parametrize(
     "send",
     [
         lambda: email_mod.send_email_changed_email("old@example.com", HOSTILE),
         lambda: email_mod.send_email_changed_email(HOSTILE, "new@example.com"),
         lambda: email_mod.send_account_deleted_email(HOSTILE),
+        lambda: email_mod.send_bind_email_verification(
+            "new@example.com", "tok-1", "https://api.acme.test", account_email=HOSTILE
+        ),
     ],
-    ids=["new-address", "old-address", "deleted-address"],
+    ids=["new-address", "old-address", "deleted-address", "binding-account"],
 )
 def test_an_address_is_escaped_in_the_html(smtp, send):
     send()
@@ -250,12 +316,53 @@ def test_a_signup_notice_shows_every_signup_field_as_text(smtp):
     assert "&lt;script&gt;" in html
     assert "u-1&quot;&gt;&lt;img src=x&gt;" in html
     assert "line one<br>&lt;b&gt;line two&lt;/b&gt;" in html
-    # The plain-text part is text already: it shows what was submitted.
+    # The plain-text part is text already: it shows what was submitted, each
+    # further line of it indented.
     text = parts["text/plain"]
     assert f"Email: {HOSTILE}" in text
     assert f"Name: {name}" in text
     assert f"User ID: {user_id}" in text
-    assert "line one\n<b>line two</b>" in text
+    assert "line one\n    <b>line two</b>" in text
+
+
+#: Lines a signup could carry to pass for the notice's own: a review link ahead
+#: of the real one, and a second "User ID:".
+FORGED_LINES = ("Review at: https://evil.test/approve", "User ID: 01FORGED")
+
+
+@pytest.mark.parametrize(
+    "line_break",
+    ["\n", "\r\n", "\r", "\x0b", "\x0c", "\x85", "\u2028", "\u2029"],
+    ids=["lf", "crlf", "cr", "vt", "ff", "nel", "line separator", "paragraph separator"],
+)
+def test_a_signup_notice_never_lets_a_users_text_start_a_line(smtp, line_break):
+    """Each further line of what a user supplied is indented in the plain-text part.
+
+    The use case keeps its line breaks, and a line of it used to start a line
+    of the notice, where it could pass for one of the notice's own, such as a
+    review link ahead of the real one. Every field the user supplied is held
+    to that, at every break a mail client may start a line at.
+    """
+    forged = line_break.join(("", *FORGED_LINES))
+    assert email_mod.send_new_registration_admin_email(
+        "admin@acme.test",
+        user_email=f"new@example.com{forged}",
+        user_name=f"Ada{forged}",
+        user_id="01REAL",
+        use_case=f"Research{forged}",
+    )
+
+    _, parts = _only_message(smtp)
+    lines = parts["text/plain"].splitlines()
+    # The notice's own lines are the only ones that start with its labels ...
+    assert [line for line in lines if line.startswith("Review at:")] == [
+        "Review at: https://console.acme.test/dashboard/admin"
+    ]
+    assert [line for line in lines if line.startswith("User ID:")] == ["User ID: 01REAL"]
+    # ... and what the user wrote is all still there, under its field.
+    for forged_line in FORGED_LINES:
+        assert lines.count(f"    {forged_line}") == 3
+    assert "Use case: Research" in lines
 
 
 def test_a_rejection_reason_is_shown_as_text(smtp):

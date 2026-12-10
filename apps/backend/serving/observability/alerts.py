@@ -38,7 +38,7 @@ from serving.observability.alert_history.capture import DeliveryOutcome
 from serving.observability.alert_transitions import (
     ThresholdTransitionTracker,
 )
-from serving.observability.alert_types import alert_type_of
+from serving.observability.alert_types import ADMIN_ACTIVITY_ALERT_TYPES, alert_type_of
 from serving.utils import context as req_ctx
 from serving.utils.secret_urls import UrlRedaction, posting_to, url_redaction
 
@@ -893,7 +893,8 @@ async def alert_slack(
     snoozed = False
     held = False
     try:
-        # Admin-controlled global snooze: pause all alerts until a deadline.
+        # Admin-controlled global snooze: pause every alert until a deadline,
+        # except the administrator-activity cards (below).
         # Deliberately inside the try, after the in-flight registration: the
         # lookup awaits, and a firing that suspends here before publishing its
         # marker is exactly the inversion described above. The early return is
@@ -928,15 +929,21 @@ async def alert_slack(
                 muted = True
                 _history.decision(key, episode_id=episode_id, reason="type_muted")
                 return False
-            try:
-                from serving.observability.alert_snooze import is_snoozed
+            # The administrator-activity cards report what administrator
+            # credentials do, snoozing included, and any of them may snooze:
+            # the snooze never holds them. Only their own mute does, which an
+            # administrator confirms and which ends within a day
+            # (``ADMIN_ACTIVITY_ALERT_TYPES``).
+            if alert_type_of(key) not in ADMIN_ACTIVITY_ALERT_TYPES:
+                try:
+                    from serving.observability.alert_snooze import is_snoozed
 
-                if await is_snoozed():
-                    snoozed = True
-                    _history.decision(key, episode_id=episode_id, reason="snoozed")
-                    return False
-            except Exception:
-                log.debug("alert snooze check failed; sending alert", exc_info=True)
+                    if await is_snoozed():
+                        snoozed = True
+                        _history.decision(key, episode_id=episode_id, reason="snoozed")
+                        return False
+                except Exception:
+                    log.debug("alert snooze check failed; sending alert", exc_info=True)
         # The final admission: the mute and snooze lookups above awaited, so a
         # fenced send checks once more, synchronously, before it renders,
         # records an attempt or posts. Only a post already under way may finish

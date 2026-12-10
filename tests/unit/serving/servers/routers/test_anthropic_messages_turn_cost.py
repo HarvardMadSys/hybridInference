@@ -12,7 +12,6 @@ import asyncio
 import copy
 import json
 import time
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -194,12 +193,13 @@ async def test_a_streamed_turn_snapshots_the_body_once(
 
     monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", fake_ensure_session)
     copies: list[Any] = []
+    copy_of = anthropic_messages._copy_of
 
-    def counting_deepcopy(value: Any, *args: Any) -> Any:
+    def counting_copy_of(value: Any) -> Any:
         copies.append(value)
-        return copy.deepcopy(value, *args)
+        return copy_of(value)
 
-    monkeypatch.setattr(anthropic_messages, "copy", SimpleNamespace(deepcopy=counting_deepcopy))
+    monkeypatch.setattr(anthropic_messages, "_copy_of", counting_copy_of)
 
     cached = {"type": "text", "text": "hi", "cache_control": {"type": "ephemeral"}}
     body = {

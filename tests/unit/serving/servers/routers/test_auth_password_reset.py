@@ -6,6 +6,7 @@ from unittest.mock import patch
 import pytest
 from httpx import ASGITransport, AsyncClient
 
+from serving.auth.mail_links import hash_link_token
 from serving.storage.base import ResetRedemption
 from serving.utils import password as password_utils
 
@@ -89,11 +90,32 @@ async def test_reset_password_spends_the_link_in_one_redemption(
     assert response.status_code == 200
     mock_operational_store.redeem_reset_token.assert_awaited_once()
     call = mock_operational_store.redeem_reset_token.await_args
-    assert call.args == ("valid_token_123",)
+    assert call.args == (hash_link_token("valid_token_123"),)
     assert password_utils.verify_password("NewPassword123", call.kwargs["password_hash"])
     mock_operational_store.update_user_fields.assert_not_awaited()
     mock_operational_store.delete_user_reset_tokens.assert_not_awaited()
     mock_operational_store.delete_user_sessions.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_reset_password_looks_the_link_up_by_the_hash_of_its_token(
+    test_app, test_client, mock_operational_store
+):
+    """The store holds hashes: the token a link presents is hashed before every lookup."""
+    mock_operational_store.get_reset_token.return_value = _live_link()
+    mock_operational_store.redeem_reset_token.return_value = ResetRedemption("reset", "user123")
+
+    response = await test_client.post(
+        "/auth/reset-password", json={"token": "emailed-token", "new_password": "NewPassword123"}
+    )
+
+    assert response.status_code == 200
+    mock_operational_store.get_reset_token.assert_awaited_once_with(
+        hash_link_token("emailed-token")
+    )
+    assert mock_operational_store.redeem_reset_token.await_args.args == (
+        hash_link_token("emailed-token"),
+    )
 
 
 @pytest.mark.asyncio
@@ -260,8 +282,6 @@ async def test_mail_routes_refuse_an_address_alike_whether_or_not_it_has_an_acco
     test_app, test_client, mock_operational_store, path, kind
 ):
     """Three an hour per address, then the same 429 for a held and a free one."""
-    mock_operational_store.get_live_reset_token.return_value = "live"
-    mock_operational_store.get_live_verification_token.return_value = "live"
     answers = {}
     for email, account in (
         ("held@example.com", _account(email="held@example.com")),
@@ -317,101 +337,99 @@ async def test_clients_the_backend_cannot_tell_apart_do_not_share_one_window(
     assert owner.status_code == 200
 
 
-@pytest.mark.asyncio
-async def test_forgot_password_sends_a_live_link_again_instead_of_minting_one(
-    test_app, test_client, mock_operational_store, monkeypatch
-):
-    sent = []
+# -- links stored by the hash of their token ------------------------------------
+
+
+def _capture_reset_mail(monkeypatch) -> list[tuple[str, str]]:
+    sent: list[tuple[str, str]] = []
     monkeypatch.setattr("serving.servers.routers.auth_routes.is_email_enabled", lambda: True)
     monkeypatch.setattr(
         "serving.utils.email.send_password_reset_email",
         lambda email, token, base_url: sent.append((email, token)),
     )
-    mock_operational_store.get_user_by_email.return_value = _account()
-    mock_operational_store.get_live_reset_token.return_value = "still-good"
+    return sent
 
-    before = datetime.now(UTC)
-    response = await test_client.post("/auth/forgot-password", json={"email": "test@example.com"})
 
-    assert response.status_code == 200
-    mock_operational_store.create_reset_token.assert_not_awaited()
-    assert sent == [("test@example.com", "still-good")]
-    call = mock_operational_store.get_live_reset_token.await_args
-    assert call.args == ("user123",)
-    # Only a link with at least half its hour left is sent again.
-    valid_until = call.kwargs["valid_until"]
-    assert (
-        before + timedelta(minutes=30) <= valid_until <= datetime.now(UTC) + timedelta(minutes=30)
+def _capture_verification_mail(monkeypatch) -> list[tuple[str, str]]:
+    sent: list[tuple[str, str]] = []
+    monkeypatch.setattr("serving.servers.routers.auth_routes.is_email_enabled", lambda: True)
+    monkeypatch.setattr(
+        "serving.servers.routers.auth_routes.send_verification_email",
+        lambda email, token, base_url: sent.append((email, token)),
     )
+    return sent
 
 
 @pytest.mark.asyncio
-async def test_forgot_password_mints_a_link_when_none_is_live(
+async def test_forgot_password_stores_only_the_hash_of_the_link_it_mails(
     test_app, test_client, mock_operational_store, monkeypatch
 ):
-    sent = []
-    monkeypatch.setattr("serving.servers.routers.auth_routes.is_email_enabled", lambda: True)
-    monkeypatch.setattr(
-        "serving.utils.email.send_password_reset_email",
-        lambda email, token, base_url: sent.append((email, token)),
-    )
+    """A read of ``password_reset_tokens`` must not yield the token the link carries."""
+    sent = _capture_reset_mail(monkeypatch)
     mock_operational_store.get_user_by_email.return_value = _account()
-    mock_operational_store.get_live_reset_token.return_value = None
 
     response = await test_client.post("/auth/forgot-password", json={"email": "test@example.com"})
 
     assert response.status_code == 200
+    [(email, token)] = sent
+    assert email == "test@example.com"
     created = mock_operational_store.create_reset_token.await_args.kwargs
+    assert created.keys() == {"token_hash", "user_id", "expires_at"}
+    assert created["token_hash"] == hash_link_token(token) != token
     assert created["user_id"] == "user123"
     assert created["expires_at"] - datetime.now(UTC) > timedelta(minutes=59)
-    assert sent == [("test@example.com", created["token"])]
 
 
 @pytest.mark.asyncio
-async def test_resend_verification_sends_a_live_link_again_instead_of_minting_one(
+async def test_forgot_password_mints_a_link_per_request_and_retires_none(
     test_app, test_client, mock_operational_store, monkeypatch
 ):
-    sent = []
-    monkeypatch.setattr("serving.servers.routers.auth_routes.is_email_enabled", lambda: True)
-    monkeypatch.setattr(
-        "serving.servers.routers.auth_routes.send_verification_email",
-        lambda email, token, base_url: sent.append((email, token)),
-    )
+    """Only a hash is kept, so no link can be mailed twice: each request mints its own.
+
+    The links mailed before stay good, so someone asking for another person's
+    reset only sends that person working links; the mail limiter bounds how
+    many.
+    """
+    sent = _capture_reset_mail(monkeypatch)
     mock_operational_store.get_user_by_email.return_value = _account()
-    mock_operational_store.get_live_verification_token.return_value = "still-good"
 
-    before = datetime.now(UTC)
-    response = await test_client.post(
-        "/auth/resend-verification", json={"email": "test@example.com"}
-    )
+    for _ in range(2):
+        response = await test_client.post(
+            "/auth/forgot-password", json={"email": "test@example.com"}
+        )
+        assert response.status_code == 200
 
-    assert response.status_code == 200
-    mock_operational_store.create_verification_token.assert_not_awaited()
-    assert sent == [("test@example.com", "still-good")]
-    valid_until = mock_operational_store.get_live_verification_token.await_args.kwargs[
-        "valid_until"
+    first, second = (token for _email, token in sent)
+    assert first != second
+    assert [
+        call.kwargs["token_hash"]
+        for call in mock_operational_store.create_reset_token.await_args_list
+    ] == [hash_link_token(first), hash_link_token(second)]
+    mock_operational_store.delete_user_reset_tokens.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_resend_verification_mints_a_link_per_request_and_stores_only_its_hash(
+    test_app, test_client, mock_operational_store, monkeypatch
+):
+    sent = _capture_verification_mail(monkeypatch)
+    mock_operational_store.get_user_by_email.return_value = _account()
+
+    for _ in range(2):
+        response = await test_client.post(
+            "/auth/resend-verification", json={"email": "test@example.com"}
+        )
+        assert response.status_code == 200
+
+    first, second = (token for _email, token in sent)
+    assert first != second
+    created = [
+        call.kwargs for call in mock_operational_store.create_verification_token.await_args_list
     ]
-    assert before + timedelta(hours=12) <= valid_until <= datetime.now(UTC) + timedelta(hours=12)
-
-
-@pytest.mark.asyncio
-async def test_resend_verification_mints_a_link_when_none_is_live(
-    test_app, test_client, mock_operational_store, monkeypatch
-):
-    sent = []
-    monkeypatch.setattr("serving.servers.routers.auth_routes.is_email_enabled", lambda: True)
-    monkeypatch.setattr(
-        "serving.servers.routers.auth_routes.send_verification_email",
-        lambda email, token, base_url: sent.append((email, token)),
-    )
-    mock_operational_store.get_user_by_email.return_value = _account()
-    mock_operational_store.get_live_verification_token.return_value = None
-
-    response = await test_client.post(
-        "/auth/resend-verification", json={"email": "test@example.com"}
-    )
-
-    assert response.status_code == 200
-    created = mock_operational_store.create_verification_token.await_args.kwargs
-    assert created["expires_at"] - datetime.now(UTC) > timedelta(hours=23)
-    assert sent == [("test@example.com", created["token"])]
+    assert [kwargs["token_hash"] for kwargs in created] == [
+        hash_link_token(first),
+        hash_link_token(second),
+    ]
+    assert all(kwargs.keys() == {"token_hash", "user_id", "expires_at"} for kwargs in created)
+    assert created[-1]["expires_at"] - datetime.now(UTC) > timedelta(hours=23)
+    mock_operational_store.delete_user_verification_tokens.assert_not_awaited()

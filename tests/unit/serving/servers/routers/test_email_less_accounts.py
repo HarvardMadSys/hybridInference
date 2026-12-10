@@ -94,7 +94,7 @@ def op_store(users: dict[str, dict[str, Any]]) -> MagicMock:
     store.get_user_avatar = AsyncMock(return_value=None)
     store.get_organization_membership = AsyncMock(return_value=None)
     store.set_user_avatar = AsyncMock()
-    store.create_session = AsyncMock()
+    store.create_session = AsyncMock(return_value=True)
     store.rotate_session = AsyncMock()
     # No account here has an authenticator app, so each confirms by password.
     store.get_session_two_factor = AsyncMock(return_value=None)

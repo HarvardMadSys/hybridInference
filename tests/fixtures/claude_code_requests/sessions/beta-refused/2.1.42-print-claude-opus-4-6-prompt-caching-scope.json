@@ -1,0 +1,707 @@
+{
+ "captured_with": "Claude Code 2.1.42 with default settings, run as: claude -p 'say ok' --model claude-opus-4-6, with only ANTHROPIC_BASE_URL, pointing at a stand-in for the gateway's /anthropic, and ANTHROPIC_AUTH_TOKEN set. The stand-in refused, as recorded in 'answered', what the gateway's native passthrough refuses, and also any beta of the families in 'unreviewed', as if they had not been reviewed, with the gateway's own 400 and message. Requests to /v1/messages/count_tokens are left out. Strings longer than 40 characters are cut, and the identifiers in metadata.user_id and the run's directories are replaced; nothing else is changed. It printed the refusal after 'API Error: 400' and exited with 1, without sending the request again.",
+ "unreviewed": [
+  "prompt-caching-scope"
+ ],
+ "user_agent": "claude-cli/2.1.42 (external, sdk-cli)",
+ "requests": [
+  {
+   "path": "/anthropic/v1/messages?beta=true",
+   "anthropic-version": "2023-06-01",
+   "anthropic-beta": "claude-code-20250219,adaptive-thinking-2026-01-28,prompt-caching-scope-2026-01-05,effort-2025-11-24",
+   "body": {
+    "model": "claude-opus-4-6",
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "<system-reminder>\nAs you answer the user [...]"
+       },
+       {
+        "type": "text",
+        "text": "say ok",
+        "cache_control": {
+         "type": "ephemeral"
+        }
+       }
+      ]
+     }
+    ],
+    "system": [
+     {
+      "type": "text",
+      "text": "x-anthropic-billing-header: cc_version=2 [...]"
+     },
+     {
+      "type": "text",
+      "text": "You are a Claude agent, built on Anthrop [...]",
+      "cache_control": {
+       "type": "ephemeral"
+      }
+     },
+     {
+      "type": "text",
+      "text": "\nYou are an interactive CLI tool that he [...]",
+      "cache_control": {
+       "type": "ephemeral"
+      }
+     }
+    ],
+    "tools": [
+     {
+      "name": "Task",
+      "description": "Launch a new agent to handle complex, mu [...]",
+      "input_schema": {
+       "$schema": "https://json-schema.org/draft/2020-12/sc [...]",
+       "type": "object",
+       "properties": {
+        "description": {
+         "description": "A short (3-5 word) description of the ta [...]",
+         "type": "string"
+        },
+        "prompt": {
+         "description": "The task for the agent to perform",
+         "type": "string"
+        },
+        "subagent_type": {
+         "description": "The type of specialized agent to use for [...]",
+         "type": "string"
+        },
+        "model": {
+         "description": "Optional model to use for this agent. If [...]",
+         "type": "string",
+         "enum": [
+          "sonnet",
+          "opus",
+          "haiku"
+         ]
+        },
+        "resume": {
+         "description": "Optional agent ID to resume from. If pro [...]",
+         "type": "string"
+        },
+        "run_in_background": {
+         "description": "Set to true to run this agent in the bac [...]",
+         "type": "boolean"
+        },
+        "max_turns": {
+         "description": "Maximum number of agentic turns (API rou [...]",
+         "type": "integer",
+         "exclusiveMinimum": 0,
+         "maximum": 9007199254740991
+        }
+       },
+       "required": [
+        "description",
+        "prompt",
+        "subagent_type"
+       ],
+       "additionalProperties": false
+      }
+     },
+     {
+      "name": "TaskOutput",
+      "description": "- Retrieves output from a running or com [...]",
+      "input_schema": {
+       "$schema": "https://json-schema.org/draft/2020-12/sc [...]",
+       "type": "object",
+       "properties": {
+        "task_id": {
+         "description": "The task ID to get output from",
+         "type": "string"
+        },
+        "block": {
+         "description": "Whether to wait for completion",
+         "default": true,
+         "type": "boolean"
+        },
+        "timeout": {
+         "description": "Max wait time in ms",
+         "default": 30000,
+         "type": "number",
+         "minimum": 0,
+         "maximum": 600000
+        }
+       },
+       "required": [
+        "task_id",
+        "block",
+        "timeout"
+       ],
+       "additionalProperties": false
+      }
+     },
+     {
+      "name": "Bash",
+      "description": "Executes a given bash command with optio [...]",
+      "input_schema": {
+       "$schema": "https://json-schema.org/draft/2020-12/sc [...]",
+       "type": "object",
+       "properties": {
+        "command": {
+         "description": "The command to execute",
+         "type": "string"
+        },
+        "timeout": {
+         "description": "Optional timeout in milliseconds (max 60 [...]",
+         "type": "number"
+        },
+        "description": {
+         "description": "Clear, concise description of what this  [...]",
+         "type": "string"
+        },
+        "run_in_background": {
+         "description": "Set to true to run this command in the b [...]",
+         "type": "boolean"
+        },
+        "dangerouslyDisableSandbox": {
+         "description": "Set this to true to dangerously override [...]",
+         "type": "boolean"
+        }
+       },
+       "required": [
+        "command"
+       ],
+       "additionalProperties": false
+      }
+     },
+     {
+      "name": "Glob",
+      "description": "- Fast file pattern matching tool that w [...]",
+      "input_schema": {
+       "$schema": "https://json-schema.org/draft/2020-12/sc [...]",
+       "type": "object",
+       "properties": {
+        "pattern": {
+         "description": "The glob pattern to match files against",
+         "type": "string"
+        },
+        "path": {
+         "description": "The directory to search in. If not speci [...]",
+         "type": "string"
+        }
+       },
+       "required": [
+        "pattern"
+       ],
+       "additionalProperties": false
+      }
+     },
+     {
+      "name": "Grep",
+      "description": "A powerful search tool built on ripgrep\n [...]",
+      "input_schema": {
+       "$schema": "https://json-schema.org/draft/2020-12/sc [...]",
+       "type": "object",
+       "properties": {
+        "pattern": {
+         "description": "The regular expression pattern to search [...]",
+         "type": "string"
+        },
+        "path": {
+         "description": "File or directory to search in (rg PATH) [...]",
+         "type": "string"
+        },
+        "glob": {
+         "description": "Glob pattern to filter files (e.g. \"*.js [...]",
+         "type": "string"
+        },
+        "output_mode": {
+         "description": "Output mode: \"content\" shows matching li [...]",
+         "type": "string",
+         "enum": [
+          "content",
+          "files_with_matches",
+          "count"
+         ]
+        },
+        "-B": {
+         "description": "Number of lines to show before each matc [...]",
+         "type": "number"
+        },
+        "-A": {
+         "description": "Number of lines to show after each match [...]",
+         "type": "number"
+        },
+        "-C": {
+         "description": "Alias for context.",
+         "type": "number"
+        },
+        "context": {
+         "description": "Number of lines to show before and after [...]",
+         "type": "number"
+        },
+        "-n": {
+         "description": "Show line numbers in output (rg -n). Req [...]",
+         "type": "boolean"
+        },
+        "-i": {
+         "description": "Case insensitive search (rg -i)",
+         "type": "boolean"
+        },
+        "type": {
+         "description": "File type to search (rg --type). Common  [...]",
+         "type": "string"
+        },
+        "head_limit": {
+         "description": "Limit output to first N lines/entries, e [...]",
+         "type": "number"
+        },
+        "offset": {
+         "description": "Skip first N lines/entries before applyi [...]",
+         "type": "number"
+        },
+        "multiline": {
+         "description": "Enable multiline mode where . matches ne [...]",
+         "type": "boolean"
+        }
+       },
+       "required": [
+        "pattern"
+       ],
+       "additionalProperties": false
+      }
+     },
+     {
+      "name": "ExitPlanMode",
+      "description": "Use this tool when you are in plan mode  [...]",
+      "input_schema": {
+       "$schema": "https://json-schema.org/draft/2020-12/sc [...]",
+       "type": "object",
+       "properties": {
+        "allowedPrompts": {
+         "description": "Prompt-based permissions needed to imple [...]",
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "tool": {
+            "description": "The tool this prompt applies to",
+            "type": "string",
+            "enum": [
+             "Bash"
+            ]
+           },
+           "prompt": {
+            "description": "Semantic description of the action, e.g. [...]",
+            "type": "string"
+           }
+          },
+          "required": [
+           "tool",
+           "prompt"
+          ],
+          "additionalProperties": false
+         }
+        },
+        "pushToRemote": {
+         "description": "Whether to push the plan to a remote Cla [...]",
+         "type": "boolean"
+        },
+        "remoteSessionId": {
+         "description": "The remote session ID if pushed to remot [...]",
+         "type": "string"
+        },
+        "remoteSessionUrl": {
+         "description": "The remote session URL if pushed to remo [...]",
+         "type": "string"
+        },
+        "remoteSessionTitle": {
+         "description": "The remote session title if pushed to re [...]",
+         "type": "string"
+        }
+       },
+       "additionalProperties": {}
+      }
+     },
+     {
+      "name": "Read",
+      "description": "Reads a file from the local filesystem.  [...]",
+      "input_schema": {
+       "$schema": "https://json-schema.org/draft/2020-12/sc [...]",
+       "type": "object",
+       "properties": {
+        "file_path": {
+         "description": "The absolute path to the file to read",
+         "type": "string"
+        },
+        "offset": {
+         "description": "The line number to start reading from. O [...]",
+         "type": "number"
+        },
+        "limit": {
+         "description": "The number of lines to read. Only provid [...]",
+         "type": "number"
+        },
+        "pages": {
+         "description": "Page range for PDF files (e.g., \"1-5\", \" [...]",
+         "type": "string"
+        }
+       },
+       "required": [
+        "file_path"
+       ],
+       "additionalProperties": false
+      }
+     },
+     {
+      "name": "Edit",
+      "description": "Performs exact string replacements in fi [...]",
+      "input_schema": {
+       "$schema": "https://json-schema.org/draft/2020-12/sc [...]",
+       "type": "object",
+       "properties": {
+        "file_path": {
+         "description": "The absolute path to the file to modify",
+         "type": "string"
+        },
+        "old_string": {
+         "description": "The text to replace",
+         "type": "string"
+        },
+        "new_string": {
+         "description": "The text to replace it with (must be dif [...]",
+         "type": "string"
+        },
+        "replace_all": {
+         "description": "Replace all occurrences of old_string (d [...]",
+         "default": false,
+         "type": "boolean"
+        }
+       },
+       "required": [
+        "file_path",
+        "old_string",
+        "new_string"
+       ],
+       "additionalProperties": false
+      }
+     },
+     {
+      "name": "Write",
+      "description": "Writes a file to the local filesystem.\n\n [...]",
+      "input_schema": {
+       "$schema": "https://json-schema.org/draft/2020-12/sc [...]",
+       "type": "object",
+       "properties": {
+        "file_path": {
+         "description": "The absolute path to the file to write ( [...]",
+         "type": "string"
+        },
+        "content": {
+         "description": "The content to write to the file",
+         "type": "string"
+        }
+       },
+       "required": [
+        "file_path",
+        "content"
+       ],
+       "additionalProperties": false
+      }
+     },
+     {
+      "name": "NotebookEdit",
+      "description": "Completely replaces the contents of a sp [...]",
+      "input_schema": {
+       "$schema": "https://json-schema.org/draft/2020-12/sc [...]",
+       "type": "object",
+       "properties": {
+        "notebook_path": {
+         "description": "The absolute path to the Jupyter noteboo [...]",
+         "type": "string"
+        },
+        "cell_id": {
+         "description": "The ID of the cell to edit. When inserti [...]",
+         "type": "string"
+        },
+        "new_source": {
+         "description": "The new source for the cell",
+         "type": "string"
+        },
+        "cell_type": {
+         "description": "The type of the cell (code or markdown). [...]",
+         "type": "string",
+         "enum": [
+          "code",
+          "markdown"
+         ]
+        },
+        "edit_mode": {
+         "description": "The type of edit to make (replace, inser [...]",
+         "type": "string",
+         "enum": [
+          "replace",
+          "insert",
+          "delete"
+         ]
+        }
+       },
+       "required": [
+        "notebook_path",
+        "new_source"
+       ],
+       "additionalProperties": false
+      }
+     },
+     {
+      "name": "WebFetch",
+      "description": "IMPORTANT: WebFetch WILL FAIL for authen [...]",
+      "input_schema": {
+       "$schema": "https://json-schema.org/draft/2020-12/sc [...]",
+       "type": "object",
+       "properties": {
+        "url": {
+         "description": "The URL to fetch content from",
+         "type": "string",
+         "format": "uri"
+        },
+        "prompt": {
+         "description": "The prompt to run on the fetched content",
+         "type": "string"
+        }
+       },
+       "required": [
+        "url",
+        "prompt"
+       ],
+       "additionalProperties": false
+      }
+     },
+     {
+      "name": "TodoWrite",
+      "description": "Use this tool to create and manage a str [...]",
+      "input_schema": {
+       "$schema": "https://json-schema.org/draft/2020-12/sc [...]",
+       "type": "object",
+       "properties": {
+        "todos": {
+         "description": "The updated todo list",
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "content": {
+            "type": "string",
+            "minLength": 1
+           },
+           "status": {
+            "type": "string",
+            "enum": [
+             "pending",
+             "in_progress",
+             "completed"
+            ]
+           },
+           "activeForm": {
+            "type": "string",
+            "minLength": 1
+           }
+          },
+          "required": [
+           "content",
+           "status",
+           "activeForm"
+          ],
+          "additionalProperties": false
+         }
+        }
+       },
+       "required": [
+        "todos"
+       ],
+       "additionalProperties": false
+      }
+     },
+     {
+      "name": "WebSearch",
+      "description": "\n- Allows Claude to search the web and u [...]",
+      "input_schema": {
+       "$schema": "https://json-schema.org/draft/2020-12/sc [...]",
+       "type": "object",
+       "properties": {
+        "query": {
+         "description": "The search query to use",
+         "type": "string",
+         "minLength": 2
+        },
+        "allowed_domains": {
+         "description": "Only include search results from these d [...]",
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "blocked_domains": {
+         "description": "Never include search results from these  [...]",
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        }
+       },
+       "required": [
+        "query"
+       ],
+       "additionalProperties": false
+      }
+     },
+     {
+      "name": "TaskStop",
+      "description": "\n- Stops a running background task by it [...]",
+      "input_schema": {
+       "$schema": "https://json-schema.org/draft/2020-12/sc [...]",
+       "type": "object",
+       "properties": {
+        "task_id": {
+         "description": "The ID of the background task to stop",
+         "type": "string"
+        },
+        "shell_id": {
+         "description": "Deprecated: use task_id instead",
+         "type": "string"
+        }
+       },
+       "additionalProperties": false
+      }
+     },
+     {
+      "name": "AskUserQuestion",
+      "description": "Use this tool when you need to ask the u [...]",
+      "input_schema": {
+       "$schema": "https://json-schema.org/draft/2020-12/sc [...]",
+       "type": "object",
+       "properties": {
+        "questions": {
+         "description": "Questions to ask the user (1-4 questions [...]",
+         "minItems": 1,
+         "maxItems": 4,
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "question": {
+            "description": "The complete question to ask the user. S [...]",
+            "type": "string"
+           },
+           "header": {
+            "description": "Very short label displayed as a chip/tag [...]",
+            "type": "string"
+           },
+           "options": {
+            "description": "The available choices for this question. [...]",
+            "minItems": 2,
+            "maxItems": 4,
+            "type": "array",
+            "items": {
+             "type": "object",
+             "properties": {
+              "label": {
+               "description": "The display text for this option that th [...]",
+               "type": "string"
+              },
+              "description": {
+               "description": "Explanation of what this option means or [...]",
+               "type": "string"
+              }
+             },
+             "required": [
+              "label",
+              "description"
+             ],
+             "additionalProperties": false
+            }
+           },
+           "multiSelect": {
+            "description": "Set to true to allow the user to select  [...]",
+            "default": false,
+            "type": "boolean"
+           }
+          },
+          "required": [
+           "question",
+           "header",
+           "options",
+           "multiSelect"
+          ],
+          "additionalProperties": false
+         }
+        },
+        "answers": {
+         "description": "User answers collected by the permission [...]",
+         "type": "object",
+         "propertyNames": {
+          "type": "string"
+         },
+         "additionalProperties": {
+          "type": "string"
+         }
+        },
+        "metadata": {
+         "description": "Optional metadata for tracking and analy [...]",
+         "type": "object",
+         "properties": {
+          "source": {
+           "description": "Optional identifier for the source of th [...]",
+           "type": "string"
+          }
+         },
+         "additionalProperties": false
+        }
+       },
+       "required": [
+        "questions"
+       ],
+       "additionalProperties": false
+      }
+     },
+     {
+      "name": "Skill",
+      "description": "Execute a skill within the main conversa [...]",
+      "input_schema": {
+       "$schema": "https://json-schema.org/draft/2020-12/sc [...]",
+       "type": "object",
+       "properties": {
+        "skill": {
+         "description": "The skill name. E.g., \"commit\", \"review- [...]",
+         "type": "string"
+        },
+        "args": {
+         "description": "Optional arguments for the skill",
+         "type": "string"
+        }
+       },
+       "required": [
+        "skill"
+       ],
+       "additionalProperties": false
+      }
+     },
+     {
+      "name": "EnterPlanMode",
+      "description": "Use this tool proactively when you're ab [...]",
+      "input_schema": {
+       "$schema": "https://json-schema.org/draft/2020-12/sc [...]",
+       "type": "object",
+       "properties": {},
+       "additionalProperties": false
+      }
+     }
+    ],
+    "max_tokens": 32000,
+    "temperature": 1,
+    "stream": true,
+    "metadata": {
+     "user_id": "user_<id>_account__session_<id>"
+    }
+   },
+   "answered": {
+    "status": 400,
+    "message": "Unexpected value(s) `prompt-caching-scope-2026-01-05` for the `anthropic-beta` header: the beta is not available through this gateway, which forwards only the betas whose cost it can bill."
+   }
+  }
+ ],
+ "exit_status": 1
+}

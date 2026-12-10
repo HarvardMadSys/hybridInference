@@ -282,6 +282,10 @@ class PostgresLogStore(LogStore):
             store_full_content if store_full_content is not None else self.store_full_prompts
         )
         sanitized_error = strip_null_bytes(error)
+        # The model a client named is its text too, kept even on a request
+        # refused for naming no model the gateway serves.
+        model_id = strip_null_bytes(model_id)
+        served_model_id = strip_null_bytes(served_model_id)
         # Keep only the response identity even when full-content logging is
         # disabled. This joins a native agent message to its measured request;
         # a caller-supplied metadata value must never impersonate that identity.

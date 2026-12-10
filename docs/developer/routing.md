@@ -110,6 +110,13 @@ serving layer can attribute the request. Streams carry it in a synthetic chunk
 (`routing_chunk()` in `apps/backend/routing/telemetry.py`) that the
 completions router strips. Clients see neither.
 
+The request log keeps `failed_attempts` for operators, each attempt's `error`
+as operators are shown it (`attempt_error()` in the same module: at most 500
+characters, without URLs or secrets). A user's own request history,
+`GET /user/recent-requests`, shows of a RouteWise decision only the kind of
+provider it chose and whether a hedge's backup won: an endpoint id says where
+the endpoint is, and an attempt's error can quote an internal address.
+
 ## Endpoint health and circuit breaking
 
 Every endpoint has a circuit breaker and a running average of its success
@@ -724,14 +731,44 @@ writes anything, and the audit log records each check as
 A check sends the provider's stored API keys to the route's base URL. Verify
 sends them only where they already go: the scheme, host and port of the
 provider's own base URL or of one its routes uses, so plain `http` or another
-port on the provider's host is somewhere else. A save that would send them
-anywhere else answers `403` with `error_code` `ADMIN_CONFIRMATION_REQUIRED`
-until the body carries the signed-in administrator's `password`, or `""` when
-the account confirms with an authenticator code or a fresh single sign-on
-instead; the console asks for it. `ADMIN_TOKEN` cannot confirm, so it cannot
-point a route there. A refused confirmation (the admin token, a wrong password,
-too many attempts) is audited as a failed `routing.provider_routes.verify`,
-without the password; the `403` that only asks is not.
+port on the provider's host is somewhere else. A custom provider's own base URL
+counts only for the keys added to it in Admin: a key from the environment or the
+model catalog counts only where one of its live routes already sends it. A save
+that would send them anywhere else answers `403` with `error_code`
+`ADMIN_CONFIRMATION_REQUIRED` until the body carries the signed-in
+administrator's `password`, or `""` when the account confirms with an
+authenticator code or a fresh single sign-on instead; the console asks for it.
+`ADMIN_TOKEN` cannot confirm, so it cannot point a route there. A refused
+confirmation (the admin token, a wrong password, too many attempts) is audited
+as a failed `routing.provider_routes.verify`, without the password; the `403`
+that only asks is not.
+
+Two other writes need the same confirmation. Creating a model with a
+`required_role` other than `admin` opens it to accounts other than
+administrators, as changing who may use a model does, and so does creating one,
+whatever its role, under an id that `API_KEY_AUTHORIZATION_RESERVED_MODELS`
+reserves for an application, whose every user reaches it (the audit row's
+`reserved_for` names the applications); when its route would also send the keys
+somewhere new, one confirmation covers both. Deleting a catalog model's last
+route, with
+`POST .../provider-route-removals/{model_id}/{route_id}` or
+`DELETE .../provider-route-candidates/{model_id}/{route_id}`, takes the model
+out of `MODEL_CATALOG` with its overrides, its required role among them; the
+optional body carries the `password`. A refused confirmation is audited as a
+failed `routing.provider_routes.model.create` or
+`routing.provider_routes.model.delete`. The last route of a model created in
+Admin is deleted without one.
+
+A created model is open to exactly its `required_role`, and to the users of an
+application that has its id reserved. A visibility override
+(`PATCH /admin/models/{model_id}/visibility`) is kept by the model's id, and
+one that an earlier model of the id left is dropped when the model is created;
+the audit row's `discarded_override_required_role` names it. While
+`MODEL_CATALOG` lists the id, or cannot be read, such an override may be a
+catalog model's, so the create answers `409` instead, before anything is
+confirmed. A catalog model that leaves `MODEL_CATALOG` loses an override that
+let more accounts use it than its catalog entry did, when each process stops
+serving it.
 
 See
 [Runtime configuration from the admin console](configuration.md#runtime-configuration-from-the-admin-console)

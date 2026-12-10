@@ -6,6 +6,7 @@ from decimal import Decimal
 from typing import Annotated, Any, ClassVar, Literal
 
 from pydantic import (
+    AfterValidator,
     BaseModel,
     EmailStr,
     Field,
@@ -22,7 +23,97 @@ from serving.schemas_organization import OrganizationRef
 from serving.utils.password import validate_password_strength
 from serving.utils.phone_auth import normalize_phone
 
-UserName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=50)]
+#: Shortest and longest display name (``users.user_name``), counted after the
+#: ends are trimmed.
+DISPLAY_NAME_MIN_LENGTH = 2
+DISPLAY_NAME_MAX_LENGTH = 50
+
+# What no display name may hold: the control characters (category Cc: tab, line
+# feed, carriage return, NUL, ESC, DEL and the C1 controls), the line and
+# paragraph separators, and the bidirectional embedding, override and isolate
+# controls, which reorder the text shown around them. A name is copied into
+# line-based reports, plain-text mail and admin pages, where any of these can
+# forge a line or hide text. Not ``str.isprintable``: that would also refuse
+# the full-width and no-break spaces and the zero-width non-joiner and joiner
+# (U+200C, U+200D) that real names and emoji sequences hold.
+_DISPLAY_NAME_REFUSED = r"\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069"
+_REFUSED_CHARACTER = re.compile(f"[{_DISPLAY_NAME_REFUSED}]")
+#: Lone surrogates (U+D800-U+DFFF): what a JSON ``\ud800`` escape decodes to,
+#: half of a UTF-16 pair. No UTF-8 text holds one, so PostgreSQL cannot store a
+#: name with one. A name a person sends never gets that far: the gateway
+#: refuses the request body first (a 400 from ``RequestBodyUnicodeMiddleware``),
+#: and pydantic, checking the name's length, refuses it too (``string_unicode``).
+_LONE_SURROGATES = r"\ud800-\udfff"
+#: A run of refused characters, lone surrogates and spaces (U+0020), matched
+#: whole, so a search never starts inside one and takes time linear in the
+#: name's length. Not `` *[...]+ *``: a search for that restarts at each space
+#: of a long run that no refused character follows and rescans the rest of the
+#: run, in time quadratic in its length.
+_REFUSED_OR_SPACE_RUN = re.compile(f"[ {_DISPLAY_NAME_REFUSED}{_LONE_SURROGATES}]+")
+#: How many characters of a provider's name are read. A display name keeps
+#: ``DISPLAY_NAME_MAX_LENGTH``, far fewer; reading no further bounds the time
+#: a name of any length takes to clean.
+_PROVIDER_NAME_READ_LENGTH = 1_000
+
+
+def check_display_name(value: str) -> str:
+    """Return *value*, a display name, if it holds no character a name may not.
+
+    Raises:
+        ValueError: It holds a control character, a line or paragraph
+            separator, or a bidirectional embedding, override or isolate
+            control.
+    """
+    if _REFUSED_CHARACTER.search(value):
+        raise ValueError(
+            "Name must not contain control characters, line breaks or text-direction controls"
+        )
+    return value
+
+
+#: A display name a person chooses: trimmed, 2-50 characters, and refused
+#: (422) when it holds a character :func:`check_display_name` refuses.
+UserName = Annotated[
+    str,
+    StringConstraints(
+        strip_whitespace=True,
+        min_length=DISPLAY_NAME_MIN_LENGTH,
+        max_length=DISPLAY_NAME_MAX_LENGTH,
+    ),
+    AfterValidator(check_display_name),
+]
+
+
+def _clean_run(run: re.Match[str]) -> str:
+    # Spaces alone are the name's own. A run with a refused character or a
+    # lone surrogate in it becomes one space when it holds whitespace, so the
+    # words it separated stay apart, and nothing otherwise.
+    text = run.group()
+    if not text.strip(" "):
+        return text
+    return " " if any(char.isspace() for char in text) else ""
+
+
+def display_name_from_provider(value: str | None) -> str | None:
+    """Return *value*, a name an identity provider sent, made fit to be a display name.
+
+    Cleaned, never refused, so a sign-in does not fail over the provider's
+    data. Only the first ``_PROVIDER_NAME_READ_LENGTH`` characters are read:
+    this runs on the event loop of a sign-in, in time linear in what it reads.
+    A run of the characters :func:`check_display_name` refuses and of lone
+    surrogates (U+D800-U+DFFF, which no database can store), together with
+    the spaces around it, becomes one space when it holds whitespace (a space,
+    a tab, a line break or another separator) and is dropped otherwise; runs
+    with only spaces between them count as one. The result is trimmed and cut
+    to ``DISPLAY_NAME_MAX_LENGTH`` characters; None when fewer than
+    ``DISPLAY_NAME_MIN_LENGTH`` remain.
+    """
+    if not value:
+        return None
+    name = _REFUSED_OR_SPACE_RUN.sub(_clean_run, value[:_PROVIDER_NAME_READ_LENGTH])
+    name = name.strip()[:DISPLAY_NAME_MAX_LENGTH].rstrip()
+    return name if len(name) >= DISPLAY_NAME_MIN_LENGTH else None
+
 
 # The sign-in name of an account created without an email address (the
 # first-run setup administrator). Stored lowercased; it can never contain
@@ -140,6 +231,34 @@ class BindEmailResponse(BaseModel):
     email_verified: bool
 
 
+class ConfirmEmailBindRequest(BaseModel):
+    """Add the address of a link ``POST /auth/email/bind`` sent to the account that asked.
+
+    ``token`` is the link's; the account that asked confirms, signed in.
+    """
+
+    token: str = Field(..., min_length=1, max_length=256)
+
+
+class EmailBindAccount(BaseModel):
+    """The account that asked for an address, named by what it signs in with.
+
+    ``kind`` says which: its ``email``, else its ``login_name``, else its
+    verified ``phone``, of which ``value`` holds only the last four digits. The
+    bind mail names it the same way.
+    """
+
+    kind: Literal["email", "login_name", "phone"]
+    value: str
+
+
+class EmailBindLink(BaseModel):
+    """What a link ``POST /auth/email/bind`` sent asks: the address, and for which account."""
+
+    email: str
+    account: EmailBindAccount | None = None
+
+
 # Authentication request/response schemas
 class SignupRequest(BaseModel):
     """User signup request.
@@ -212,11 +331,30 @@ class LogoutResponse(BaseModel):
     message: str
 
 
+class VerifyEmailRequest(BaseModel):
+    """A verification link's token, sent in the body rather than the address."""
+
+    token: str = Field(..., min_length=1, max_length=256)
+
+
 class VerifyEmailResponse(BaseModel):
-    """Email verification response."""
+    """Email verification response.
+
+    ``bind`` is set for a link that adds an address to an existing account
+    (``POST /auth/email/bind``): opening it changes nothing, ``email_verified``
+    is false, and the account that asked adds the address signed in, with
+    ``POST /auth/email/bind/confirm``.
+
+    ``email`` is set, with ``email_verified`` false, when
+    ``POST /auth/verify-email/preview`` describes a sign-up link not yet
+    followed: the address it verifies once its owner asks, with
+    ``POST /auth/verify-email``.
+    """
 
     message: str
     email_verified: bool
+    bind: EmailBindLink | None = None
+    email: str | None = None
 
 
 # User info schemas
@@ -390,9 +528,9 @@ class SetupAdminRequest(BaseModel):
         if value is None or not value.strip():
             return None
         value = value.strip()
-        if not 2 <= len(value) <= 50:
+        if not DISPLAY_NAME_MIN_LENGTH <= len(value) <= DISPLAY_NAME_MAX_LENGTH:
             raise ValueError("Display name must be 2-50 characters")
-        return value
+        return check_display_name(value)
 
 
 AVATAR_URL_PATTERN = re.compile(r"^data:image/(?:webp|png|jpeg);base64,[A-Za-z0-9+/=]+$")
@@ -880,6 +1018,26 @@ class DeleteAccountResponse(BaseModel):
 
 
 # Recent requests schemas
+#: The kinds of provider RouteWise chooses among (``routing.routewise.candidates.ProviderType``).
+RouteWiseProviderType = Literal["on_demand", "quota", "concurrency"]
+
+
+class RecentRequestRouteWise(BaseModel):
+    """What a user's request log shows of the RouteWise decision that served a request.
+
+    RouteWise stores its whole decision with the request: each candidate
+    endpoint with its cost and expected latency, the provider accounts' quota
+    and concurrency state, and each failed attempt with its error. An endpoint
+    id names where the endpoint is (``local-12003``, ``12-api``), and an error
+    can quote an internal address. The console shows the kind of provider that
+    served the request and whether a hedge's backup won; the provider is the
+    row's own.
+    """
+
+    selected_provider_type: RouteWiseProviderType | None = None
+    backup_won: bool | None = None
+
+
 class RecentRequestItem(MoneyResponse):
     """A single API request log entry (user-facing)."""
 
@@ -903,7 +1061,7 @@ class RecentRequestItem(MoneyResponse):
     # capacity and nothing ran. ``error`` is the scrubbed text, which does not
     # say so; the dashboard shows the row as a wait, not as a failed request.
     model_queued: bool = False
-    routewise: dict[str, Any] | None = None
+    routewise: RecentRequestRouteWise | None = None
     # "embedding" for /v1/embeddings traffic; None (legacy) implies a
     # chat/completion request.
     request_type: str | None = None

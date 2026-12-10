@@ -23,7 +23,7 @@ from serving.model_access import ModelAccessDenial, model_access_denial
 from serving.pricing import effective_pricing, require_embedding_pricing
 from serving.schemas import EmbeddingRequest, EmbeddingResponse, ErrorResponse
 from serving.servers.auth import verify_api_key
-from serving.servers.concurrency import enforce_user_concurrency
+from serving.servers.concurrency import enforce_user_concurrency, estimated_as
 from serving.servers.deps import (
     get_completions_logger,
     get_embedding_adapters,
@@ -33,7 +33,7 @@ from serving.servers.deps import (
     get_router,
 )
 from serving.servers.model_availability import model_not_found_detail
-from serving.servers.request_body import json_body_after, json_body_schema
+from serving.servers.request_body import json_body_after, json_body_schema, take_json_body
 from serving.servers.surface_http import client_origin, timeout_probe
 from serving.servers.usage_billing import spent_now, with_billing, without_billing
 from serving.spend_ledger import ledger_for, spend_check_of
@@ -168,6 +168,7 @@ _embeddings_body = json_body_after(verify_api_key, EmbeddingRequest)
     # the ``request`` parameter); described here so the API schema shows it.
     openapi_extra=json_body_schema(EmbeddingRequest),
 )
+@estimated_as("embeddings")
 async def create_embeddings(
     http_request: Request,
     authorization: str | None = Header(None),
@@ -197,9 +198,9 @@ async def create_embeddings(
     # The validated model drops anything the embeddings schema does not
     # declare, so the body is read back raw for the session declaration --
     # validating it decoded and cached it, so this costs nothing and cannot
-    # fail on a request that got this far.
+    # fail on a request that got this far. Taken, so the request keeps no copy.
     try:
-        raw_body: Any = await http_request.json()
+        raw_body: Any = await take_json_body(http_request)
     except Exception:  # pragma: no cover - validation would have rejected it
         raw_body = None
     return await execute_embeddings(

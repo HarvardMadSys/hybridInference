@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 
 from serving.config.settings import get_settings
 from serving.exceptions import (
+    AccountKeysExpiredError,
     APIKeyLimitReachedError,
     ApplicationAccountLimitReachedError,
     KeyOwnerSuspendedError,
@@ -486,6 +487,22 @@ def test_an_account_suspended_while_its_key_waits_for_the_lock_gets_none(client,
     response = _ask(client)
     assert response.status_code == 403
     assert response.json()["error"] == "access_denied"
+
+
+def test_an_account_whose_keys_have_expired_gets_none_and_keeps_its_key(client, store) -> None:
+    """The new key would be expired from the start; the one it would replace stays as it is."""
+    assert _ask(client).status_code == 200
+    before = [dict(key) for key in store.keys]
+
+    async def create_key(**kwargs: Any) -> dict[str, Any]:
+        raise AccountKeysExpiredError
+
+    store.create_key = create_key
+    response = _ask(client)
+
+    assert response.status_code == 403
+    assert response.json()["error"] == "access_denied"
+    assert store.keys == before
 
 
 def test_the_key_ceiling_applies(client, store, monkeypatch) -> None:

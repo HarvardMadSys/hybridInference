@@ -111,3 +111,30 @@ def test_migration_file_stays_within_alembic_version_limit():
     assert Path(MIGRATIONS_DIR / "versions" / "0040_explicit_deployment_type.py").exists()
     assert len(rev.revision) <= 32
     assert rev.compatibility == "expand"
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "http://[fec0::5]:8000/v1",  # site-local, which ipaddress counts as global
+        "http://[64:ff9b::a00:5]:8000/v1",  # NAT64 to 10.0.0.5
+        "http://[5f00::5]:8000/v1",
+    ],
+)
+def test_a_legacy_auto_route_to_a_non_public_ipv6_host_is_left_to_inference(base_url):
+    """Such a host is not public, so the route is not pinned to provider_api."""
+    raw = json.dumps(
+        {
+            "models": [
+                {
+                    "id": "m",
+                    "route": [
+                        {"kind": "openai_compat", "base_url": base_url, "deployment_type": "auto"}
+                    ],
+                }
+            ]
+        }
+    )
+    rewritten = normalize_legacy_catalog_deployment_types(raw)
+    assert rewritten is not None
+    assert "deployment_type" not in json.loads(rewritten)["models"][0]["route"][0]

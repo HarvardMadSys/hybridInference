@@ -80,6 +80,29 @@ def _parse_networks(
     return tuple(networks)
 
 
+def cors_origin_problem(origin: str) -> str | None:
+    """Return why *origin* may not be a ``CORS_ALLOWED_ORIGINS`` entry, or ``None``.
+
+    The API allows credentials (``serving.servers.app.CORS_OPTIONS``), so each
+    entry must name one origin. ``*`` admits every site: Starlette then echoes
+    whatever ``Origin`` a request carries, with
+    ``Access-Control-Allow-Credentials: true``. ``null`` does too: any page can
+    send that origin, from a sandboxed frame or a ``data:`` URL. Either would
+    let another site read what a signed-in browser is sent.
+    """
+    entry = origin.strip()
+    if entry == "*":
+        admits = "'*' admits every site"
+    elif entry.lower() == "null":
+        admits = "'null' admits every site, as any page can send that origin"
+    else:
+        return None
+    return (
+        f"{admits}, and the API allows credentials, so any site could read what a "
+        "signed-in browser is sent; list each origin instead"
+    )
+
+
 class Settings(BaseSettings):
     """Application settings with validation and type safety."""
 
@@ -149,9 +172,12 @@ class Settings(BaseSettings):
     cookie_secure: bool = True
     cookie_domain: str | None = None
     cookie_samesite: str = "lax"
-    # Host-only cookies are still shared by every port on the same hostname.
-    # A second local deployment can choose a distinct name without changing
-    # the production-compatible default.
+    # The session cookie's stem. The gateway adds the strongest prefix the
+    # deployment allows (serving.auth.cookies.session_cookie_name): __Host-
+    # behind HTTPS without COOKIE_DOMAIN, which no other host of the site can
+    # set, __Secure- with COOKIE_DOMAIN, none over plain http. Host-only
+    # cookies are still shared by every port on the same hostname, so a second
+    # local deployment chooses a stem of its own (docs/developer/deployment.md).
     refresh_token_cookie_name: str = "refresh_token"
 
     # Signup
@@ -275,7 +301,9 @@ class Settings(BaseSettings):
     qdrant_base_url: str = "http://localhost:6333"
     qdrant_api_key: str = ""
 
-    # CORS
+    # CORS: the browser origins that may call the API with credentials, each
+    # one origin; an entry that admits every site is refused
+    # (cors_origin_problem).
     cors_allowed_origins: Annotated[list[str], NoDecode] = [
         "http://localhost:3000",
         "http://localhost:3001",
@@ -519,6 +547,23 @@ class Settings(BaseSettings):
                 "trust_x_real_ip",
                 "trust_proxy_headers",
             )
+        # The gateway gives the session cookie its prefix itself
+        # (serving.auth.cookies.session_cookie_name). One written here asks
+        # for at least its protection, so one the deployment cannot give is
+        # refused rather than dropped: a browser keeps a cookie named with
+        # either prefix only when it is Secure, and a __Host- one only without
+        # a Domain. Browsers match the prefixes without regard to case.
+        session_cookie = self.refresh_token_cookie_name.lower()
+        if session_cookie.startswith(("__host-", "__secure-")) and not self.cookie_secure:
+            broken["A __Host- or __Secure- REFRESH_TOKEN_COOKIE_NAME requires COOKIE_SECURE"] = (
+                "refresh_token_cookie_name",
+                "cookie_secure",
+            )
+        if session_cookie.startswith("__host-") and self.cookie_domain:
+            broken["A __Host- REFRESH_TOKEN_COOKIE_NAME requires an empty COOKIE_DOMAIN"] = (
+                "refresh_token_cookie_name",
+                "cookie_domain",
+            )
         # One deployment alerts through one channel. The legacy Slack name is
         # part of the same channel, so either Slack spelling conflicts with
         # WeCom; the fallback validator copies it into the canonical field.
@@ -564,6 +609,21 @@ class Settings(BaseSettings):
         """Accept either a list or a comma-separated env var for CORS origins."""
         if isinstance(value, str):
             return [origin.strip() for origin in value.split(",") if origin.strip()]
+        return value
+
+    @field_validator("cors_allowed_origins")
+    @classmethod
+    def _refuse_every_origin(cls, value: list[str]) -> list[str]:
+        """Refuse an entry that admits every site (:func:`cors_origin_problem`).
+
+        As an error of this field, so a value from the environment is set aside
+        and a stored one refused like any other invalid setting
+        (:func:`get_settings`).
+        """
+        for origin in value:
+            problem = cors_origin_problem(origin)
+            if problem is not None:
+                raise ValueError(problem)
         return value
 
     @field_validator("provider_route_types")
@@ -847,6 +907,11 @@ def _parse_admin_emails(raw: str) -> list[str]:
     return [e.lower() for e in _split_email_list(raw)]
 
 
+def admin_email_addresses() -> list[str]:
+    """The addresses in ``ADMIN_EMAILS``, trimmed and lowercased, as :func:`is_admin_email` reads them."""
+    return _parse_admin_emails(_shared_settings().admin_emails)
+
+
 def is_admin_email(email: str | None) -> bool:
     """Check if the given email is in the admin list.
 
@@ -855,7 +920,7 @@ def is_admin_email(email: str | None) -> bool:
     """
     if not email or not email.strip():
         return False
-    return email.strip().lower() in _parse_admin_emails(_shared_settings().admin_emails)
+    return email.strip().lower() in admin_email_addresses()
 
 
 def get_signup_notify_emails() -> list[str]:

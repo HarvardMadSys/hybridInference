@@ -66,7 +66,7 @@ def op_store() -> MagicMock:
     store.update_user_fields = AsyncMock()
     store.set_user_password = AsyncMock(return_value=True)
     store.delete_user_reset_tokens = AsyncMock()
-    store.create_session = AsyncMock()
+    store.create_session = AsyncMock(return_value=True)
     fake = browser_sessions.install(store)
 
     def sessions_of(user_id: str) -> list[dict[str, Any]]:
@@ -88,7 +88,7 @@ def op_store() -> MagicMock:
         for row in sessions_of(user_id):
             row["revoked"] = True
 
-    async def redeem_reset_token(token: str, *, password_hash: str) -> ResetRedemption:
+    async def redeem_reset_token(token_hash: str, *, password_hash: str) -> ResetRedemption:
         # The emailed link is live; spending it ends the account's sessions.
         await delete_user_sessions(USER_ID)
         return ResetRedemption("reset", USER_ID)

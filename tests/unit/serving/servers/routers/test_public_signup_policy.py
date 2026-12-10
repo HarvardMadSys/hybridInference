@@ -132,6 +132,21 @@ async def test_signup_policy_without_runtime_settings(signup_client, monkeypatch
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "email",
+    ["someone@mailinator.com", "someone@sub.mailinator.com", "someone@inbox.yopmail.com"],
+)
+async def test_signup_refuses_a_disposable_domain_and_its_subdomains(signup_client, email):
+    client, store = signup_client
+
+    response = await client.post("/auth/signup", json=create_signup_request(email=email))
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == "This email domain is not allowed"
+    store.create_user.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_signup_turnstile_omits_unresolved_remote_ip(monkeypatch):
     """Unresolved provenance must not be sent as Turnstile's ``remoteip``."""
     monkeypatch.setattr(auth_routes, "refresh_setup_state", AsyncMock(return_value=False))

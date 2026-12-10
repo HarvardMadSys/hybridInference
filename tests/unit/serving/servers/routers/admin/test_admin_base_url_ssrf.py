@@ -228,6 +228,8 @@ class TestPrivateUpstreamsSwitchedOff:
             "http://[64:ff9b::10.0.0.5]/v1",  # NAT64 to a private IPv4
             "http://[2002:a00:5::1]/v1",  # 6to4 of 10.0.0.5
             "http://[2001:0:4136:e378:8000:63bf:3fff:fdd2]/v1",  # Teredo
+            "http://[fec0::5]/v1",  # site-local, which ipaddress counts as global
+            "http://[fec0::10.0.0.5]/v1",  # the same, its last 32 bits written as IPv4
         ],
     )
     async def test_a_private_or_loopback_address_is_refused(self, url):

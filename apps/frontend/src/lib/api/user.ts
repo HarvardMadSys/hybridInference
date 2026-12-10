@@ -516,15 +516,16 @@ export interface RecentRequestItem {
   key_prefix?: string | null;
 }
 
+/**
+ * What a user's request log shows of the RouteWise decision that served a
+ * request: the kind of provider it chose and whether a hedge's backup won. The
+ * rest of the decision (endpoint ids, candidates, failed attempts, the provider
+ * accounts' state) says how the deployment is built, and only operators see it
+ * (`AdminRouteWiseDecision`).
+ */
 export interface RouteWiseDecision {
-  selected_provider_type?: string | null;
-  selected_provider?: string | null;
-  selected_endpoint_id?: string | null;
-  hedging_triggered?: boolean | null;
-  hedge_backup_provider?: string | null;
-  hedge_backup_endpoint_id?: string | null;
+  selected_provider_type?: 'on_demand' | 'quota' | 'concurrency' | null;
   backup_won?: boolean | null;
-  lp_status?: string | null;
 }
 
 interface RecentRequestsResponse {

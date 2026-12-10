@@ -16,6 +16,7 @@ from unittest.mock import MagicMock
 
 from serving.audit import AuditActor
 from serving.storage.audit_schema import ATTRIBUTION_COLUMNS, INSERT_COLUMNS, INSERT_SQL
+from serving.storage.base import ADMIN_EMAILS_PROMOTION
 from serving.storage.postgres_operational import PostgresOperationalStore
 
 _COLUMNS = INSERT_COLUMNS
@@ -24,9 +25,10 @@ _COLUMNS = INSERT_COLUMNS
 class _Conn:
     """Records each statement, and whether it ran inside the transaction."""
 
-    def __init__(self, fetchrow: dict[str, Any] | None = None) -> None:
+    def __init__(self, fetchrow: dict[str, Any] | None = None, role: str | None = None) -> None:
         self.statements: list[tuple[str, tuple[Any, ...], bool]] = []
         self._fetchrow = fetchrow
+        self._role = role
         self._depth = 0
 
     @asynccontextmanager
@@ -45,7 +47,8 @@ class _Conn:
         return self._fetchrow
 
     async def fetchval(self, sql: str, *args: Any):
-        return None
+        # The role a soft delete reads back from the account it marks deleted.
+        return self._role if "RETURNING role" in sql else None
 
     async def fetch(self, sql: str, *args: Any):
         # The catalog read for users' columns: no phone column, so the phone
@@ -105,6 +108,18 @@ async def test_admin_soft_delete_audits_the_actor_in_its_transaction():
     }
 
 
+async def test_a_soft_delete_records_the_role_the_account_had():
+    """So the administrator-activity alerts can tell an administrator's deletion apart."""
+    conn = _Conn(role="admin")
+
+    await _store(conn).delete_user(
+        "u-target", admin_id="ops@example.test", reason="spam", email="t@example.test", actor=ADMIN
+    )
+
+    [(row, _in_tx)] = conn.audit_rows()
+    assert row["details"]["role"] == "admin"
+
+
 async def test_self_service_delete_is_the_account_acting_on_itself():
     conn = _Conn(fetchrow={"status": "active", "role": "free"})
 
@@ -148,22 +163,75 @@ async def test_resume_audits_the_actor_in_its_transaction():
     assert row["target_user_id"] == "u-target"
 
 
-async def test_hard_delete_erases_rows_about_the_user_but_not_rows_by_actors():
-    """Erasure reaches the user's own rows (``target_user_id``) and no actor column."""
-    conn = _Conn(
+async def test_resume_records_the_role_the_account_comes_back_with():
+    conn = _Conn(fetchrow={"status": "deleted", "hard_delete_pending": False, "role": "admin"})
+
+    await _store(conn).resume_user("u-target", admin_id="ops", reason="appeal", actor=ADMIN)
+
+    [(row, _in_tx)] = conn.audit_rows()
+    assert row["details"] == {"admin_id": "ops", "email": None, "reason": "appeal", "role": "admin"}
+
+
+def _hard_delete_conn() -> _Conn:
+    return _Conn(
         fetchrow={"status": "deleted", "hard_delete_pending": True, "hard_delete_claim_token": "c"}
     )
+
+
+async def test_hard_delete_erases_rows_about_the_user_but_not_rows_by_actors():
+    """Erasure reaches the user's own rows (``target_user_id``) and no actor column."""
+    conn = _hard_delete_conn()
 
     await _store(conn).hard_delete_user("u-target", claim_token="c", admin_id="ops", actor=ADMIN)
 
     audit_deletes = [sql for sql, _args, _tx in conn.statements if "admin_audit_log" in sql]
-    erasures = [sql for sql in audit_deletes if sql.startswith("DELETE")]
-    assert erasures == ["DELETE FROM admin_audit_log WHERE target_user_id = $1"]
+    [erasure] = [sql for sql in audit_deletes if sql.startswith("DELETE")]
+    # Every row whose target is the account, but for who made it an
+    # administrator or took that away (the next test).
+    assert erasure.startswith("DELETE FROM admin_audit_log WHERE target_user_id = $1 AND NOT ")
+    assert "actor" not in erasure
     [(row, in_tx)] = conn.audit_rows()
     assert in_tx
     assert row["action"] == "hard_delete_user"
     assert (row["actor_type"], row["actor_id"]) == ("admin", "u-admin")
     assert row["target_user_id"] == "u-target"
+
+
+async def test_hard_delete_keeps_admin_role_changes_reduced_to_the_change_in_its_transaction():
+    """Erasing an account does not erase who made it an administrator.
+
+    Neither an administrator's grant, or its removal, nor ``ADMIN_EMAILS``'s:
+    the tests ``test_erasing_an_account_keeps_*`` in
+    ``tests/integration/serving/servers/routers/admin/test_admin_actions_against_administrators_postgres.py``
+    run the statements against PostgreSQL.
+    """
+    conn = _hard_delete_conn()
+
+    await _store(conn).hard_delete_user("u-target", claim_token="c", admin_id="ops", actor=ADMIN)
+
+    audit_writes = [
+        (sql, args, in_tx)
+        for sql, args, in_tx in conn.statements
+        if "admin_audit_log" in sql and sql != INSERT_SQL
+    ]
+    [roles, promotions, erase] = [sql for sql, _args, _in_tx in audit_writes]
+    # The rows kept are cut down before the rest go: an administrator's to the
+    # role it set and the one before, ADMIN_EMAILS's to what raised the
+    # account, without its address.
+    assert roles.startswith(
+        "UPDATE admin_audit_log SET details = jsonb_build_object('updated_fields', "
+    )
+    assert promotions == (
+        "UPDATE admin_audit_log "
+        "SET details = jsonb_build_object('trigger', details -> 'trigger') "
+        f"WHERE target_user_id = $1 AND action = '{ADMIN_EMAILS_PROMOTION}'"
+    )
+    # The conditions that keep a row are the ones that reduced it, and only those.
+    kept = [sql.split("WHERE target_user_id = $1 AND ")[1] for sql in (roles, promotions)]
+    assert erase == "DELETE FROM admin_audit_log WHERE target_user_id = $1 " + " ".join(
+        f"AND NOT {condition}" for condition in kept
+    )
+    assert all(args == ("u-target",) and in_tx for _sql, args, in_tx in audit_writes)
 
 
 async def test_first_run_setup_is_attributed_to_bootstrap_not_an_account():

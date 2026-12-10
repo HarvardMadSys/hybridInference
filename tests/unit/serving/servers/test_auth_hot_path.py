@@ -17,6 +17,7 @@ from fastapi import HTTPException, Request
 
 from serving.servers.auth import verify_api_key, verify_api_key_for_balance
 from serving.storage.base import OperationalStore
+from tests.fixtures.on_behalf import on_behalf_request
 
 
 @pytest.fixture
@@ -122,7 +123,7 @@ async def test_quota_gate_fires_from_the_merged_spend(monkeypatch, mock_request)
 
 
 @pytest.mark.asyncio
-async def test_on_behalf_of_still_counts_the_target_identity(monkeypatch, mock_request):
+async def test_on_behalf_of_still_counts_the_target_identity(monkeypatch):
     """An impersonated identity gets its own counter read, not the caller's."""
     monkeypatch.setenv("USER_AUTH_ENABLED", "1")
     monkeypatch.setenv("API_KEY_SECRET", "test-secret")
@@ -136,7 +137,7 @@ async def test_on_behalf_of_still_counts_the_target_identity(monkeypatch, mock_r
     )
 
     result = await verify_api_key(
-        request=mock_request,
+        request=on_behalf_request("end-user-1"),
         authorization=f"Bearer {service_key}",
         x_on_behalf_of="end-user-1",
         op_store=store,

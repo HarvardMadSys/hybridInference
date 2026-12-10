@@ -291,9 +291,30 @@ describe('step 1: create administrator', () => {
         'Use 3–32 lowercase letters, digits, dots, underscores or hyphens, starting with a lowercase letter or digit.',
       ),
     ).toBeInTheDocument();
-    expect(screen.getByText('A nickname has 2–50 characters.')).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        'A nickname has 2–50 characters, and no control characters, line breaks or text-direction controls.',
+      ),
+    ).toBeInTheDocument();
     expect(screen.getByText('Password must be at least 8 characters')).toBeInTheDocument();
     expect(screen.getByText('Passwords do not match.')).toBeInTheDocument();
+    expect(createSetupAdmin).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['a tab', 'Ops\tTeam'],
+    ['a right-to-left override', 'Ops\u202eTeam'],
+  ])('refuses a nickname with %s before submission', async (_label, displayName) => {
+    renderPage();
+    await screen.findByLabelText('Setup code');
+
+    fillAdmin({ displayName });
+
+    expect(
+      await screen.findByText(
+        'A nickname has 2–50 characters, and no control characters, line breaks or text-direction controls.',
+      ),
+    ).toBeInTheDocument();
     expect(createSetupAdmin).not.toHaveBeenCalled();
   });
 

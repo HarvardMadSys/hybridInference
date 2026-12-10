@@ -277,7 +277,8 @@ function AccountSettings({
   // Only the fields the administrator has changed; the others show the saved values.
   const [draft, setDraft] = useState<Partial<AccountDraft>>({});
   const [saveError, setSaveError] = useState<string | null>(null);
-  // A higher role is confirmed with the administrator's password.
+  // A higher role, or a lower one for an administrator, is confirmed with the
+  // administrator's password.
   const password = useRef('');
   // An administrator with an authenticator app confirms with its code instead.
   const withoutPassword = useConfirmsWithoutPassword();
@@ -354,6 +355,43 @@ function AccountSettings({
           if (!given && !withoutPassword)
             throw new Error('Enter your password to raise this role.');
           await spendSso(() => onSave({ ...pendingPatch, ...(given ? { password: given } : {}) }));
+          password.current = '';
+          setDraft({});
+        },
+      });
+      return;
+    }
+    if (
+      pendingPatch.role !== undefined &&
+      pendingPatch.role !== 'admin' &&
+      savedAccount(detail).role === 'admin'
+    ) {
+      // Taking the admin role away decides who administers, as giving it
+      // does: the backend asks the signed-in administrator to confirm, which
+      // the admin token cannot.
+      password.current = '';
+      const account = detail.email || detail.login_name || detail.phone || detail.id;
+      confirmation.request({
+        key: 'account settings',
+        title: `Take the admin role from ${account}?`,
+        confirmLabel: 'Save changes',
+        busyLabel: 'Saving…',
+        tone: 'danger',
+        body: (
+          <div className="space-y-2">
+            <p>
+              The account can no longer change settings or other accounts.
+              {withoutPassword ? null : ' Confirm with your password.'}
+            </p>
+            <ReauthPassword valueRef={password} label="Your password" />
+          </div>
+        ),
+        run: async () => {
+          const given = password.current;
+          if (!given && !withoutPassword)
+            throw new Error('Enter your password to take the admin role away.');
+          // '' says a code or a fresh single sign-on confirms instead of a password.
+          await spendSso(() => onSave({ ...pendingPatch, password: withoutPassword ? '' : given }));
           password.current = '';
           setDraft({});
         },
@@ -709,7 +747,9 @@ interface UserDetailPanelProps {
   onUpdate: (patch: UpdateUserData) => Promise<void>;
   /** Unlink one single sign-on identity, then show what is left. Throws on failure. */
   onUnlinkSsoIdentity: (identityId: string, password?: string) => Promise<void>;
-  // Lifecycle actions: Suspend and the deletes ask first; Reactivate and Resume act at once.
+  // Lifecycle actions: Suspend and the deletes ask first; Reactivate and Resume act at
+  // once, but for an account with a role above free, which they ask to confirm (and
+  // when the gateway asks). Every one of them asks an administrator to confirm.
   onSuspend: (user: AdminUser) => void;
   onReactivate: (user: AdminUser) => void;
   onResume: (user: AdminUser) => void;

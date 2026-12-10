@@ -12,11 +12,15 @@ from serving.exceptions import (
     HybridInferenceError,
     QuotaExceededError,
     UserFacingError,
+    is_model_queued_body,
+    is_upstream_timeout_body,
     operator_safe_error,
     scrub_error_for_user,
     scrub_provider_identity,
+    user_safe_error_for_log,
     user_safe_upstream_error,
 )
+from serving.http import MAX_ERROR_BODY_BYTES
 
 
 def _make_client_response_error(
@@ -179,6 +183,39 @@ def test_operator_safe_error_redacts_spaced_and_prefixed_keys(body, secret):
     assert detail is not None
     assert secret not in detail
     assert "[REDACTED]" in detail
+
+
+#: An opaque credential: no provider key shape, so only the header's own
+#: name or the word Bearer can tell the scrubbers it is one.
+_OPAQUE_TOKEN = "4f9c2a17e0b84d6c9a1b3e5f7d2c8a6b"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        f"upstream refused the request: Authorization: Bearer {_OPAQUE_TOKEN}",
+        f"upstream refused the request: authorization=Bearer {_OPAQUE_TOKEN}",
+        f'{{"error": {{"message": "bad header \\"authorization\\": \\"Bearer {_OPAQUE_TOKEN}\\""}}}}',
+    ],
+)
+def test_an_authorization_header_echoed_with_bearer_loses_its_credential(body):
+    """The header's value is read past ``Bearer``, as the stored rows' writer reads it.
+
+    Redacting only the word left the credential after it, and the pass that
+    keys on ``Bearer`` could not find it once the word was gone: users were
+    shown it, live and from their request log, and so were the alerts.
+    """
+    exc = _make_client_response_error(400, message="Bad Request", error_body=body)
+    shown = [
+        scrub_error_for_user(exc, "req_b", 400),
+        user_safe_upstream_error(body),
+        user_safe_error_for_log(body, 400),
+        operator_safe_error(RuntimeError(body)),
+        operator_safe_error(exc),
+        scrub_provider_identity(body),
+    ]
+    for text in shown:
+        assert _OPAQUE_TOKEN not in (text or "")
 
 
 def test_scrub_provider_identity_redacts_bare_key_token():
@@ -447,6 +484,27 @@ def test_user_safe_upstream_error_truncates_long_messages():
     out = user_safe_upstream_error("x" * 5000)
     assert out is not None
     assert len(out) <= 500
+
+
+#: Upstream bodies of 64 KiB nested deeper than the JSON parser goes, on any
+#: supported Python: ``json.loads`` raises ``RecursionError`` for them, which is
+#: not a ``ValueError``.
+NESTED_BODIES = {
+    "arrays": "[" * MAX_ERROR_BODY_BYTES,
+    "objects": '{"a":' * (MAX_ERROR_BODY_BYTES // 5),
+}
+
+
+@pytest.mark.parametrize("body", NESTED_BODIES.values(), ids=NESTED_BODIES.keys())
+def test_a_body_nested_deeper_than_the_json_parser_goes_is_read_as_text(body):
+    """It holds no error object: the user is shown its start, live and in their log."""
+    live = scrub_error_for_user(_make_client_response_error(400, error_body=body), "req_1", 400)
+    stored = f"ClientPayloadError: Response payload is not completed | upstream_body={body}"
+
+    assert live == body[:499] + "… (request_id: req_1)"
+    assert user_safe_error_for_log(stored, 502) == body[:499] + "…"
+    assert not is_model_queued_body(body)
+    assert not is_upstream_timeout_body(body)
 
 
 # ---------------------------------------------------------------------------

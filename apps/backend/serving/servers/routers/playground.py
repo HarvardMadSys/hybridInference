@@ -17,6 +17,7 @@ from serving.config.runtime_settings import get_runtime_settings
 from serving.config.settings import has_role
 from serving.model_access import model_access_denial
 from serving.model_effort_capabilities import model_effort_domain
+from serving.protocols.request_limits import MAX_MESSAGES, MAX_TOOLS
 from serving.servers.auth import (
     _account_quotas,
     _gate,
@@ -28,6 +29,7 @@ from serving.servers.concurrency import (
     _slot_for_canonical,
     _take_intake_slot,
     _track_interactive_request,
+    estimated_as,
 )
 from serving.servers.deps import (
     get_completions_logger,
@@ -45,7 +47,12 @@ from serving.servers.deps import (
     get_user_concurrency_limiter,
     require_role,
 )
-from serving.servers.request_body import json_body_after, json_body_schema
+from serving.servers.request_body import (
+    json_body_after,
+    json_body_schema,
+    release_json_body,
+    take_json_body,
+)
 from serving.servers.routers.anthropic_messages import (
     MALFORMED_BODY,
     MessagesConstraints,
@@ -423,15 +430,21 @@ async def list_models(
 
 
 class PlaygroundChatRequest(BaseModel):
-    """Request body for playground chat completion."""
+    """Request body for playground chat completion.
+
+    Its lists are bounded as the public route bounds them
+    (:mod:`serving.protocols.request_limits`), but here, where they are
+    validated, so that a long list stops validation at its limit rather than
+    costing an error per element.
+    """
 
     model: str
     system_prompt: str = ""
-    messages: list[dict[str, Any]]
+    messages: list[dict[str, Any]] = Field(max_length=MAX_MESSAGES)
     temperature: float = Field(default=0.7, ge=0.0, le=2.0)
     max_tokens: int = Field(default=4096, ge=1, le=32768)
     reasoning_effort: str | None = None
-    tools: list[dict[str, Any]] | None = None
+    tools: list[dict[str, Any]] | None = Field(default=None, max_length=MAX_TOOLS)
     tool_choice: str | dict[str, Any] | None = None
     provider: str | None = None
 
@@ -587,6 +600,7 @@ def _public_chat_request(body: PlaygroundChatRequest) -> dict[str, Any]:
 # FastAPI would read and decode before any dependency, the role check
 # included: a dependency reads it once the caller is known.
 @router.post("/chat", response_model=None, openapi_extra=json_body_schema(PlaygroundChatRequest))
+@estimated_as("chat")
 async def playground_chat(
     request: Request,
     http_response: Response,
@@ -609,6 +623,8 @@ async def playground_chat(
     are the public route's. This supplies the console session's identity and
     appends the playground's routing badge.
     """
+    # The validated model is all this reads of the body (serving.servers.request_body).
+    release_json_body(request)
     is_admin = _is_admin(caller)
     if body.provider and not is_admin:
         # A pin skips circuit admission and reaches routes no weighted draw
@@ -657,6 +673,7 @@ _RESPONSES_SSE_HEADERS = {
 
 
 @router.post("/responses", response_model=None)
+@estimated_as("responses")
 async def playground_responses(
     request: Request,
     caller: dict[str, Any] = Depends(_require_internal),
@@ -678,12 +695,14 @@ async def playground_responses(
     with the caller's own identity instead of an API key.
     """
     try:
-        body = await request.json()
+        body = await take_json_body(request)
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(400, "Invalid JSON in request body") from exc
     caller = _authenticated_caller(caller)
     publish_caller_role(caller)
-    result = await execute_responses(
+    executing = execute_responses(
         body,
         ExecutionContext(
             user_ctx=read_only(caller),
@@ -706,12 +725,16 @@ async def playground_responses(
             response_store=response_store,
         ),
     )
+    # As on /v1/responses: the call holds the body, and this frame does not.
+    del body
+    result = await executing
     return await render_responses_http(
         result, request, streams=_streams, headers=_RESPONSES_SSE_HEADERS
     )
 
 
 @router.post("/messages", response_model=None)
+@estimated_as("messages")
 async def playground_messages(
     request: Request,
     caller: dict[str, Any] = Depends(_require_internal),
@@ -729,7 +752,9 @@ async def playground_messages(
     API key, so the real translation, routing, logging and billing apply.
     """
     try:
-        body: Any = await request.json()
+        body: Any = await take_json_body(request)
+    except HTTPException:
+        raise
     except Exception:
         body = MALFORMED_BODY
     caller = _authenticated_caller(caller)

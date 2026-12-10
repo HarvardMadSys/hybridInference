@@ -18,6 +18,7 @@ import pytest
 import pytest_asyncio
 
 from serving.audit import AuditActor, AuditTarget
+from serving.config import settings as settings_module
 from serving.storage.postgres_operational import PostgresOperationalStore
 from tests.fixtures import postgres
 
@@ -349,3 +350,46 @@ async def test_approve_users_approves_only_the_users_still_pending(admin_store):
     # Nobody is pending any more, and an empty list writes nothing.
     assert await store.approve_users([first, second], admin_id="itest-admin") == []
     assert await store.approve_users([], admin_id="itest-admin") == []
+
+
+async def test_approve_users_leaves_pending_each_account_approved_with_a_role(
+    admin_store, monkeypatch
+):
+    """Approving one gives it a role above free, which an administrator confirms one at a time.
+
+    An address in ADMIN_EMAILS, compared as the gateway compares it, is made an
+    administrator at its next sign-in.
+    """
+    store, pool = admin_store
+    monkeypatch.setattr(settings_module.settings, "admin_emails", f"x@{_DOMAIN}, Listed@{_DOMAIN}")
+    free = await _user(store, "bap-free", status="pending_approval")
+    listed = await _user(store, "listed", status="pending_approval")
+    no_email = "u-adml-bap-no-email"
+    await store.create_user(
+        user_id=no_email,
+        email=None,
+        login_name="adml-no-email",
+        password_hash="x",
+        status="pending_approval",
+    )
+    with_roles = []
+    for role in ("pro", "internal", "admin"):
+        user_id = await _user(store, f"bap-{role}", status="pending_approval")
+        await store.update_user_fields(user_id, role=role)
+        with_roles.append(user_id)
+
+    rows = await store.approve_users(
+        [free, listed, no_email, *with_roles], admin_id="itest-admin", note="cohort"
+    )
+
+    assert sorted((row["id"], row["role"]) for row in rows) == [
+        (free, "free"),
+        (no_email, "free"),
+    ]
+    async with pool.acquire() as conn:
+        left = await conn.fetch(
+            "SELECT status, reviewed_by FROM users WHERE id = ANY($1::text[])",
+            [listed, *with_roles],
+        )
+    assert len(left) == 4
+    assert {(row["status"], row["reviewed_by"]) for row in left} == {("pending_approval", None)}

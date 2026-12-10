@@ -281,14 +281,22 @@ class _BetaRecorder(_NativeRecorder):
         )
 
 
+_BETA_1 = "interleaved-thinking-2025-05-14"
+_BETA_2 = "context-management-2025-06-27"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("headers", "forwarded"),
+    # Betas the native passthrough forwards, as it refuses the ones it cannot
+    # bill (serving.adapters.anthropic).
     [
-        pytest.param([("anthropic-beta", "b-1")], "b-1", id="lower"),
-        pytest.param([("Anthropic-Beta", "b-1")], "b-1", id="title"),
-        pytest.param([("ANTHROPIC-BETA", "b-1")], "b-1", id="upper"),
-        pytest.param([("Anthropic-Beta", "b-1"), ("anthropic-beta", "b-2")], "b-1", id="repeated"),
+        pytest.param([("anthropic-beta", _BETA_1)], _BETA_1, id="lower"),
+        pytest.param([("Anthropic-Beta", _BETA_1)], _BETA_1, id="title"),
+        pytest.param([("ANTHROPIC-BETA", _BETA_1)], _BETA_1, id="upper"),
+        pytest.param(
+            [("Anthropic-Beta", _BETA_1), ("anthropic-beta", _BETA_2)], _BETA_1, id="repeated"
+        ),
     ],
 )
 async def test_the_anthropic_beta_header_is_forwarded_in_any_case(
@@ -655,8 +663,10 @@ async def test_compat_routes_reach_chat_with_their_runtime_settings_and_shapes(g
                 "tool_calls": None,
             }
         ]
-        # The legacy route's prompt arrives translated, as the chat body it became.
-        assert row["request_payload"] == {"model": MID, "messages": sent}
+        # The legacy route's prompt arrives translated, as the chat body it
+        # became, and is stored in the prompt column: the body keeps the rest.
+        assert [{key: message[key] for key in sent[0]} for message in row["prompt"]] == sent
+        assert row["request_payload"] == {"model": MID}
         assert {k: v for k, v in row["params"].items() if k != "request_id"} == {
             "stream": False,
             "max_tokens": 8000,

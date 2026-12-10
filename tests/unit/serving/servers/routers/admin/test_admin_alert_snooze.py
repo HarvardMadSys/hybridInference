@@ -1,9 +1,10 @@
 """The admin global alert snooze: its endpoints, and what it does to the alert path.
 
-``POST /admin/alerts/snooze`` silences every Slack alert until a deadline, and
-``DELETE`` lifts it at once. None of the three endpoints had a test. What matters
-operationally is the join: while snoozed a breach sends nothing, a resolution
-still does, and once the snooze lapses or is cleared, breaches page again.
+``POST /admin/alerts/snooze`` silences every Slack alert but the
+administrator-activity ones until a deadline, and ``DELETE`` lifts it at once.
+None of the three endpoints had a test. What matters operationally is the join:
+while snoozed a breach sends nothing, a resolution still does, and once the
+snooze lapses or is cleared, breaches page again.
 """
 
 from __future__ import annotations
@@ -140,6 +141,37 @@ async def test_a_lapsed_snooze_no_longer_silences(admin_client):
 
     assert status == {"snoozed": False, "snooze_until": None, "seconds_remaining": 0}
     assert sent is True
+
+
+@pytest.mark.parametrize("alert_type", ["admin_new_address", "admin_dangerous_action"])
+async def test_a_weeks_snooze_does_not_hold_the_administrator_activity_alerts(
+    admin_client, alert_type
+):
+    """The admin token snoozes for a week; the cards that report it still go out.
+
+    Muting these two types is confirmed and lasts at most a day; a snooze any
+    administrator credential sets, and renews, must not do what that mute may not.
+    """
+    client, _, _ = admin_client
+    snoozed = await client.post(
+        "/admin/alerts/snooze", json={"duration_seconds": 7 * 24 * 3600}, headers=AUTH
+    )
+    assert snoozed.status_code == 200 and snoozed.json()["snoozed"] is True
+
+    with patch(
+        "serving.observability.alerts._post_to_slack", new=AsyncMock(return_value=True)
+    ) as post:
+        assert await _fire("circuit_open:zhipu") is False  # every other alert is held
+        sent = await alert_slack(
+            AlertSeverity.WARN,
+            "Dangerous administrator actions",
+            {"1": "ADMIN_TOKEN snoozed all alerts"},
+            dedupe_key=f"{alert_type}:2026-11-02T11:06:00+00:00",
+            cooldown_sec=0,
+        )
+
+    assert sent is True
+    post.assert_awaited_once()
 
 
 async def test_a_resolution_is_never_snoozed(admin_client):

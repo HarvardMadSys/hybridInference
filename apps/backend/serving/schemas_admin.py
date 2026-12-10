@@ -36,7 +36,7 @@ from serving.config.lab_machines import (
 )
 from serving.config.settings import ROUTE_TYPE_ORDER
 from serving.schemas import CONTENT_BLOCK_MODALITY
-from serving.schemas_auth import SsoIdentity, normalize_login_name
+from serving.schemas_auth import SsoIdentity, check_display_name, normalize_login_name
 from serving.schemas_organization import AccountOrganization
 from serving.storage.base import KEY_APPLICATION_METADATA_FIELDS
 from serving.user_tags import (
@@ -138,6 +138,16 @@ class CreateServiceAccountRequest(MoneyInput):  # type: ignore[no-any-unimported
         description="The signed-in administrator's password: creating an account "
         "with a live credential always needs it (403 for the admin token)",
     )
+
+    @field_validator("name")
+    @classmethod
+    def _check_name(cls, value: str) -> str:
+        """Refuse what no display name may hold (``check_display_name``).
+
+        The route trims the ends, so only the characters between them count.
+        """
+        check_display_name(value.strip())
+        return value
 
     @field_validator("login_name")
     @classmethod
@@ -660,6 +670,14 @@ class ApproveUserRequest(BaseModel):
     """Request payload for approving a user registration."""
 
     note: str | None = Field(None, max_length=500, description="Optional approval note")
+    password: str | None = Field(
+        None,
+        max_length=1024,
+        description="The signed-in administrator's password, when the account is approved with "
+        "a role above free (an address in ADMIN_EMAILS is approved as an administrator): sent "
+        "empty, a recent authenticator code or a fresh single sign-on confirms instead (403 "
+        "for the admin token)",
+    )
 
 
 class ApproveUserResponse(BaseModel):
@@ -705,10 +723,16 @@ class BatchApprovedUser(BaseModel):
 
 
 class BatchApproveSkippedUser(BaseModel):
-    """One requested account a batch approval left unchanged, and why."""
+    """One requested account a batch approval left unchanged, and why.
+
+    ``needs_confirmation``: approving the account gives it a role above
+    ``free`` (its own, or ``admin`` for an address in ``ADMIN_EMAILS``), which
+    a batch never does; approving it on its own asks the administrator to
+    confirm.
+    """
 
     user_id: str
-    reason: Literal["not_found", "not_pending"]
+    reason: Literal["not_found", "not_pending", "needs_confirmation"]
     status: str | None = Field(
         None, description="The account's status now; null when there is no such account"
     )
@@ -727,6 +751,13 @@ class RejectUserRequest(BaseModel):
 
     reason: str = Field(
         ..., min_length=1, max_length=500, description="Reason for rejection (sent to user)"
+    )
+    password: str | None = Field(
+        None,
+        max_length=1024,
+        description="The signed-in administrator's password, when the account rejected is an "
+        "administrator: sent empty, a recent authenticator code or a fresh single sign-on "
+        "confirms instead (403 for the admin token)",
     )
 
 
@@ -887,7 +918,10 @@ class UpdateUserRequest(MoneyInput):
     suspension_message: str | None = Field(None, max_length=2000)
     password: str | None = Field(
         None,
-        description="The signed-in administrator's password: needed to raise the role",
+        description="The signed-in administrator's password: needed to raise the role, to "
+        "lower the role of or suspend an administrator, and to reactivate an account with a "
+        "role above free (where it may be sent empty, for a recent authenticator code or a "
+        "fresh single sign-on to confirm)",
     )
 
     quota_daily_cost: Decimal | None = Field(default=None, ge=0, exclude=True)
@@ -958,6 +992,13 @@ class DeleteUserRequest(BaseModel):
     reason: str = Field(
         ..., min_length=1, max_length=500, description="Reason for deletion (audit trail)"
     )
+    password: str | None = Field(
+        None,
+        max_length=1024,
+        description="The signed-in administrator's password, when the account deleted is an "
+        "administrator: sent empty, a recent authenticator code or a fresh single sign-on "
+        "confirms instead (403 for the admin token)",
+    )
 
     @field_validator("reason")
     @classmethod
@@ -983,6 +1024,14 @@ class ResumeUserRequest(BaseModel):
     """Request payload for resuming a soft-deleted user."""
 
     reason: str | None = Field(None, max_length=500, description="Optional reason (audit trail)")
+    password: str | None = Field(
+        None,
+        max_length=1024,
+        description="The signed-in administrator's password, when the account resumed has a "
+        "role above free (an address in ADMIN_EMAILS comes back as an administrator): sent "
+        "empty, a recent authenticator code or a fresh single sign-on confirms instead (403 "
+        "for the admin token)",
+    )
 
 
 class ResumeUserResponse(BaseModel):
@@ -1005,6 +1054,13 @@ class HardDeleteUserRequest(BaseModel):
 
     confirm: bool = Field(..., description="Must be true to proceed")
     reason: str | None = Field(None, max_length=500, description="Optional reason (audit trail)")
+    password: str | None = Field(
+        None,
+        max_length=1024,
+        description="The signed-in administrator's password, when the account deleted is an "
+        "administrator: sent empty, a recent authenticator code or a fresh single sign-on "
+        "confirms instead (403 for the admin token)",
+    )
 
 
 class HardDeleteUserResponse(BaseModel):
@@ -2112,7 +2168,10 @@ class SnoozeAlertsRequest(BaseModel):
         ...,
         gt=0,
         le=7 * 24 * 60 * 60,
-        description="How long to suppress alerts, in seconds (max 7 days).",
+        description=(
+            "How long to suppress alerts, in seconds (max 7 days). The administrator-activity "
+            "alerts are not suppressed: only their own mute holds them."
+        ),
     )
 
 
@@ -2933,12 +2992,38 @@ class CreateProviderRouteRequest(MoneyInput):
     )
 
 
+class RemoveProviderRouteRequest(BaseModel):  # type: ignore[no-any-unimported]
+    """Optional request body for deleting a route of a model.
+
+    Deleting a catalog model's last route removes the model from the model
+    catalog, with its overrides, which the signed-in administrator confirms.
+    """
+
+    #: The signed-in administrator's password, confirming that removal; empty
+    #: when an authenticator code or a fresh single sign-on confirms instead.
+    #: Deleting any other route needs none.
+    password: str | None = Field(None, max_length=1024)
+
+
 class CreateProviderRouteModelRequest(CreateProviderRouteRequest):
     """Request payload for creating a runtime model with its first provider route."""
 
     model_id: str = Field(..., min_length=1, max_length=255)
     strategy: Literal["fixed", "routewise"] = "fixed"
     required_role: Literal["free", "pro", "internal", "admin"] = "admin"
+    password: str | None = Field(
+        None,
+        max_length=1024,
+        description=(
+            "The signed-in administrator's confirmation, needed when the model's required_role "
+            "lets accounts other than administrators use it, when "
+            "API_KEY_AUTHORIZATION_RESERVED_MODELS reserves its id for an application, whose "
+            "users reach it whatever its role, or when the route would send the "
+            "provider's stored API keys to a scheme, host and port none of its routes uses: "
+            "their password, or an empty string when the account confirms with an authenticator "
+            "code or a fresh single sign-on instead. Verify ignores it"
+        ),
+    )
     pricing: dict[str, str] = Field(..., min_length=1)
     prices: dict[str, str] | None = Field(default=None, exclude=True)
 
@@ -4180,6 +4265,11 @@ class CreateProviderDefinitionRequest(BaseModel):  # type: ignore[no-any-unimpor
     api_key: str = Field(..., min_length=1, max_length=4096)
     api_key_label: str | None = Field(None, max_length=255)
     probe_model_id: str = Field(..., min_length=1, max_length=512)
+    #: The signed-in administrator's password, confirming the new provider: its
+    #: Base URL receives the requests routed to it and the key stored for it.
+    #: Empty when an authenticator code or a fresh single sign-on confirms
+    #: instead.
+    password: str | None = Field(None, max_length=1024)
 
 
 class UpdateProviderDefinitionRequest(BaseModel):  # type: ignore[no-any-unimported]
@@ -4193,6 +4283,16 @@ class UpdateProviderDefinitionRequest(BaseModel):  # type: ignore[no-any-unimpor
     probe_model_id: str | None = Field(None, min_length=1, max_length=512)
     #: The signed-in administrator's password, confirming a new Base URL; empty
     #: when an authenticator code or a fresh single sign-on confirms instead.
+    password: str | None = Field(None, max_length=1024)
+
+
+class DeleteProviderDefinitionRequest(BaseModel):  # type: ignore[no-any-unimported]
+    """Optional request body for ``DELETE /admin/provider-definitions/{provider}``."""
+
+    #: The signed-in administrator's password, confirming that a built-in
+    #: provider leaves the model catalog; empty when an authenticator code or a
+    #: fresh single sign-on confirms instead. Deleting a custom provider needs
+    #: none.
     password: str | None = Field(None, max_length=1024)
 
 

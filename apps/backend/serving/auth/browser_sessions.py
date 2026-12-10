@@ -8,6 +8,25 @@ it expires, is revoked by a password reset and is removed with its user.
 The active account is the browser's, not a tab's: a refresh always answers for
 it, and a tab showing another account learns it has changed from the token it
 gets back (see ``apps/frontend/src/lib/api/client.ts``).
+
+The cookie's name is ``REFRESH_TOKEN_COOKIE_NAME`` with the strongest prefix
+the deployment allows (:func:`serving.auth.cookies.session_cookie_name`):
+``__Host-refresh_token`` behind HTTPS without ``COOKIE_DOMAIN``, which no other
+host of the site can set. The cookie a browser holds under a name it had before
+is never read; the browser is signed out once, and its next sign-in expires
+that cookie (:func:`expire_legacy_session_cookie`).
+
+Where the name cannot be ``__Host-``, another host of the site can set a cookie
+under it. Beside the browser's own copy, neither is used
+(:func:`get_refresh_token_cookie`): a route that reads only the cookie answers
+401 and expires every copy that reached it (:func:`repeated_session_cookie`),
+and a sign-in starts a browser session of its own. A copy sent alone, by a
+browser that holds none of its own, looks like the browser's own, and is used.
+
+A sign-in adds its account to the browser session and rotates the cookie in
+one step, and only while the cookie is still the value the sign-in's request
+presented (:func:`complete_sign_in`): whoever rotated it meanwhile, by
+refreshing a value they hold too, must not inherit the account.
 """
 
 from __future__ import annotations
@@ -18,9 +37,22 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from fastapi import HTTPException, Request, Response
+from fastapi.responses import JSONResponse
 
 from serving.agent_access import AgentAccessPolicyUnavailable, resolve_agent_access_permissions
-from serving.config.settings import get_settings, is_admin_email
+from serving.auth.admin_emails import seed_admin_role
+from serving.auth.cookies import (
+    HOST_PREFIX,
+    cookie_values,
+    copies_to_act_on,
+    expire_every_copy,
+    gateway_cookie_scope,
+    legacy_session_cookie_names,
+    only_cookie,
+    prefix_of,
+    session_cookie_name,
+)
+from serving.config.settings import get_settings
 from serving.schemas_auth import AccountSummary, UserInfo
 from serving.utils.jwt import (
     create_access_token,
@@ -42,24 +74,57 @@ def hash_refresh_token(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
+#: Why a request whose session cookie is repeated is refused (``error.type``).
+SESSION_COOKIE_REPEATED = "session_cookie_repeated"
+
+
 def get_refresh_token_cookie(request: Request) -> str | None:
-    """Read the deployment-scoped session cookie from an incoming request."""
-    return request.cookies.get(get_settings().refresh_token_cookie_name)
+    """Read the deployment-scoped session cookie from an incoming request.
+
+    None when the request carries none, and when it carries the name more than
+    once: which copy is the browser's own cannot be told, so neither is used.
+    The cookie under a name it had before
+    (:func:`~serving.auth.cookies.legacy_session_cookie_names`) is never read:
+    another host can set one.
+    """
+    return only_cookie(request, session_cookie_name())
+
+
+def session_cookie_values(request: Request) -> list[str]:
+    """Every value the request carries for the session cookie, in the order sent."""
+    return cookie_values(request, session_cookie_name())
+
+
+def session_cookie_copies(request: Request) -> list[str]:
+    """The session cookie's distinct values that a sign-out acts on, at most ``MAX_COPIES``.
+
+    See :func:`serving.auth.cookies.copies_to_act_on`.
+    """
+    return copies_to_act_on(request, session_cookie_name())
+
+
+def session_cookie_repeated(request: Request) -> bool:
+    """Whether the request carries the session cookie's name more than once."""
+    return len(session_cookie_values(request)) > 1
 
 
 def _refresh_cookie_options() -> dict[str, object]:
     """Return shared options for session-cookie operations.
 
     Reads from validated `settings` (not raw env) so tests and Pydantic
-    field defaults are the single source of truth. Defaults: secure=True,
-    samesite=lax, domain unset.
+    field defaults are the single source of truth. The scope is
+    :func:`~serving.auth.cookies.gateway_cookie_scope`'s for ``/``, the one
+    that names the prefix too (:func:`~serving.auth.cookies.session_cookie_name`):
+    by default ``Secure`` and host-only, for ``__Host-``; with ``COOKIE_DOMAIN``
+    on that domain, for ``__Secure-``; over plain http (``COOKIE_SECURE`` off)
+    neither ``Secure`` nor a prefix.
     """
-    settings = get_settings()
+    scope = gateway_cookie_scope("/")
     return {
         "httponly": True,
-        "secure": settings.cookie_secure,
-        "samesite": settings.cookie_samesite,
-        "domain": settings.cookie_domain,
+        "secure": scope.secure,
+        "samesite": get_settings().cookie_samesite,
+        "domain": scope.domain,
         "path": "/",
     }
 
@@ -68,7 +133,7 @@ def set_refresh_token_cookie(response: Response, refresh_token: str) -> None:
     """Set the persistent session cookie."""
     refresh_token_max_age = get_refresh_token_expire_days() * 24 * 60 * 60
     response.set_cookie(
-        key=get_settings().refresh_token_cookie_name,
+        key=session_cookie_name(),
         value=refresh_token,
         max_age=refresh_token_max_age,
         expires=datetime.now(UTC) + timedelta(seconds=refresh_token_max_age),
@@ -79,9 +144,77 @@ def set_refresh_token_cookie(response: Response, refresh_token: str) -> None:
 def delete_refresh_token_cookie(response: Response) -> None:
     """Delete the session cookie using the same domain/path settings."""
     response.delete_cookie(
-        key=get_settings().refresh_token_cookie_name,
+        key=session_cookie_name(),
         **_refresh_cookie_options(),
     )
+
+
+def expire_legacy_session_cookie(request: Request, response: Response) -> None:
+    """Expire the session cookie under each name it had before, when the request carries it.
+
+    The gateway no longer reads it (:func:`get_refresh_token_cookie`), and it
+    would otherwise ride along with every request until it ran out. It is
+    expired where an earlier release set it: on ``/``, for ``COOKIE_DOMAIN``
+    unless the name is ``__Host-``.
+    """
+    settings = get_settings()
+    for name in legacy_session_cookie_names():
+        if not cookie_values(request, name):
+            continue
+        prefix = prefix_of(name)
+        response.delete_cookie(
+            key=name,
+            path="/",
+            domain=None if prefix == HOST_PREFIX else settings.cookie_domain or None,
+            secure=settings.cookie_secure or bool(prefix),
+            httponly=True,
+            samesite=settings.cookie_samesite,
+        )
+
+
+def clear_session_cookie(request: Request, response: Response) -> None:
+    """Delete the session cookie, and every copy of it when the request carried several.
+
+    A copy the gateway did not set can lie on another domain or path than its
+    own, and only a cookie of the same domain and path replaces it. The
+    cookie under a name it had before goes too
+    (:func:`expire_legacy_session_cookie`).
+    """
+    expire_legacy_session_cookie(request, response)
+    if not session_cookie_repeated(request):
+        delete_refresh_token_cookie(response)
+        return
+    scope = gateway_cookie_scope("/")
+    expire_every_copy(
+        request,
+        response,
+        session_cookie_name(),
+        domain=scope.domain,
+        secure=scope.secure,
+        samesite=get_settings().cookie_samesite,
+    )
+
+
+def repeated_session_cookie(request: Request) -> JSONResponse:
+    """Answer a request that carries the session cookie more than once.
+
+    401, as for a browser that has no session, and every copy that reached the
+    request expired with it, so the browser signs in again from a clean slate
+    rather than with a copy another host set.
+    """
+    response = JSONResponse(
+        status_code=401,
+        content={
+            "error": {
+                "type": SESSION_COOKIE_REPEATED,
+                "message": "This browser sent its session cookie more than once. "
+                "Please sign in again.",
+                "code": 401,
+            }
+        },
+    )
+    clear_session_cookie(request, response)
+    return response
 
 
 async def email_verification_required() -> bool:
@@ -154,10 +287,16 @@ async def resolve_browser_session(op_store: Any, request: Request) -> BrowserSes
     )
 
 
+#: Why a request is refused whose cookie another request rotated first.
+SESSION_CHANGED = "Session has changed. Please login again."
+
+
 async def rotate_cookie(
     op_store: Any, response: Response, browser: BrowserSession, *, extend: bool = False
 ) -> None:
-    """Replace the browser's cookie value, as every refresh and sign-in does.
+    """Replace the browser's cookie value, as every refresh does.
+
+    A sign-in rotates it as it adds the account (:func:`complete_sign_in`).
 
     Raises:
         HTTPException: 401 when another request rotated it first, which leaves
@@ -175,7 +314,7 @@ async def rotate_cookie(
         expires_at=expires_at,
     )
     if not rotated:
-        raise HTTPException(status_code=401, detail="Session has changed. Please login again.")
+        raise HTTPException(status_code=401, detail=SESSION_CHANGED)
     browser.secret_hash = secret_hash
     set_refresh_token_cookie(response, secret)
 
@@ -213,6 +352,7 @@ async def complete_sign_in(
     *,
     user_id: str,
     auth_session_id: str,
+    request: Request,
 ) -> None:
     """Add a freshly created session to the browser and make its account active.
 
@@ -221,12 +361,56 @@ async def complete_sign_in(
     One that already has a session for this account has it replaced, and
     revoked. Either way the cookie value changes, because what the browser
     can act as just did.
+
+    The account joins *browser*, and the cookie is rotated, in one step, and
+    only while the cookie is still the value that *request*, the sign-in's,
+    presented (``sign_in_to_browser_session``). Otherwise another request
+    rotated it after this one read it, and whoever sent that one now holds
+    the only value that names the browser session: another tab of this
+    browser, or anyone else who held the value, such as another host that
+    set it. Adding the account would hand it to them, so the sign-in is
+    refused instead, and the session made for it revoked; signing in again
+    joins whatever the browser holds by then.
+
+    When *request* carried the session cookie more than once, it joined no
+    browser session (:func:`get_refresh_token_cookie`), and every copy it
+    carried is expired ahead of the new cookie, so none is left to stand
+    beside it. The cookie under a name it had before is expired as well
+    (:func:`expire_legacy_session_cookie`).
+
+    Raises:
+        HTTPException: 401 when another request rotated the cookie after
+            *request* read it.
     """
-    if browser is not None and await op_store.attach_browser_session_account(
-        browser.id, user_id=user_id, auth_session_id=auth_session_id
-    ):
-        await rotate_cookie(op_store, response, browser, extend=True)
-        return
+    if browser is not None:
+        secret = create_refresh_token()
+        secret_hash = hash_refresh_token(secret)
+        outcome = await op_store.sign_in_to_browser_session(
+            browser.id,
+            user_id=user_id,
+            auth_session_id=auth_session_id,
+            current_secret_hash=browser.secret_hash,
+            new_secret_hash=secret_hash,
+            expires_at=datetime.now(UTC) + timedelta(days=get_refresh_token_expire_days()),
+        )
+        if outcome == "signed_in":
+            browser.secret_hash = secret_hash
+            expire_legacy_session_cookie(request, response)
+            set_refresh_token_cookie(response, secret)
+            return
+        if outcome == "changed":
+            await op_store.revoke_session(auth_session_id)
+            logger.warning(
+                "Refused a sign-in to browser session %s: its cookie was rotated meanwhile",
+                browser.id,
+            )
+            raise HTTPException(status_code=401, detail=SESSION_CHANGED)
+        # "retired": its last account signed out meanwhile, so it gets a new one.
+    if session_cookie_repeated(request):
+        # Before the new cookie: a browser applies Set-Cookie in order.
+        clear_session_cookie(request, response)
+    else:
+        expire_legacy_session_cookie(request, response)
     secret = create_refresh_token()
     browser_session_id = generate_ulid()
     await op_store.create_browser_session(
@@ -242,12 +426,15 @@ async def complete_sign_in(
 
 async def issue_account_token(op_store: Any, account: dict[str, Any]) -> tuple[str, str]:
     """Mint an access token for one signed-in account; return it and the role it carries."""
-    user_role = account["role"] or "free"
-    # Bootstrap seed, as at login: only an ADMIN_EMAILS account still at 'free'.
-    if account["email"] and is_admin_email(account["email"]) and user_role == "free":
-        user_role = "admin"
-        await op_store.update_user_fields(account["user_id"], role="admin")
-        logger.info(f"Bootstrap-seeded user {account['user_id']} to admin (ADMIN_EMAILS)")
+    # Bootstrap seed, by the rule login applies (serving.auth.admin_emails).
+    user_role = await seed_admin_role(
+        op_store,
+        user_id=account["user_id"],
+        email=account["email"],
+        role=account["role"],
+        email_verified=account.get("email_verified"),
+        trigger="token",
+    )
     access_token, jti = create_access_token(
         user_id=account["user_id"],
         email=account["email"],

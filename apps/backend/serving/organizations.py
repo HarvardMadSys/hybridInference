@@ -270,9 +270,11 @@ def is_platform_administrator(user: Mapping[str, Any]) -> bool:
 
     The role only, as :func:`serving.storage.organizations.is_protected` and
     the limits in SQL read it, so that what a member may do and what its
-    organization may do to it never disagree. An ``ADMIN_EMAILS`` address
-    gets the role at the next start of the gateway or at its next sign-in,
-    through the organization's single sign-on for a member.
+    organization may do to it never disagree. An ``ADMIN_EMAILS`` address,
+    once verified, gets the role at the next start of the gateway or at its
+    next sign-in or token, through the organization's single sign-on for a
+    member; while ``ADMIN_TWO_FACTOR_REQUIRED`` is on, only once it has an
+    authenticator (:mod:`serving.auth.admin_emails`).
     """
     return user.get("role") == "admin"
 

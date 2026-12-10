@@ -90,10 +90,13 @@ role. Everything else still applies to the application's requests: the
 account's quota, its disabled models and every allowlist.
 
 Changes apply without a restart, and saving either setting asks the
-administrator to confirm: removing a reservation gives the model to every
-caller its role allows. An entry that names no application, which only an
-environment value can hold, keeps its model from everyone. An application
-with no secret reaches no reserved model.
+administrator to confirm: a reservation gives the model to every user of its
+application, and removing one gives the model to every caller its role allows.
+Creating a model under a reserved id in **Admin → Routing** asks for the same
+confirmation even when the model is for administrators only, and the admin
+token, which cannot confirm, creates no such model. An entry that names no
+application, which only an environment value can hold, keeps its model from
+everyone. An application with no secret reaches no reserved model.
 
 To replace a secret, list the new one beside the old, change the application,
 then remove the old one.
@@ -254,6 +257,10 @@ Each code gets one exchange attempt, whatever its outcome.
   browser only to an address the gateway built.
 - The key belongs to the user's own account and spends its quota. Revoking it
   on the API keys page cuts the application off.
+- An administrator who suspends an account's API keys or gives them an expiry
+  (`PATCH /admin/api-keys/{user_id}`) does so for the account: while its keys
+  are suspended, or once their expiry has passed, neither flow gives it a key,
+  and a key it gets expires no later than they do.
 - Failed exchanges are limited for each client address.
 - A reserved model needs the application's secret as well as its key, so a key
   the user copies out of the application does not reach it. The gateway cannot

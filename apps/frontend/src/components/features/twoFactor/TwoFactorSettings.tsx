@@ -42,7 +42,10 @@ function useAnchored(): boolean {
  * Whether the settings page shows the two-factor section.
  *
  * The code is asked for before administrator access and nowhere else, so the
- * section is an administrator's. Any other account sees it once it has an
+ * section is an administrator's, and an account's whose administrator access
+ * waits for an authenticator (`required`): an `ADMIN_EMAILS` address, which
+ * the gateway makes an administrator only once it has one where the deployment
+ * requires a second factor. Any other account sees it once it has an
  * authenticator, or when it follows the section's link: an account must add
  * one before it can be made an administrator.
  */
@@ -51,7 +54,9 @@ export function useShowTwoFactorSettings(): boolean {
   const { status } = useTwoFactor();
   const anchored = useAnchored();
   if (!status) return false;
-  return Boolean(state.user?.is_admin) || status.enabled || status.pending || anchored;
+  return (
+    Boolean(state.user?.is_admin) || status.required || status.enabled || status.pending || anchored
+  );
 }
 
 function ErrorText({ children }: { children: string | null }) {

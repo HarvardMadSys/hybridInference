@@ -457,15 +457,20 @@ function SettingsSections({ ssoReturn }: { ssoReturn: SsoReturn }) {
                 'settings.email.description_member',
                 'Managed by your organization. It cannot be changed.',
               )
-            : state.user?.email
+            : state.user?.email && state.user.email_verified
               ? t(
                   'settings.email.description_bound',
                   'Your verified email address for signing in and receiving account notifications.',
                 )
-              : t(
-                  'settings.email.description_unbound',
-                  'Bind an email address to receive notifications and sign in with email.',
-                )
+              : state.user?.email
+                ? t(
+                    'settings.email.description_unverified',
+                    'The email address you sign in with. Verify it to receive account notifications.',
+                  )
+                : t(
+                    'settings.email.description_unbound',
+                    'Bind an email address to receive notifications and sign in with email.',
+                  )
         }
       >
         {/* The address of a member is in the domains of its organization, and
@@ -477,6 +482,7 @@ function SettingsSections({ ssoReturn }: { ssoReturn: SsoReturn }) {
         ) : (
           <EmailBindForm
             currentEmail={state.user?.email}
+            currentEmailVerified={state.user?.email_verified ?? false}
             hasPassword={hasPassword}
             phone={state.user?.phone_verified ? state.user.phone : null}
             onSuccess={reloadProfile}

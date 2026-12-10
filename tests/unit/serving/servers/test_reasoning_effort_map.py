@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING, Any
 
@@ -32,6 +33,7 @@ from serving.adapters.reasoning_effort import (
     validate_effort_map,
 )
 from serving.config.runtime_settings import RuntimeSettings
+from serving.exceptions import scrub_error_for_user
 from serving.http import AsyncHTTPClient
 from serving.servers.auth import optional_verify_api_key, verify_api_key
 from serving.servers.deps import AppServices
@@ -292,6 +294,28 @@ def test_a_mapped_contract_translates_exactly_and_refuses_anything_else():
         assert "supported: low, high, max" in refused.value.message
 
 
+def test_a_refusal_names_a_long_level_by_its_start():
+    """The level is the caller's own text, as long as they like: the refusal quotes its start.
+
+    Quoted whole, 16,000 spaces came back in the message, were stored with the
+    request's row and were scrubbed on the event loop, in time quadratic in
+    their length, by the live answer and again each time the row was shown.
+    """
+    config = ModelConfig(id="m", name="m", provider="p", base_url="http://u")
+    config.reasoning_effort_map = dict(EFFORT_MAP)
+
+    with pytest.raises(ReasoningEffortRefused) as refused:
+        translate_effort(effort_contract(config), " " * 16_000)
+
+    message = refused.value.message
+    assert len(message) < 200
+    assert message.endswith("is not supported by this model; supported: low, high, max")
+    started = time.thread_time()
+    shown = scrub_error_for_user(refused.value, "req_1", 400)
+    assert time.thread_time() - started < 0.2
+    assert shown.endswith("supported: low, high, max (request_id: req_1)")
+
+
 def test_an_unmapped_route_keeps_its_legacy_contract():
     plain = ModelConfig(id="m", name="m", provider="p", base_url="http://u")
     assert effort_contract(plain).forwards is False
@@ -412,6 +436,28 @@ async def test_an_undeclared_level_is_refused_before_the_upstream(
     response = await gateway.post(path, body)
     assert response.status_code == 400, response.text
     assert "supported: low, high, max" in response.text
+    assert gateway.primary.bodies == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("surface", "refusal"),
+    [
+        # A chat request's level is a short token (serving.protocols.request_limits),
+        # and so is a Responses request's, which becomes one.
+        ("chat", "reasoning_effort: String should have at most 32 characters"),
+        ("responses", "reasoning_effort: String should have at most 32 characters"),
+        ("messages", "supported: low, high, max"),
+    ],
+)
+async def test_a_long_undeclared_level_is_refused_by_its_start(gateway, surface, refusal):
+    path, body = _request(surface, "mapped", " " * 16_000, stream=False)
+
+    response = await gateway.post(path, body)
+
+    assert response.status_code == 400, response.text[:500]
+    assert refusal in response.text
+    assert len(response.text) < 1_000
     assert gateway.primary.bodies == []
 
 

@@ -1,0 +1,46 @@
+"""Request bodies that probe the bound on a body's JSON values, and a decode recorder.
+
+Shared by the tests of ``serving.protocols.request_limits`` and of the routes
+and dependencies that check it before decoding a body.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import TYPE_CHECKING, Any
+
+from starlette.requests import Request
+
+from serving.protocols import request_limits
+
+if TYPE_CHECKING:
+    import pytest
+
+
+def with_too_many_values(body: dict[str, Any]) -> bytes:
+    """*body* as JSON, with a ``pad`` of more small values than a body may hold.
+
+    Valid JSON of about 1.5 MB, well under the request body limit: a list of
+    zeros, each after a comma, which counts two.
+    """
+    count = request_limits.MAX_BODY_VALUES // 2 + 1
+    head = json.dumps(body)[:-1].encode()  # without its closing brace
+    return head + (b", " if body else b"") + b'"pad": [' + b"0," * count + b"0]}"
+
+
+def record_decodes(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """The path of each request whose body is decoded (``Request.json``) from now on.
+
+    Every reader of an inference request's body decodes it through
+    ``decode_json_body``, which calls ``Request.json`` at most once a request
+    and keeps the result, or the failure, for the next reader.
+    """
+    decoded: list[str] = []
+    original = Request.json
+
+    async def recording_json(self: Request) -> Any:
+        decoded.append(self.url.path)
+        return await original(self)
+
+    monkeypatch.setattr(Request, "json", recording_json)
+    return decoded

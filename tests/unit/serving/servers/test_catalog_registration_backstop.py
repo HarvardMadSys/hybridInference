@@ -95,6 +95,20 @@ async def test_startup_does_not_serve_an_inline_credential_admin_refuses(monkeyp
     assert secret not in caplog.text
 
 
+async def test_startup_keeps_serving_a_catalog_that_holds_a_cookie_inline(monkeypatch, caplog):
+    """Stored before cookies counted as credentials: Admin no longer saves one, startup serves it."""
+    cookie = "sid=inline-session-0099"
+    _serve(monkeypatch, {"models": [_model("served")], "session_cookies": {"chat": cookie}})
+    router = FixedRouter()
+
+    _embedding, infos = await bootstrap._init_router_and_models(router)
+
+    assert set(router.routes) == {"served"}
+    assert [info.model_id for info in infos] == ["served"]
+    assert _errors(caplog) == []
+    assert cookie not in caplog.text
+
+
 async def test_a_skipped_model_keeps_the_others_and_their_routewise_settings(monkeypatch):
     monkeypatch.delenv("UNSET_BACKSTOP_KEY", raising=False)
     routewise = {**_model("routewise-before"), "router": "routewise"}

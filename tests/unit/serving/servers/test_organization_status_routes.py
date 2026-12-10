@@ -119,6 +119,8 @@ NAMED: dict[tuple[str, str], str] = {
             ("POST", "/auth/reset-password"),
             ("POST", "/auth/resend-verification"),
             ("GET", "/auth/verify-email"),
+            ("POST", "/auth/verify-email"),
+            ("POST", "/auth/verify-email/preview"),
             ("POST", "/auth/sso/discover"),
             ("GET", "/auth/sso/{provider_id}/start"),
         ],

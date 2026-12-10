@@ -1,9 +1,14 @@
-"""The small decisions of the single sign-on routes that need no store."""
+"""The small decisions of the single sign-on routes, with the store mocked where one is read."""
 
 from __future__ import annotations
 
-import pytest
+from unittest.mock import AsyncMock, MagicMock
 
+import pytest
+from fastapi import BackgroundTasks, HTTPException, Request
+
+from serving.auth import oidc, sso_accounts
+from serving.auth.browser_sessions import SESSION_CHANGED
 from serving.config.settings import get_settings
 from serving.config.sso import SsoProvider
 from serving.servers.routers import sso_routes
@@ -88,13 +93,104 @@ def test_without_an_absolute_public_address_there_is_no_callback_address(monkeyp
     assert sso_routes._redirect_uri(_provider()) is None
 
 
-def test_the_cookies_are_named_after_the_deployments_session_cookie(monkeypatch):
+# Behind HTTPS without COOKIE_DOMAIN only the host itself can set a __Host-
+# cookie; with COOKIE_DOMAIN every host under it can set the __Secure- one; over
+# plain HTTP a browser would accept neither prefix.
+_SCOPES = [(True, None, "__Host-"), (True, "example.org", "__Secure-"), (False, None, "")]
+
+
+@pytest.mark.parametrize(("secure", "domain", "prefix"), _SCOPES)
+def test_the_cookies_are_named_after_the_deployments_session_cookie(
+    monkeypatch, secure, domain, prefix
+):
     monkeypatch.setattr(get_settings(), "refresh_token_cookie_name", "campus_session")
+    monkeypatch.setattr(get_settings(), "cookie_secure", secure)
+    monkeypatch.setattr(get_settings(), "cookie_domain", domain)
 
     # One flow cookie for each purpose: starting one never replaces another's.
     assert [sso_routes._flow_cookie(purpose) for purpose in sso_routes._PURPOSES] == [
-        "campus_session_sso_flow_login",
-        "campus_session_sso_flow_reauth",
-        "campus_session_sso_flow_link",
+        f"{prefix}campus_session_sso_flow_login",
+        f"{prefix}campus_session_sso_flow_reauth",
+        f"{prefix}campus_session_sso_flow_link",
     ]
-    assert sso_routes._link_cookie() == "campus_session_sso_link"
+    assert sso_routes._link_cookie() == f"{prefix}campus_session_sso_link"
+
+
+@pytest.mark.parametrize("session_cookie", ["__Host-campus_session", "__Secure-campus_session"])
+def test_the_session_cookies_own_prefix_is_not_kept(monkeypatch, session_cookie):
+    """The session cookie's prefix asks for a path or domain these cookies may not have."""
+    monkeypatch.setattr(get_settings(), "refresh_token_cookie_name", session_cookie)
+    monkeypatch.setattr(get_settings(), "cookie_secure", True)
+    monkeypatch.setattr(get_settings(), "cookie_domain", "example.org")
+
+    assert sso_routes._link_cookie() == "__Secure-campus_session_sso_link"
+
+
+def _callback() -> Request:
+    return Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "scheme": "https",
+            "path": "/auth/sso/example-univ/callback",
+            "query_string": b"",
+            "headers": [],
+            "client": ("203.0.113.7", 1),
+            "server": ("test", 443),
+        }
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cookie_changed", [False, True], ids=["signed-in", "cookie-changed"])
+async def test_a_sign_in_is_recorded_once_the_account_is_signed_in(monkeypatch, cookie_changed):
+    """The success, the last sign-in and the identity's are written after the session.
+
+    When another request rotated the browser's cookie meanwhile, the account
+    was added nowhere: the sign-in is recorded as a failure that names the
+    cause, nothing is stamped, and the page asks to start again. A success
+    here would also make the address a known one to the administrator-activity
+    alerts.
+    """
+    written: list[str] = []
+    store = MagicMock()
+    store.update_user_last_login = AsyncMock(side_effect=lambda *_: written.append("last_login"))
+    store.touch_user_identity = AsyncMock(side_effect=lambda *_: written.append("identity"))
+    store.record_login_event = AsyncMock(side_effect=lambda **kw: written.append(kw["outcome"]))
+    account = {"id": "u-1", "email": "alice@example.edu", "role": "free"}
+    resolution = sso_accounts.Resolution(user=account, identity_id="identity-1")
+    monkeypatch.setattr(sso_accounts, "resolve_sign_in", AsyncMock(return_value=resolution))
+    monkeypatch.setattr(sso_routes, "prepare_sign_in", AsyncMock(return_value=None))
+
+    async def start_user_session(*_args, **_kwargs):
+        written.append("session")
+        if cookie_changed:
+            raise HTTPException(status_code=401, detail=SESSION_CHANGED)
+
+    monkeypatch.setattr(sso_routes, "start_user_session", start_user_session)
+
+    response = await sso_routes._finish_login(
+        request=_callback(),
+        background_tasks=BackgroundTasks(),
+        op_store=store,
+        db_logger=None,
+        provider=_provider(),
+        flow={"return_to": "/dashboard"},
+        identity=oidc.ExternalIdentity(
+            issuer="https://idp.example.edu", subject="subject-1", email="alice@example.edu"
+        ),
+    )
+
+    recorded = store.record_login_event.await_args.kwargs
+    if cookie_changed:
+        assert response.headers["location"] == "/login?sso_error=expired"
+        assert written == ["session", "failure"]
+        assert (recorded["failure_reason"], recorded["user_id"]) == (
+            "browser_session_changed",
+            "u-1",
+        )
+    else:
+        assert response.headers["location"].startswith("/login?sso=complete")
+        assert written == ["session", "last_login", "identity", "success"]
+        store.touch_user_identity.assert_awaited_once_with("identity-1")
+    assert recorded["email"] == "alice@example.edu"

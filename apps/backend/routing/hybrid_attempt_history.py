@@ -28,7 +28,7 @@ import json
 from typing import TYPE_CHECKING, Any
 
 from routing.endpoint_health import http_status_of
-from routing.telemetry import is_uncharged_failure
+from routing.telemetry import attempt_error, is_uncharged_failure
 
 if TYPE_CHECKING:
     from routing.decisions import RoutingTarget
@@ -51,7 +51,8 @@ def attempt_record(
     """Return the routing-metadata record for one failed attempt.
 
     The shape keeps the fields the single router's ``failed_attempt`` produced --
-    ``provider``, ``endpoint_id``, ``error_type``, ``error``, ``status_code``
+    ``provider``, ``endpoint_id``, ``error_type``, ``error`` (the same
+    operator-safe text, :func:`routing.telemetry.attempt_error`), ``status_code``
     when the failure carried one, and ``uncharged`` for a failure no endpoint
     is charged with -- because consumers read them: the DB log and the fallback diagnostic both resolve an attempt's
     provider from here, and a record without one loses the attribution rather
@@ -70,7 +71,7 @@ def attempt_record(
     record: dict[str, Any] = {
         "endpoint_id": str(resolved),
         "error_type": exc.__class__.__name__,
-        "error": str(exc),
+        "error": attempt_error(exc),
     }
     provider = routing.get("provider")
     if provider:

@@ -18,8 +18,11 @@ from serving.utils.tokens import (
     AUDIO_TOKEN_ESTIMATE,
     IMAGE_TOKEN_ESTIMATE,
     VIDEO_TOKEN_ESTIMATE,
+    dispatched_output_cap,
     estimate_prompt_tokens,
     estimate_text_tokens,
+    output_allowance,
+    requested_token_count,
     tokenize_text,
 )
 
@@ -276,3 +279,132 @@ class TestUnsplittableRunsEncodeInLinearTime:
         elapsed = time.perf_counter() - start
         # Tens of ms on tiktoken 0.13+; 7-60 s on 0.12. The bound leaves slow CI room.
         assert elapsed < 2.0, f"encoding took {elapsed:.1f}s; is tiktoken older than 0.13?"
+
+
+class TestOutputAllowance:
+    """The output a client's request asks for in the field its API forwards: admission reserves it.
+
+    Nothing bills it.
+    """
+
+    @pytest.mark.parametrize(
+        ("payload", "limit", "field", "expected"),
+        [
+            ({"max_tokens": 700}, 2048, "max_tokens", 700),
+            ({"max_tokens": 64_000}, 2048, "max_tokens", 2048),
+            ({"max_output_tokens": 1800}, 4096, "max_output_tokens", 1800),
+            # Only the field its API forwards counts: the upstream never sees another.
+            ({"max_completion_tokens": 300, "max_tokens": 900}, 4096, "max_tokens", 900),
+            ({"max_completion_tokens": 300}, 4096, "max_tokens", 4096),
+            ({"max_tokens": 300}, 4096, "max_output_tokens", 4096),
+            # An API not known: no field can be trusted.
+            ({"max_tokens": 300}, 4096, None, 4096),
+            ({}, 4096, "max_tokens", 4096),
+            ({"max_tokens": 700}, 0, "max_tokens", 700),
+            ({}, None, "max_tokens", 0),
+            (None, 4096, "max_tokens", 4096),
+        ],
+        ids=[
+            "asked",
+            "within-the-route",
+            "responses",
+            "only-the-forwarded-field",
+            "unforwarded-field-asks-nothing",
+            "another-apis-field-asks-nothing",
+            "unknown-api",
+            "none-asked",
+            "no-route-limit",
+            "neither",
+            "no-payload",
+        ],
+    )
+    def test_what_is_asked_within_the_route(self, payload, limit, field, expected):
+        assert output_allowance(payload, limit, field) == expected
+
+    @pytest.mark.parametrize("asked", [True, 0, -5, 1.5, "700", None])
+    def test_a_count_that_is_not_one_asks_for_nothing(self, asked):
+        assert output_allowance({"max_tokens": asked}, 2048, "max_tokens") == 2048
+
+
+class TestRequestedTokenCount:
+    """A count as a lenient upstream reads it from the body it was sent: never less."""
+
+    @pytest.mark.parametrize(
+        ("value", "count"),
+        [
+            (700, 700),
+            (0, 0),
+            (-5, 0),
+            (1.5, 2),
+            (700.0, 700),
+            ("700", 700),
+            (" 64000 ", 64_000),
+            ("1e3", 1000),
+            ("700.2", 701),
+            (True, 0),
+            (False, 0),
+            (None, 0),
+            ("", 0),
+            ("lots", 0),
+            ("nan", 0),
+            (float("inf"), 0),
+            ("-inf", 0),
+            ([700], 0),
+        ],
+    )
+    def test_count(self, value, count):
+        assert requested_token_count(value) == count
+
+
+class TestDispatchedOutputCap:
+    """The most output a request as sent lets the upstream generate."""
+
+    @pytest.mark.parametrize(
+        ("payload", "fields", "limit", "cap"),
+        [
+            ({"max_tokens": 64_000}, ("max_tokens",), 2048, 64_000),
+            ({"max_tokens": 700}, ("max_tokens",), 2048, 700),
+            ({}, ("max_tokens",), 2048, 2048),
+            # A field the adapter does not send on is not read, whatever its value.
+            ({"max_completion_tokens": 1}, ("max_tokens",), 4096, 4096),
+            ({"max_output_tokens": 1, "max_tokens": 1500}, ("max_tokens",), 4096, 1500),
+            # Both sent: the larger, as the upstream may honour either.
+            (
+                {"max_tokens": 1500, "max_completion_tokens": 3000},
+                ("max_tokens", "max_completion_tokens"),
+                4096,
+                3000,
+            ),
+            (
+                {"max_tokens": 3000, "max_completion_tokens": 1},
+                ("max_tokens", "max_completion_tokens"),
+                4096,
+                3000,
+            ),
+            ({"max_tokens": "1500"}, ("max_tokens",), 4096, 1500),
+            ({"max_tokens": 0}, ("max_tokens",), 4096, 4096),
+            ({"max_tokens": None}, ("max_tokens",), 4096, 4096),
+            ({}, ("max_tokens",), 0, 0),
+            ({}, ("max_tokens",), None, 0),
+            (None, ("max_tokens",), 4096, 4096),
+            ({"max_tokens": 700}, (), 4096, 4096),
+        ],
+        ids=[
+            "beyond-the-route-limit",
+            "within-it",
+            "none-sent",
+            "max-completion-tokens-not-sent",
+            "max-output-tokens-not-sent",
+            "the-larger-of-two",
+            "a-smaller-second",
+            "numeric-string",
+            "zero",
+            "null",
+            "no-route-limit",
+            "unknown-route-limit",
+            "no-payload",
+            "no-fields",
+        ],
+    )
+    def test_cap(self, payload, fields, limit, cap):
+        assert dispatched_output_cap(payload, *fields, route_limit=limit) == cap

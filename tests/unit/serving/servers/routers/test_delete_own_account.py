@@ -416,14 +416,20 @@ async def test_sign_in_racing_the_last_sign_out_starts_a_fresh_browser(setup):
     cookie = await signed_in(store)
     [browser_id] = store.browser_sessions.browsers
     # Another tab's sign-in resolved the browser while it still held an account...
-    browser = await resolve_browser_session(store, request(cookie=f"refresh_token={cookie}"))
+    sign_in = request(cookie=f"refresh_token={cookie}")
+    browser = await resolve_browser_session(store, sign_in)
     # ...and the last account signed out before the sign-in attached to it.
     assert await store.browser_sessions.detach_browser_session_account(browser_id, "owner") == 0
     assert store.browser_sessions.browsers[browser_id]["revoked"] is True
 
     response = Response()
     await complete_sign_in(
-        store, response, browser, user_id="newcomer", auth_session_id="newcomer-session"
+        store,
+        response,
+        browser,
+        user_id="newcomer",
+        auth_session_id="newcomer-session",
+        request=sign_in,
     )
 
     [fresh_id] = [bid for bid in store.browser_sessions.browsers if bid != browser_id]

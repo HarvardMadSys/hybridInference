@@ -55,12 +55,14 @@ within seconds:
 | `OPENINFRA_INGEST_TOKEN` | empty (not collecting) | The bearer token reporters present, at least 32 printable characters without spaces |
 | `OPENINFRA_ENGINE_ORDER` | empty | Engine names, comma-separated, in tab order. Unlisted engines follow, the one that served the most tokens in the last day first |
 | `OPENINFRA_RETIRED_ENGINES` | empty | Engine ids, comma-separated, to leave out of the page, the served totals, the history and exports. Their data stays stored; remove the id to bring it back |
-| `OPENINFRA_HISTORY_PASSWORD` | empty (no fine history) | The password for a history of more than 7,200 points a series, such as five-second points over more than 10 hours. See [What the page reads](#what-the-page-reads) |
+| `OPENINFRA_HISTORY_PASSWORD` | empty (no fine history) | The password for a history of more than 7,200 points a series, such as five-second points over more than 10 hours, at least 32 printable characters without spaces. See [What the page reads](#what-the-page-reads) |
 | `OPENINFRA_RETENTION_DAYS` | `7` | Days the per-second samples and request events stay in the database; `0` keeps everything. See [Retention and weekly archives](#retention-and-weekly-archives) |
 | `OPENINFRA_DELETE_UNARCHIVED` | off | Delete rows past the retention even without an archive directory |
 
 An engine that stops reporting stays on the page as offline until you retire
-its id.
+its id. Both engine settings take the names and ids the reporters send, as the
+export lists them, not the alias the page may show in their place (see the
+node configuration below).
 
 ### Pointing another deployment at this page
 
@@ -88,14 +90,25 @@ library, so the host's system Python runs it. It needs `nvidia-smi`. Copy
 | `log_interval` | Seconds between log lines for flushes and for a repeating failure; 60 by default, 0 logs every flush |
 | `sglang` | The host's engines, SGLang and vLLM alike. `[]` means none; without the key the reporter scrapes a local SGLang on port 30000 |
 | `sglang[].url` | Where to scrape the engine: SGLang's `/v1/loads` (preferred) or `/metrics`, or vLLM's `/metrics` |
-| `sglang[].id` | The engine's id, unique across the fleet |
-| `sglang[].name` | Its tab on the page |
+| `sglang[].id` | The engine's id, unique across the fleet. The page shows it, or an alias if it looks like an address; without one the reporter uses the engine's `url` |
+| `sglang[].name` | Its tab on the page; without one, the id |
 | `sglang[].engine` | `sglang` or `vllm` |
-| `sglang[].endpoint` | The address shown for it |
+| `sglang[].endpoint` | Optional: an address for the database to keep with the engine. The page does not show it, and without it the reporter sends none |
 | `sglang[].gpu_indexes` | The GPUs it runs on; its tab shows only those |
 | `sglang[].api_key_env` | For a `/v1/loads` URL on an engine started with `--api-key`: the environment variable, such as `SGLANG_API_KEY`, that holds the key. Put the variable in `reporter.env`, not the key in the node configuration |
 | `sglang[].on_demand_url` | For an engine a proxy starts on demand: that proxy's model list, `GET /v1/models`. See "On-demand engines" below |
 | `sglang[].on_demand_model` | The engine's model id in that list, such as `BAAI/bge-m3` |
+
+An engine the reporter finds without the `sglang` key has no id of its own: a
+local SGLang, or one that `SGLANG_METRICS_URL` names, is called by its scrape
+URL, and one that `--sglang-url` names by `<node_id>:<host>:<port>`. The page
+never shows an engine's id, name or model that looks like an address (a URL,
+user information, an IP address, or a port after a host): it shows the
+engine's alias in its place, `engine-` and 12 hex digits of a hash keyed by
+`API_KEY_SECRET`, the same in every process and after a restart. The database
+keeps what the reporter sent, so the engine's history goes on under the same
+alias. To show names of your choosing, list the host's engines in the node
+configuration, each with an `id` and a `name`.
 
 Try one snapshot before installing the service:
 
@@ -250,10 +263,14 @@ the configuration file: `--dashboard` (the gateway address), `--token`,
 ## What the page reads
 
 The reads need no authentication, return only what the page shows, and answer
-`404` unless the deployment publishes OpenInfra. However many people ask, the
-gateway computes the dashboard at most once every 5 seconds and a history
-window at most once per point spacing (up to 30 seconds), and sends a matching
-`Cache-Control`.
+`404` unless the deployment publishes OpenInfra. Of each host, GPU and engine
+they list named fields, never the stored row, so whatever else a reporter sends,
+such as a host's `metadata`, a GPU's `uuid` and `processes` or an engine's
+`endpoint`, stays in the database. An engine's `id`, `name` and model are
+listed, its alias in place of any that looks like an address (see the node
+configuration above). However many people ask, the gateway computes the
+dashboard at most once every 5 seconds and a history window at most once per
+point spacing (up to 30 seconds), and sends a matching `Cache-Control`.
 
 - `GET /public-openinfra`: the fleet's state (`healthy`, `busy`, `degraded` or
   `offline`), fleet-wide figures, every host, GPU and engine (engines under
@@ -267,8 +284,10 @@ window at most once per point spacing (up to 30 seconds), and sends a matching
   those, a shorter span than the hour.
 - `GET /public-openinfra/requests?engine=`: every request event the gateway
   keeps for one engine (its newest 200), newest first, for the page's **Show
-  every request kept**. An engine that has never reported, or a retired one,
-  answers `404`. Reused for 5 seconds, as the dashboard is.
+  every request kept**. `engine` is the id the dashboard lists: an engine shown
+  by its alias is read by the alias, never by the address it stands for. An
+  engine that has never reported, or a retired one, answers `404`. Reused for 5
+  seconds, as the dashboard is.
 - `GET /public-openinfra/history?hours=2&node=`: time series for every host, or
   for one, over the last `hours`, rounded up to one of 0.25, 0.5, 1, 2, 3, 6,
   12, 24, 48, 72 or 168. Each point is the mean of the per-second samples in
@@ -292,16 +311,46 @@ window at most once per point spacing (up to 30 seconds), and sends a matching
   series (one-second points over a day) is never served (`400`).
 
   A fine history needs `OPENINFRA_HISTORY_PASSWORD` in the
-  `X-OpenInfra-Password` header: `401` without it or with another, `403`
-  while the deployment has set none. The page asks for it once and keeps it
-  for the browser tab. It is one shared password that anyone given it can pass
-  on, there to keep the costly reads to people you told, not to protect data:
-  the same samples are public at coarser spacings. A fine history is computed
-  at most once every 30 seconds and sent as `Cache-Control: private`.
+  `X-OpenInfra-Password` header: `401` without it or with another, `403` while
+  the deployment has set none. A wrong password counts against the reader's
+  address as a wrong API key does, and once the address is blocked this read
+  answers `429` whatever password comes with it; a read without one is not
+  counted. The page asks for it once and keeps it for the browser tab. It is one
+  shared password that anyone given it can pass on, there to keep the costly
+  reads to people you told, not to protect data: the same samples are public at
+  coarser spacings. A fine history is computed at most once every 30 seconds and
+  sent as `Cache-Control: private`. To change the password, see
+  [Changing a shared token](deployment.md#changing-a-shared-token).
+
+  The deployment's analytics counter never runs on this page. A page that runs
+  it asks for no password and sends or keeps none. It drops a kept one when it
+  loads, again when the browser shows it from its back-forward cache, and
+  again when Chrome activates it after prerendering it, when the tab's own
+  sessionStorage replaces the copy the prerendered page ran against. Each time
+  it does so before any handler the counter added on the page's window or
+  document for the `resume`, `visibilitychange`, `pageshow` or
+  `prerenderingchange` event runs, and so before `pagereveal`, which follows
+  them. It also keeps from the counter's handlers on the window the `storage`
+  events for the tab's sessionStorage, which Chrome delivers to a restored page
+  with what later pages in the tab kept there. None of this reaches past the
+  page's own window and document: a frame the counter creates gets its own
+  copies of those events. Nor does it hold back a timer the counter set before
+  the page was cached or activated, which runs when the browser chooses;
+  Chrome runs one set as the page was hidden or frozen only after `resume`,
+  `visibilitychange` and `pageshow`, once the password is gone. This is a
+  backstop against handlers the counter adds, not against a counter that
+  tampers with the page, which can undo all of it. By default Chrome restores
+  no page served `no-store`, as the console's are. And when this page keeps the
+  password, it posts a message that carries nothing on a BroadcastChannel that
+  every page running the counter holds open. Chrome evicts a page from its
+  back-forward cache when such a message reaches it there, so the tab loads
+  that page afresh when the visitor returns to it, and the load drops the
+  password before the counter can be added.
 
 Administrators can download the data with the **Export** button on the page, or
 with `GET /admin/openinfra/export?days=30&grain=60` (1 to 30 days): one JSON file
-with the identities, the served totals and the history. `grain` takes the
+with the identities, the served totals and the history, its engines under the
+ids and names the reporters sent rather than their aliases. `grain` takes the
 history's spacings in seconds; without it (or with `auto`) the points are an
 hour apart. The button starts from the granularity the charts are drawn at.
 An export has at most 86,400 points a series (400 past that) and needs no
@@ -311,10 +360,10 @@ the page is published.
 
 Administrators read the history at any of those spacings, one-second points
 included, with `GET /admin/openinfra/history?hours=24&grain=1&node=` as their
-session and without the password. The windows, `node` and the limit of 86,400
-points a series are the public read's. The page reads every granularity an
-administrator chooses there, and the API too answers whether or not the page is
-published.
+session and without the password. The windows, `node`, the limit of 86,400
+points a series and the engines' aliases are the public read's. The page reads
+every granularity an administrator chooses there, and the API too answers
+whether or not the page is published.
 
 ## Storage
 

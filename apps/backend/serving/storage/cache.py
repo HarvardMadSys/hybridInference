@@ -31,7 +31,7 @@ if TYPE_CHECKING:
 
     from serving.audit import AuditActor, AuditTarget
 
-    from .base import SignupConsent
+    from .base import BrowserSignIn, PromotionTrigger, SignupConsent
 
 
 # ---------------------------------------------------------------------------
@@ -361,6 +361,28 @@ class CachedOperationalStore(OperationalStore):
         if fields.keys() & {"role", "status"}:
             await self.invalidate_user_auth_caches(user_id)
 
+    async def promote_listed_account(
+        self,
+        user_id: str,
+        *,
+        email: str,
+        require_authenticator: bool,
+        trigger: PromotionTrigger,
+        password_hash: str | None = None,
+    ) -> bool:
+        """Delegate, then invalidate the user and its auth entries if its role changed."""
+        promoted = await self._store.promote_listed_account(
+            user_id,
+            email=email,
+            require_authenticator=require_authenticator,
+            trigger=trigger,
+            password_hash=password_hash,
+        )
+        if promoted:
+            await self._cache.delete(self._user_key(user_id))
+            await self.invalidate_user_auth_caches(user_id)
+        return promoted
+
     async def suspend_user(self, user_id: str, **fields: Any) -> None:
         """Delegate then invalidate the user, its sessions and its keys' auth entries."""
         await self._store.suspend_user(user_id, **fields)
@@ -559,6 +581,14 @@ class CachedOperationalStore(OperationalStore):
         """Delegate to wrapped store."""
         return await self._store.count_active_keys(user_id)
 
+    async def has_suspended_key(self, user_id: str) -> bool:
+        """Delegate to wrapped store, uncached: an administrator's suspension holds at once."""
+        return await self._store.has_suspended_key(user_id)
+
+    async def has_expired_key(self, user_id: str) -> bool:
+        """Delegate to wrapped store, uncached: an administrator's expiry holds at once."""
+        return await self._store.has_expired_key(user_id)
+
     async def list_account_keys(self, account_id: str) -> list[Row]:
         """Delegate to wrapped store."""
         return await self._store.list_account_keys(account_id)
@@ -638,6 +668,10 @@ class CachedOperationalStore(OperationalStore):
     async def get_account_budget_amounts(self, user_id: str) -> tuple[Decimal, Decimal | None]:
         """Delegate to wrapped store."""
         return await self._store.get_account_budget_amounts(user_id)
+
+    async def get_account_quota(self, user_id: str) -> Row | None:
+        """Delegate to wrapped store; never cached, so a changed quota holds at once."""
+        return await self._store.get_account_quota(user_id)
 
     async def update_key_settings(
         self, account_id: str, key_prefix: str, changes: dict[str, Any]
@@ -917,8 +951,9 @@ class CachedOperationalStore(OperationalStore):
         jti: str,
         sid: str,
         expires_at: datetime,
-    ) -> None:
-        """Delegate to wrapped store."""
+        password_hash: str | None = None,
+    ) -> bool:
+        """Delegate to wrapped store, which reads the account it checks uncached."""
         return await self._store.create_session(
             session_id=session_id,
             user_id=user_id,
@@ -926,6 +961,7 @@ class CachedOperationalStore(OperationalStore):
             jti=jti,
             sid=sid,
             expires_at=expires_at,
+            password_hash=password_hash,
         )
 
     async def rotate_session(
@@ -1200,6 +1236,28 @@ class CachedOperationalStore(OperationalStore):
         )
         await self._forget_sessions(user_id)
         return attached
+
+    async def sign_in_to_browser_session(
+        self,
+        browser_session_id: str,
+        *,
+        user_id: str,
+        auth_session_id: str,
+        current_secret_hash: str,
+        new_secret_hash: str,
+        expires_at: datetime,
+    ) -> BrowserSignIn:
+        """Delegate, then forget the account's session liveness (a replaced one is revoked)."""
+        outcome = await self._store.sign_in_to_browser_session(
+            browser_session_id,
+            user_id=user_id,
+            auth_session_id=auth_session_id,
+            current_secret_hash=current_secret_hash,
+            new_secret_hash=new_secret_hash,
+            expires_at=expires_at,
+        )
+        await self._forget_sessions(user_id)
+        return outcome
 
     async def set_browser_session_active(
         self, browser_session_id: str, user_id: str | None
@@ -1656,7 +1714,7 @@ class CachedOperationalStore(OperationalStore):
     async def create_verification_token(
         self,
         *,
-        token: str,
+        token_hash: str,
         user_id: str,
         expires_at: datetime,
         pending_email: str | None = None,
@@ -1664,28 +1722,22 @@ class CachedOperationalStore(OperationalStore):
         """Delegate to wrapped store."""
         if pending_email is not None:
             return await self._store.create_verification_token(
-                token=token,
+                token_hash=token_hash,
                 user_id=user_id,
                 expires_at=expires_at,
                 pending_email=pending_email,
             )
         return await self._store.create_verification_token(
-            token=token, user_id=user_id, expires_at=expires_at
+            token_hash=token_hash, user_id=user_id, expires_at=expires_at
         )
 
-    async def get_verification_token(self, token: str) -> Row | None:
+    async def get_verification_token(self, token_hash: str) -> Row | None:
         """Delegate to wrapped store."""
-        return await self._store.get_verification_token(token)
+        return await self._store.get_verification_token(token_hash)
 
-    async def get_live_verification_token(
-        self, user_id: str, *, valid_until: datetime
-    ) -> str | None:
+    async def mark_verification_used(self, token_hash: str) -> None:
         """Delegate to wrapped store."""
-        return await self._store.get_live_verification_token(user_id, valid_until=valid_until)
-
-    async def mark_verification_used(self, token: str) -> None:
-        """Delegate to wrapped store."""
-        return await self._store.mark_verification_used(token)
+        return await self._store.mark_verification_used(token_hash)
 
     async def mark_user_email_verified(self, user_id: str) -> None:
         """Delegate then invalidate user + auth caches so verification is visible immediately."""
@@ -1699,37 +1751,42 @@ class CachedOperationalStore(OperationalStore):
         """Delegate to wrapped store."""
         return await self._store.delete_user_verification_tokens(user_id)
 
-    async def create_reset_token(self, *, token: str, user_id: str, expires_at: datetime) -> None:
+    async def create_reset_token(
+        self, *, token_hash: str, user_id: str, expires_at: datetime
+    ) -> None:
         """Delegate to wrapped store."""
         return await self._store.create_reset_token(
-            token=token, user_id=user_id, expires_at=expires_at
+            token_hash=token_hash, user_id=user_id, expires_at=expires_at
         )
 
-    async def get_reset_token(self, token: str) -> Row | None:
+    async def get_reset_token(self, token_hash: str) -> Row | None:
         """Delegate to wrapped store."""
-        return await self._store.get_reset_token(token)
+        return await self._store.get_reset_token(token_hash)
 
-    async def get_live_reset_token(self, user_id: str, *, valid_until: datetime) -> str | None:
+    async def mark_reset_used(self, token_hash: str) -> None:
         """Delegate to wrapped store."""
-        return await self._store.get_live_reset_token(user_id, valid_until=valid_until)
-
-    async def mark_reset_used(self, token: str) -> None:
-        """Delegate to wrapped store."""
-        return await self._store.mark_reset_used(token)
+        return await self._store.mark_reset_used(token_hash)
 
     async def delete_user_reset_tokens(self, user_id: str) -> None:
         """Delegate to wrapped store."""
         return await self._store.delete_user_reset_tokens(user_id)
 
-    async def set_user_password(self, user_id: str, password_hash: str) -> bool:
-        """Give an account a password unless it is SSO-only, then evict its cached row."""
-        written = await self._store.set_user_password(user_id, password_hash)
-        await self._cache.delete(self._user_key(user_id))
-        return written
+    async def set_user_password(
+        self, user_id: str, password_hash: str, *, replacing: str | None = None
+    ) -> bool:
+        """Give an account a password unless it is SSO-only, then evict its cached row.
 
-    async def redeem_reset_token(self, token: str, *, password_hash: str) -> ResetRedemption:
+        Evicted when *replacing* was refused too: the cached row then holds a
+        password the account no longer has.
+        """
+        try:
+            return await self._store.set_user_password(user_id, password_hash, replacing=replacing)
+        finally:
+            await self._cache.delete(self._user_key(user_id))
+
+    async def redeem_reset_token(self, token_hash: str, *, password_hash: str) -> ResetRedemption:
         """Delegate, then forget the reset account's cached user row and session liveness."""
-        redemption = await self._store.redeem_reset_token(token, password_hash=password_hash)
+        redemption = await self._store.redeem_reset_token(token_hash, password_hash=password_hash)
         if redemption.user_id is not None:
             await self._cache.delete(self._user_key(redemption.user_id))
             await self._forget_sessions(redemption.user_id)

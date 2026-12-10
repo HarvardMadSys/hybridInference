@@ -54,13 +54,14 @@ def error_message(
     ``{"error": "..."}`` (Ollama) and vLLM's older ``{"object": "error",
     "message": ...}``. *secret*, the key the request carried, and *secrets*,
     every key it could have carried, are masked should the upstream echo one.
+    A body nested deeper than the JSON parser goes is any other body.
     """
     if not raw:
         return ""
     text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else raw
     try:
         body = json.loads(text)
-    except (json.JSONDecodeError, ValueError):
+    except (json.JSONDecodeError, ValueError, RecursionError):
         return ""
     if not isinstance(body, dict):
         return ""

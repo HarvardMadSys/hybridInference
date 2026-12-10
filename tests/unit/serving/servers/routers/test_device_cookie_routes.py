@@ -18,7 +18,7 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient, Response
 from starlette.requests import Request
 
-from serving.config.settings import settings
+from serving.config.settings import get_settings, settings
 from serving.servers.deps import get_db_logger, get_operational_store
 from serving.servers.middleware.exception_handler import install_exception_handlers
 from serving.servers.routers import auth_routes, setup as setup_routes
@@ -72,7 +72,7 @@ def op_store() -> MagicMock:
     store.record_login_event = AsyncMock()
     store.update_user_last_login = AsyncMock()
     store.update_user_fields = AsyncMock()
-    store.create_session = AsyncMock()
+    store.create_session = AsyncMock(return_value=True)
     browser_sessions.install(store)
     return store
 
@@ -429,3 +429,34 @@ async def test_a_trusted_proxys_forwarded_client_is_counted_by_its_own_address(
     assert (blocked.status_code, blocked.headers["Retry-After"]) == (429, "3600")
     # The owner, forwarded by the same proxy from another address, signs in.
     assert (await _via_proxy(PASSWORD, "1.1.1.1")).status_code == 200
+
+
+async def test_a_host_prefixed_session_cookie_keeps_what_its_prefix_needs(
+    app, op_store, monkeypatch
+):
+    """``REFRESH_TOKEN_COOKIE_NAME=__Host-refresh_token``, which no other host can set."""
+    # The session cookie's helpers read get_settings(), the device cookie the
+    # module's ``settings``; an earlier test may have left them two objects.
+    for configured in (settings, get_settings()):
+        monkeypatch.setattr(configured, "refresh_token_cookie_name", "__Host-refresh_token")
+        monkeypatch.setattr(configured, "cookie_secure", True)
+        monkeypatch.setattr(configured, "cookie_domain", None)
+    op_store.users[ADMIN_ID] = _account(ADMIN_ID, "admin")
+
+    resp = await _login(app)
+
+    assert resp.status_code == 200, resp.text
+    session = _set_cookie(resp, "__Host-refresh_token")
+    assert session is not None
+    attributes = {part.strip().lower() for part in session.split(";")[1:]}
+    assert {"httponly", "secure", "path=/"} <= attributes
+    assert not any(attribute.startswith("domain=") for attribute in attributes)
+    # A browser drops a __Host- cookie on any path but `/`: the device cookie
+    # keeps /auth under a name without the prefix.
+    device = _set_cookie(resp, "refresh_token_device")
+    assert device is not None and "path=/auth" in device.lower()
+    assert _recognized(_value(device), "admin")
+    refreshed = await _send(
+        app, "POST", "/auth/refresh", cookies={"__Host-refresh_token": _value(session)}
+    )
+    assert refreshed.status_code == 200, refreshed.text

@@ -14,7 +14,11 @@ import pytest
 from fastapi import HTTPException
 
 import serving.servers.routers.user_routes as user_routes
-from serving.exceptions import APIKeyLimitReachedError, DuplicateAPIKeyError
+from serving.exceptions import (
+    AccountKeysExpiredError,
+    APIKeyLimitReachedError,
+    DuplicateAPIKeyError,
+)
 from serving.servers.routers.user_routes import create_api_key, regenerate_api_key_by_prefix
 
 _FAKE_API_KEY = "hyi-" + "a" * 44
@@ -163,6 +167,29 @@ async def test_create_api_key_at_the_cap_returns_409():
 
 
 @pytest.mark.asyncio
+async def test_create_api_key_once_the_accounts_key_expiry_has_passed_returns_409():
+    """The key would be expired from the start, listed as active while it answers 401."""
+    rt = _make_rt(250.0)
+    op_store = _make_op_store()
+    op_store.create_key = AsyncMock(side_effect=AccountKeysExpiredError())
+
+    with (
+        _patch_auth(),
+        patch.object(user_routes, "get_runtime_settings_instance", return_value=rt),
+        pytest.raises(HTTPException) as exc_info,
+    ):
+        await create_api_key(
+            request=_make_request(),
+            current_user=_make_current_user(role="pro"),
+            op_store=op_store,
+            db_logger=_make_db_logger(),
+        )
+
+    assert exc_info.value.status_code == 409
+    assert exc_info.value.detail == AccountKeysExpiredError.MESSAGE
+
+
+@pytest.mark.asyncio
 async def test_create_api_key_propagates_duplicate_on_insert_race():
     """A unique-violation surfaced by create_key must bubble as
     DuplicateAPIKeyError (→ global 409 handler), not be swallowed or become 500.
@@ -220,6 +247,26 @@ async def test_regenerate_api_key_rotates_without_reseeding_the_role_quota():
     op_store.revoke_key.assert_not_awaited()
     rt.get_float.assert_not_awaited()
     assert response.old_key_prefix == "abc123456789"
+
+
+@pytest.mark.asyncio
+async def test_regenerate_api_key_once_the_accounts_key_expiry_has_passed_returns_409():
+    """The new secret would be expired from the start, so the store gives none."""
+    op_store = _make_op_store()
+    op_store.rotate_key.side_effect = AccountKeysExpiredError()
+
+    with _patch_auth(), pytest.raises(HTTPException) as exc_info:
+        await regenerate_api_key_by_prefix(
+            request=_make_request(),
+            key_prefix="abc123456789",
+            current_user=_make_current_user(role="pro"),
+            op_store=op_store,
+            db_logger=_make_db_logger(),
+        )
+
+    assert exc_info.value.status_code == 409
+    assert exc_info.value.detail == AccountKeysExpiredError.MESSAGE
+    op_store.create_key.assert_not_awaited()
 
 
 @pytest.mark.asyncio

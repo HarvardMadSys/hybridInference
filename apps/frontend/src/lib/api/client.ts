@@ -89,19 +89,29 @@ export function markAccountChanged(reason: AccountChangeReason): void {
 }
 
 /**
+ * Where /openinfra keeps, for the tab, the password to its fine history
+ * (src/app/openinfra/GrainControl.tsx). The other credential, besides the
+ * access token, that the console keeps in a tab's sessionStorage.
+ */
+export const OPENINFRA_HISTORY_PASSWORD_KEY = 'openinfra.history_password';
+
+/**
  * Keep this document signed out until it is replaced.
  *
  * For a page that runs a third-party script. A token the tab still holds from
- * an earlier page is dropped, and from now on the client mints none -- it never
- * refreshes, so a request that needs a session is refused unsent -- and
- * installs none: a sign-in answered anyway reloads the page, and its session
- * starts in the new document. Nothing clears it; the document ends instead.
+ * an earlier page is dropped, and so is the OpenInfra history password -- the
+ * tab's sessionStorage outlives the page that wrote it. From now on the client
+ * mints no token -- it never refreshes, so a request that needs a session is
+ * refused unsent -- and installs none: a sign-in answered anyway reloads the
+ * page, and its session starts in the new document. Nothing clears it; the
+ * document ends instead.
  */
 export function keepDocumentSignedOut(): void {
   keptSignedOut = true;
   sessionGeneration += 1;
   accessToken = null;
   sessionStorage.removeItem('access_token');
+  sessionStorage.removeItem(OPENINFRA_HISTORY_PASSWORD_KEY);
 }
 
 export function isDocumentKeptSignedOut(): boolean {
@@ -605,8 +615,14 @@ export async function jsonOrThrow<T>(resp: Response): Promise<T> {
         errorCode = 'INVALID_TOKEN';
       } else if (error.type === 'validation_error') {
         errorCode = 'VALIDATION_ERROR';
-      } else if (resp.status === 409) {
+      } else if (resp.status === 409 && lowerMessage.includes('registration failed')) {
+        // Sign-up's refusal of an address or number already taken, as the
+        // gateway words it ("Registration failed. Please try again."). Any
+        // other 409 keeps the gateway's sentence, which says which rule
+        // refused: keys that expired, a name in use, a row that changed.
         errorCode = 'USER_ALREADY_EXISTS';
+      } else if (resp.status === 409 && !errorMessage) {
+        errorCode = 'CONFLICT';
       } else if (resp.status === 401) {
         errorCode = 'INVALID_CREDENTIALS';
       } else if (

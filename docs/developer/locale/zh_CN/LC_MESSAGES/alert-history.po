@@ -950,11 +950,14 @@ msgstr ""
 
 #: ../developer/alert-history.md
 msgid ""
-"Invalid or unparseable body, JSON nested deeper than 16 levels, or an "
-"event over 64 KiB. `error.details` gives the index, field path and code, "
-"never the submitted value"
+"Invalid or unparseable body, JSON nested deeper than 16 levels, a string "
+"that is not valid Unicode (half of a surrogate pair without the other "
+"half, such as a lone `\\ud800` escape), or an event over 64 KiB. "
+"`error.details` gives the index, field path and code, never the submitted"
+" value"
 msgstr ""
-"请求体无效或无法解析、JSON 嵌套超过 16 层，或某个事件超过 64 KiB。`error.details` "
+"请求体无效或无法解析、JSON 嵌套超过 16 层、某个字符串不是有效的 Unicode（缺少另一半的代理项，例如单独的 "
+"`\\ud800` 转义），或某个事件超过 64 KiB。`error.details` "
 "给出索引、字段路径和错误码，绝不包含提交的值"
 
 #: ../developer/alert-history.md

@@ -197,5 +197,11 @@ describe('RootLayout runtime identity', () => {
     expect(renderToStaticMarkup(await RootLayout({ children: null }))).toContain(
       'data-signed-out="false"',
     );
+
+    // The name the gateway gives the cookie behind HTTPS (serving/auth/cookies.py).
+    state.cookies = ['__Host-refresh_token'];
+    expect(renderToStaticMarkup(await RootLayout({ children: null }))).toContain(
+      'data-signed-out="false"',
+    );
   });
 });

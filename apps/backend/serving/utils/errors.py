@@ -42,6 +42,13 @@ _SECRET_RE = re.compile(
 )
 _BEARER_RE = re.compile(r"(?i)bearer\s+[a-z0-9._~+/=-]+")
 
+#: What :func:`format_exception_for_db` ends an error it cut with. The cut falls
+#: where the length does, inside a word as readily as between two, so a reader
+#: that scrubs the error reads its end as cut
+#: (``serving.exceptions.user_safe_error_for_log``). Stored rows carry it, so it
+#: does not change.
+TRUNCATED_SUFFIX = "...[truncated]"
+
 
 def format_exception_for_db(exc: BaseException, max_len: int = 4000) -> str:
     """Return capped, secret-redacted operator-facing error text for api_logs.error.
@@ -49,7 +56,8 @@ def format_exception_for_db(exc: BaseException, max_len: int = 4000) -> str:
     Operators keep full provider context (status, message, URL, upstream body);
     only credentials are redacted. The user-facing endpoints scrub provider
     identity separately at read time. The upstream response body, when present,
-    is appended so the actual provider error survives into the log.
+    is appended so the actual provider error survives into the log. Text longer
+    than *max_len* is cut to that length, ending in :data:`TRUNCATED_SUFFIX`.
 
     The exception class name is always prefixed. It used to appear only when
     ``str(exc)`` was empty, so a message-less exception stayed identifiable but
@@ -71,8 +79,53 @@ def format_exception_for_db(exc: BaseException, max_len: int = 4000) -> str:
     value = _SECRET_RE.sub(r"\1\2[REDACTED]\3", value)
     value = _BEARER_RE.sub("Bearer [REDACTED]", value)
     if len(value) > max_len:
-        return value[: max_len - 14] + "...[truncated]"
+        return value[: max_len - len(TRUNCATED_SUFFIX)] + TRUNCATED_SUFFIX
     return value
+
+
+#: Longest text an error message spends naming a value a client sent
+#: (:func:`echoed_value`): more than any level, tool type or beta name.
+ECHOED_VALUE_MAX_CHARS = 64
+
+
+def echoed_value(value: Any, max_chars: int = ECHOED_VALUE_MAX_CHARS) -> str:
+    """Return ``repr(value)`` for an error message, cut to *max_chars* characters.
+
+    A refusal names the value it refuses, so the caller can find it in their
+    request. The value is the caller's and can be as long as the request: a
+    ``reasoning_effort`` of 16,000 spaces came back whole in the message, which
+    the request's row stores and the console scrubs again each time it shows
+    the row. A longer rendering ends in ``…`` where it was cut, and no more of
+    *value* is read than is shown.
+    """
+    shown = _repr_head(value, max_chars + 1)
+    if len(shown) <= max_chars:
+        return shown
+    return shown[: max_chars - 1] + "…"
+
+
+def _repr_head(value: Any, limit: int) -> str:
+    """Return ``repr(value)``, or a start of it at least *limit* characters long.
+
+    A text is cut before it is quoted, and a list or a dict stops at the item
+    that reaches *limit*, so the cost depends on *limit*, not on *value*.
+    """
+    if isinstance(value, str):
+        return repr(value[: max(limit, 0)])
+    if not isinstance(value, list | dict):
+        return repr(value)
+    pairs = isinstance(value, dict)
+    shown = "{" if pairs else "["
+    for item in value.items() if pairs else value:
+        if len(shown) >= limit:
+            return shown
+        if len(shown) > 1:
+            shown += ", "
+        if pairs:
+            key, item = item
+            shown += _repr_head(key, limit - len(shown)) + ": "
+        shown += _repr_head(item, limit - len(shown))
+    return shown + ("}" if pairs else "]")
 
 
 def _input_location(data: Any, loc: tuple[Any, ...], *, missing: bool) -> str:
@@ -112,21 +165,30 @@ def _either(messages: list[str]) -> str:
     return f"{' '.join(words[0][:shared])} {rest}"
 
 
+#: How many of a validation's errors :func:`summarize_validation_error` reads. A
+#: body can fail once per element it holds, a list of messages each with a few
+#: errors, and the summary names one problem: reading where each error is cost
+#: some 4 microseconds an error, half a second for a body of 1.6 MB.
+_MAX_SUMMARIZED_ERRORS = 64
+
+
 def summarize_validation_error(exc: ValidationError, data: Any) -> str:
     """Name the first problem in *data* that *exc* reports and where it is, never the input.
 
     ``messages.0.role: Input should be 'system', 'developer', 'user', 'assistant'
     or 'tool'``, with ``(and 2 more)`` when other places have problems too: enough
-    for a client to find what to fix. A union's alternatives become one problem
-    at the field (``stop: Input should be a valid string or list``). *data* is
-    the input that was validated; it is only used to tell field names from
-    union members. Chat completion 400s and batch item refusals both use it.
+    for a client to find what to fix. Only the first
+    :data:`_MAX_SUMMARIZED_ERRORS` errors are read, and past them the count is
+    ``(and more)``. A union's alternatives become one problem at the field
+    (``stop: Input should be a valid string or list``). *data* is the input that
+    was validated; it is only used to tell field names from union members. Chat
+    completion 400s and batch item refusals both use it.
     """
     errors = exc.errors(include_url=False, include_input=False, include_context=False)
     if not errors:
         return "invalid value"
     problems: dict[str, list[str]] = {}
-    for error in errors:
+    for error in errors[:_MAX_SUMMARIZED_ERRORS]:
         where = _input_location(
             data, tuple(error.get("loc", ())), missing=error.get("type") == "missing"
         )
@@ -137,9 +199,18 @@ def summarize_validation_error(exc: ValidationError, data: Any) -> str:
     where, messages = next(iter(problems.items()))
     message = _either(messages)
     text = f"{where}: {message}" if where else message
-    if len(problems) > 1:
+    if len(errors) > _MAX_SUMMARIZED_ERRORS:
+        text += " (and more)"
+    elif len(problems) > 1:
         text += f" (and {len(problems) - 1} more)"
     return text
 
 
-__all__ = ["categorize_exception", "format_exception_for_db", "summarize_validation_error"]
+__all__ = [
+    "ECHOED_VALUE_MAX_CHARS",
+    "TRUNCATED_SUFFIX",
+    "categorize_exception",
+    "echoed_value",
+    "format_exception_for_db",
+    "summarize_validation_error",
+]

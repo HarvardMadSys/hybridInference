@@ -622,6 +622,7 @@ async def test_the_debug_header_dump_masks_every_credential_header(caplog):
         b"cookie",
         b"api-key",
         b"x-on-behalf-of",
+        b"x-on-behalf-of-assertion",
         b"proxy-authorization",
         b"x-goog-api-key",
         b"x-custom-token",

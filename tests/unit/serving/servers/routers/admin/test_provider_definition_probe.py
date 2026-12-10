@@ -196,6 +196,8 @@ async def test_a_redirect_is_never_followed(upstream):
         '{"AccessKeyId": "ASIAEXAMPLE", "SecretAccessKey": "abc123"}',
         '{"detail": "internal service abc123"}',
         '["abc123"]',
+        # Nested deeper than the JSON parser goes, which raises RecursionError.
+        pytest.param("[" * 20_000 + "abc123", id="nested-deeper-than-the-parser"),
     ],
 )
 async def test_a_body_that_is_not_an_openai_error_is_never_echoed(upstream, body):

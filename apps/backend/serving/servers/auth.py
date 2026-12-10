@@ -17,6 +17,7 @@ from fastapi import Depends, Header, HTTPException, Request
 from serving import grants, organizations, quota
 from serving.accounting import get_accounting_policy, money_decimal
 from serving.audit import AuditActor, AuditTarget, audit_columns
+from serving.auth import on_behalf
 from serving.config.app_config import config_value
 from serving.config.settings import get_settings, has_role
 from serving.config.site_identity import get_site_identity
@@ -49,6 +50,7 @@ from serving.servers.deps import (
     get_operational_store,
     refuse_suspended_organization,
 )
+from serving.servers.request_body import decode_json_body
 from serving.spend_ledger import SPEND_CHECK_KEY, SpendCheck, ledger_for
 from serving.storage.base import OperationalStore
 from serving.storage.pools import DatabaseBusyError
@@ -437,6 +439,8 @@ def _refuse_suspended_organization(request: Request, identity: dict[str, Any]) -
                 # A live key of this account made the request.
                 "authenticated": True,
                 "credential_state": organizations.SUSPENDED_CODE,
+                # Made on the account's behalf: its probe marker is not honoured.
+                **on_behalf.acting_key(identity),
             },
         )
     )
@@ -830,6 +834,8 @@ def _user_context(
     than the key's owner (``X-On-Behalf-Of``), whose spend no key of theirs made.
     The key's model allowlist, when it has one, applies on the same condition
     (``key_allowed_models``, see :func:`serving.model_access.model_access_denial`).
+    Such an identity carries its capped role and the key that made the request
+    (:data:`serving.auth.on_behalf.ON_BEHALF_KEY_ID`), and so does the context.
 
     The account's user tags ride along (:func:`serving.user_tags.tag_context`):
     the concurrency cap and model allowlist they set apply to the attributed
@@ -902,6 +908,7 @@ def _user_context(
     project_allowed = identity.get("project_allowed_models")
     if api_key_id is not None and project_allowed is not None:
         context[PROJECT_ALLOWED_MODELS_KEY] = list(project_allowed)
+    context.update(on_behalf.acting_key(identity))
     return context
 
 
@@ -1124,11 +1131,15 @@ def _impersonation_service_key_hashes() -> frozenset[str]:
     """Key hashes permitted to act on behalf of another user via ``X-On-Behalf-Of``.
 
     Currently only the RAG doc-assistant service account (``RAG_API_KEY``): the
-    ``/v1/rag/chat`` handler authenticates the real end user by JWT, then embeds
-    the query and generates the answer via gateway self-calls under this single
-    key. Honoring the header for that key lets those self-calls attribute logs,
-    cost, quota, and per-user concurrency to the real end user instead of the
-    shared service account.
+    ``/v1/rag/chat`` handler authenticates the real end user by JWT (and
+    ``/v1/rag/mcp`` by API key), then embeds the query and generates the answer
+    via gateway self-calls under this single key. Honoring the header for that
+    key lets those self-calls attribute logs, cost, quota, and per-user
+    concurrency to the real end user instead of the shared service account.
+
+    The key alone is not enough: each self-call also carries the assertion the
+    gateway signed for it (:mod:`serving.auth.on_behalf`), which
+    :func:`_resolve_effective_identity` checks.
 
     Fails closed: an unset/blank ``RAG_API_KEY`` (or an unset ``API_KEY_SECRET``)
     yields an empty set, disabling impersonation entirely. Recomputed per call (a
@@ -1143,23 +1154,75 @@ def _impersonation_service_key_hashes() -> frozenset[str]:
         return frozenset()
 
 
+async def _requested_model(request: Request) -> Any:
+    """Return the model a request's JSON body names, or None when it cannot be read.
+
+    Decoded once here, its values counted first, and kept by the request
+    (:func:`~serving.servers.request_body.decode_json_body`): the route reads
+    the same object. A body of more values than a request needs is refused
+    here with the 413 the route would answer.
+    """
+    try:
+        body = await decode_json_body(request)
+    except HTTPException:
+        raise
+    except Exception:
+        return None
+    return body.get("model") if isinstance(body, dict) else None
+
+
+def _on_behalf_route(request: Request, on_behalf_of: str | None) -> str | None:
+    """Return the name a request carrying ``X-On-Behalf-Of`` is asserted by on its route.
+
+    None for a request without the header. A route that takes no request made
+    on a user's behalf (:data:`serving.auth.on_behalf.ROUTES`) refuses one with 400,
+    whatever key sent it, as the batch routes do: a request that asked to be
+    someone else's is served neither as theirs nor as its caller's.
+    """
+    if not on_behalf_of:
+        return None
+    route = on_behalf.route_name(request.method, request.url.path)
+    if route is None:
+        raise HTTPException(
+            status_code=400,
+            detail=f"X-On-Behalf-Of is not supported on {request.method} {request.url.path}",
+        )
+    return route
+
+
 async def _resolve_effective_identity(
     caller: dict[str, Any],
     caller_key_hash: str,
     on_behalf_of: str | None,
     op_store: Any,
+    *,
+    request: Request,
+    route: str | None,
 ) -> dict[str, Any]:
     """Return the identity a request is attributed to (caller, or an impersonated user).
 
-    Normally the caller. When a *trusted* service account (see
+    Normally the caller. When the *trusted* service account (see
     :func:`_impersonation_service_key_hashes`) sends
-    ``X-On-Behalf-Of: <user_id>`` for an existing active user, returns that
-    user's identity instead, so the request attributes to the real end user.
+    ``X-On-Behalf-Of: <user_id>`` for an existing active user, on *route*
+    (:func:`_on_behalf_route`), with the assertion the gateway signed for that
+    user and that route (:data:`serving.auth.on_behalf.ASSERTION_HEADER`,
+    :func:`serving.auth.on_behalf.asserted_model`), and the request's body names the
+    model it asserts, returns that user's identity instead, so the request
+    attributes to the real end user.
 
-    Fails safe to the caller for every off-nominal case — an untrusted caller,
-    a missing/blank target, an unknown or non-active user, or a store miss — so
-    the header can never misattribute a request to a user the caller could not
-    otherwise name, and a bad header never turns auth into a 500.
+    That identity is the user's in quotas, organization, disabled models and
+    tags, but its role is capped (:func:`serving.auth.on_behalf.capped_role`): never
+    above the role of the service account, never admin. It also names the key
+    that made the request (:data:`serving.auth.on_behalf.ON_BEHALF_KEY_ID`), so its
+    probe marker is never honoured.
+
+    The service account's request is refused (403) when the assertion does not
+    hold, and when the user it names is unknown or not active (an account
+    deactivated since the assistant signed for it): the key alone names
+    nobody, and a request that asked to be someone else's is never served as
+    the service account's instead. Another key's header is ignored, and the
+    request is that caller's own; so is a blank one. A bad header never turns
+    auth into a 500.
 
     A target whose organization is suspended is not such a case: its identity
     is returned with ``organization_suspended`` set, as a key lookup's row
@@ -1178,14 +1241,41 @@ async def _resolve_effective_identity(
             caller.get("user_id"),
         )
         return caller
+    asserted_model = (
+        None
+        if route is None
+        else on_behalf.asserted_model(
+            request.headers.get(on_behalf.ASSERTION_HEADER), user_id=on_behalf_of, route=route
+        )
+    )
+    # The body is read only once the assertion is known to be this gateway's:
+    # a made-up one is refused first, so holding the key does not let anyone
+    # have a body read and decoded outside the intake budget that bounds this
+    # before admission (serving/servers/concurrency.py).
+    if asserted_model is None or await _requested_model(request) != asserted_model:
+        logger.warning(
+            "Refusing X-On-Behalf-Of %r from the service account (user_id=%s): "
+            "no assertion of this gateway's holds for it",
+            on_behalf_of,
+            caller.get("user_id"),
+        )
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "X-On-Behalf-Of is honoured only with this gateway's own assertion "
+                "for that user, route and model"
+            ),
+        )
     target = await op_store.get_user_by_id(on_behalf_of) if op_store else None
     if not target or target.get("status") != "active":
         logger.warning(
-            "X-On-Behalf-Of target %r not found or inactive; "
-            "attributing request to the service account",
+            "Refusing X-On-Behalf-Of %r from the service account: no active user by that id",
             on_behalf_of,
         )
-        return caller
+        raise HTTPException(
+            status_code=403,
+            detail="X-On-Behalf-Of names no active user",
+        )
     # The end user's own quotas, daily and monthly, gate what is spent on their
     # behalf; their spend counters are keyed by user_id, so they meet the same
     # limits as their own key would.
@@ -1197,7 +1287,9 @@ async def _resolve_effective_identity(
     return {
         "user_id": target["id"],
         "user_name": target.get("user_name"),
-        "role": target.get("role"),
+        # The service account's role at most, and never admin: the request
+        # reaches no model, route pin or admin limit its own key could not.
+        "role": on_behalf.capped_role(target.get("role"), caller.get("role")),
         "quota_daily_cost_usd": daily,
         "quota_monthly_cost_usd": monthly,
         "quota_daily_cost_amount": daily_amount,
@@ -1213,6 +1305,8 @@ async def _resolve_effective_identity(
             key: target.get(key)
             for key in (USER_TAGS_KEY, TAG_MAX_CONCURRENT_KEY, TAG_ALLOWED_MODELS_KEY)
         },
+        # The key that made the request: its probe marker is not honoured.
+        on_behalf.ON_BEHALF_KEY_ID: caller["id"],
     }
 
 
@@ -1223,18 +1317,29 @@ async def _account_quotas(
 
     The account's quotas are stored on each of its API keys (any live one
     answers, :meth:`get_quota_context_for_user`). An account with no live key
-    has none stored, so it gets what its first key would: its role's default
-    daily quota and no monthly quota -- not the far larger default that a key
+    -- its owner revoked them, an administrator revoked, suspended or deleted
+    them, or they expired -- is held to the quota the account records, the
+    one its next key would take
+    (:meth:`~serving.storage.base.OperationalStore.get_account_quota`):
+    losing its keys never lifts a limit an administrator set. A daily quota
+    the record leaves NULL is read as its keys read it, the store's default
+    (``_DEFAULT_DAILY_QUOTA_USD``, $1000 a day), while the account holds key
+    rows, revoked ones included: a key added now would carry NULL too. Only
+    an account with no daily quota recorded and no key rows -- none ever
+    created, or every one deleted outright -- gets what its first key would:
+    its role's default daily quota, not the far larger default that a key
     row with no quota stands for. Either way its user tags' quotas hold it
-    (:func:`serving.user_tags.apply_tag_quotas`): the lookup folds them in, and
-    the role default is held to the ones *user*'s row carries.
+    (:func:`serving.user_tags.apply_tag_quotas`): the lookup folds them in,
+    and the recorded quota or the role default is held to the ones *user*'s
+    row carries.
 
     The last element is the organization the account is a member of, as the
     columns an identity carries it in (:data:`serving.organizations.ORGANIZATION_COLUMNS`),
-    empty for an account in none. The monthly quota of a member is the lower
-    of the account's own and what its organization has for it (the limit it
-    set for the member, else its default): from the same row for an account
-    with a key, read on its own for one without -- an administrator of the
+    empty for an account in none. The monthly quota is the account's own --
+    the recorded one, for an account with no live key -- and for a member the
+    lower of that and what its organization has for it (the limit it set for
+    the member, else its default): from the same row for an account with a
+    key, read on its own for one without -- an administrator of the
     organization sets a limit for a member that has no key too.
     """
     rows = await op_store.get_quota_context_for_user(user["id"])
@@ -1247,26 +1352,38 @@ async def _account_quotas(
             quota.native_limit(row, "quota_monthly_cost_amount", "quota_monthly_cost_usd"),
             organizations.columns_of(row),
         )
+    record = await op_store.get_account_quota(user["id"])
     scope = await organizations.spend_scope_of(op_store, user["id"]) or {}
-    # Imported here: the router imports this module.
-    from serving.config.runtime_settings import get_runtime_settings_instance
-    from serving.servers.routers.user_routes import get_default_daily_quota_for_role
+    if record is not None and (
+        record.get("quota_daily_cost_usd") is not None or record.get("has_key")
+    ):
+        # The daily quota a key added now would take (``create_key`` with
+        # ``inherit_account_quota``): NULL, the store's default, when the
+        # account's keys carry no quota.
+        daily = record.get("quota_daily_cost_usd")
+        daily_amount = quota.native_limit(record, "quota_daily_cost_amount", "quota_daily_cost_usd")
+    else:
+        # Imported here: the router imports this module.
+        from serving.config.runtime_settings import get_runtime_settings_instance
+        from serving.servers.routers.user_routes import get_default_daily_quota_for_role
 
-    try:
-        runtime_settings = get_runtime_settings_instance()
-    except RuntimeError:
-        runtime_settings = None
-    role = user.get("role") or "free"
-    daily = await get_default_daily_quota_for_role(role, runtime_settings)
+        try:
+            runtime_settings = get_runtime_settings_instance()
+        except RuntimeError:
+            runtime_settings = None
+        role = user.get("role") or "free"
+        daily = await get_default_daily_quota_for_role(role, runtime_settings)
+        daily_amount = get_accounting_policy().from_usd(daily)
+    # The account's own monthly quota, and for a member its organization's
+    # limit (which already counts the record, but not a revoked key's copy):
+    # the lower holds.
+    monthly, monthly_amount = _lowest_monthly_quota(record or {}, scope)
     held = apply_tag_quotas(
         {
             "quota_daily_cost_usd": daily,
-            "quota_daily_cost_amount": get_accounting_policy().from_usd(daily),
-            # The organization's limit for the member, if any.
-            "quota_monthly_cost_usd": scope.get("quota_monthly_cost_usd"),
-            "quota_monthly_cost_amount": quota.native_limit(
-                scope, "quota_monthly_cost_amount", "quota_monthly_cost_usd"
-            ),
+            "quota_daily_cost_amount": daily_amount,
+            "quota_monthly_cost_usd": monthly,
+            "quota_monthly_cost_amount": monthly_amount,
             TAG_QUOTA_DAILY_KEY: user.get(TAG_QUOTA_DAILY_KEY),
             TAG_QUOTA_MONTHLY_KEY: user.get(TAG_QUOTA_MONTHLY_KEY),
         }
@@ -1278,6 +1395,23 @@ async def _account_quotas(
         held["quota_monthly_cost_amount"],
         organizations.columns_of(scope),
     )
+
+
+def _lowest_monthly_quota(*rows: dict[str, Any]) -> tuple[Any, Decimal | None]:
+    """The lowest monthly quota *rows* hold, ``(usd, native amount)``; ``(None, None)`` for none.
+
+    Compared in the ledger currency, a row without its native amount read at
+    the fixed rate (:func:`serving.quota.native_limit`); a row whose quota is
+    NULL sets none.
+    """
+    lowest: tuple[Any, Decimal | None] = (None, None)
+    for row in rows:
+        amount = quota.native_limit(row, "quota_monthly_cost_amount", "quota_monthly_cost_usd")
+        if amount is None or (lowest[1] is not None and lowest[1] <= amount):
+            continue
+        usd = row.get("quota_monthly_cost_usd")
+        lowest = (get_accounting_policy().to_usd(amount) if usd is None else usd, amount)
+    return lowest
 
 
 # The only routes an agent-job token may reach. An allowlist rather than a
@@ -1342,12 +1476,18 @@ def _quota_exceeded(
     user_id: str,
     role: str,
     refusal: quota.BudgetRefusal,
+    context: dict[str, Any] | None = None,
 ) -> HTTPException:
     """Log the budget rejection and return the 429 every quota-gated route answers.
 
     The refusal's ``*_usd`` values keep their USD meaning; a refusal decided in
     the native ledger also carries the exact native amounts, which the shared
     builder reports with the ``X-Accounting-Currency`` header.
+
+    *context*, the identity the request was authenticated as, carries the key
+    that made a request on the user's behalf
+    (:data:`serving.auth.on_behalf.ON_BEHALF_KEY_ID`) into the rejection log, so its
+    probe marker is not honoured and the rejection is logged.
     """
     error_code = (
         "quota_exceeded" if refusal.scope == "account" else f"{refusal.scope}_budget_exceeded"
@@ -1373,6 +1513,7 @@ def _quota_exceeded(
                 # The caller passed key auth to reach the quota gate, so
                 # the rejection log's probe-trust check sees a real key.
                 "authenticated": True,
+                **on_behalf.acting_key(context),
             },
         )
     )
@@ -1393,13 +1534,19 @@ async def verify_api_key(
     """Verify API key and enforce quotas.
 
     Returns user context dict with user_id, role, etc.
-    Raises HTTPException(401/403/429) on auth/quota failures.
+    Raises HTTPException(400/401/403/429) on auth/quota failures.
 
-    A trusted service account may present ``X-On-Behalf-Of: <user_id>`` to
-    attribute the request (logs, cost, quota, concurrency) to that end user
-    instead of to itself; see :func:`_resolve_effective_identity`. The presented
-    key is still what is authenticated and rate-limited at the transport layer.
+    The docs assistant's service account may present ``X-On-Behalf-Of:
+    <user_id>``, with the assertion the gateway signed for that user, route and
+    model, to attribute the request (logs, cost, quota, concurrency) to that end
+    user instead of to itself; see :func:`_resolve_effective_identity`. Only
+    the routes in :data:`serving.auth.on_behalf.ROUTES` take the header; every other
+    route refuses it with 400. The presented key is still what is authenticated
+    and rate-limited at the transport layer.
     """
+    # A header parameter left out of a direct call is its FastAPI default.
+    on_behalf_of = x_on_behalf_of if isinstance(x_on_behalf_of, str) else None
+    on_behalf_route = _on_behalf_route(request, on_behalf_of)
     # Agent-sandbox capability tokens (issue #1041) are a distinct credential
     # namespace (``ajt.`` vs ``hyi-``) resolved against the job fence rather
     # than the api_keys table, so the sandbox never needs a second credential
@@ -1465,7 +1612,7 @@ async def verify_api_key(
     # Before the first read of the spend counters: see SpendCheck.read_at.
     spend_read_at = time.monotonic()
     caller, key_hash, caller_spend = await _authenticate_by_api_key(
-        request, authorization, x_api_key, op_store, want_spend=not x_on_behalf_of
+        request, authorization, x_api_key, op_store, want_spend=not on_behalf_of
     )
     # The presented key is always the one whose last_used we touch, even when the
     # request is attributed to another user via X-On-Behalf-Of.
@@ -1475,7 +1622,14 @@ async def verify_api_key(
     # user when a trusted service account (the RAG doc-assistant) acts on their
     # behalf. Everything below — quota gate, cost counter, returned context —
     # keys off this identity, so log attribution and per-user concurrency follow.
-    identity = await _resolve_effective_identity(caller, key_hash, x_on_behalf_of, op_store)
+    identity = await _resolve_effective_identity(
+        caller,
+        key_hash,
+        on_behalf_of,
+        op_store,
+        request=request,
+        route=on_behalf_route,
+    )
     effective_user_id = identity["user_id"]
     if identity is not caller:
         # The account the request is charged to is refused like its own key
@@ -1509,6 +1663,7 @@ async def verify_api_key(
             user_id=effective_user_id,
             role=identity.get("role") or "free",
             refusal=refusal,
+            context=identity,
         )
 
     # Update last_used timestamp on the presented key — fire-and-forget

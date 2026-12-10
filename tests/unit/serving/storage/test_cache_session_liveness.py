@@ -32,6 +32,7 @@ def inner() -> MagicMock:
         "revoke_user_sessions",
         "revoke_session_by_sid",
         "attach_browser_session_account",
+        "sign_in_to_browser_session",
         "detach_browser_session_account",
         "revoke_browser_session",
         "suspend_user",
@@ -92,10 +93,21 @@ async def test_the_answer_expires(cached, inner, monkeypatch):
             ("browser-1",),
             {"user_id": "u1", "auth_session_id": "s"},
         ),
+        (
+            "sign_in_to_browser_session",
+            ("browser-1",),
+            {
+                "user_id": "u1",
+                "auth_session_id": "s",
+                "current_secret_hash": "read",
+                "new_secret_hash": "new",
+                "expires_at": None,
+            },
+        ),
         ("suspend_user", ("u1",), {}),
         ("delete_user", ("u1",), {}),
         ("hard_delete_user", ("u1",), {"claim_token": "claim"}),
-        ("redeem_reset_token", ("emailed-link",), {"password_hash": "hashed"}),
+        ("redeem_reset_token", ("link-hash",), {"password_hash": "hashed"}),
     ],
 )
 async def test_an_accounts_revocation_forgets_its_sessions_only(cached, inner, write, args, kwargs):
@@ -182,6 +194,18 @@ async def test_writes_still_return_what_the_store_returned(cached, inner):
         await cached.attach_browser_session_account("browser-1", user_id="u1", auth_session_id="s")
         is False
     )
+    inner.sign_in_to_browser_session.return_value = "changed"
+    assert (
+        await cached.sign_in_to_browser_session(
+            "browser-1",
+            user_id="u1",
+            auth_session_id="s",
+            current_secret_hash="read",
+            new_secret_hash="new",
+            expires_at=None,
+        )
+        == "changed"
+    )
 
 
 async def test_a_revocation_racing_a_lookup_wins(cached, inner):
@@ -215,7 +239,7 @@ async def test_a_password_reset_forgets_the_accounts_cached_row(cached, inner):
     await cached.get_user_by_id("u1")
     inner.get_user_by_id.return_value = {"id": "u1", "password_hash": "hashed"}
 
-    await cached.redeem_reset_token("emailed-link", password_hash="hashed")
+    await cached.redeem_reset_token("link-hash", password_hash="hashed")
 
     assert (await cached.get_user_by_id("u1"))["password_hash"] == "hashed"
     assert inner.get_user_by_id.await_count == 2
@@ -227,7 +251,9 @@ async def test_a_refused_reset_link_forgets_nothing(cached, inner, outcome):
     await cached.session_is_live("u1", "sess_a")
     inner.session_is_live.reset_mock()
 
-    assert (await cached.redeem_reset_token("dead-link", password_hash="hashed")).outcome == outcome
+    assert (
+        await cached.redeem_reset_token("dead-link-hash", password_hash="hashed")
+    ).outcome == outcome
 
     assert await cached.session_is_live("u1", "sess_a") is True
     inner.session_is_live.assert_not_awaited()

@@ -14,6 +14,7 @@ import pytest
 from fastapi import HTTPException
 from fastapi.routing import APIRoute, _IncludedRouter
 from starlette.datastructures import Headers
+from starlette.requests import Request
 
 from serving.adapters.upstream_limiter import EngineDeclined
 from serving.config.experiments import EXPERIMENTS_ENABLED_KEY
@@ -35,6 +36,7 @@ from tests.fixtures.experiments import (
     model_config,
     until,
 )
+from tests.fixtures.request_bodies import record_decodes, with_too_many_values
 
 #: The routes an experiment copies, and the surface each serves.
 COVERED = {
@@ -214,6 +216,33 @@ async def test_a_body_naming_no_model_is_answered_as_before_and_never_copied(con
     assert not gw.runner.counts
 
 
+@pytest.mark.parametrize("admission", ["gate", "skipped"])
+@pytest.mark.parametrize("path", list(COVERED))
+async def test_a_body_of_too_many_values_is_refused_undecoded_and_never_copied(
+    path, admission, monkeypatch
+):
+    """The gate refuses it on its bytes; without the gate, the copy skips it and the handler refuses it."""
+    candidate = _candidate()
+    gw = await gateway(candidate, user_ctx=CALLER)
+    if admission == "skipped":
+        gw.app.dependency_overrides[enforce_user_concurrency] = lambda: None
+    decoded = record_decodes(monkeypatch)
+    content = with_too_many_values(
+        {"model": MODEL, "messages": [{"role": "user", "content": "Hi"}], "max_tokens": 8}
+    )
+    try:
+        response = await gw.post(path, content=content)
+    finally:
+        await gw.close()
+    assert response.status_code == 413
+    assert response.json()["error"]["type"] == "request_too_large"
+    assert decoded == []
+    assert gw.prod.calls == []
+    assert candidate.calls == []
+    assert gw.store.rows == []
+    assert not gw.runner.counts
+
+
 async def test_the_legacy_completions_shadow_reads_the_prompt_as_it_was_sent():
     """The handler rewrites its cached body in place; the shadow parses the bytes sent."""
     candidate = _candidate()
@@ -371,3 +400,32 @@ async def test_a_batch_item_that_raised_or_was_abandoned_is_paired_with_how_it_e
 
 def test_the_batch_targets_copied_are_the_chat_shaped_ones():
     assert edge.BATCH_SURFACES == {"chat": "chat", "responses": "responses"}
+
+
+# -- the copy's own read ----------------------------------------------------------
+
+
+async def test_the_copy_leaves_a_body_of_too_many_values_undecoded(monkeypatch):
+    """A body nothing decoded first is counted before the copy reads it, and not copied."""
+    decoded = record_decodes(monkeypatch)
+    body = with_too_many_values({"model": MODEL, "messages": []})
+    delivered = False
+
+    async def receive():
+        nonlocal delivered
+        if delivered:
+            return {"type": "http.disconnect"}
+        delivered = True
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/v1/chat/completions",
+        "headers": [(b"content-type", b"application/json")],
+        "query_string": b"",
+    }
+    runner = _Runner()
+    assert await edge._take(runner, Request(scope, receive), CALLER, "chat", False) is None
+    assert runner.captures == []
+    assert decoded == []

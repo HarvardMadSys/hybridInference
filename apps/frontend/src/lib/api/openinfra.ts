@@ -46,7 +46,6 @@ export interface OpenInfraGpu {
   region: string | null;
   cluster: string | null;
   gpu_index: number;
-  uuid: string | null;
   name: string | null;
   driver: string | null;
   memory_total_mb: number | null;
@@ -61,7 +60,6 @@ export interface OpenInfraGpu {
   clocks_mem_mhz: number | null;
   ecc_errors: number | null;
   pstate: string | null;
-  processes: unknown;
   status: OpenInfraStatus;
   last_seen_at: number;
   tensor_active: number | null;
@@ -84,7 +82,6 @@ export interface OpenInfraEngine {
   region: string | null;
   name: string | null;
   model_name: string | null;
-  endpoint: string | null;
   engine: string | null;
   status: OpenInfraStatus;
   /** Comma-separated indexes of the node's GPUs this engine runs on. */
@@ -328,8 +325,10 @@ export function getOpenInfraDashboard(): Promise<OpenInfraResult<OpenInfraDashbo
 }
 
 /**
- * Fetch every request event kept for the engine `engine` (its id). `unavailable`
- * when the deployment does not publish OpenInfra, or no such engine reported.
+ * Fetch every request event kept for the engine `engine`: the id the dashboard
+ * lists it under, which for an engine named by its address is its alias.
+ * `unavailable` when the deployment does not publish OpenInfra, or no such
+ * engine reported.
  */
 export function getOpenInfraRequests(engine: string): Promise<OpenInfraResult<OpenInfraRequests>> {
   const query = new URLSearchParams({ engine });

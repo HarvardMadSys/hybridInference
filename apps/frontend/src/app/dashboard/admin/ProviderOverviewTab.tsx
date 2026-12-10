@@ -16,7 +16,7 @@ import {
   probeProviderDefinition,
   updateProviderDefinition,
 } from '@/lib/api/admin';
-import { getErrorMessage } from '@/lib/utils/errors';
+import { conflictMessage, getErrorMessage } from '@/lib/utils/errors';
 import { diffFields } from '@/components/features/admin/confirm/ChangeList';
 import { EditBar } from '@/components/features/admin/confirm/EditBar';
 import {
@@ -131,6 +131,10 @@ interface AddProviderModalProps {
 function AddProviderModal({ open, onClose, onCreated }: AddProviderModalProps) {
   const toast = useAccountToast();
   const writes = useConfirmAction();
+  // The new provider's Base URL receives requests and its key: the administrator confirms it.
+  const password = useRef('');
+  const withoutPassword = useConfirmsWithoutPassword();
+  const spendSso = useSpendAdminSso();
   const [displayName, setDisplayName] = useState('');
   const [provider, setProvider] = useState('');
   const [providerTouched, setProviderTouched] = useState(false);
@@ -168,6 +172,7 @@ function AddProviderModal({ open, onClose, onCreated }: AddProviderModalProps) {
     setProbeModelId('');
     resetProbe();
     setSaveError(null);
+    password.current = '';
   }, []);
 
   useEffect(() => {
@@ -205,11 +210,16 @@ function AddProviderModal({ open, onClose, onCreated }: AddProviderModalProps) {
     }
   };
 
-  // The probe has checked the form, so Add provider writes it at once; a failure
-  // stays in the form with the typed key masked out.
+  // The probe has checked the form, so Add provider writes it at once, with the
+  // confirmation; a failure stays in the form with the typed key masked out.
   const onSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!canSave) return;
+    const given = password.current;
+    if (!given && !withoutPassword) {
+      setSaveError('Enter your password to add this provider.');
+      return;
+    }
     const payload = {
       provider: provider.trim(),
       display_name: displayName.trim(),
@@ -218,13 +228,19 @@ function AddProviderModal({ open, onClose, onCreated }: AddProviderModalProps) {
       api_key: apiKey.trim(),
       api_key_label: apiKeyLabel.trim() || null,
       probe_model_id: probeModelId.trim(),
+      // Sent with the provider, so the gateway need not ask: '' when a code or a
+      // fresh single sign-on confirms instead of the password.
+      password: withoutPassword ? '' : given,
     };
     setSaveError(null);
     const failure = await writes.perform({
       run: async () => {
-        await createProviderDefinition(payload).catch((err: unknown) => {
-          throw new Error(withoutSecret(getErrorMessage(err), payload.api_key));
+        await spendSso(() => createProviderDefinition(payload)).catch((err: unknown) => {
+          // A refused name says why in the gateway's own words.
+          const reason = conflictMessage(err) ?? getErrorMessage(err);
+          throw new Error(withoutSecret(reason, payload.api_key));
         });
+        password.current = '';
         toast.success('Provider added');
         await onCreated();
         onClose();
@@ -379,6 +395,13 @@ function AddProviderModal({ open, onClose, onCreated }: AddProviderModalProps) {
                 )}
               </div>
             )}
+            <div className="space-y-1">
+              <p className="text-[12px] text-gray-700">
+                Requests routed to this provider, and the API key stored for it, go to its Base URL.
+                {withoutPassword ? null : ' Confirm adding it with your password.'}
+              </p>
+              <ReauthPassword valueRef={password} label="Your password" />
+            </div>
             {saveError ? (
               <p
                 className="rounded-lg bg-red-50 px-3 py-2 text-[12px] text-red-600 [overflow-wrap:anywhere]"
@@ -783,6 +806,10 @@ export function ProviderOverviewTab({
   // The table needs ~980px plus the page gutters; narrower windows get cards.
   const narrow = useNarrow(1099);
   const confirmation = useConfirmAction();
+  // Deleting a built-in provider rewrites the model catalog: the administrator confirms it.
+  const deletePassword = useRef('');
+  const withoutPassword = useConfirmsWithoutPassword();
+  const spendSso = useSpendAdminSso();
   const [providers, setProviders] = useState<ProviderDefinitionItem[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -837,29 +864,46 @@ export function ProviderOverviewTab({
   }, [loaded, providers, routingProviders]);
 
   const requestDelete = (provider: ProviderDefinitionItem) => {
+    const custom = provider.source === 'custom';
+    deletePassword.current = '';
     confirmation.request({
       title: `Delete provider “${provider.display_name}”?`,
       confirmLabel: 'Delete provider',
       busyLabel: 'Deleting…',
       tone: 'danger',
       requireText: provider.provider,
-      body:
-        provider.source === 'custom' ? (
-          <p>
-            This removes the custom provider definition {provider.provider} and its stored provider
-            keys ({formatCount(provider.keys_count, 'key')}). This cannot be undone.
-          </p>
-        ) : (
+      body: custom ? (
+        <p>
+          This removes the custom provider definition {provider.provider} and its stored provider
+          keys ({formatCount(provider.keys_count, 'key')}). This cannot be undone.
+        </p>
+      ) : (
+        <div className="space-y-2">
           <p>
             This removes the built-in provider {provider.provider} from the model catalog: its
             routes are deleted, models left without a route are removed, and its stored provider
             keys ({formatCount(provider.keys_count, 'key')}) are deleted. It stops serving
             immediately, and its catalog routes are not registered again after the next restart.
             This cannot be undone.
+            {withoutPassword ? null : ' Confirm with your password.'}
           </p>
-        ),
+          <ReauthPassword valueRef={deletePassword} label="Your password" />
+        </div>
+      ),
       run: async () => {
-        await deleteProviderDefinition(provider.provider);
+        if (custom) {
+          await deleteProviderDefinition(provider.provider);
+        } else {
+          const given = deletePassword.current;
+          if (!given && !withoutPassword) {
+            throw new Error('Enter your password to delete this provider.');
+          }
+          // An empty password: a code or a fresh single sign-on confirms instead.
+          await spendSso(() =>
+            deleteProviderDefinition(provider.provider, withoutPassword ? '' : given),
+          );
+          deletePassword.current = '';
+        }
         toast.success('Provider deleted');
         await registryChanged();
       },

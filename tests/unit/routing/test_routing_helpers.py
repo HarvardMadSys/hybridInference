@@ -5,10 +5,15 @@ from __future__ import annotations
 import json
 from types import SimpleNamespace
 
+import aiohttp
 import pytest
 
 from routing.streaming import has_non_empty_content
 from routing.telemetry import failed_attempt, routing_chunk
+
+_KEYED_URL = (
+    "https://generativelanguage.example.com/v1beta/models/m:generateContent?key=not-a-real-key"
+)
 
 
 def _adapter(
@@ -53,6 +58,46 @@ def test_failed_attempt_preserves_hedge_string_coercion():
 
     assert attempt["provider"] == "123"
     assert attempt["endpoint_id"] == "456"
+
+
+@pytest.mark.parametrize(
+    ("exc", "error"),
+    [
+        (ValueError(f"fetch failed for {_KEYED_URL} (500)"), "fetch failed for (500)"),
+        (
+            ValueError("Bearer sk-test-abcdefghijklmnopqrstuvwxyz refused"),
+            "Bearer [REDACTED] refused",
+        ),
+        (ValueError(_KEYED_URL), "ValueError"),
+        (ConnectionResetError(), "ConnectionResetError"),
+    ],
+)
+def test_failed_attempt_keeps_its_error_as_operators_are_shown_it(exc, error):
+    """The request log keeps every attempt, so no URL, query or key is kept."""
+    assert failed_attempt(None, exc)["error"] == error
+
+
+def test_failed_attempt_keeps_an_upstream_rejection_by_its_message():
+    """``str()`` of an aiohttp rejection names the request's URL, key included."""
+    exc = aiohttp.ClientResponseError(
+        request_info=SimpleNamespace(real_url=_KEYED_URL),
+        history=(),
+        status=503,
+        message="Service Unavailable",
+    )
+    assert "key=" in str(exc)
+
+    attempt = failed_attempt(None, exc)
+
+    assert attempt["error"] == "Service Unavailable"
+    assert attempt["status_code"] == 503
+
+
+def test_failed_attempt_keeps_the_start_of_a_long_error():
+    attempt = failed_attempt(None, RuntimeError("upstream said " + "x" * 100_000))
+
+    assert attempt["error"].startswith("upstream said x")
+    assert len(attempt["error"]) <= 500
 
 
 def test_routing_chunk_preserves_framing_fields_and_order():

@@ -18,6 +18,7 @@ translation logic, different upstream auth/path.
 from __future__ import annotations
 
 import json
+import re
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -32,10 +33,12 @@ from serving.http import (
 from serving.servers.sse import SSEFrameTooLarge, SSEMessage, SSEParser
 from serving.stream import done_sentinel
 from serving.utils import context as req_ctx
+from serving.utils.errors import echoed_value
 from serving.utils.logging import get_logger
+from serving.utils.tokens import dispatched_output_cap
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, AsyncIterator
+    from collections.abc import AsyncGenerator, AsyncIterator, Iterator
     from contextlib import AbstractAsyncContextManager
 
 from .base import BaseAdapter
@@ -52,7 +55,7 @@ from .claude_format import (
     parse_response_content,
     parse_usage,
 )
-from .dispatch_watch import report_first_token
+from .dispatch_watch import report_first_token, report_hidden_reasoning
 from .openai_compat import _key_pool_provider_label, completion_timeout_s
 from .upstream_limiter import UpstreamSlot, upstream_slot
 
@@ -133,6 +136,35 @@ def _is_generated_output(event: dict[str, Any]) -> bool:
     )
 
 
+#: Content blocks of reasoning the stream bills as output but counts only in the
+#: ``message_delta`` that ends it: omitted or summarized ``thinking``, and
+#: ``redacted_thinking``.
+_REASONING_BLOCKS = ("thinking", "redacted_thinking")
+
+
+def _opens_reasoning(message: SSEMessage) -> bool:
+    """Return whether one passthrough event opens a ``thinking`` or ``redacted_thinking`` block.
+
+    Only a ``content_block_start`` can, so the deltas that make up nearly all of
+    a stream are passed over without being parsed.
+    """
+    if message.event not in (None, "content_block_start"):
+        return False
+    for payload in _data_lines(message):
+        if "content_block_start" not in payload:
+            continue
+        try:
+            event = json.loads(payload)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict) or event.get("type") != "content_block_start":
+            continue
+        block = event.get("content_block")
+        if isinstance(block, dict) and block.get("type") in _REASONING_BLOCKS:
+            return True
+    return False
+
+
 def _count_usage(message: SSEMessage, usage: dict[str, int]) -> None:
     """Fold the usage counts in one passthrough event into *usage*."""
     from serving.adapters.anthropic_translator import extract_anthropic_usage_from_sse
@@ -144,18 +176,56 @@ def _count_usage(message: SSEMessage, usage: dict[str, int]) -> None:
 
 # -- What the native passthrough refuses ---------------------------------------
 #
-# The passthrough forwards the caller's body and ``anthropic-beta`` header. Some
-# of what they can ask for runs on the provider's servers and is billed per use
-# on top of tokens -- web search, web fetch, code execution containers, tool
-# search, the advisor (a second model), MCP connectors, Agent Skills -- and none
-# of it reaches the gateway's billing: the usage it reads is input and output
-# tokens. Until the gateway can price that work, such a request is refused,
-# before anything is sent, rather than served at the operator's expense.
+# The passthrough forwards the caller's body and ``anthropic-beta`` header, and
+# billing reads four counts from the response's top-level usage -- input,
+# output, cache reads and cache writes -- each at the route's one price for its
+# class (``serving.storage.utils.calculate_cost``). Whatever a request can ask
+# for that the provider bills outside those counts, or above those prices, would
+# be served at the operator's expense, so such a request is refused, before
+# anything is sent:
+#
+# - Server tools -- web search, web fetch, code execution containers, tool
+#   search, the advisor (a second model), MCP connectors, Agent Skills -- run on
+#   the provider's servers and are billed per use on top of tokens.
+# - Compaction (a ``compact_*`` context edit, or the ``compaction`` field) and
+#   server-side ``fallbacks`` run further model calls, reported only in
+#   ``usage.iterations``: a compaction pass over the whole history, an attempt a
+#   fallback replaced, the fallback itself at another model's rates.
+# - Fast mode (``speed``), US-only inference (``inference_geo``), a one-hour
+#   cache (``cache_control.ttl``) and the 1M-context beta are billed at a
+#   multiple of the prices a route is configured with.
+#
+# The checks fail closed where the provider names billed work: a top-level
+# field, a beta, a tool type, a context edit, a kind of review or a key of one
+# (``safeguards``) and a cache marker key not known to cost only the tokens
+# billing reads are refused, so an option the provider adds there later is
+# refused until it is reviewed here, never forwarded unpriced. A beta, tool type
+# or context edit passes only as a whole name: a reviewed family and a date.
+# Another name that merely starts with a reviewed family's
+# (``prompt-caching-premium-...``) is a feature nobody has reviewed. What the
+# checks read must also have the API's JSON type -- ``tools`` an array of
+# objects, ``context_management`` an object, a cache marker an object -- or the
+# request is refused: in another form it could not be checked.
+#
+# Below those names the checks do not fail closed: what a forwarded field holds
+# is not read key by key -- the settings of ``output_config``, ``thinking``,
+# ``tool_choice``, ``metadata`` and ``diagnostics``, the options of a
+# ``clear_*`` edit, the context a review reads. None reviewed so far is billed
+# outside the four counts, but one added later would pass unreviewed. Billed
+# options have so far come as a field, beta or type of their own, as ``speed``
+# and ``fallbacks`` did, which the checks above refuse until they are reviewed.
+#
+# A refusal names what it refuses, often the caller's own text, and is logged
+# and stored with the request: that text is shown escaped and cut
+# (:func:`_shown`, :func:`_dotted`).
 
-#: Anthropic-defined tool types the *client* executes: Claude asks for the call
-#: and the caller runs it, as with a custom tool, so the request costs only its
-#: tokens. Every other ``type`` is refused, a future server tool included.
-_CLIENT_TOOL_TYPE_PREFIXES = ("bash_", "text_editor_", "memory_", "computer_")
+#: Anthropic-defined tool types the *client* executes, each a family and its
+#: date (``bash_20250124``): Claude asks for the call and the caller runs it,
+#: as with a custom tool, so the request costs only its tokens. Every other
+#: ``type`` is refused, a future server tool included.
+_CLIENT_TOOL_TYPE = re.compile(
+    r"(?:bash|text_editor|memory|computer|computer_toolset|browser_toolset)_[0-9]{8}"
+)
 #: Top-level fields that set the provider's servers to work: MCP connectors, and
 #: the code-execution container Agent Skills run in.
 _SERVER_SIDE_FIELDS = ("mcp_servers", "container")
@@ -168,14 +238,174 @@ _SERVER_TOOL_BETA_PREFIXES = (
     "advisor-tool-",
     "skills-",
 )
+#: Top-level fields forwarded as sent: each costs at most the tokens billing
+#: reads. ``cache_control``, ``context_management``, ``speed``,
+#: ``inference_geo``, ``service_tier`` and ``safeguards`` pass only with the
+#: values :func:`refuse_unpriced_options` accepts, and the server-side fields
+#: only as null (:func:`refuse_server_tools`). Every other field is refused:
+#: ``fallbacks``, ``compaction`` and whatever comes next.
+_FORWARDED_FIELDS = frozenset(
+    {
+        "model",
+        "messages",
+        "max_tokens",
+        "system",
+        "metadata",
+        "stop_sequences",
+        "stream",
+        "temperature",
+        "top_p",
+        "top_k",
+        "tools",
+        "tool_choice",
+        "thinking",
+        "output_config",
+        "output_format",
+        # Why a request missed the cache; reported, not billed.
+        "diagnostics",
+        # Redeems a refused request's credit, which only lowers what the retry
+        # is billed.
+        "fallback_credit_token",
+        "cache_control",
+        "context_management",
+        "speed",
+        "inference_geo",
+        "service_tier",
+        "safeguards",
+        *_SERVER_SIDE_FIELDS,
+    }
+)
+#: The kinds of review ``safeguards`` may ask for. ``dangerous_tool_use``, with
+#: a ``dangerous-tool-use-`` beta, is the review of a Claude Code auto-mode
+#: session's tool calls: the provider runs it as part of the request, at no
+#: charge, and returns its verdicts in the response's ``safeguard_results``,
+#: which the passthrough returns unchanged. Refused, Claude Code checks each
+#: tool call with a classifier request of its own, billed as tokens, or, with
+#: its feature-flag fetching turned off, cannot check them at all. Its
+#: ``classifier_context`` is the data the review reads. Another kind of review
+#: is refused until it is reviewed here.
+_SAFEGUARD_TYPES = frozenset({"dangerous_tool_use"})
+#: What a ``safeguards`` entry may hold: its kind, and the context the review
+#: reads. Another key asks the review for something nobody has reviewed here.
+_SAFEGUARD_KEYS = frozenset({"type", "classifier_context"})
+#: The ``service_tier`` values: the provider account's own tier, the default
+#: (``auto``), or standard capacity only. A tier added later may be priced
+#: otherwise, and is refused until it is reviewed.
+_SERVICE_TIERS = frozenset({"auto", "standard_only"})
+#: Context-editing strategies that only clear content from what the model reads,
+#: so cost nothing the input count does not show, each a strategy and its date.
+#: ``compact_*`` summarizes it with another model call, and an unknown strategy
+#: is refused too.
+_FREE_CONTEXT_EDIT = re.compile(r"(?:clear_tool_uses|clear_thinking)_[0-9]{8}")
+#: What a cache marker may hold: its ``type``, which must be ``ephemeral``, its
+#: lifetime and its scope. Any other key asks for something nobody has reviewed.
+_CACHE_MARKER_KEYS = frozenset({"type", "ttl", "scope"})
+#: The cache lifetime ``input_cache_writes`` prices: five minutes, the default.
+#: A one-hour write is billed at twice the base input price.
+_PRICED_CACHE_TTL = "5m"
+#: The cache scope a marker may name (beta ``prompt-caching-scope``), the one
+#: Claude Code sends: it decides which requests may read the entry, which is
+#: still written and read as cache writes and reads. Another scope is refused
+#: until it is reviewed.
+_CACHE_SCOPE = "global"
+#: Beta families known to cost nothing beyond the tokens billing reads. A beta
+#: passes when it is one of them followed by a date, as ``effort-2025-11-24`` and
+#: ``claude-code-20250219`` are (:data:`_FREE_BETA`), so that a later version of
+#: a reviewed feature passes and nothing else does. Every other beta is refused:
+#: ``compact-``, ``server-side-fallback-``, ``fast-mode-``,
+#: ``extended-cache-ttl-``, ``context-1m-`` (long-context prices) and any beta
+#: not reviewed here. What Claude Code sends by default is among them, as
+#: captured from its requests (``tests/fixtures/claude_code_requests``).
+_FREE_BETA_FAMILIES = (
+    "claude-code",
+    "oauth",
+    # Billed as the tokens they use. Thinking is billed as output tokens however
+    # it is turned on (``interleaved-thinking``, ``adaptive-thinking``), and
+    # ``thinking-token-count`` only reports how many of the output tokens were
+    # thinking.
+    "interleaved-thinking",
+    "adaptive-thinking",
+    "thinking-token-count",
+    "fine-grained-tool-streaming",
+    "token-efficient-tools",
+    "output-128k",
+    "effort",
+    "structured-outputs",
+    "task-budgets",
+    "tool-examples",
+    "pdfs",
+    "token-counting",
+    "computer-use",
+    # How thinking, tools and system messages are carried through a conversation.
+    # A tool a message adds by value is checked as a ``tools`` entry is
+    # (:func:`_tool_definitions`). System messages, ``clear_at`` included, are
+    # input tokens.
+    "thinking-binding-controls",
+    "mid-conversation-tool-changes",
+    "mid-conversation-output-config",
+    "mid-conversation-system",
+    "mid-conversation-system-clear-at",
+    "mid-conversation-effort",
+    "per-turn-control",
+    "inline-tools",
+    # What a response shows, not what it costs: thinking is billed the same
+    # whether it comes back summarized, as progress updates or redacted, and a
+    # cache diagnosis (the ``diagnostics`` field) only reports why the cache
+    # missed.
+    "thinking-display-updates",
+    "redact-thinking",
+    "cache-diagnosis",
+    # Only lowers what a retry after a refusal is billed.
+    "fallback-credit",
+    # What these enable is checked in the body: context edits, cache markers.
+    "context-management",
+    "prompt-caching",
+    "prompt-caching-scope",
+    # Tool search, whose server tools are refused by tool type.
+    "advanced-tool-use",
+    "tool-search-tool",
+    # Claude Code's auto mode. ``afk-mode`` marks each main request of an
+    # auto-mode session, and ``dangerous-tool-use`` asks for the review of its
+    # tool calls that ``safeguards`` describes (:data:`_SAFEGUARD_TYPES`).
+    # Anthropic's price list has no charge for either, and Claude Code's
+    # documentation says the provider runs that review at no charge.
+    "afk-mode",
+    "dangerous-tool-use",
+)
+#: A beta :func:`refuse_unpriced_options` forwards, matched against the whole of
+#: one comma-separated item: a reviewed family, then its date.
+_FREE_BETA = re.compile(
+    "(?:{})-(?:[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}|[0-9]{{8}})".format(
+        "|".join(re.escape(family) for family in _FREE_BETA_FAMILIES)
+    )
+)
+#: Keys under which a tool holds the caller's own values rather than content:
+#: its schema and its example inputs. A tool call's arguments (the ``input`` of
+#: a ``tool_use``, ``server_tool_use`` or ``mcp_tool_use`` block) are the same.
+#: A ``cache_control`` key there is data, not a marker, so :func:`_objects`
+#: does not read them.
+_DATA_KEYS = frozenset({"input_schema", "input_examples"})
+#: A name a refusal shows as sent: letters, digits, ``_`` and ``-`` only, as in
+#: every field, key and beta the API names, and short. Any other text of the
+#: caller's is shown escaped and cut (:func:`echoed_value`).
+_PLAIN_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
+#: The longest path a refusal shows; a longer one keeps its start and its end.
+_PATH_MAX_CHARS = 160
+
+#: Where an object sits in a request: its parent's position, then the key or
+#: index under it, ``None`` above the top level. Rendered only for a refusal
+#: (:func:`_dotted`), so that a walk costs no more than the request is long.
+_Path = tuple[Any, str | int]
 
 
 class ServerToolRefused(aiohttp.ClientResponseError):
-    """A native request for provider-side tool work the gateway cannot bill.
+    """A native request for provider-side work the gateway cannot bill.
 
-    A 400 raised before anything is sent upstream: a ``ClientResponseError`` so
-    ``/v1/messages`` answers ``invalid_request_error`` with its message, and the
-    endpoint's breaker exempts it as the caller's request, as for any 4xx.
+    A server tool, or an option the provider bills outside or above the token
+    counts billing reads (:func:`refuse_unbilled_work`). A 400 raised before
+    anything is sent upstream: a ``ClientResponseError`` so ``/v1/messages``
+    answers ``invalid_request_error`` with its message, and the endpoint's
+    breaker exempts it as the caller's request, as for any 4xx.
     """
 
     def __init__(self, message: str) -> None:
@@ -192,32 +422,408 @@ class ServerToolRefused(aiohttp.ClientResponseError):
         return f"400, message={self.message!r}"
 
 
+def _shown(value: Any) -> str:
+    """*value*, a name the caller sent, as a refusal shows it.
+
+    A plain name (:data:`_PLAIN_NAME`) in backticks, as sent; anything else
+    escaped and cut by :func:`echoed_value`, so that no control character,
+    markup or length of the caller's reaches the message, the log or the
+    stored request.
+    """
+    if isinstance(value, str) and _PLAIN_NAME.fullmatch(value):
+        return f"`{value}`"
+    return echoed_value(value)
+
+
+def _json_type(value: Any) -> str:
+    """The JSON type of *value*, as a refusal names it."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "a boolean"
+    if isinstance(value, int | float):
+        return "a number"
+    if isinstance(value, str):
+        return "a string"
+    if isinstance(value, list):
+        return "an array"
+    if isinstance(value, dict):
+        return "an object"
+    return type(value).__name__
+
+
+def _malformed(where: str, expected: str, value: Any, checked: str) -> ServerToolRefused:
+    """A refusal of *value*, at the path *where*, for not being the JSON *expected*."""
+    return ServerToolRefused(
+        f"`{where}` must be {expected}, not {_json_type(value)}: this gateway checks every "
+        f"{checked} before it forwards a request."
+    )
+
+
+def _beta_refused(beta: str, why: str) -> ServerToolRefused:
+    """A refusal of *beta*, opening as Anthropic's API refuses a beta it does not offer.
+
+    Claude Code reads that sentence (``Unexpected value(s) `...` for the
+    `anthropic-beta` header``) as the API's refusal of the beta it names: it
+    sends the request once more without it, and leaves it out of later requests
+    to that model until it exits.
+    """
+    return ServerToolRefused(
+        f"Unexpected value(s) {_shown(beta)} for the `anthropic-beta` header: the beta is "
+        f"not available through this gateway, {why}."
+    )
+
+
 def refuse_server_tools(body: dict[str, Any], extra_headers: dict[str, str] | None) -> None:
     """Raise :class:`ServerToolRefused` when the request asks for a server-side tool.
 
-    Checks the tools' ``type`` (custom tools and :data:`_CLIENT_TOOL_TYPE_PREFIXES`
-    pass), the top-level :data:`_SERVER_SIDE_FIELDS` and the forwarded betas.
+    Checks the ``type`` of every tool the request defines (:func:`_tool_definitions`;
+    custom tools and :data:`_CLIENT_TOOL_TYPE` pass), the top-level
+    :data:`_SERVER_SIDE_FIELDS` and the forwarded betas.
     """
     unsupported = "is not available through this gateway, which cannot bill the work it does"
     for name in _SERVER_SIDE_FIELDS:
         if body.get(name) is not None:
             raise ServerToolRefused(f"`{name}` {unsupported}.")
+    for path, tool in _tool_definitions(body):
+        kind = tool.get("type")
+        if kind is None or kind == "custom":
+            continue
+        if isinstance(kind, str) and _CLIENT_TOOL_TYPE.fullmatch(kind):
+            continue
+        raise ServerToolRefused(
+            f"{_dotted(path)}: the server tool {echoed_value(kind)} {unsupported}. "
+            "Define your own tool and run it instead."
+        )
+    for beta in _betas(extra_headers):
+        if beta.lower().startswith(_SERVER_TOOL_BETA_PREFIXES):
+            raise _beta_refused(beta, "which cannot bill the work it does")
+
+
+def _betas(extra_headers: dict[str, str] | None) -> list[str]:
+    """The betas of the forwarded ``anthropic-beta`` header, stripped, blanks dropped.
+
+    The header's name is matched in any case: each spelling is sent upstream.
+    Its value is split at commas only, so that anything else between two betas
+    stays inside an item, which then names no reviewed beta.
+    """
+    betas: list[str] = []
+    for name, value in (extra_headers or {}).items():
+        if name.lower() == "anthropic-beta" and isinstance(value, str):
+            betas.extend(beta for beta in (part.strip() for part in value.split(",")) if beta)
+    return betas
+
+
+def _dotted(path: _Path | None) -> str:
+    """*path* as a refusal names it: ``system.0.cache_control``.
+
+    A key that is not a plain name (:data:`_PLAIN_NAME`) is escaped and cut by
+    :func:`echoed_value`. A path longer than :data:`_PATH_MAX_CHARS` keeps its
+    start and its end, joined by ``…``.
+    """
+    keys: list[str] = []
+    while path is not None:
+        path, key = path
+        plain = isinstance(key, int) or _PLAIN_NAME.fullmatch(key)
+        keys.append(str(key) if plain else echoed_value(key))
+    dotted = ".".join(reversed(keys))
+    if len(dotted) <= _PATH_MAX_CHARS:
+        return dotted
+    kept = (_PATH_MAX_CHARS - 1) // 2
+    return f"{dotted[:kept]}…{dotted[-kept:]}"
+
+
+def _objects(body: dict[str, Any]) -> Iterator[tuple[_Path, dict[str, Any]]]:
+    """Yield ``(path, object)`` for every JSON object in ``system``, ``tools`` and ``messages``.
+
+    Every object at any depth, in the order the request lists them: a system
+    block, a tool, a message and its content blocks, and whatever a block holds
+    -- a tool result's or search result's content, a web fetch result and its
+    document, a document's source, the tool a ``tool_addition`` adds. What a
+    tool holds of the caller's own (:data:`_DATA_KEYS`) and a tool call's
+    ``input`` are not read. Walked with a stack, and each path links to its
+    parent's, so neither the depth nor the size of a request makes the walk
+    more than linear.
+    """
+    pending: list[tuple[_Path, Any]] = [
+        ((None, field), body[field])
+        for field in ("messages", "tools", "system")
+        if isinstance(body.get(field), (dict, list))
+    ]
+    while pending:
+        path, value = pending.pop()
+        if isinstance(value, dict):
+            yield path, value
+            kind = value.get("type")
+            calls_a_tool = isinstance(kind, str) and kind.endswith("tool_use")
+            inner = [
+                ((path, key), item)
+                for key, item in value.items()
+                if isinstance(item, (dict, list))
+                and key not in _DATA_KEYS
+                and not (calls_a_tool and key == "input")
+            ]
+        else:
+            inner = [
+                ((path, index), item)
+                for index, item in enumerate(value)
+                if isinstance(item, (dict, list))
+            ]
+        # Reversed, so that the stack pops them in the order the request lists them.
+        pending.extend(reversed(inner))
+
+
+def _tool_definitions(body: dict[str, Any]) -> Iterator[tuple[_Path, dict[str, Any]]]:
+    """Yield ``(path, tool)`` for every tool *body* defines.
+
+    Each ``tools`` entry, and each tool a message adds by value: the
+    ``tool.definition`` of a ``tool_addition`` block (beta ``inline-tools-``). A
+    ``tool_addition`` that refers to a ``tools`` entry by name adds nothing to
+    check.
+
+    Raises:
+        ServerToolRefused: ``tools`` that is not an array, a tool that is not an
+            object, or a ``tool_addition`` that neither refers to a tool nor
+            defines one as an object: what it would add cannot be checked.
+    """
     tools = body.get("tools")
-    if isinstance(tools, list):
-        for index, tool in enumerate(tools):
-            kind = tool.get("type") if isinstance(tool, dict) else None
-            if kind is None or kind == "custom":
-                continue
-            if isinstance(kind, str) and kind.startswith(_CLIENT_TOOL_TYPE_PREFIXES):
-                continue
+    if tools is not None and not isinstance(tools, list):
+        raise _malformed("tools", "an array", tools, "tool")
+    for index, tool in enumerate(tools or ()):
+        if not isinstance(tool, dict):
+            raise _malformed(f"tools.{index}", "an object", tool, "tool")
+        yield ((None, "tools"), index), tool
+    for path, block in _objects(body):
+        if block.get("type") != "tool_addition":
+            continue
+        tool = block.get("tool")
+        kind = tool.get("type") if isinstance(tool, dict) else None
+        if kind == "tool_reference":
+            continue
+        if kind == "tool_definition":
+            where = ((path, "tool"), "definition")
+            definition = tool.get("definition")
+            if not isinstance(definition, dict):
+                raise _malformed(_dotted(where), "an object", definition, "tool")
+            yield where, definition
+            continue
+        raise ServerToolRefused(
+            f"{_dotted((path, 'tool'))}: a tool addition of type {echoed_value(kind)} is not "
+            "available through this gateway, which forwards only the additions it can check: "
+            "a `tool_reference` to a `tools` entry, or a `tool_definition`."
+        )
+
+
+def _cache_markers(body: dict[str, Any]) -> Iterator[tuple[_Path, Any]]:
+    """Yield ``(path, cache_control)`` for every cache marker *body* carries, in order.
+
+    The top-level marker, then each one on an object :func:`_objects` walks.
+    """
+    if body.get("cache_control") is not None:
+        yield (None, "cache_control"), body["cache_control"]
+    for path, found in _objects(body):
+        if found.get("cache_control") is not None:
+            yield (path, "cache_control"), found["cache_control"]
+
+
+def long_cache_lifetime(body: dict[str, Any]) -> tuple[str, Any] | None:
+    """The first cache marker in *body* asking for a lifetime other than five minutes.
+
+    Returned as ``(path, ttl)``, the path naming the marker as a refusal does
+    (:func:`_dotted`), such as ``system.0.cache_control``; ``None`` when every
+    marker keeps the default five minutes, the only lifetime
+    ``input_cache_writes`` prices.
+    """
+    for path, marker in _cache_markers(body):
+        ttl = marker.get("ttl") if isinstance(marker, dict) else None
+        if ttl is not None and ttl != _PRICED_CACHE_TTL:
+            return _dotted(path), ttl
+    return None
+
+
+def _refuse_cache_markers(body: dict[str, Any]) -> None:
+    """Refuse every cache marker but an ``ephemeral`` one billed at the priced rates.
+
+    A marker is an object of :data:`_CACHE_MARKER_KEYS`: ``type``
+    ``ephemeral``, a ``ttl`` of five minutes or none, and the ``scope``
+    :data:`_CACHE_SCOPE` or none.
+    """
+    for path, marker in _cache_markers(body):
+        where = _dotted(path)
+        if not isinstance(marker, dict):
+            raise _malformed(where, "an object", marker, "cache marker")
+        for key in marker:
+            if key not in _CACHE_MARKER_KEYS:
+                raise ServerToolRefused(
+                    f"`{_dotted((path, key))}` is not available through this gateway, which "
+                    "forwards only a cache marker's `type`, `ttl` and `scope`."
+                )
+        kind = marker.get("type")
+        if kind != "ephemeral":
             raise ServerToolRefused(
-                f"tools.{index}: the server tool {kind!r} {unsupported}. "
-                "Define your own tool and run it instead."
+                f"`{where}.type` {echoed_value(kind)} is not available through this gateway, "
+                "which forwards only `ephemeral` cache markers."
             )
-    betas = (extra_headers or {}).get("anthropic-beta") or ""
-    for beta in (part.strip() for part in betas.split(",")):
-        if beta.startswith(_SERVER_TOOL_BETA_PREFIXES):
-            raise ServerToolRefused(f"The beta {beta!r} {unsupported}.")
+        ttl = marker.get("ttl")
+        if ttl is not None and ttl != _PRICED_CACHE_TTL:
+            raise ServerToolRefused(
+                f"`{where}.ttl` {echoed_value(ttl)} is not available through this gateway, "
+                "which bills cache writes at the five-minute rate only. Leave `ttl` out for "
+                "the default five minutes."
+            )
+        scope = marker.get("scope")
+        if scope is not None and scope != _CACHE_SCOPE:
+            raise ServerToolRefused(
+                f"`{where}.scope` {echoed_value(scope)} is not available through this gateway, "
+                f"which forwards only the `{_CACHE_SCOPE}` scope."
+            )
+
+
+def cache_marker_refusal(body: dict[str, Any]) -> str | None:
+    """The message :func:`_refuse_cache_markers` refuses *body* with, or ``None``.
+
+    For a batch item, refused when the batch is created rather than when the
+    item runs.
+    """
+    try:
+        _refuse_cache_markers(body)
+    except ServerToolRefused as refused:
+        return refused.message
+    return None
+
+
+def service_tier_refusal(tier: Any) -> str | None:
+    """Why a request's ``service_tier`` is refused (:data:`_SERVICE_TIERS`), or ``None``.
+
+    For a batch item, refused when the batch is created rather than when the
+    item runs.
+    """
+    if tier is None or (isinstance(tier, str) and tier in _SERVICE_TIERS):
+        return None
+    return (
+        f"`service_tier` {echoed_value(tier)} is not available through this gateway, which "
+        "forwards only `auto` and `standard_only`."
+    )
+
+
+def refuse_unpriced_options(body: dict[str, Any], extra_headers: dict[str, str] | None) -> None:
+    """Raise :class:`ServerToolRefused` for an option billed beyond the counts billing reads.
+
+    Fails closed on the names the provider bills by (:data:`_FORWARDED_FIELDS`,
+    :data:`_FREE_CONTEXT_EDIT`, :data:`_SAFEGUARD_TYPES`,
+    :data:`_SAFEGUARD_KEYS`, :data:`_CACHE_MARKER_KEYS`, :data:`_FREE_BETA`):
+    a field, context edit, kind of review, review or cache marker key, or beta
+    not known to be free is refused with the rest. The settings inside a
+    forwarded field are not read one by one (see the comment above
+    :data:`_CLIENT_TOOL_TYPE`). A field set to null asks for nothing and passes.
+    """
+    for name, value in body.items():
+        if value is not None and name not in _FORWARDED_FIELDS:
+            raise ServerToolRefused(
+                f"{_shown(name)} is not available through this gateway, which forwards only "
+                "the request fields whose cost it can bill."
+            )
+    speed = body.get("speed")
+    if speed is not None and speed != "standard":
+        raise ServerToolRefused(
+            f"`speed` {echoed_value(speed)} is not available through this gateway, which bills "
+            "standard-speed rates only."
+        )
+    geo = body.get("inference_geo")
+    if geo is not None and geo != "global":
+        raise ServerToolRefused(
+            f"`inference_geo` {echoed_value(geo)} is not available through this gateway, "
+            "which bills global inference rates only."
+        )
+    if tier_refused := service_tier_refusal(body.get("service_tier")):
+        raise ServerToolRefused(tier_refused)
+    _refuse_context_edits(body.get("context_management"))
+    _refuse_safeguards(body.get("safeguards"))
+    _refuse_cache_markers(body)
+    for beta in _betas(extra_headers):
+        if not _FREE_BETA.fullmatch(beta):
+            raise _beta_refused(beta, "which forwards only the betas whose cost it can bill")
+
+
+def _refuse_safeguards(safeguards: Any) -> None:
+    """Refuse every review but that of tool calls (:data:`_SAFEGUARD_TYPES`).
+
+    ``safeguards`` is an array of objects, each a ``type`` of review and the
+    context it reads (:data:`_SAFEGUARD_KEYS`).
+    """
+    if safeguards is None:
+        return
+    if not isinstance(safeguards, list):
+        raise _malformed("safeguards", "an array", safeguards, "review")
+    for index, safeguard in enumerate(safeguards):
+        where = f"safeguards.{index}"
+        if not isinstance(safeguard, dict):
+            raise _malformed(where, "an object", safeguard, "review")
+        kind = safeguard.get("type")
+        if not (isinstance(kind, str) and kind in _SAFEGUARD_TYPES):
+            raise ServerToolRefused(
+                f"`{where}`: the review {echoed_value(kind)} is not available through this "
+                "gateway, which forwards only the review of tool calls (`dangerous_tool_use`)."
+            )
+        for key in safeguard:
+            if key not in _SAFEGUARD_KEYS:
+                raise ServerToolRefused(
+                    f"`{_dotted((((None, 'safeguards'), index), key))}` is not available "
+                    "through this gateway, which forwards only a review's `type` and "
+                    "`classifier_context`."
+                )
+
+
+def _refuse_context_edits(context_management: Any) -> None:
+    """Refuse every context edit but those that only clear content (``clear_*``)."""
+    if context_management is None:
+        return
+    if not isinstance(context_management, dict):
+        raise _malformed("context_management", "an object", context_management, "context edit")
+    only_clearing = (
+        "is not available through this gateway, which forwards only the edits that clear "
+        "content (clear_tool_uses, clear_thinking)."
+    )
+    for key, value in context_management.items():
+        if key != "edits" and value is not None:
+            raise ServerToolRefused(
+                f"`{_dotted(((None, 'context_management'), key))}` {only_clearing}"
+            )
+    edits = context_management.get("edits")
+    if edits is None:
+        return
+    if not isinstance(edits, list):
+        raise _malformed("context_management.edits", "an array", edits, "context edit")
+    for index, edit in enumerate(edits):
+        if not isinstance(edit, dict):
+            raise _malformed(f"context_management.edits.{index}", "an object", edit, "context edit")
+        kind = edit.get("type")
+        if not (isinstance(kind, str) and _FREE_CONTEXT_EDIT.fullmatch(kind)):
+            raise ServerToolRefused(
+                f"`context_management.edits.{index}`: the edit {echoed_value(kind)} {only_clearing}"
+            )
+
+
+def refuse_unbilled_work(body: dict[str, Any], extra_headers: dict[str, str] | None) -> None:
+    """Raise :class:`ServerToolRefused` when the request asks for work the gateway cannot bill.
+
+    Server tools (:func:`refuse_server_tools`), then every other option the
+    provider bills outside or above the token counts billing reads
+    (:func:`refuse_unpriced_options`). Run by the adapter before anything is
+    sent, and by ``/v1/messages`` before dispatch so that a streamed request is
+    answered with a 400 rather than in the stream.
+    """
+    refuse_server_tools(body, extra_headers)
+    refuse_unpriced_options(body, extra_headers)
+
+
+def unbilled_work_refusal(body: dict[str, Any], extra_headers: dict[str, str] | None) -> str | None:
+    """The message :func:`refuse_unbilled_work` refuses *body* with, or ``None``."""
+    try:
+        refuse_unbilled_work(body, extra_headers)
+    except ServerToolRefused as refused:
+        return refused.message
+    return None
 
 
 #: The ``anthropic-version`` values a batch item may carry upstream; the batch
@@ -422,6 +1028,10 @@ class AnthropicAdapter(BaseAdapter):
                 if params.get("tool_choice") is not None:
                     convert_tool_choice(params["tool_choice"], payload)
 
+        # What thinking this stream leaves out may cost: the max_tokens sent.
+        output_cap = dispatched_output_cap(
+            payload, "max_tokens", route_limit=self.config.max_output_length
+        )
         http = AsyncHTTPClient.shared()
         session = await http._ensure_session()
         # No total (generation runs as long as it runs), but a bounded connect.
@@ -473,6 +1083,8 @@ class AnthropicAdapter(BaseAdapter):
 
                     result = handle_stream_event(evt, accum)
 
+                    if result.hidden_reasoning:
+                        report_hidden_reasoning(output_cap)
                     if result.input_tokens:
                         input_tokens = result.input_tokens
                     if result.output_tokens:
@@ -540,10 +1152,10 @@ class AnthropicAdapter(BaseAdapter):
         already counted in ``output_tokens`` and no separate reasoning count.
 
         Raises:
-            ServerToolRefused: The request asks for a server-side tool
-                (:func:`refuse_server_tools`); nothing was sent.
+            ServerToolRefused: The request asks for work the gateway cannot
+                bill (:func:`refuse_unbilled_work`); nothing was sent.
         """
-        refuse_server_tools(body, extra_headers)
+        refuse_unbilled_work(body, extra_headers)
         forward = dict(body)
         forward["model"] = self._upstream_model()
         if isinstance(body.get("messages"), list):
@@ -574,16 +1186,28 @@ class AnthropicAdapter(BaseAdapter):
         per-event usage counts into ``usage_sink`` so the router can
         record them in DB logging once the stream completes.
 
+        The caller's ``max_tokens`` goes upstream as it is, not clamped to the
+        route's ``max_output_length``. A ``thinking`` or ``redacted_thinking``
+        block is reported to the dispatch record with that ``max_tokens``
+        (``dispatch_watch.report_hidden_reasoning``), before the client can have
+        it: its text is omitted or a summary, but all of it is billed as output,
+        counted only in the ``message_delta`` that ends the stream.
+
         Raises:
-            ServerToolRefused: The request asks for a server-side tool
-                (:func:`refuse_server_tools`); nothing was sent.
+            ServerToolRefused: The request asks for work the gateway cannot
+                bill (:func:`refuse_unbilled_work`); nothing was sent.
         """
-        refuse_server_tools(body, extra_headers)
+        refuse_unbilled_work(body, extra_headers)
         forward = dict(body)
         forward["model"] = self._upstream_model()
         if isinstance(body.get("messages"), list):
             forward["messages"] = await self._inline_remote_anthropic_media(body["messages"])
         forward["stream"] = True
+        # The most output the upstream may generate: what the caller sent, which
+        # is what it honours; the route's limit only for a body without one.
+        output_cap = dispatched_output_cap(
+            forward, "max_tokens", route_limit=self.config.max_output_length
+        )
 
         http = AsyncHTTPClient.shared()
         session = await http._ensure_session()
@@ -616,16 +1240,20 @@ class AnthropicAdapter(BaseAdapter):
                 )
             parser = SSEParser()
             saw_output = False
+            reasoning_reported = False
 
             def read(messages: list[SSEMessage]) -> None:
                 # A self-hosted engine behind this route frees its queue's place
                 # for the next request the moment it starts answering.
-                nonlocal saw_output
+                nonlocal saw_output, reasoning_reported
                 if not saw_output and any(_carries_output(message) for message in messages):
                     saw_output = True
                     report_first_token(slot)
                 for message in messages:
                     _count_usage(message, usage)
+                    if not reasoning_reported and _opens_reasoning(message):
+                        reasoning_reported = True
+                        report_hidden_reasoning(output_cap)
 
             async for chunk in resp.content.iter_any():
                 # Read before the bytes go on, not when the caller next pulls:

@@ -897,8 +897,10 @@ async def _init_router_and_models(
         # Empty configuration registers no models; Admin runtime models load below.
         stored_models = get_document("models")
         # Admin's check, for a catalog that did not pass through Admin: one
-        # that holds an inline credential, say, is not served either.
-        check_document("models", stored_models)
+        # that holds an inline credential, say, is not served either. A cookie
+        # typed inline before cookies counted as credentials still is; Admin
+        # refuses to save one.
+        check_document("models", stored_models, in_force=True)
         registered, model_infos = register_from_models_document(
             router,
             stored_models,
@@ -1709,6 +1711,7 @@ async def initialize() -> AppServices:
                 _config_managed_provider_names,
                 _configured_provider_specs,
                 config_route_provider_labels,
+                warn_of_custom_providers_under_reserved_names,
             )
 
             config_specs = _configured_provider_specs()
@@ -1717,6 +1720,7 @@ async def initialize() -> AppServices:
                 reserved_providers=_config_managed_provider_names(config_specs),
                 config_label_providers=config_route_provider_labels(config_specs),
             )
+            warn_of_custom_providers_under_reserved_names()
         except Exception as exc:
             logger.warning(f"Failed to apply DB-backed provider definitions at boot: {exc}")
         try:

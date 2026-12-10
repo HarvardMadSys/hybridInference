@@ -10,7 +10,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 import aiohttp
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Body, Depends, HTTPException, Request
 
 from serving.adapters import dynamic_keys, provider_registry
 from serving.audit import AuditActor, AuditTarget
@@ -23,6 +23,7 @@ from serving.config.provider_labels import (
 )
 from serving.schemas_admin import (
     CreateProviderDefinitionRequest,
+    DeleteProviderDefinitionRequest,
     DeleteProviderDefinitionResponse,
     ListProviderDefinitionsResponse,
     ProbeProviderDefinitionRequest,
@@ -37,19 +38,26 @@ from serving.servers.deps import (
     get_services,
     verify_admin_access,
 )
-from serving.servers.registry import parse_openrouter_kind, resolve_reference
+from serving.servers.registry import (
+    RESERVED_PROVIDER_LABELS,
+    parse_openrouter_kind,
+    resolve_reference,
+)
 from serving.servers.routers.admin.provider_routes import (
     PROVIDER_TARGETS,
     _validate_base_url,
 )
 from serving.servers.routers.admin.reauthentication import ask_then_confirm_administrator
 from serving.utils.admin_upstreams import admin_upstream_socket
+from serving.utils.logging import get_logger
 from serving.utils.upstream_errors import (
     MAX_ERROR_BODY_BYTES,
     connection_failure,
     error_message,
     one_line,
 )
+
+logger = get_logger(__name__)
 
 router = APIRouter(prefix="/admin")
 
@@ -178,6 +186,69 @@ def _config_managed_provider_names(
         | set(dynamic_keys.aliased_key_providers())
         | {provider for provider, spec in specs.items() if spec.reserved}
     )
+
+
+def _reserved_for_built_in_adapters(provider: str) -> bool:
+    """Whether a new custom provider may not take *provider* as its name.
+
+    These names are not managed providers, so a definition already stored
+    under one keeps loading, with a warning at start
+    (:func:`warn_of_custom_providers_under_reserved_names`); only creating one
+    is refused. A name with environment key settings (``DEEPSEEK_API_KEY`` for
+    ``deepseek``, and any an extension adds) pools the deployment's keys under
+    it, so a custom provider by that name would list them on the Keys tab and
+    could send them to its own Base URL. An adapter kind or provider label the
+    gateway builds (:data:`RESERVED_PROVIDER_LABELS`, which an extension's
+    adapters join) names that adapter's traffic in reports and the disable
+    switch. Both are read at request time, so an extension's additions count.
+    """
+    return bool(dynamic_keys.provider_env_key_setting_names(provider)) or (
+        provider in RESERVED_PROVIDER_LABELS
+    )
+
+
+def warn_of_custom_providers_under_reserved_names() -> list[str]:
+    """Log a warning for each loaded custom provider whose name is reserved.
+
+    Creating a custom provider under such a name is refused
+    (:func:`_reserved_for_built_in_adapters`), but one added before the name
+    was reserved, or restored from a backup that holds one, still loads: a
+    stored definition is never dropped unasked. It still pools the keys
+    configured for its name, from the environment (``DEEPSEEK_API_KEY`` for
+    ``deepseek``) or a catalog route of that name, and routes saved to it
+    before then keep sending them to its Base URL. A new route cannot send
+    them there unconfirmed, as its own Base URL counts only for the keys
+    stored for it (``provider_routes._origins_given_keys``), but nothing moves
+    what is saved, so the warning names the provider for an administrator to
+    move.
+
+    Returns:
+        The names warned about, in the registry's order.
+    """
+    named: list[str] = []
+    for definition in provider_registry.list_provider_definitions():
+        provider = definition.provider
+        if not _reserved_for_built_in_adapters(provider):
+            continue
+        named.append(provider)
+        env_names = dynamic_keys.provider_env_key_setting_names(provider)
+        source = (
+            f"keys from the environment ({env_names[0]})"
+            if env_names
+            else "one of its own adapters"
+        )
+        logger.warning(
+            "Custom provider %r has a name the gateway reserves for %s. It was added "
+            "before the name was reserved, or restored from a backup, and still pools the "
+            "keys configured for %r, which routes saved to it may send to its Base URL %s. "
+            "Add the provider again under another name, move its routes there, and delete "
+            "this one.",
+            provider,
+            source,
+            provider,
+            definition.default_base_url,
+        )
+    return named
 
 
 def config_route_provider_labels(
@@ -842,6 +913,42 @@ async def _probe_openai_compat(
         ) from exc
 
 
+async def _confirm_recording_refusal(
+    request: Request,
+    op_store,
+    password: str | None,
+    *,
+    action: str,
+    actor: AuditActor,
+    audited_as: str,
+    provider: str,
+    details: dict[str, Any],
+) -> None:
+    """Confirm *action* (:func:`ask_then_confirm_administrator`), recording a refusal.
+
+    Asking for the confirmation is the console's ordinary way to one and is not
+    recorded. A refused one -- the admin token, a wrong password, too many
+    attempts -- changed nothing, but the attempt is audited as a failed
+    *audited_as* with *details*, without the password.
+
+    *action* names no provider: the console tells the request for a
+    confirmation by its error code, which a name matching another code's words
+    would hide.
+    """
+    try:
+        await ask_then_confirm_administrator(request, op_store, password, action=action)
+    except HTTPException as exc:
+        await log_admin_action(
+            op_store,
+            action=audited_as,
+            actor=actor,
+            target=AuditTarget.provider(provider),
+            details={**details, "error": f"the confirmation was refused (HTTP {exc.status_code})"},
+            success=False,
+        )
+        raise
+
+
 @router.get("/provider-definitions", response_model=ListProviderDefinitionsResponse)
 async def list_provider_definitions(
     _admin_id: str = Depends(verify_admin_access),
@@ -920,13 +1027,23 @@ async def probe_provider_definition(
     status_code=201,
 )
 async def create_provider_definition(
+    request: Request,
     payload: CreateProviderDefinitionRequest,
     admin_id: str = Depends(verify_admin_access),
     actor: AuditActor = Depends(get_admin_audit_actor),
     op_store=Depends(get_operational_store),
     services=Depends(get_services),
 ) -> ProviderDefinitionItem:
-    """Create a custom OpenAI-compatible provider and its initial key."""
+    """Create a custom OpenAI-compatible provider and its initial key.
+
+    The new provider's Base URL becomes a destination: for the requests a route
+    sends to the provider, and for the key stored with it. The signed-in
+    administrator therefore confirms it (:func:`ask_then_confirm_administrator`),
+    after every other check, so a request refused for another reason spends no
+    sign-in attempt, and before the probe, so nothing is sent unconfirmed.
+    ``ADMIN_TOKEN`` cannot confirm and is refused; a refused confirmation is
+    audited as a failed ``provider_definition.create``.
+    """
     if not op_store:
         raise HTTPException(status_code=500, detail="Database not configured")
     if payload.adapter_kind not in SELF_SERVE_ADAPTER_KINDS:
@@ -938,6 +1055,15 @@ async def create_provider_definition(
         or provider in dynamic_keys.get_known_providers()
     ):
         raise HTTPException(status_code=409, detail="provider is reserved or already registered")
+    if _reserved_for_built_in_adapters(provider):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"The name {provider} is reserved for the gateway's built-in providers: "
+                "a built-in adapter or the deployment's environment keys use it. "
+                "Choose another name."
+            ),
+        )
     if await op_store.get_provider_definition(provider) is not None:
         raise HTTPException(status_code=409, detail="provider already exists")
     display_name = payload.display_name.strip()
@@ -946,6 +1072,21 @@ async def create_provider_definition(
 
     cleaned_base_url = await _validate_base_url(payload.default_base_url)
     _strip_chat_completions(cleaned_base_url)
+    await _confirm_recording_refusal(
+        request,
+        op_store,
+        payload.password,
+        action="Adding a provider whose Base URL receives requests and the key stored for it",
+        actor=actor,
+        audited_as="provider_definition.create",
+        provider=provider,
+        details={
+            "provider": provider,
+            "display_name": display_name,
+            "adapter_kind": payload.adapter_kind,
+            "default_base_url": cleaned_base_url,
+        },
+    )
     await _probe_openai_compat(
         default_base_url=cleaned_base_url,
         api_key=payload.api_key,
@@ -1239,7 +1380,9 @@ async def update_provider_definition(
     response_model=DeleteProviderDefinitionResponse,
 )
 async def delete_provider_definition(
+    request: Request,
     provider: str,
+    payload: DeleteProviderDefinitionRequest | None = Body(None),
     actor: AuditActor = Depends(get_admin_audit_actor),
     op_store=Depends(get_operational_store),
     services=Depends(get_services),
@@ -1252,6 +1395,14 @@ async def delete_provider_definition(
     keys and any name given to it here are deleted, and it is disabled so live
     routing stops using it at once. The catalog edit is what makes the removal
     survive a restart.
+
+    Removing a built-in provider rewrites ``MODEL_CATALOG``, which the
+    Settings tab changes only once the administrator confirms, so it is
+    confirmed first too (:func:`ask_then_confirm_administrator`): asked for
+    with 403 ``ADMIN_CONFIRMATION_REQUIRED`` when the request carries no
+    ``password`` (in the optional JSON body), and refused for ``ADMIN_TOKEN``,
+    which cannot confirm. A refused confirmation is audited. Deleting an unused
+    custom provider needs no confirmation.
     """
     if not op_store:
         raise HTTPException(status_code=500, detail="Database not configured")
@@ -1293,6 +1444,18 @@ async def delete_provider_definition(
         )
         return DeleteProviderDefinitionResponse(provider=provider_slug, deleted_keys=deleted_keys)
 
+    display_name = row.display_name if row is not None else _display_name(provider_slug)
+    # Confirmed before anything is written.
+    await _confirm_recording_refusal(
+        request,
+        op_store,
+        payload.password if payload is not None else None,
+        action="Deleting a built-in provider and its routes from the model catalog",
+        actor=actor,
+        audited_as="provider_definition.delete",
+        provider=provider_slug,
+        details={"provider": provider_slug, "display_name": display_name, "source": "built_in"},
+    )
     # Built-in: remove the catalog routes first, so a refused catalog write
     # leaves keys, routing, and the registry untouched. Disable immediately
     # after that write, before anything else can fail, so the provider stops
@@ -1301,7 +1464,6 @@ async def delete_provider_definition(
     removed_routes, removed_models = await _remove_provider_from_catalog(
         provider_slug, updated_by=actor.id or "admin_token"
     )
-    display_name = row.display_name if row is not None else _display_name(provider_slug)
     await op_store.set_provider_disabled(provider_slug, actor.id)
     resolver = getattr(services, "disabled_provider_resolver", None)
     if resolver is not None:

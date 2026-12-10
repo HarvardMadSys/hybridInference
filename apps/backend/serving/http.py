@@ -536,7 +536,9 @@ async def probe_session(socket_factory: Any) -> AsyncIterator[None]:
     connector opens each socket through *socket_factory* and never reuses one
     (``force_close``), and which follows no redirect
     (:class:`UpstreamRedirectRefused`). The shared session and its pool, which
-    serve inference, are untouched.
+    serve inference, are untouched. Each request to the Usage Insights agent
+    bridge runs in one as well (:mod:`serving.admin.usage_insights_engine`), so
+    that none rides a pooled connection.
     """
     session = aiohttp.ClientSession(
         timeout=connect_bounded(aiohttp.ClientTimeout(total=60)),

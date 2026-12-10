@@ -58,6 +58,12 @@ export interface AuthUser {
    * `userAccountLabel` (`@/lib/utils/userLabel`) rather than this field.
    */
   email: string | null;
+  /**
+   * Whether the owner of `email` proved it, by a link mailed to it. An
+   * account that signed up while the deployment did not require it can sign
+   * in without; what trusts the address (such as ADMIN_EMAILS) waits for it.
+   */
+  email_verified?: boolean;
   login_name?: string | null;
   phone?: string | null;
   phone_verified?: boolean;
@@ -227,6 +233,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         user: {
           id: me.id,
           email: me.email ?? null,
+          email_verified: me.email_verified,
           login_name: me.login_name ?? null,
           phone: me.phone,
           phone_verified: me.phone_verified,

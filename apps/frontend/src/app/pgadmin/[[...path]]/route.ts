@@ -23,6 +23,12 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { NextResponse, type NextRequest } from 'next/server';
 import { Agent, type Dispatcher } from 'undici';
 import { scopeProxiedSetCookie, withoutConsoleSession } from '@/lib/utils/consoleSessionCookie';
+import {
+  guardProxiedAppHeaders,
+  onThisOrigin,
+  pointsAtHost,
+  staysUnderPrefix,
+} from '@/lib/utils/proxiedAppResponse';
 
 const BACKEND_INTERNAL_URL = process.env.BUILT_BACKEND_INTERNAL_URL || 'http://backend:8080';
 const PGADMIN_INTERNAL_URL = process.env.PGADMIN_INTERNAL_URL || 'http://pgadmin:80';
@@ -190,21 +196,31 @@ function requestHeaders(request: NextRequest): Headers {
  * Matched on hostname rather than origin: the port pgAdmin names is not
  * necessarily the one we dial, because ProxyFix rebuilds its idea of the Host
  * from any x-forwarded-port it is given. Whatever port is on it, a URL naming
- * the upstream's own hostname is unreachable from a browser, so folding it is
- * always the right answer.
+ * the upstream's own hostname is unreachable from a browser, so it is folded.
+ *
+ * A path under pgAdmin's prefix replaces the Location as it is. Resolved, a
+ * Location such as `/pgadmin/..//evil.example/` would fold to
+ * `//evil.example/`, which a browser reads as another site: see
+ * staysUnderPrefix. Outside the prefix, a relative Location is left alone,
+ * and resolves on the console's origin; one that names the container becomes
+ * a path on that origin, its leading slashes made one (onThisOrigin).
  */
 function foldUpstreamRedirect(location: string): string | null {
   let parsed: URL;
+  let upstreamHost: string;
   try {
     parsed = new URL(location, PGADMIN_INTERNAL_URL);
+    upstreamHost = new URL(PGADMIN_INTERNAL_URL).hostname;
   } catch {
     return null;
   }
-  if (parsed.hostname !== new URL(PGADMIN_INTERNAL_URL).hostname) return null;
-  return `${parsed.pathname}${parsed.search}${parsed.hash}`;
+  if (parsed.hostname !== upstreamHost) return null;
+  const rest = `${parsed.search}${parsed.hash}`;
+  if (staysUnderPrefix(parsed.pathname, PGADMIN_SCRIPT_NAME)) return `${parsed.pathname}${rest}`;
+  return pointsAtHost(location, upstreamHost) ? `${onThisOrigin(parsed.pathname)}${rest}` : null;
 }
 
-function responseHeaders(upstream: Response): Headers {
+function responseHeaders(upstream: Response, pathname: string): Headers {
   const headers = new Headers();
   upstream.headers.forEach((value, name) => {
     const lower = name.toLowerCase();
@@ -228,6 +244,9 @@ function responseHeaders(upstream: Response): Headers {
     if (folded) headers.set('location', folded);
   }
 
+  // What pgAdmin serves runs with the console session's authority. A service
+  // worker it serves stays under /pgadmin.
+  guardProxiedAppHeaders(headers, pathname, PGADMIN_SCRIPT_NAME);
   return headers;
 }
 
@@ -587,7 +606,7 @@ async function handle(request: NextRequest): Promise<Response> {
   return new NextResponse(upstream.body, {
     status: upstream.status,
     statusText: upstream.statusText,
-    headers: responseHeaders(upstream),
+    headers: responseHeaders(upstream, pathname),
   });
 }
 

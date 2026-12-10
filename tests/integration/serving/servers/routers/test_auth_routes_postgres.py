@@ -11,6 +11,9 @@ import pytest_asyncio
 from httpx import AsyncClient
 
 import serving.config.settings as settings_module
+from serving.auth.mail_links import hash_link_token
+from serving.storage.base import ADMIN_EMAILS_PROMOTION
+from serving.utils.jwt import verify_access_token
 from tests.fixtures.auth_factories import create_signup_request, create_test_user
 from tests.fixtures.auth_helpers import sign_in_on_new_browser
 
@@ -34,6 +37,43 @@ async def _get_user_role(op_store, user_id: str) -> str:
     """Fetch the current role for a user."""
     user = await op_store.get_user_by_id(user_id)
     return user["role"]
+
+
+async def _promotions(op_store, user_id: str) -> list[tuple]:
+    """The ``ADMIN_EMAILS`` promotions of *user_id*, as Admin's audit log lists them.
+
+    Each as (actor type, actor id, source address, target type, target id, details).
+    """
+    _total, rows = await op_store.list_audit_log(
+        action=ADMIN_EMAILS_PROMOTION, target_user_id=user_id
+    )
+    return [
+        (
+            row["actor_type"],
+            row["actor_id"],
+            row["source_ip"],
+            row["target_type"],
+            row["target_id"],
+            json.loads(row["details"]),
+        )
+        for row in rows
+    ]
+
+
+def _promotion(user: dict, trigger: str) -> tuple:
+    """The row an ``ADMIN_EMAILS`` promotion of *user* by *trigger* leaves.
+
+    Recorded as the system's doing, for the administrator-activity monitor,
+    with the address as the account holds it (stored in lowercase).
+    """
+    return (
+        "system",
+        None,
+        None,
+        "user",
+        user["id"],
+        {"email": user["email"].lower(), "trigger": trigger},
+    )
 
 
 @pytest_asyncio.fixture
@@ -112,6 +152,47 @@ class TestSignup:
         )
 
         assert response.status_code == 409  # Conflict
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "user_name",
+        ["Mal\x00lory", "Mallory\nUser ID: 01TRUSTED", "Mallory\tadmin", "Mal\u202elory"],
+        ids=["nul", "line feed", "tab", "right-to-left override"],
+    )
+    async def test_signup_username_with_a_control_character(
+        self, auth_app_client: AsyncClient, auth_app_services, mock_email_service, user_name
+    ):
+        """A name with a control character is refused on its field and creates nothing.
+
+        A NUL used to reach PostgreSQL, which cannot store it: a 500.
+        """
+        signup_data = create_signup_request(user_name=user_name)
+
+        response = await auth_app_client.post("/auth/signup", json=signup_data)
+
+        assert response.status_code == 422, response.text
+        assert response.json()["detail"][0]["loc"] == ["body", "user_name"]
+        op_store = auth_app_services.operational_store
+        assert await op_store.get_user_by_email(signup_data["email"]) is None
+
+    @pytest.mark.asyncio
+    async def test_signup_use_case_the_database_cannot_store(
+        self, auth_app_client: AsyncClient, auth_app_services, mock_email_service
+    ):
+        """A NUL in the use case is a 400 that says why, and creates nothing.
+
+        PostgreSQL cannot store a NUL in text; the use case keeps any other
+        character, so it reached the database and failed there, a 500.
+        """
+        signup_data = create_signup_request(use_case="Research\x00 sk-secret-value")
+
+        response = await auth_app_client.post("/auth/signup", json=signup_data)
+
+        assert response.status_code == 400, response.text
+        assert "cannot be stored" in response.json()["detail"]
+        assert "sk-secret-value" not in response.text
+        op_store = auth_app_services.operational_store
+        assert await op_store.get_user_by_email(signup_data["email"]) is None
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -292,6 +373,9 @@ class TestLogin:
         first_refresh = first.cookies.get("refresh_token")
         assert first_refresh
 
+        # One copy of the cookie, as a browser sends it: the client's jar keeps
+        # another, and a session cookie sent twice is refused.
+        auth_app_client.cookies.clear()
         second = await auth_app_client.post(
             "/auth/login", json=credentials, cookies={"refresh_token": first_refresh}
         )
@@ -299,10 +383,12 @@ class TestLogin:
         second_refresh = second.cookies.get("refresh_token")
         assert second_refresh and second_refresh != first_refresh
 
+        auth_app_client.cookies.clear()
         stale = await auth_app_client.post(
             "/auth/refresh", cookies={"refresh_token": first_refresh}
         )
         assert stale.status_code == 401
+        auth_app_client.cookies.clear()
         current = await auth_app_client.post(
             "/auth/refresh", cookies={"refresh_token": second_refresh}
         )
@@ -319,6 +405,9 @@ class TestLogin:
         )
         first_refresh = first.cookies.get("refresh_token")
 
+        # One copy of the cookie, as a browser sends it: the client's jar keeps
+        # another, and a session cookie sent twice is refused.
+        auth_app_client.cookies.clear()
         failed = await auth_app_client.post(
             "/auth/login",
             json={"email": test_user["email"], "password": "WrongPassword123!"},
@@ -465,6 +554,9 @@ class TestLogout:
         refresh_token = login_response.cookies.get("refresh_token")
         headers = {"Authorization": f"Bearer {login_response.json()['access_token']}"}
 
+        # One copy of the cookie, as a browser sends it: the client's jar keeps
+        # another, and a session cookie sent twice is refused.
+        auth_app_client.cookies.clear()
         # Logout
         response = await auth_app_client.post(
             "/auth/logout", headers=headers, cookies={"refresh_token": refresh_token}
@@ -523,6 +615,9 @@ class TestRefreshToken:
         )
         refresh_token = login_response.cookies.get("refresh_token")
 
+        # One copy of the cookie, as a browser sends it: the client's jar keeps
+        # another, and a session cookie sent twice is refused.
+        auth_app_client.cookies.clear()
         # Refresh
         response = await auth_app_client.post(
             "/auth/refresh", cookies={"refresh_token": refresh_token}
@@ -586,6 +681,9 @@ class TestRefreshToken:
         original_refresh = login_response.cookies.get("refresh_token")
         assert original_refresh
 
+        # One copy of the cookie, as a browser sends it: the client's jar keeps
+        # another, and a session cookie sent twice is refused.
+        auth_app_client.cookies.clear()
         # First refresh: should rotate.
         first_refresh_response = await auth_app_client.post(
             "/auth/refresh", cookies={"refresh_token": original_refresh}
@@ -596,12 +694,14 @@ class TestRefreshToken:
         assert rotated_refresh != original_refresh, "refresh token was not rotated"
 
         # Original refresh token must no longer be accepted.
+        auth_app_client.cookies.clear()
         replay_response = await auth_app_client.post(
             "/auth/refresh", cookies={"refresh_token": original_refresh}
         )
         assert replay_response.status_code == 401
 
         # New refresh token still works.
+        auth_app_client.cookies.clear()
         followup_response = await auth_app_client.post(
             "/auth/refresh", cookies={"refresh_token": rotated_refresh}
         )
@@ -643,6 +743,9 @@ class TestRefreshToken:
         # Revoke all sessions for the user
         await operational_store.delete_user_sessions(test_user["id"])
 
+        # One copy of the cookie, as a browser sends it: the client's jar keeps
+        # another, and a session cookie sent twice is refused.
+        auth_app_client.cookies.clear()
         # Try to refresh
         response = await auth_app_client.post(
             "/auth/refresh", cookies={"refresh_token": refresh_token}
@@ -689,6 +792,9 @@ class TestRoleBootstrap:
         assert data["user"]["role"] == role_after
         assert data["user"]["is_admin"] is (role_after == "admin")
         assert await _get_user_role(operational_store, auth_test_user["id"]) == role_after
+        assert await _promotions(operational_store, auth_test_user["id"]) == (
+            [_promotion(auth_test_user, "sign_in")] if role_after == "admin" else []
+        )
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -720,6 +826,9 @@ class TestRoleBootstrap:
 
         assert response.status_code == 200
         assert await _get_user_role(operational_store, auth_test_user["id"]) == role_after
+        assert await _promotions(operational_store, auth_test_user["id"]) == (
+            [_promotion(auth_test_user, "token")] if role_after == "admin" else []
+        )
 
         me_response = await auth_app_client.get(
             "/user/me",
@@ -728,6 +837,102 @@ class TestRoleBootstrap:
         assert me_response.status_code == 200
         assert me_response.json()["role"] == role_after
         assert me_response.json()["is_admin"] is (role_after == "admin")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("path", ["sign-in", "refresh"])
+    async def test_bootstrap_leaves_a_role_given_after_the_account_was_read(
+        self,
+        auth_app_client: AsyncClient,
+        auth_backend,
+        auth_test_user,
+        monkeypatch,
+        path,
+    ) -> None:
+        """A role an administrator gives between the read and the write stays.
+
+        The route read the account listed and at ``free``; the write decides
+        again, so it neither overwrites the role nor records a promotion.
+        """
+        operational_store, _, _, _ = auth_backend
+        user_id = auth_test_user["id"]
+        monkeypatch.setattr(settings_module.settings, "admin_emails", auth_test_user["email"])
+        await _set_user_role(operational_store, user_id, "free")
+        write = operational_store.promote_listed_account
+
+        async def an_administrator_acts_first(*args, **kwargs):
+            await _set_user_role(operational_store, user_id, "internal")
+            return await write(*args, **kwargs)
+
+        monkeypatch.setattr(
+            operational_store, "promote_listed_account", an_administrator_acts_first
+        )
+
+        if path == "sign-in":
+            response = await auth_app_client.post(
+                "/auth/login",
+                json={"email": auth_test_user["email"], "password": auth_test_user["password"]},
+            )
+        else:
+            refresh_token, _sid = await sign_in_on_new_browser(operational_store, user_id)
+            response = await auth_app_client.post(
+                "/auth/refresh", cookies={"refresh_token": refresh_token}
+            )
+
+        assert response.status_code == 200, response.text
+        # The token is not an administrator's: it carries the role given, which stays.
+        claims = verify_access_token(response.json()["access_token"])
+        assert (claims["role"], claims.get("is_admin", False)) == ("internal", False)
+        assert await _get_user_role(operational_store, user_id) == "internal"
+        assert await _promotions(operational_store, user_id) == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("path", ["sign-in", "refresh"])
+    async def test_bootstrap_signs_in_an_account_another_request_raised_first_as_admin(
+        self,
+        auth_app_client: AsyncClient,
+        auth_backend,
+        auth_test_user,
+        monkeypatch,
+        path,
+    ) -> None:
+        """A promotion that lands between the read and the write is the one recorded.
+
+        The route read the account listed and at ``free``, and another sign-in
+        raised it before this write: this write finds nothing to raise and
+        records nothing, and the token carries the role the account holds.
+        """
+        operational_store, _, _, _ = auth_backend
+        user_id = auth_test_user["id"]
+        monkeypatch.setattr(settings_module.settings, "admin_emails", auth_test_user["email"])
+        await _set_user_role(operational_store, user_id, "free")
+        write = operational_store.promote_listed_account
+
+        async def another_sign_in_raises_it_first(*args, **kwargs):
+            assert await write(*args, **{**kwargs, "trigger": "startup"})
+            return await write(*args, **kwargs)
+
+        monkeypatch.setattr(
+            operational_store, "promote_listed_account", another_sign_in_raises_it_first
+        )
+
+        if path == "sign-in":
+            response = await auth_app_client.post(
+                "/auth/login",
+                json={"email": auth_test_user["email"], "password": auth_test_user["password"]},
+            )
+        else:
+            refresh_token, _sid = await sign_in_on_new_browser(operational_store, user_id)
+            response = await auth_app_client.post(
+                "/auth/refresh", cookies={"refresh_token": refresh_token}
+            )
+
+        assert response.status_code == 200, response.text
+        claims = verify_access_token(response.json()["access_token"])
+        assert (claims["role"], claims.get("is_admin", False)) == ("admin", True)
+        assert await _get_user_role(operational_store, user_id) == "admin"
+        # One promotion, the other request's: this one recorded none.
+        promotions = await _promotions(operational_store, user_id)
+        assert [details["trigger"] for *_, details in promotions] == ["startup"]
 
 
 class TestEmailVerification:
@@ -750,7 +955,7 @@ class TestEmailVerification:
 
         # Insert verification token
         await operational_store.create_verification_token(
-            token=token,
+            token_hash=hash_link_token(token),
             user_id=test_user["id"],
             expires_at=expires_at,
         )
@@ -765,11 +970,12 @@ class TestEmailVerification:
         assert user["email_verified"] is True or user["email_verified"] == 1
 
     @pytest.mark.asyncio
-    async def test_verify_email_binds_a_pending_email_through_the_cached_store(
-        self, auth_app_client: AsyncClient, test_user, auth_backend, monkeypatch
+    async def test_confirming_a_pending_email_binds_it_through_the_cached_store(
+        self, auth_app_client: AsyncClient, test_user, auth_headers, auth_backend, monkeypatch
     ):
         """Confirming an email change binds it, uses the token and tells the old address.
 
+        Opening the link changes nothing; the account confirms it, signed in.
         Through ``CachedOperationalStore``, as in production: the route tests
         mock the store, and the cache layer's bind once raised after the
         database had already changed, so the link answered 500, stayed unused
@@ -790,19 +996,29 @@ class TestEmailVerification:
         new_email = f"moved-{secrets.token_hex(4)}@example.com"
         token = secrets.token_urlsafe(32)
         await operational_store.create_verification_token(
-            token=token,
+            token_hash=hash_link_token(token),
             user_id=test_user["id"],
             expires_at=datetime.now(UTC) + timedelta(hours=24),
             pending_email=new_email,
         )
 
-        response = await auth_app_client.get(f"/auth/verify-email?token={token}")
+        opened = await auth_app_client.get(f"/auth/verify-email?token={token}")
+        assert opened.status_code == 200, opened.text
+        assert (opened.json()["email_verified"], opened.json()["bind"]["email"]) == (
+            False,
+            new_email,
+        )
+        assert (await operational_store.get_user_by_id(test_user["id"]))["email"] == previous_email
+
+        response = await auth_app_client.post(
+            "/auth/email/bind/confirm", json={"token": token}, headers=auth_headers
+        )
 
         assert response.status_code == 200, response.text
         user = await operational_store.get_user_by_id(test_user["id"])
         assert user["email"] == new_email
         assert notices == [(previous_email, new_email)]
-        # The link is spent: a second click is the "already verified" answer.
+        # The link is spent: opened again, it is the "already verified" answer.
         again = await auth_app_client.get(f"/auth/verify-email?token={token}")
         assert again.status_code == 200
         assert "already been verified" in again.json()["message"]
@@ -827,7 +1043,7 @@ class TestEmailVerification:
         expires_at = datetime.now(UTC) - timedelta(hours=1)  # Expired
 
         await operational_store.create_verification_token(
-            token=token,
+            token_hash=hash_link_token(token),
             user_id=test_user["id"],
             expires_at=expires_at,
         )
@@ -849,13 +1065,13 @@ class TestEmailVerification:
         expires_at = datetime.now(UTC) + timedelta(hours=24)
 
         await operational_store.create_verification_token(
-            token=token,
+            token_hash=hash_link_token(token),
             user_id=test_user["id"],
             expires_at=expires_at,
         )
 
         # Mark as used
-        await operational_store.mark_verification_used(token)
+        await operational_store.mark_verification_used(hash_link_token(token))
 
         response = await auth_app_client.get(f"/auth/verify-email?token={token}")
 
@@ -876,11 +1092,11 @@ class TestEmailVerification:
 
         await operational_store.update_user_fields(test_user["id"], email_verified=False)
         await operational_store.create_verification_token(
-            token=token,
+            token_hash=hash_link_token(token),
             user_id=test_user["id"],
             expires_at=expires_at,
         )
-        await operational_store.mark_verification_used(token)
+        await operational_store.mark_verification_used(hash_link_token(token))
 
         response = await auth_app_client.get(f"/auth/verify-email?token={token}")
 
@@ -930,6 +1146,9 @@ class TestAuthFlow:
         assert login_response.status_code == 200
         refresh_token = login_response.cookies.get("refresh_token")
 
+        # One copy of the cookie, as a browser sends it: the client's jar keeps
+        # another, and a session cookie sent twice is refused.
+        auth_app_client.cookies.clear()
         # Refresh
         refresh_response = await auth_app_client.post(
             "/auth/refresh", cookies={"refresh_token": refresh_token}

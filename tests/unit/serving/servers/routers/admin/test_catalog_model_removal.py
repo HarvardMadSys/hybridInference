@@ -9,6 +9,7 @@ import pytest
 from routing.routers import FixedRouter
 from serving.config import app_config
 from serving.config.documents import encode, without_model
+from serving.config.model_visibility import ModelVisibilityResolver
 from serving.servers.registry import register_from_models_document
 from serving.servers.routers.admin.provider_routes import (
     BASELINE_ENTRIES_ATTR,
@@ -125,3 +126,99 @@ async def test_an_invalid_catalog_does_not_retire_config_models():
 
     assert "keep-me" in router.routes
     assert "keep-alias" in router.routes
+
+
+class _Store:
+    """The visibility overrides and settings of the operational store."""
+
+    def __init__(self, overrides: dict[str, str], settings: dict[str, str] | None = None):
+        self.overrides = dict(overrides)
+        self.settings = dict(settings or {})
+
+    async def get_model_visibility_override(self, model_id):
+        role = self.overrides.get(model_id)
+        return None if role is None else {"model_id": model_id, "required_role": role}
+
+    async def delete_model_visibility_override(self, model_id):
+        return self.overrides.pop(model_id, None) is not None
+
+    async def get_setting(self, key):
+        return self.settings.get(key)
+
+
+def _with_store(router: FixedRouter, store) -> SimpleNamespace:
+    services = _namespace(router)
+    services.operational_store = store
+    services.model_visibility_resolver = ModelVisibilityResolver(store)
+    return services
+
+
+@pytest.mark.unit
+async def test_retirement_deletes_an_override_that_opened_the_model_to_more_accounts():
+    """It would open the next model of that id, a catalog entry put back or a model
+    created in Admin, to the same accounts."""
+    router = _register({**_model("gone"), "required_role": "admin"}, _model("keep-me"))
+    store = _Store({"gone": "free", "keep-me": "pro"})
+    services = _with_store(router, store)
+    # Cached while the model was served.
+    assert (
+        await services.model_visibility_resolver.get_effective_required_role("gone", "admin")
+        == "free"
+    )
+    await _load(encode({"models": [_model("keep-me")]}))
+
+    await retire_models_removed_from_catalog(services)
+
+    assert "gone" not in router.routes
+    assert store.overrides == {"keep-me": "pro"}
+    assert (
+        await services.model_visibility_resolver.get_effective_required_role("gone", "admin")
+        == "admin"
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("catalog_role", "override"),
+    [("free", "pro"), ("pro", "pro"), ("pro", "no-such-role")],
+    ids=["narrower", "same", "unknown-reads-as-admin"],
+)
+async def test_retirement_keeps_an_override_that_did_not_widen_the_model(catalog_role, override):
+    """Another process serves the model until its next refresh: deleting an override that
+    narrowed it would open it there meanwhile."""
+    router = _register({**_model("gone"), "required_role": catalog_role})
+    store = _Store({"gone": override})
+    await _load(encode({"models": []}))
+
+    await retire_models_removed_from_catalog(_with_store(router, store))
+
+    assert "gone" not in router.routes
+    assert store.overrides == {"gone": override}
+
+
+@pytest.mark.unit
+async def test_retirement_keeps_the_override_of_a_model_created_in_admin_under_the_id():
+    router = _register({**_model("gone"), "required_role": "admin"})
+    store = _Store({"gone": "free"}, {"model_required_role:gone": "free"})
+    await _load(encode({"models": []}))
+
+    await retire_models_removed_from_catalog(_with_store(router, store))
+
+    assert "gone" not in router.routes
+    assert store.overrides == {"gone": "free"}
+
+
+@pytest.mark.unit
+async def test_retirement_survives_a_store_that_cannot_be_read(caplog):
+    class Broken(_Store):
+        async def get_model_visibility_override(self, model_id):
+            raise RuntimeError("database unavailable")
+
+    router = _register({**_model("gone"), "required_role": "admin"}, _model("also-gone"))
+    await _load(encode({"models": []}))
+
+    await retire_models_removed_from_catalog(_with_store(router, Broken({})))
+
+    assert "gone" not in router.routes
+    assert "also-gone" not in router.routes
+    assert "Failed to delete the visibility override" in caplog.text

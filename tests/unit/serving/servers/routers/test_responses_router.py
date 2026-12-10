@@ -8,6 +8,7 @@ tools, and statefulness (``store`` / ``previous_response_id`` / GET / DELETE).
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any
 
 import pytest
@@ -455,6 +456,31 @@ async def test_a_hosted_tool_of_an_odd_type_is_dropped_not_a_500(responses_clien
     )
     assert r.status_code == 200
     assert r.json()["output"][0]["content"][0]["type"] == "output_text"
+
+
+@pytest.mark.asyncio
+async def test_the_dropped_tools_warning_names_a_few_short_types(responses_client, caplog):
+    """A request may send any number of hosted tools, of any type: the warning stays short."""
+    tools = [{"type": f"hosted_{i}"} for i in range(20)]
+    tools += [{"type": "x" * 100_000}, {"type": [0] * 10_000}]
+    with caplog.at_level(logging.WARNING):
+        r = await responses_client.post(
+            "/v1/responses",
+            json={"model": TEXT_MODEL, "input": "hello", "tools": tools},
+            headers=_auth(),
+        )
+    assert r.status_code == 200
+    [warning] = [
+        record.getMessage()
+        for record in caplog.records
+        if record.getMessage().startswith("Dropped unsupported hosted tool types")
+    ]
+    # 22 names: the 20 hosted_<i>, <string> and <array>; the first 8 sorted.
+    assert warning == (
+        "Dropped unsupported hosted tool types for Responses request: "
+        "['<array>', '<string>', 'hosted_0', 'hosted_1', 'hosted_10', 'hosted_11', "
+        "'hosted_12', 'hosted_13'] and 14 more"
+    )
 
 
 @pytest.mark.asyncio
