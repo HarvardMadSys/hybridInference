@@ -1,15 +1,13 @@
 """Unit tests for the signup domain allowlist policy.
 
 These exercise ``serving.auth.signup_policy`` against a fake operational
-store that mirrors the PostgreSQL match semantics:
-
-- Exact match against rows where ``is_wildcard=False``.
-- Wildcard suffix match against rows where ``is_wildcard=True`` — walks
-  parent labels, matches one or more subdomain levels, but does NOT
-  match the bare suffix.
+store. The store matches a domain against the allowlist in PostgreSQL;
+``is_domain_allowed`` hands the email to it.
 """
 
 from __future__ import annotations
+
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -32,21 +30,6 @@ class _FakeStore:
         self.is_empty_calls += 1
         return not self.rows
 
-    async def is_signup_domain_allowed(self, email: str) -> bool:
-        if "@" not in email:
-            return False
-        domain = email.rsplit("@", 1)[1].strip().lower()
-        if not domain:
-            return False
-        if (domain, False) in self.rows:
-            return True
-        parts = domain.split(".")
-        for i in range(1, len(parts) - 1):
-            suffix = ".".join(parts[i:])
-            if (suffix, True) in self.rows:
-                return True
-        return False
-
 
 @pytest.fixture(autouse=True)
 def _clear_cache():
@@ -62,59 +45,12 @@ def _clear_cache():
 
 
 @pytest.mark.asyncio
-async def test_exact_match_case_insensitive():
-    """Exact rows ignore case and surrounding whitespace on the email side."""
-    store = _FakeStore([("acme.com", False)])
-    assert await is_domain_allowed("alice@ACME.com", store) is True
-    assert await is_domain_allowed("alice@  acme.com  ", store) is True
-
-
-@pytest.mark.asyncio
-async def test_wildcard_matches_one_and_many_levels():
-    """A *.acme.com wildcard matches a.acme.com and a.b.acme.com."""
-    store = _FakeStore([("acme.com", True)])
-    assert await is_domain_allowed("alice@a.acme.com", store) is True
-    assert await is_domain_allowed("alice@a.b.acme.com", store) is True
-
-
-@pytest.mark.asyncio
-async def test_wildcard_does_not_match_bare_suffix():
-    """*.acme.com must NOT match acme.com itself — admin must add it explicitly."""
-    store = _FakeStore([("acme.com", True)])
-    assert await is_domain_allowed("alice@acme.com", store) is False
-
-
-@pytest.mark.asyncio
-async def test_no_match_returns_false():
-    """A domain not present in the allowlist returns False."""
-    store = _FakeStore([("acme.com", False), ("foo.io", True)])
-    assert await is_domain_allowed("alice@evil.example", store) is False
-    assert await is_domain_allowed("alice@notacme.com", store) is False
-
-
-@pytest.mark.asyncio
-async def test_empty_list_returns_false():
-    """An empty allowlist always returns False — caller treats empty as allow."""
-    store = _FakeStore([])
-    assert await is_domain_allowed("alice@anything.com", store) is False
-
-
-@pytest.mark.asyncio
-async def test_malformed_email_returns_false():
-    """Email without @ or with empty domain returns False."""
-    store = _FakeStore([("acme.com", False)])
-    assert await is_domain_allowed("not-an-email", store) is False
-    assert await is_domain_allowed("alice@", store) is False
-    assert await is_domain_allowed("@acme.com", store) is True  # domain side OK
-    assert await is_domain_allowed("", store) is False
-
-
-@pytest.mark.asyncio
-async def test_exact_and_wildcard_coexist():
-    """Same suffix can be both exact and wildcard simultaneously."""
-    store = _FakeStore([("acme.com", False), ("acme.com", True)])
-    assert await is_domain_allowed("alice@acme.com", store) is True
-    assert await is_domain_allowed("alice@x.acme.com", store) is True
+async def test_the_store_decides_whether_a_domain_is_allowed():
+    store = AsyncMock()
+    for answer in (True, False):
+        store.is_signup_domain_allowed.return_value = answer
+        assert await is_domain_allowed("alice@acme.com", store) is answer
+    store.is_signup_domain_allowed.assert_awaited_with("alice@acme.com")
 
 
 # ---------------------------------------------------------------------------
