@@ -772,76 +772,43 @@ class TestCacheEvidenceStates:
     def _chat(usage: dict) -> dict:
         return {"choices": [{"message": {"role": "assistant", "content": "ok"}}], "usage": usage}
 
-    def test_unobserved_reports_nothing(self):
-        """No cache fields anywhere => UNKNOWN, never a fabricated miss."""
+    @pytest.mark.parametrize(
+        ("cache_fields", "cached", "reported"),
+        [
+            # No cache fields anywhere => UNKNOWN, never a fabricated miss.
+            pytest.param({}, 0, False, id="unobserved"),
+            # A None-valued cache key means nothing was reported, not a 0.
+            pytest.param({"cache_read_tokens": None}, 0, False, id="null-count"),
+            # An explicit 0 stays 0, flagged as measured.
+            pytest.param(
+                {
+                    "cache_read_tokens": 0,
+                    "cached_tokens": 0,
+                    "prompt_tokens_details": {"cached_tokens": 0},
+                },
+                0,
+                True,
+                id="measured-miss",
+            ),
+            pytest.param(
+                {"prompt_tokens_details": {"cached_tokens": 79}}, 79, True, id="openai-hit"
+            ),
+            pytest.param({"cache_read_tokens": 79}, 79, True, id="cache-read-hit"),
+            pytest.param({"prompt_cache_hit_tokens": 79}, 79, True, id="deepseek-hit"),
+            pytest.param({"cache_read_input_tokens": 79}, 79, True, id="anthropic-hit"),
+        ],
+    )
+    def test_the_cached_count_says_whether_it_was_measured(self, cache_fields, cached, reported):
+        usage = {"prompt_tokens": 100, "completion_tokens": 5, **cache_fields}
         out = chat_response_to_responses(
-            self._chat({"prompt_tokens": 100, "completion_tokens": 5}),
+            self._chat(usage),
             response_id="r1",
             created_at=1,
             model="m",
             request_body={},
         )
-        assert out["usage"]["input_tokens_details"]["cached_tokens"] == 0
-        assert out["usage"]["cache_read_reported"] is False
-
-    def test_null_cache_count_is_unreported_not_a_miss(self):
-        """A None-valued cache key means nothing was reported, not a 0."""
-        out = chat_response_to_responses(
-            self._chat(
-                {
-                    "prompt_tokens": 100,
-                    "completion_tokens": 5,
-                    "cache_read_tokens": None,
-                }
-            ),
-            response_id="r1n",
-            created_at=1,
-            model="m",
-            request_body={},
-        )
-        assert out["usage"]["input_tokens_details"]["cached_tokens"] == 0
-        assert out["usage"]["cache_read_reported"] is False
-
-    def test_measured_miss_is_reported_zero(self):
-        """An explicit 0 stays 0, flagged as measured."""
-        out = chat_response_to_responses(
-            self._chat(
-                {
-                    "prompt_tokens": 100,
-                    "completion_tokens": 5,
-                    "cache_read_tokens": 0,
-                    "cached_tokens": 0,
-                    "prompt_tokens_details": {"cached_tokens": 0},
-                }
-            ),
-            response_id="r2",
-            created_at=2,
-            model="m",
-            request_body={},
-        )
-        assert out["usage"]["input_tokens_details"]["cached_tokens"] == 0
-        assert out["usage"]["cache_read_reported"] is True
-
-    @pytest.mark.parametrize(
-        "shape",
-        [
-            {"prompt_tokens_details": {"cached_tokens": 79}},
-            {"cache_read_tokens": 79},
-            {"prompt_cache_hit_tokens": 79},  # DeepSeek
-            {"cache_read_input_tokens": 79},  # Anthropic
-        ],
-    )
-    def test_measured_hits_are_positive_and_reported(self, shape):
-        usage = {"prompt_tokens": 100, "completion_tokens": 5, **shape}
-        out = chat_response_to_responses(
-            self._chat(usage),
-            response_id="r3",
-            created_at=3,
-            model="m",
-            request_body={},
-        )
-        assert out["usage"]["input_tokens_details"]["cached_tokens"] == 79
-        assert out["usage"]["cache_read_reported"] is True
+        assert out["usage"]["input_tokens_details"]["cached_tokens"] == cached
+        assert out["usage"]["cache_read_reported"] is reported
 
     @staticmethod
     def _completed_response(translator):
