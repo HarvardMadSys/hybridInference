@@ -8,6 +8,7 @@ import StatsPage, { generateMetadata } from './page';
 import { LocaleProvider } from '@/components/providers/LocaleProvider';
 import type { Catalog } from '@/lib/i18n/translate';
 import zhCN from '@/lib/i18n/messages/zh-CN.json';
+import { LEVEL_STEPS } from './format';
 import { StatsContent } from './StatsContent';
 
 // Charts are loaded with next/dynamic; jsdom cannot lay out recharts anyway.
@@ -142,7 +143,7 @@ describe('StatsPage', () => {
     expect(screen.getAllByText('United States').length).toBeGreaterThan(0);
     expect(screen.getByText('Hermes Agent')).toBeInTheDocument();
     // Chat apps are listed apart from the agent table.
-    expect(screen.queryByRole('cell', { name: 'Cherry Studio' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('cell', { name: /^Cherry Studio/ })).not.toBeInTheDocument();
     expect(screen.getByText(/1 chat app \(Cherry Studio\)/)).toBeInTheDocument();
     // Small account counts are withheld, not shown as numbers.
     expect(screen.getAllByText('<3').length).toBe(2);
@@ -208,6 +209,98 @@ describe('StatsPage', () => {
     fireEvent.click(toggle);
     expect(toggle).toHaveAttribute('aria-expanded', 'false');
     expect(screen.queryByText('Other models')).not.toBeInTheDocument();
+  });
+
+  it('shades each country code as the map does, and names it for a screen reader', async () => {
+    mockFetch({ json: async () => stats });
+    render(<StatsPage />);
+
+    const kenya = await screen.findByTitle('Kenya');
+    expect(kenya).toHaveTextContent('KEN');
+    expect(within(kenya).getByText('Kenya')).toHaveClass('sr-only');
+    expect(kenya).toHaveStyle({
+      backgroundColor: LEVEL_STEPS.light[0].fill,
+      color: LEVEL_STEPS.light[0].ink,
+    });
+    expect(screen.getByTitle('United States')).toHaveStyle({
+      backgroundColor: LEVEL_STEPS.light[4].fill,
+      color: LEVEL_STEPS.light[4].ink,
+    });
+    // One scale for the map and the codes.
+    for (const label of ['Fewer requests', 'More requests', 'No requests']) {
+      expect(screen.getByText(label)).toBeInTheDocument();
+    }
+    // The country data reaches back as far as the window here.
+    expect(screen.queryByText(/Country counts start/)).not.toBeInTheDocument();
+  });
+
+  it('says when the country counts start later than the window', async () => {
+    const later = { ...stats, countries: { ...stats.countries, since: '2026-08-02' } };
+    mockFetch({ json: async () => later });
+    render(<StatsPage />);
+    expect(
+      await screen.findByText(/^Requests came from 83 .* Country counts start on .*2026\.$/),
+    ).toBeInTheDocument();
+  });
+
+  it('dashes the way to a partial week, and says so beside each weekly chart', async () => {
+    mockFetch({ json: async () => stats });
+    render(<StatsPage />);
+    // Countries, languages and agents each have a weekly chart.
+    expect(await screen.findAllByText('Partial week')).toHaveLength(3);
+    cleanup();
+
+    mockFetch({
+      json: async () => ({ ...stats, first_week_partial: false, last_week_partial: false }),
+    });
+    render(<StatsPage />);
+    expect(await screen.findByText('832B')).toBeInTheDocument();
+    expect(screen.queryByText('Partial week')).not.toBeInTheDocument();
+  });
+
+  it('lists the top languages, and the rest on request', async () => {
+    const codes = [
+      'en',
+      'zh',
+      'ru',
+      'es',
+      'pt',
+      'ja',
+      'de',
+      'fr',
+      'ko',
+      'vi',
+      'id',
+      'it',
+      'pl',
+      'tr',
+    ];
+    const items = codes.map((code, i) => ({ code, accounts: 400 - i }));
+    mockFetch({ json: async () => ({ ...stats, languages: { ...stats.languages, items } }) });
+    render(<StatsPage />);
+
+    const toggle = await screen.findByRole('button', { name: 'Show all 14 languages' });
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    const list = within(document.getElementById('stats-languages-list') as HTMLElement);
+    expect(list.getAllByRole('listitem')).toHaveLength(12);
+    expect(list.queryByText('Turkish')).not.toBeInTheDocument();
+
+    fireEvent.click(toggle);
+    expect(list.getAllByRole('listitem')).toHaveLength(14);
+    expect(list.getByText('Turkish')).toBeInTheDocument();
+    expect(toggle).toHaveAccessibleName('Show the top 12');
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+  });
+
+  it('keeps each agent product’s kind with its name, where a phone has no room for the column', async () => {
+    mockFetch({ json: async () => stats });
+    render(<StatsPage />);
+    expect(
+      await screen.findByRole('cell', { name: 'Hermes Agent, General-purpose' }),
+    ).toBeVisible();
+    expect(screen.getByRole('cell', { name: 'gptme, Coding' })).toBeInTheDocument();
+    // Two languages leave nothing to fold away.
+    expect(screen.queryByRole('button', { name: /^Show all/ })).not.toBeInTheDocument();
   });
 
   it('leaves out traffic by model for snapshots made before it was counted', async () => {
