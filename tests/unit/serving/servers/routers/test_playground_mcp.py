@@ -436,31 +436,32 @@ async def test_a_public_address_is_rewritten_to_the_checked_ip(
 
 
 @pytest.mark.asyncio
-async def test_a_private_address_is_refused_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(mcp_client, "_allowed_internal_hosts", lambda: set())
-    monkeypatch.setattr(
-        mcp_client.socket,
-        "getaddrinfo",
-        lambda *_a, **_k: [
-            (mcp_client.socket.AF_INET, mcp_client.socket.SOCK_STREAM, 6, "", ("10.0.0.5", 0))
-        ],
-    )
-    with pytest.raises(mcp_client.McpError, match="not allowed"):
-        await mcp_client._resolve_target("http://mcp.internal/rpc")
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("address", ["64:ff9b::a00:1", "::ffff:10.0.0.1"])
-async def test_an_ipv6_wrapper_around_a_private_address_is_refused(
-    monkeypatch: pytest.MonkeyPatch, address: str
+@pytest.mark.parametrize(
+    ("allowed", "family", "sockaddr"),
+    [
+        pytest.param(set(), mcp_client.socket.AF_INET, ("10.0.0.5", 0), id="private-by-default"),
+        pytest.param(
+            set(), mcp_client.socket.AF_INET6, ("64:ff9b::a00:1", 0, 0, 0), id="nat64-wrapper"
+        ),
+        pytest.param(
+            set(), mcp_client.socket.AF_INET6, ("::ffff:10.0.0.1", 0, 0, 0), id="ipv4-mapped"
+        ),
+        pytest.param(
+            {"mcp.internal"},
+            mcp_client.socket.AF_INET,
+            ("169.254.169.254", 0),
+            id="metadata-even-when-the-host-is-allowed",
+        ),
+    ],
+)
+async def test_an_address_that_is_not_allowed_is_refused(
+    monkeypatch: pytest.MonkeyPatch, allowed: set[str], family, sockaddr: tuple
 ) -> None:
-    monkeypatch.setattr(mcp_client, "_allowed_internal_hosts", lambda: set())
+    monkeypatch.setattr(mcp_client, "_allowed_internal_hosts", lambda: allowed)
     monkeypatch.setattr(
         mcp_client.socket,
         "getaddrinfo",
-        lambda *_a, **_k: [
-            (mcp_client.socket.AF_INET6, mcp_client.socket.SOCK_STREAM, 6, "", (address, 0, 0, 0))
-        ],
+        lambda *_a, **_k: [(family, mcp_client.socket.SOCK_STREAM, 6, "", sockaddr)],
     )
     with pytest.raises(mcp_client.McpError, match="not allowed"):
         await mcp_client._resolve_target("http://mcp.internal/rpc")
@@ -481,28 +482,6 @@ async def test_an_explicitly_allowed_host_may_reach_a_private_address(
     target = await mcp_client._resolve_target("http://mcp.internal:8080/rpc")
     assert target.url == "http://10.0.0.5:8080/rpc"
     assert target.host_header == "mcp.internal:8080"
-
-
-@pytest.mark.asyncio
-async def test_metadata_is_refused_even_when_the_host_is_allowed(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(mcp_client, "_allowed_internal_hosts", lambda: {"mcp.internal"})
-    monkeypatch.setattr(
-        mcp_client.socket,
-        "getaddrinfo",
-        lambda *_a, **_k: [
-            (
-                mcp_client.socket.AF_INET,
-                mcp_client.socket.SOCK_STREAM,
-                6,
-                "",
-                ("169.254.169.254", 0),
-            )
-        ],
-    )
-    with pytest.raises(mcp_client.McpError, match="not allowed"):
-        await mcp_client._resolve_target("http://mcp.internal/rpc")
 
 
 @pytest.mark.asyncio
