@@ -10,11 +10,14 @@ from __future__ import annotations
 import ipaddress
 import json
 import re
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import aiohttp
 
 from serving.utils import context as req_ctx
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 class HybridInferenceError(Exception):
@@ -797,37 +800,79 @@ def scrub_provider_identity(text: str, *, strip_vendor_names: bool = True) -> st
     # Tidy up artefacts left behind by the removals above.
     text = _SPACE_BEFORE_PUNCT_RE.sub(r"\1", text)
     text = re.sub(r"\s{2,}", " ", text)
-    return text.strip(" \t\n\r,:;-")
+    return text.strip(_TIDIED_EDGE_CHARS)
 
 
-#: How much of a long text is scrubbed, in multiples of the longest message
-#: shown: a margin for what the scrubbing removes, so that what is shown was
-#: scrubbed together with the text that follows it.
-_SCRUB_WINDOW_FACTOR = 4
-#: Longest word a cut drops (:func:`_scrub_window`): longer than any name,
-#: address or key the scrubbing removes.
-_CUT_WORD_MAX_CHARS = 256
-# The last space in a text, at or after where the search starts.
-_LAST_SPACE_RE = re.compile(r"\s(?=\S*\Z)")
+#: What the scrubbers trim from both ends of a message.
+_TIDIED_EDGE_CHARS = " \t\n\r,:;-"
+#: Longest message scrubbed whole for a user, in characters: as long as the
+#: longest error a row of the request log keeps
+#: (``serving.storage.bounded_log.LOGGED_ERROR_MAX_CHARS``), so that a row
+#: within that bound shows what scrubbing all of it shows. Scrubbing that much
+#: takes a few milliseconds at worst. A longer message is scrubbed from its
+#: start (:func:`_scrub_start`).
+_USER_SCRUB_MAX_CHARS = 4096
+#: Words a cut text loses once it is scrubbed (:func:`_scrub_start`): a word a
+#: pattern removes, and the three words after it that can decide whether it
+#: does, in the shapes the patterns are written for.
+_CUT_WORDS_DROPPED = 4
+#: Characters a cut text loses once it is scrubbed, where its last
+#: :data:`_CUT_WORDS_DROPPED` words are longer (:func:`_scrub_start`): more
+#: than a pattern reads of a name, an address or a key it removes, with the
+#: words that decide whether it goes, in the shapes the patterns are written
+#: for.
+_CUT_CHARS_DROPPED = 512
+#: How much of a long text :func:`operator_safe_error` scrubs: this many times
+#: the longest message it returns, room for what the scrubbing removes, and
+#: :data:`_CUT_CHARS_DROPPED` more, the most a cut loses.
+_OPERATOR_SCRUB_FACTOR = 4
+#: Longest quota marker: how far past a cut the quota check reads.
+_QUOTA_MARKER_MAX_CHARS = max(len(marker) for marker in _UPSTREAM_QUOTA_MARKERS)
 
 
-def _scrub_window(text: str, max_len: int) -> str:
-    """Return the start of *text* that is scrubbed for a message of *max_len* characters.
+def _scrub_start(text: str, limit: int, scrub: Callable[[str], str]) -> str:
+    """Return what *scrub* shows of *text*, scrubbing at most its first *limit* characters.
 
     Only the start of a long text can be shown, and scrubbing all of it would
     cost time in proportion to what a caller sent or an upstream quoted, on the
-    event loop. A cut that falls inside a word drops that word, unless it is
-    longer than :data:`_CUT_WORD_MAX_CHARS`: the start of a host name, an
-    address or a key no longer has the shape the scrubbing removes.
+    event loop. A text no longer than *limit* is scrubbed whole. A longer one
+    is cut, and once scrubbed it loses what the cut leaves in doubt: its last
+    :data:`_CUT_WORDS_DROPPED` words, or its last :data:`_CUT_CHARS_DROPPED`
+    characters where those words are longer, as in a text of a few long words.
+    Whether a pattern removes a word can depend on what follows it. A name, an
+    address or a key the cut falls in can lose the shape that removes it;
+    ``Connection to engine-a`` loses its host only when ``timed out`` follows,
+    and a socket address as Python prints one, ``('fe80::1', 8000, 0, 0)``,
+    goes whole only once it is closed.
+
+    Scrubbing never splits a word in two, so what the last words of a cut text
+    become is among the last words it scrubs to. In the shapes the patterns are
+    written for, whether a pattern removes a word depends on at most the three
+    words after it, and what the pattern reads of the name, address or key it
+    removes, with those words, is shorter than :data:`_CUT_CHARS_DROPPED`
+    characters: a host name has at most 253, and a key is known by its first
+    few. What is left is then the start of what scrubbing the whole text shows;
+    a pattern that reads further in its own shape needs more dropped. Text in a
+    shape no library prints can still show what scrubbing it whole removes: a
+    host name with spaces in it, quoted or in a socket address, a socket
+    address with spaces between its parts or between a host and the
+    ``timed out`` after it, or a name longer than :data:`_CUT_CHARS_DROPPED`
+    characters. A cut text that scrubs to no more than
+    :data:`_CUT_WORDS_DROPPED` words and :data:`_CUT_CHARS_DROPPED` characters
+    shows nothing.
     """
-    limit = max_len * _SCRUB_WINDOW_FACTOR
     if len(text) <= limit:
-        return text
-    head = text[:limit]
-    if text[limit].isspace() or head[-1].isspace():
-        return head
-    space = _LAST_SPACE_RE.search(head, max(0, limit - _CUT_WORD_MAX_CHARS - 1))
-    return head[: space.start()] if space is not None else head
+        return scrub(text)
+    scrubbed = scrub(text[:limit])
+    words = scrubbed.rsplit(None, _CUT_WORDS_DROPPED)
+    without_words = words[0] if len(words) > _CUT_WORDS_DROPPED else ""
+    without_chars = scrubbed[: max(0, len(scrubbed) - _CUT_CHARS_DROPPED)]
+    return max(without_words, without_chars, key=len).rstrip(_TIDIED_EDGE_CHARS)
+
+
+def _scrub_for_user(text: str) -> str:
+    """Remove from *text* what no user is shown: addresses, provider identity, secrets."""
+    return scrub_provider_identity(_strip_internal_addresses(text))
 
 
 def user_safe_upstream_error(raw: str | None, *, max_len: int = 500) -> str | None:
@@ -836,17 +881,20 @@ def user_safe_upstream_error(raw: str | None, *, max_len: int = 500) -> str | No
     Returns ``None`` when there is no usable message after scrubbing, or when the
     message would reveal that the operator's own upstream account has hit a
     quota/balance/billing limit, so callers can fall back to a generic
-    status-based message. A long message is read from its start only
-    (:func:`_scrub_window`): nothing after that can be shown.
+    status-based message. A message longer than :data:`_USER_SCRUB_MAX_CHARS`
+    is read from its start only: a quota is looked for there and in a marker the
+    cut falls in, and the start is scrubbed without what the cut leaves in
+    doubt (:func:`_scrub_start`).
     """
     if not raw:
         return None
-    extracted = _scrub_window(_extract_upstream_message(raw), max_len)
+    extracted = _extract_upstream_message(raw)
     # Never reveal that the operator's upstream account has hit a quota/balance
     # limit — fall back to the caller's generic status-based message instead.
-    if _reveals_upstream_quota(extracted):
+    # A marker the cut falls in is read whole.
+    if _reveals_upstream_quota(extracted[: _USER_SCRUB_MAX_CHARS + _QUOTA_MARKER_MAX_CHARS]):
         return None
-    msg = scrub_provider_identity(_strip_internal_addresses(extracted))
+    msg = _scrub_start(extracted, _USER_SCRUB_MAX_CHARS, _scrub_for_user)
     if not msg:
         return None
     if len(msg) > max_len:
@@ -1029,6 +1077,11 @@ def scrub_error_for_user(
     return base
 
 
+def _scrub_for_operator(text: str) -> str:
+    """Remove URLs and secrets from *text*, keeping the vendor names operators need."""
+    return scrub_provider_identity(text, strip_vendor_names=False)
+
+
 def operator_safe_error(exc: BaseException | None, *, max_len: int = 500) -> str | None:
     """Return operator-facing error text with secrets and provider URLs removed.
 
@@ -1048,7 +1101,8 @@ def operator_safe_error(exc: BaseException | None, *, max_len: int = 500) -> str
     (e.g. ``KeyPoolExhausted``) legitimately name the provider in text that
     isn't an upstream response body at all.
 
-    Returns ``None`` when there is no usable text after scrubbing.
+    Returns ``None`` when there is no usable text after scrubbing, as for a long
+    text whose cut leaves a few short words (:func:`_scrub_start`).
     """
     if exc is None:
         return None
@@ -1069,8 +1123,11 @@ def operator_safe_error(exc: BaseException | None, *, max_len: int = 500) -> str
     # Bound before scrubbing: error_body can hold a full upstream response body
     # (e.g. a large HTML 5xx page), and running every regex substitution over
     # it on each failed attempt is wasted work since only ``max_len`` chars are
-    # ever surfaced. A margin above ``max_len`` keeps scrubbing context intact.
-    cleaned = scrub_provider_identity(_scrub_window(raw, max_len), strip_vendor_names=False)
+    # ever surfaced. The margin above ``max_len`` is room for what the
+    # scrubbing removes and for what a cut leaves in doubt, which is dropped.
+    cleaned = _scrub_start(
+        raw, max_len * _OPERATOR_SCRUB_FACTOR + _CUT_CHARS_DROPPED, _scrub_for_operator
+    )
     if not cleaned:
         return None
     if len(cleaned) > max_len:

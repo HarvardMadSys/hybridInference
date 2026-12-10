@@ -853,6 +853,54 @@ class TestRecentRequests:
         assert len(matching) == 1
         assert matching[0]["cache_read_tokens"] == 80
 
+    @pytest.mark.asyncio
+    async def test_recent_requests_scrub_a_stored_error_whole(
+        self, auth_app_client: AsyncClient, test_user_with_key, auth_headers, auth_db_logger
+    ):
+        """A user sees all of a stored error scrubbed, and no host in it.
+
+        The host before ``timed out`` ends 2000 characters into the upstream's
+        message, where the scrubber once stopped reading, and was shown.
+        """
+        lead = "Upstream said: the request failed. "
+        host = "Connection to engine-a"
+        message = (
+            lead + " " * (2000 - len(lead) - len(host)) + host + " timed out (connect timeout=10)"
+        )
+
+        shown = await _shown_error(
+            auth_app_client,
+            auth_headers,
+            auth_db_logger,
+            test_user_with_key["id"],
+            error=f"ClientPayloadError: Response payload is not completed | upstream_body={message}",
+            status_code=504,
+        )
+
+        assert shown == lead + "Connection to timed out (connect timeout=10)"
+
+
+async def _shown_error(
+    client: AsyncClient, headers, db_logger, user_id: str, *, error: str, status_code: int
+) -> str | None:
+    """Log a failed request of *user_id* with *error*; return what their request log shows."""
+    request_id = f"req-recent-error-{user_id}"
+    async with db_logger.pool.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO api_logs (request_id, model_id, provider, user_id, status_code, error) "
+            "VALUES ($1, 'test-model', 'test-provider', $2, $3, $4)",
+            request_id,
+            user_id,
+            status_code,
+            error,
+        )
+
+    response = await client.get("/user/recent-requests", headers=headers)
+
+    assert response.status_code == 200
+    (row,) = [row for row in response.json()["requests"] if row["request_id"] == request_id]
+    return row["error"]
+
 
 class TestUserProfile:
     """Test user profile update endpoint."""

@@ -12,6 +12,10 @@ CPU time of this thread, so a busy machine does not fail it.
 The patterns that replaced them must remove exactly what the old ones removed;
 :mod:`tests.unit.serving.test_error_scrubbing` holds what each removes, and the
 last tests here pin the cases where a faster pattern could have differed.
+
+Only the start of a long message is scrubbed. The tests of a cut pin that what
+it shows is the start of what scrubbing the whole message shows, wherever it
+falls in a name, an address or a key written as an error quotes one.
 """
 
 from __future__ import annotations
@@ -23,6 +27,7 @@ import aiohttp
 import pytest
 
 from serving.exceptions import (
+    generic_message_for_status,
     operator_safe_error,
     scrub_error_for_user,
     scrub_provider_identity,
@@ -72,6 +77,59 @@ STORED = {
         "upstream_body=Bad request: {} (see the docs)"
     ),
 }
+
+#: How each message of the tests of a cut starts: words enough that a cut after
+#: them leaves some.
+LEAD = "Upstream said: the request failed. "
+#: Where the scrubber once cut a message, 2000 characters in, and showed what
+#: scrubbing all of it removes: the text before that cut, the text after it, and
+#: what all of the message shows of the two after :data:`LEAD` (``None``:
+#: nothing, for a quota phrase).
+ONCE_CUT = {
+    "a host a timeout names": (
+        "Connection to engine-a",
+        " timed out (connect timeout=10)",
+        "Connection to timed out (connect timeout=10)",
+    ),
+    "an internal host in a long word": (
+        "x" * 300 + ",host=gpu-node-7.cluster.inter",
+        "nal, end",
+        "x" * 300 + ",host=, end",
+    ),
+    "a vendor in a long word": ("y" * 300 + "/open", "ai/ end", "y" * 300 + "// end"),
+    "a key in a long word": (
+        "z" * 300 + ":sk-proj-ab",
+        "cdefghijklmnop end",
+        "z" * 300 + ":[REDACTED] end",
+    ),
+    "a quota phrase": ("You exceeded your current quo", "ta, please check your plan.", None),
+}
+_ONCE_CUT_PARAMS = [pytest.param(*case, id=name) for name, case in ONCE_CUT.items()]
+#: Names, addresses and keys a cut can fall in, with the words around them, and
+#: what of each a user must never be shown.
+CUT_IN = {
+    "a host a timeout names": ("Connection to engine-a timed out (connect timeout=10)", "engine"),
+    "a host a socket address names": ("Connect call failed ('gpu-node-7', 8000, 0, 0) end", "gpu"),
+    "an internal host in a long word": (
+        "x" * 300 + ",host=gpu-node-7.cluster.internal, end",
+        "gpu",
+    ),
+    "a vendor in a long word": ("y" * 300 + "/openai/ end", "/o"),
+    "a key in a long word": ("z" * 300 + ":sk-proj-abcdefghijklmnop end", "sk-"),
+    "a public host in a long word": ("w" * 300 + "@api.example.com end", "api."),
+    "an address": ("upstream 10.20.30.40:8000 refused the connection", "10."),
+    "a key after a url": ("https://up.example/v1 sk-abcdef0123456789 was refused", "sk-"),
+}
+_CUT_IN_PARAMS = [pytest.param(*case, id=name) for name, case in CUT_IN.items()]
+#: Of those, the ones an operator is never shown either: an operator sees vendor
+#: names and the gateway's own addresses.
+_OPERATOR_CUT_IN_PARAMS = [
+    pytest.param(*CUT_IN[name], id=name)
+    for name in ("a key in a long word", "a public host in a long word", "a key after a url")
+]
+#: Where :func:`operator_safe_error` cuts a message, for the 500 characters it
+#: returns at most: four times that, and the 512 characters a cut can lose.
+OPERATOR_CUT = 4 * 500 + 512
 
 
 def _cpu_seconds(scrub: Callable[[], object]) -> float:
@@ -142,34 +200,119 @@ def test_a_whole_upstream_body_is_scrubbed_in_linear_time(run, strip_vendor_name
     assert cost < BODY_BUDGET_S
 
 
-def test_a_cut_never_leaves_the_start_of_a_key():
-    """Only the start of a long text is scrubbed, and a key the cut falls in is dropped.
+def _padded(text: str, *, end: int) -> str:
+    """:data:`LEAD`, then spaces, then *text*, which ends at character *end*."""
+    return LEAD + " " * (end - len(LEAD) - len(text)) + text
 
-    Cut after ``sk-abc``, a key no longer has the shape that redacts it, and the
-    URL before it is removed whole: the start of the key would be what is shown.
+
+@pytest.mark.parametrize(("before", "after", "shown"), _ONCE_CUT_PARAMS)
+def test_a_message_the_scrubber_once_cut_is_scrubbed_whole(before, after, shown):
+    """A message no longer than a stored row shows what scrubbing all of it shows.
+
+    The scrubber once read the first 2000 characters of a message only, and
+    what it showed depended on where that cut fell: the start of a name or a
+    key the cut fell in no longer had the shape that removes it, a host was kept
+    because the ``timed out`` after it lay past the cut, and a quota phrase the
+    cut split went unseen.
     """
-    max_len = 50
-    url = "https://up.example/" + "p" * (max_len * 4 - 26)
-    raw = f"{url} sk-abcdef0123456789 was refused"
-    assert raw[max_len * 4 - 6 : max_len * 4] == "sk-abc"
+    raw = _padded(before, end=2000) + after
 
-    assert "abc" not in (operator_safe_error(ValueError(raw), max_len=max_len) or "")
-    assert "abc" not in (user_safe_upstream_error(raw, max_len=max_len) or "")
+    assert user_safe_upstream_error(raw) == (None if shown is None else LEAD + shown)
 
 
-def test_a_cut_never_leaves_the_start_of_an_address():
-    max_len = 50
-    url = "https://up.example/" + "p" * (max_len * 4 - 29)
-    raw = f"{url} 10.20.30.40:8000 refused the connection"
-    assert raw[max_len * 4 - 9 : max_len * 4] == "10.20.30."
+@pytest.mark.parametrize(("before", "after", "shown"), _ONCE_CUT_PARAMS)
+def test_a_stored_row_shows_what_scrubbing_all_of_it_shows(before, after, shown):
+    """A row as long as the request log keeps shows a user what scrubbing all of it shows."""
+    stored = "ClientPayloadError: Response payload is not completed | upstream_body="
+    row = stored + _padded(before, end=LOGGED_ERROR_MAX_CHARS - len(stored) - len(after)) + after
+    assert len(row) == LOGGED_ERROR_MAX_CHARS
 
-    assert "10.20" not in (user_safe_upstream_error(raw, max_len=max_len) or "")
+    assert user_safe_error_for_log(row, 400) == (
+        generic_message_for_status(400) if shown is None else LEAD + shown
+    )
 
 
-def test_a_word_longer_than_any_name_is_cut_where_the_text_is():
-    shown = user_safe_upstream_error("error: " + "x" * 3000)
+@pytest.mark.parametrize("cut", [2000, LOGGED_ERROR_MAX_CHARS])
+@pytest.mark.parametrize(("text", "secret"), _CUT_IN_PARAMS)
+def test_a_user_sees_the_start_of_what_scrubbing_all_of_a_message_shows(cut, text, secret):
+    """Wherever a cut falls in a name, an address or a key, it shows none of it.
 
-    assert shown == "error: " + "x" * 492 + "…"
+    A message longer than a stored row is cut at that length, and loses what
+    the cut leaves in doubt. Each *back* puts the cut that many characters
+    before the end of *text*; at 2000 characters, where the scrubber once cut,
+    the message is now scrubbed whole.
+    """
+    whole = user_safe_upstream_error(LEAD + text)
+    assert whole is not None and secret not in whole
+
+    for back in range(min(len(text), 48) + 1):
+        shown = user_safe_upstream_error(_padded(text, end=cut + back))
+
+        assert shown is not None and secret not in shown
+        assert whole.startswith(shown)
+
+
+@pytest.mark.parametrize("cut", [2000, OPERATOR_CUT])
+@pytest.mark.parametrize(("text", "secret"), _OPERATOR_CUT_IN_PARAMS)
+def test_an_operator_sees_the_start_of_what_scrubbing_all_of_a_message_shows(cut, text, secret):
+    """An operator's message is cut the same way, past four times its longest length.
+
+    At 2000 characters, where the scrubber once cut it, it is now scrubbed whole.
+    """
+    whole = operator_safe_error(ValueError(LEAD + text))
+    assert whole is not None and secret not in whole
+
+    for back in range(min(len(text), 48) + 1):
+        shown = operator_safe_error(ValueError(_padded(text, end=cut + back)))
+
+        assert shown is not None and secret not in shown
+        assert whole.startswith(shown)
+
+
+def _after_a_long_word(text: str, *, end: int) -> str:
+    """``error:``, a word thousands of characters long, then *text*, which ends at *end*."""
+    return "error: " + "x" * (end - len("error: ") - 1 - len(text)) + " " + text
+
+
+@pytest.mark.parametrize(("text", "secret"), _CUT_IN_PARAMS)
+def test_a_cut_after_a_long_word_keeps_the_start_of_the_word(text, secret):
+    """A message of a long word and a few short ones keeps the start of the long word.
+
+    Wherever the cut falls in the short words, the last four words hold nearly
+    all of the message, so the cut drops 512 characters instead, which hold
+    whatever it falls in.
+    """
+    for back in range(min(len(text), 48) + 1):
+        shown = user_safe_upstream_error(
+            _after_a_long_word(text, end=LOGGED_ERROR_MAX_CHARS + back)
+        )
+
+        assert shown is not None and secret not in shown
+        assert shown == "error: " + "x" * 492 + "…"
+
+
+@pytest.mark.parametrize(("text", "secret"), _OPERATOR_CUT_IN_PARAMS)
+def test_an_operator_keeps_the_start_of_a_long_word_too(text, secret):
+    """An operator's message of a long word and a few short ones loses the same characters."""
+    for back in range(min(len(text), 48) + 1):
+        shown = operator_safe_error(ValueError(_after_a_long_word(text, end=OPERATOR_CUT + back)))
+
+        assert shown is not None and secret not in shown
+        assert shown == "error: " + "x" * 492 + "…"
+
+
+def test_a_cut_that_leaves_a_few_short_words_shows_nothing():
+    """A message whose cut scrubs to a few short words shows none of them.
+
+    They are the last four words, any of which the cut can leave in doubt: here
+    the host of the socket address the cut falls in, which the whole message
+    does not show.
+    """
+    whole = "Connect call failed ('gpu-node-7'," + " " * 64 + "8000)"
+    cut = "Connect call failed ('gpu-node-7'," + " " * LOGGED_ERROR_MAX_CHARS + "8000)"
+
+    assert user_safe_upstream_error(whole) == "Connect call failed"
+    assert user_safe_upstream_error(cut) is None
 
 
 @pytest.mark.parametrize(
