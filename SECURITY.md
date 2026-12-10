@@ -206,7 +206,8 @@ instance hold (the limits are constants in
   writes at most 4 MiB; a collection has at most 16 payload indexes, of the
   types indexers use (keyword, integer, float, datetime, uuid and bool, all but
   bool on disk), each with only the options the proxy knows for its type
-  (`is_tenant`, `is_principal`, `lookup`, `range` and `enable_hnsw`): any
+  (`is_tenant`, `is_principal`, `lookup`, `range` and `enable_hnsw`, and a
+  bool index's `on_disk`): any
   other, such as a placement (`memory`), a prefix index (`prefix`), an entry
   for each element of an array (`nested`) or one a later Qdrant adds, is
   dropped. An index's field is taken only as Qdrant reports it: at most 256
@@ -246,7 +247,12 @@ Qdrant can confirm one by. A process keeps these removals in memory and
 forgets them when it restarts: other gateway processes, and the process itself
 once restarted, do not know of them, and take a create of such a name for one
 of a name the account keeps. If Qdrant applies it after the removal, the
-collection or index is made again, unchecked and uncounted. The shipped Docker
+collection or index is made again, unchecked and uncounted. The other way
+round, a process that still holds such a removal counts a create of the name
+as new even after the account has made the name again through another
+process and filled it: at a full share it refuses that create, and after an
+error or no answer it removes, unread, the collection or index that now holds
+the account's data. The shipped Docker
 image and systemd unit run one gateway process unless `WEB_CONCURRENCY` asks
 for more. Alert on the warnings as well as the errors.
 

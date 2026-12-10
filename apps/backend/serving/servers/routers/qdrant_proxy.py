@@ -75,7 +75,9 @@ is bounded:
   again. A distributed Qdrant can apply a create it answered with an error,
   or not in time, so the same follows any answer but a refusal (4xx), and a
   collection that is not there yet is deleted: Qdrant applies the delete
-  after the create.
+  after the create. Nothing is checked after an error for a name the account
+  keeps already (:func:`_create_collection`), nor read back after a create of
+  an index for a field indexed already.
 
 What the proxy deletes or drops that way can stay. A removal Qdrant refuses or
 never gets leaves it, which may take the account past its share; one it
