@@ -653,11 +653,26 @@ class BaseAdapter(ABC):
         return response
 
     def format_stream_chunk(
-        self, content: str, model: str, finish_reason: str | None = None, role: str | None = None
+        self,
+        content: str,
+        model: str,
+        finish_reason: str | None = None,
+        role: str | None = None,
+        completion_id: str | None = None,
     ) -> str:
-        """Format streaming chunk into SSE format."""
+        """Format streaming chunk into SSE format.
+
+        A stream passes the one ``completion_id`` it minted
+        (:func:`serving.stream.new_completion_id`) to every chunk. Without one,
+        each chunk mints its own, a uuid4 per frame that the router then
+        replaces (:func:`serving.stream.stamp_completion_id`).
+        """
         return make_stream_chunk(
-            model=model, content=content, finish_reason=finish_reason, role=role
+            model=model,
+            content=content,
+            finish_reason=finish_reason,
+            role=role,
+            completion_id=completion_id,
         )
 
     def format_tool_chunk(self, tool_calls: list[dict[str, Any]], model: str) -> str:

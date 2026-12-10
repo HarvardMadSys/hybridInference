@@ -146,6 +146,37 @@ def test_invalid_idle_timeout_keeps_the_default_and_non_positive_disables():
     assert parse_idle_timeout_seconds("12.5") == 12.5
 
 
+def test_the_idle_timeout_is_read_once_and_again_after_a_configuration_change(monkeypatch):
+    """Every frame a stream sends asks for the limit; the configuration is read when it changes."""
+    from serving.config import app_config
+    from serving.servers import idle_connection
+    from tests.fixtures.app_config_store import row
+
+    reads: list[str] = []
+    real = app_config.config_value
+
+    def counting(key, default=None):
+        if key == "HTTP_IDLE_TIMEOUT_SECONDS":
+            reads.append(key)
+        return real(key, default)
+
+    monkeypatch.setattr(app_config, "config_value", counting)
+    idle_connection._forget_idle_timeout()
+
+    def store(seconds: str) -> None:
+        app_config._apply(
+            {"HTTP_IDLE_TIMEOUT_SECONDS": row("HTTP_IDLE_TIMEOUT_SECONDS", seconds)}, boot=False
+        )
+
+    store("45")
+    assert [idle_connection.idle_timeout_seconds() for _ in range(3)] == [45.0, 45.0, 45.0]
+    assert len(reads) == 1
+
+    store("0")
+    assert idle_connection.idle_timeout_seconds() == 0.0
+    assert len(reads) == 2
+
+
 @pytest.mark.asyncio
 async def test_later_bytes_postpone_the_close():
     transport = _Transport()

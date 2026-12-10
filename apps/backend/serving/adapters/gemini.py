@@ -9,6 +9,7 @@ from typing import Any
 
 import aiohttp
 
+from serving.stream import new_completion_id
 from serving.utils.token_utils import optional_token_count
 from serving.utils.tokens import estimate_prompt_tokens_bounded, estimate_text_tokens
 
@@ -550,6 +551,8 @@ class GeminiAdapter(BaseAdapter):
         self, messages: list[dict[str, Any]], **params
     ) -> AsyncGenerator[str, None]:
         """Execute streaming chat completion with thinking and cache token extraction."""
+        # One id for every chunk this stream builds, not a uuid4 per frame.
+        completion_id = new_completion_id()
         request_body = self._convert_messages_to_gemini(messages)
 
         generation_config = self._apply_generation_config(params)
@@ -688,7 +691,9 @@ class GeminiAdapter(BaseAdapter):
                             if "text" in part:
                                 text = part["text"]
                                 total_content += text
-                                yield self.format_stream_chunk(text, self.config.id)
+                                yield self.format_stream_chunk(
+                                    text, self.config.id, completion_id=completion_id
+                                )
                                 emitted_any = True
                             elif "functionCall" in part:
                                 # Mark that we detected a function call
@@ -744,7 +749,9 @@ class GeminiAdapter(BaseAdapter):
                             if isinstance(data.get(key), str) and data[key]:
                                 t = data[key]
                                 total_content += t
-                                yield self.format_stream_chunk(t, self.config.id)
+                                yield self.format_stream_chunk(
+                                    t, self.config.id, completion_id=completion_id
+                                )
                                 emitted_any = True
                                 break
 
@@ -753,7 +760,9 @@ class GeminiAdapter(BaseAdapter):
                     # emit at least one chunk to signal the response has started/completed
                     if not emitted_any and candidate and candidate.get("finishReason"):
                         # Emit an empty content delta to satisfy client expectations
-                        yield self.format_stream_chunk("", self.config.id)
+                        yield self.format_stream_chunk(
+                            "", self.config.id, completion_id=completion_id
+                        )
                         emitted_any = True
 
                 except json.JSONDecodeError:

@@ -17,7 +17,7 @@ from serving.config.settings import get_settings
 from serving.exceptions import UpstreamStreamIdleError
 from serving.http import MAX_RESPONSE_BODY_BYTES
 from serving.protocols.structured_output import requested_format, with_instruction
-from serving.stream import StreamText, done_sentinel
+from serving.stream import StreamText, done_sentinel, new_completion_id
 from serving.utils.logging import get_logger
 from serving.utils.messages import (
     flatten_text_content,
@@ -1714,6 +1714,8 @@ class OpenAICompatAdapter(BaseAdapter):
         saw_tool_calls = False
         saw_done = False
         saw_terminal_finish_reason = False
+        # One id for every chunk this stream builds, not a uuid4 per frame.
+        completion_id = new_completion_id()
         # Whether reasoning text came before the answer, and whether the answer
         # was reported as reasoned out of sight (dispatch_watch).
         saw_reasoning = False
@@ -1803,6 +1805,7 @@ class OpenAICompatAdapter(BaseAdapter):
                 return self.format_stream_chunk(
                     content=content,
                     model=self.config.id,
+                    completion_id=completion_id,
                 )
 
             return None

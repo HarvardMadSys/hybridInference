@@ -27,7 +27,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
     from contextlib import AbstractAsyncContextManager
 
-from serving.stream import done_sentinel, make_final_usage_chunk
+from serving.stream import done_sentinel, make_final_usage_chunk, new_completion_id
 from serving.utils.logging import get_logger
 from serving.utils.tokens import dispatched_output_cap
 
@@ -198,6 +198,8 @@ class ClaudeAdapter(BaseAdapter):
         Yields SSE-formatted chunks compatible with OpenAI clients.
         """
         validated_params = self.validate_params(params)
+        # One id for every chunk this stream builds, not a uuid4 per frame.
+        completion_id = new_completion_id()
 
         # Build Claude-specific payload
         # Note: API uses Vertex AI style - model is in URL, not payload
@@ -371,7 +373,9 @@ class ClaudeAdapter(BaseAdapter):
                         )
                         logger.debug(f"Full text end: ...{full_text[-200:]}")
                         # Don't include role - router layer handles initial role chunk
-                        yield self.format_stream_chunk(full_text, self.config.id)
+                        yield self.format_stream_chunk(
+                            full_text, self.config.id, completion_id=completion_id
+                        )
 
                     # Map stop_reason
                     stop_reason = chunk_data.get("stop_reason", "end_turn")
@@ -390,7 +394,10 @@ class ClaudeAdapter(BaseAdapter):
                         if finish_reason in (None, "", "stop"):
                             finish_reason = "tool_calls"
                         finish_chunk = self.format_stream_chunk(
-                            "", self.config.id, finish_reason=finish_reason
+                            "",
+                            self.config.id,
+                            finish_reason=finish_reason,
+                            completion_id=completion_id,
                         )
                         logger.debug(f"Yielding finish_reason={finish_reason}")
                         yield finish_chunk
@@ -465,7 +472,9 @@ class ClaudeAdapter(BaseAdapter):
 
                 if result.text_delta:
                     total_content += result.text_delta
-                    yield self.format_stream_chunk(result.text_delta, self.config.id)
+                    yield self.format_stream_chunk(
+                        result.text_delta, self.config.id, completion_id=completion_id
+                    )
 
                 if result.finish_reason:
                     finish_reason = result.finish_reason

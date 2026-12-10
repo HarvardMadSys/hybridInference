@@ -31,7 +31,7 @@ from serving.http import (
     stream_timeout,
 )
 from serving.servers.sse import SSEFrameTooLarge, SSEMessage, SSEParser
-from serving.stream import done_sentinel
+from serving.stream import done_sentinel, new_completion_id
 from serving.utils import context as req_ctx
 from serving.utils.errors import echoed_value
 from serving.utils.logging import get_logger
@@ -997,6 +997,8 @@ class AnthropicAdapter(BaseAdapter):
         Yields SSE-formatted chunks compatible with OpenAI clients.
         """
         validated = self.validate_params(params)
+        # One id for every chunk this stream builds, not a uuid4 per frame.
+        completion_id = new_completion_id()
 
         payload: dict[str, Any] = {
             "model": self._upstream_model(),
@@ -1098,7 +1100,9 @@ class AnthropicAdapter(BaseAdapter):
 
                     if result.text_delta:
                         total_content += result.text_delta
-                        yield self.format_stream_chunk(result.text_delta, self.config.id)
+                        yield self.format_stream_chunk(
+                            result.text_delta, self.config.id, completion_id=completion_id
+                        )
 
                     if result.finish_reason:
                         finish_reason = result.finish_reason
