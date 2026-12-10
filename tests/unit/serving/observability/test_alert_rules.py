@@ -1428,6 +1428,8 @@ async def test_pending_prefix_cache_leak_rule_fires_above_threshold() -> None:
     ) as mock_alert:
         for i in range(20):
             await rule.on_record(_make_eviction_record(request_id=f"r{i}"))
+        # At exactly threshold_count events the rule stays silent (strict >).
+        assert mock_alert.await_count == 0
         await rule.on_record(_make_eviction_record(request_id="cap", reason="size_cap"))
 
     assert mock_alert.await_count >= 1
@@ -1458,29 +1460,6 @@ def test_pending_prefix_cache_eviction_fields_survive_log_formatters() -> None:
     assert 'reason="size_cap"' in plain
     assert "pending_count=42" in plain
     assert "capacity=10000" in plain
-
-
-async def test_pending_prefix_cache_leak_rule_does_not_fire_at_threshold() -> None:
-    """At exactly threshold_count events the rule stays silent (strict >)."""
-    from serving.observability.alert_config import PendingPrefixCacheLeakConfig
-    from serving.observability.alert_rules import PendingPrefixCacheLeakRule
-
-    cfg = PendingPrefixCacheLeakConfig(
-        enabled=True,
-        window_sec=600,
-        threshold_count=20,
-        cooldown_sec=0,
-    )
-    rule = PendingPrefixCacheLeakRule(cfg)
-
-    with patch(
-        "serving.observability.alerts.alert_slack",
-        new_callable=AsyncMock,
-    ) as mock_alert:
-        for i in range(20):
-            await rule.on_record(_make_eviction_record(request_id=f"r{i}"))
-
-    assert mock_alert.await_count == 0
 
 
 async def test_pending_prefix_cache_leak_rule_ignores_retired_event() -> None:
@@ -2182,20 +2161,6 @@ def test_client_error_burst_config_parses() -> None:
     assert cfg.cooldown_sec == 3600
 
 
-async def test_client_error_burst_stays_silent_at_threshold() -> None:
-    """Exactly ``threshold_count`` in-window is tolerated (strict ``>``)."""
-    rule = _client_error_rule()
-
-    with patch(
-        "serving.observability.alerts.alert_slack",
-        new_callable=AsyncMock,
-    ) as mock_alert:
-        for _ in range(12):
-            await rule.on_record(_make_client_error_record())
-
-    assert mock_alert.await_count == 0
-
-
 async def test_client_error_burst_fires_past_threshold_naming_the_endpoint() -> None:
     """The card carries what an operator acts on: endpoint, status, count."""
     rule = _client_error_rule()
@@ -2206,6 +2171,8 @@ async def test_client_error_burst_fires_past_threshold_naming_the_endpoint() -> 
     ) as mock_alert:
         for _ in range(12):
             await rule.on_record(_make_client_error_record())
+        # Exactly ``threshold_count`` in-window is tolerated (strict ``>``).
+        assert mock_alert.await_count == 0
         await rule.on_record(_make_client_error_record(status=422))
 
     assert mock_alert.await_count >= 1

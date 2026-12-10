@@ -716,22 +716,6 @@ async def test_stream_releases_lease_on_first_token():
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_stream_holds_lease_until_first_token():
-    """Guards the disconnect test below from passing vacuously."""
-    r = FixedRouter()
-    a = _KeepAliveAdapter(_cfg("m", provider="A", base_url="http://A"))
-    r.register_route("m", [(a, 1.0)])
-    messages = [{"role": "user", "content": "x" * 4000}]
-
-    gen = r.stream_chat_completion("m", messages)
-    await gen.__anext__()  # routing chunk
-    await gen.__anext__()  # keep-alive: prefill still in flight
-    assert r.prefill_load.backlog("A") == 1000
-    await gen.aclose()
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
 async def test_stream_releases_lease_on_client_disconnect():
     """An abandoned generator must not strand the lease and mark the endpoint busy."""
     r = FixedRouter()
@@ -741,7 +725,9 @@ async def test_stream_releases_lease_on_client_disconnect():
 
     gen = r.stream_chat_completion("m", messages)
     await gen.__anext__()  # routing chunk
-    await gen.__anext__()  # keep-alive, lease held
+    await gen.__anext__()  # keep-alive: prefill still in flight
+    # Held until the first token, so the release below is not vacuous.
+    assert r.prefill_load.backlog("A") == 1000
     await gen.aclose()  # simulates the client hanging up mid-prefill
 
     assert r.prefill_load.backlog("A") == 0
