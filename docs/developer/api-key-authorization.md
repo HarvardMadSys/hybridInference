@@ -256,8 +256,8 @@ Each code gets one exchange attempt, whatever its outcome.
   on the API keys page cuts the application off.
 - An administrator who suspends an account's API keys or gives them an expiry
   (`PATCH /admin/api-keys/{user_id}`) does so for the account: while its keys
-  are suspended, neither flow gives it a key, and a key it gets expires no
-  later than they do.
+  are suspended, or once their expiry has passed, neither flow gives it a key,
+  and a key it gets expires no later than they do.
 - Failed exchanges are limited for each client address.
 - A reserved model needs the application's secret as well as its key, so a key
   the user copies out of the application does not reach it. The gateway cannot

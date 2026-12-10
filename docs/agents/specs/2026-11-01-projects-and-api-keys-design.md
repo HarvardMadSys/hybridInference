@@ -25,10 +25,11 @@ The hierarchy is **account → project → API key**.
   presented key's copy applies. The status and expiry an administrator sets
   on its keys (`PATCH /admin/api-keys/{user_id}`, written to every unrevoked
   key) are the account's as well: while one of its unrevoked keys is
-  suspended, no key is added to the account or rotated, and a new or rotated
-  key expires no later than the soonest of their expiries. The owner cannot
-  revoke a suspended key, by archiving its project either, so only an
-  administrator lifts a suspension. Revoked keys hold neither.
+  suspended, or once the soonest of their expiries has passed, no key is added
+  to the account or rotated, and a new or rotated key expires no later than
+  that expiry. The owner cannot revoke a suspended key, by archiving its
+  project either, so only an administrator lifts a suspension. Revoked keys
+  hold neither.
 
 Each limit level is optional. The effective limit is the minimum over all
 levels, so lowering a parent never rewrites its children. Model access narrows
@@ -138,10 +139,10 @@ audited.
 
 | Route | Behavior |
 |---|---|
-| `POST /user/api-keys` | Creates an additional key `{name?, project_id?}`, in the Default project when none is given. 409 at the safety ceiling, or while the account's keys are suspended |
+| `POST /user/api-keys` | Creates an additional key `{name?, project_id?}`, in the Default project when none is given. 409 at the safety ceiling, while the account's keys are suspended, or once their expiry has passed |
 | `GET /user/api-keys/all` | Lists keys with name, project, limits and spend today and this month |
 | `PATCH /user/api-keys/{key_prefix}` | Name, `budget_daily_usd`, `budget_monthly_usd`, `allowed_models`. An omitted field is unchanged, `null` clears it |
-| `POST /user/api-keys/{key_prefix}/regenerate` | Rotates that key in place. 404 unless it is an active key of the account; otherwise 409 while the account's keys are suspended |
+| `POST /user/api-keys/{key_prefix}/regenerate` | Rotates that key in place. 404 unless it is an active key of the account; otherwise 409 while the account's keys are suspended or once their expiry has passed |
 | `POST /user/api-keys/{key_prefix}/reveal` | Shows one key's full value, audited |
 | `DELETE /user/api-keys/{key_prefix}` | Revokes an active key, removes a revoked one |
 | `GET/POST /user/projects`, `GET/PATCH /user/projects/{id}`, `POST /user/projects/{id}/archive` | Project CRUD with budgets, concurrency cap and allowlist. Archiving revokes the project's keys; 409 while one of them is suspended |
@@ -175,14 +176,16 @@ its old quota or status. So every write that adds a key or changes all of an
 account's keys (create, rotate, admin update and revoke, suspension, deletion)
 takes a transaction-scoped advisory lock on the account first. A create or
 rotation reads the account's key status and expiry after taking it, so an
-administrator's update that held the lock binds the new key or secret. A
-rotation first settles which key it rotates, so a key the account does not hold
-as active is not found, whatever the status of its other keys. A write that
-spans accounts (the per-role quota bulk apply) takes one all-accounts lock
-exclusively, and per-account writers hold it in shared mode before the account
-lock, so the two cannot deadlock. A single global lock is used because one lock
-per account could exhaust the shared lock table. The legacy regenerate picks its
-"only key" inside the same locked transaction.
+administrator's update that held the lock binds the new key or secret. Whether
+that expiry has passed is judged by the clock at that read, not at the start of
+the transaction, which may precede the wait. A rotation first settles which key
+it rotates, so a key the account does not hold as active is not found, whatever
+the status of its other keys. A write that spans accounts (the per-role quota
+bulk apply) takes one all-accounts lock exclusively, and per-account writers
+hold it in shared mode before the account lock, so the two cannot deadlock. A
+single global lock is used because one lock per account could exhaust the
+shared lock table. The legacy regenerate picks its "only key" inside the same
+locked transaction.
 `tests/integration/serving/storage/test_postgres_api_keys.py` checks each interleaving.
 
 ## 7. Open points
@@ -200,13 +203,15 @@ per account could exhaust the shared lock table. The legacy regenerate picks its
   key" check, the listing and `get_active_key_by_account`. The auth lookup does
   check expiry. Only an administrator can set `expires_at`, and a key added to
   or rotated on the account takes the soonest expiry of its unrevoked keys
-  (section 1). An expired key is still `active`, and its owner may revoke any
-  active key. Revoked keys keep no expiry, so an owner who revokes every key
-  that carries one can then add a key without it. The cut-off an owner cannot
-  undo is a suspension, of the keys or of the account. If expiry becomes a
-  product feature, those checks need `status = 'active' AND (expires_at IS
-  NULL OR expires_at > NOW())`, and the account's expiry a record of its own,
-  as its quota has.
+  (section 1). Once that expiry has passed, none is: the key would be expired
+  from the start, listed as active while the auth lookup refuses it, so an
+  administrator extends or clears the expiry first. An expired key is still
+  `active`, and its owner may revoke any active key. Revoked keys keep no
+  expiry, so an owner who revokes every key that carries one can then add a
+  key without it. The cut-off an owner cannot undo is a suspension, of the
+  keys or of the account. If expiry becomes a product feature, those checks
+  need `status = 'active' AND (expires_at IS NULL OR expires_at > NOW())`, and
+  the account's expiry a record of its own, as its quota has.
 
 ## 8. P3: teams and project policies (draft)
 

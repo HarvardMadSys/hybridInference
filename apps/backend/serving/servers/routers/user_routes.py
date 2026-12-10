@@ -26,6 +26,7 @@ from serving.audit import AuditTarget
 from serving.auth import research_consent, sso_accounts
 from serving.auth.signup_policy import research_consent_required
 from serving.exceptions import (
+    AccountKeysExpiredError,
     AccountKeysSuspendedError,
     AmbiguousAPIKeyError,
     APIKeyLimitReachedError,
@@ -673,6 +674,8 @@ async def issue_account_key(
         KeyOwnerSuspendedError: The account was suspended, also while the key waited
             for the account's lock; or, as :class:`AccountKeysSuspendedError`, an
             administrator suspended the account's keys.
+        AccountKeysExpiredError: The expiry an administrator set on the account's
+            keys has passed: the key would be expired from the start.
     """
     if project_id:
         project = await op_store.get_project(user_id, project_id)
@@ -729,8 +732,8 @@ async def create_api_key(
     ceiling), all spending the same account quota: a key added to an account
     takes its quota, and only the first key is seeded with the role default.
     It also takes the expiry an administrator set on the account's keys, and
-    while they are suspended no key is added (409). The body is optional and
-    may give the key a ``name``.
+    while they are suspended, or once that expiry has passed, no key is added
+    (409). The body is optional and may give the key a ``name``.
     """
     if not op_store:
         raise HTTPException(status_code=500, detail="Database not available")
@@ -769,10 +772,12 @@ async def create_api_key(
                 "deployment if you need more."
             ),
         ) from exc
-    except KeyOwnerSuspendedError as exc:
+    except (KeyOwnerSuspendedError, AccountKeysExpiredError) as exc:
         # The session was admitted, and the account was suspended before the
         # key was written (a delete of its organization held the key lock), or
-        # an administrator suspended its keys, which a new key must not undo.
+        # an administrator suspended its keys, which a new key must not undo,
+        # or the expiry an administrator set on them has passed, which a new
+        # key would inherit.
         raise HTTPException(status_code=409, detail=exc.MESSAGE) from exc
 
     logger.info(f"API key created for user: {current_user['user_id']}")
@@ -1251,7 +1256,8 @@ async def _rotate_api_key(
     None means the account's only active key, which the store picks under
     the account lock; 409 when there are several. 404 when the account has
     no such active key. 409 while an administrator has the account's keys
-    suspended: a new secret would be a working key again.
+    suspended, as a new secret would be a working key again, or once the expiry
+    an administrator set on them has passed, as it would be expired already.
     """
     api_key = generate_api_key()
     key_prefix = api_key[:12]
@@ -1268,7 +1274,7 @@ async def _rotate_api_key(
             status_code=409,
             detail="You have several active API keys; regenerate one by its prefix.",
         ) from exc
-    except AccountKeysSuspendedError as exc:
+    except (AccountKeysSuspendedError, AccountKeysExpiredError) as exc:
         raise HTTPException(status_code=409, detail=exc.MESSAGE) from exc
     if not rotated:
         raise HTTPException(status_code=404, detail="No active API key found")

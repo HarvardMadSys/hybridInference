@@ -574,6 +574,10 @@ class CachedOperationalStore(OperationalStore):
         """Delegate to wrapped store, uncached: an administrator's suspension holds at once."""
         return await self._store.has_suspended_key(user_id)
 
+    async def has_expired_key(self, user_id: str) -> bool:
+        """Delegate to wrapped store, uncached: an administrator's expiry holds at once."""
+        return await self._store.has_expired_key(user_id)
+
     async def list_account_keys(self, account_id: str) -> list[Row]:
         """Delegate to wrapped store."""
         return await self._store.list_account_keys(account_id)

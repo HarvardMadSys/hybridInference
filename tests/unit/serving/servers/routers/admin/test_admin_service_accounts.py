@@ -10,6 +10,7 @@ from httpx import ASGITransport, AsyncClient
 
 from serving.audit import AuditActor
 from serving.exceptions import (
+    AccountKeysExpiredError,
     AccountKeysSuspendedError,
     AmbiguousAPIKeyError,
     LoginNameTakenError,
@@ -359,6 +360,23 @@ async def test_rotate_service_account_key_is_refused_while_its_keys_are_suspende
     )
     assert response.status_code == 409
     assert response.json()["detail"] == AccountKeysSuspendedError.MESSAGE
+    log_action.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_rotate_service_account_key_refused_once_its_key_expiry_has_passed(
+    rotating_client,
+):
+    """The new secret would be expired from the start, so the store gives none."""
+    http, op_store, log_action, _accounts = rotating_client
+    op_store.rotate_key.side_effect = AccountKeysExpiredError()
+    response = await http.post(
+        ROTATE_PATH,
+        headers={"Authorization": "Bearer [REDACTED]"},
+        json={"password": ADMIN_PASSWORD},
+    )
+    assert response.status_code == 409
+    assert response.json()["detail"] == AccountKeysExpiredError.MESSAGE
     log_action.assert_not_awaited()
 
 

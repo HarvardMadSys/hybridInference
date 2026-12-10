@@ -215,6 +215,26 @@ class AccountKeysSuspendedError(KeyOwnerSuspendedError):
     )
 
 
+class AccountKeysExpiredError(UserFacingError):
+    """The expiry an administrator set on the account's API keys has passed, so it gets no new one.
+
+    That expiry is the account's (``update_key``), and a key the account gets
+    later expires no later than it. Once it has passed, a key added to the
+    account, or one given a new secret, would be expired from the start, so
+    none is until an administrator extends the account's keys. The account
+    itself is not suspended.
+    """
+
+    #: What a route answers with. Fixed text, as for :class:`KeyOwnerSuspendedError`.
+    MESSAGE = (
+        "This account's API keys have expired, so it cannot be given a new one until "
+        "an administrator extends them."
+    )
+
+    def __init__(self) -> None:
+        super().__init__(self.MESSAGE)
+
+
 class AmbiguousAPIKeyError(UserFacingError):
     """The account holds several active API keys and the request named none."""
 

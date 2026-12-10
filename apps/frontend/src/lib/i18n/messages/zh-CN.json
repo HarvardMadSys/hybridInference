@@ -519,6 +519,10 @@
     "source": "The account is not active, so no application can get an API key for it.",
     "text": "这个账户当前不可用，任何应用都不能为它获取 API key。"
   },
+  "auth.key_authorize.refused_keys_expired": {
+    "source": "This account’s API keys have expired, so no application can get a new one until an administrator extends them.",
+    "text": "这个账户的 API key 已过期，在管理员延长它们的有效期之前，任何应用都不能为它获取新的 API key。"
+  },
   "auth.key_authorize.refused_keys_suspended": {
     "source": "This account’s API keys are suspended, so no application can get a new one until an administrator resumes or revokes them.",
     "text": "这个账户的 API key 已被停用，在管理员恢复或吊销它们之前，任何应用都不能为它获取新的 API key。"

@@ -22,6 +22,7 @@ from serving.auth.two_factor import admin_two_factor_required, has_authenticator
 from serving.config.provider_labels import provider_display_names
 from serving.config.settings import ROLE_RANK, get_settings, is_admin_email
 from serving.exceptions import (
+    AccountKeysExpiredError,
     AccountKeysSuspendedError,
     AmbiguousAPIKeyError,
     HardDeleteStateChanged,
@@ -910,7 +911,8 @@ async def rotate_service_account_key(
     rotated. 404 when there is no such account, or no such active key; 409
     when the account is not a service account (a person rotates their own
     keys), is not active, holds several active keys and none was named, or
-    has its keys suspended (resume them first, as for a new key).
+    has its keys suspended or past their expiry (resume or extend them first,
+    as for a new key).
 
     Returns the plaintext API key ONLY ONCE. Save it immediately.
 
@@ -959,7 +961,7 @@ async def rotate_service_account_key(
         raise HTTPException(
             409, f"Service account {label} has several active API keys; name one by its prefix."
         ) from exc
-    except AccountKeysSuspendedError as exc:
+    except (AccountKeysSuspendedError, AccountKeysExpiredError) as exc:
         raise HTTPException(409, exc.MESSAGE) from exc
     if not rotated:
         raise HTTPException(404, "No such active API key")

@@ -9,6 +9,7 @@ import asyncio
 import base64
 import hashlib
 import json
+from datetime import UTC, datetime, timedelta
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -247,3 +248,28 @@ async def test_a_key_suspension_after_approval_stops_the_exchange(
     async with auth_db_logger.pool.acquire() as conn:
         statuses = await conn.fetch("SELECT status FROM api_keys WHERE user_id = $1", user["id"])
     assert [row["status"] for row in statuses] == ["suspended"]
+
+
+@pytest.mark.asyncio
+async def test_a_key_expiry_that_passes_after_approval_stops_the_exchange(
+    flow_client: AsyncClient, signed_in, auth_backend, auth_db_logger
+):
+    """The key would be expired from the start: none, and the account's key stays as it was."""
+    user, headers = signed_in
+    operational_store, _, _, _ = auth_backend
+    assert (await flow_client.post("/user/api-keys", headers=headers)).status_code == 201
+    code = await _approve(flow_client, headers)
+    # As ``PATCH /admin/api-keys/{user_id}`` writes it.
+    await operational_store.update_key(
+        user["id"], expires_at=datetime.now(UTC) - timedelta(minutes=1)
+    )
+
+    response = await flow_client.post(
+        "/v1/auth/keys", json={"code": code, "code_verifier": VERIFIER}
+    )
+
+    assert response.status_code == 403
+    assert response.json()["error"] == "access_denied"
+    async with auth_db_logger.pool.acquire() as conn:
+        statuses = await conn.fetch("SELECT status FROM api_keys WHERE user_id = $1", user["id"])
+    assert [row["status"] for row in statuses] == ["active"]

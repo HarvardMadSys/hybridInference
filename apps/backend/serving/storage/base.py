@@ -1079,9 +1079,9 @@ class OperationalStore(ABC):
         The status and expiry :meth:`update_key` wrote to the account's
         unrevoked keys are the account's, and bind the new key too, checked
         atomically with the insert: no key is made while one of them is
-        suspended, and the new key expires no later than the soonest of them,
-        whatever ``expires_at`` asked. The returned row carries the
-        ``expires_at`` the key got.
+        suspended or once the soonest of their expiries has passed, and the
+        new key expires no later than that, whatever ``expires_at`` asked. The
+        returned row carries the ``expires_at`` the key got.
 
         Raises:
             APIKeyLimitReachedError: The account already holds ``max_active_keys``.
@@ -1089,6 +1089,8 @@ class OperationalStore(ABC):
                 revokes every key, so none is made after it.
             AccountKeysSuspendedError: One of the account's unrevoked keys is
                 suspended (a :class:`KeyOwnerSuspendedError`).
+            AccountKeysExpiredError: The soonest expiry of the account's
+                unrevoked keys has passed.
         """
 
     @abstractmethod
@@ -1102,6 +1104,10 @@ class OperationalStore(ABC):
     @abstractmethod
     async def has_suspended_key(self, user_id: str) -> bool:
         """Whether one of *user_id*'s keys is suspended, so the account gets no new key."""
+
+    @abstractmethod
+    async def has_expired_key(self, user_id: str) -> bool:
+        """Whether one of *user_id*'s unrevoked keys has expired, so the account gets no new key."""
 
     @abstractmethod
     async def list_account_keys(self, account_id: str) -> list[Row]:
@@ -1247,16 +1253,18 @@ class OperationalStore(ABC):
         has no such active key.
 
         A new secret is bound as a new key is (:meth:`create_key`): no key is
-        rotated while one of the account's unrevoked keys is suspended, and the
-        rotated key takes the soonest of their expiries when it comes before
-        its own. Which key is meant is settled first, so an account without it
-        gets None whatever its other keys are.
+        rotated while one of the account's unrevoked keys is suspended or once
+        the soonest of their expiries has passed, and the rotated key takes
+        that expiry when it comes before its own. Which key is meant is settled
+        first, so an account without it gets None whatever its other keys are.
 
         Raises:
             AmbiguousAPIKeyError: *key_prefix* is None and the account holds
                 several active keys.
             AccountKeysSuspendedError: One of the account's unrevoked keys is
                 suspended.
+            AccountKeysExpiredError: The soonest expiry of the account's
+                unrevoked keys has passed.
         """
 
     @abstractmethod

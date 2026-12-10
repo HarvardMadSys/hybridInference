@@ -11,7 +11,7 @@ from fastapi import FastAPI, Request
 from httpx import ASGITransport, AsyncClient
 
 from serving.audit import AuditActor
-from serving.exceptions import AccountKeysSuspendedError
+from serving.exceptions import AccountKeysExpiredError, AccountKeysSuspendedError
 from serving.servers.deps import AppServices, verify_admin_access
 from serving.servers.routers import admin as admin_router
 from serving.utils import password as password_utils
@@ -152,6 +152,23 @@ async def test_no_key_is_minted_while_the_accounts_keys_are_suspended(signed_in_
 
     assert response.status_code == 409
     assert response.json()["detail"] == AccountKeysSuspendedError.MESSAGE
+    assert "api_key" not in response.json()
+
+
+@pytest.mark.asyncio
+async def test_no_key_is_minted_once_the_accounts_key_expiry_has_passed(signed_in_admin):
+    """A key made since the active-key check carries it; the new key would be expired already."""
+    client, op_store, _log_store, _log_action = signed_in_admin
+    op_store.create_key.side_effect = AccountKeysExpiredError()
+
+    response = await client.post(
+        "/admin/api-keys",
+        headers={"Authorization": "Bearer jwt"},
+        json={"user_id": "alice", "password": ADMIN_PASSWORD},
+    )
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == AccountKeysExpiredError.MESSAGE
     assert "api_key" not in response.json()
 
 

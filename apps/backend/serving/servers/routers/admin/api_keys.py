@@ -10,7 +10,11 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from serving.accounting import get_accounting_policy
 from serving.accounting_api import native_amount, native_quota_updates, primary_amounts
 from serving.audit import AuditActor, AuditTarget
-from serving.exceptions import KeyOwnerSuspendedError, ProjectNotFoundError
+from serving.exceptions import (
+    AccountKeysExpiredError,
+    KeyOwnerSuspendedError,
+    ProjectNotFoundError,
+)
 from serving.quota import resolve_quota
 from serving.schemas_admin import (
     APIKeyDetailResponse,
@@ -59,8 +63,9 @@ async def create_api_key(
     account of its own.
 
     The status and expiry set on the account's keys (``PATCH``) are the
-    account's: 409 while they are suspended, and the key expires no later than
-    they do. ``expires_at`` in the answer is the expiry the key got.
+    account's: 409 while they are suspended or once that expiry has passed,
+    and the key expires no later than they do. ``expires_at`` in the answer is
+    the expiry the key got.
 
     Requires: Admin authentication (JWT)
     """
@@ -127,12 +132,14 @@ async def create_api_key(
         )
     except ProjectNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Project not found") from exc
-    except KeyOwnerSuspendedError as exc:
+    except (KeyOwnerSuspendedError, AccountKeysExpiredError) as exc:
         # A suspension revokes every key of the account. A key made after it
         # would be live on an account that nothing else admits. Make the
         # account active first. Suspended keys (AccountKeysSuspendedError) are
         # not active ones, so the check above let this through: a new key would
-        # undo their suspension. Resume or revoke them first.
+        # undo their suspension. Resume or revoke them first. An expiry of the
+        # account's keys that has passed (AccountKeysExpiredError, on a key
+        # made since the check above) would be the new key's: extend it first.
         raise HTTPException(status_code=409, detail=exc.MESSAGE) from exc
 
     await log_admin_action(

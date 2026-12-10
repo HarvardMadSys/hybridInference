@@ -77,10 +77,10 @@ type Check =
 
 /**
  * Why an account gets no key: its status, or, on an account that is itself
- * active, what an administrator set on its API keys (`keys_suspended`, named
- * by the gateway's `error.type`).
+ * active, what an administrator set on its API keys (`keys_suspended`,
+ * `keys_expired`, named by the gateway's `error.type`).
  */
-type Refusal = 'suspended' | 'pending' | 'inactive' | 'keys_suspended';
+type Refusal = 'suspended' | 'pending' | 'inactive' | 'keys_suspended' | 'keys_expired';
 
 /** Whether one account may go ahead, as far as this page has learned. */
 type Gate =
@@ -105,7 +105,8 @@ function refusalFromStatus(status: string): Refusal {
 function refusalFromError(error: unknown): Refusal {
   // Read before the message: a refusal about the account's keys says
   // "suspended" too, though the account itself is not.
-  if (keyAuthorizationErrorType(error) === 'keys_suspended') return 'keys_suspended';
+  const type = keyAuthorizationErrorType(error);
+  if (type === 'keys_suspended' || type === 'keys_expired') return type;
   const message = error instanceof Error ? error.message.toLowerCase() : '';
   if (
     (error instanceof APIError && error.code === 'ACCOUNT_SUSPENDED') ||
@@ -134,6 +135,11 @@ function refusalMessage(t: Translate, reason: Refusal): string {
       return t(
         'auth.key_authorize.refused_keys_suspended',
         'This account’s API keys are suspended, so no application can get a new one until an administrator resumes or revokes them.',
+      );
+    case 'keys_expired':
+      return t(
+        'auth.key_authorize.refused_keys_expired',
+        'This account’s API keys have expired, so no application can get a new one until an administrator extends them.',
       );
     case 'inactive':
       return t(

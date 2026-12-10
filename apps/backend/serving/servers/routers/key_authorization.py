@@ -30,6 +30,7 @@ from pydantic import BaseModel, Field
 from serving import organizations
 from serving.audit import AuditActor, AuditTarget
 from serving.exceptions import (
+    AccountKeysExpiredError,
     AccountKeysSuspendedError,
     APIKeyLimitReachedError,
     KeyOwnerSuspendedError,
@@ -214,9 +215,10 @@ async def create_key_authorization_code(
         HTTPException: 400 for an unacceptable request; 403 for an account that
             must verify its email first (``email_not_verified``), may not
             create keys (``account_unavailable``), or holds API keys an
-            administrator suspended (``keys_suspended``); 404 when this
-            deployment offers no API key authorization; 409 when the account
-            already holds the most active keys it may.
+            administrator suspended (``keys_suspended``) or whose expiry has
+            passed (``keys_expired``); 404 when this deployment offers no API
+            key authorization; 409 when the account already holds the most
+            active keys it may.
     """
     if store is None:
         raise _error(status.HTTP_404_NOT_FOUND, "not_configured", _NOT_CONFIGURED)
@@ -228,11 +230,13 @@ async def create_key_authorization_code(
     if refusal is not None:
         raise _error(status.HTTP_403_FORBIDDEN, "account_unavailable", _UNAVAILABLE)
     # Refused now, not at the exchange: a code the exchange must refuse would
-    # send the user to the application with nothing it can use. Under a type
-    # of its own: the account itself is active, and the consent page says what
+    # send the user to the application with nothing it can use. Each under its
+    # own type: the account itself is active, and the consent page says what
     # holds its keys instead of calling it suspended.
     if await store.has_suspended_key(current_user["user_id"]):
         raise _error(status.HTTP_403_FORBIDDEN, "keys_suspended", AccountKeysSuspendedError.MESSAGE)
+    if await store.has_expired_key(current_user["user_id"]):
+        raise _error(status.HTTP_403_FORBIDDEN, "keys_expired", AccountKeysExpiredError.MESSAGE)
     active = await store.count_active_keys(current_user["user_id"])
     if active >= user_routes.MAX_ACTIVE_API_KEYS_PER_ACCOUNT:
         raise _error(status.HTTP_409_CONFLICT, "key_limit_reached", _key_limit_message())
@@ -358,10 +362,10 @@ async def exchange_key_authorization_code(
         # The account's Default project is provisioned on demand, so this is
         # an account that went away mid-exchange.
         raise _exchange_error(status.HTTP_403_FORBIDDEN, "access_denied", _UNAVAILABLE) from exc
-    except KeyOwnerSuspendedError as exc:
+    except (KeyOwnerSuspendedError, AccountKeysExpiredError) as exc:
         # Suspended after the read above (a delete of its organization held
         # the key lock), or an administrator suspended the account's keys
-        # since the approval.
+        # since the approval, or their expiry has passed since then.
         raise _exchange_error(status.HTTP_403_FORBIDDEN, "access_denied", _UNAVAILABLE) from exc
 
     logger.info(

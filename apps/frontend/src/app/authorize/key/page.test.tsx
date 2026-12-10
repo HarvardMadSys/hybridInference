@@ -387,6 +387,29 @@ describe('an account that may not create keys', () => {
     expect(navigateToMock).toHaveBeenCalledWith(CANCEL_URL);
   });
 
+  it('an active account whose API keys have expired is told an administrator extends them', async () => {
+    createCodeMock.mockRejectedValueOnce(
+      refusal(
+        403,
+        'keys_expired',
+        "This account's API keys have expired, so it cannot be given a new one until an administrator extends them.",
+      ),
+    );
+    validQuery();
+    render(<KeyAuthorizePage />);
+
+    fireEvent.click(await consentShown());
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(
+      /API keys have expired, so no application can get a new one until an administrator extends them/,
+    );
+    expect(alert).not.toHaveTextContent(/suspended|not active|revoke/i);
+    expect(screen.queryByRole('button', { name: 'Allow' })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(navigateToMock).toHaveBeenCalledWith(CANCEL_URL);
+  });
+
   it('an account waiting for approval is told so before it agrees to anything', async () => {
     getMeMock.mockRejectedValue(
       refusal(403, null, 'Account is pending_approval. Please contact support.'),
