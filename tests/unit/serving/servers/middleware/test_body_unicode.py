@@ -13,11 +13,14 @@ passes every other body, a pair written as two escapes included, untouched.
 from __future__ import annotations
 
 import json
+import logging
 import random
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from routing.routers import FixedRouter
@@ -178,8 +181,15 @@ async def _send_through(
     *,
     path: str = "/v1/chat/completions",
     content_type: bytes | None = b"application/json",
+    application: Any = None,
+    client_gone: bool = False,
 ) -> list[Message]:
-    """Send *chunks* as one request through the middleware; what the client got."""
+    """Send *chunks* as one request through the middleware; what the client got.
+
+    *application* is what the scope names as the application, whose
+    ``HTTPException`` handler answers a refusal. With *client_gone*, nothing
+    can be sent to the client.
+    """
     scope: dict[str, Any] = {
         "type": "http",
         "method": "POST",
@@ -188,6 +198,8 @@ async def _send_through(
         "query_string": b"",
         "headers": [(b"content-type", content_type)] if content_type else [],
     }
+    if application is not None:
+        scope["app"] = application
     incoming = [
         {"type": "http.request", "body": chunk, "more_body": i < len(chunks) - 1}
         for i, chunk in enumerate(chunks)
@@ -198,6 +210,8 @@ async def _send_through(
         return incoming.pop(0) if incoming else {"type": "http.disconnect"}
 
     async def send(message: Message) -> None:
+        if client_gone:
+            raise OSError("the client went away")
         sent.append(message)
 
     await RequestBodyUnicodeMiddleware(app)(scope, receive, send)
@@ -306,6 +320,53 @@ async def test_a_response_already_begun_is_not_answered_again() -> None:
 
     assert _status(sent) == 200
     assert app.handed[-1] == {"type": "http.disconnect"}
+
+
+async def _failing_handler(request: Any, exc: HTTPException) -> Any:
+    raise RuntimeError("the error handler failed")
+
+
+#: An application whose ``HTTPException`` handler fails.
+_FAILING_HANDLER = SimpleNamespace(exception_handlers={HTTPException: _failing_handler})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "error"),
+    [
+        ("/v1/chat/completions", {"message": INVALID_UNICODE_DETAIL, "code": 400}),
+        ("/v1/messages", {"type": "invalid_request_error", "message": INVALID_UNICODE_DETAIL}),
+    ],
+    ids=["gateway", "anthropic"],
+)
+async def test_the_refusal_is_sent_even_when_the_error_handler_fails(
+    caplog, path: str, error: dict[str, Any]
+) -> None:
+    """Built here in the handler's shape for its path, so the client is answered anyway."""
+    app = _Reader()
+    sent = await _send_through(app, [LONE], path=path, application=_FAILING_HANDLER)
+
+    assert _status(sent) == 400
+    assert json.loads(_body(sent))["error"].items() >= error.items()
+    assert app.handed[-1] == {"type": "http.disconnect"}
+    assert "request_body_invalid_unicode: the error handler failed" in [
+        record.getMessage() for record in caplog.records if record.levelno == logging.WARNING
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_that_cannot_be_sent_is_a_warning_not_the_applications_error(
+    caplog,
+) -> None:
+    """The application is still told the client went away; nothing it answers is sent."""
+    app = _Reader()
+    sent = await _send_through(app, [LONE], client_gone=True)
+
+    assert sent == []
+    assert app.handed[-1] == {"type": "http.disconnect"}
+    assert "request_body_invalid_unicode: the 400 was not sent" in [
+        record.getMessage() for record in caplog.records if record.levelno == logging.WARNING
+    ]
 
 
 # --- Through the application: the routes that answered 500 ------------------

@@ -45,9 +45,16 @@ from typing import TYPE_CHECKING
 
 from fastapi import HTTPException, Request
 from fastapi.exception_handlers import http_exception_handler
+from fastapi.responses import JSONResponse
 
-from serving.servers.middleware.body_limit import EXEMPT_PATHS, _route_path
+from serving.servers.middleware.body_limit import (
+    _ANTHROPIC_PATH_PREFIXES,
+    EXEMPT_PATHS,
+    _route_path,
+)
+from serving.servers.middleware.error import _build_error_response
 from serving.servers.middleware.exception_handler import _http_exception_handler
+from serving.utils.errors import categorize_exception
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -130,12 +137,34 @@ def _judged(scope: Scope) -> bool:
     return _route_path(scope) not in UNJUDGED_PATHS
 
 
+def _plain_refusal(path: str, refusal: HTTPException) -> JSONResponse:
+    """The 400 in the shape the application's handler gives it, built without that handler."""
+    if path.startswith(_ANTHROPIC_PATH_PREFIXES):
+        content = {
+            "type": "error",
+            "error": {"type": "invalid_request_error", "message": INVALID_UNICODE_DETAIL},
+        }
+    else:
+        content = _build_error_response(
+            INVALID_UNICODE_DETAIL, code=400, typ=categorize_exception(refusal)
+        )
+    return JSONResponse(content, status_code=400)
+
+
 async def _refuse(scope: Scope, receive: Receive, send: Send) -> None:
-    """Send the 400 the application answers a refused body with, as any ``HTTPException``."""
+    """Send the 400 the application answers a refused body with, as any ``HTTPException``.
+
+    Should that handler fail, the same 400 is built here instead, so the client
+    is answered either way.
+    """
     app = scope.get("app")
     handler = _http_exception_handler(app) if app is not None else http_exception_handler
     refusal = HTTPException(status_code=400, detail=INVALID_UNICODE_DETAIL)
-    response = await handler(Request(scope), refusal)
+    try:
+        response = await handler(Request(scope), refusal)
+    except Exception:
+        logger.warning("request_body_invalid_unicode: the error handler failed", exc_info=True)
+        response = _plain_refusal(_route_path(scope), refusal)
     await response(scope, receive, send)
 
 
@@ -196,7 +225,14 @@ class RequestBodyUnicodeMiddleware:
                 # Claimed before the first await, so nothing the application
                 # sends from here on can interleave with this response.
                 answered = True
-                await _refuse(scope, receive, send)
+                try:
+                    await _refuse(scope, receive, send)
+                except Exception:
+                    # Sending failed, most likely because the client is gone.
+                    # The failure is this middleware's, not the application's.
+                    logger.warning(
+                        "request_body_invalid_unicode: the 400 was not sent", exc_info=True
+                    )
             # The last chunk is never handed on: the application sees the
             # client go away before it has the whole body.
             return {"type": "http.disconnect"}
