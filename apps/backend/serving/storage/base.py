@@ -1751,6 +1751,12 @@ class OperationalStore(ABC):
         is the hash it was checked against: the new password is written only
         while the account still has that one, so a change that checked the old
         password cannot undo a reset or another change that committed since.
+        False, with nothing written, when the account is gone by then.
+
+        This default reads the account and then writes, so a reset that
+        commits in between is not seen: a store that serves requests
+        concurrently overrides it and compares under the lock on the
+        account's row that its reset takes (``PostgresOperationalStore``).
 
         Raises:
             PasswordChangedError: When *replacing* is no longer the account's
@@ -1758,7 +1764,9 @@ class OperationalStore(ABC):
         """
         if replacing is not None:
             account = await self.get_user_by_id(user_id)
-            if account is None or account.get("password_hash") != replacing:
+            if account is None:
+                return False
+            if account.get("password_hash") != replacing:
                 raise PasswordChangedError
         await self.update_user_fields(user_id, password_hash=password_hash)
         return True
