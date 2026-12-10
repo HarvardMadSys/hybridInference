@@ -89,6 +89,8 @@ pytestmark = pytest.mark.unit
         "::ffff:0:a9fe:a9fe",  # IPv4-translated 169.254.169.254
         "2001:0:4136:e378:8000:63bf:3fff:fdd2",  # Teredo
         "fe80::1%eth0",
+        "fec0::1",  # site-local, which ipaddress counts as global
+        "fec0::10.0.0.1",  # the same, its last 32 bits written as IPv4
         "not-an-address",
     ],
 )

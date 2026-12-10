@@ -691,6 +691,7 @@ async def test_a_sign_in_reaches_the_issuer_through_the_guard(network):
         pytest.param("https://intranet.example.edu/x", "127.0.0.1", id="name-to-loopback"),
         pytest.param("https://intranet.example.edu/x", "10.0.0.5", id="name-to-private"),
         pytest.param("https://intranet.example.edu/x", "fd00::5", id="name-to-ipv6-private"),
+        pytest.param("https://intranet.example.edu/x", "fec0::5", id="name-to-ipv6-site-local"),
         pytest.param("https://intranet.example.edu/x", "::ffff:127.0.0.1", id="ipv4-mapped"),
         pytest.param("https://10.0.0.5/x", "10.0.0.5", id="private-literal"),
         pytest.param("https://[::1]:8443/x", "::1", id="loopback-literal"),

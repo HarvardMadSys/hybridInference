@@ -6,7 +6,6 @@ registers them on a ``FixedRouter``.
 
 from __future__ import annotations
 
-import ipaddress
 import json
 import logging
 import math
@@ -50,6 +49,7 @@ from serving.config.provider_labels import DISPLAY_NAME_METADATA_KEY
 from serving.config.reasoning_effort_presets import find_reasoning_effort_preset
 from serving.model_access import default_required_role_for_model
 from serving.servers.embedding_fallback import FallbackEmbeddingAdapter
+from serving.utils.ip_classification import is_public_unicast, parse_ip
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection
@@ -140,13 +140,20 @@ _INTERNAL_HOST_SUFFIXES = (".local", ".internal", ".lan", ".home", ".cluster.loc
 
 
 def _is_non_public_or_internal_host(host: str) -> bool:
+    """Whether *host* is local, internal or not a public address.
+
+    An IP address is judged as every outbound guard judges it
+    (:func:`serving.utils.ip_classification.is_public_unicast`): IPv4 carried
+    in IPv6 by what it embeds, and site-local and the other special-purpose
+    IPv6 ranges as not public, whatever ``is_global`` says of them.
+    """
     if not host or host in _LOCAL_HOSTS:
         return True
     try:
-        ip = ipaddress.ip_address(host)
+        parse_ip(host)
     except ValueError:
         return "." not in host or host.endswith(_INTERNAL_HOST_SUFFIXES)
-    return not ip.is_global or ip.is_multicast
+    return not is_public_unicast(host)
 
 
 def normalize_legacy_catalog_deployment_types(raw_value: str) -> str | None:

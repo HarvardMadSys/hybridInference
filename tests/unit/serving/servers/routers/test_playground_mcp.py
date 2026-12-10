@@ -468,6 +468,15 @@ async def test_an_address_that_is_not_allowed_is_refused(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("url", ["http://[fec0::5]/rpc", "http://[fec0::10.0.0.5]:8080/rpc"])
+async def test_a_site_local_address_is_refused(monkeypatch: pytest.MonkeyPatch, url: str) -> None:
+    """``ipaddress`` counts the deprecated site-local block as global; the guard does not."""
+    monkeypatch.setattr(mcp_client, "_allowed_internal_hosts", lambda: set())
+    with pytest.raises(mcp_client.McpError, match="not allowed"):
+        await mcp_client._resolve_target(url)
+
+
+@pytest.mark.asyncio
 async def test_an_explicitly_allowed_host_may_reach_a_private_address(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
