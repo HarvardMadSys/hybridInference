@@ -111,50 +111,26 @@ async def test_health_both_stores_down_returns_503(test_client, app_services) ->
     assert body["reason"] == "database_disconnected"
 
 
-async def test_health_ready_both_stores_ok_returns_200(test_client, app_services) -> None:
-    await _set_store_health(app_services.operational_store, True)
-    await _set_store_health(app_services.log_store, True)
+@pytest.mark.parametrize(
+    ("op_ok", "log_ok", "code", "status", "reason"),
+    [
+        pytest.param(True, True, 200, "ready", None, id="both-stores-ok"),
+        # Strict AND: log_store down → not ready, even though /health is 200.
+        pytest.param(True, False, 503, "not_ready", "store_degraded", id="op-only-up"),
+        pytest.param(False, True, 503, "not_ready", "store_degraded", id="log-only-up"),
+        pytest.param(False, False, 503, "not_ready", "store_degraded", id="both-down"),
+    ],
+)
+async def test_health_ready(test_client, app_services, op_ok, log_ok, code, status, reason) -> None:
+    await _set_store_health(app_services.operational_store, op_ok)
+    await _set_store_health(app_services.log_store, log_ok)
 
     resp = await test_client.get("/health/ready", headers=ADMIN)
 
-    assert resp.status_code == 200
+    assert resp.status_code == code
     body = resp.json()
-    assert body["status"] == "ready"
-
-
-async def test_health_ready_op_only_up_returns_503(test_client, app_services) -> None:
-    """Strict AND: log_store down → not ready, even though /health is 200."""
-    await _set_store_health(app_services.operational_store, True)
-    await _set_store_health(app_services.log_store, False)
-
-    resp = await test_client.get("/health/ready", headers=ADMIN)
-
-    assert resp.status_code == 503
-    body = resp.json()
-    assert body["status"] == "not_ready"
-    assert body["reason"] == "store_degraded"
-
-
-async def test_health_ready_log_only_up_returns_503(test_client, app_services) -> None:
-    await _set_store_health(app_services.operational_store, False)
-    await _set_store_health(app_services.log_store, True)
-
-    resp = await test_client.get("/health/ready", headers=ADMIN)
-
-    assert resp.status_code == 503
-    body = resp.json()
-    assert body["status"] == "not_ready"
-
-
-async def test_health_ready_both_down_returns_503(test_client, app_services) -> None:
-    await _set_store_health(app_services.operational_store, False)
-    await _set_store_health(app_services.log_store, False)
-
-    resp = await test_client.get("/health/ready", headers=ADMIN)
-
-    assert resp.status_code == 503
-    body = resp.json()
-    assert body["status"] == "not_ready"
+    assert body["status"] == status
+    assert body.get("reason") == reason
 
 
 async def test_discovery_and_health_counts_hide_unpublished_routes(
