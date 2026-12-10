@@ -204,9 +204,19 @@ async def test_user_filter_providers_union_logged_and_routable(admin_client):
 
 
 @pytest.mark.asyncio
-async def test_user_filter_providers_requires_admin(admin_client):
+@pytest.mark.parametrize(
+    ("method", "path", "body"),
+    [
+        pytest.param("GET", "/admin/users/providers", None, id="filter-providers"),
+        pytest.param("GET", "/admin/audit-log", None, id="audit-log"),
+        pytest.param("POST", "/admin/users/u1/delete", {"reason": "test"}, id="delete"),
+        pytest.param("POST", "/admin/users/u1/resume", {"reason": "test"}, id="resume"),
+        pytest.param("POST", "/admin/users/u1/hard-delete", {"confirm": True}, id="hard-delete"),
+    ],
+)
+async def test_user_routes_require_admin_auth(admin_client, method, path, body):
     client, _op_store, _log_store, _log = admin_client
-    response = await client.get("/admin/users/providers")
+    response = await client.request(method, path, json=body)
     assert response.status_code == 401
 
 
@@ -541,14 +551,6 @@ async def test_list_audit_log_jsonb_string_parsing(admin_client):
     assert entry["details"] == {"key": "value"}
 
 
-@pytest.mark.asyncio
-async def test_list_audit_log_requires_auth(admin_client):
-    """GET /admin/audit-log without auth returns 401."""
-    client, _op_store, _log_store, _log = admin_client
-    response = await client.get("/admin/audit-log")
-    assert response.status_code == 401
-
-
 # ========================================================================
 # Feature 3: Delete User
 # ========================================================================
@@ -597,115 +599,69 @@ async def test_delete_user_from_suspended(admin_client):
     assert response.json()["status"] == "deleted"
 
 
+# Each lifecycle action's request body and the store write it must not reach.
+_LIFECYCLE_ACTIONS = {
+    "delete": ({"reason": "test"}, "delete_user"),
+    "resume": ({"reason": "test"}, "resume_user"),
+    "hard-delete": ({"confirm": True}, "hard_delete_user"),
+}
+
+
 @pytest.mark.asyncio
-async def test_delete_user_rejects_pending(admin_client):
-    """Cannot delete a user with status 'pending_approval' — returns 409."""
+@pytest.mark.parametrize(
+    ("action", "status"),
+    [
+        pytest.param("delete", "pending_approval", id="delete-pending"),
+        pytest.param("delete", "deleted", id="delete-already-deleted"),
+        pytest.param("delete", "rejected", id="delete-rejected"),
+        pytest.param("resume", "active", id="resume-not-deleted"),
+        # A hard delete needs a soft delete first.
+        pytest.param("hard-delete", "active", id="hard-delete-active"),
+        pytest.param("hard-delete", "suspended", id="hard-delete-suspended"),
+    ],
+)
+async def test_a_lifecycle_action_refuses_a_user_in_the_wrong_state(admin_client, action, status):
     client, op_store, _log_store, _log = admin_client
+    body, write = _LIFECYCLE_ACTIONS[action]
     op_store.get_user_by_id.return_value = {
         "id": "u1",
         "email": "carol@example.com",
-        "status": "pending_approval",
+        "status": status,
     }
 
-    response = await client.post(
-        "/admin/users/u1/delete",
-        headers=AUTH,
-        json={"reason": "test"},
-    )
+    response = await client.post(f"/admin/users/u1/{action}", headers=AUTH, json=body)
 
     assert response.status_code == 409
+    getattr(op_store, write).assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_delete_user_rejects_already_deleted(admin_client):
-    """Cannot delete an already-deleted user — returns 409."""
-    client, op_store, _log_store, _log = admin_client
-    op_store.get_user_by_id.return_value = {
-        "id": "u1",
-        "email": "dave@example.com",
-        "status": "deleted",
-    }
-
-    response = await client.post(
-        "/admin/users/u1/delete",
-        headers=AUTH,
-        json={"reason": "test"},
-    )
-
-    assert response.status_code == 409
-
-
-@pytest.mark.asyncio
-async def test_delete_user_rejects_rejected(admin_client):
-    """Cannot delete a user with status 'rejected' — returns 409."""
-    client, op_store, _log_store, _log = admin_client
-    op_store.get_user_by_id.return_value = {
-        "id": "u1",
-        "email": "eve@example.com",
-        "status": "rejected",
-    }
-
-    response = await client.post(
-        "/admin/users/u1/delete",
-        headers=AUTH,
-        json={"reason": "test"},
-    )
-
-    assert response.status_code == 409
-
-
-@pytest.mark.asyncio
-async def test_delete_user_not_found(admin_client):
-    """Delete non-existent user returns 404."""
+@pytest.mark.parametrize("action", list(_LIFECYCLE_ACTIONS))
+async def test_a_lifecycle_action_on_an_unknown_user_is_404(admin_client, action):
     client, op_store, _log_store, _log = admin_client
     op_store.get_user_by_id.return_value = None
+    body, _write = _LIFECYCLE_ACTIONS[action]
 
-    response = await client.post(
-        "/admin/users/missing/delete",
-        headers=AUTH,
-        json={"reason": "test"},
-    )
+    response = await client.post(f"/admin/users/missing/{action}", headers=AUTH, json=body)
 
     assert response.status_code == 404
 
 
 @pytest.mark.asyncio
-async def test_delete_user_blank_reason_rejected(admin_client):
-    """Whitespace-only reason is rejected with 422."""
+@pytest.mark.parametrize(
+    ("action", "body"),
+    [
+        pytest.param("delete", {"reason": "   "}, id="delete-blank-reason"),
+        pytest.param("delete", {"reason": ""}, id="delete-empty-reason"),
+        pytest.param("hard-delete", {"reason": "test"}, id="hard-delete-missing-confirm"),
+    ],
+)
+async def test_a_lifecycle_action_refuses_an_invalid_body(admin_client, action, body):
     client, _op_store, _log_store, _log = admin_client
 
-    response = await client.post(
-        "/admin/users/u1/delete",
-        headers=AUTH,
-        json={"reason": "   "},
-    )
+    response = await client.post(f"/admin/users/u1/{action}", headers=AUTH, json=body)
 
     assert response.status_code == 422
-
-
-@pytest.mark.asyncio
-async def test_delete_user_empty_reason_rejected(admin_client):
-    """Empty reason string is rejected with 422."""
-    client, _op_store, _log_store, _log = admin_client
-
-    response = await client.post(
-        "/admin/users/u1/delete",
-        headers=AUTH,
-        json={"reason": ""},
-    )
-
-    assert response.status_code == 422
-
-
-@pytest.mark.asyncio
-async def test_delete_user_requires_auth(admin_client):
-    """POST /admin/users/{id}/delete without auth returns 401."""
-    client, _op_store, _log_store, _log = admin_client
-    response = await client.post(
-        "/admin/users/u1/delete",
-        json={"reason": "test"},
-    )
-    assert response.status_code == 401
 
 
 @pytest.mark.asyncio
@@ -762,17 +718,20 @@ async def test_delete_user_passes_the_admitted_actor_to_its_transaction(admin_cl
 
 
 @pytest.mark.asyncio
-async def test_patch_user_rejects_deleted_status(admin_client):
-    """PATCH /admin/users/{id} with status=deleted is rejected by schema."""
+@pytest.mark.parametrize(
+    "body",
+    [
+        # The schema's status pattern allows only active|suspended: no delete bypass.
+        pytest.param({"status": "deleted"}, id="deleted-status"),
+        pytest.param({"admin_note": "x" * 2001}, id="overlong-admin-note"),
+        pytest.param({"suspension_message": "x" * 2001}, id="overlong-suspension-message"),
+    ],
+)
+async def test_patch_user_refuses_an_invalid_value(admin_client, body):
     client, _op_store, _log_store, _log = admin_client
 
-    response = await client.patch(
-        "/admin/users/u1",
-        headers=AUTH,
-        json={"status": "deleted"},
-    )
+    response = await client.patch("/admin/users/u1", headers=AUTH, json=body)
 
-    # Schema validation rejects 'deleted' (pattern only allows active|suspended)
     assert response.status_code == 422
 
 
@@ -904,55 +863,37 @@ async def test_raising_a_role_needs_the_administrators_password(signed_in_admin)
 
 
 @pytest.mark.asyncio
-async def test_patch_user_sets_admin_note(admin_client):
-    """PATCH /admin/users/{id} persists a free-text admin note."""
+@pytest.mark.parametrize(
+    ("field", "sent", "stored"),
+    [
+        pytest.param(
+            "admin_note",
+            "  VIP customer — handle with care  ",
+            "VIP customer — handle with care",
+            id="admin-note",
+        ),
+        pytest.param("admin_note", "   ", None, id="blank-admin-note-clears-it"),
+        pytest.param(
+            "suspension_message",
+            "  Contact support to appeal.  ",
+            "Contact support to appeal.",
+            id="suspension-message",
+        ),
+        pytest.param("suspension_message", "   ", None, id="blank-suspension-message-clears-it"),
+    ],
+)
+async def test_patch_user_stores_a_note_trimmed(admin_client, field, sent, stored):
+    """PATCH /admin/users/{id} stores the admin note and the user-facing suspension
+    message trimmed, and a blank one as NULL."""
     client, op_store, _log_store, mock_log = admin_client
     op_store.get_user_by_id.return_value = _user_row()
 
-    response = await client.patch(
-        "/admin/users/u1",
-        headers=AUTH,
-        json={"admin_note": "  VIP customer — handle with care  "},
-    )
+    response = await client.patch("/admin/users/u1", headers=AUTH, json={field: sent})
 
     assert response.status_code == 200
-    # Stored trimmed.
-    op_store.update_user_fields.assert_awaited_once_with(
-        "u1", admin_note="VIP customer — handle with care"
-    )
-    assert response.json()["updated_fields"] == ["admin_note"]
-    audit_payload = mock_log.await_args.kwargs["details"]
-    assert audit_payload["values"]["admin_note"] == "VIP customer — handle with care"
-
-
-@pytest.mark.asyncio
-async def test_patch_user_clears_admin_note_with_blank(admin_client):
-    """A blank/whitespace admin_note clears the note (stored as NULL)."""
-    client, op_store, _log_store, _log = admin_client
-    op_store.get_user_by_id.return_value = _user_row()
-
-    response = await client.patch(
-        "/admin/users/u1",
-        headers=AUTH,
-        json={"admin_note": "   "},
-    )
-
-    assert response.status_code == 200
-    op_store.update_user_fields.assert_awaited_once_with("u1", admin_note=None)
-
-
-@pytest.mark.asyncio
-async def test_patch_user_rejects_overlong_admin_note(admin_client):
-    """admin_note longer than the schema limit is rejected (422)."""
-    client, _op_store, _log_store, _log = admin_client
-
-    response = await client.patch(
-        "/admin/users/u1",
-        headers=AUTH,
-        json={"admin_note": "x" * 2001},
-    )
-
-    assert response.status_code == 422
+    op_store.update_user_fields.assert_awaited_once_with("u1", **{field: stored})
+    assert response.json()["updated_fields"] == [field]
+    assert mock_log.await_args.kwargs["details"]["values"][field] == stored
 
 
 @pytest.mark.asyncio
@@ -986,57 +927,6 @@ async def test_get_user_detail_says_whether_the_account_has_an_authenticator(adm
 
     assert pending.json()["two_factor_enabled"] is False
     assert confirmed.json()["two_factor_enabled"] is True
-
-
-@pytest.mark.asyncio
-async def test_patch_user_sets_suspension_message(admin_client):
-    """PATCH /admin/users/{id} persists a trimmed user-facing suspension message."""
-    client, op_store, _log_store, mock_log = admin_client
-    op_store.get_user_by_id.return_value = _user_row()
-
-    response = await client.patch(
-        "/admin/users/u1",
-        headers=AUTH,
-        json={"suspension_message": "  Contact support to appeal.  "},
-    )
-
-    assert response.status_code == 200
-    op_store.update_user_fields.assert_awaited_once_with(
-        "u1", suspension_message="Contact support to appeal."
-    )
-    assert response.json()["updated_fields"] == ["suspension_message"]
-    audit_payload = mock_log.await_args.kwargs["details"]
-    assert audit_payload["values"]["suspension_message"] == "Contact support to appeal."
-
-
-@pytest.mark.asyncio
-async def test_patch_user_clears_suspension_message_with_blank(admin_client):
-    """A blank/whitespace suspension_message clears it (stored as NULL)."""
-    client, op_store, _log_store, _log = admin_client
-    op_store.get_user_by_id.return_value = _user_row()
-
-    response = await client.patch(
-        "/admin/users/u1",
-        headers=AUTH,
-        json={"suspension_message": "   "},
-    )
-
-    assert response.status_code == 200
-    op_store.update_user_fields.assert_awaited_once_with("u1", suspension_message=None)
-
-
-@pytest.mark.asyncio
-async def test_patch_user_rejects_overlong_suspension_message(admin_client):
-    """suspension_message longer than the schema limit is rejected (422)."""
-    client, _op_store, _log_store, _log = admin_client
-
-    response = await client.patch(
-        "/admin/users/u1",
-        headers=AUTH,
-        json={"suspension_message": "x" * 2001},
-    )
-
-    assert response.status_code == 422
 
 
 @pytest.mark.asyncio
@@ -1268,48 +1158,6 @@ async def test_sort_by_cost_today(admin_client):
 
 
 @pytest.mark.asyncio
-async def test_sort_by_requests(admin_client):
-    """sort_by=requests surfaces and orders by all-time request count."""
-    client, op_store, _log_store, _log = admin_client
-
-    sc = {**_EMPTY_SC, "all": 2, "active": 2}
-    rows = [
-        _user_row_with_usage(uid="u1", email="busy@e.com", usage_alltime_requests=4200),
-        _user_row_with_usage(uid="u2", email="quiet@e.com", usage_alltime_requests=7),
-    ]
-    op_store.list_users.return_value = (2, rows, sc)
-
-    response = await client.get("/admin/users?sort_by=requests", headers=AUTH)
-
-    assert response.status_code == 200
-    data = response.json()
-    assert op_store.list_users.call_args.kwargs["sort_by"] == "requests"
-    assert data["users"][0]["usage_alltime_requests"] == 4200
-    assert data["users"][1]["usage_alltime_requests"] == 7
-
-
-@pytest.mark.asyncio
-async def test_sort_by_tokens(admin_client):
-    """sort_by=tokens surfaces and orders by all-time total tokens."""
-    client, op_store, _log_store, _log = admin_client
-
-    sc = {**_EMPTY_SC, "all": 2, "active": 2}
-    rows = [
-        _user_row_with_usage(uid="u1", email="whale@e.com", usage_alltime_tokens=9_000_000),
-        _user_row_with_usage(uid="u2", email="minnow@e.com", usage_alltime_tokens=512),
-    ]
-    op_store.list_users.return_value = (2, rows, sc)
-
-    response = await client.get("/admin/users?sort_by=tokens", headers=AUTH)
-
-    assert response.status_code == 200
-    data = response.json()
-    assert op_store.list_users.call_args.kwargs["sort_by"] == "tokens"
-    assert data["users"][0]["usage_alltime_tokens"] == 9_000_000
-    assert data["users"][1]["usage_alltime_tokens"] == 512
-
-
-@pytest.mark.asyncio
 async def test_usage_totals_returned_by_default(admin_client):
     """usage_alltime_requests/tokens are returned even without sorting by them."""
     client, op_store, _log_store, _log = admin_client
@@ -1365,22 +1213,18 @@ async def test_sort_by_invalid_value_returns_422(admin_client):
 
 
 @pytest.mark.asyncio
-async def test_sort_tie_breaker_in_order_clause(admin_client):
-    """All sort options return 200."""
+@pytest.mark.parametrize(
+    "sort_by",
+    ["created", "cost_today", "cost_month", "cost_alltime", "last_login", "requests", "tokens"],
+)
+async def test_every_sort_order_is_passed_to_the_store(admin_client, sort_by):
     client, op_store, _log_store, _log = admin_client
+    op_store.list_users.return_value = (0, [], _EMPTY_SC)
 
-    for sort_val in (
-        "created",
-        "cost_today",
-        "cost_month",
-        "cost_alltime",
-        "last_login",
-        "requests",
-        "tokens",
-    ):
-        op_store.list_users.return_value = (0, [], _EMPTY_SC)
-        response = await client.get(f"/admin/users?sort_by={sort_val}", headers=AUTH)
-        assert response.status_code == 200, f"Failed for sort_by={sort_val}"
+    response = await client.get(f"/admin/users?sort_by={sort_by}", headers=AUTH)
+
+    assert response.status_code == 200
+    assert op_store.list_users.call_args.kwargs["sort_by"] == sort_by
 
 
 @pytest.mark.asyncio
@@ -1441,49 +1285,6 @@ async def test_resume_user_success(admin_client):
 
 
 @pytest.mark.asyncio
-async def test_resume_user_not_deleted(admin_client):
-    """Cannot resume a user that is not soft-deleted — 409."""
-    client, op_store, _log_store, _log = admin_client
-    op_store.get_user_by_id.return_value = {
-        "id": "u1",
-        "email": "alice@example.com",
-        "status": "active",
-    }
-
-    response = await client.post(
-        "/admin/users/u1/resume",
-        headers=AUTH,
-        json={"reason": "test"},
-    )
-
-    assert response.status_code == 409
-    op_store.resume_user.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_resume_user_not_found(admin_client):
-    """Resume non-existent user returns 404."""
-    client, op_store, _log_store, _log = admin_client
-    op_store.get_user_by_id.return_value = None
-
-    response = await client.post(
-        "/admin/users/missing/resume",
-        headers=AUTH,
-        json={"reason": "test"},
-    )
-
-    assert response.status_code == 404
-
-
-@pytest.mark.asyncio
-async def test_resume_user_requires_auth(admin_client):
-    """POST /admin/users/{id}/resume without auth returns 401."""
-    client, _op_store, _log_store, _log = admin_client
-    response = await client.post("/admin/users/u1/resume", json={"reason": "test"})
-    assert response.status_code == 401
-
-
-@pytest.mark.asyncio
 async def test_resume_user_reason_optional(admin_client):
     """resume_user accepts an empty body — reason is optional."""
     client, op_store, _log_store, _log = admin_client
@@ -1528,45 +1329,6 @@ async def test_resume_user_blocked_when_fenced(admin_client):
 
 
 @pytest.mark.asyncio
-async def test_hard_delete_user_requires_soft_delete(admin_client):
-    """Hard delete on an active user returns 409."""
-    client, op_store, _log_store, _log = admin_client
-    op_store.get_user_by_id.return_value = {
-        "id": "u1",
-        "email": "alice@example.com",
-        "status": "active",
-    }
-
-    response = await client.post(
-        "/admin/users/u1/hard-delete",
-        headers=AUTH,
-        json={"confirm": True, "reason": "test"},
-    )
-
-    assert response.status_code == 409
-    op_store.hard_delete_user.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_hard_delete_user_rejects_suspended(admin_client):
-    """Hard delete on suspended user returns 409 — must soft-delete first."""
-    client, op_store, _log_store, _log = admin_client
-    op_store.get_user_by_id.return_value = {
-        "id": "u1",
-        "email": "bob@example.com",
-        "status": "suspended",
-    }
-
-    response = await client.post(
-        "/admin/users/u1/hard-delete",
-        headers=AUTH,
-        json={"confirm": True},
-    )
-
-    assert response.status_code == 409
-
-
-@pytest.mark.asyncio
 async def test_hard_delete_user_requires_confirm(admin_client):
     """confirm=False returns 400."""
     client, op_store, _log_store, _log = admin_client
@@ -1584,43 +1346,6 @@ async def test_hard_delete_user_requires_confirm(admin_client):
 
     assert response.status_code == 400
     op_store.hard_delete_user.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_hard_delete_user_missing_confirm(admin_client):
-    """Missing confirm field returns 422 (schema validation)."""
-    client, _op_store, _log_store, _log = admin_client
-
-    response = await client.post(
-        "/admin/users/u1/hard-delete",
-        headers=AUTH,
-        json={"reason": "test"},
-    )
-
-    assert response.status_code == 422
-
-
-@pytest.mark.asyncio
-async def test_hard_delete_user_not_found(admin_client):
-    """Hard delete non-existent user returns 404."""
-    client, op_store, _log_store, _log = admin_client
-    op_store.get_user_by_id.return_value = None
-
-    response = await client.post(
-        "/admin/users/missing/hard-delete",
-        headers=AUTH,
-        json={"confirm": True},
-    )
-
-    assert response.status_code == 404
-
-
-@pytest.mark.asyncio
-async def test_hard_delete_user_requires_auth(admin_client):
-    """POST /admin/users/{id}/hard-delete without auth returns 401."""
-    client, _op_store, _log_store, _log = admin_client
-    response = await client.post("/admin/users/u1/hard-delete", json={"confirm": True})
-    assert response.status_code == 401
 
 
 @pytest.mark.asyncio
@@ -2051,36 +1776,29 @@ async def test_get_users_summary_route(admin_client):
 
 
 @pytest.mark.asyncio
-async def test_list_users_passes_new_filters_through(admin_client):
-    """GET /admin/users?<new filters> forwards them to op_store.list_users."""
+@pytest.mark.parametrize(
+    ("param", "sent", "forwarded"),
+    [
+        pytest.param("min_cost_today", "5", Decimal("5"), id="min-cost-today"),
+        pytest.param("min_cost_month", "10.5", Decimal("10.5"), id="min-cost-month"),
+        pytest.param("quota_state", "near", "near", id="quota-state"),
+        pytest.param("provider", "anthropic", "anthropic", id="provider"),
+        pytest.param("active_within_hours", "24", 24, id="active-within-hours"),
+        pytest.param("anomaly", "true", True, id="anomaly"),
+    ],
+)
+async def test_list_users_passes_a_filter_through(admin_client, param, sent, forwarded):
+    """GET /admin/users?<filter> forwards it to op_store.list_users, typed."""
     client, op_store, _log_store, _log = admin_client
     op_store.list_users = AsyncMock(return_value=(0, [], {}))
-    op_store.list_user_activity_providers = AsyncMock(return_value=[])
 
-    resp = await client.get(
-        "/admin/users?min_cost_today=5&quota_state=near&provider=anthropic&active_within_hours=24",
-        headers=AUTH,
-    )
+    resp = await client.get(f"/admin/users?{param}={sent}", headers=AUTH)
+
     assert resp.status_code == 200
-
     op_store.list_users.assert_awaited_once()
-    kwargs = op_store.list_users.await_args.kwargs
-    assert kwargs["min_cost_today"] == Decimal("5")
-    assert kwargs["quota_state"] == "near"
-    assert kwargs["provider"] == "anthropic"
-    assert kwargs["active_within_hours"] == 24
-
-
-@pytest.mark.asyncio
-async def test_list_users_min_cost_month_passes_through(admin_client):
-    """min_cost_month forwarded as Decimal."""
-    client, op_store, _log_store, _log = admin_client
-    op_store.list_users = AsyncMock(return_value=(0, [], {}))
-    op_store.list_user_activity_providers = AsyncMock(return_value=[])
-    resp = await client.get("/admin/users?min_cost_month=10.5", headers=AUTH)
-    assert resp.status_code == 200
-    kwargs = op_store.list_users.await_args.kwargs
-    assert kwargs["min_cost_month"] == Decimal("10.5")
+    value = op_store.list_users.await_args.kwargs[param]
+    assert value == forwarded
+    assert type(value) is type(forwarded)
 
 
 @pytest.mark.asyncio
@@ -2091,21 +1809,6 @@ async def test_list_users_quota_state_invalid_returns_422(admin_client):
     op_store.list_user_activity_providers = AsyncMock(return_value=[])
     resp = await client.get("/admin/users?quota_state=bogus", headers=AUTH)
     assert resp.status_code == 422
-
-
-@pytest.mark.asyncio
-async def test_list_users_anomaly_param_passes_through(admin_client):
-    """GET /admin/users?anomaly=true forwards anomaly=True to op_store.list_users."""
-    client, op_store, _log_store, _log = admin_client
-    op_store.list_users = AsyncMock(return_value=(0, [], {}))
-    op_store.list_user_activity_providers = AsyncMock(return_value=[])
-
-    resp = await client.get("/admin/users?anomaly=true", headers=AUTH)
-    assert resp.status_code == 200
-
-    op_store.list_users.assert_awaited_once()
-    kwargs = op_store.list_users.await_args.kwargs
-    assert kwargs["anomaly"] is True
 
 
 @pytest.mark.asyncio
