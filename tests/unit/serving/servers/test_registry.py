@@ -1156,51 +1156,6 @@ def test_an_existing_alias_still_reaches_the_same_adapter(tmp_path, monkeypatch)
     assert exe.routes["legacy-name"].adapters[0][0] is exe.routes["real-model"].adapters[0][0]
 
 
-def _paid_and_free_yaml() -> str:
-    return (
-        "models:\n"
-        "  - id: claude-compat\n"
-        "    name: Claude Compat\n"
-        "    provider: openai_compat\n"
-        "    pricing:\n"
-        '      prompt: "1.20"\n'
-        '      completion: "4.80"\n'
-        "    route:\n"
-        "      - kind: openai_compat\n"
-        "        weight: 1.0\n"
-        "        base_url: https://compat.example.test/v1\n"
-        "  - id: free-chat\n"
-        "    name: Free Chat\n"
-        "    provider: openai_compat\n"
-        "    pricing:\n"
-        '      prompt: "0"\n'
-        '      completion: "0"\n'
-        "    route:\n"
-        "      - kind: openai_compat\n"
-        "        weight: 1.0\n"
-        "        base_url: https://free.example.test/v1\n"
-    )
-
-
-@pytest.mark.unit
-def test_a_paid_model_without_required_role_defaults_to_pro(tmp_path, monkeypatch):
-    """Omitted roles on routes that may incur provider costs default to pro.
-
-    The Claude compatibility routes carried real upstream costs but no
-    ``required_role``, so the loader's unconditional ``"free"`` default let
-    free-tier keys reach paid upstreams. Zero user-facing prices do not prove
-    the upstream is free; use an explicit ``required_role`` for sponsored access.
-    """
-    p = tmp_path / "models.yaml"
-    p.write_text(_paid_and_free_yaml())
-
-    exe = FixedRouter()
-    registry.register_from_models_yaml(exe, Path(p))
-
-    assert exe.routes["claude-compat"].required_role == "pro"
-    assert exe.routes["free-chat"].required_role == "pro"
-
-
 @pytest.mark.unit
 def test_endpointless_anthropic_defaults_to_pro_through_yaml_registry(tmp_path):
     p = tmp_path / "models.yaml"
@@ -1469,6 +1424,7 @@ def test_unknown_cost_external_routes_default_to_pro_not_free(tmp_path, monkeypa
     exe = FixedRouter()
     registry.register_from_models_yaml(exe, Path(p))
 
+    # Zero user-facing prices do not prove the upstream is free.
     assert exe.routes["zero-priced-remote"].required_role == "pro"
     assert exe.routes["explicit-paid"].required_role == "pro"
     assert exe.routes["unknown-cost-external"].required_role == "pro"

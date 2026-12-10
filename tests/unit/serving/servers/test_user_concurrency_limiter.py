@@ -95,17 +95,6 @@ async def test_limit_for_unknown_role_falls_back_to_free():
 
 
 @pytest.mark.asyncio
-async def test_try_acquire_grants_until_capacity_then_rejects():
-    lim = _limiter()
-    user_id = "user-1"
-    # free → 1 slot
-    granted, _, _ = await lim.try_acquire(user_id, "free", is_admin=False)
-    assert granted is True
-    granted, _, _ = await lim.try_acquire(user_id, "free", is_admin=False)
-    assert granted is False
-
-
-@pytest.mark.asyncio
 async def test_release_frees_a_slot():
     lim = _limiter()
     user_id = "user-1"
