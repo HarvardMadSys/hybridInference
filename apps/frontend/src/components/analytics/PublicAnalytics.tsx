@@ -82,11 +82,12 @@ const SHOWN_EVENTS = ['resume', 'visibilitychange', 'pageshow', 'prerenderingcha
  * the page was cached or activated runs when the browser chooses -- Chrome runs
  * one set as the page was hidden or frozen only after `resume`,
  * `visibilitychange` and `pageshow`, but that order is the browser's, not this
- * page's -- and a counter that tampers with the page can undo all of it. So
- * this is a backstop. By default Chrome restores no page served `no-store`, as
- * the console's are, and it evicts a cached page that a message on the accounts
- * channel reaches (src/lib/auth/accountSync.ts): every sign-in sends one.
- * Keeping the history password sends none.
+ * page's. So this is a backstop against handlers the counter adds, not against
+ * a counter that tampers with the page, which can undo all of it. By default
+ * Chrome restores no page served `no-store`, as the console's are, and it
+ * evicts a cached page that a message on the accounts channel reaches
+ * (src/lib/auth/accountSync.ts): every sign-in sends one. Keeping the history
+ * password sends none.
  */
 function keepSignedOutWhenShown(): void {
   for (const type of SHOWN_EVENTS) {
@@ -177,7 +178,9 @@ function startCounter(project: number, securityKey: string, nonce: string | unde
  *   So when the browser shows it, the document drops them before any handler
  *   the counter added on its window or document for `resume`,
  *   `visibilitychange`, `pageshow` or `prerenderingchange` runs, and keeps from
- *   such handlers the `storage` events that carry them (keepSignedOutWhenShown);
+ *   the counter's handlers on the window the `storage` events that carry them
+ *   (keepSignedOutWhenShown). That is a backstop against handlers the counter
+ *   adds, not against a counter that tampers with the page;
  * - it mints no token and installs none: a sign-in answered anyway, or a
  *   session signed in from another tab, is taken up by reloading the page;
  * - leaving the public pages -- for the sign-in form, say -- reloads it too,

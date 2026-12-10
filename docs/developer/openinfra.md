@@ -306,29 +306,32 @@ seconds), and sends a matching `Cache-Control`.
   the deployment has set none. A wrong password counts against the reader's
   address as a wrong API key does, and once the address is blocked this read
   answers `429` whatever password comes with it; a read without one is not
-  counted. The page asks for it once and keeps it for the browser tab. The
-  deployment's analytics counter never runs on this page. A page that runs it
-  asks for no password and sends or keeps none. It drops a kept one when it
-  loads, again when the browser shows it from its back-forward cache, and again
-  when Chrome activates it after prerendering it, when the tab's own
+  counted. The page asks for it once and keeps it for the browser tab. It is one
+  shared password that anyone given it can pass on, there to keep the costly
+  reads to people you told, not to protect data: the same samples are public at
+  coarser spacings. A fine history is computed at most once every 30 seconds and
+  sent as `Cache-Control: private`. To change the password, see
+  [Changing a shared token](deployment.md#changing-a-shared-token).
+
+  The deployment's analytics counter never runs on this page. A page that runs
+  it asks for no password and sends or keeps none. It drops a kept one when it
+  loads, again when the browser shows it from its back-forward cache, and
+  again when Chrome activates it after prerendering it, when the tab's own
   sessionStorage replaces the copy the prerendered page ran against. Each time
   it does so before any handler the counter added on the page's window or
   document for the `resume`, `visibilitychange`, `pageshow` or
   `prerenderingchange` event runs, and so before `pagereveal`, which follows
-  them. It also keeps from such handlers the `storage` events for the tab's
-  sessionStorage, which Chrome delivers to a restored page with what later pages
-  in the tab kept there. That reaches handlers on the page's own window and
-  document only: a frame the counter creates gets its own copies of those
-  events, a timer the counter set before the page was cached runs when the
-  browser chooses (Chrome runs such timers after those events, once the password
-  is gone), and a counter that tampers with the page can undo all of it. This is
-  a backstop; by default Chrome restores no page served `no-store`, as the
-  console's are. It is one shared password that anyone given it can pass on,
-  there to keep the costly reads to people you told, not to protect data: the
-  same samples are public at coarser spacings. A fine history is computed at
-  most once every 30 seconds and sent as `Cache-Control: private`. To change the
-  password, see
-  [Changing a shared token](deployment.md#changing-a-shared-token).
+  them. It also keeps from the counter's handlers on the window the `storage`
+  events for the tab's sessionStorage, which Chrome delivers to a restored page
+  with what later pages in the tab kept there. None of this reaches past the
+  page's own window and document: a frame the counter creates gets its own
+  copies of those events. Nor does it hold back a timer the counter set before
+  the page was cached or activated, which runs when the browser chooses;
+  Chrome runs one set as the page was hidden or frozen only after `resume`,
+  `visibilitychange` and `pageshow`, once the password is gone. This is a
+  backstop against handlers the counter adds, not against a counter that
+  tampers with the page, which can undo all of it. By default Chrome restores
+  no page served `no-store`, as the console's are.
 
 Administrators can download the data with the **Export** button on the page, or
 with `GET /admin/openinfra/export?days=30&grain=60` (1 to 30 days): one JSON file
