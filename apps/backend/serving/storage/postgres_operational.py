@@ -1693,16 +1693,19 @@ class PostgresOperationalStore(
         email: str,
         require_authenticator: bool,
         trigger: PromotionTrigger,
+        password_hash: str | None = None,
     ) -> bool:
         """Raise *user_id* for ``ADMIN_EMAILS`` in one conditional write, audited with it."""
         async with self._pool.acquire() as conn, conn.transaction():
             row = await conn.fetchrow(
                 "UPDATE users SET role = 'admin' "
                 "WHERE id = $1 AND lower(trim(email)) = lower(trim($2)) "
-                f"AND {_promotable('$3')} RETURNING id, email",
+                f"AND {_promotable('$3')} "
+                "AND ($4::text IS NULL OR password_hash = $4::text) RETURNING id, email",
                 user_id,
                 email,
                 require_authenticator,
+                password_hash,
             )
             if row is None:
                 return False

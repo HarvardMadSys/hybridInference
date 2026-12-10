@@ -70,6 +70,7 @@ async def seed_admin_role(
     role: str | None,
     email_verified: bool | None,
     trigger: PromotionTrigger,
+    password_hash: str | None = None,
 ) -> str:
     """Return the role to sign *user_id* in with, raising it to ``admin`` first if listed.
 
@@ -78,11 +79,15 @@ async def seed_admin_role(
     (:meth:`~serving.storage.base.OperationalStore.promote_listed_account`,
     told what *trigger* it is for the audit row): a write that requires again
     the address, its verification, the default role and, while administrators
-    need a second factor, a confirmed authenticator. If it raised the account
-    the answer is ``admin``; if not, the account is read again and the answer
-    is the role it holds now, which another sign-in or the start-up seed may
-    have raised, or an administrator changed, since *role* was read. Nothing
-    is read or written for any other account.
+    need a second factor, a confirmed authenticator. A password sign-in passes
+    the *password_hash* it checked the password against, and the write
+    requires that too, as storing the sign-in's session does: a sign-in
+    refused because the password was reset or changed meanwhile raises
+    nothing. If it raised the account the answer is ``admin``; if not, the
+    account is read again and the answer is the role it holds now, which
+    another sign-in or the start-up seed may have raised, or an administrator
+    changed, since *role* was read. Nothing is read or written for any other
+    account.
     """
     user_role = role or "free"
     if not awaits_promotion(email, user_role, email_verified):
@@ -93,6 +98,7 @@ async def seed_admin_role(
         email=email or "",
         require_authenticator=require_authenticator,
         trigger=trigger,
+        password_hash=password_hash,
     ):
         logger.info(f"Bootstrap-seeded user {user_id} to admin (ADMIN_EMAILS)")
         return "admin"

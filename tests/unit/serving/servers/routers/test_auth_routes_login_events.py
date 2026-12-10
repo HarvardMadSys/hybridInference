@@ -9,6 +9,8 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
+from serving.config import settings as settings_module
+from serving.config.settings import get_settings
 from serving.servers.deps import get_operational_store
 from serving.servers.middleware.exception_handler import install_exception_handlers
 from serving.servers.routers.auth_routes import router as auth_router
@@ -410,6 +412,57 @@ async def test_a_password_replaced_before_the_session_is_stored_signs_nobody_in(
         "u1",
     )
     fake_op_store.update_user_last_login.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored", [True, False], ids=["signed-in", "password-replaced"])
+async def test_a_listed_account_is_raised_only_while_it_has_the_password_checked(
+    app, fake_op_store, monkeypatch, stored
+):
+    """``ADMIN_EMAILS`` raises the account by a write that requires the hash checked.
+
+    As storing the session does: a reset or change that commits after the
+    check leaves the account as it was (the write declines) and the sign-in
+    refused, recorded as a wrong password.
+    """
+    account = {
+        "id": "u1",
+        "email": "a@b.com",
+        "user_name": "A",
+        "password_hash": "$argon2id$checked",
+        "role": "free",
+        "status": "active",
+        "email_verified": True,
+        "created_at": datetime(2025, 1, 1, tzinfo=UTC),
+        "last_login_at": None,
+    }
+    fake_op_store.get_user_by_email.return_value = account
+    fake_op_store.promote_listed_account = AsyncMock(return_value=stored)
+    fake_op_store.get_user_by_id = AsyncMock(return_value=account)
+    fake_op_store.create_session.return_value = stored
+    monkeypatch.setattr("serving.utils.password.verify_password", lambda a, b: True)
+    for settings in {id(s): s for s in (get_settings(), settings_module.settings)}.values():
+        monkeypatch.setattr(settings, "signup_require_email_verification", False)
+        monkeypatch.setattr(settings, "admin_emails", "A@B.com")
+        monkeypatch.setattr(settings, "admin_two_factor_required", False)
+
+    resp = await _post_login(app, email="a@b.com")
+
+    fake_op_store.promote_listed_account.assert_awaited_once_with(
+        "u1",
+        email="a@b.com",
+        require_authenticator=False,
+        trigger="sign_in",
+        password_hash="$argon2id$checked",
+    )
+    kw = fake_op_store.record_login_event.await_args.kwargs
+    if stored:
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["user"]["role"] == "admin"
+        assert (kw["outcome"], kw["failure_reason"]) == ("success", None)
+    else:
+        assert resp.status_code == 401, resp.text
+        assert (kw["outcome"], kw["failure_reason"]) == ("failure", "invalid_password")
 
 
 @pytest.mark.asyncio

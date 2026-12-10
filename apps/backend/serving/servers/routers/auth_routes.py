@@ -706,7 +706,9 @@ async def login(
 
     # Bootstrap seed: an ADMIN_EMAILS account still at the default 'free',
     # whose address is verified, is made an administrator, once it has an
-    # authenticator where they need one.
+    # authenticator where they need one. Only while the account still has the
+    # password checked above, as for the session below: a sign-in refused
+    # because the password was reset or changed since then raises nothing.
     user_role = await seed_admin_role(
         op_store,
         user_id=user_row["id"],
@@ -714,6 +716,7 @@ async def login(
         role=user_row["role"],
         email_verified=user_row["email_verified"],
         trigger="sign_in",
+        password_hash=user_row["password_hash"],
     )
 
     # Stored only while the account still has the password checked above. A

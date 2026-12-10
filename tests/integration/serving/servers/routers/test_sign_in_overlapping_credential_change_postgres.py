@@ -4,7 +4,8 @@ A reset link, a password change and the operator's reset command each end
 every session the account holds and leave the new password in force. A
 password sign-in checks the password against the user row it read when it
 began: one whose check passed before such a change committed, and whose
-session would be stored after it, is refused as a wrong password. A password
+session would be stored after it, is refused as a wrong password, and does
+not make an account in ``ADMIN_EMAILS`` an administrator either. A password
 change that checked the old password before a reset must not undo the reset.
 
 Each case holds one request right after its password work returns (the only
@@ -14,6 +15,7 @@ patch), runs the credential change to completion, then lets the request go on.
 from __future__ import annotations
 
 import asyncio
+import json
 import secrets
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -23,6 +25,9 @@ from httpx import ASGITransport, AsyncClient
 
 from serving.auth import reset_password as reset_command
 from serving.auth.mail_links import hash_link_token
+from serving.config import settings as settings_module
+from serving.config.settings import get_settings
+from serving.storage.base import ADMIN_EMAILS_PROMOTION
 from serving.utils import password as password_utils
 
 pytest_plugins = ["tests.fixtures.auth_backend"]
@@ -134,6 +139,59 @@ async def test_a_sign_in_overlapping_a_reset_link_is_refused(
     assert refreshed.status_code == 401
     assert await _live_sessions(db_logger.pool, test_user["id"]) == 0
     assert await _successes(db_logger.pool, test_user["id"]) == 0
+
+
+async def _role(pool: Any, user_id: str) -> str:
+    async with pool.acquire() as conn:
+        return await conn.fetchval("SELECT role FROM users WHERE id = $1", user_id)
+
+
+async def _promotions(pool: Any, user_id: str) -> list[str]:
+    """What made *user_id* an administrator for ADMIN_EMAILS, oldest first."""
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT details FROM admin_audit_log WHERE action = $1 AND target_user_id = $2 "
+            "ORDER BY id",
+            ADMIN_EMAILS_PROMOTION,
+            user_id,
+        )
+    return [json.loads(row["details"])["trigger"] for row in rows]
+
+
+async def test_a_sign_in_overlapping_a_reset_link_raises_no_account_in_admin_emails(
+    monkeypatch, auth_backend, auth_test_app, auth_app_client, test_user
+):
+    """ADMIN_EMAILS raises an account at sign-in only while it has the password checked.
+
+    The refused sign-in leaves the account at free, with no promotion
+    recorded; the owner's own sign-in, with the new password, raises it.
+    """
+    op_store, _, db_logger, _ = auth_backend
+    for settings in {id(s): s for s in (get_settings(), settings_module.settings)}.values():
+        monkeypatch.setattr(settings, "admin_emails", test_user["email"].upper())
+        monkeypatch.setattr(settings, "admin_two_factor_required", False)
+    link = await _link(op_store, test_user["id"])
+
+    async def reset() -> None:
+        response = await auth_app_client.post(
+            "/auth/reset-password", json={"token": link, "new_password": NEW_PASSWORD}
+        )
+        assert response.status_code == 200, response.text
+
+    signed_in, refreshed = await _sign_in_held_across(monkeypatch, auth_test_app, test_user, reset)
+
+    assert signed_in.status_code == 401, signed_in.text
+    assert signed_in.json()["detail"] == "Invalid email or password"
+    assert refreshed.status_code == 401
+    assert await _role(db_logger.pool, test_user["id"]) == "free"
+    assert await _promotions(db_logger.pool, test_user["id"]) == []
+
+    owner = await auth_app_client.post(
+        "/auth/login", json={"email": test_user["email"], "password": NEW_PASSWORD}
+    )
+    assert owner.status_code == 200, owner.text
+    assert owner.json()["user"]["role"] == "admin"
+    assert await _promotions(db_logger.pool, test_user["id"]) == ["sign_in"]
 
 
 async def test_a_sign_in_overlapping_a_password_change_is_refused(

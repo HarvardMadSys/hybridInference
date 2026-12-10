@@ -4,9 +4,9 @@ It is a seed: only a listed account still at ``free``, whose address is
 verified, is raised. For such an account, as it was read, ``seed_admin_role``
 asks the store for one conditional write
 (``OperationalStore.promote_listed_account``), saying whether an
-authenticator is required (``ADMIN_TWO_FACTOR_REQUIRED``) and what the token
-is for; it signs the account in as an administrator when that write raised
-it. When it did not, the account is read again and signs in at the role it
+authenticator is required (``ADMIN_TWO_FACTOR_REQUIRED``), what the token
+is for and, for a password sign-in, the password hash it checked; it signs
+the account in as an administrator when that write raised it. When it did not, the account is read again and signs in at the role it
 holds then. Any other account is answered without the store. What the write
 decides, the audit row it leaves and a role changed in between are covered
 against PostgreSQL (``tests/integration/serving/storage/test_admin_emails_seed_postgres.py``).
@@ -52,7 +52,9 @@ def _store(*, raised: bool = True, row: dict | None = None):
     return store
 
 
-async def _seed(store, *, email=LISTED, role="free", email_verified=True, trigger="sign_in"):
+async def _seed(
+    store, *, email=LISTED, role="free", email_verified=True, trigger="sign_in", **checked
+):
     return await admin_emails.seed_admin_role(
         store,
         user_id="u-1",
@@ -60,22 +62,30 @@ async def _seed(store, *, email=LISTED, role="free", email_verified=True, trigge
         role=role,
         email_verified=email_verified,
         trigger=trigger,
+        **checked,
     )
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("trigger", ["sign_in", "token"])
+@pytest.mark.parametrize(
+    ("trigger", "checked"),
+    [("sign_in", {"password_hash": "$argon2id$checked"}), ("token", {})],
+    ids=["sign_in", "token"],
+)
 @pytest.mark.parametrize("two_factor_required", [False, True], ids=["optional", "required"])
 async def test_a_listed_free_account_is_raised_by_one_conditional_write(
-    deployment, two_factor_required, trigger
+    deployment, two_factor_required, trigger, checked
 ):
     deployment(two_factor_required=two_factor_required)
     store = _store()
 
-    assert await _seed(store, email=" Ops-Lead@Example.EDU ", trigger=trigger) == "admin"
+    assert await _seed(store, email=" Ops-Lead@Example.EDU ", trigger=trigger, **checked) == "admin"
 
     # The address as read, for the write to require it again; the write, not
-    # this read, decides about the authenticator.
+    # this read, decides about the authenticator. A password sign-in's write
+    # requires the hash it checked the password against: a sign-in refused
+    # because the password changed meanwhile must raise nothing. A token has
+    # no password to check.
     assert store.mock_calls == [
         (
             "promote_listed_account",
@@ -84,6 +94,7 @@ async def test_a_listed_free_account_is_raised_by_one_conditional_write(
                 "email": " Ops-Lead@Example.EDU ",
                 "require_authenticator": two_factor_required,
                 "trigger": trigger,
+                "password_hash": checked.get("password_hash"),
             },
         )
     ]

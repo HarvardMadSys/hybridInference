@@ -27,6 +27,7 @@ from serving.auth import two_factor as tf
 from serving.config.settings import get_settings
 from serving.storage.base import ADMIN_EMAILS_PROMOTION
 from serving.storage.postgres_operational import PostgresOperationalStore
+from serving.utils.password import hash_password
 from tests.fixtures.auth_helpers import seed_test_user
 
 pytest_plugins = ["tests.fixtures.auth_backend"]
@@ -253,6 +254,47 @@ async def test_an_account_changed_after_it_was_read_is_left_as_it_is(pool, liste
     roles = await _roles(pool)
     assert (roles[WITHOUT], roles["moved@example.edu"], roles[ENROLLED]) == ("pro", "free", "free")
     assert await _promotions(pool) == {}
+
+
+async def test_a_sign_ins_write_requires_the_password_hash_it_checked(pool, listed):
+    """A password reset or changed after the sign-in's check leaves the account as it is.
+
+    That sign-in is refused (``create_session`` requires the same hash), so
+    its write must raise nothing; one with the password the account has now
+    raises it, as a token's, which checks no password, does.
+    """
+    store = PostgresOperationalStore(pool)
+    ids = await _accounts(store)
+    checked = (await store.get_user_by_id(ids[WITHOUT]))["password_hash"]
+    await store.set_user_password(ids[WITHOUT], hash_password("Brand-New-Pass-123!"))
+
+    assert not await store.promote_listed_account(
+        ids[WITHOUT],
+        email=WITHOUT,
+        require_authenticator=False,
+        trigger="sign_in",
+        password_hash=checked,
+    )
+    assert (await _roles(pool))[WITHOUT] == "free"
+    assert await _promotions(pool) == {}
+
+    current = (await store.get_user_by_id(ids[WITHOUT]))["password_hash"]
+    assert await store.promote_listed_account(
+        ids[WITHOUT],
+        email=WITHOUT,
+        require_authenticator=False,
+        trigger="sign_in",
+        password_hash=current,
+    )
+    assert await store.promote_listed_account(
+        ids[PENDING], email=PENDING, require_authenticator=False, trigger="token"
+    )
+    roles = await _roles(pool)
+    assert (roles[WITHOUT], roles[PENDING]) == ("admin", "admin")
+    assert await _promotions(pool) == {
+        WITHOUT: [_promoted(ids[WITHOUT], WITHOUT, "sign_in")],
+        PENDING: [_promoted(ids[PENDING], PENDING, "token")],
+    }
 
 
 async def test_an_account_is_raised_and_recorded_once(pool, listed, monkeypatch):

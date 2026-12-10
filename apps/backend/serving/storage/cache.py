@@ -368,10 +368,15 @@ class CachedOperationalStore(OperationalStore):
         email: str,
         require_authenticator: bool,
         trigger: PromotionTrigger,
+        password_hash: str | None = None,
     ) -> bool:
         """Delegate, then invalidate the user and its auth entries if its role changed."""
         promoted = await self._store.promote_listed_account(
-            user_id, email=email, require_authenticator=require_authenticator, trigger=trigger
+            user_id,
+            email=email,
+            require_authenticator=require_authenticator,
+            trigger=trigger,
+            password_hash=password_hash,
         )
         if promoted:
             await self._cache.delete(self._user_key(user_id))

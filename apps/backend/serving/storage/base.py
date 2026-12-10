@@ -687,6 +687,7 @@ class OperationalStore(ABC):
         email: str,
         require_authenticator: bool,
         trigger: PromotionTrigger,
+        password_hash: str | None = None,
     ) -> bool:
         """Give *user_id* the ``admin`` role for ``ADMIN_EMAILS``, if that still applies.
 
@@ -696,7 +697,11 @@ class OperationalStore(ABC):
         lowercase), verified, at the default role ``free``, and, with
         *require_authenticator*, have a confirmed authenticator. A role an
         administrator set meanwhile, a new or unverified address or a removed
-        authenticator leaves it as it is. When it is raised, an
+        authenticator leaves it as it is. A password sign-in passes the
+        *password_hash* it checked the password against: the account must
+        still have it, as for the session it stores (:meth:`create_session`),
+        so a sign-in refused because the password was reset or changed
+        meanwhile raises nothing. When it is raised, an
         :data:`ADMIN_EMAILS_PROMOTION` audit row is written in the same
         transaction. Returns whether it was.
         """
