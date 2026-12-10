@@ -7033,13 +7033,25 @@
     "source": "Any traffic",
     "text": "有请求"
   },
+  "stats.countries.fewer": {
+    "source": "Fewer requests",
+    "text": "请求较少"
+  },
   "stats.countries.intro": {
     "source": "Requests came from {count} countries and territories on {continents} continents.",
     "text": "请求来自 {continents} 个大洲的 {count} 个国家和地区。"
   },
   "stats.countries.legend": {
-    "source": "Darker means more requests. Hover a code for its name.",
-    "text": "颜色越深，请求越多。把鼠标移到代码上可以看到名称。"
+    "source": "Hover or tap a country on the map, or hover a code, for its name.",
+    "text": "把鼠标移到或点按地图上的国家，或把鼠标移到代码上，可以看到名称。"
+  },
+  "stats.countries.map": {
+    "source": "World map of the {count} countries and territories requests came from, shaded by how many requests each sent. The list below names them all.",
+    "text": "世界地图，标出了发出请求的 {count} 个国家和地区，并按各自的请求数着色。下面的列表列出了全部名称。"
+  },
+  "stats.countries.map_share": {
+    "source": "{share} of requests",
+    "text": "占请求的 {share}"
   },
   "stats.countries.min": {
     "source": "{min}+ requests",
@@ -7048,6 +7060,18 @@
   "stats.countries.min_week": {
     "source": "{min}+ requests that week",
     "text": "当周请求 {min} 次以上"
+  },
+  "stats.countries.more": {
+    "source": "More requests",
+    "text": "请求较多"
+  },
+  "stats.countries.none": {
+    "source": "No requests",
+    "text": "没有请求"
+  },
+  "stats.countries.since": {
+    "source": "Country counts start on {date}.",
+    "text": "国家和地区的统计从 {date} 开始。"
   },
   "stats.countries.title": {
     "source": "Countries and territories",
@@ -7088,6 +7112,14 @@
   "stats.languages.intro": {
     "source": "We detected {count} languages in the messages people send. English comes first, but {non_english} of the {classified} accounts we could classify also wrote in another language. The count comes from a sample of {sampled} messages, so it is a lower bound.",
     "text": "我们在用户发送的消息里识别出 {count} 种语言。英语排第一，但在 {classified} 个能识别语言的账户中，有 {non_english} 个也用过其他语言。这个数字来自 {sampled} 条消息的抽样，所以只是下限。"
+  },
+  "stats.languages.show_all": {
+    "source": "Show all {count} languages",
+    "text": "显示全部 {count} 种语言"
+  },
+  "stats.languages.show_top": {
+    "source": "Show the top {count}",
+    "text": "只显示前 {count} 种"
   },
   "stats.languages.title": {
     "source": "Languages people write in",
@@ -7178,8 +7210,8 @@
     "text": "{model}，每日 token 数。最忙的一天是 {date}：{value} 个 token。"
   },
   "stats.models.footnote": {
-    "source": "Each row is scaled to that model's busiest day. The first and last days are partial and drawn lighter. Hover or focus a row's bars for a day's value.",
-    "text": "每一行都按该模型最忙的那天缩放。第一天和最后一天的数据不完整，颜色画得浅一些。把鼠标移到或聚焦到某一行的柱子上，可以看到当天的数值。"
+    "source": "Each row is scaled to that model's busiest day. The first and last days are partial and drawn fainter. Hover or focus a row's bars for a day's value.",
+    "text": "每一行都按该模型最忙的那天缩放。第一天和最后一天的数据不完整，画得淡一些。把鼠标移到或聚焦到某一行的柱子上，可以看到当天的数值。"
   },
   "stats.models.intro": {
     "source": "Requests and tokens per day for each of the {count} models we offer.",
@@ -7242,8 +7274,12 @@
     "text": "{date} · 不完整的一天"
   },
   "stats.partial_note": {
-    "source": "The first and last days are partial and drawn lighter.",
-    "text": "第一天和最后一天的数据不完整，颜色画得浅一些。"
+    "source": "The first and last days are partial and drawn fainter.",
+    "text": "第一天和最后一天的数据不完整，画得淡一些。"
+  },
+  "stats.partial_week": {
+    "source": "Partial week",
+    "text": "不完整的一周"
   },
   "stats.requests": {
     "source": "Requests",

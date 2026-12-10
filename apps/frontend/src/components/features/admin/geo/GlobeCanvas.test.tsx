@@ -9,7 +9,8 @@ import {
   hourOriginSummary,
   windowOriginSummary,
 } from './geoMath';
-import { GlobeCanvas, type GlobeViewRequest, type PreparedAtlas } from './GlobeCanvas';
+import type { PreparedAtlas } from '@/lib/geo/atlas';
+import { GlobeCanvas, type GlobeViewRequest } from './GlobeCanvas';
 
 const china = {
   type: 'Feature',
