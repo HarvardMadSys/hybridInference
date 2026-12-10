@@ -505,12 +505,7 @@ async def _audit_promotion(
     """Record, on *conn*, that ``ADMIN_EMAILS`` raised *user_id*: the system acted."""
     await insert_audit_row(
         conn,
-        columns=audit_columns(
-            admin_ip=None,
-            target_user_id=None,
-            actor=AuditActor.system(),
-            target=AuditTarget.user(user_id),
-        ),
+        columns=audit_columns(actor=AuditActor.system(), target=AuditTarget.user(user_id)),
         action=ADMIN_EMAILS_PROMOTION,
         details={"email": email, "trigger": trigger},
         success=True,
