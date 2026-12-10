@@ -8,7 +8,12 @@
 import { NextRequest } from 'next/server';
 import { describe, expect, it, vi } from 'vitest';
 
-import { ORIGIN_WIDE_HEADERS, WORKER_SCRIPT, widestWorkerScope } from '@/test-utils/proxiedApps';
+import {
+  FRAMING,
+  ORIGIN_WIDE_HEADERS,
+  WORKER_SCRIPT,
+  widestWorkerScope,
+} from '@/test-utils/proxiedApps';
 
 import { GET, POST } from './route';
 
@@ -254,6 +259,24 @@ describe('pgAdmin proxy — forwarding', () => {
 
     expect(response.headers.get('x-content-type-options')).toBe('nosniff');
     expect(response.headers.get('x-frame-options')).toBe('DENY');
+  });
+
+  // A browser lets any site frame a response whose X-Frame-Options is neither
+  // DENY nor SAMEORIGIN, so pgAdmin's own is relayed only when it is one of
+  // those two -- its default SAMEORIGIN, which frames its own panels, among
+  // them -- and SAMEORIGIN is sent otherwise.
+  it.each(FRAMING)('relays pgAdmin’s X-Frame-Options "%s" as "%s"', async (sent, relayed) => {
+    stubFetch({
+      verify: () => new Response(null, { status: 200 }),
+      upstream: () =>
+        new Response('<html>pgadmin</html>', {
+          headers: { 'content-type': 'text/html; charset=utf-8', 'x-frame-options': sent },
+        }),
+    });
+
+    const response = await GET(request('/pgadmin/browser/', admin));
+
+    expect(response.headers.get('x-frame-options')).toBe(relayed);
   });
 
   // `nosniff` is the header's only meaningful value. Any other pgAdmin sends

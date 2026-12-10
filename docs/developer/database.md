@@ -327,8 +327,9 @@ in that browser. The proxies keep each app's cookies under its own path and
 refuse cookies named like the console's, which stops an app from replacing the
 console's session. On every response they relay from an app they send
 `X-Content-Type-Options: nosniff`, in place of any value the app sent, so a
-file served without a type is not run as a page, and add
-`X-Frame-Options: SAMEORIGIN` wherever the app's response sets none. They set
+file served without a type is not run as a page, and
+`X-Frame-Options: SAMEORIGIN` unless the app sent `DENY`, since a browser
+ignores any value but those two. They set
 `Service-Worker-Allowed` themselves, which keeps a service worker an app serves
 under that app's prefix, away from the console's pages, and relay no header
 that acts on the whole origin, such as `Clear-Site-Data` or `NEL`. Only a

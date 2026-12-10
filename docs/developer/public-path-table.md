@@ -145,8 +145,10 @@ authority.
   `/agents` (a `__Host-` cookie keeps the `Path=/` that browsers require of it).
 - Every response relayed from the agent gets
   `X-Content-Type-Options: nosniff`, in place of any value the agent sent,
-  since any other leaves MIME sniffing on. One that sets no `X-Frame-Options`
-  gets `SAMEORIGIN`; the agent's own framing is kept.
+  since any other leaves MIME sniffing on. The agent's `X-Frame-Options` is
+  kept only when it is `DENY` or `SAMEORIGIN`, the two values a browser
+  enforces; any other value, which would let any site frame the response, or
+  none, becomes `SAMEORIGIN`.
 - `Service-Worker-Allowed` is the proxy's own, never the agent's: the directory
   of the requested path, but never above `/agents/` (`/agents/api/` for the
   control plane). A browser lets a service worker claim no wider a scope, so one
@@ -254,8 +256,10 @@ choices apply to any authenticated proxy written as a route handler:
 - **Guard the app's headers, and keep them to its paths.** What pgAdmin serves
   runs with the console session's authority. `guardProxiedAppHeaders()` always
   sets `X-Content-Type-Options: nosniff`, in place of any value the app sent,
-  since any other leaves MIME sniffing on, and adds
-  `X-Frame-Options: SAMEORIGIN` wherever the app's response sets none. It sets
+  since any other leaves MIME sniffing on. It keeps the app's
+  `X-Frame-Options` only when it is one of the two values a browser enforces,
+  `DENY` or `SAMEORIGIN` (pgAdmin's default); any other value, which would let
+  any site frame the response, or none, becomes `SAMEORIGIN`. It sets
   `Service-Worker-Allowed` itself, to the directory of the requested path but
   never above `/pgadmin/`: without it, a service worker served at the bare
   `/pgadmin` could claim `/` and answer for every console page. It relays no

@@ -33,3 +33,22 @@ export const ORIGIN_WIDE_HEADERS: Readonly<Record<string, string>> = {
     '{"group":"default","max_age":31536000,"endpoints":[{"url":"https://collector.example/r"}]}',
   'strict-transport-security': 'max-age=0',
 };
+
+/**
+ * An app's own `X-Frame-Options`, and the one the console relays in its place.
+ * A browser enforces only `DENY` and `SAMEORIGIN`, in any case. It ignores any
+ * other value, and some lists of several values, and lets any site frame a
+ * response that sends one, so the console sends `SAMEORIGIN` instead.
+ */
+export const FRAMING: ReadonlyArray<readonly [sent: string, relayed: string]> = [
+  ['DENY', 'DENY'],
+  ['Deny', 'DENY'],
+  ['SAMEORIGIN', 'SAMEORIGIN'],
+  ['sameorigin', 'SAMEORIGIN'],
+  ['ALLOWALL', 'SAMEORIGIN'],
+  ['ALLOW-FROM https://partner.example', 'SAMEORIGIN'],
+  ['', 'SAMEORIGIN'],
+  ['ALLOW-FROM https://a.example, ALLOW-FROM https://b.example', 'SAMEORIGIN'],
+  // A browser keeps the no-break space, and so ignores the value as sent.
+  ['DENY\u00a0', 'DENY'],
+];

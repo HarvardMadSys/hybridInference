@@ -123,9 +123,10 @@ const nextConfig = {
   //
   // Not under /pgadmin or /agents: those are other applications' pages, which
   // set their own. pgAdmin, for one, frames its own panels. Their route
-  // handlers always send `nosniff`, fill in same-origin framing where an app
-  // sets none, keep the app's service workers under its prefix, and relay no
-  // header that acts on the whole origin: see src/lib/utils/proxiedAppResponse.ts.
+  // handlers always send `nosniff`, send same-origin framing unless an app
+  // sends `DENY`, keep the app's service workers under its prefix, and relay
+  // no header that acts on the whole origin: see
+  // src/lib/utils/proxiedAppResponse.ts.
   async headers() {
     return [
       {

@@ -59,14 +59,23 @@ export function serviceWorkerScopeLimit(pathname: string, prefix: string): strin
  *   a page. `nosniff` is the header's only meaningful value: any other the app
  *   sends -- `none`, say, or `none, nosniff`, of which a browser reads the
  *   first -- leaves sniffing on.
- * - A response that sets no `X-Frame-Options` gets `SAMEORIGIN`, so only this
- *   origin may frame it. An app that sets its own keeps it.
+ * - `X-Frame-Options` is `DENY` where the app sent `DENY`, in any case, and
+ *   `SAMEORIGIN` otherwise: where the app sent `SAMEORIGIN`, as pgAdmin does to
+ *   frame its own panels, sent none, or sent a value a browser does not
+ *   enforce. A browser ignores `ALLOWALL`, `ALLOW-FROM`, an empty value and
+ *   some lists of several values, and lets any site frame a response that
+ *   sends one. A `frame-ancestors` directive in the app's own
+ *   Content-Security-Policy, which a browser follows in place of this header,
+ *   is relayed as the app sent it.
  */
 export function guardProxiedAppHeaders(headers: Headers, pathname: string, prefix: string): void {
   for (const name of ORIGIN_WIDE_HEADERS) headers.delete(name);
   headers.set('service-worker-allowed', serviceWorkerScopeLimit(pathname, prefix));
   headers.set('x-content-type-options', 'nosniff');
-  if (!headers.has('x-frame-options')) headers.set('x-frame-options', 'SAMEORIGIN');
+  // Written out rather than relayed: trim() also strips characters a browser
+  // keeps, such as U+00A0, and a browser ignores a value they surround.
+  const framing = headers.get('x-frame-options')?.trim().toLowerCase();
+  headers.set('x-frame-options', framing === 'deny' ? 'DENY' : 'SAMEORIGIN');
 }
 
 /**

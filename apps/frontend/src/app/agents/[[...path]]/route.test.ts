@@ -1,7 +1,12 @@
 import { NextRequest } from 'next/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { ORIGIN_WIDE_HEADERS, WORKER_SCRIPT, widestWorkerScope } from '@/test-utils/proxiedApps';
+import {
+  FRAMING,
+  ORIGIN_WIDE_HEADERS,
+  WORKER_SCRIPT,
+  widestWorkerScope,
+} from '@/test-utils/proxiedApps';
 
 import { GET, HEAD, PATCH, POST } from './route';
 
@@ -271,6 +276,22 @@ describe('/agents runtime proxy', () => {
 
     expect(response.headers.get('x-content-type-options')).toBe('nosniff');
     expect(response.headers.get('x-frame-options')).toBe('DENY');
+  });
+
+  // A browser lets any site frame a response whose X-Frame-Options is neither
+  // DENY nor SAMEORIGIN, so the agent's own is relayed only when it is one of
+  // those two, and SAMEORIGIN is sent otherwise.
+  it.each(FRAMING)('relays the agent’s X-Frame-Options "%s" as "%s"', async (sent, relayed) => {
+    stubFetch(
+      () =>
+        new Response('<html></html>', {
+          headers: { 'content-type': 'text/html; charset=utf-8', 'x-frame-options': sent },
+        }),
+    );
+
+    const response = await GET(request('/agents'));
+
+    expect(response.headers.get('x-frame-options')).toBe(relayed);
   });
 
   // `nosniff` is the header's only meaningful value. Any other the agent sends
