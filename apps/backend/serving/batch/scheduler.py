@@ -1468,6 +1468,13 @@ class BatchScheduler:
         target's name). The flat minimum for a body that cannot be encoded.
         Reserved at the flat minimum alone, an owner's items that may each
         cost dollars would all run together on the cents a limit has left.
+
+        The encoding escapes characters beyond ASCII (six bytes each, twelve
+        for an emoji) on purpose: CJK text and emoji can make a token or more
+        a character, which a token for every four of their UTF-8 bytes (three
+        or four) would fall short of. An estimate that falls short lets
+        concurrent items spend past a limit; one that runs over only makes
+        them take turns near it.
         """
         try:
             raw = json.dumps(body).encode()

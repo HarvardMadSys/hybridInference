@@ -2191,6 +2191,42 @@ async def test_an_item_reserves_what_it_may_cost_not_the_minimum(worker, dispatc
     assert ledger._reserved_users == {}
 
 
+async def test_an_items_text_beyond_ascii_counts_as_its_escaped_bytes(worker, dispatch, auth):
+    """CJK text and emoji are estimated from their escaped encoding, not their UTF-8 bytes.
+
+    They can make a token or more a character. Escaped, a character is six
+    bytes (an emoji twelve), and a token for every four of them does not
+    fall short of that; as UTF-8, three or four bytes, it would, and items
+    estimated short run together past a limit. Here the UTF-8 estimate is
+    less than half the escaped one.
+    """
+    ledger = SpendLedger(object())
+    auth.outcome = _owner_ctx(**{SPEND_CHECK_KEY: _spend_check(ledger, quota_usd=100.0)})
+    item = {
+        "model": "m1",
+        "max_tokens": 1_000,
+        "messages": [{"role": "user", "content": "量子计算😀" * 20_000}],
+    }
+    store = FakeStore()
+    store.add(1, request=item)
+    gate = dispatch.hold("m1")
+    scheduler = worker(store, router=_priced_route_table("15", "75"))
+
+    scheduler.start()
+    await until(lambda: dispatch.running["m1"] == 1)
+    body = dispatch.calls[0]["body"]
+    escaped_tokens = len(json.dumps(body).encode()) // 4
+    utf8_tokens = len(json.dumps(body, ensure_ascii=False).encode()) // 4
+    assert escaped_tokens > 2 * utf8_tokens
+    assert float(ledger._reserved_users[OWNER][0]) == pytest.approx(
+        (escaped_tokens * 15 + 1_000 * 75) / 1_000_000
+    )
+
+    gate.set()
+    await until(lambda: store.count("completed") == 1)
+    assert ledger._reserved_users == {}
+
+
 #: A short prompt and 20k of output: $1.50 at $75 per million output tokens.
 _ESSAY = [{"role": "user", "content": "write a very long essay"}]
 
