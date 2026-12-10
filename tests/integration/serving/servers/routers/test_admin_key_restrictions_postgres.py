@@ -54,6 +54,14 @@ def _challenge(verifier: str) -> str:
     return base64.urlsafe_b64encode(digest).decode().rstrip("=")
 
 
+#: What the consent page sends for a code when its user presses Allow.
+CODE_REQUEST = {
+    "callback_url": CALLBACK,
+    "code_challenge": _challenge(VERIFIER),
+    "code_challenge_method": "S256",
+}
+
+
 @dataclass
 class Gateway:
     client: AsyncClient
@@ -143,14 +151,9 @@ async def _console_account(gw: Gateway) -> Account:
 
 async def _authorized_account(gw: Gateway) -> Account:
     user, headers = await _signed_in(gw, "restrict-authorized@signuptest.dev")
-    request = {
-        "callback_url": CALLBACK,
-        "code_challenge": _challenge(VERIFIER),
-        "code_challenge_method": "S256",
-    }
 
     async def issue() -> tuple[int, str | None]:
-        approved = await gw.client.post("/v1/auth/keys/code", headers=headers, json=request)
+        approved = await gw.client.post("/v1/auth/keys/code", headers=headers, json=CODE_REQUEST)
         if approved.status_code != 200:
             return approved.status_code, None
         code = parse_qs(urlsplit(approved.json()["redirect_url"]).query)["code"][0]
@@ -282,6 +285,23 @@ async def test_every_key_an_account_gets_takes_its_key_expiry(
     assert status in (200, 201) and key is not None
     assert await _expiry(gateway, key) == deadline
     assert await _serves(gateway, key) is ahead
+
+
+async def test_the_console_and_the_consent_page_are_told_what_holds_the_keys(gateway: Gateway):
+    """The refusal comes under a type of its own: the account itself is active."""
+    account = await _console_account(gateway)
+    await _restrict(gateway, account.user_id, status="suspended")
+
+    created = await gateway.client.post("/user/api-keys", headers=account.headers)
+    approved = await gateway.client.post(
+        "/v1/auth/keys/code", headers=account.headers, json=CODE_REQUEST
+    )
+
+    assert (created.status_code, _message(created)) == (409, AccountKeysSuspendedError.MESSAGE)
+    assert approved.status_code == 403
+    assert approved.json() == {
+        "error": {"type": "keys_suspended", "message": AccountKeysSuspendedError.MESSAGE}
+    }
 
 
 async def test_the_owner_cannot_lift_a_key_suspension_and_resuming_does(gateway: Gateway):

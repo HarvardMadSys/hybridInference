@@ -212,11 +212,11 @@ async def create_key_authorization_code(
 
     Raises:
         HTTPException: 400 for an unacceptable request; 403 for an account that
-            must verify its email first (``email_not_verified``) or may not
-            create keys (``account_unavailable``), which includes one whose keys
-            an administrator suspended; 404 when this deployment offers no API
-            key authorization; 409 when the account already holds the most
-            active keys it may.
+            must verify its email first (``email_not_verified``), may not
+            create keys (``account_unavailable``), or holds API keys an
+            administrator suspended (``keys_suspended``); 404 when this
+            deployment offers no API key authorization; 409 when the account
+            already holds the most active keys it may.
     """
     if store is None:
         raise _error(status.HTTP_404_NOT_FOUND, "not_configured", _NOT_CONFIGURED)
@@ -228,11 +228,11 @@ async def create_key_authorization_code(
     if refusal is not None:
         raise _error(status.HTTP_403_FORBIDDEN, "account_unavailable", _UNAVAILABLE)
     # Refused now, not at the exchange: a code the exchange must refuse would
-    # send the user to the application with nothing it can use.
+    # send the user to the application with nothing it can use. Under a type
+    # of its own: the account itself is active, and the consent page says what
+    # holds its keys instead of calling it suspended.
     if await store.has_suspended_key(current_user["user_id"]):
-        raise _error(
-            status.HTTP_403_FORBIDDEN, "account_unavailable", AccountKeysSuspendedError.MESSAGE
-        )
+        raise _error(status.HTTP_403_FORBIDDEN, "keys_suspended", AccountKeysSuspendedError.MESSAGE)
     active = await store.count_active_keys(current_user["user_id"])
     if active >= user_routes.MAX_ACTIVE_API_KEYS_PER_ACCOUNT:
         raise _error(status.HTTP_409_CONFLICT, "key_limit_reached", _key_limit_message())

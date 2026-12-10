@@ -519,6 +519,10 @@
     "source": "The account is not active, so no application can get an API key for it.",
     "text": "这个账户当前不可用，任何应用都不能为它获取 API key。"
   },
+  "auth.key_authorize.refused_keys_suspended": {
+    "source": "This account’s API keys are suspended, so no application can get a new one until an administrator resumes or revokes them.",
+    "text": "这个账户的 API key 已被停用，在管理员恢复或吊销它们之前，任何应用都不能为它获取新的 API key。"
+  },
   "auth.key_authorize.refused_pending": {
     "source": "The account is waiting for an administrator to approve it. Once it is approved, start again from the application.",
     "text": "这个账户还在等待管理员审核。审核通过后，请回到应用里重新发起。"

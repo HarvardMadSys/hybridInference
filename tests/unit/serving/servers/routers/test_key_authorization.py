@@ -576,12 +576,12 @@ def test_an_account_at_the_key_ceiling_is_refused_before_a_code_exists(
 
 
 def test_an_account_whose_keys_are_suspended_is_refused_before_a_code_exists(client, store) -> None:
-    """The exchange would refuse the key; the console says the account is suspended."""
+    """The exchange would refuse the key. Under a type of its own: the account is active."""
     store.suspended_keys.add("user_1")
     response = _code(client)
     assert response.status_code == 403
     assert response.json()["error"] == {
-        "type": "account_unavailable",
+        "type": "keys_suspended",
         "message": AccountKeysSuspendedError.MESSAGE,
     }
     assert store.codes == {}
