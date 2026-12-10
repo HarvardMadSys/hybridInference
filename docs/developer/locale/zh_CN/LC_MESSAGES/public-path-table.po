@@ -447,13 +447,14 @@ msgstr ""
 
 #: ../developer/public-path-table.md:146
 msgid ""
-"Every response gets `X-Content-Type-Options: nosniff`, in place of any "
-"value the agent sent, since any other leaves MIME sniffing on. One that "
-"sets no `X-Frame-Options` gets `SAMEORIGIN`; the agent's own framing is "
-"kept."
+"Every response relayed from the agent gets `X-Content-Type-Options: "
+"nosniff`, in place of any value the agent sent, since any other leaves "
+"MIME sniffing on. One that sets no `X-Frame-Options` gets `SAMEORIGIN`; "
+"the agent's own framing is kept."
 msgstr ""
-"每个响应都会带上 `X-Content-Type-Options: nosniff`，取代 agent 发出的任何值，因为其他任何值都会让 "
-"MIME 嗅探保持开启。没有设置 `X-Frame-Options` 的响应会加上 `SAMEORIGIN`；agent 自己设置的该值保持不变。"
+"从 agent 转发的每个响应都会带上 `X-Content-Type-Options: nosniff`，取代 agent "
+"发出的任何值，因为其他任何值都会让 MIME 嗅探保持开启。没有设置 `X-Frame-Options` 的响应会加上 "
+"`SAMEORIGIN`；agent 自己设置的该值保持不变。"
 
 #: ../developer/public-path-table.md:149
 msgid ""

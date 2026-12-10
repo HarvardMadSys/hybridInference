@@ -143,9 +143,10 @@ authority.
   console's session cookie is never forwarded to it. A cookie the agent sets
   under one of the console's names is dropped, and the rest are confined to
   `/agents` (a `__Host-` cookie keeps the `Path=/` that browsers require of it).
-- Every response gets `X-Content-Type-Options: nosniff`, in place of any value
-  the agent sent, since any other leaves MIME sniffing on. One that sets no
-  `X-Frame-Options` gets `SAMEORIGIN`; the agent's own framing is kept.
+- Every response relayed from the agent gets
+  `X-Content-Type-Options: nosniff`, in place of any value the agent sent,
+  since any other leaves MIME sniffing on. One that sets no `X-Frame-Options`
+  gets `SAMEORIGIN`; the agent's own framing is kept.
 - `Service-Worker-Allowed` is the proxy's own, never the agent's: the directory
   of the requested path, but never above `/agents/` (`/agents/api/` for the
   control plane). A browser lets a service worker claim no wider a scope, so one
