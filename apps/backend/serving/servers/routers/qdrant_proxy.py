@@ -120,7 +120,9 @@ from fastapi.responses import Response
 
 from serving.config.settings import get_settings
 from serving.http import AsyncHTTPClient, UpstreamPayloadTooLarge
+from serving.protocols.request_limits import body_values_problem
 from serving.servers.auth import verify_api_key
+from serving.servers.middleware.body_limit import too_large_detail
 from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
 
@@ -517,6 +519,10 @@ class _Refused(Exception):
     """A request the proxy will not forward; the message tells the client why."""
 
 
+#: Why a body nested deeper than the JSON decoder goes is refused.
+_NESTED_TOO_DEEPLY = "The Qdrant request body is nested too deeply"
+
+
 def _sanitize_hnsw(config: Any) -> dict[str, Any]:
     """The HNSW options a tenant may set, from *config*, each size held to its limit.
 
@@ -763,6 +769,14 @@ def _scope_body(
 
     Raises :class:`_Refused` for a body that is not a JSON object, a reference
     that is not an object with a collection name, or a body past those bounds.
+
+    A body this parses is a collection's options, a recommendation's
+    examples, a payload update or an index, a few KiB, but it comes under the
+    body limit that point uploads need, 32 MiB, and decoding that much takes
+    seconds and hundreds of MiB: one of more JSON values than an inference
+    request may hold
+    (:func:`~serving.protocols.request_limits.body_values_problem`) is refused
+    with 413 before it is decoded.
     """
     fields = next((names for pattern, names in _BODY_COLLECTION_FIELDS if pattern.match(path)), ())
     configures = method in ("PUT", "PATCH") and _COLLECTION_PATH_RE.match(path) is not None
@@ -772,9 +786,19 @@ def _scope_body(
         return body
     if not body.strip() and not (updates_payload or indexes):
         return body
+    problem = body_values_problem(body)
+    if problem is not None:
+        logger.warning(
+            "qdrant_proxy body_too_many_values",
+            extra={"method": method, "path": path, "user_id": user_id, "body_bytes": len(body)},
+        )
+        raise HTTPException(413, too_large_detail(problem))
     try:
         data = json.loads(body)
-    except (json.JSONDecodeError, UnicodeDecodeError):
+    except RecursionError:
+        raise _Refused(_NESTED_TOO_DEEPLY) from None
+    except ValueError:
+        # Not JSON, not UTF-8, or a number of more digits than int converts.
         data = None
     if not isinstance(data, dict):
         raise _Refused("The Qdrant request body must be a JSON object")

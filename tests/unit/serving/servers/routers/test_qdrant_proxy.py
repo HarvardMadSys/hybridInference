@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 from types import SimpleNamespace
-from typing import NamedTuple
+from typing import Any, NamedTuple
 from unittest.mock import AsyncMock, patch
 from urllib.parse import quote, urlsplit
 
@@ -767,6 +767,91 @@ class TestBodyCollectionScoping:
         assert resp.status_code == status.HTTP_403_FORBIDDEN
         assert mock_upstream.last_request is None
         assert mock_logger.warning.call_args.args[0] == "qdrant_proxy body_blocked"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("method", "url"),
+        [
+            ("POST", "collections/mine/points/recommend"),
+            ("PUT", "collections/copy"),
+            ("PATCH", "collections/copy"),
+            ("POST", "collections/mine/points/payload"),
+            ("PUT", "collections/mine/points/payload"),
+            ("PUT", "collections/mine/index"),
+        ],
+    )
+    async def test_a_body_of_too_many_values_is_refused_before_it_is_parsed(
+        self, client: AsyncClient, mock_upstream, monkeypatch, method: str, url: str
+    ):
+        """These bodies come under the 32 MiB limit point uploads need.
+
+        One of empty objects up to that limit took 1.2 s and 860 MiB to parse.
+        """
+        from serving.servers.routers import qdrant_proxy
+
+        parsed: list[int] = []
+
+        class _CountingJson:
+            def __getattr__(self, name: str) -> Any:
+                return getattr(json, name)
+
+            def loads(self, value: Any, *args: Any, **kwargs: Any) -> Any:
+                parsed.append(len(value))
+                return json.loads(value, *args, **kwargs)
+
+        monkeypatch.setattr(qdrant_proxy, "json", _CountingJson())
+        raw = b'{"positive":[1],"pad":[' + b",".join([b"{}"] * 300_000) + b"]}"
+
+        with patch("serving.servers.routers.qdrant_proxy.logger") as mock_logger:
+            resp = await client.request(
+                method,
+                f"/v1/qdrant/{url}",
+                content=raw,
+                headers={"content-type": "application/json"},
+            )
+
+        assert resp.status_code == status.HTTP_413_REQUEST_ENTITY_TOO_LARGE
+        error = resp.json()["detail"]["error"]
+        assert (error["type"], error["code"]) == ("request_too_large", 413)
+        assert error["message"].startswith("Request body holds too many JSON values")
+        assert parsed == []
+        assert mock_upstream.last_request is None
+        assert mock_logger.warning.call_args.args[0] == "qdrant_proxy body_too_many_values"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("method", "url"),
+        [
+            ("POST", "collections/mine/points/recommend"),
+            ("PUT", "collections/copy"),
+            ("POST", "collections/mine/points/payload"),
+            ("PUT", "collections/mine/index"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        ("raw", "reason"),
+        [
+            # Few values, but deeper than the JSON decoder goes.
+            (b'{"positive":[1],"pad":' + b"[" * 20_000 + b"]" * 20_000 + b"}", "nested too deeply"),
+            # A number of more digits than int converts.
+            (b'{"positive":[1' + b"1" * 5_000 + b"]}", "must be a JSON object"),
+        ],
+        ids=["nested", "long-number"],
+    )
+    async def test_a_body_the_decoder_gives_up_on_is_refused(
+        self, client: AsyncClient, mock_upstream, method: str, url: str, raw: bytes, reason: str
+    ):
+        """Not a 500: the decoder raises RecursionError, or a ValueError of its own."""
+        resp = await client.request(
+            method,
+            f"/v1/qdrant/{url}",
+            content=raw,
+            headers={"content-type": "application/json"},
+        )
+
+        assert resp.status_code == status.HTTP_403_FORBIDDEN
+        assert reason in resp.json()["detail"]
+        assert mock_upstream.last_request is None
 
     @pytest.mark.asyncio
     async def test_a_body_that_names_no_collection_is_forwarded_untouched(
