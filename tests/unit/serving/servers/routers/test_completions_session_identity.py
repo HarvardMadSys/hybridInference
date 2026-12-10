@@ -96,72 +96,65 @@ async def _post(app: FastAPI, headers: dict[str, str], body: dict[str, Any] | No
 
 
 @pytest.mark.asyncio
-async def test_agent_session_header_labels_the_row_and_reaches_routing(session_app, mock_log_store):
-    """Codex CLI stamps ``session-id`` on its requests; both consumers see it."""
+@pytest.mark.parametrize(
+    ("headers", "body", "session_id", "source"),
+    [
+        # Codex CLI stamps session-id on its requests; both consumers see it.
+        pytest.param(
+            {"session-id": "codex-run-1"}, None, "codex-run-1", "session-id", id="agent-header"
+        ),
+        pytest.param(
+            {"X-Session-ID": "canonical", "session-id": "codex-run-1"},
+            {"metadata": {"session_id": "from-body"}},
+            "canonical",
+            "x-session-id",
+            id="canonical-header-still-wins",
+        ),
+        pytest.param(
+            {},
+            {"metadata": {"session_id": "body-run"}},
+            "body-run",
+            "metadata.session_id",
+            id="body-metadata",
+        ),
+    ],
+)
+async def test_a_declared_session_labels_the_row_and_reaches_routing(
+    session_app, mock_log_store, headers, body, session_id, source
+):
     app, adapter = session_app
-    resp = await _post(app, {"session-id": "codex-run-1"})
+    resp = await _post(app, headers, body)
 
     assert resp.status_code == status.HTTP_200_OK
     kwargs = await _wait_for_log_kwargs(mock_log_store)
     assert kwargs is not None, "log_request was never called"
-    assert kwargs["metadata"]["session_id"] == "codex-run-1"
-    assert kwargs["metadata"]["session_id_source"] == "session-id"
+    assert kwargs["metadata"]["session_id"] == session_id
+    assert kwargs["metadata"]["session_id_source"] == source
     # The router (and so RouteWise's session-scoped prefix-cache accounting)
     # sees the same value the log row carries.
-    assert adapter.seen_params["session_id"] == "codex-run-1"
+    assert adapter.seen_params["session_id"] == session_id
 
 
 @pytest.mark.asyncio
-async def test_canonical_header_still_wins(session_app, mock_log_store):
-    app, _adapter = session_app
-    resp = await _post(
-        app,
-        {"X-Session-ID": "canonical", "session-id": "codex-run-1"},
-        {"metadata": {"session_id": "from-body"}},
-    )
-
-    assert resp.status_code == status.HTTP_200_OK
-    kwargs = await _wait_for_log_kwargs(mock_log_store)
-    assert kwargs is not None
-    assert kwargs["metadata"]["session_id"] == "canonical"
-    assert kwargs["metadata"]["session_id_source"] == "x-session-id"
-
-
-@pytest.mark.asyncio
-async def test_body_metadata_session_id_recorded(session_app, mock_log_store):
+@pytest.mark.parametrize(
+    "headers",
+    [
+        # Nothing is invented without a declaration.
+        pytest.param({}, id="no-declaration"),
+        # An over-long declaration is rejected, not truncated into the column.
+        pytest.param({"session-id": "s" * 200}, id="unusable-declaration"),
+    ],
+)
+async def test_without_a_usable_declaration_the_row_is_unlabelled(
+    session_app, mock_log_store, headers
+):
+    """Nothing reaches the row or routing."""
     app, adapter = session_app
-    resp = await _post(app, {}, {"metadata": {"session_id": "body-run"}})
-
-    assert resp.status_code == status.HTTP_200_OK
-    kwargs = await _wait_for_log_kwargs(mock_log_store)
-    assert kwargs is not None
-    assert kwargs["metadata"]["session_id"] == "body-run"
-    assert kwargs["metadata"]["session_id_source"] == "metadata.session_id"
-    assert adapter.seen_params["session_id"] == "body-run"
-
-
-@pytest.mark.asyncio
-async def test_no_declaration_leaves_the_row_unlabelled(session_app, mock_log_store):
-    """Without a declaration nothing is invented — and nothing reaches routing."""
-    app, adapter = session_app
-    resp = await _post(app, {})
+    resp = await _post(app, headers)
 
     assert resp.status_code == status.HTTP_200_OK
     kwargs = await _wait_for_log_kwargs(mock_log_store)
     assert kwargs is not None
     assert "session_id" not in kwargs["metadata"]
     assert "session_id_source" not in kwargs["metadata"]
-    assert "session_id" not in adapter.seen_params
-
-
-@pytest.mark.asyncio
-async def test_unusable_declaration_is_dropped(session_app, mock_log_store):
-    """An over-long declaration is rejected, not truncated into the column."""
-    app, adapter = session_app
-    resp = await _post(app, {"session-id": "s" * 200})
-
-    assert resp.status_code == status.HTTP_200_OK
-    kwargs = await _wait_for_log_kwargs(mock_log_store)
-    assert kwargs is not None
-    assert "session_id" not in kwargs["metadata"]
     assert "session_id" not in adapter.seen_params
