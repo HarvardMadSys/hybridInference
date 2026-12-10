@@ -430,6 +430,9 @@ def dns(monkeypatch):
             raise OSError(errno.ENOENT, f"{host} does not resolve")
         return [{"hostname": host, "host": address, "port": port} for address in names[host]]
 
+    # Route hosts are judged on a resolver of their own; the fetches' is
+    # patched too, so no test here reaches a real DNS server.
+    monkeypatch.setattr(remote_media._ROUTE_HOST_RESOLVER, "resolve", resolve)
     monkeypatch.setattr(remote_media._RESOLVER, "resolve", resolve)
     monkeypatch.setattr(
         remote_media, "is_public_address", lambda a: a.startswith("203.0.113.") or real(a)
@@ -682,6 +685,26 @@ async def test_a_route_host_is_resolved_once(dns):
         )
 
     assert dns.lookups == ["api.provider.example"]
+
+
+@pytest.mark.asyncio
+async def test_a_route_host_that_failed_to_resolve_is_looked_up_again_soon(dns, monkeypatch):
+    """A failed lookup counts as internal only briefly; an answer is kept its full time.
+
+    A failure was kept for the full five minutes: one failed lookup -- from a
+    passing fault, or a caller's own stuck lookups -- turned a provider's host
+    internal, and the gateway fetched every caller's media for it.
+    """
+    monkeypatch.setattr(remote_media, "_ROUTE_HOST_FAILURE_TTL_S", 0.05, raising=False)
+    base_url = "https://api.provider.example/v1"
+
+    assert await remote_media.engine_reads_our_network(base_url, provider="deepseek")
+    dns["api.provider.example"] = ["203.0.113.7"]
+    await asyncio.sleep(0.1)
+    for _ in range(3):
+        assert not await remote_media.engine_reads_our_network(base_url, provider="deepseek")
+
+    assert dns.lookups == ["api.provider.example"] * 2
 
 
 @pytest.mark.asyncio
