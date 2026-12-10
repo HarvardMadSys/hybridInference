@@ -31,19 +31,23 @@ def _http_error(status: int, body: object = "") -> aiohttp.ClientResponseError:
 
 
 @pytest.mark.parametrize(
-    "exc",
+    ("exc", "in_its_place"),
     [
-        _http_error(401, f'{{"error": {{"message": "invalid key {KEY}"}}}}'),
-        _http_error(500, f"upstream exploded while using {KEY} ({KEY})".encode()),
-        RuntimeError(f"connect failed for Authorization: Bearer {KEY}"),
+        (_http_error(401, f'{{"error": {{"message": "invalid key {KEY}"}}}}'), "[redacted]"),
+        (_http_error(500, f"upstream exploded while using {KEY} ({KEY})".encode()), "[redacted]"),
+        # The scrub of an Authorization value then takes the whole credential.
+        (
+            RuntimeError(f"connect failed for Authorization: Bearer {KEY}"),
+            "Authorization: [REDACTED]",
+        ),
     ],
     ids=["json-body", "bytes-body", "exception-text"],
 )
-def test_the_verified_key_is_redacted_from_every_detail(exc):
+def test_the_verified_key_is_redacted_from_every_detail(exc, in_its_place):
     detail = probe.probe_error_detail(exc, timeout_seconds=20, api_key=KEY)
 
     assert KEY not in detail
-    assert "[redacted]" in detail
+    assert in_its_place in detail
 
 
 def test_a_long_upstream_body_is_cut_to_a_bounded_detail():
