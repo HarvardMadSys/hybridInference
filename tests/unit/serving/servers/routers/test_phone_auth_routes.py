@@ -734,3 +734,50 @@ async def test_bind_email_issues_pending_verification_and_completes_on_verify(en
     store.get_verification_token.assert_awaited_once_with(hash_link_token(token))
     store.bind_user_email.assert_awaited_once_with("existing-user", "newuser@tencent.com")
     store.mark_verification_used.assert_awaited_once_with(hash_link_token(token))
+
+
+@pytest.mark.asyncio
+async def test_phone_login_hands_nothing_to_whoever_rotated_the_cookie_meanwhile(
+    enabled, monkeypatch
+):
+    """The browser holds a value someone else holds too, and they refresh it first.
+
+    Only they hold the value that names that browser session now, so the
+    account is added nowhere and the session made for it is revoked.
+    """
+    store = Store(user())
+    fake = store.browser_sessions
+    held, rotated = "held-value", "rotated-value"
+    await fake.create_browser_session(
+        browser_session_id="their-browser",
+        secret_hash=auth_routes.hash_refresh_token(held),
+        expires_at=datetime.now(UTC) + timedelta(days=1),
+    )
+    fake.members[("their-browser", "their-account")] = "their-session"
+    original = routes.complete_sign_in
+
+    async def rotated_first(op_store, response, browser, **kwargs):
+        assert await op_store.rotate_browser_session(
+            browser.id,
+            current_secret_hash=auth_routes.hash_refresh_token(held),
+            new_secret_hash=auth_routes.hash_refresh_token(rotated),
+        )
+        return await original(op_store, response, browser, **kwargs)
+
+    monkeypatch.setattr(routes, "complete_sign_in", rotated_first)
+    response = Response()
+    with pytest.raises(HTTPException) as refused:
+        await routes.phone_login(
+            request(cookie=f"refresh_token={held}"),
+            response,
+            PhoneVerifyRequest(phone=PHONE, code="123456"),
+            store,
+        )
+
+    assert refused.value.status_code == 401
+    assert "set-cookie" not in response.headers
+    assert [key for key in fake.members if key[0] == "their-browser"] == [
+        ("their-browser", "their-account")
+    ]
+    [created] = store.create_phone_session.await_args_list
+    assert fake.sessions[created.kwargs["session_id"]]["revoked"] is True

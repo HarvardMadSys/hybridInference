@@ -19,8 +19,9 @@ import jwt
 import pytest
 import pytest_asyncio
 
+from serving.auth.browser_sessions import create_refresh_token
 from serving.auth.cookies import MAX_COPIES, MAX_HOST_LABELS, MAX_PATHS
-from serving.servers.routers import internal
+from serving.servers.routers import auth_routes, internal
 from serving.servers.routers.auth_routes import hash_refresh_token
 from serving.utils.jwt import get_jwt_secret
 from tests.fixtures.auth_helpers import seed_test_user
@@ -288,3 +289,61 @@ async def test_logout_all_looks_up_only_so_many_copies(
     assert hash_refresh_token(own) in lookups
     monkeypatch.setattr(operational_store, "get_browser_session", original)
     assert await refreshed_subject(auth_app_client, own) is None
+
+
+@pytest.mark.asyncio
+async def test_a_sign_in_hands_nothing_to_whoever_rotated_the_cookie_meanwhile(
+    auth_app_client, auth_backend, test_user, stranger, planted, monkeypatch
+):
+    """A single planted copy, and its owner's own refresh, between reading it and signing in.
+
+    The browser holds only the copy another host set, so the sign-in joins
+    the stranger's browser session. The stranger refreshes that value before
+    the sign-in adds the account: the value the browser presented no longer
+    names the session, and only the stranger holds the one that does. The
+    account must not be added there, or the stranger's next refresh would act
+    as it.
+    """
+    _, _, db_logger, _ = auth_backend
+    rotated = create_refresh_token()
+    original = auth_routes.complete_sign_in
+
+    async def stranger_refreshes_first(op_store, response, browser, **kwargs):
+        assert await op_store.rotate_browser_session(
+            browser.id,
+            current_secret_hash=hash_refresh_token(planted),
+            new_secret_hash=hash_refresh_token(rotated),
+        )
+        return await original(op_store, response, browser, **kwargs)
+
+    monkeypatch.setattr(auth_routes, "complete_sign_in", stranger_refreshes_first)
+    response = await send(
+        auth_app_client,
+        "POST",
+        "/auth/login",
+        planted,
+        json={"email": test_user["email"], "password": test_user["password"]},
+    )
+    monkeypatch.setattr(auth_routes, "complete_sign_in", original)
+
+    assert response.status_code == 401, response.text
+    assert "access_token" not in response.text
+    assert session_cookies(response) == []
+    # The stranger's value still acts as the stranger, in a browser that holds
+    # the stranger alone.
+    refreshed = await send(auth_app_client, "POST", "/auth/refresh", rotated)
+    assert subject(refreshed) == stranger["id"]
+    listing = await send(auth_app_client, "GET", "/auth/accounts", cookie_set_by(refreshed))
+    assert [account["id"] for account in listing.json()["accounts"]] == [stranger["id"]]
+    # The session the sign-in opened is revoked: nothing can reach it.
+    async with db_logger.pool.acquire() as conn:
+        revoked = await conn.fetch(
+            "SELECT revoked FROM auth_sessions WHERE user_id = $1", test_user["id"]
+        )
+    assert [row["revoked"] for row in revoked] == [True]
+
+    # The browser still holds the value it presented, which names nothing now:
+    # signing in again starts a browser session of its own.
+    again = await sign_in(auth_app_client, test_user, planted)
+    mine = await send(auth_app_client, "GET", "/auth/accounts", cookie_set_by(again))
+    assert [account["id"] for account in mine.json()["accounts"]] == [test_user["id"]]

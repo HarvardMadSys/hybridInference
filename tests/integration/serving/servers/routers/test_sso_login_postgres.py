@@ -704,3 +704,58 @@ async def test_a_browser_holding_the_maximum_of_accounts_cannot_add_another(
     response = await _sign_in(browser, idp)
 
     assert _location(response) == ("/login", {"sso_error": ["browser_full"]})
+
+
+async def test_a_sign_in_hands_nothing_to_whoever_rotated_the_cookie_meanwhile(
+    app, browser, idp, sso, store, auth_backend, monkeypatch
+):
+    """The browser holds a cookie value someone else holds too, and they refresh it first.
+
+    Here the browser holds Mallory's session, as one would that another host
+    set it in. Mallory refreshes it after the callback read it and before the
+    account is added: only Mallory holds the value that names that browser
+    session now, so the account is added nowhere.
+    """
+    from serving.auth.browser_sessions import create_refresh_token, hash_refresh_token
+    from serving.servers.routers import auth_routes
+
+    mallory = await _existing_user(store, "mallory@elsewhere.org")
+    signed_in = await browser.post(
+        "/auth/login", json={"email": "mallory@elsewhere.org", "password": PASSWORD}
+    )
+    assert signed_in.status_code == 200, signed_in.text
+    held = browser.cookies["refresh_token"]
+    rotated = create_refresh_token()
+    original = auth_routes.complete_sign_in
+
+    async def mallory_refreshes_first(op_store, response, browser_session, **kwargs):
+        assert await op_store.rotate_browser_session(
+            browser_session.id,
+            current_secret_hash=hash_refresh_token(held),
+            new_secret_hash=hash_refresh_token(rotated),
+        )
+        return await original(op_store, response, browser_session, **kwargs)
+
+    sso.configure(auto_create=True, require_approval=False)
+    monkeypatch.setattr(auth_routes, "complete_sign_in", mallory_refreshes_first)
+    response = await _sign_in(browser, idp)
+    monkeypatch.setattr(auth_routes, "complete_sign_in", original)
+
+    assert _location(response) == ("/login", {"sso_error": ["expired"]})
+    assert not [
+        header
+        for header in response.headers.get_list("set-cookie")
+        if header.startswith("refresh_token=")
+    ]
+    alice = await store.get_user_by_email(EMAIL)
+    _store, _log_store, db_logger, _backend = auth_backend
+    async with db_logger.pool.acquire() as conn:
+        sessions = await conn.fetch(
+            "SELECT revoked FROM auth_sessions WHERE user_id = $1", alice["id"]
+        )
+    assert [row["revoked"] for row in sessions] == [True]
+    async with _browser(app) as elsewhere:
+        listing = await elsewhere.get(
+            "/auth/accounts", headers={"Cookie": f"refresh_token={rotated}"}
+        )
+    assert [account["id"] for account in listing.json()["accounts"]] == [mallory]

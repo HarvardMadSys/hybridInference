@@ -615,9 +615,16 @@ async def _finish_login(
     )
     target = _with_param(_LOGIN_PAGE, "sso", "complete")
     response = _redirect(_with_param(target, "next", flow["return_to"]))
-    await start_user_session(
-        op_store, response, browser, user, user_role=user.get("role") or "free", request=request
-    )
+    try:
+        await start_user_session(
+            op_store, response, browser, user, user_role=user.get("role") or "free", request=request
+        )
+    except HTTPException as exc:
+        if exc.status_code != 401:
+            raise
+        # The browser's cookie was rotated after this request read it: the
+        # sign-in added the account nowhere, and the page asks to start again.
+        return _login_error("expired")
     logger.info(f"User signed in through single sign-on: {user['id']} ({provider.id})")
     return response
 

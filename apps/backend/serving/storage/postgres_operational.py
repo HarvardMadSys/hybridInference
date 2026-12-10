@@ -49,6 +49,7 @@ from serving.storage.audit_schema import (
 )
 from serving.storage.base import (
     USER_PREFERENCES_MAX_BYTES,
+    BrowserSignIn,
     CostIncrement,
     CostWriteOutcomeUnknown,
     OperationalStore,
@@ -3790,31 +3791,76 @@ class PostgresOperationalStore(
             )
             if revoked is None or revoked:
                 return False
-            previous = await conn.fetchval(
-                "SELECT auth_session_id FROM browser_session_accounts "
-                "WHERE browser_session_id = $1 AND user_id = $2 FOR UPDATE",
-                browser_session_id,
-                user_id,
-            )
-            await conn.execute(
-                "INSERT INTO browser_session_accounts (browser_session_id, user_id, auth_session_id) "
-                "VALUES ($1, $2, $3) ON CONFLICT (browser_session_id, user_id) "
-                "DO UPDATE SET auth_session_id = EXCLUDED.auth_session_id",
-                browser_session_id,
-                user_id,
-                auth_session_id,
-            )
-            if previous is not None and previous != auth_session_id:
-                await conn.execute(
-                    "UPDATE auth_sessions SET revoked = TRUE WHERE id = $1", previous
-                )
-            await conn.execute(
-                "UPDATE browser_sessions SET active_user_id = $1, last_used_at = NOW() "
-                "WHERE id = $2",
-                user_id,
-                browser_session_id,
+            await self._attach_locked(
+                conn, browser_session_id, user_id=user_id, auth_session_id=auth_session_id
             )
         return True
+
+    async def sign_in_to_browser_session(
+        self,
+        browser_session_id: str,
+        *,
+        user_id: str,
+        auth_session_id: str,
+        current_secret_hash: str,
+        new_secret_hash: str,
+        expires_at: datetime,
+    ) -> BrowserSignIn:
+        """Attach a sign-in and replace the cookie hash, only while it is *current_secret_hash*.
+
+        One transaction under the browser row lock, which a refresh's rotation,
+        a sign-out and another sign-in take too: whichever comes first, the
+        others see what it did. So a refresh that rotated the cookie first
+        leaves this sign-in nothing to attach to, and one that comes after
+        finds the hash this sign-in set, not the value it presented.
+        """
+        async with self._pool.acquire() as conn, conn.transaction():
+            row = await conn.fetchrow(
+                "SELECT revoked, secret_hash FROM browser_sessions WHERE id = $1 FOR UPDATE",
+                browser_session_id,
+            )
+            if row is None or row["revoked"]:
+                return "retired"
+            if row["secret_hash"] != current_secret_hash:
+                return "changed"
+            await self._attach_locked(
+                conn, browser_session_id, user_id=user_id, auth_session_id=auth_session_id
+            )
+            await conn.execute(
+                "UPDATE browser_sessions SET secret_hash = $1, "
+                "expires_at = GREATEST(expires_at, $2) WHERE id = $3",
+                new_secret_hash,
+                expires_at,
+                browser_session_id,
+            )
+        return "signed_in"
+
+    @staticmethod
+    async def _attach_locked(
+        conn: Any, browser_session_id: str, *, user_id: str, auth_session_id: str
+    ) -> None:
+        """Attach the session and make its account active; the caller holds the browser row."""
+        previous = await conn.fetchval(
+            "SELECT auth_session_id FROM browser_session_accounts "
+            "WHERE browser_session_id = $1 AND user_id = $2 FOR UPDATE",
+            browser_session_id,
+            user_id,
+        )
+        await conn.execute(
+            "INSERT INTO browser_session_accounts (browser_session_id, user_id, auth_session_id) "
+            "VALUES ($1, $2, $3) ON CONFLICT (browser_session_id, user_id) "
+            "DO UPDATE SET auth_session_id = EXCLUDED.auth_session_id",
+            browser_session_id,
+            user_id,
+            auth_session_id,
+        )
+        if previous is not None and previous != auth_session_id:
+            await conn.execute("UPDATE auth_sessions SET revoked = TRUE WHERE id = $1", previous)
+        await conn.execute(
+            "UPDATE browser_sessions SET active_user_id = $1, last_used_at = NOW() WHERE id = $2",
+            user_id,
+            browser_session_id,
+        )
 
     async def set_browser_session_active(
         self, browser_session_id: str, user_id: str | None

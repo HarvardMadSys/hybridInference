@@ -23,6 +23,11 @@ reached it (:func:`repeated_session_cookie`), and a sign-in starts a browser
 session of its own. Only a ``__Host-`` name, such as
 ``REFRESH_TOKEN_COOKIE_NAME=__Host-refresh_token``, keeps other hosts from
 setting the cookie at all; see :mod:`serving.auth.cookies`.
+
+A sign-in adds its account to the browser session and rotates the cookie in
+one step, and only while the cookie is still the value the sign-in's request
+presented (:func:`complete_sign_in`): whoever rotated it meanwhile, by
+refreshing a value they hold too, must not inherit the account.
 """
 
 from __future__ import annotations
@@ -297,10 +302,16 @@ async def resolve_browser_session(
     )
 
 
+#: Why a request is refused whose cookie another request rotated first.
+SESSION_CHANGED = "Session has changed. Please login again."
+
+
 async def rotate_cookie(
     op_store: Any, response: Response, browser: BrowserSession, *, extend: bool = False
 ) -> None:
-    """Replace the browser's cookie value, as every refresh and sign-in does.
+    """Replace the browser's cookie value, as every refresh does.
+
+    A sign-in rotates it as it adds the account (:func:`complete_sign_in`).
 
     Raises:
         HTTPException: 401 when another request rotated it first, which leaves
@@ -318,7 +329,7 @@ async def rotate_cookie(
         expires_at=expires_at,
     )
     if not rotated:
-        raise HTTPException(status_code=401, detail="Session has changed. Please login again.")
+        raise HTTPException(status_code=401, detail=SESSION_CHANGED)
     browser.secret_hash = secret_hash
     browser.pending_secret = None
     set_refresh_token_cookie(response, secret)
@@ -364,7 +375,7 @@ async def complete_sign_in(
     *,
     user_id: str,
     auth_session_id: str,
-    request: Request | None = None,
+    request: Request,
 ) -> None:
     """Add a freshly created session to the browser and make its account active.
 
@@ -374,17 +385,50 @@ async def complete_sign_in(
     revoked. Either way the cookie value changes, because what the browser
     can act as just did.
 
-    When *request*, the sign-in's, carried the session cookie more than once,
-    it joined no browser session (:func:`get_refresh_token_cookie`), and every
-    copy it carried is expired ahead of the new cookie, so none is left to
-    stand beside it.
+    The account joins *browser*, and the cookie is rotated, in one step, and
+    only while the cookie is still the value that *request*, the sign-in's,
+    presented (``sign_in_to_browser_session``). Otherwise another request
+    rotated it after this one read it, and whoever sent that one now holds
+    the only value that names the browser session: another tab of this
+    browser, or anyone else who held the value, such as another host that
+    set it. Adding the account would hand it to them, so the sign-in is
+    refused instead, and the session made for it revoked; signing in again
+    joins whatever the browser holds by then.
+
+    When *request* carried the session cookie more than once, it joined no
+    browser session (:func:`get_refresh_token_cookie`), and every copy it
+    carried is expired ahead of the new cookie, so none is left to stand
+    beside it.
+
+    Raises:
+        HTTPException: 401 when another request rotated the cookie after
+            *request* read it.
     """
-    if browser is not None and await op_store.attach_browser_session_account(
-        browser.id, user_id=user_id, auth_session_id=auth_session_id
-    ):
-        await rotate_cookie(op_store, response, browser, extend=True)
-        return
-    if request is not None and session_cookie_repeated(request):
+    if browser is not None:
+        secret = create_refresh_token()
+        secret_hash = hash_refresh_token(secret)
+        outcome = await op_store.sign_in_to_browser_session(
+            browser.id,
+            user_id=user_id,
+            auth_session_id=auth_session_id,
+            current_secret_hash=browser.secret_hash,
+            new_secret_hash=secret_hash,
+            expires_at=datetime.now(UTC) + timedelta(days=get_refresh_token_expire_days()),
+        )
+        if outcome == "signed_in":
+            browser.secret_hash = secret_hash
+            browser.pending_secret = None
+            set_refresh_token_cookie(response, secret)
+            return
+        if outcome == "changed":
+            await op_store.revoke_session(auth_session_id)
+            logger.warning(
+                "Refused a sign-in to browser session %s: its cookie was rotated meanwhile",
+                browser.id,
+            )
+            raise HTTPException(status_code=401, detail=SESSION_CHANGED)
+        # "retired": its last account signed out meanwhile, so it gets a new one.
+    if session_cookie_repeated(request):
         # Before the new cookie: a browser applies Set-Cookie in order.
         clear_session_cookie(request, response)
     secret = create_refresh_token()

@@ -31,6 +31,7 @@ def inner() -> MagicMock:
         "revoke_user_sessions",
         "revoke_session_by_sid",
         "attach_browser_session_account",
+        "sign_in_to_browser_session",
         "detach_browser_session_account",
         "revoke_browser_session",
         "suspend_user",
@@ -90,6 +91,17 @@ async def test_the_answer_expires(cached, inner, monkeypatch):
             "attach_browser_session_account",
             ("browser-1",),
             {"user_id": "u1", "auth_session_id": "s"},
+        ),
+        (
+            "sign_in_to_browser_session",
+            ("browser-1",),
+            {
+                "user_id": "u1",
+                "auth_session_id": "s",
+                "current_secret_hash": "read",
+                "new_secret_hash": "new",
+                "expires_at": None,
+            },
         ),
         ("suspend_user", ("u1",), {}),
         ("delete_user", ("u1",), {}),
@@ -180,6 +192,18 @@ async def test_writes_still_return_what_the_store_returned(cached, inner):
     assert (
         await cached.attach_browser_session_account("browser-1", user_id="u1", auth_session_id="s")
         is False
+    )
+    inner.sign_in_to_browser_session.return_value = "changed"
+    assert (
+        await cached.sign_in_to_browser_session(
+            "browser-1",
+            user_id="u1",
+            auth_session_id="s",
+            current_secret_hash="read",
+            new_secret_hash="new",
+            expires_at=None,
+        )
+        == "changed"
     )
 
 

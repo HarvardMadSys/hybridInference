@@ -16,6 +16,7 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
+from serving.config.settings import get_settings
 from serving.servers.deps import get_db_logger, get_operational_store
 from serving.servers.middleware.exception_handler import install_exception_handlers
 from serving.servers.routers import auth_routes, setup as setup_routes
@@ -162,6 +163,27 @@ class TestCreateAdmin:
         op_store.update_user_last_login.assert_awaited_once_with(user_id)
         assert op_store.create_session.await_args.kwargs["user_id"] == user_id
         assert await refresh_setup_state() is False
+
+    async def test_a_session_cookie_sent_twice_is_expired_ahead_of_the_admins(
+        self, client, pending
+    ):
+        """Setup signs in as every sign-in does, with the browser's request in hand."""
+        name = get_settings().refresh_token_cookie_name
+        resp = await client.post(
+            "/auth/setup/admin",
+            json=_body(),
+            headers={"Cookie": f"{name}=one; {name}=two"},
+        )
+
+        assert resp.status_code == 200, resp.text
+        session = [
+            header.lower()
+            for header in resp.headers.get_list("set-cookie")
+            if header.startswith(f"{name}=")
+        ]
+        assert len(session) > 1
+        assert all("max-age=0" in header for header in session[:-1])
+        assert "max-age=0" not in session[-1]
 
     async def test_display_name_defaults_to_login_name(self, client, pending, op_store):
         resp = await client.post("/auth/setup/admin", json=_body(login_name="root"))

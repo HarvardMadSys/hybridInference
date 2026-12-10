@@ -36,7 +36,7 @@ if TYPE_CHECKING:
 
     from serving.audit import AuditActor, AuditTarget
 
-    from .base import SignupConsent
+    from .base import BrowserSignIn, SignupConsent
 
 
 # ---------------------------------------------------------------------------
@@ -1231,6 +1231,28 @@ class CachedOperationalStore(OperationalStore):
         )
         await self._forget_sessions(user_id)
         return attached
+
+    async def sign_in_to_browser_session(
+        self,
+        browser_session_id: str,
+        *,
+        user_id: str,
+        auth_session_id: str,
+        current_secret_hash: str,
+        new_secret_hash: str,
+        expires_at: datetime,
+    ) -> BrowserSignIn:
+        """Delegate, then forget the account's session liveness (a replaced one is revoked)."""
+        outcome = await self._store.sign_in_to_browser_session(
+            browser_session_id,
+            user_id=user_id,
+            auth_session_id=auth_session_id,
+            current_secret_hash=current_secret_hash,
+            new_secret_hash=new_secret_hash,
+            expires_at=expires_at,
+        )
+        await self._forget_sessions(user_id)
+        return outcome
 
     async def set_browser_session_active(
         self, browser_session_id: str, user_id: str | None

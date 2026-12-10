@@ -106,4 +106,6 @@ async def create_setup_admin(
     if user_row is None:  # pragma: no cover - the row was committed just above
         raise HTTPException(status_code=500, detail="The administrator account was not found.")
     browser = await prepare_sign_in(op_store, request, user_id)
-    return await start_user_session(op_store, response, browser, user_row, user_role="admin")
+    return await start_user_session(
+        op_store, response, browser, user_row, user_role="admin", request=request
+    )

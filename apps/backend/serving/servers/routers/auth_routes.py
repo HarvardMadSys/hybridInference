@@ -157,16 +157,17 @@ async def start_user_session(
     user_row: dict[str, Any],
     *,
     user_role: str,
-    request: Request | None = None,
+    request: Request,
     password_hash: str | None = None,
 ) -> LoginResponse | None:
     """Sign *user_row* in: open a session and return the login response body.
 
-    Shared by ``POST /auth/login`` and first-run setup, so both issue the same
-    access token and store the same session. The session joins *browser*, the
-    caller's ``prepare_sign_in`` result, as its active account; the accounts
-    already signed in there stay signed in. *user_role* is the role the caller
-    has settled on (login may just have promoted an ``ADMIN_EMAILS`` account).
+    Shared by ``POST /auth/login``, single sign-on and first-run setup, so
+    each issues the same access token and stores the same session. The
+    session joins *browser*, the caller's ``prepare_sign_in`` result for
+    *request*, as its active account; the accounts already signed in there
+    stay signed in. *user_role* is the role the caller has settled on (login
+    may just have promoted an ``ADMIN_EMAILS`` account).
 
     *password_hash*, for a sign-in with a password, is the hash the password
     was checked against. The session is stored only while the account still
@@ -178,8 +179,11 @@ async def start_user_session(
     The response also gives the browser a device cookie entry for the account,
     which exempts its later sign-ins from limits other clients' attempts can
     exhaust (:mod:`serving.utils.device_cookie`). The entries for other
-    accounts that *request* carries are kept; without it (first-run setup,
-    where no other account exists yet) the cookie holds this one alone.
+    accounts that *request* carries are kept.
+
+    Raises:
+        HTTPException: 401 when the browser's cookie was rotated after
+            *request* read it (:func:`~serving.auth.browser_sessions.complete_sign_in`).
     """
     session_id = generate_session_id()
     is_admin = user_role == "admin"

@@ -75,6 +75,14 @@ account created without a consent step: by single sign-on, by first-run setup
 account created before the gateway recorded this.
 """
 
+BrowserSignIn = Literal["signed_in", "retired", "changed"]
+"""How :meth:`OperationalStore.sign_in_to_browser_session` ended.
+
+``signed_in`` when the account was added and the cookie hash replaced;
+otherwise nothing changed, because the browser session is ``retired`` or its
+cookie hash ``changed`` since the sign-in read it.
+"""
+
 
 class CostIncrement(NamedTuple):
     """One addition to the cost counters (``user_daily_cost``, ``api_key_daily_cost``).
@@ -1650,6 +1658,28 @@ class OperationalStore(ABC):
 
         Revokes the session the browser held for that account before, if any.
         Returns False, changing nothing, when the browser session is retired.
+        """
+
+    @abstractmethod
+    async def sign_in_to_browser_session(
+        self,
+        browser_session_id: str,
+        *,
+        user_id: str,
+        auth_session_id: str,
+        current_secret_hash: str,
+        new_secret_hash: str,
+        expires_at: datetime,
+    ) -> BrowserSignIn:
+        """Attach a sign-in to a browser and replace its cookie hash, as one change.
+
+        What :meth:`attach_browser_session_account` and then
+        :meth:`rotate_browser_session` do, but only while the cookie hash is
+        still *current_secret_hash*, the one the sign-in's request presented:
+        whoever rotated the cookie since holds a value the account must not be
+        added to. Returns ``"signed_in"`` when done; otherwise changes nothing
+        and returns ``"retired"`` (the browser session is retired) or
+        ``"changed"`` (its cookie hash is no longer *current_secret_hash*).
         """
 
     @abstractmethod
