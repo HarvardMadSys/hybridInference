@@ -372,23 +372,23 @@ self.http         # AsyncHTTPClient (apps/backend/serving/http.py), shared
   cannot take the format, the OpenAI-compatible adapter puts it in the prompt;
   `kind: vllm` routes get `structured_outputs` with `disable_any_whitespace`;
   and a non-streaming reply that is not valid JSON for the schema is retried up
-  to twice with the schema in the prompt (not when `max_tokens` cut it off).
-  If no attempt conforms, the last reply is returned as is, and
+  to twice with the schema in the prompt (not when `max_tokens` cut it off). If
+  no attempt conforms, the last reply is returned as is, and
   `metadata.structured_output` in the request log records the attempts. The
   check runs on the event loop, so it is bounded. It runs none of the schema's
   regexes or formats, and it does not apply a schema of more than 64 KiB of
   JSON text, 64 levels of nesting, 8,192 objects and arrays, 1,000 members in
   one of them or 2,048 values in `enum` and `const`, nor one with a `$ref`
-  other than a JSON pointer of up to 32 segments into the schema, a dynamic or
-  recursive reference or anchor, an `$id` or `$schema` below its root, or
-  `true` or `false` among the branches of an `anyOf` or `oneOf`. The checks of
-  one request, its retries' included, stop after 5 ms of processor time or
-  10 ms of wall-clock time in all; building the check for a schema text not
-  checked recently can take a few milliseconds more, outside that budget. A
-  reply that is not checked against its schema is held only to being JSON, and
-  `metadata.structured_output` counts it as conforming. The log records
-  `structured_output_unchecked` with the reason; a schema refused when its
-  check is built is logged then, not with each reply. The time limit leaves
+  other than a JSON pointer into the schema of up to 32 segments and 512
+  characters, a dynamic or recursive reference or anchor, an `$id` or `$schema`
+  below its root, or `true` or `false` among the branches of an `anyOf` or
+  `oneOf`. The checks of one request, its retries' included, stop after 5 ms of
+  processor time or 10 ms of wall-clock time in all; building the check for a
+  schema text not checked recently can take a few milliseconds more, outside
+  that budget. A reply that is not checked against its schema is held only to
+  being JSON, and `metadata.structured_output` counts it as conforming. The log
+  records `structured_output_unchecked` with the reason; a schema refused when
+  its check is built is logged then, not with each reply. The time limit leaves
   larger replies unchecked. How large depends on the machine and on the reply's
   shape: of the order of a few hundred small objects or a thousand integers,
   but only some ten items under a 20-way `anyOf` when each matches one of its

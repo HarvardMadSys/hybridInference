@@ -394,6 +394,12 @@ def _pointer(segments: int) -> dict[str, Any]:
     return {**target, "$ref": "#" + "/$defs/a" * (segments // 2)}
 
 
+def _long_reference(chars: int) -> dict[str, Any]:
+    """An integer's schema behind a ``$ref`` of *chars* characters."""
+    name = "a" * (chars - len("#/$defs/"))
+    return {"$defs": {name: {"type": "integer"}}, "$ref": f"#/$defs/{name}"}
+
+
 def _literals(count: int) -> dict[str, Any]:
     """An integer's schema with *count* values in its enums."""
     enums = [list(range(start, min(start + 1_000, count))) for start in range(0, count, 1_000)]
@@ -426,6 +432,7 @@ PAST_THE_LIMITS = {
     "2049-enum-values": (_literals(2_049), "-1"),
     "64-kib-enum": ({"enum": [0] * 21_000}, "5"),
     "34-pointer-segments": (_pointer(34), '"x"'),
+    "513-character-pointer": (_long_reference(513), '"x"'),
     "deep-pointer": (_deep_pointer(), "{}"),
     "anchor-reference": (_anchor_references(), "{}"),
     "remote-reference": ({"$ref": "https://schemas.example/other.json"}, "{}"),
@@ -514,6 +521,7 @@ AT_THE_LIMITS = {
     "1000-members": ({"type": "object", "required": [f"p{i}" for i in range(1_000)]}, "{}"),
     "2048-enum-values": (_literals(2_048), "-1"),
     "32-pointer-segments": (_pointer(32), '"x"'),
+    "512-character-pointer": (_long_reference(512), '"x"'),
     "percent-encoded-pointer": ({**_pointer(2), "$ref": "#/%24defs/a"}, '"x"'),
 }
 

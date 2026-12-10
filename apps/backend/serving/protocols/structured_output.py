@@ -580,6 +580,7 @@ _MAX_SCHEMA_NODES = 8_192
 _MAX_SCHEMA_MEMBERS = 1_000
 _MAX_LITERAL_VALUES = 2_048
 _MAX_POINTER_SEGMENTS = 32
+_MAX_REFERENCE_CHARS = 512
 
 #: Keywords whose schema is not applied: ``$schema`` switches jsonschema to
 #: that dialect's own keywords, regexes among them; an ``$id`` below the root,
@@ -606,9 +607,11 @@ def _schema_past_limits(schema: Any) -> str | None:
     * how many values ``enum`` and ``const`` hold in all, each compared with a
       part of the reply;
     * a ``$ref`` is ``#`` or a JSON pointer from the root of at most
-      :data:`_MAX_POINTER_SEGMENTS` segments: referencing's walk down a pointer
-      is quadratic in its length, and a reference to an anchor searches the
-      whole schema at each use;
+      :data:`_MAX_POINTER_SEGMENTS` segments and
+      :data:`_MAX_REFERENCE_CHARS` characters: referencing's walk down a
+      pointer is quadratic in its length, it percent-decodes the pointer at
+      each use, and a reference to an anchor searches the whole schema at each
+      use;
     * none of :data:`_UNAPPLIED_KEYWORDS`;
     * no ``true`` or ``false`` among the branches of an ``anyOf`` or ``oneOf``:
       jsonschema applies a boolean schema without asking for its keywords, so
@@ -651,9 +654,11 @@ def _schema_past_limits(schema: Any) -> str | None:
 def _keyword_past_limits(key: str, value: Any) -> str | None:
     """Return which limit of :func:`_schema_past_limits` one keyword is past, or None."""
     if key == "$ref":
-        # Counted as referencing reads it: percent-decoded, then split.
+        # Counted as referencing reads it: percent-decoded, then split. The
+        # length first, as decoding a long one takes a while.
         if value == "#" or (
             isinstance(value, str)
+            and len(value) <= _MAX_REFERENCE_CHARS
             and value.startswith("#/")
             and unquote(value).count("/") <= _MAX_POINTER_SEGMENTS
         ):
