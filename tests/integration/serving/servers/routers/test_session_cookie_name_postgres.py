@@ -69,9 +69,9 @@ def subject(response: Response) -> str:
 
 
 async def send(
-    client: AsyncClient, method: str, url: str, cookie: str | None = None, **kwargs: Any
+    client: AsyncClient, method: str, url: str, cookie: str | bytes | None = None, **kwargs: Any
 ) -> Response:
-    """Send a request whose ``Cookie`` header is *cookie*, as written."""
+    """Send a request whose ``Cookie`` header is *cookie*, as written (bytes: byte for byte)."""
     client.cookies.clear()
     headers = dict(kwargs.pop("headers", {}))
     if cookie:
@@ -160,6 +160,38 @@ async def test_a_copy_another_host_set_under_the_old_name_signs_no_browser_in(
     assert own["value"] != theirs
     assert await accounts_behind(auth_app_client, own["value"]) == [test_user["id"]]
     assert await accounts_behind(auth_app_client, theirs) == [stranger["id"]]
+
+
+@pytest.mark.parametrize("padding", [b"\xa0", b"\x85"], ids=["no-break-space", "next-line"])
+async def test_a_name_with_no_prefix_to_the_browser_signs_no_browser_in(
+    auth_app_client, test_user, stranger, padding
+):
+    """``\\xa0__Host-refresh_token`` is not a ``__Host-`` name to a browser.
+
+    A browser trims only spaces and tabs from a cookie's name before it reads
+    the prefix, so another host can set this one for the whole site. Python's
+    ``str.strip``, which Starlette's cookie parser applies, also trims a
+    no-break space and a next-line character, so the gateway read the copy as
+    the session cookie: alone, it signed the browser in to the other host's
+    account; beside the browser's own, it made the browser's own a repeat,
+    refused and expired, and left the other host's copy alone.
+    """
+    theirs = await sign_in(auth_app_client, stranger)
+    planted = padding + f"{SESSION}={theirs}".encode()
+
+    refused = await send(auth_app_client, "POST", "/auth/refresh", planted)
+    assert refused.status_code == 401, refused.text
+    listed = await send(auth_app_client, "GET", "/auth/accounts", planted)
+    assert listed.status_code == 200, listed.text
+    assert listed.json()["accounts"] == []
+
+    # Beside it, the browser's own copy is the only session cookie.
+    own = await sign_in(auth_app_client, test_user)
+    refreshed = await send(
+        auth_app_client, "POST", "/auth/refresh", f"{SESSION}={own}; ".encode() + planted
+    )
+    assert refreshed.status_code == 200, refreshed.text
+    assert subject(refreshed) == test_user["id"]
 
 
 async def test_signing_out_expires_the_cookie_under_its_old_name(auth_app_client, test_user):

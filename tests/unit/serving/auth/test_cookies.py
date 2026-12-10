@@ -80,6 +80,45 @@ def test_a_repeated_cookie_is_not_chosen_between():
     assert only_cookie(_request("session=one", "session=one"), "session") is None
 
 
+def _raw_request(cookie_header: bytes) -> Request:
+    """A request whose ``Cookie`` header is *cookie_header*, byte for byte."""
+    return Request(
+        {"type": "http", "method": "POST", "path": "/", "headers": [(b"cookie", cookie_header)]}
+    )
+
+
+@pytest.mark.parametrize(
+    "cookie_header",
+    [
+        b"\xa0__Host-refresh_token=planted",
+        b"\x85__Host-refresh_token=planted",
+        b"own=1;\xa0__Host-refresh_token=planted",
+        b"__Host-refresh_token\xa0=planted",
+        b"\x0b__Host-refresh_token=planted",
+        b"\x1f__Host-refresh_token=planted",
+    ],
+)
+def test_a_name_is_trimmed_only_as_a_browser_trims_it(cookie_header):
+    """A browser trims spaces and tabs from a name, and reads the prefix after them.
+
+    To a browser ``\\xa0__Host-refresh_token`` has no prefix, so any host of the
+    site can set it. Starlette trims what Python counts as whitespace and reads
+    it as the session cookie; the gateway must not.
+    """
+    request = _raw_request(cookie_header)
+
+    assert request.cookies.get("__Host-refresh_token") == "planted"
+    assert cookie_values(request, "__Host-refresh_token") == []
+    assert only_cookie(request, "__Host-refresh_token") is None
+
+
+def test_spaces_and_tabs_around_a_name_are_trimmed():
+    request = _raw_request(b"a=1; \t__Host-refresh_token=own\t ;b=2")
+
+    assert cookie_values(request, "__Host-refresh_token") == ["own"]
+    assert cookie_values(request, "b") == ["2"]
+
+
 def test_every_place_a_copy_can_lie_is_expired():
     request = _request(
         "session=one; session=two",

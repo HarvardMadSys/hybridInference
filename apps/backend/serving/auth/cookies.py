@@ -18,7 +18,9 @@ Two defences, used together:
   it. Browsers match both prefixes without regard to case. The gateway gives
   the session cookie and single sign-on's the strongest prefix the deployment
   allows (:func:`gateway_cookie_scope`, :func:`session_cookie_name`), whatever
-  ``REFRESH_TOKEN_COOKIE_NAME`` says.
+  ``REFRESH_TOKEN_COOKIE_NAME`` says, and reads a name as a browser does
+  (:func:`cookie_values`), so that a name with no prefix to the browser
+  cannot pass for one.
 * **Never choose between copies.** :func:`only_cookie` returns a cookie the
   request carries exactly once, and nothing when it carries more, and
   :func:`expire_every_copy` expires each copy the gateway can name.
@@ -70,6 +72,10 @@ MAX_PATHS = 8
 #: short paths, and a copy only a longer one would carry reaches none of them.
 MAX_PATH_LENGTH = 200
 
+#: What a browser trims from either end of a cookie's name before it reads the
+#: prefix (RFC 6265bis, section 5.6): spaces and tabs, nothing else.
+_NAME_PADDING = " \t"
+
 
 def prefix_of(name: str) -> str:
     """Return the prefix *name* carries, as a browser reads it, or ``""``."""
@@ -86,20 +92,28 @@ def unprefixed(name: str) -> str:
 
 
 def cookie_values(request: Request, name: str) -> list[str]:
-    """Return every value the request carries for cookie *name*, in the order sent.
+    r"""Return every value the request carries for cookie *name*, in the order sent.
 
-    Split and unquoted as ``request.cookies`` splits them (Starlette's
+    Unquoted as ``request.cookies`` unquotes them (Starlette's
     ``cookie_parser``), from every ``Cookie`` header the request has.
     ``request.cookies`` reads only the first, and a browser sends one, but a
     copy in a second header is a copy all the same.
+
+    A cookie's name is read as a browser reads it, with spaces and tabs
+    trimmed from either end and nothing else (:data:`_NAME_PADDING`).
+    ``cookie_parser`` trims whatever Python counts as whitespace, such as a
+    no-break space (``\xa0``) or a next-line character (``\x85``). It
+    reads the cookie a browser calls ``\xa0__Host-refresh_token`` as
+    ``__Host-refresh_token``, yet that name has no prefix to the browser, so
+    any host of the site can set it.
     """
-    return [
-        value
-        for header in request.headers.getlist("cookie")
-        for chunk in header.split(";")
-        for key, value in cookie_parser(chunk).items()
-        if key == name
-    ]
+    values: list[str] = []
+    for header in request.headers.getlist("cookie"):
+        for chunk in header.split(";"):
+            key, separator, _ = chunk.partition("=")
+            if separator and key.strip(_NAME_PADDING) == name:
+                values.extend(cookie_parser(chunk).values())
+    return values
 
 
 def copies_to_act_on(request: Request, name: str) -> list[str]:
