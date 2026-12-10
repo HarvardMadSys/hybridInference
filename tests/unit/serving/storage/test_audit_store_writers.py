@@ -199,7 +199,8 @@ async def test_hard_delete_erases_rows_about_the_user_but_not_rows_by_actors():
 async def test_hard_delete_keeps_admin_role_changes_reduced_to_the_role_in_its_transaction():
     """Erasing an account does not erase who made it an administrator.
 
-    ``tests/integration/serving/storage/test_audit_attribution_postgres.py``
+    ``test_erasing_an_account_keeps_who_gave_it_the_admin_role_and_who_took_it``
+    in ``tests/integration/serving/servers/routers/admin/test_admin_actions_against_administrators_postgres.py``
     runs the statements against PostgreSQL.
     """
     conn = _hard_delete_conn()
