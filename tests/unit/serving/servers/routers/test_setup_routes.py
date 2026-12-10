@@ -33,6 +33,13 @@ from tests.fixtures import browser_sessions
 
 SETUP_CODE = "ABCDEFGHJKLM"
 STRONG_PASSWORD = "Str0ngPassword"
+#: The writes of a sign-in whose order the tests check.
+_SIGN_IN_WRITES = {
+    "create_session",
+    "attach_browser_session_account",
+    "sign_in_to_browser_session",
+    "update_user_last_login",
+}
 
 
 def _admin_row(user_id: str, login_name: str, user_name: str) -> dict[str, Any]:
@@ -160,8 +167,14 @@ class TestCreateAdmin:
         assert created["marker_key"] == SETUP_MARKER_KEY
         assert created["code_key"] == SETUP_CODE_KEY
         assert password_utils.verify_password(STRONG_PASSWORD, created["password_hash"])
-        op_store.update_user_last_login.assert_awaited_once_with(user_id)
         assert op_store.create_session.await_args.kwargs["user_id"] == user_id
+        # Stamped once the administrator is signed in: their session is in the browser.
+        op_store.update_user_last_login.assert_awaited_once_with(user_id)
+        assert [name for name, *_ in op_store.mock_calls if name in _SIGN_IN_WRITES] == [
+            "create_session",
+            "attach_browser_session_account",
+            "update_user_last_login",
+        ]
         assert await refresh_setup_state() is False
 
     async def test_a_session_cookie_sent_twice_is_expired_ahead_of_the_admins(
@@ -226,6 +239,8 @@ class TestCreateAdmin:
         ]
         [created] = op_store.create_session.await_args_list
         assert fake.sessions[created.kwargs["session_id"]]["revoked"] is True
+        # Signed in nowhere, so the administrator has no last sign-in yet.
+        op_store.update_user_last_login.assert_not_awaited()
 
     async def test_display_name_defaults_to_login_name(self, client, pending, op_store):
         resp = await client.post("/auth/setup/admin", json=_body(login_name="root"))

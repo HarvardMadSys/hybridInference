@@ -101,11 +101,14 @@ async def create_setup_admin(
         raise HTTPException(status_code=409, detail=_SETUP_COMPLETE_DETAIL)
     logger.info("First-run setup created administrator %s (%s)", user_id, body.login_name)
 
-    await op_store.update_user_last_login(user_id)
     user_row = await op_store.get_user_by_id(user_id)
     if user_row is None:  # pragma: no cover - the row was committed just above
         raise HTTPException(status_code=500, detail="The administrator account was not found.")
     browser = await prepare_sign_in(op_store, request, user_id)
-    return await start_user_session(
+    signed_in = await start_user_session(
         op_store, response, browser, user_row, user_role="admin", request=request
     )
+    # Only once the administrator is signed in: a sign-in refused because the
+    # browser's cookie was rotated meanwhile (401) signed nobody in.
+    await op_store.update_user_last_login(user_id)
+    return signed_in
