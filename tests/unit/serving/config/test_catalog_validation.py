@@ -16,8 +16,13 @@ import json
 import pytest
 
 from routing.routers import FixedRouter
+from serving.adapters import ModelConfig, OpenAICompatAdapter
 from serving.config.documents import DocumentError, validate
-from serving.servers.registry import RegistryConfigError, register_from_models_document
+from serving.servers.registry import (
+    ADAPTER_FACTORIES,
+    RegistryConfigError,
+    register_from_models_document,
+)
 
 
 def _model(model_id: str = "chat", **fields) -> dict:
@@ -72,6 +77,40 @@ _ACCEPTED = {
     "hides_reasoning on an OpenAI-compatible route": {
         "models": [_model(route=[_route(hides_reasoning=True), _route(hides_reasoning=False)])]
     },
+    # A route that hides its reasoning asks for stream usage: by its kind's
+    # default, by its own declaration, or as OpenRouter always does.
+    "hides_reasoning with stream usage declared": {
+        "models": [
+            _model(
+                route=[
+                    _route(
+                        kind="openai_compat",
+                        base_url="https://api.example.com/v1",
+                        include_usage_in_stream=True,
+                        hides_reasoning=True,
+                    )
+                ]
+            )
+        ]
+    },
+    "hides_reasoning on OpenRouter": {
+        "models": [
+            _model(
+                route=[
+                    _route(
+                        kind=kind,
+                        base_url="https://openrouter.ai/api/v1",
+                        hides_reasoning=True,
+                        **usage,
+                    )
+                    for kind, usage in (
+                        ("openrouter", {}),
+                        ("openrouter[deepinfra]", {"include_usage_in_stream": False}),
+                    )
+                ]
+            )
+        ]
+    },
 }
 
 
@@ -111,6 +150,41 @@ def test_hides_reasoning_reaches_the_route_that_declares_it_only():
 
     flags = [adapter.config.hides_reasoning for adapter, _ in router.routes["chat"].adapters]
     assert flags == [True, False, False]
+
+
+@pytest.mark.parametrize("kind", ["vllm", "openrouter"])
+def test_a_kind_an_extension_serves_needs_stream_usage_declared(monkeypatch, kind):
+    """Its factory sees the route before the built-in defaults: only the route's own true counts."""
+    monkeypatch.setitem(
+        ADAPTER_FACTORIES, kind, lambda cfg: OpenAICompatAdapter(ModelConfig(**cfg))
+    )
+    url = "https://api.example.com/v1"
+    undeclared = {"models": [_model(route=[_route(kind=kind, base_url=url, hides_reasoning=True)])]}
+    reason = r"hides_reasoning needs a route that asks for stream usage.*\(model 'chat', route 1\)"
+
+    with pytest.raises(DocumentError, match=reason):
+        validate("MODEL_CATALOG", json.dumps(undeclared))
+    with pytest.raises(RegistryConfigError, match=reason):
+        _register(undeclared)
+
+    declared = {
+        "models": [
+            _model(
+                route=[
+                    _route(
+                        kind=kind,
+                        base_url=url,
+                        include_usage_in_stream=True,
+                        hides_reasoning=True,
+                    )
+                ]
+            )
+        ]
+    }
+    validate("MODEL_CATALOG", json.dumps(declared))
+    ((adapter, _weight),) = _register(declared).routes["chat"].adapters
+    assert adapter.config.hides_reasoning is True
+    assert adapter.config.include_usage_in_stream is True
 
 
 # --- what registration refuses, Admin refuses, with the same reason ------------
@@ -155,6 +229,28 @@ _REFUSED = {
             ]
         },
         r"hides_reasoning is read by the OpenAI-compatible adapter.*\(model 'chat', route 1\)",
+    ),
+    "hides_reasoning without stream usage": (
+        {
+            "models": [
+                _model(
+                    route=[
+                        _route(),
+                        _route(
+                            kind="openai_compat",
+                            base_url="https://api.example.com/v1",
+                            hides_reasoning=True,
+                        ),
+                    ]
+                )
+            ]
+        },
+        r"hides_reasoning needs a route that asks for stream usage "
+        r"\(include_usage_in_stream: true\).*\(model 'chat', route 2\)",
+    ),
+    "hides_reasoning with stream usage turned off": (
+        {"models": [_model(route=[_route(include_usage_in_stream=False, hides_reasoning=True)])]},
+        r"hides_reasoning needs a route that asks for stream usage.*\(model 'chat', route 1\)",
     ),
     "null_cache_details_means_miss on the model": (
         {"models": [_model(null_cache_details_means_miss=True)]},

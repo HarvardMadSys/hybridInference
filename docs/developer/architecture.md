@@ -260,7 +260,10 @@ out. A route to a provider that hides its reasoning therefore needs stream
 usage on, with `include_usage_in_stream: true`. The `deepseek`, `zai`, `kimi`,
 `minimax`, `vllm` and `sglang` kinds ask for it by default and OpenRouter always
 does; generic OpenAI-compatible routes do not, and without it their finished
-streams are billed for their visible text alone.
+streams are billed for their visible text alone. A route marked
+`hides_reasoning` that does not ask for usage is refused: by the model catalog,
+and by Admin's route editor for a route it adds or moves, which keeps the flag
+but not `include_usage_in_stream`.
 
 Read-only endpoints such as `/v1/models` use `optional_verify_api_key`: a
 missing or invalid key is anonymous, and the key only decides what is listed.

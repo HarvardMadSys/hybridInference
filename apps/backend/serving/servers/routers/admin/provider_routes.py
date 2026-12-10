@@ -23,7 +23,7 @@ from routing.model_selection import is_auto_model_id
 from routing.protocols import RouteTableRefreshable
 from routing.routers import ManagedRouter
 from serving.accounting import USD, get_accounting_policy
-from serving.adapters import ModelConfig, dynamic_keys, provider_registry
+from serving.adapters import ModelConfig, OpenAICompatAdapter, dynamic_keys, provider_registry
 from serving.adapters.openrouter import openrouter_attribution_headers
 from serving.adapters.reasoning_effort import (
     EFFORT_MAP_FIELD,
@@ -94,7 +94,13 @@ from serving.servers.deps import (
     model_router_transition_lock,
     verify_admin_access,
 )
-from serving.servers.registry import _make_adapter, _make_provider_id, parse_openrouter_kind
+from serving.servers.registry import (
+    HIDES_REASONING_NEEDS_STREAM_USAGE,
+    _make_adapter,
+    _make_provider_id,
+    adapter_asks_for_stream_usage,
+    parse_openrouter_kind,
+)
 from serving.servers.routers.admin.reauthentication import (
     ask_then_confirm_administrator,
     confirm_administrator,
@@ -2733,6 +2739,33 @@ def _validate_route_for_strategy(adapter, strategy: str) -> None:
             )
 
 
+def _validate_hidden_reasoning(adapter) -> None:
+    """Refuse a route that would hide its reasoning without asking for stream usage.
+
+    A route the editor adds keeps the model's ``hides_reasoning``, and a route it
+    moves keeps its own, but neither keeps ``include_usage_in_stream``
+    (:func:`_config_to_dict`): whether another endpoint takes ``stream_options``
+    is unknown, so the new provider's default applies. Where that default asks
+    for no usage, a stream that runs to its end would be billed for its visible
+    text alone, less than one cut off before its end. The model catalog refuses
+    the same declaration (``registry._check_route``), with the same reason, and
+    only the catalog can declare the flag. An adapter that is not
+    OpenAI-compatible reads its reasoning from the stream and ignores the flag.
+    """
+    if getattr(adapter.config, "hides_reasoning", False) is not True:
+        return
+    if not isinstance(adapter, OpenAICompatAdapter) or adapter_asks_for_stream_usage(adapter):
+        return
+    raise HTTPException(
+        status_code=422,
+        detail=(
+            f"{HIDES_REASONING_NEEDS_STREAM_USAGE}. This route keeps hides_reasoning from the "
+            "model catalog, and the route editor cannot set include_usage_in_stream: declare "
+            "the route in the model catalog instead"
+        ),
+    )
+
+
 def _ensure_route_id_available(
     entries: list[tuple[object, float, str]],
     route_id: str,
@@ -3022,6 +3055,7 @@ async def _prepare_route_candidate(
 
     adapter = _make_adapter(target.kind, cfg)
     _validate_route_for_strategy(adapter, strategy)
+    _validate_hidden_reasoning(adapter)
     _drop_unmappable_effort(adapter)
     if restoring:
         await _withhold_disabled_keys(
@@ -3396,6 +3430,7 @@ async def _prepare_route_update(
 
     adapter = _make_adapter(adapter_kind, cfg)
     _validate_route_for_strategy(adapter, strategy or _strategy_for_model(services, model_id))
+    _validate_hidden_reasoning(adapter)
     _drop_unmappable_effort(adapter)
     if restoring:
         await _withhold_disabled_keys(

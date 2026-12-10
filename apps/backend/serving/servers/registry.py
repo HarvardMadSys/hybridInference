@@ -374,6 +374,44 @@ def parse_openrouter_kind(kind: str) -> tuple[str, str | None]:
 # owns the endpoint -- a provider label in the catalog says nothing about it.
 _STREAM_USAGE_DEFAULT_KINDS = frozenset({"deepseek", "zai", "kimi", "minimax", "sglang", "vllm"})
 
+#: Why a route that hides its reasoning must ask for stream usage: the catalog
+#: refuses the declaration with it, and Admin's route editor a route it would
+#: copy the flag to.
+HIDES_REASONING_NEEDS_STREAM_USAGE = (
+    "hides_reasoning needs a route that asks for stream usage (include_usage_in_stream: "
+    "true): without that usage a stream that runs to its end is billed for its visible "
+    "text alone, less than one cut off before its end"
+)
+
+
+def _route_asks_for_stream_usage(base_kind: str, route: dict[str, Any]) -> bool:
+    """Whether the adapter a route declares asks its upstream for usage in a stream.
+
+    As :func:`_build_adapter` builds it: OpenRouter's adapter always asks; any
+    other kind asks when the route says ``include_usage_in_stream: true``, or,
+    for the kinds in :data:`_STREAM_USAGE_DEFAULT_KINDS`, unless it says
+    ``false``. A backend extension's factory is given the route's configuration
+    before those defaults, so on a kind it serves only the route's own ``true``
+    counts.
+    """
+    extension = base_kind in ADAPTER_FACTORIES
+    if base_kind == "openrouter" and not extension:
+        return True
+    if "include_usage_in_stream" in route:
+        return route["include_usage_in_stream"] is True
+    return base_kind in _STREAM_USAGE_DEFAULT_KINDS and not extension
+
+
+def adapter_asks_for_stream_usage(adapter: Any) -> bool:
+    """Whether a built adapter asks its upstream for usage in a stream.
+
+    The OpenAI-compatible adapter asks when its ``include_usage_in_stream`` is
+    on; OpenRouter's always asks (``OpenRouterAdapter._augment_payload``).
+    """
+    if isinstance(adapter, OpenRouterAdapter):
+        return True
+    return getattr(adapter.config, "include_usage_in_stream", False) is True
+
 
 #: The largest context or output length a catalog entry may declare.
 _MAX_TOKENS = 10_000_000
@@ -630,6 +668,13 @@ def _check_route(model: dict[str, Any], route: dict[str, Any], where: str) -> No
             "hides_reasoning is read by the OpenAI-compatible adapter; this route's kind "
             f"reports its reasoning itself ({where})"
         )
+    if route.get("hides_reasoning") and not _route_asks_for_stream_usage(base_kind, route):
+        # A stream that finishes is billed the usage it ends with or, with
+        # none, the adapter's estimate of the text it read, which leaves the
+        # hidden reasoning out; the floor is only for a stream cut off before
+        # that usage. Without usage the route would bill a stream it lets
+        # finish less than one the client leaves.
+        raise RegistryConfigError(f"{HIDES_REASONING_NEEDS_STREAM_USAGE} ({where})")
     _check_admission_json_formats(model, route, where)
     if route.get("embeddings_path") is not None:
         _check_embeddings_path(route["embeddings_path"], where)

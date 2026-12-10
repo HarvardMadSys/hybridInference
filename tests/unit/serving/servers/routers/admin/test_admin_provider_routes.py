@@ -33,7 +33,11 @@ from serving.reserved_models import ENV_RESERVED_MODELS
 from serving.servers.bootstrap import _EffectiveRouteRefreshState, _reload_effective_route_state
 from serving.servers.deps import AppServices, verify_admin_access
 from serving.servers.middleware.exception_handler import install_exception_handlers
-from serving.servers.registry import _make_adapter
+from serving.servers.registry import (
+    HIDES_REASONING_NEEDS_STREAM_USAGE,
+    _make_adapter,
+    _make_provider_id,
+)
 from serving.servers.routers.admin import provider_routes, reauthentication
 from serving.servers.routers.admin.provider_routes import (
     apply_persisted_provider_route_candidates,
@@ -732,6 +736,195 @@ def test_config_clone_keeps_reasoning_out_of_sight():
     for stripped in (False, True):
         values = provider_routes._config_to_dict(config, strip_route_capabilities=stripped)
         assert ModelConfig(**values).hides_reasoning is True
+
+
+#: A custom OpenAI-compatible provider, whose routes ask for no stream usage.
+PLAIN_PROVIDER = RuntimeProviderDefinition(
+    provider="acme",
+    display_name="Acme",
+    adapter_kind="openai_compat",
+    default_base_url="https://api.acme.test/v1",
+)
+TO_PLAIN_PROVIDER = {
+    "upstream_provider": "acme",
+    "base_url": "https://api.acme.test/v1",
+    "api_key_id": "db-acme",
+    "provider_model_id": "acme/model",
+}
+
+
+@pytest.fixture
+def reasoning_out_of_sight(admin_client):
+    """minimax-fast with routes that reason out of sight, and a provider that asks for no usage."""
+    _client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
+    for entry in route_executor.routes["minimax-fast"].raw_adapters:
+        entry[0].config.hides_reasoning = True
+    provider_registry.register_provider_definition(PLAIN_PROVIDER)
+    op_store.get_provider_key_full.return_value = ("acme", "acme-db-key-1234567890")
+    yield admin_client
+    provider_registry.unregister_provider_definition("acme")
+
+
+def _refused_for_stream_usage(response) -> None:
+    assert response.status_code == 422, response.text
+    detail = response.json()["detail"]
+    assert detail.startswith(HIDES_REASONING_NEEDS_STREAM_USAGE)
+    assert "include_usage_in_stream: true" in detail
+    assert "declare the route in the model catalog" in detail
+
+
+@pytest.mark.asyncio
+async def test_a_route_added_beside_hidden_reasoning_must_ask_for_stream_usage(
+    reasoning_out_of_sight,
+):
+    """It keeps the model's hides_reasoning but not its usage: a provider without usage is refused."""
+    client, op_store, route_executor, fake_routewise, verify_mock = reasoning_out_of_sight
+
+    response = await client.post(
+        "/admin/routing/provider-route-candidates/minimax-fast",
+        json={
+            "capabilities": RUNTIME_CAPABILITIES,
+            "route_type": "on_demand",
+            **TO_PLAIN_PROVIDER,
+            "weight": 1.0,
+        },
+        headers=AUTH,
+    )
+
+    _refused_for_stream_usage(response)
+    op_store.upsert_provider_route_candidate.assert_not_awaited()
+    verify_mock.assert_not_awaited()
+    assert len(route_executor.routes["minimax-fast"].raw_adapters) == 3
+    fake_routewise.refresh_route_table.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_route_added_beside_hidden_reasoning_keeps_it_where_usage_is_asked(
+    reasoning_out_of_sight,
+):
+    """MiniMax asks for usage by default: the route is added, its reasoning still out of sight."""
+    client, op_store, route_executor, _fake_routewise, _verify_mock = reasoning_out_of_sight
+    op_store.list_provider_keys_full.return_value = ["minimax-db-key-1234567890"]
+
+    response = await client.post(
+        "/admin/routing/provider-route-candidates/minimax-fast",
+        json={
+            "capabilities": RUNTIME_CAPABILITIES,
+            "route_type": "on_demand",
+            "upstream_provider": "minimax",
+            "base_url": "https://api.minimax.io/v1",
+            "provider_model_id": "MiniMax-M2.5",
+            "weight": 1.0,
+        },
+        headers=AUTH,
+    )
+
+    assert response.status_code == 200, response.text
+    added = route_executor.routes["minimax-fast"].raw_adapters[-1][0].config
+    assert added.hides_reasoning is True
+    assert added.include_usage_in_stream is True
+
+
+@pytest.mark.asyncio
+async def test_a_route_moved_off_a_provider_that_asks_for_usage_keeps_asking_or_is_refused(
+    reasoning_out_of_sight,
+):
+    """OpenRouter always asks for usage; the provider it would move to does not."""
+    client, op_store, route_executor, fake_routewise, verify_mock = reasoning_out_of_sight
+    path = "/admin/routing/provider-routes/minimax-fast/minimax-fast:openrouter[deepinfra]-api"
+    before = route_executor.routes["minimax-fast"].raw_adapters[2][0]
+
+    response = await client.put(path, json=TO_PLAIN_PROVIDER, headers=AUTH)
+
+    _refused_for_stream_usage(response)
+    op_store.upsert_provider_route_config.assert_not_awaited()
+    verify_mock.assert_not_awaited()
+    assert route_executor.routes["minimax-fast"].raw_adapters[2][0] is before
+    fake_routewise.refresh_route_table.assert_not_called()
+
+    # Another model of the same OpenRouter upstream keeps asking.
+    response = await client.put(
+        path,
+        json={
+            "upstream_provider": "openrouter",
+            "openrouter_provider": "deepinfra",
+            "base_url": "https://openrouter.ai/api/v1",
+            "provider_model_id": "minimax/minimax-m2.5-turbo",
+        },
+        headers=AUTH,
+    )
+
+    assert response.status_code == 200, response.text
+    assert route_executor.routes["minimax-fast"].raw_adapters[2][0].config.hides_reasoning is True
+
+
+#: A route saved to the provider that asks for no usage, as its stored row holds it.
+SAVED_TO_PLAIN_PROVIDER = {
+    "provider": "acme",
+    "openrouter_sort": None,
+    "base_url": TO_PLAIN_PROVIDER["base_url"],
+    "api_key_id": "db-acme",
+    "provider_model_id": "acme/model",
+    "quota_limit": None,
+    "concurrency_limit": None,
+    "updated_at": NOW,
+    "updated_by": "127.0.0.1",
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hides", [True, False])
+async def test_a_saved_route_added_beside_hidden_reasoning_without_usage_is_left_out(
+    reasoning_out_of_sight, hides
+):
+    """Start leaves it out and keeps its row, as any saved route that no longer validates."""
+    client, op_store, route_executor, _fake_routewise, _verify_mock = reasoning_out_of_sight
+    for entry in route_executor.routes["minimax-fast"].raw_adapters:
+        entry[0].config.hides_reasoning = hides
+    added_id = _make_provider_id("minimax-fast", "openai_compat", TO_PLAIN_PROVIDER["base_url"])
+    op_store.list_all_provider_route_candidates.return_value = [
+        {
+            **SAVED_TO_PLAIN_PROVIDER,
+            "model_id": "minimax-fast",
+            "route_id": added_id,
+            "route_type": "on_demand",
+            "weight": 1.0,
+        }
+    ]
+
+    await apply_persisted_provider_route_candidates(client.app.state.services, op_store)
+
+    served = [
+        provider_routes._route_id_for_entry(adapter, endpoint_id)
+        for adapter, _weight, endpoint_id in route_executor.routes["minimax-fast"].raw_adapters
+    ]
+    assert (added_id in served) is not hides
+    assert len(served) == (3 if hides else 4)
+    op_store.delete_provider_route_candidate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hides", [True, False])
+async def test_a_saved_move_of_hidden_reasoning_to_a_provider_without_usage_is_not_applied(
+    reasoning_out_of_sight, hides
+):
+    """Start serves the catalog target and keeps the row, as for any edit that no longer validates."""
+    client, op_store, route_executor, _fake_routewise, _verify_mock = reasoning_out_of_sight
+    for entry in route_executor.routes["minimax-fast"].raw_adapters:
+        entry[0].config.hides_reasoning = hides
+    moved_id = "minimax-fast:openrouter[deepinfra]-api"
+    op_store.list_all_provider_route_configs.return_value = [
+        {**SAVED_TO_PLAIN_PROVIDER, "model_id": "minimax-fast", "route_id": moved_id}
+    ]
+
+    await apply_persisted_provider_route_configs(client.app.state.services, op_store)
+
+    moved, _weight, endpoint_id = route_executor.routes["minimax-fast"].raw_adapters[2]
+    assert provider_routes._route_id_for_entry(moved, endpoint_id) == moved_id
+    assert moved.config.base_url == (
+        "https://openrouter.ai/api/v1" if hides else TO_PLAIN_PROVIDER["base_url"]
+    )
+    op_store.delete_provider_route_config.assert_not_awaited()
 
 
 @pytest.mark.asyncio
