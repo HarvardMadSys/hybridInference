@@ -15,9 +15,22 @@ answer. ``GET /collections`` answers :attr:`FakeQdrant.listing` with those
 collections added; every other request answers what
 :meth:`FakeQdrant.set_response` set.
 
+As Qdrant does, it applies the creates and deletes it takes one at a time, in
+the order it took them, and whatever becomes of their requests: a caller that
+stops waiting for one does not stop it. :meth:`FakeQdrant.busy` holds them all
+back, as a slow create would, and :meth:`FakeQdrant.settled` waits until they
+are applied.
+
 ``applies_strict_mode = False`` stands for a Qdrant that ignores strict mode,
 ``create_delay`` for the time Qdrant takes to create a collection, and
 ``while_creating`` for what another gateway process does meanwhile.
+``create_status = 500`` stands for a distributed Qdrant that answers a create
+it stopped waiting for with an error and applies it all the same (unless
+``applies_creates`` is False): the error is answered at once, before the
+create is applied when something holds it back. ``create_answer_delay`` stands
+for an answer that comes after the collection is made: past the caller's
+timeout, none at all. ``delete_status`` does the same for a delete: a 5xx is
+answered at once and the delete applied all the same, a 4xx refuses it.
 :data:`IDE_COLLECTION` is the collection the proxy exists for.
 """
 
@@ -33,7 +46,7 @@ from aiohttp import web
 from yarl import URL
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable
+    from collections.abc import AsyncIterator, Callable, Coroutine
 
 #: The collection Roo Code and Kilo Code create for a workspace, sized for bge-m3.
 IDE_COLLECTION: dict[str, Any] = {
@@ -85,6 +98,52 @@ class FakeQdrant:
         self.applies_strict_mode = True
         self.create_delay = 0.0
         self.while_creating: Callable[[str], None] | None = None
+        #: The status a valid create is answered with in place of 200 (or of
+        #: 409, for a name Qdrant holds): that of a create whose commit Qdrant
+        #: stopped waiting for, which it applies all the same unless
+        #: ``applies_creates`` is False. It is answered at once, without
+        #: waiting for the create to be applied.
+        self.create_status = 200
+        self.applies_creates = True
+        #: Seconds between making a collection and answering its create with
+        #: 200 or 409.
+        self.create_answer_delay = 0.0
+        #: The status a delete of a collection is answered with in place of
+        #: 200. A 5xx is that of a delete whose commit Qdrant stopped waiting
+        #: for: answered at once, and applied all the same. A 4xx is a refusal:
+        #: nothing is deleted.
+        self.delete_status = 200
+        #: Held while a create or a delete is applied, as Qdrant holds its
+        #: ``collection_create_lock``: one at a time, in the order taken.
+        self._collection_lock = asyncio.Lock()
+        #: The creates and deletes taken and not yet applied.
+        self._applying: set[asyncio.Task[Any]] = set()
+
+    async def settled(self) -> None:
+        """Wait until every create and delete the instance has taken is applied."""
+        while self._applying:
+            await asyncio.wait(set(self._applying))
+
+    @asynccontextmanager
+    async def busy(self) -> AsyncIterator[None]:
+        """Hold back every create and delete until the block ends, as a slow create would.
+
+        Those taken meanwhile are applied afterwards, in the order taken.
+        """
+        async with self._collection_lock:
+            yield
+
+    def _take(self, apply: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:
+        """Apply a create or a delete in turn, whatever becomes of the request that asked for it."""
+
+        async def in_turn() -> Any:
+            async with self._collection_lock:
+                return await apply
+
+        task = asyncio.ensure_future(in_turn())
+        self._applying.add(task)
+        task.add_done_callback(self._applying.discard)
+        return task
 
     def set_response(
         self, status: int = 200, body: bytes = b"{}", content_type: str = "application/json"
@@ -127,7 +186,10 @@ class FakeQdrant:
         timeout: Any = None,
         max_body_bytes: int | None = None,
     ) -> tuple[int, bytes, str]:
-        """Answer one request as ``AsyncHTTPClient.request`` does: status, body, content type."""
+        """Answer one request as ``AsyncHTTPClient.request`` does: status, body, content type.
+
+        As there, no answer within *timeout*'s total raises :class:`TimeoutError`.
+        """
         segments = qdrant_path(url)
         self.last_request = {
             "method": method,
@@ -138,6 +200,12 @@ class FakeQdrant:
             "max_body_bytes": max_body_bytes,
         }
         self.requests.append(self.last_request)
+        async with asyncio.timeout(getattr(timeout, "total", None)):
+            return await self._respond(method, segments, data)
+
+    async def _respond(
+        self, method: str, segments: list[str], data: bytes | None
+    ) -> tuple[int, bytes, str]:
         if method == "GET" and segments == ["collections"]:
             if not self.collections:
                 return 200, self.listing, "application/json"
@@ -154,6 +222,8 @@ class FakeQdrant:
     ) -> tuple[int, bytes, str] | None:
         if rest == "" and method == "PUT":
             return await self._create(name, data)
+        if rest == "" and method == "DELETE":
+            return await self._remove(name)
         held = self.collections.get(name)
         if held is None:
             return None
@@ -180,9 +250,6 @@ class FakeQdrant:
                     **strict_mode,
                 }
             return _answer(True)
-        if rest == "" and method == "DELETE":
-            del self.collections[name]
-            return _answer(True)
         if rest == "/index" and method == "PUT":
             index = json.loads(data) if data else {}
             held["payload_schema"][index["field_name"]] = {"params": index.get("field_schema")}
@@ -192,17 +259,56 @@ class FakeQdrant:
     async def _create(self, name: str, data: bytes | None) -> tuple[int, bytes, str]:
         if not 1 <= len(name) <= 255 or any(char in _REFUSED_NAME_CHARS for char in name):
             return _error(422, f"Validation error in path parameters: collection name {name!r}")
+        applying = self._take(self._apply_create(name, data))
+        if self.create_status != 200:
+            # Answered without waiting for the create, once it is queued:
+            # Qdrant has a create in its log before it stops waiting for it.
+            await asyncio.sleep(0)
+            return _error(
+                self.create_status,
+                "Service internal error: waiting for consensus operation commit failed",
+            )
+        exists = await asyncio.shield(applying)
+        if self.create_answer_delay:
+            await asyncio.sleep(self.create_answer_delay)
+        if exists:
+            return _error(409, f"Wrong input: Collection `{name}` already exists!")
+        return _answer(True)
+
+    async def _apply_create(self, name: str, data: bytes | None) -> bool:
+        """Make the collection unless the instance holds it already; whether it did hold it."""
         if self.create_delay:
             await asyncio.sleep(self.create_delay)
         if self.while_creating is not None:
             self.while_creating(name)
-        if name in self.names():
-            return _error(409, f"Wrong input: Collection `{name}` already exists!")
-        config = json.loads(data) if data else {}
-        if not self.applies_strict_mode:
-            config.pop("strict_mode_config", None)
-        self.collections[name] = {"config": config, "payload_schema": {}}
-        return _answer(True)
+        exists = name in self.names()
+        if not exists and self.applies_creates:
+            config = json.loads(data) if data else {}
+            if not self.applies_strict_mode:
+                config.pop("strict_mode_config", None)
+            self.collections[name] = {"config": config, "payload_schema": {}}
+        return exists
+
+    async def _remove(self, name: str) -> tuple[int, bytes, str] | None:
+        """Answer a delete of a collection: ``None`` for one the fake does not hold."""
+        if 400 <= self.delete_status < 500:
+            return _error(self.delete_status, f"Forbidden: collection `{name}` is not deleted")
+        applying = self._take(self._delete(name))
+        if self.delete_status != 200:
+            # As for a create: queued, then answered without waiting for it.
+            await asyncio.sleep(0)
+            return _error(
+                self.delete_status,
+                "Service internal error: waiting for consensus operation commit failed",
+            )
+        # Shielded: a caller that gives up ends its wait, not the delete.
+        if await asyncio.shield(applying):
+            return _answer(True)
+        return None
+
+    async def _delete(self, name: str) -> bool:
+        """Remove a collection created through the fake; whether it held one."""
+        return self.collections.pop(name, None) is not None
 
 
 @asynccontextmanager

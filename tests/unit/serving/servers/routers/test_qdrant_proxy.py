@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+from types import SimpleNamespace
+from typing import NamedTuple
 from unittest.mock import AsyncMock, patch
 from urllib.parse import quote, urlsplit
 
@@ -1610,6 +1612,363 @@ class TestCollectionCount:
         assert len(_owned(mock_upstream)) == limit
 
 
+class _Unconfirmed(NamedTuple):
+    """What the client gets for a create Qdrant did not confirm: a status, and words of its body."""
+
+    status: int
+    says: str
+
+
+def _unconfirmed_outcomes(mock_logger) -> list[str]:
+    """What the proxy logged it did with each create Qdrant did not confirm."""
+    return [
+        call.kwargs["extra"]["outcome"]
+        for call in mock_logger.info.call_args_list
+        if call.args[0] == "qdrant_proxy unconfirmed_create"
+    ]
+
+
+#: What the proxy logs of a delete of its own that Qdrant did not confirm.
+_REMOVAL_LINES = ("qdrant_proxy unconfirmed_delete", "qdrant_proxy collection_not_removed")
+
+
+def _removals(mock_logger) -> list[tuple[str, str]]:
+    """The level and line of each delete the proxy logged as unconfirmed or failed."""
+    return [
+        (level, call.args[0])
+        for level in ("info", "warning", "error")
+        for call in getattr(mock_logger, level).call_args_list
+        if call.args[0] in _REMOVAL_LINES
+    ]
+
+
+class TestUnconfirmedCreates:
+    """A create Qdrant answered with an error, or not in time, may have been made all the same.
+
+    A distributed Qdrant answers a create whose commit it stopped waiting for
+    with a 500, and applies it from its log all the same; an answer can also
+    come after the proxy stopped waiting. Either way the collection is checked
+    as after a 200, or deleted when it is not there yet: Qdrant may still be
+    applying the create, and applies the delete after it. The client gets
+    Qdrant's error, or a 502 for none.
+    """
+
+    @pytest.fixture(params=["server-error", "no-answer"])
+    def unconfirmed(self, request, monkeypatch, mock_upstream) -> _Unconfirmed:
+        """Qdrant makes the collection but answers its create with a 500, or too late."""
+        if request.param == "server-error":
+            mock_upstream.create_status = 500
+            return _Unconfirmed(500, "consensus operation commit failed")
+        monkeypatch.setattr(qdrant_proxy, "_UPSTREAM_TIMEOUT_S", 0.05)
+        mock_upstream.create_answer_delay = 5
+        return _Unconfirmed(502, "Qdrant backend unavailable")
+
+    @pytest.mark.asyncio
+    async def test_a_collection_made_within_the_share_is_checked_and_kept(
+        self, client: AsyncClient, mock_upstream, unconfirmed: _Unconfirmed
+    ):
+        name = _scoped("ws-1")
+
+        with patch("serving.servers.routers.qdrant_proxy.logger") as mock_logger:
+            resp = await client.put("/v1/qdrant/collections/ws-1", json=IDE_COLLECTION)
+
+        assert resp.status_code == unconfirmed.status
+        assert unconfirmed.says in resp.text
+        # Read back and counted again, as after a 200.
+        assert [(r["method"], r["path"]) for r in mock_upstream.requests] == [
+            ("GET", "/collections"),
+            ("PUT", f"/collections/{name}"),
+            ("GET", f"/collections/{name}"),
+            ("GET", "/collections"),
+        ]
+        assert mock_upstream.collections[name]["config"]["strict_mode_config"] == STRICT_MODE
+        assert _unconfirmed_outcomes(mock_logger) == ["kept"]
+
+        # Known to be bounded: the next upsert goes straight to it.
+        mock_upstream.requests.clear()
+        points = {"points": [{"id": 1, "vector": [0.015625] * 1024}]}
+        upsert = await client.put("/v1/qdrant/collections/ws-1/points", json=points)
+        assert upsert.status_code == status.HTTP_200_OK
+        assert [r["method"] for r in mock_upstream.requests] == ["PUT"]
+
+    @pytest.mark.asyncio
+    async def test_a_collection_made_past_the_share_is_deleted_again(
+        self, client: AsyncClient, mock_upstream, unconfirmed: _Unconfirmed
+    ):
+        limit = qdrant_proxy.MAX_COLLECTIONS_PER_USER
+        mock_upstream.listing = _listing(limit - 1)
+        theirs = _scoped("from-another-process")
+
+        # Another gateway process creates one for the account meanwhile.
+        def other_process(name: str) -> None:
+            mock_upstream.add_collection(theirs, strict_mode=STRICT_MODE)
+
+        mock_upstream.while_creating = other_process
+
+        with patch("serving.servers.routers.qdrant_proxy.logger") as mock_logger:
+            resp = await client.put("/v1/qdrant/collections/mine", json=IDE_COLLECTION)
+
+        assert resp.status_code == unconfirmed.status
+        assert unconfirmed.says in resp.text
+        assert _scoped("mine") not in mock_upstream.names()
+        assert mock_upstream.requests_to("DELETE", f"/collections/{_scoped('mine')}")
+        assert theirs in mock_upstream.names()
+        assert len(_owned(mock_upstream)) == limit
+        warnings = [call.args[0] for call in mock_logger.warning.call_args_list]
+        assert "qdrant_proxy collection_over_limit" in warnings
+        assert _unconfirmed_outcomes(mock_logger) == ["deleted: cannot be kept"]
+
+    @pytest.mark.asyncio
+    async def test_a_collection_qdrant_did_not_bound_is_deleted_again(
+        self, client: AsyncClient, mock_upstream, unconfirmed: _Unconfirmed
+    ):
+        mock_upstream.applies_strict_mode = False
+
+        with patch("serving.servers.routers.qdrant_proxy.logger") as mock_logger:
+            resp = await client.put("/v1/qdrant/collections/ws-1", json=IDE_COLLECTION)
+
+        assert resp.status_code == unconfirmed.status
+        assert unconfirmed.says in resp.text
+        assert _scoped("ws-1") not in mock_upstream.collections
+        assert mock_upstream.requests_to("DELETE", f"/collections/{_scoped('ws-1')}")
+        errors = [call.args[0] for call in mock_logger.error.call_args_list]
+        assert "qdrant_proxy strict_mode_not_applied" in errors
+        assert qdrant_proxy._bounded_collections == set()
+        assert _unconfirmed_outcomes(mock_logger) == ["deleted: cannot be kept"]
+
+    @pytest.mark.asyncio
+    async def test_a_collection_that_cannot_be_read_back_is_deleted_again(
+        self, client: AsyncClient, mock_upstream, monkeypatch, unconfirmed: _Unconfirmed
+    ):
+        answer = mock_upstream.request
+        name = _scoped("ws-1")
+
+        async def unreadable(method, url, **kwargs):
+            if method == "GET" and qdrant_path(url) == ["collections", name]:
+                raise aiohttp.ClientConnectionError("down")
+            return await answer(method, url, **kwargs)
+
+        monkeypatch.setattr(mock_upstream, "request", unreadable)
+
+        with patch("serving.servers.routers.qdrant_proxy.logger") as mock_logger:
+            resp = await client.put("/v1/qdrant/collections/ws-1", json=IDE_COLLECTION)
+
+        assert resp.status_code == unconfirmed.status
+        assert unconfirmed.says in resp.text
+        assert name not in mock_upstream.collections
+        assert _unconfirmed_outcomes(mock_logger) == ["deleted: cannot be read"]
+
+    @pytest.mark.asyncio
+    async def test_a_collection_not_there_is_deleted_all_the_same(
+        self, client: AsyncClient, mock_upstream, unconfirmed: _Unconfirmed
+    ):
+        """Qdrant may still be applying the create: it applies the delete after it."""
+        mock_upstream.applies_creates = False
+        mock_upstream.set_response(404, b'{"status":{"error":"Not found"}}')
+        name = _scoped("ws-1")
+
+        with patch("serving.servers.routers.qdrant_proxy.logger") as mock_logger:
+            resp = await client.put("/v1/qdrant/collections/ws-1", json=IDE_COLLECTION)
+
+        assert resp.status_code == unconfirmed.status
+        assert unconfirmed.says in resp.text
+        assert [(r["method"], r["path"]) for r in mock_upstream.requests] == [
+            ("GET", "/collections"),
+            ("PUT", f"/collections/{name}"),
+            ("GET", f"/collections/{name}"),
+            ("DELETE", f"/collections/{name}"),
+        ]
+        assert _unconfirmed_outcomes(mock_logger) == ["deleted: not there yet"]
+        # Qdrant's 404 for a delete of nothing is no failure.
+        assert _removals(mock_logger) == []
+
+    @pytest.mark.asyncio
+    async def test_creates_qdrant_applies_after_the_check_are_deleted_too(
+        self, client: AsyncClient, mock_upstream, monkeypatch, unconfirmed: _Unconfirmed
+    ):
+        """Qdrant is slow: the account's creates are applied only after the proxy looked for them.
+
+        Each create is counted while none of the others is there, so each is
+        let through at the account's last free place. Each is deleted all the
+        same, and Qdrant applies each delete after its create, even one the
+        proxy stopped waiting for: the account ends where it started.
+        """
+        limit = qdrant_proxy.MAX_COLLECTIONS_PER_USER
+        mock_upstream.listing = _listing(limit - 1)
+        mock_upstream.set_response(404, b'{"status":{"error":"Not found"}}')
+        monkeypatch.setattr(qdrant_proxy, "_UPSTREAM_TIMEOUT_S", 0.05)
+        names = [_scoped(f"late-{i}") for i in range(3)]
+
+        with patch("serving.servers.routers.qdrant_proxy.logger") as mock_logger:
+            async with mock_upstream.busy():
+                responses = [
+                    await client.put(f"/v1/qdrant/collections/late-{i}", json=IDE_COLLECTION)
+                    for i in range(len(names))
+                ]
+                assert not set(names) & set(mock_upstream.collections)
+        await mock_upstream.settled()
+
+        assert [r.status_code for r in responses] == [unconfirmed.status] * len(names)
+        assert len(_owned(mock_upstream)) == limit - 1
+        for name in names:
+            path = f"/collections/{name}"
+            sent = [r["method"] for r in mock_upstream.requests if r["path"] == path]
+            assert sent == ["PUT", "GET", "DELETE"]
+        # Each delete went unanswered in time and was applied after: logged as
+        # one Qdrant may still apply, not as one that failed.
+        assert _removals(mock_logger) == [("warning", "qdrant_proxy unconfirmed_delete")] * 3
+
+    @pytest.mark.asyncio
+    async def test_a_collection_the_account_keeps_is_left_alone(
+        self, client: AsyncClient, mock_upstream, unconfirmed: _Unconfirmed
+    ):
+        """An error does not say that the collection there is a new one: it is the account's."""
+        name = _scoped("ws-1")
+        # Made before strict mode: a check would find it unbounded.
+        mock_upstream.add_collection(name)
+
+        resp = await client.put("/v1/qdrant/collections/ws-1", json=IDE_COLLECTION)
+
+        assert resp.status_code == unconfirmed.status
+        assert unconfirmed.says in resp.text
+        assert name in mock_upstream.collections
+        assert [(r["method"], r["path"]) for r in mock_upstream.requests] == [
+            ("GET", "/collections"),
+            ("PUT", f"/collections/{name}"),
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("name", "refused"),
+        [
+            pytest.param("ws-1", status.HTTP_409_CONFLICT, id="exists"),
+            pytest.param("ws:1", status.HTTP_422_UNPROCESSABLE_CONTENT, id="invalid-name"),
+        ],
+    )
+    async def test_a_create_qdrant_refused_is_answered_as_it_is(
+        self, client: AsyncClient, mock_upstream, name: str, refused: int
+    ):
+        """A 4xx means nothing was made: Qdrant's answer, and no request of the proxy's own."""
+        scoped = _scoped(name)
+        if refused == status.HTTP_409_CONFLICT:
+            mock_upstream.add_collection(scoped, strict_mode=STRICT_MODE)
+
+        resp = await client.put(
+            f"/v1/qdrant/collections/{quote(name, safe='')}", json=IDE_COLLECTION
+        )
+
+        assert resp.status_code == refused
+        assert scoped in resp.json()["status"]["error"]
+        assert [(r["method"], r["path"]) for r in mock_upstream.requests] == [
+            ("GET", "/collections"),
+            ("PUT", f"/collections/{scoped}"),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_over_the_wire_a_create_answered_too_late_is_checked_and_kept(
+        self, client: AsyncClient, over_tcp: FakeQdrant, monkeypatch
+    ):
+        """The gateway's own HTTP client gives up on the create; Qdrant has made it meanwhile."""
+        from serving.config.settings import get_settings
+
+        # Wide margins, for a loaded runner: each request the proxy makes of its
+        # own has a second to be answered, and the create's answer comes a
+        # second after the proxy stopped waiting for it.
+        monkeypatch.setattr(qdrant_proxy, "_UPSTREAM_TIMEOUT_S", 1.0)
+        over_tcp.create_answer_delay = 2.0
+        workspace = "my workspace ü+1"
+        name = _scoped(workspace)
+
+        resp = await client.put(
+            f"/v1/qdrant/collections/{quote(workspace, safe='')}", json=IDE_COLLECTION
+        )
+
+        assert resp.status_code == status.HTTP_502_BAD_GATEWAY
+        assert over_tcp.collections[name]["config"]["strict_mode_config"] == STRICT_MODE
+        assert [(r["method"], r["path"]) for r in over_tcp.requests] == [
+            ("GET", "/collections"),
+            ("PUT", f"/collections/{name}"),
+            ("GET", f"/collections/{name}"),
+            ("GET", "/collections"),
+        ]
+        assert qdrant_proxy._bounded_collections == {
+            qdrant_proxy._collection_url(get_settings().qdrant_base_url, name)
+        }
+
+
+class TestRemovals:
+    """A collection the proxy cannot keep is deleted, and the delete logged by what Qdrant answered.
+
+    A delete Qdrant refused, or never got, leaves the collection in place
+    (``collection_not_removed``). One it did not answer in time, or answered
+    with a 5xx, may still be applied, as a distributed Qdrant applies a delete
+    whose commit it stopped waiting for (``unconfirmed_delete``).
+    """
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("answer", "logged", "stays"),
+        [
+            pytest.param("deleted", [], False, id="deleted"),
+            pytest.param(
+                "server-error",
+                [("warning", "qdrant_proxy unconfirmed_delete")],
+                False,
+                id="server-error",
+            ),
+            pytest.param(
+                "no-answer", [("warning", "qdrant_proxy unconfirmed_delete")], False, id="no-answer"
+            ),
+            pytest.param(
+                "refused", [("error", "qdrant_proxy collection_not_removed")], True, id="refused"
+            ),
+            pytest.param(
+                "not-sent", [("error", "qdrant_proxy collection_not_removed")], True, id="not-sent"
+            ),
+        ],
+    )
+    async def test_a_delete_is_logged_by_what_qdrant_answered(
+        self,
+        client: AsyncClient,
+        mock_upstream,
+        monkeypatch,
+        answer: str,
+        logged: list[tuple[str, str]],
+        stays: bool,
+    ):
+        # A Qdrant too old for strict mode makes the collection without it, so
+        # the proxy deletes it again.
+        mock_upstream.applies_strict_mode = False
+        name = _scoped("ws-1")
+        answered = mock_upstream.request
+        taken: list[asyncio.Future] = []
+
+        async def delete(method, url, **kwargs):
+            if method == "DELETE" and answer == "not-sent":
+                no_connection = SimpleNamespace(host="qdrant", port=6333, ssl=True)
+                raise aiohttp.ClientConnectorError(no_connection, ConnectionRefusedError(111, "no"))
+            if method == "DELETE" and answer == "no-answer":
+                # Qdrant takes the delete; its answer comes after the proxy stopped waiting.
+                taken.append(asyncio.ensure_future(answered(method, url, **kwargs)))
+                raise TimeoutError
+            return await answered(method, url, **kwargs)
+
+        monkeypatch.setattr(mock_upstream, "request", delete)
+        mock_upstream.delete_status = {"server-error": 500, "refused": 403}.get(answer, 200)
+
+        with patch("serving.servers.routers.qdrant_proxy.logger") as mock_logger:
+            resp = await client.put("/v1/qdrant/collections/ws-1", json=IDE_COLLECTION)
+        await asyncio.gather(*taken)
+        await mock_upstream.settled()
+
+        assert resp.status_code == status.HTTP_502_BAD_GATEWAY
+        assert "strict mode" in resp.json()["detail"]
+        reached = mock_upstream.requests_to("DELETE", f"/collections/{name}")
+        assert len(reached) == (0 if answer == "not-sent" else 1)
+        assert _removals(mock_logger) == logged
+        assert (name in mock_upstream.collections) is stays
+
+
 class TestCollectionNames:
     """Qdrant acts on the collection the proxy checked and counted, whatever its name."""
 
@@ -1821,6 +2180,7 @@ class TestForwardedQuery:
             ("POST", "points/scroll", {"limit": 5}, "timeout=0", ""),
             ("POST", "points/count", {}, "timeout=-1", ""),
             ("POST", "points/count", {}, "timeout=1e9", ""),
+            ("PATCH", "", {"on_disk_payload": True}, "timeout=5", "timeout=5"),
             ("DELETE", "", None, "timeout=600", "timeout=30"),
             ("GET", "", None, "anything=1", ""),
         ],
@@ -1847,6 +2207,18 @@ class TestForwardedQuery:
         upstream_path = f"/collections/{name}" + (f"/{path}" if path else "")
         [sent] = mock_upstream.requests_to(method, upstream_path)
         assert urlsplit(sent["url"]).query == forwarded
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("query", ["timeout=1", "timeout=30&wait=true", "wait=false"])
+    async def test_a_create_waits_as_long_as_qdrant_does(
+        self, client: AsyncClient, mock_upstream, query: str
+    ):
+        """A create Qdrant stops waiting for may still be applied: the client does not say when."""
+        resp = await client.put(f"/v1/qdrant/collections/new?{query}", json=IDE_COLLECTION)
+
+        assert resp.status_code == status.HTTP_200_OK
+        [sent] = mock_upstream.requests_to("PUT", f"/collections/{_scoped('new')}")
+        assert urlsplit(sent["url"]).query == ""
 
 
 class TestPayloadUpdates:

@@ -54,9 +54,15 @@ is bounded:
   :data:`MAX_PAYLOAD_INDEXES` payload indexes, of the types in
   :data:`_PAYLOAD_INDEX_TYPES`, kept on disk;
 - an account keeps at most :data:`MAX_COLLECTIONS_PER_USER` collections. Its
-  creates are serialized in the process, and every collection Qdrant makes is
-  followed by a count of the account's collections, so a create racing in
-  another process cannot keep one past the cap.
+  creates are serialized in the process, and a collection a create made is
+  read back and followed by a count of the account's collections, so a create
+  racing in another process cannot keep one past the cap. A distributed
+  Qdrant can apply a create it answered with an error, or not in time, so the
+  same follows any answer but a refusal (4xx), and a collection that is not
+  there yet is deleted: Qdrant applies the delete after the create. A delete
+  Qdrant refuses or never gets, or answers late and then does not apply, can
+  still leave one behind, uncounted, which may take the account past the cap;
+  each is logged (:func:`_delete_collection`).
 
 An account may thus keep :data:`MAX_COLLECTIONS_PER_USER` times one
 collection's limits. Nothing yet bounds its total across its collections -- a
@@ -269,7 +275,7 @@ _ALLOWED_ENDPOINTS: tuple[tuple[re.Pattern[str], dict[str, str]], ...] = (
     (re.compile(r"^collections$"), {"GET": "read"}),
     (
         re.compile(r"^collections/[^/]+$"),
-        {"GET": "read", "PUT": "configure", "PATCH": "configure", "DELETE": "configure"},
+        {"GET": "read", "PUT": "create", "PATCH": "configure", "DELETE": "configure"},
     ),
     # Points: retrieve by id (POST) and upsert (PUT); queries; delete
     (re.compile(r"^collections/[^/]+/points$"), {"POST": "query", "PUT": "write"}),
@@ -698,7 +704,11 @@ def _unscope_collection_info(body: bytes, user_id: str) -> bytes:
 
 
 def _endpoint_kind(normalized: str, method: str) -> str | None:
-    """The kind of an allowlisted request (``read``, ``query``, ``write``, ``configure``), else None."""
+    """The kind of an allowlisted request, else None.
+
+    One of ``read``, ``query``, ``write``, ``create`` and ``configure``: it
+    decides the query parameters forwarded (:func:`_forwarded_query`).
+    """
     for pattern, methods in _ALLOWED_ENDPOINTS:
         if pattern.match(normalized):
             return methods.get(method)
@@ -724,7 +734,11 @@ def _forwarded_query(kind: str, params: Mapping[str, str]) -> str:
     A write always waits until Qdrant has applied it: with ``wait=false``, as
     with no ``wait`` at all, Qdrant acknowledges a write once it is logged, so
     a client could queue writes without holding an in-flight slot. A query or a
-    collection change keeps its ``timeout``, held to :data:`_UPSTREAM_TIMEOUT_S`.
+    change to a collection keeps its ``timeout``, held to
+    :data:`_UPSTREAM_TIMEOUT_S`. A create does not: a distributed Qdrant answers
+    a create it stopped waiting for with an error and may still apply it later,
+    past the proxy's check of what the create made (:func:`_create_collection`),
+    and the client is not to choose how soon Qdrant stops waiting.
     """
     if kind == "write":
         return "wait=true"
@@ -889,21 +903,123 @@ def _collection_limit_reached() -> HTTPException:
     )
 
 
+#: What the proxy's own request to Qdrant raises when no answer comes back: the
+#: connection failed, the answer was cut short or too large, or it did not come
+#: within :data:`_UPSTREAM_TIMEOUT_S`.
+_NO_ANSWER = (aiohttp.ClientError, TimeoutError)
+
+#: Of :data:`_NO_ANSWER`, what is raised before the request reached Qdrant: no
+#: connection was made, so Qdrant never took it.
+_NOT_SENT = (aiohttp.ClientConnectorError, aiohttp.ConnectionTimeoutError)
+
+
+async def _remove(client: Any, url: str, headers: Mapping[str, str]) -> tuple[bool | None, int]:
+    """Send the proxy's own DELETE of *url*: whether Qdrant removed what it names, and the status.
+
+    True for a 2xx, or a 404: nothing is there. False when Qdrant refused the
+    delete (another 4xx) or never got it. None when it may still be applied:
+    Qdrant took it and did not answer in time, or answered with a 5xx -- a
+    distributed Qdrant answers a delete whose commit it stopped waiting for
+    with a 500, and applies it all the same. The status is 0 for no answer.
+    """
+    try:
+        status, _, _ = await _upstream(client, "DELETE", url, _key_only(headers))
+    except _NOT_SENT:
+        return False, 0
+    except _NO_ANSWER:
+        return None, 0
+    if 200 <= status < 300 or status == 404:
+        return True, status
+    return (None if status >= 500 else False), status
+
+
 async def _delete_collection(
     client: Any, base_url: str, headers: Mapping[str, str], scoped_name: str, request_id: str
 ) -> None:
-    """Delete a collection the proxy created and cannot keep; log it when that fails."""
+    """Delete a collection the proxy created and cannot keep; log it unless Qdrant confirms it.
+
+    A delete Qdrant refused, or never got, leaves the collection there:
+    ``collection_not_removed``. One it did not answer in time, or answered
+    with a 5xx, may still be applied: ``unconfirmed_delete``.
+    """
+    removed, status = await _remove(client, _collection_url(base_url, scoped_name), headers)
+    if removed:
+        return
+    extra = {"request_id": request_id, "collection": scoped_name, "upstream_status": status}
+    if removed is None:
+        logger.warning("qdrant_proxy unconfirmed_delete", extra=extra)
+    else:
+        logger.error("qdrant_proxy collection_not_removed", extra=extra)
+
+
+async def _why_not_kept(
+    client: Any,
+    base_url: str,
+    headers: Mapping[str, str],
+    scoped_name: str,
+    user_id: str,
+    request_id: str,
+    info: dict[str, Any] | None,
+) -> HTTPException | None:
+    """Why the collection a create made cannot be kept, or None when it can.
+
+    *info* is what Qdrant reports for the collection: it must hold
+    :data:`STRICT_MODE`, and the account must be within its share with the
+    collection counted.
+    """
+    if info is None or _loosened_limits(info):
+        return _strict_mode_not_applied(scoped_name, request_id, "the collection was not created")
+    owned = await _owned_collections(client, base_url, headers, user_id)
+    if len(owned) > MAX_COLLECTIONS_PER_USER:
+        logger.warning(
+            "qdrant_proxy collection_over_limit",
+            extra={"request_id": request_id, "collection": scoped_name},
+        )
+        return _collection_limit_reached()
+    return None
+
+
+async def _check_unconfirmed_create(
+    client: Any,
+    base_url: str,
+    headers: Mapping[str, str],
+    scoped_name: str,
+    user_id: str,
+    request_id: str,
+) -> None:
+    """Keep or delete what a create Qdrant neither confirmed nor refused may have made.
+
+    A collection that is there is checked as after a confirmed create
+    (:func:`_why_not_kept`), and kept if it can be. Any other is deleted: one
+    that cannot be kept or cannot be checked, and one that is not there yet,
+    as Qdrant may still be applying its create. Qdrant applies the delete
+    after that create -- one node takes a create and a delete of a collection
+    in turn, and a cluster commits them in the order they were proposed -- so
+    a create it applies late is not left unchecked and uncounted. What was
+    done is logged.
+    """
+    outcome = "kept"
     try:
-        status, _, _ = await _upstream(
-            client, "DELETE", _collection_url(base_url, scoped_name), _key_only(headers)
-        )
-    except (aiohttp.ClientError, TimeoutError, UpstreamPayloadTooLarge):
-        status = 0
-    if not (200 <= status < 300 or status == 404):
-        logger.error(
-            "qdrant_proxy collection_not_removed",
-            extra={"request_id": request_id, "collection": scoped_name, "upstream_status": status},
-        )
+        info = await _collection_info(client, base_url, headers, scoped_name)
+        if info is None:
+            outcome = "deleted: not there yet"
+        else:
+            refusal = await _why_not_kept(
+                client, base_url, headers, scoped_name, user_id, request_id, info
+            )
+            if refusal is not None:
+                outcome = "deleted: cannot be kept"
+    except (HTTPException, *_NO_ANSWER):
+        # Qdrant cannot be read: what it may have made is not kept unchecked.
+        outcome = "deleted: cannot be read"
+    logger.info(
+        "qdrant_proxy unconfirmed_create",
+        extra={"request_id": request_id, "collection": scoped_name, "outcome": outcome},
+    )
+    if outcome == "kept":
+        _remember_bounded(_collection_url(base_url, scoped_name))
+    else:
+        await _delete_collection(client, base_url, headers, scoped_name, request_id)
 
 
 async def _create_collection(
@@ -919,13 +1035,36 @@ async def _create_collection(
 
     One create at a time per account in this process: the count read before
     it is the count it changes. A name the account keeps already is let past
-    a full share, for Qdrant to answer that it exists. Whenever Qdrant does
-    make a collection, the proxy reads back its strict mode and counts the
-    account's collections again -- for creates racing in another process, and
-    for a delete racing this create of a name the account had. A collection
-    that cannot be kept -- Qdrant did not bound it, or the account went past
-    its share -- is deleted again and the request refused, as is one whose
-    create was cut short before it was checked.
+    a full share, for Qdrant to answer that it exists.
+
+    Only a 4xx says Qdrant made nothing, and it is answered as it is. Any other
+    answer, or none, may come with the collection made: a distributed Qdrant
+    answers a create it stopped waiting for with an error, and may still apply
+    it. Whenever this request may have made the collection -- after a 2xx, and
+    after an error or no answer for a name the account did not keep -- the
+    proxy reads back its strict mode and counts the account's collections
+    again, for creates racing in another process and for a delete racing this
+    create of a name the account had. A collection that cannot be kept --
+    Qdrant did not bound it, or the account went past its share -- is deleted
+    again, as is one whose create was cut short before it was checked. After a
+    2xx the request is then refused; after an error the client gets that
+    error, or a 502 for no answer, whatever the check found.
+
+    After an error, a collection that is not there yet is deleted as well
+    (:func:`_check_unconfirmed_create`): Qdrant may still be applying the
+    create, and applies the delete after it. A delete Qdrant refuses or never
+    gets leaves such a create to be applied unchecked and uncounted, which can
+    take the account past its share while Qdrant is slow
+    (``collection_not_removed``); one it does not answer in time, or answers
+    with a 5xx, may still be applied, and leaves it only if it is not
+    (``unconfirmed_delete``). Both are logged (:func:`_delete_collection`).
+
+    After an error for a name the account kept, nothing is checked: the
+    collection there is most likely the one it had. A delete of that name
+    racing the create (deletes do not take the account's lock) can let it make
+    a new collection unchecked; that one was sent with the proxy's strict mode
+    and takes the place of one the account had, so the account keeps no more
+    collections than before.
     """
     async with _account_lock(user_id):
         owned = await _owned_collections(client, base_url, headers, user_id)
@@ -933,25 +1072,37 @@ async def _create_collection(
         if not existed and len(owned) >= MAX_COLLECTIONS_PER_USER:
             raise _collection_limit_reached()
         # Whether this request may have made the collection: until Qdrant
-        # answers, a create of a name the account did not keep may have.
+        # says that it did (2xx) or that it did not (4xx), a create of a name
+        # the account did not keep may have.
         made = not existed
         try:
-            status, body, content_type = await send()
-            made = 200 <= status < 300
-            if not made:
+            try:
+                status, body, content_type = await send()
+            except _NO_ANSWER:
+                # No answer is no refusal: kept or deleted there, not again below.
+                if made:
+                    await _check_unconfirmed_create(
+                        client, base_url, headers, scoped_name, user_id, request_id
+                    )
+                    made = False
+                raise
+            if 400 <= status < 500:
+                # Refused: nothing was made.
                 return status, body, content_type
+            if not 200 <= status < 300:
+                # Neither made nor refused, as far as the answer says.
+                if made:
+                    await _check_unconfirmed_create(
+                        client, base_url, headers, scoped_name, user_id, request_id
+                    )
+                return status, body, content_type
+            made = True
             info = await _collection_info(client, base_url, headers, scoped_name)
-            if info is None or _loosened_limits(info):
-                raise _strict_mode_not_applied(
-                    scoped_name, request_id, "the collection was not created"
-                )
-            owned = await _owned_collections(client, base_url, headers, user_id)
-            if len(owned) > MAX_COLLECTIONS_PER_USER:
-                logger.warning(
-                    "qdrant_proxy collection_over_limit",
-                    extra={"request_id": request_id, "collection": scoped_name},
-                )
-                raise _collection_limit_reached()
+            refusal = await _why_not_kept(
+                client, base_url, headers, scoped_name, user_id, request_id, info
+            )
+            if refusal is not None:
+                raise refusal
         except BaseException:
             # Cancelled too, even while Qdrant makes it: a collection that was
             # not checked is not kept. The request's deadline (TimeoutMiddleware)

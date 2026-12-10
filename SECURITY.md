@@ -174,9 +174,21 @@ instance hold (the limits are constants in
 `apps/backend/serving/servers/routers/qdrant_proxy.py`):
 
 - at most 100 collections, and 16 requests in flight in each gateway process.
-  A write waits until Qdrant has applied it, whatever the client asked, or
-  until the proxy stops waiting after 30 seconds: Qdrant may still be applying
-  a write whose slot was given back;
+  The proxy reads a new collection back and counts the account's collections
+  again, and deletes it when the account is past its share, when Qdrant did
+  not bound it (below) or when it cannot be read back. A distributed Qdrant
+  can answer a create with an error, or not in time, and still apply it
+  later, so the same follows any answer but a refusal (4xx), and a collection
+  not there yet is deleted too: Qdrant applies the delete after the create.
+  Nothing is checked after an error for a name the account already keeps, and
+  a client's `timeout` on a create is not forwarded. A delete Qdrant refused,
+  or never got, is logged as `qdrant_proxy collection_not_removed`: the
+  collection stays, and can take the account past its share. One it did not
+  answer in time, or answered with a 5xx, is logged as
+  `qdrant_proxy unconfirmed_delete`: Qdrant may still apply it, and the
+  collection stays if it does not. A write waits until Qdrant has applied it,
+  whatever the client asked, or until the proxy stops waiting after 30 seconds:
+  Qdrant may still be applying a write whose slot was given back;
 - vectors of at most 4096 dimensions, at most 4 named vectors a collection, and
   no multivectors, sparse vectors or copy of another collection (`init_from`).
   Vectors, their HNSW graph and payloads are kept on disk, and the graph is
