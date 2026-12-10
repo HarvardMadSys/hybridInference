@@ -86,7 +86,7 @@ after the name is resolved:
 - The issuer may be on a private or loopback address, such as a provider on the
   organization's own network, while `ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS` is
   on, as it is by default. With it off, the issuer must be on a public address:
-  see [Providers tab](configuration.md#providers-tab).
+  see [Routing tab](configuration.md#routing-tab).
 - The token, JWKS and UserInfo endpoints may be on a private or loopback
   address only when the issuer answered from one. A discovery document served
   from a public address cannot send the gateway, and the client secret with it,
