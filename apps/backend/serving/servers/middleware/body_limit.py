@@ -33,9 +33,11 @@ legitimate caller. The few control routes that do take a large body read it
 only once the caller is authenticated (:mod:`serving.servers.request_body`)
 and keep the general limit (:data:`AUTHENTICATED_BODY_PATHS`).
 
-Registered as the innermost middleware, inside CORS, so the 413 carries the
-CORS headers a browser needs to read it, and inside the request-id and
-request-log middlewares, so it is logged like any other response.
+Registered inside every middleware but
+:mod:`~serving.servers.middleware.body_unicode`, which judges only a body this
+one let through: inside CORS, so the 413 carries the CORS headers a browser
+needs to read it, and inside the request-id and request-log middlewares, so it
+is logged like any other response.
 """
 
 from __future__ import annotations

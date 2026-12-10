@@ -50,6 +50,13 @@ the database gets a 400 instead of a 500, saying that the text holds a
 character that cannot be stored. The log names the database error, never the
 text.
 
+Nor can it store a lone surrogate (U+D800 to U+DFFF without the other half of
+its pair): UTF-8 cannot encode one, and `jsonb` refuses its escape. A request
+body that holds one, as a `\ud800` escape or as raw bytes, gets a 400 before
+its route has all of it; see
+[the middleware list](architecture.md#1-middleware). An escaped pair, the way
+JSON writes an emoji, is one character and is stored as before.
+
 ## How the schema is created
 
 The migrations in `apps/backend/migrations/` create and change every table. A

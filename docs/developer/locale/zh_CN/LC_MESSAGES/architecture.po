@@ -144,9 +144,9 @@ msgstr "1\\. 中间件"
 
 #: ../developer/architecture.md:87
 msgid ""
-"`create_app()` in `apps/backend/serving/servers/app.py` registers ten "
+"`create_app()` in `apps/backend/serving/servers/app.py` registers eleven "
 "middlewares. From the outside in:"
-msgstr "`apps/backend/serving/servers/app.py` 中的 `create_app()` 注册了十个中间件。从外到内依次是："
+msgstr "`apps/backend/serving/servers/app.py` 中的 `create_app()` 注册了十一个中间件。从外到内依次是："
 
 #: ../developer/architecture.md:90
 msgid "`NoSniffMiddleware`: adds `X-Content-Type-Options: nosniff`."
@@ -218,6 +218,20 @@ msgid ""
 "read it only after authentication."
 msgstr ""
 "`RequestBodyLimitMiddleware`：请求体超过 `REQUEST_MAX_BODY_MB`（默认 32 MiB）时返回 `413`，先按 `Content-Length` 检查，字节到达时再检查一次。批量上传改用 `BATCH_MAX_BODY_MB`。控制类路由的上限是 256 KiB（`/auth/`、`/user/`、`/internal/`、`/v1/identity/`、`/v1/auth/`、`/v1/batch_webhook`）或 1 MiB（`/admin/`），因为 FastAPI 会在认证之前解码请求体。少数需要大请求体的路由只在认证之后才读取它。"
+
+#: ../developer/architecture.md:113
+msgid ""
+"`RequestBodyUnicodeMiddleware`: `400` for a body that holds a lone "
+"surrogate (U+D800 to U+DFFF without the other half of its pair, such as a"
+" `\\ud800` escape), before the route has all of it. UTF-8 cannot encode "
+"one, so the route would fail wherever it next stored, hashed or repeated "
+"that text. An escaped pair, as JSON writes an emoji, is one character and"
+" passes. Batch uploads check their own requests."
+msgstr ""
+"`RequestBodyUnicodeMiddleware`：请求体含有孤立代理项（U+D800 到 U+DFFF "
+"之间、缺少配对另一半的码位，例如单独的 `\\ud800` 转义）时，在路由读完请求体之前返回 `400`。UTF-8 "
+"无法编码孤立代理项，路由下一次存储、哈希或回显这段文本时就会出错。转义写出的完整代理对（JSON 用它来写 "
+"emoji）是一个字符，照常通过。批量上传自行检查其中的每个请求。"
 
 #: ../developer/architecture.md:114
 msgid ""

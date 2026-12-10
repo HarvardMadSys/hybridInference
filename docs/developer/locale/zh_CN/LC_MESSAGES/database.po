@@ -220,6 +220,20 @@ msgstr ""
 "PostgreSQL 无法在文本中存储 NUL 字符（U+0000），也无法在 `jsonb` 中存储 NUL 对应的 `\\u0000` "
 "转义。在任何路由上，请求的文本把这样的字符带到数据库时，都会返回 400 而不是 500，说明文本含有无法存储的字符。日志只记下数据库错误的名称，从不记录文本本身。"
 
+#: ../developer/database.md:53
+msgid ""
+"Nor can it store a lone surrogate (U+D800 to U+DFFF without the other "
+"half of its pair): UTF-8 cannot encode one, and `jsonb` refuses its "
+"escape. A request body that holds one, as a `\\ud800` escape or as raw "
+"bytes, gets a 400 before its route has all of it; see [the middleware "
+"list](architecture.md#1-middleware). An escaped pair, the way JSON writes"
+" an emoji, is one character and is stored as before."
+msgstr ""
+"PostgreSQL 也无法存储孤立代理项（U+D800 到 U+DFFF 之间、缺少配对另一半的码位）：UTF-8 无法编码它，`jsonb` "
+"也拒绝它的转义。请求体含有孤立代理项时，无论是 `\\ud800` 转义还是原始字节，都会在路由读完请求体之前返回 "
+"400；参见[中间件列表](architecture.md#1-middleware)。转义写出的完整代理对（JSON 用它来写 "
+"emoji）是一个字符，照常存储。"
+
 #: ../developer/database.md:47
 msgid "How the schema is created"
 msgstr "表结构是怎么创建出来的"

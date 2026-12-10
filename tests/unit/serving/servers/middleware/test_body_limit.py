@@ -294,14 +294,16 @@ def test_the_registered_default_is_the_middleware_default() -> None:
     assert entry.minimum == 1
 
 
-def test_the_application_installs_the_limit_innermost() -> None:
+def test_the_application_installs_the_limit_inside_all_but_the_unicode_check() -> None:
     from serving.servers.app import create_app
+    from serving.servers.middleware.body_unicode import RequestBodyUnicodeMiddleware
     from serving.servers.middleware.cors import SettingsCORSMiddleware
 
     middleware = [entry.cls for entry in create_app().user_middleware]
     # user_middleware lists the outermost first: the limit sits inside CORS
-    # (so its 413 carries CORS headers) and inside every other middleware.
-    assert middleware[-1] is RequestBodyLimitMiddleware
+    # (so its 413 carries CORS headers) and inside every other middleware but
+    # the Unicode check, which sits inside it to judge only a body within it.
+    assert middleware[-2:] == [RequestBodyLimitMiddleware, RequestBodyUnicodeMiddleware]
     assert middleware.index(SettingsCORSMiddleware) < middleware.index(RequestBodyLimitMiddleware)
 
 

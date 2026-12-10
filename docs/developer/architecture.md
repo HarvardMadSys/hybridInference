@@ -84,7 +84,7 @@ reference path; the other inference surfaces reuse its parts.
 
 ### 1. Middleware
 
-`create_app()` in `apps/backend/serving/servers/app.py` registers ten
+`create_app()` in `apps/backend/serving/servers/app.py` registers eleven
 middlewares. From the outside in:
 
 1. `NoSniffMiddleware`: adds `X-Content-Type-Options: nosniff`.
@@ -110,6 +110,12 @@ middlewares. From the outside in:
     `/v1/batch_webhook`) or 1 MiB (`/admin/`), because FastAPI decodes a body
     before authentication runs. The few routes that need a large body read it
     only after authentication.
+11. `RequestBodyUnicodeMiddleware`: `400` for a body that holds a lone
+    surrogate (U+D800 to U+DFFF without the other half of its pair, such as a
+    `\ud800` escape), before the route has all of it. UTF-8 cannot encode one,
+    so the route would fail wherever it next stored, hashed or repeated that
+    text. An escaped pair, as JSON writes an emoji, is one character and
+    passes. Batch uploads check their own requests.
 
 Never add a middleware that buffers response bodies: it breaks Server-Sent
 Events streaming.

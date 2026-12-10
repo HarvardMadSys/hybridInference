@@ -13,6 +13,7 @@ from . import allocator, bootstrap, restart
 from .handoff import HandoffMiddleware
 from .idle_connection import install_idle_connection_timeout
 from .middleware.body_limit import RequestBodyLimitMiddleware
+from .middleware.body_unicode import RequestBodyUnicodeMiddleware
 from .middleware.cors import SettingsCORSMiddleware
 from .middleware.error import FallbackErrorMiddleware, install_error_handlers
 from .middleware.exception_handler import install_exception_handlers
@@ -137,11 +138,19 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
 
-    # Request body limit (REQUEST_MAX_BODY_MB): registered first, so it is the
-    # innermost middleware. Its 413 then passes out through CORS, which a
-    # browser needs to read it, and through the request-id and request-log
-    # middlewares like any other response. It never buffers a body or touches a
-    # response it did not write, so streams are unaffected.
+    # A request body that holds a lone surrogate, text no UTF-8 can encode, is
+    # refused with 400 before a route has all of it. Registered first, so it is
+    # the innermost middleware: it judges only a body the limit below let
+    # through. It reads no more of a body than the route does and never touches
+    # a response it did not write, so streams are unaffected.
+    app.add_middleware(RequestBodyUnicodeMiddleware)
+
+    # Request body limit (REQUEST_MAX_BODY_MB): registered next, inside every
+    # middleware but the one above. Its 413 then passes out through CORS, which
+    # a browser needs to read it, and through the request-id and request-log
+    # middlewares like any other response, as does the 400 above. It never
+    # buffers a body or touches a response it did not write, so streams are
+    # unaffected.
     app.add_middleware(RequestBodyLimitMiddleware)
 
     # A trailing slash on /v1 and /anthropic gets the console's bare-path 308
