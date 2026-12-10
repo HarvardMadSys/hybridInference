@@ -181,12 +181,13 @@ async def test_its_statements_read_no_further_than_the_window(pool):
 async def test_a_page_of_long_errors_does_not_hold_the_loop(pool, monkeypatch):
     """A full page of rows whose stored errors are long runs is scrubbed in a fraction of a second.
 
-    Each row's error is scrubbed on the event loop as the page is built. The
+    Each row's error is scrubbed in a worker thread as the page is built. The
     patterns that took time quadratic in a run of spaces or of dotted labels
     spent about a quarter of a second on one 4096-character row, so a page of
     200 held the gateway's only event loop for most of a minute. A run of
     bracketed numbers costs the linear ones most, as each has the shape of an
-    IP literal that ``ipaddress`` refuses by raising.
+    IP literal that ``ipaddress`` refuses by raising. The time is counted for
+    the whole process, as the page is built off the event loop.
     """
     pool, users = pool
     monkeypatch.setattr(user_routes, "RECENT_REQUESTS_WINDOW", 1000)
@@ -210,9 +211,9 @@ async def test_a_page_of_long_errors_does_not_hold_the_loop(pool, monkeypatch):
             ],
         )
 
-    started = time.thread_time()
+    started = time.process_time()
     page = await _page(pool, user, limit=200)
-    elapsed = time.thread_time() - started
+    elapsed = time.process_time() - started
 
     assert len(page.requests) == 200
     assert all(row.error and len(row.error) <= 500 for row in page.requests)

@@ -17,6 +17,7 @@ connection. We verify:
 
 from __future__ import annotations
 
+import threading
 import time
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -422,14 +423,15 @@ async def test_a_model_queued_answer_is_marked_though_its_error_is_scrubbed():
 
 @pytest.mark.asyncio
 async def test_a_page_of_long_errors_is_scrubbed_in_a_fraction_of_a_second():
-    """Each row's stored error is scrubbed as the page is built, on the event loop.
+    """Each row's stored error is scrubbed as the page is built, in a worker thread.
 
     The error a row stores is up to 4096 characters of what the caller sent. The
     patterns that took time quadratic in a run of spaces or of dotted labels
     spent about a quarter of a second on one such row: a page of 200 held the
     gateway's only event loop for most of a minute. A run of bracketed numbers
     costs the linear ones most, as each has the shape of an IP literal that
-    ``ipaddress`` refuses by raising.
+    ``ipaddress`` refuses by raising. The page is built off the event loop, so
+    the time is counted for the whole process.
     """
     runs = [" ", "a.", "a-", "1.", "a.b-", "\t\n", "[1]"]
     width = LOGGED_ERROR_MAX_CHARS - len("Model 'ab' not found")
@@ -445,7 +447,7 @@ async def test_a_page_of_long_errors_is_scrubbed_in_a_fraction_of_a_second():
     conn.fetchrow = AsyncMock(return_value={"total": len(rows), "capped": False})
     conn.fetch = AsyncMock(return_value=rows)
 
-    started = time.thread_time()
+    started = time.process_time()
     page = await user_routes.get_recent_requests(
         limit=200,
         offset=0,
@@ -455,11 +457,45 @@ async def test_a_page_of_long_errors_is_scrubbed_in_a_fraction_of_a_second():
         db_logger=_db_logger(conn),
         op_store=None,
     )
-    elapsed = time.thread_time() - started
+    elapsed = time.process_time() - started
 
     assert len(page.requests) == 200
     assert all(item.error and len(item.error) <= 500 for item in page.requests)
     assert elapsed < 2.0
+
+
+@pytest.mark.asyncio
+async def test_a_page_is_scrubbed_off_the_event_loop(monkeypatch):
+    """A caller can raise what scrubbing a page costs, so no other request waits on it."""
+    scrubbed_on: set[int] = set()
+    scrub = user_routes.user_safe_error_for_log
+
+    def recording_scrub(raw, status_code):
+        scrubbed_on.add(threading.get_ident())
+        return scrub(raw, status_code)
+
+    monkeypatch.setattr(user_routes, "user_safe_error_for_log", recording_scrub)
+    rows = [
+        _row(request_id=f"req-{index}", status_code=502, error="upstream failed")
+        for index in range(3)
+    ]
+    conn = AsyncMock()
+    conn.fetchrow = AsyncMock(return_value={"total": len(rows), "capped": False})
+    conn.fetch = AsyncMock(return_value=rows)
+
+    page = await user_routes.get_recent_requests(
+        limit=50,
+        offset=0,
+        model_id=None,
+        key_prefix=None,
+        current_user={"user_id": "user-1"},
+        db_logger=_db_logger(conn),
+        op_store=None,
+    )
+
+    assert [item.request_id for item in page.requests] == ["req-0", "req-1", "req-2"]
+    assert scrubbed_on
+    assert threading.get_ident() not in scrubbed_on
 
 
 def _db_logger(conn):

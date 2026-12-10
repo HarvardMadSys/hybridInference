@@ -1,5 +1,6 @@
 """User dashboard routes for API key management and usage statistics."""
 
+import asyncio
 import json
 import time
 from collections import OrderedDict
@@ -1685,6 +1686,49 @@ async def change_password(
     )
 
 
+def _recent_request_items(
+    rows: Iterable[Any], prefixes: Mapping[str, str]
+) -> list[RecentRequestItem]:
+    """Build a page of ``/user/recent-requests`` items, scrubbing each row's stored error.
+
+    A page holds up to 200 rows, and each row's error up to
+    ``serving.storage.bounded_log.LOGGED_ERROR_MAX_CHARS`` of text a caller can
+    make an upstream answer with, so scrubbing a page costs CPU time the caller
+    can raise. :func:`get_recent_requests` runs this in a worker thread, off
+    the event loop that serves every other request.
+    """
+    return [
+        RecentRequestItem(
+            request_id=row["request_id"],
+            model_id=row["model_id"],
+            provider="auto" if row["is_auto"] else row["provider"],
+            timestamp=row["timestamp"],
+            status_code=row["status_code"],
+            latency_ms=row["latency_ms"],
+            ttft_ms=row["ttft_ms"],
+            stream=row["stream"],
+            prompt_tokens=row["prompt_tokens"],
+            completion_tokens=row["completion_tokens"],
+            reasoning_tokens=row["reasoning_tokens"],
+            cache_read_tokens=row["cache_read_tokens"],
+            cache_write_tokens=row["cache_write_tokens"],
+            total_tokens=row["total_tokens"],
+            cost_usd=float(row["cost_usd"]) if row["cost_usd"] is not None else None,
+            error=(
+                generic_message_for_status(row["status_code"])
+                if row["is_auto"] and row["error"] and row["status_code"] is not None
+                else user_safe_error_for_log(row["error"], row["status_code"])
+            ),
+            model_queued=is_model_queued_log_error(row["error"]),
+            routewise=None if row["is_auto"] else _shown_routewise(row["routewise"]),
+            request_type=row["request_type"],
+            key_prefix=prefixes.get(row["api_key_id"]) if row["api_key_id"] else None,
+            **primary_amounts(row),
+        )
+        for row in rows
+    ]
+
+
 @router.get("/recent-requests", response_model=RecentRequestsResponse)
 async def get_recent_requests(
     limit: int = 50,
@@ -1793,36 +1837,7 @@ async def get_recent_requests(
             )
             return RecentRequestsResponse(requests=[], total=0, limit=limit, offset=offset)
 
-    requests = [
-        RecentRequestItem(
-            request_id=row["request_id"],
-            model_id=row["model_id"],
-            provider="auto" if row["is_auto"] else row["provider"],
-            timestamp=row["timestamp"],
-            status_code=row["status_code"],
-            latency_ms=row["latency_ms"],
-            ttft_ms=row["ttft_ms"],
-            stream=row["stream"],
-            prompt_tokens=row["prompt_tokens"],
-            completion_tokens=row["completion_tokens"],
-            reasoning_tokens=row["reasoning_tokens"],
-            cache_read_tokens=row["cache_read_tokens"],
-            cache_write_tokens=row["cache_write_tokens"],
-            total_tokens=row["total_tokens"],
-            cost_usd=float(row["cost_usd"]) if row["cost_usd"] is not None else None,
-            error=(
-                generic_message_for_status(row["status_code"])
-                if row["is_auto"] and row["error"] and row["status_code"] is not None
-                else user_safe_error_for_log(row["error"], row["status_code"])
-            ),
-            model_queued=is_model_queued_log_error(row["error"]),
-            routewise=None if row["is_auto"] else _shown_routewise(row["routewise"]),
-            request_type=row["request_type"],
-            key_prefix=prefixes.get(row["api_key_id"]) if row["api_key_id"] else None,
-            **primary_amounts(row),
-        )
-        for row in rows
-    ]
+    requests = await asyncio.to_thread(_recent_request_items, rows, prefixes)
 
     return RecentRequestsResponse(
         requests=requests, total=total, total_capped=total_capped, limit=limit, offset=offset
