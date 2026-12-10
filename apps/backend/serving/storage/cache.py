@@ -936,10 +936,6 @@ class CachedOperationalStore(OperationalStore):
             expires_at=expires_at,
         )
 
-    async def get_session_by_token_hash(self, token_hash: str) -> Row | None:
-        """Delegate to wrapped store."""
-        return await self._store.get_session_by_token_hash(token_hash)
-
     async def rotate_session(
         self, session_id: str, *, new_refresh_token_hash: str, new_jti: str
     ) -> None:

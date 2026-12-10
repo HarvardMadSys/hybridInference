@@ -3325,16 +3325,6 @@ class PostgresOperationalStore(
                 False,
             )
 
-    async def get_session_by_token_hash(self, token_hash: str) -> Row | None:
-        """Fetch session row by refresh_token_hash."""
-        async with self._pool.acquire() as conn:
-            row = await conn.fetchrow(
-                "SELECT id, user_id, sid, expires_at, revoked "
-                "FROM auth_sessions WHERE refresh_token_hash = $1",
-                token_hash,
-            )
-        return dict(row) if row else None
-
     async def session_is_live(self, user_id: str, sid: str) -> bool:
         """Whether *user_id*'s session *sid* exists, unrevoked and unexpired.
 

@@ -1241,13 +1241,6 @@ class OperationalStore(ABC):
         """Insert a new auth session."""
 
     @abstractmethod
-    async def get_session_by_token_hash(self, token_hash: str) -> Row | None:
-        """Fetch session row by refresh_token_hash.
-
-        Returns: ``user_id, expires_at, revoked``.
-        """
-
-    @abstractmethod
     async def session_is_live(self, user_id: str, sid: str) -> bool:
         """Whether *user_id*'s auth session *sid* may still authorize a request.
 

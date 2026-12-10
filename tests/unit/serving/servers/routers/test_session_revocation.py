@@ -231,8 +231,6 @@ async def test_signing_out_ends_the_session_a_stolen_cookie_keeps_refreshing(app
     Signing out now ends the session the owner's token was issued for, which
     is the session the copy refreshes.
     """
-    # A cookie naming no browser session is looked up as a legacy one, too.
-    op_store.get_session_by_token_hash = AsyncMock(return_value=None)
     async with _browser(app) as owner, _browser(app) as thief:
         token = await _sign_in(owner)
         thief.cookies.update(owner.cookies)

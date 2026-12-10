@@ -466,8 +466,7 @@ async def test_phone_session_sets_session_timestamp_and_success_event_atomically
     assert not (await _create_phone_session(phone_store, user_id, phone="+8613900139000"))[0]
     created, session_id = await _create_phone_session(phone_store, user_id)
     assert created
-    session = await phone_store.get_session_by_token_hash(f"refresh-{session_id}")
-    assert session["user_id"] == user_id and session["revoked"] is False
+    assert await phone_store.session_is_live(user_id, f"sid-{session_id}")
     assert (await phone_store.get_user_by_id(user_id))["last_login_at"] is not None
     async with phone_store._pool.acquire() as conn:
         events = await conn.fetch(

@@ -4,9 +4,8 @@ Run with: make test-db
 """
 
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from unittest.mock import AsyncMock
-from uuid import uuid4
 
 import pytest
 import pytest_asyncio
@@ -16,7 +15,7 @@ from httpx import ASGITransport, AsyncClient
 from serving.auth.two_factor import client_environment
 from serving.servers.deps import AppServices
 from serving.servers.routers import internal
-from serving.servers.routers.auth_routes import hash_refresh_token
+from tests.fixtures.auth_helpers import sign_in_on_new_browser
 
 pytest_plugins = ["tests.fixtures.auth_backend"]
 
@@ -26,18 +25,6 @@ pytestmark = pytest.mark.dbtest
 async def _set_user_role(op_store, user_id: str, role: str) -> None:
     """Update the user's role for a test scenario."""
     await op_store.update_user_fields(user_id, role=role)
-
-
-async def _create_refresh_session(op_store, user_id: str, refresh_token: str) -> None:
-    """Insert a valid refresh session for the given user."""
-    await op_store.create_session(
-        session_id=str(uuid4()),
-        user_id=user_id,
-        refresh_token_hash=hash_refresh_token(refresh_token),
-        jti=str(uuid4()),
-        sid=str(uuid4()),
-        expires_at=datetime.now(UTC) + timedelta(days=1),
-    )
 
 
 @pytest_asyncio.fixture
@@ -75,9 +62,8 @@ class TestVerifyAdmin:
     ) -> None:
         """Admin sessions should pass the admin check."""
         operational_store, _, _, _ = auth_backend
-        refresh_token = "test-refresh-admin"
         await _set_user_role(operational_store, test_user["id"], "admin")
-        await _create_refresh_session(operational_store, test_user["id"], refresh_token)
+        refresh_token, _sid = await sign_in_on_new_browser(operational_store, test_user["id"])
 
         response = await internal_client.get(
             "/internal/verify-admin",
@@ -95,9 +81,8 @@ class TestVerifyAdmin:
     ) -> None:
         """Internal sessions should not pass the admin check."""
         operational_store, _, _, _ = auth_backend
-        refresh_token = "test-refresh-internal"
         await _set_user_role(operational_store, test_user["id"], "internal")
-        await _create_refresh_session(operational_store, test_user["id"], refresh_token)
+        refresh_token, _sid = await sign_in_on_new_browser(operational_store, test_user["id"])
 
         response = await internal_client.get(
             "/internal/verify-admin",
@@ -113,7 +98,7 @@ class TestVerifyAdmin:
         internal_client: AsyncClient,
         auth_backend,
     ) -> None:
-        """Unknown refresh tokens should be rejected."""
+        """A cookie that names no browser is rejected."""
         response = await internal_client.get(
             "/internal/verify-admin",
             cookies={"refresh_token": "missing-session"},
@@ -124,7 +109,7 @@ class TestVerifyAdmin:
 
 
 class TestVerifyAdminRefusesWhatCannotOpenPgAdmin:
-    """Every way a pre-browser-session cookie must fail the pgAdmin gate.
+    """Every way a browser's cookie must fail the pgAdmin gate.
 
     pgAdmin is the whole database, and the console's proxy admits on this 200
     alone, so each refusal below is an access-control guarantee.
@@ -132,16 +117,8 @@ class TestVerifyAdminRefusesWhatCannotOpenPgAdmin:
 
     @staticmethod
     async def _admin_with_session(op_store, user_id: str, *, expires_in: timedelta) -> str:
-        token = f"test-refresh-{uuid4()}"
         await _set_user_role(op_store, user_id, "admin")
-        await op_store.create_session(
-            session_id=str(uuid4()),
-            user_id=user_id,
-            refresh_token_hash=hash_refresh_token(token),
-            jti=str(uuid4()),
-            sid=str(uuid4()),
-            expires_at=datetime.now(UTC) + expires_in,
-        )
+        token, _sid = await sign_in_on_new_browser(op_store, user_id, expires_in=expires_in)
         return token
 
     @pytest.mark.asyncio
@@ -178,7 +155,7 @@ class TestVerifyAdminRefusesWhatCannotOpenPgAdmin:
             "/internal/verify-admin", cookies={"refresh_token": token}
         )
         assert response.status_code == 401
-        assert response.json()["detail"] == "Session revoked."
+        assert response.json()["detail"] == "Invalid session."
 
     @pytest.mark.asyncio
     async def test_an_expired_admin_session_is_refused(
@@ -193,7 +170,7 @@ class TestVerifyAdminRefusesWhatCannotOpenPgAdmin:
             "/internal/verify-admin", cookies={"refresh_token": token}
         )
         assert response.status_code == 401
-        assert response.json()["detail"] == "Session expired."
+        assert response.json()["detail"] == "Invalid session."
 
     @pytest.mark.asyncio
     async def test_no_cookie_is_refused(self, internal_client: AsyncClient) -> None:
@@ -206,8 +183,7 @@ class TestVerifyAdminRefusesWhatCannotOpenPgAdmin:
         self, internal_client: AsyncClient, auth_backend, test_user
     ) -> None:
         operational_store, _, _, _ = auth_backend
-        token = f"test-refresh-{uuid4()}"
-        await _create_refresh_session(operational_store, test_user["id"], token)
+        token, _sid = await sign_in_on_new_browser(operational_store, test_user["id"])
 
         response = await internal_client.get(
             "/internal/verify-admin", cookies={"refresh_token": token}
@@ -238,17 +214,8 @@ class TestVerifyAdminAsksWhatTheAdminApiAsks:
 
     @staticmethod
     async def _admin_session(op_store, user_id: str) -> tuple[str, str]:
-        token, sid = f"test-refresh-{uuid4()}", str(uuid4())
         await _set_user_role(op_store, user_id, "admin")
-        await op_store.create_session(
-            session_id=str(uuid4()),
-            user_id=user_id,
-            refresh_token_hash=hash_refresh_token(token),
-            jti=str(uuid4()),
-            sid=sid,
-            expires_at=datetime.now(UTC) + timedelta(days=1),
-        )
-        return token, sid
+        return await sign_in_on_new_browser(op_store, user_id)
 
     async def _gate(self, client: AsyncClient, token: str, user_agent: str | None = None):
         headers = {"user-agent": user_agent} if user_agent else {}

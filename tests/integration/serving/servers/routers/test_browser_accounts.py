@@ -275,28 +275,21 @@ async def test_deleting_a_user_takes_it_off_every_browser(
 
 
 @pytest.mark.asyncio
-async def test_a_cookie_from_before_browser_sessions_is_upgraded_once(
-    browser, auth_backend, test_user
-):
+async def test_a_single_account_refresh_cookie_signs_nobody_in(browser, auth_backend, test_user):
+    """A cookie that is one account's refresh token, not a browser's, names nothing."""
     operational_store, _, _, _ = auth_backend
     await operational_store.create_session(
         session_id=str(uuid4()),
         user_id=test_user["id"],
-        refresh_token_hash=hash_refresh_token("legacy-refresh"),
+        refresh_token_hash=hash_refresh_token("single-account-refresh"),
         jti=str(uuid4()),
         sid=str(uuid4()),
         expires_at=datetime.now(UTC) + timedelta(days=1),
     )
-    browser.cookie = "legacy-refresh"
+    browser.cookie = "single-account-refresh"
 
-    assert await browser.refreshed_subject() == test_user["id"]
-    assert browser.cookie not in (None, "legacy-refresh")
-    assert ids(await browser.accounts()) == [test_user["id"]]
-
-    # The old value names nothing now, so it cannot be upgraded a second time.
-    replay = Browser(browser.client)
-    replay.cookie = "legacy-refresh"
-    assert await replay.refreshed_subject() is None
+    assert await browser.refreshed_subject() is None
+    assert ids(await browser.accounts()) == []
 
 
 @pytest.mark.asyncio
