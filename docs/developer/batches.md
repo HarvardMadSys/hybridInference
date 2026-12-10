@@ -372,7 +372,7 @@ batch = client.batches.create(
 - A batch keeps its version (`anthropic_version` in the batch object), and every request is checked and run under it. Under `2026-10-21`, `temperature`, `top_p` and `top_k` are refused, as are document blocks in assistant messages and citations on user text.
 - Reading, listing, cancelling, deleting and downloading need no version header.
 - `anthropic-beta` is refused, and a request body cannot carry `betas`.
-- A request the gateway cannot run as written refuses the whole batch: server tools, Files API sources, MCP servers, containers, a `cache_control` marker other than an `ephemeral` one with the default five-minute lifetime (a longer cache is billed above the route's cache-write price), and any parameter the model's route cannot carry, such as extended thinking, cache control or structured output on a non-Anthropic backend. Nothing is silently dropped.
+- A request the gateway cannot run as written refuses the whole batch: server tools, Files API sources, MCP servers, containers, a `cache_control` marker other than an `ephemeral` one with the default five-minute lifetime (a longer cache is billed above the route's cache-write price), a `service_tier` other than `auto` or `standard_only`, and any parameter the model's route cannot carry, such as extended thinking, cache control or structured output on a non-Anthropic backend. Nothing is silently dropped.
 
 Each request is one inference turn. A result that asks for a tool call is for your program to carry out and send back in a new request; the gateway never runs your tools.
 

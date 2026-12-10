@@ -33,13 +33,18 @@ Auto models are refused for every target: a batch names a specific model.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
 
 from routing.model_selection import AUTO_MODEL_ID, AUTO_MODEL_PREFIX, is_auto_model_id
-from serving.adapters.anthropic import cache_marker_refusal, long_cache_lifetime
+from serving.adapters.anthropic import (
+    cache_marker_refusal,
+    long_cache_lifetime,
+    service_tier_refusal,
+)
 from serving.adapters.anthropic_aliases import resolve_anthropic_alias
 from serving.adapters.reasoning_effort import declared_public_levels
 from serving.auto_mode import auto_mode_for
@@ -73,7 +78,7 @@ from serving.storage.batch_store import (
     TARGET_MESSAGES,
     TARGET_RESPONSES,
 )
-from serving.utils.errors import summarize_validation_error
+from serving.utils.errors import echoed_value, summarize_validation_error
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -158,6 +163,22 @@ def _label(value: Any) -> str:
     if isinstance(value, str):
         return repr(value[:80])
     return f"of JSON type {type(value).__name__}"
+
+
+#: A key a refusal names as it is. Any other is the caller's text and is shown
+#: escaped (``echoed_value``), so that a key cannot add a line to the message or
+#: to the log that records it.
+_PLAIN_KEY = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+#: How many refused keys a refusal names before it counts the rest.
+_KEYS_NAMED = 5
+
+
+def _keys(keys: list[str]) -> str:
+    """Refused top-level keys as a refusal names them: plain ones as they are, others escaped."""
+    named = [key if _PLAIN_KEY.fullmatch(key) else echoed_value(key) for key in keys[:_KEYS_NAMED]]
+    if len(keys) > _KEYS_NAMED:
+        named.append(f"and {len(keys) - _KEYS_NAMED} more")
+    return ", ".join(named)
 
 
 def _responses_tools_problem(tools: Any) -> str | None:
@@ -288,7 +309,12 @@ def native_messages_problem(body: dict[str, Any]) -> str | None:
     """
     unknown = sorted(set(body) - _NATIVE_TOP_LEVEL)
     if unknown:
-        return f"{', '.join(unknown)}: not supported in Messages batch requests"
+        return f"{_keys(unknown)}: not supported in Messages batch requests"
+    # A tier the passthrough would refuse is refused when the batch is created,
+    # rather than when the item runs.
+    tier_refused = service_tier_refusal(body.get("service_tier"))
+    if tier_refused:
+        return tier_refused
     if body.get("stream"):
         return "stream: must not be true in a batch"
     problem = _tools_problem(body.get("tools"), translated=False)
@@ -342,7 +368,7 @@ def openai_translation_problem(body: dict[str, Any], adapter: Any = None) -> str
     """
     unknown = sorted(set(body) - _TRANSLATED_TOP_LEVEL)
     if unknown:
-        return f"{', '.join(unknown)}: needs a native Anthropic route"
+        return f"{_keys(unknown)}: needs a native Anthropic route"
     problem = _tools_problem(body.get("tools"), translated=True)
     if problem:
         return problem
@@ -763,7 +789,7 @@ async def _admit_responses(body: dict[str, Any], ctx: AdmissionContext) -> str:
     unknown = sorted(set(body) - _RESPONSES_KEYS)
     if unknown:
         raise ItemRejected(
-            "invalid_request", f"{', '.join(unknown)}: not supported in batch Responses requests"
+            "invalid_request", f"{_keys(unknown)}: not supported in batch Responses requests"
         )
     if body.get("store") is True:
         raise ItemRejected(

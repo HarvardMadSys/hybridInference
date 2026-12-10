@@ -476,11 +476,61 @@ def test_a_cache_lifetime_in_a_batch_is_named_once_whatever_its_type(ttl, named)
     )
 
 
+@pytest.mark.parametrize("tier", ["priority", "flex", "", 1, {"tier": "auto"}])
+def test_messages_batch_requests_refuse_a_service_tier_the_passthrough_refuses(tier):
+    """Refused when the batch is created, not only when the item runs."""
+    body = {
+        "model": "m",
+        "max_tokens": 10,
+        "messages": [{"role": "user", "content": "hi"}],
+        "service_tier": tier,
+    }
+
+    assert targets.native_messages_problem(body) == (
+        f"`service_tier` {tier!r} is not available through this gateway, which forwards "
+        "only `auto` and `standard_only`."
+    )
+    for accepted in ("auto", "standard_only", None):
+        assert targets.native_messages_problem({**body, "service_tier": accepted}) is None
+
+
+_FORGED_KEY = "x\n[ERROR] forged"
+
+
+def test_a_refused_key_is_named_escaped_and_the_rest_counted():
+    """A key is the caller's text: one that is not a plain name cannot add a line."""
+    body = {"model": "m", "max_tokens": 10, "messages": [{"role": "user", "content": "hi"}]}
+    seven = {_FORGED_KEY: 1, **{f"k{n}": 1 for n in range(6)}}
+    long_key = "k" * 65
+
+    assert targets.native_messages_problem({**body, **seven}) == (
+        "k0, k1, k2, k3, k4, and 2 more: not supported in Messages batch requests"
+    )
+    assert targets.native_messages_problem({**body, _FORGED_KEY: 1}) == (
+        "'x\\n[ERROR] forged': not supported in Messages batch requests"
+    )
+    assert targets.openai_translation_problem({**body, _FORGED_KEY: 1}) == (
+        "'x\\n[ERROR] forged': needs a native Anthropic route"
+    )
+    assert targets.native_messages_problem({**body, long_key: 1}) == (
+        f"'{'k' * 62}…: not supported in Messages batch requests"
+    )
+
+
 async def _admit_responses(body: dict[str, Any]) -> None:
     ctx = SimpleNamespace(
         _models={}, routes={}, services=None, user_ctx={}, visibility_resolver=None
     )
     await targets._admit_responses({"model": "m", "input": "hi", **body}, ctx)
+
+
+async def test_a_refused_responses_key_is_named_escaped():
+    with pytest.raises(targets.ItemRejected) as refused:
+        await _admit_responses({_FORGED_KEY: 1})
+
+    assert refused.value.message == (
+        "'x\\n[ERROR] forged': not supported in batch Responses requests"
+    )
 
 
 @pytest.mark.parametrize(
