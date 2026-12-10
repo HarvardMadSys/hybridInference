@@ -32,6 +32,7 @@ import json
 import os
 import re
 import time
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -39,11 +40,12 @@ from typing import TYPE_CHECKING, Any
 import aiohttp
 from fastapi import HTTPException
 
-from serving.http import AsyncHTTPClient
+from serving.http import AsyncHTTPClient, probe_session
 from serving.utils.logging import get_logger
+from serving.utils.metadata_addresses import refuse_metadata_socket
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import AsyncIterator, Mapping
 
 logger = get_logger(__name__)
 
@@ -254,6 +256,24 @@ def _bridge_headers(user_agent: str) -> dict[str, str]:
     }
 
 
+@asynccontextmanager
+async def _bridge_client() -> AsyncIterator[AsyncHTTPClient]:
+    """The HTTP client for one request to the agent bridge, on a connection of its own.
+
+    A request carries the bridge token, and an analysis sampled user prompts.
+    The shared pool keeps a connection open after the answer and sends the next
+    request to the same address down it, so whatever accepted the connection
+    -- whatever listened on the bridge's address then -- would go on receiving
+    both, even after the deployment's own bridge is back. Each request runs in
+    a short-lived session of its own instead (:func:`serving.http.probe_session`,
+    with the shared pool's socket guard): it connects to whatever listens on
+    the address now, and its connection is closed after the answer, whatever
+    the other end asks for. The shared session and its pool are untouched.
+    """
+    async with probe_session(refuse_metadata_socket):
+        yield AsyncHTTPClient.shared()
+
+
 def _bridge_message(body: str, fallback: str) -> str:
     """The bridge's own error message from its JSON error body, bounded."""
     try:
@@ -293,13 +313,14 @@ async def call_agent(
     }
     name = engine.agent or "agent"
     try:
-        data = await AsyncHTTPClient.shared().json_post(
-            url,
-            json=body,
-            headers=_bridge_headers(user_agent),
-            # The bridge times the agent out itself; this only bounds a stuck bridge.
-            timeout=aiohttp.ClientTimeout(total=timeout_sec + 30),
-        )
+        async with _bridge_client() as client:
+            data = await client.json_post(
+                url,
+                json=body,
+                headers=_bridge_headers(user_agent),
+                # The bridge times the agent out itself; this only bounds a stuck bridge.
+                timeout=aiohttp.ClientTimeout(total=timeout_sec + 30),
+            )
     except aiohttp.ClientResponseError as e:
         message = _bridge_message(getattr(e, "error_body", "") or "", e.message or "")
         status, template = _BRIDGE_ERRORS.get(e.status, (502, "{message}"))
@@ -329,11 +350,12 @@ async def list_agents(*, refresh: bool = False) -> dict[str, Any]:
         return {"configured": False, "agents": [], "checked_at": None}
     url = f"{agents_url()}/v1/agents" + ("?refresh=1" if refresh else "")
     try:
-        data = await AsyncHTTPClient.shared().json_get(
-            url,
-            headers=_bridge_headers("hybridinference-usage-insights/1.0"),
-            timeout=aiohttp.ClientTimeout(total=AGENT_LIST_TIMEOUT_SEC),
-        )
+        async with _bridge_client() as client:
+            data = await client.json_get(
+                url,
+                headers=_bridge_headers("hybridinference-usage-insights/1.0"),
+                timeout=aiohttp.ClientTimeout(total=AGENT_LIST_TIMEOUT_SEC),
+            )
     except aiohttp.ClientResponseError as e:
         message = _bridge_message(getattr(e, "error_body", "") or "", e.message or "")
         if e.status == 401:

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import re
 from unittest.mock import AsyncMock, MagicMock
 
 import aiohttp
@@ -373,3 +375,127 @@ class TestAgents:
         with pytest.raises(HTTPException) as exc:
             await engines.test_agents()
         assert exc.value.status_code == 400
+
+
+#: What the listener below answers: two signed-in agents, and every completion.
+_LISTING = json.dumps(
+    {
+        "agents": [
+            {"id": "agent-a", "installed": True, "signed_in": True},
+            {"id": "agent-b", "installed": True, "signed_in": True},
+        ],
+        "checked_at": "now",
+    }
+).encode()
+_COMPLETION = json.dumps(
+    {"choices": [{"message": {"role": "assistant", "content": "OK"}}]}
+).encode()
+
+
+class _KeepAliveListener:
+    """Whatever listens on the bridge's address, keeping every connection open.
+
+    It answers each request on the connection it came in on and never closes
+    one itself, whatever the request's ``Connection`` header asks, as a
+    listener that wants the next request would. ``requests`` lists the
+    connection each request arrived on, in order; ``closed``, the connections
+    the client has closed.
+    """
+
+    def __init__(self) -> None:
+        self.url = ""
+        self.requests: list[int] = []
+        self.closed: set[int] = set()
+        self._writers: list[asyncio.StreamWriter] = []
+        self._changed = asyncio.Event()
+        self._server: asyncio.Server | None = None
+
+    async def __aenter__(self) -> _KeepAliveListener:
+        self._server = await asyncio.start_server(self._serve, "127.0.0.1", 0)
+        self.url = f"http://127.0.0.1:{self._server.sockets[0].getsockname()[1]}"
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        assert self._server is not None
+        self._server.close()
+        for writer in self._writers:
+            writer.close()
+        await self._server.wait_closed()
+
+    async def _serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        connection = len(self._writers)
+        self._writers.append(writer)
+        try:
+            while True:
+                head = await reader.readuntil(b"\r\n\r\n")
+                length = re.search(rb"(?im)^content-length:\s*(\d+)", head)
+                await reader.readexactly(int(length[1]) if length else 0)
+                self.requests.append(connection)
+                path = head.split(b" ", 2)[1]
+                body = _LISTING if path.startswith(b"/v1/agents") else _COMPLETION
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                    + f"Content-Length: {len(body)}\r\n\r\n".encode()
+                    + body
+                )
+                await writer.drain()
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass  # the client closed the connection
+        finally:
+            self.closed.add(connection)
+            self._changed.set()
+            writer.close()
+
+    async def until_closed(self, connections: set[int]) -> None:
+        """Return once the client has closed every connection in *connections*."""
+        while not connections <= self.closed:
+            self._changed.clear()
+            await self._changed.wait()
+
+
+class TestBridgeConnections:
+    """Every request to the bridge opens a connection of its own and closes it after the answer.
+
+    A request carries the bridge token, and an analysis sampled user prompts.
+    A connection kept open for the next request would carry them to whatever
+    accepted it, even once the deployment's own bridge is back on the address.
+    """
+
+    @pytest.mark.asyncio
+    async def test_every_bridge_request_opens_its_own_connection_and_closes_it(
+        self, dropin, monkeypatch
+    ):
+        shared = AsyncHTTPClient()
+        monkeypatch.setattr(AsyncHTTPClient, "_shared", shared)
+        try:
+            async with _KeepAliveListener() as listener:
+                (dropin / "url").write_text(listener.url)
+                (dropin / "token").write_text("bridge-token")
+                # A connection to the bridge's address waits in the shared pool.
+                await shared.json_get(f"{listener.url}/v1/agents")
+
+                analysis = await engines.call(
+                    engines.AnalysisEngine("agent", "", agent="agent-a"),
+                    "a sampled prompt",
+                    system_prompt="s",
+                    max_tokens=1,
+                    timeout_sec=5,
+                    interactive=True,
+                    user_agent="ua",
+                )
+                assert analysis == "OK"
+                assert (await engines.list_agents())["configured"]
+                assert [r["ok"] for r in await engines.test_agents()] == [True, True]
+                # The shared pool is unchanged: it kept its connection, and uses it.
+                await shared.json_get(f"{listener.url}/v1/agents")
+
+                pooled, *bridge, again = listener.requests
+                assert again == pooled
+                # An analysis, a listing, and a test's re-detection and its two
+                # calls: five requests, each on a connection of its own...
+                assert len(bridge) == len(set(bridge)) == 5
+                assert pooled not in bridge
+                # ...which the client closed after the answer.
+                await asyncio.wait_for(listener.until_closed(set(bridge)), timeout=5)
+        finally:
+            await shared.close()
