@@ -309,6 +309,11 @@ async def signup(
     in once it is followed. Without the requirement it signs in at once, and its
     address is still proven only by such a link.
 
+    An address another account holds is refused with 409, and so is an
+    ``ADMIN_EMAILS`` address, with the same answer: an administrator's account
+    is made another way (``docs/developer/deployment.md``), never with a
+    password whoever reached this endpoint first chose.
+
     Per-IP signup rate limits are configurable via
     settings.signup_rate_limit_per_hour and signup_rate_limit_per_day.
 
@@ -379,9 +384,14 @@ async def signup(
     if not op_store:
         raise HTTPException(status_code=500, detail="Database not available")
 
-    # Check if email already exists
+    # Check if email already exists. An ADMIN_EMAILS address gets the same
+    # answer: its account becomes an administrator once the address is
+    # proven, and here whoever signs up chooses its password, not the
+    # address's owner, whose click on the verification link would then raise
+    # it. Decided after the lookup either way, so neither the answer nor its
+    # timing tells a listed address from a taken one.
     existing_user = await op_store.get_user_by_email(body.email)
-    if existing_user:
+    if existing_user or is_admin_email(body.email):
         raise HTTPException(status_code=409, detail="Registration failed. Please try again.")
 
     # Determine initial status from the admin-editable signup domain

@@ -136,11 +136,8 @@ async def test_a_listed_address_is_refused_and_promotes_nobody(
     assert (me.json()["role"], me.json()["is_admin"]) == ("free", False)
     assert await _role(op_store, requester["id"]) == "free"
 
-    # The address stays free for its owner to sign up with.
-    signup = await auth_app_client.post(
-        "/auth/signup", json=create_signup_request(email=LISTED, password="Owner-Pass-12345")
-    )
-    assert signup.status_code == 201, signup.text
+    # The address stays free: no account holds it.
+    assert await op_store.get_user_by_email(LISTED) is None
 
 
 async def test_a_link_for_an_address_listed_after_it_was_sent_binds_nothing(

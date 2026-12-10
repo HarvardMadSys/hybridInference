@@ -1969,6 +1969,28 @@ msgstr ""
 "创建的账号，其地址也算已验证。注册从不把地址标为已验证。`signup_require_email_verification` "
 "关闭时，账号不用证明地址也能登录，其 **Account Settings** 页面会提供给该地址发送验证链接的按钮。"
 
+#: ../developer/deployment.md:713
+msgid ""
+"Public sign-up refuses a listed address, whether or not verification is "
+"on, and answers as it answers an address another account holds: whoever "
+"signs up chooses the password, and the owner's click on the verification "
+"link would make that account an administrator. Give a new administrator "
+"an account another way:"
+msgstr ""
+"无论是否开启验证，公开注册都会拒绝列出的地址，答复与其他账号已占用的地址相同：注册的人自己选定密码，而地址主人一点验证链接，就会把那个账号设为管理员。请用其他方式给新管理员一个账号："
+
+#: ../developer/deployment.md:718
+msgid "create it on the host with `ops/admin/create_admin.py`;"
+msgstr "在主机上用 `ops/admin/create_admin.py` 创建；"
+
+#: ../developer/deployment.md:719
+msgid "let its owner sign up and verify the address, then list the address;"
+msgstr "让地址的主人先注册并验证地址，再列出该地址；"
+
+#: ../developer/deployment.md:720
+msgid "give an existing account the role in **Admin → Users**."
+msgstr "在 **Admin → Users** 中把角色授予一个已有账号。"
+
 #: ../developer/deployment.md:707
 msgid ""
 "**Account Settings → Email Address** (`POST /auth/email/bind`) mails the "

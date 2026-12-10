@@ -809,6 +809,15 @@ never marks an address verified. With `signup_require_email_verification` off an
 account signs in without proving its address, and its **Account Settings** page
 offers to mail it the link.
 
+Public sign-up refuses a listed address, whether or not verification is on, and
+answers as it answers an address another account holds: whoever signs up
+chooses the password, and the owner's click on the verification link would make
+that account an administrator. Give a new administrator an account another way:
+
+- create it on the host with `ops/admin/create_admin.py`;
+- let its owner sign up and verify the address, then list the address;
+- give an existing account the role in **Admin → Users**.
+
 With `ADMIN_TWO_FACTOR_REQUIRED` on, a listed account is made an administrator
 only once it has an authenticator, as **Admin → Users** gives the role only
 then. Until it has one it signs in with its own role, and its
