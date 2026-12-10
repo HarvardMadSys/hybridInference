@@ -101,7 +101,7 @@ class TestDeleteUserInvalidation:
         inner.get_user_by_id.return_value = {"id": "u1", "status": "active"}
         await cached.get_user_by_id("u1")
 
-        await cached.delete_user("u1", admin_ip="1.2.3.4", admin_id="a1")
+        await cached.delete_user("u1", admin_id="a1")
 
         inner.get_user_by_id.return_value = {"id": "u1", "status": "deleted"}
         result = await cached.get_user_by_id("u1")
@@ -111,7 +111,7 @@ class TestDeleteUserInvalidation:
         inner.get_auth_context_by_key_hash.return_value = {"id": 1, "user_id": "u1"}
         await cached.get_auth_context_by_key_hash("key-hash")
 
-        await cached.delete_user("u1", admin_ip="1.2.3.4", admin_id="a1")
+        await cached.delete_user("u1", admin_id="a1")
 
         inner.get_auth_context_by_key_hash.return_value = None
         result = await cached.get_auth_context_by_key_hash("key-hash")
@@ -279,14 +279,12 @@ class TestAccountChangesInvalidation:
             (
                 "resume_user",
                 None,
-                lambda c: c.resume_user("u1", admin_ip="203.0.113.1", admin_id="a1"),
+                lambda c: c.resume_user("u1", admin_id="a1"),
             ),
             (
                 "hard_delete_user",
                 {"users": 1},
-                lambda c: c.hard_delete_user(
-                    "u1", claim_token="claim", admin_ip="203.0.113.1", admin_id="a1"
-                ),
+                lambda c: c.hard_delete_user("u1", claim_token="claim", admin_id="a1"),
             ),
         ],
     )

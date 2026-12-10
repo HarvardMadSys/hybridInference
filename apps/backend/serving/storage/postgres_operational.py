@@ -1385,7 +1385,6 @@ class PostgresOperationalStore(
         marker_key: str,
         marker_value: str,
         code_key: str,
-        admin_ip: str | None = None,
         actor: AuditActor | None = None,
     ) -> bool:
         """Create the first administrator unless setup has already completed.
@@ -1398,9 +1397,7 @@ class PostgresOperationalStore(
         """
         from serving.storage.project_backfill import ensure_default_project
 
-        audit = audit_columns(
-            admin_ip=admin_ip, target_user_id=None, actor=actor, target=AuditTarget.user(user_id)
-        )
+        audit = audit_columns(actor=actor, target=AuditTarget.user(user_id))
         async with self._pool.acquire() as conn, conn.transaction():
             await conn.execute(_FIRST_RUN_SETUP_LOCK_SQL)
             if await conn.fetchval("SELECT 1 FROM site_settings WHERE key = $1", marker_key):
@@ -1605,7 +1602,6 @@ class PostgresOperationalStore(
         self,
         user_id: str,
         *,
-        admin_ip: str | None = None,
         admin_id: str | None = None,
         reason: str | None = None,
         email: str | None = None,
@@ -1619,9 +1615,7 @@ class PostgresOperationalStore(
         requires the account to still be active and not an administrator
         under the row lock; otherwise ``SelfDeleteRefused`` rolls it all back.
         """
-        audit = audit_columns(
-            admin_ip=admin_ip, target_user_id=None, actor=actor, target=AuditTarget.user(user_id)
-        )
+        audit = audit_columns(actor=actor, target=AuditTarget.user(user_id))
         details: dict[str, Any] = {"email": email, "reason": reason}
         if admin_id is not None:
             details["admin_id"] = admin_id
@@ -1729,7 +1723,6 @@ class PostgresOperationalStore(
         self,
         user_id: str,
         *,
-        admin_ip: str | None = None,
         admin_id: str | None = None,
         reason: str | None = None,
         email: str | None = None,
@@ -1745,9 +1738,7 @@ class PostgresOperationalStore(
         hard-delete claim. The row lock makes resume and the operational
         hard-delete claim mutually exclusive.
         """
-        audit = audit_columns(
-            admin_ip=admin_ip, target_user_id=None, actor=actor, target=AuditTarget.user(user_id)
-        )
+        audit = audit_columns(actor=actor, target=AuditTarget.user(user_id))
         async with self._pool.acquire() as conn, conn.transaction():
             row = await conn.fetchrow(
                 "SELECT status, hard_delete_pending FROM users WHERE id = $1 FOR UPDATE",
@@ -1769,7 +1760,6 @@ class PostgresOperationalStore(
         user_id: str,
         *,
         claim_token: str,
-        admin_ip: str | None = None,
         admin_id: str | None = None,
         reason: str | None = None,
         email: str | None = None,
@@ -1785,9 +1775,7 @@ class PostgresOperationalStore(
         The erased audit rows are those whose user target is this account;
         rows it wrote as an actor about something else keep its id.
         """
-        audit = audit_columns(
-            admin_ip=admin_ip, target_user_id=None, actor=actor, target=AuditTarget.user(user_id)
-        )
+        audit = audit_columns(actor=actor, target=AuditTarget.user(user_id))
 
         def _row_count(status: str) -> int:
             # asyncpg execute() returns "DELETE <n>" / "UPDATE <n>" — parse n
@@ -4123,9 +4111,7 @@ class PostgresOperationalStore(
     async def log_admin_action(
         self,
         *,
-        admin_ip: str | None = None,
         action: str,
-        target_user_id: str | None = None,
         details: dict[str, Any] | None = None,
         success: bool = True,
         actor: AuditActor | None = None,
@@ -4133,13 +4119,7 @@ class PostgresOperationalStore(
         organization_id: str | None = None,
     ) -> None:
         """Insert a row into admin_audit_log, attributed to *actor* and *target*."""
-        columns = audit_columns(
-            admin_ip=admin_ip,
-            target_user_id=target_user_id,
-            actor=actor,
-            target=target,
-            organization_id=organization_id,
-        )
+        columns = audit_columns(actor=actor, target=target, organization_id=organization_id)
         async with self._pool.acquire() as conn:
             await insert_audit_row(
                 conn, columns=columns, action=action, details=details, success=success

@@ -621,7 +621,6 @@ class OperationalStore(ABC):
         marker_key: str,
         marker_value: str,
         code_key: str,
-        admin_ip: str | None = None,
         actor: AuditActor | None = None,
     ) -> bool:
         """Create the deployment's first administrator, at most once.
@@ -687,7 +686,6 @@ class OperationalStore(ABC):
         self,
         user_id: str,
         *,
-        admin_ip: str | None = None,
         admin_id: str | None = None,
         reason: str | None = None,
         email: str | None = None,
@@ -735,7 +733,6 @@ class OperationalStore(ABC):
         self,
         user_id: str,
         *,
-        admin_ip: str | None = None,
         admin_id: str | None = None,
         reason: str | None = None,
         email: str | None = None,
@@ -753,7 +750,6 @@ class OperationalStore(ABC):
         user_id: str,
         *,
         claim_token: str,
-        admin_ip: str | None = None,
         admin_id: str | None = None,
         reason: str | None = None,
         email: str | None = None,
@@ -1897,9 +1893,7 @@ class OperationalStore(ABC):
     async def log_admin_action(
         self,
         *,
-        admin_ip: str | None = None,
         action: str,
-        target_user_id: str | None = None,
         details: dict[str, Any] | None = None,
         success: bool = True,
         actor: AuditActor | None = None,
@@ -1911,13 +1905,8 @@ class OperationalStore(ABC):
         *actor* and *target* are the row's attribution (see
         :mod:`serving.audit`): ``actor_type`` / ``actor_id`` / ``source_ip``
         come from the actor, with ``admin_ip`` mirroring its address, and
-        ``target_user_id`` is set only for a user target. A caller that
-        passes neither writes a legacy row: *admin_ip* and *target_user_id*
-        stored raw as given, and every attribution column NULL. A legacy
-        *target_user_id* stays untyped; its type is never inferred from it.
-        Passing a legacy argument together with the actor or target it would
-        contradict raises ``ValueError``. *organization_id* is the
-        organization the row belongs to, None for a row of none.
+        ``target_user_id`` is set only for a user target. *organization_id* is
+        the organization the row belongs to, None for a row of none.
         """
 
     @abstractmethod

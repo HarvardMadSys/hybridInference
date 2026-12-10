@@ -267,7 +267,7 @@ async def test_deleting_a_user_takes_it_off_every_browser(
     await browser.login(second_user)
     await browser.login(test_user)
 
-    await operational_store.delete_user(test_user["id"], admin_ip="127.0.0.1", admin_id="admin")
+    await operational_store.delete_user(test_user["id"], admin_id="admin")
 
     listing = await browser.accounts()
     assert ids(listing) == [second_user["id"]]
