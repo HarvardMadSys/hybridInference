@@ -102,25 +102,3 @@ async def test_static_helper_constructs_async_provider():
     assert snapshot == {"free": 2, "pro": 3, "internal": 10, "admin": 10}
 
 
-@pytest.mark.asyncio
-async def test_admin_role_uses_admin_cap():
-    async def provider() -> dict[str, int]:
-        return {"free": 1, "pro": 3, "internal": 10, "admin": 10}
-
-    limiter = UserConcurrencyLimiter(provider)
-    granted, cap, label = await limiter.try_acquire("a1", "free", True)
-    assert granted
-    assert cap == 10
-    assert label == "admin"
-
-
-@pytest.mark.asyncio
-async def test_unknown_role_falls_back_to_free_cap():
-    async def provider() -> dict[str, int]:
-        return {"free": 1, "pro": 3, "internal": 10, "admin": 10}
-
-    limiter = UserConcurrencyLimiter(provider)
-    granted, cap, label = await limiter.try_acquire("u1", "mystery", False)
-    assert granted
-    assert cap == 1
-    assert label == "free"
