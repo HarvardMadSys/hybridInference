@@ -422,16 +422,18 @@ async def test_a_model_queued_answer_is_marked_though_its_error_is_scrubbed():
 
 
 @pytest.mark.asyncio
-async def test_a_page_of_long_errors_is_scrubbed_in_a_fraction_of_a_second():
+async def test_a_page_of_long_errors_is_scrubbed_in_a_few_seconds():
     """Each row's stored error is scrubbed as the page is built, in a worker thread.
 
     The error a row stores is up to 4096 characters of what the caller sent. The
     patterns that took time quadratic in a run of spaces or of dotted labels
-    spent about a quarter of a second on one such row: a page of 200 held the
-    gateway's only event loop for most of a minute. A run of bracketed numbers
+    spent about a third of a second on one such row: this page of 200 held the
+    gateway's only event loop for some 55 seconds. A run of bracketed numbers
     costs the linear ones most, as each has the shape of an IP literal that
     ``ipaddress`` refuses by raising. The page is built off the event loop, so
-    the time is counted for the whole process.
+    the time is counted for the whole process. Scrubbed in linear time, it
+    takes about a second, and twice that under CI's coverage tracer: the
+    bound leaves room for a slower runner and stays far below a minute.
     """
     runs = [" ", "a.", "a-", "1.", "a.b-", "\t\n", "[1]"]
     width = LOGGED_ERROR_MAX_CHARS - len("Model 'ab' not found")
@@ -461,7 +463,7 @@ async def test_a_page_of_long_errors_is_scrubbed_in_a_fraction_of_a_second():
 
     assert len(page.requests) == 200
     assert all(item.error and len(item.error) <= 500 for item in page.requests)
-    assert elapsed < 2.0
+    assert elapsed < 10.0
 
 
 @pytest.mark.asyncio

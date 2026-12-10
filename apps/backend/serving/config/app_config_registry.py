@@ -1860,10 +1860,9 @@ _STATIC_ENTRIES: tuple[ConfigEntry, ...] = (
         "OPENINFRA_HISTORY_PASSWORD",
         "integrations",
         "Password a reader of the /openinfra page gives to draw more than 7,200 points a "
-        "line, such as five-second points over more than ten hours: at least 32 printable "
-        "characters without spaces. Empty, the page serves no history that fine.",
+        "line, such as five-second points over more than ten hours. Empty, the page serves "
+        "no history that fine.",
         secret=True,
-        validator=_shared_secret_validator,
     ),
     ConfigEntry(
         "OPENINFRA_RETENTION_DAYS",

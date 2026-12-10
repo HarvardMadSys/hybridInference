@@ -1,10 +1,11 @@
 """The length rule for the gateway's shared tokens, and where it applies.
 
-``ADMIN_TOKEN``, ``GATEWAY_GRANT_DISPATCH_TOKEN``, ``OPENINFRA_INGEST_TOKEN`` and
-``OPENINFRA_HISTORY_PASSWORD`` are each one string with no account behind it
-(``serving.utils.shared_secrets``). A short one is refused where it would be
-stored, passed over when a stored value wins, and stops the gateway from
-starting when it comes from the environment alone.
+``ADMIN_TOKEN``, ``GATEWAY_GRANT_DISPATCH_TOKEN`` and ``OPENINFRA_INGEST_TOKEN``
+are each one string with no account behind it (``serving.utils.shared_secrets``).
+A short one is refused where it would be stored, passed over when a stored value
+wins, and stops the gateway from starting when it comes from the environment
+alone. ``OPENINFRA_HISTORY_PASSWORD`` is shared the same way but may be any
+length: a short one applies wherever it comes from.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ import pytest
 from serving.config import app_config
 from serving.config.app_config_registry import static_entries, static_entry
 from serving.config.settings import get_settings
+from serving.openinfra import config as openinfra_config
 from serving.utils.shared_secrets import (
     MIN_SHARED_SECRET_LENGTH,
     shared_secret_problem,
@@ -25,7 +27,6 @@ SHARED_TOKENS = (
     "ADMIN_TOKEN",
     "GATEWAY_GRANT_DISPATCH_TOKEN",
     "OPENINFRA_INGEST_TOKEN",
-    "OPENINFRA_HISTORY_PASSWORD",
 )
 GOOD = "g0Od-shared-token-" + "x" * (MIN_SHARED_SECRET_LENGTH - 18)
 SHORT = "short-shared-token"
@@ -159,3 +160,41 @@ async def test_admin_refuses_to_store_a_short_token(clean_env, key):
 
     await app_config.update({key: GOOD}, updated_by="admin")
     assert (await store.fetch_all())[key].value == GOOD
+
+
+def test_the_history_password_carries_no_length_rule():
+    entry = static_entry(openinfra_config.HISTORY_PASSWORD)
+
+    assert entry is not None
+    assert entry.secret
+    assert entry.validator is None
+    assert "at least 32" not in entry.description
+
+
+@pytest.mark.asyncio
+async def test_a_short_history_password_from_the_environment_applies(clean_env):
+    clean_env.setenv(openinfra_config.HISTORY_PASSWORD, SHORT)
+    get_settings.cache_clear()
+    await _boot(FakeAppConfigStore())
+
+    app_config.require_valid_environment()
+
+    assert openinfra_config.history_password() == SHORT
+
+
+@pytest.mark.asyncio
+async def test_a_short_stored_history_password_applies(clean_env):
+    await _boot(FakeAppConfigStore([row(openinfra_config.HISTORY_PASSWORD, SHORT, secret=True)]))
+
+    assert openinfra_config.history_password() == SHORT
+
+
+@pytest.mark.asyncio
+async def test_admin_stores_a_short_history_password(clean_env):
+    store = FakeAppConfigStore()
+    await _boot(store)
+
+    await app_config.update({openinfra_config.HISTORY_PASSWORD: SHORT}, updated_by="admin")
+
+    assert (await store.fetch_all())[openinfra_config.HISTORY_PASSWORD].value == SHORT
+    assert openinfra_config.history_password() == SHORT
