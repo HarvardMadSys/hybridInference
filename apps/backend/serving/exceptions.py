@@ -493,12 +493,10 @@ _AIOHTTP_URL_RE = re.compile(
     r"(?:,|(?<!\s))\s*url=(?:URL\()?['\"]?[^'\"\s)]+['\"]?\)?", re.IGNORECASE
 )
 # Bare hostnames (no scheme), restricted to common TLDs to avoid mangling
-# model names / file references that merely contain a dot. Substitute with
-# ``\1``: a name is removed, and the second branch keeps a run of labels the
-# first found no name in. A search that failed at a run's first label would
-# otherwise start again at each later one; none of those can match when the
-# first did not, so the run is passed over whole.
-_HOSTNAME_RE = re.compile(
+# model names / file references that merely contain a dot; the second
+# alternative matches any other run of labels. Use it only through
+# :func:`_strip_public_hostnames`.
+_HOSTNAME_OR_LABELS_RE = re.compile(
     r"\b(?:[a-z0-9-]+\.)+(?:com|ai|org|net|io|co|dev|app|cloud|gov|cn|us|me|xyz)\b"
     r"|(\b[a-z0-9-]+(?:\.[a-z0-9-]+)*)",
     re.IGNORECASE,
@@ -774,6 +772,20 @@ def _extract_upstream_message(raw: str) -> str:
     return text.strip()
 
 
+def _strip_public_hostnames(text: str) -> str:
+    """Remove from *text* the bare host names that end in a common top-level domain.
+
+    One pass, however long the runs of labels in *text*. Where the first
+    alternative of :data:`_HOSTNAME_OR_LABELS_RE` finds no name at the start of
+    a run, the second matches the whole run, which the substitution puts back:
+    a search that failed at a run's first label would otherwise start again at
+    each later one, and none of those can match where the first did not. The
+    pattern is right for this substitution only: a ``search`` or ``findall``
+    with it also finds every run of labels it keeps.
+    """
+    return _HOSTNAME_OR_LABELS_RE.sub(r"\1", text)
+
+
 def scrub_provider_identity(text: str, *, strip_vendor_names: bool = True) -> str:
     """Strip provider identity (URLs, hostnames, vendor names) and secrets.
 
@@ -791,7 +803,7 @@ def scrub_provider_identity(text: str, *, strip_vendor_names: bool = True) -> st
     """
     text = _AIOHTTP_URL_RE.sub("", text)
     text = _URL_RE.sub("", text)
-    text = _HOSTNAME_RE.sub(r"\1", text)
+    text = _strip_public_hostnames(text)
     if strip_vendor_names:
         text = _PROVIDER_NAME_RE.sub("", text)
     text = _SECRET_RE.sub(r"\1\2[REDACTED]\3", text)
