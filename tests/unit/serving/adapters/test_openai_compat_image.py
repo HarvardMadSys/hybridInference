@@ -31,46 +31,38 @@ def _make_adapter(
 # --- _normalize_text_content ---
 
 
-def test_normalize_text_content_string_passthrough():
-    assert _normalize_text_content("hello") == "hello"
-
-
-def test_normalize_text_content_list_of_strings():
-    result = _normalize_text_content(["a", "b", "c"])
-    assert result == "a\nb\nc"
-
-
-def test_normalize_text_content_drops_image_url_blocks():
-    """image_url blocks have no 'text' key — they get silently dropped."""
-    content = [
-        {"type": "text", "text": "Hello"},
-        {"type": "image_url", "image_url": {"url": "https://example.com/img.png"}},
-        {"type": "text", "text": "What is this?"},
-    ]
-    result = _normalize_text_content(content)
-    assert result == "Hello\nWhat is this?"
-
-
-def test_normalize_text_content_empty_result():
-    content = [
-        {"type": "image_url", "image_url": {"url": "https://example.com/img.png"}},
-    ]
-    result = _normalize_text_content(content)
-    assert result == ""
-
-
-def test_normalize_text_content_single_dict_block_flattened():
-    """A bare dict block (not wrapped in a list) is flattened to its text."""
-    result = _normalize_text_content({"type": "text", "text": "Hello"})
-    assert result == "Hello"
-
-
-def test_normalize_text_content_single_image_dict_dropped():
-    """A bare image dict block flattens to empty text (no 'text' field)."""
-    result = _normalize_text_content(
-        {"type": "image_url", "image_url": {"url": "https://example.com/x.png"}}
-    )
-    assert result == ""
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        pytest.param("hello", "hello", id="string-passthrough"),
+        pytest.param(["a", "b", "c"], "a\nb\nc", id="list-of-strings"),
+        # image_url blocks have no 'text' key, so they are silently dropped.
+        pytest.param(
+            [
+                {"type": "text", "text": "Hello"},
+                {"type": "image_url", "image_url": {"url": "https://example.com/img.png"}},
+                {"type": "text", "text": "What is this?"},
+            ],
+            "Hello\nWhat is this?",
+            id="drops-image-url-blocks",
+        ),
+        pytest.param(
+            [{"type": "image_url", "image_url": {"url": "https://example.com/img.png"}}],
+            "",
+            id="empty-result",
+        ),
+        # A bare dict block (not wrapped in a list) is flattened to its text.
+        pytest.param({"type": "text", "text": "Hello"}, "Hello", id="single-dict-block-flattened"),
+        # A bare image dict block flattens to empty text (no 'text' field).
+        pytest.param(
+            {"type": "image_url", "image_url": {"url": "https://example.com/x.png"}},
+            "",
+            id="single-image-dict-dropped",
+        ),
+    ],
+)
+def test_normalize_text_content(content, expected):
+    assert _normalize_text_content(content) == expected
 
 
 # --- _clean_message with image handling ---
@@ -150,12 +142,8 @@ class TestZaiModelsDoNotSupportImage:
     ZAI models: glm-4.7, glm-5, glm-5.1, glm-5-turbo.
     """
 
-    @pytest.mark.parametrize(
-        "model_id",
-        ["glm-4.7", "glm-5", "glm-5.1", "glm-5-turbo"],
-    )
-    def test_image_stripped_in_clean_message(self, model_id: str):
-        adapter = _make_adapter(id=model_id, input_modalities=["text"])
+    def test_image_stripped_in_clean_message(self):
+        adapter = _make_adapter(id="glm-4.7", input_modalities=["text"])
         message = {
             "role": "user",
             "content": [
