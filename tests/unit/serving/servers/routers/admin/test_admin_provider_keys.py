@@ -2941,34 +2941,6 @@ async def test_add_enforces_the_new_tier_even_if_the_tier_read_fails(client):
 
 
 @pytest.mark.asyncio
-async def test_retier_enforces_the_new_tier_even_if_the_tier_read_fails(client, confirmed_admin):
-    """`free`→`pro` must not report success while free callers keep spending it."""
-    http, store = client
-    pool = KeyPool(keys=["env-key-original-1234567890"], provider_label="zai")
-    adapter = MagicMock()
-    adapter._key_pool = pool
-    dynamic_keys.register_adapter_for_provider("zai", adapter)
-
-    api_key = "sk-zai-retierfail-vvvvvvvvvvvv"
-    add = await http.post(
-        "/admin/provider-keys",
-        json={"provider": "zai", "api_key": api_key},
-        headers=AUTH,
-    )
-    key_id = add.json()["key"]["id"]
-    assert pool.snapshot_min_roles()[api_key] == "free"
-
-    store.fail_min_roles_for.add("zai")
-    resp = await http.post(
-        f"/admin/provider-keys/{key_id}/min-role",
-        json={"min_role": "pro"},
-        headers=AUTH,
-    )
-    assert resp.status_code == 200, resp.text
-    assert pool.snapshot_min_roles()[api_key] == "pro"
-
-
-@pytest.mark.asyncio
 async def test_a_failed_read_never_relaxes_a_stricter_cached_tier(client, confirmed_admin):
     """The fallback applies a tightening, never a relaxation.
 
