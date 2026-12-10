@@ -369,9 +369,9 @@ export default function UsersTab() {
         );
       }
     },
-    onReject: async (id: string, reason: string) => {
+    onReject: async (id: string, reason: string, password?: string) => {
       const label = labelOf(id);
-      await rejectUser(id, reason);
+      await (password === undefined ? rejectUser(id, reason) : rejectUser(id, reason, password));
       toast.success(`Rejected ${label}`);
       void refreshUsers();
     },

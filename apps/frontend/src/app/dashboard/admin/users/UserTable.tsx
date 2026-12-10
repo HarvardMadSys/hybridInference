@@ -74,7 +74,7 @@ interface UserTableProps {
   onApprove: (userId: string, password?: string) => Promise<void>;
   /** Approves the selected pending users in one request; never an administrator. */
   onApproveMany: (userIds: string[]) => Promise<void>;
-  onReject: (userId: string, reason: string) => Promise<void>;
+  onReject: (userId: string, reason: string, password?: string) => Promise<void>;
   onUpdate: (userId: string, patch: UpdateUserData) => Promise<void>;
   onSuspend: (
     userId: string,
@@ -544,6 +544,8 @@ export function UserTable(props: UserTableProps) {
   const requestReject = (user: UserRowType) => {
     const label = labelOf(user);
     const reason = { value: '' };
+    const administrator = isAdministrator(user);
+    password.current = '';
     confirmation.request({
       title: `Reject ${label}?`,
       body: (
@@ -552,6 +554,11 @@ export function UserTable(props: UserTableProps) {
             Their registration is rejected. The user will see this reason in their pending-approval
             state.
           </p>
+          {administrator
+            ? administratorConfirmation(
+                'The account has the admin role: a rejected account is never approved.',
+              )
+            : null}
           <DialogTextField
             label="Reason for rejection (required)"
             placeholder="Reason for rejection..."
@@ -568,7 +575,8 @@ export function UserTable(props: UserTableProps) {
         const text = reason.value.trim();
         if (!text) throw new Error('Enter a reason for the rejection.');
         ensureListed(user.id, label);
-        await props.onReject(user.id, text);
+        if (administrator) await confirmed((given) => props.onReject(user.id, text, given));
+        else await props.onReject(user.id, text);
       },
     });
   };

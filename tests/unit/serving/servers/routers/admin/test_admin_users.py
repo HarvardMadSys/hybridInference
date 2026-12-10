@@ -3398,6 +3398,14 @@ AGAINST_AN_ADMINISTRATOR = [
     pytest.param(
         "post", "/admin/users/u1/approve", {}, "pending_approval", "approve_user", id="approve"
     ),
+    pytest.param(
+        "post",
+        "/admin/users/u1/reject",
+        {"reason": "not on the team"},
+        "pending_approval",
+        "reject_user",
+        id="reject",
+    ),
 ]
 
 #: Those of them that make an administrator active again.

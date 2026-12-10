@@ -54,8 +54,8 @@ API keys and sign administrator tokens, so protect database access and backups.
   own such an override refuses it.
   It guards every action that takes administrator access away or gives it
   back too: taking the admin role from another administrator, suspending,
-  deleting or permanently deleting one, and reactivating, resuming or
-  approving an account that has the role. A batch approval leaves such an
+  deleting, permanently deleting or rejecting one, and reactivating, resuming
+  or approving an account that has the role. A batch approval leaves such an
   account pending, and where administrators need an authenticator
   (`ADMIN_TWO_FACTOR_REQUIRED`), one without it is not made active again.
   Permanently deleting an account keeps the audit entries that gave it the

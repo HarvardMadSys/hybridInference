@@ -269,8 +269,8 @@ export async function rotateServiceAccountKey(
 
 /**
  * `password` confirms approving an administrator, as every action on one is
- * confirmed (`deleteUser`, `resumeUser`, `hardDeleteUser`, and suspending,
- * reactivating or demoting through `updateUser`): the signed-in
+ * confirmed (`rejectUser`, `deleteUser`, `resumeUser`, `hardDeleteUser`, and
+ * suspending, reactivating or demoting through `updateUser`): the signed-in
  * administrator's password, or `''` when a code or a fresh single sign-on
  * confirms instead. Sent only when given; the gateway asks for it
  * (`ADMIN_CONFIRMATION_REQUIRED`) when the account is an administrator.
@@ -325,13 +325,19 @@ export async function batchApproveUsers(
   return jsonOrThrow<BatchApproveUsersResponse>(resp);
 }
 
-export async function rejectUser(userId: string, reason: string): Promise<ApproveRejectResponse> {
+/** `password` confirms rejecting an administrator, as in `approveUser`. */
+export async function rejectUser(
+  userId: string,
+  reason: string,
+  password?: string,
+): Promise<ApproveRejectResponse> {
   const resp = await fetchWithAuth(API_BASE, `/admin/users/${encodeURIComponent(userId)}/reject`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ reason }),
+    body: JSON.stringify({ reason, ...(password !== undefined ? { password } : {}) }),
   });
-  return jsonOrThrow<ApproveRejectResponse>(resp);
+  // The gateway's own sentence, as in `approveUser`.
+  return readJson<ApproveRejectResponse>(resp);
 }
 
 // ========================================

@@ -512,3 +512,44 @@ it('says in the confirmation when the only user selected is an administrator', a
     'None of the selected users was approved: ann@example.test is an administrator, approved one at a time.',
   );
 });
+
+it('rejects a pending administrator only with the password', async () => {
+  vi.mocked(listUsers).mockResolvedValue({
+    total: 1,
+    users: [{ ...listedUser('pending_approval'), role: 'admin' }],
+    status_counts: {
+      all: 1,
+      active: 0,
+      pending_approval: 1,
+      suspended: 0,
+      rejected: 0,
+      deleted: 0,
+    },
+  });
+  vi.mocked(rejectUser).mockResolvedValue({
+    user_id: 'fixture-user',
+    email: 'fixture@example.test',
+    status: 'rejected',
+    message: 'ok',
+  });
+  renderUsers();
+
+  fireEvent.click(await screen.findByRole('button', { name: 'Reject' }));
+  const dialog = screen.getByRole('dialog', { name: 'Reject fixture@example.test?' });
+  expect(dialog).toHaveTextContent('a rejected account is never approved');
+  fireEvent.change(within(dialog).getByLabelText('Reason for rejection (required)'), {
+    target: { value: 'not on the team' },
+  });
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Reject' }));
+  expect(await within(dialog).findByRole('alert')).toHaveTextContent(
+    'Enter your password to confirm.',
+  );
+  expect(rejectUser).not.toHaveBeenCalled();
+
+  fireEvent.change(within(dialog).getByLabelText('Your password'), {
+    target: { value: 'right' },
+  });
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Reject' }));
+  await waitFor(() => expect(toast.success).toHaveBeenCalledWith('Rejected fixture@example.test'));
+  expect(vi.mocked(rejectUser).mock.calls).toEqual([['fixture-user', 'not on the team', 'right']]);
+});

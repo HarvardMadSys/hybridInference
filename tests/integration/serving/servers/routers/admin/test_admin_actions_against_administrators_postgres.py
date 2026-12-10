@@ -4,7 +4,7 @@
 route's branches with the store mocked. Here the stores, the sign-in and the
 audit log are real (PostgreSQL), so what is asserted is what an attacker with
 the admin token, or with a stolen console session, would get: the token
-cannot demote, suspend, delete, reactivate, resume or approve an
+cannot demote, suspend, delete, reject, reactivate, resume or approve an
 administrator; a console session can, once its administrator confirms; a batch
 approval leaves an administrator pending; the audit rows record the role, as
 the administrator-activity alerts read it; and erasing an account keeps who
@@ -134,6 +134,7 @@ async def test_the_admin_token_cannot_take_an_administrator_away_or_give_one_bac
         ("POST", deleted, "/resume", {}),
         ("POST", deleted, "/hard-delete", {"confirm": True}),
         ("POST", pending, "/approve", {}),
+        ("POST", pending, "/reject", {"reason": "not on the team"}),
     ):
         for sent in (body, {**body, "password": "anything"}):
             response = await client.request(
@@ -223,6 +224,20 @@ async def test_a_signed_in_administrator_confirms_each_action_against_another(ga
     )
     assert erased.status_code == 200, erased.text
     assert await _row(pool, colleague["id"]) is None
+
+    # A rejected account is never approved: rejecting a pending administrator
+    # takes that access away for good.
+    pending = await _account(store, role="admin", status="pending_approval")
+    rejection = {"reason": "not on the team"}
+    reject = f"/admin/users/{pending['id']}/reject"
+    asked = await client.post(reject, headers=console, json=rejection)
+    assert asked.status_code == 403, asked.text
+    assert asked.json()["error_code"] == "ADMIN_CONFIRMATION_REQUIRED"
+    rejected = await client.post(
+        reject, headers=console, json={**rejection, "password": actor["password"]}
+    )
+    assert rejected.status_code == 200, rejected.text
+    assert await _row(pool, pending["id"]) == {"role": "admin", "status": "rejected"}
 
     # An administrator still cannot take the role from their own account.
     own = await client.patch(

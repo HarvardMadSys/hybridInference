@@ -749,6 +749,13 @@ class RejectUserRequest(BaseModel):
     reason: str = Field(
         ..., min_length=1, max_length=500, description="Reason for rejection (sent to user)"
     )
+    password: str | None = Field(
+        None,
+        max_length=1024,
+        description="The signed-in administrator's password, when the account rejected is an "
+        "administrator: sent empty, a recent authenticator code or a fresh single sign-on "
+        "confirms instead (403 for the admin token)",
+    )
 
 
 class RejectUserResponse(BaseModel):

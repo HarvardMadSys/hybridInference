@@ -1249,6 +1249,27 @@ describe('UserTable actions on an administrator', () => {
     await waitFor(() => expect(onApprove).toHaveBeenCalledWith('user-1', ''));
     await waitFor(() => expect(settle).toHaveBeenCalledWith());
   });
+
+  it('rejects a pending administrator only with the password', async () => {
+    const onReject = vi.fn(async () => undefined);
+    renderTable({ ...administrator, status: 'pending_approval' }, { onReject });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Reject' }));
+    expect(dialog()).toHaveTextContent('a rejected account is never approved');
+    fireEvent.change(screen.getByLabelText('Reason for rejection (required)'), {
+      target: { value: 'not on the team' },
+    });
+    clickInDialog('Reject');
+    expect(await within(dialog()).findByRole('alert')).toHaveTextContent(
+      'Enter your password to confirm.',
+    );
+    expect(onReject).not.toHaveBeenCalled();
+
+    typePassword('my-password');
+    clickInDialog('Reject');
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(onReject).toHaveBeenCalledExactlyOnceWith('user-1', 'not on the team', 'my-password');
+  });
 });
 
 describe('UserTable column visibility', () => {

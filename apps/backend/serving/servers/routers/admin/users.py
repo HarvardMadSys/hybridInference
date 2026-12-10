@@ -139,14 +139,15 @@ async def _confirm_against_administrator(
 ) -> None:
     """Ask the signed-in administrator to confirm *action*, when *user_row* is an administrator.
 
-    Taking the admin role from another account, suspending, deleting or
-    permanently deleting it, and reactivating, resuming or approving one that
-    holds the role, decide who administers the deployment, as raising a role
-    does: neither ``ADMIN_TOKEN`` (403) nor a session alone may do it. Asked as
-    :func:`ask_then_confirm_administrator` asks, so a console request sent
-    without ``password`` gets 403 ``ADMIN_CONFIRMATION_REQUIRED`` and spends no
-    sign-in attempt. Called last, once every other check has passed. Nothing is
-    asked about an account that is not an administrator.
+    Taking the admin role from another account, suspending, deleting,
+    permanently deleting or rejecting it, and reactivating, resuming or
+    approving one that holds the role, decide who administers the deployment,
+    as raising a role does: neither ``ADMIN_TOKEN`` (403) nor a session alone
+    may do it. Asked as :func:`ask_then_confirm_administrator` asks, so a
+    console request sent without ``password`` gets 403
+    ``ADMIN_CONFIRMATION_REQUIRED`` and spends no sign-in attempt. Called last,
+    once every other check has passed. Nothing is asked about an account that
+    is not an administrator.
     """
     if _is_administrator(user_row):
         await ask_then_confirm_administrator(request, op_store, password, action=action)
@@ -1107,7 +1108,11 @@ async def reject_user(
     """Reject a pending user registration.
 
     Changes user status from pending_approval to rejected and notifies the user
-    with the provided reason.
+    with the provided reason. Rejecting an account that holds the admin role
+    (``ADMIN_EMAILS`` gives it before approval) needs the signed-in
+    administrator's confirmation, as every action that takes administrator
+    access away does (:func:`_confirm_against_administrator`): a rejected
+    account is never approved.
 
     Requires: Admin authentication (JWT or ADMIN_TOKEN)
     """
@@ -1124,6 +1129,14 @@ async def reject_user(
             409,
             f"User is not pending approval (current status: {user_row['status']})",
         )
+
+    await _confirm_against_administrator(
+        request,
+        op_store,
+        user_row,
+        payload.password,
+        action=f"Rejecting the administrator {_user_label(user_row)}",
+    )
 
     await op_store.reject_user(user_id, admin_id=admin_id, reason=payload.reason)
 
