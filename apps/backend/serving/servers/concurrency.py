@@ -501,9 +501,10 @@ def request_cost_estimate(
     with no limit of its own. Any other output-limit field the body carries
     is ignored, as its API ignores it, and with *surface* None (an API not
     known) every one is. An embedding has no output: its input is all it
-    costs. Each at the dearest of the routes of *models*, since any of them
-    may serve it: the model the request names, or every model an auto
-    model's tier may serve the caller. The flat minimum when there is no
+    costs. Each at the dearest of the routes of *models*
+    (:func:`_route_configs`), since any of them may serve it: the model the
+    request names, or every model an auto model's tier may serve the
+    caller. The flat minimum when there is no
     body or no model of *models* is known and priced. Never raises: an
     estimate must not cost a request its admission.
     """
@@ -546,14 +547,31 @@ def request_cost_estimate(
 def _route_configs(
     model: str | None, *, router: Any, embedding_adapters: dict[str, Any] | None
 ) -> list[Any]:
-    """The configs of the routes that may serve *model*: its chat route's, else its embedding's."""
+    """The configs of the routes that may serve *model*: its chat routes', else its embedding's.
+
+    Chat Completions and Responses look a model up by the name the request
+    gives, an auto tier's candidates included; Messages by the registry id
+    the Anthropic alias map rewrites it to
+    (:func:`~serving.adapters.anthropic_aliases.resolve_anthropic_alias`). A
+    model registered under an id the map also rewrites (``claude-opus-4-6``)
+    is served by its own route on the first and by its alias's on the second,
+    so the routes of both names count: looked up only as its alias, it found
+    no route and was reserved at the flat minimum, or at another model's
+    prices.
+    """
     if not isinstance(model, str):
         return []
-    resolved = resolve_anthropic_alias(model)
-    route = router.routes.get(resolved)
-    if route is not None:
-        return [adapter.config for adapter, _weight in route.adapters]
-    embedding = (embedding_adapters or {}).get(resolved)
+    names = dict.fromkeys((model, resolve_anthropic_alias(model)))
+    configs = [
+        adapter.config
+        for route in (router.routes.get(name) for name in names)
+        if route is not None
+        for adapter, _weight in route.adapters
+    ]
+    if configs:
+        return configs
+    embeddings = embedding_adapters or {}
+    embedding = next((embeddings[name] for name in names if name in embeddings), None)
     return [embedding.config] if embedding is not None else []
 
 

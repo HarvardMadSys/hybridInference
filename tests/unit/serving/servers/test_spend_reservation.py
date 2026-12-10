@@ -275,17 +275,17 @@ async def test_a_cost_not_yet_written_to_the_counters_counts_at_the_gate():
     store.increment_user_cost.assert_awaited_once()
 
 
-def _priced_router(prompt: str, completion: str) -> Any:
-    """A router with one model, ``pricey``, served at these prices (USD per million tokens)."""
+def _priced_router(prompt: str, completion: str, *, model: str = "pricey") -> Any:
+    """A router with one model, *model*, served at these prices (USD per million tokens)."""
     config = types.SimpleNamespace(
-        id="pricey",
+        id=model,
         pricing={"prompt": prompt, "completion": completion},
         context_length=200_000,
         max_output_length=32_000,
         model_type="chat",
     )
     route = types.SimpleNamespace(adapters=[(types.SimpleNamespace(config=config), 1.0)])
-    return types.SimpleNamespace(routes={"pricey": route})
+    return types.SimpleNamespace(routes={model: route})
 
 
 def _reserved(store: MagicMock) -> float:
@@ -327,12 +327,15 @@ _ESSAY = {
 
 #: Requests that may cost dollars: for their prompt, or for the output their
 #: ``max_tokens`` allows beside an output-limit field the Chat Completions API
-#: ignores, set to 1, which must not shrink what the request is reserved at.
+#: ignores, set to 1, which must not shrink what the request is reserved at;
+#: or of a model registered under an id the Anthropic alias map rewrites,
+#: which Chat Completions serves by that id.
 _NEAR_THE_QUOTA = (
     pytest.param(_PRICEY, id="long-prompt"),
     pytest.param(_ESSAY, id="long-output"),
     pytest.param({**_ESSAY, "max_completion_tokens": 1}, id="long-output-max_completion_tokens"),
     pytest.param({**_ESSAY, "max_output_tokens": 1}, id="long-output-max_output_tokens"),
+    pytest.param({**_ESSAY, "model": "claude-opus-4-6"}, id="long-output-model-id-an-alias"),
 )
 
 
@@ -343,11 +346,15 @@ async def test_near_the_quota_a_request_holds_what_is_left_and_the_next_waits(bo
 
     With a flat $0.01, four of these were admitted, and spent four times what
     one costs past the quota. So were they when the body also set an
-    output-limit field the API ignores to 1, which the estimate read first.
+    output-limit field the API ignores to 1, which the estimate read first,
+    and when the model's id was one the alias map rewrites: the estimate
+    looked it up as the alias (``claude-opus-4.6``) and found no route.
     """
     store = _store(quota_usd=1.0, spent_usd=0.96)
     app = _app(
-        store, UserConcurrencyLimiter(static_limits_provider(LIMITS)), _priced_router("15", "75")
+        store,
+        UserConcurrencyLimiter(static_limits_provider(LIMITS)),
+        _priced_router("15", "75", model=body["model"]),
     )
 
     async with _client(app) as client:

@@ -366,6 +366,68 @@ def test_an_auto_model_whose_tier_offers_the_caller_nothing_reserves_the_flat_mi
     assert reserved == quota.ESTIMATED_REQUEST_COST_USD
 
 
+# -- the name a model is found by: as given, and as the Anthropic alias map gives it ---
+
+
+def test_a_model_registered_under_an_id_the_alias_map_rewrites_is_estimated_at_its_route():
+    """Chat Completions serves a model registered as ``claude-opus-4-6`` by that route.
+
+    Looked up only as the alias map rewrites it (``claude-opus-4.6``, not
+    registered here), the request found no route and was reserved at the
+    flat minimum while it ran at $15/$75 per million.
+    """
+    router = _routes(**{"claude-opus-4-6": _config("15", "75")})
+    request = _request({"model": "claude-opus-4-6", "max_tokens": 1_000}, pad_to=4_000)
+
+    reserved = _reserved_cost(request, "claude-opus-4-6", router=router, embedding_adapters={})
+
+    assert reserved == pytest.approx(_cost(1_000, 1_000, 15, 75))
+
+
+def test_a_registered_id_the_alias_map_rewrites_is_estimated_at_the_dearer_of_its_routes():
+    """Chat Completions serves it by its own route, Messages by its alias's: either may run it."""
+    router = _routes(
+        **{"claude-sonnet-4-5": _config("15", "75"), "claude-sonnet-4.6": _config("3", "15")}
+    )
+    request = _request({"model": "claude-sonnet-4-5", "max_tokens": 1_000}, pad_to=4_000)
+
+    reserved = _reserved_cost(request, "claude-sonnet-4-5", router=router, embedding_adapters={})
+
+    assert reserved == pytest.approx(_cost(1_000, 1_000, 15, 75))
+
+
+def test_an_anthropic_display_name_is_estimated_at_the_model_it_is_an_alias_of():
+    """Messages serves ``claude-3-opus-latest`` by the registry id the alias map gives it."""
+    router = _routes(**{"claude-opus-4.7": _config("15", "75")})
+    request = _request(
+        {"model": "claude-3-opus-latest", "max_tokens": 1_000}, pad_to=4_000, surface="messages"
+    )
+
+    reserved = _reserved_cost(request, "claude-3-opus-latest", router=router, embedding_adapters={})
+
+    assert reserved == pytest.approx(_cost(1_000, 1_000, 15, 75))
+
+
+def test_an_auto_candidate_registered_under_an_id_the_alias_map_rewrites_counts():
+    """A tier's candidates are route ids, served as they are named.
+
+    Looked up as the alias map rewrites them, ``claude-opus-4-6`` dropped out
+    and the request was reserved at the cheaper candidate alone.
+    """
+    router = _routes(cheap=_config("1", "2"), **{"claude-opus-4-6": _config("15", "75")})
+    request = _request({"model": "auto"}, pad_to=4_000)
+
+    reserved = _reserved_cost(
+        request,
+        "auto",
+        router=router,
+        embedding_adapters={},
+        candidates=["cheap", "claude-opus-4-6"],
+    )
+
+    assert reserved == pytest.approx(_cost(1_000, 8_000, 15, 75))
+
+
 # -- the field each API forwards, as the APIs themselves read it -----------------------
 
 
