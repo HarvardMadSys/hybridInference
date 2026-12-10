@@ -475,21 +475,20 @@ def test_warm_continuation_charges_only_the_growth():
 
 
 @pytest.mark.unit
-def test_warm_prefix_is_per_endpoint():
-    """Moving a warm session to another endpoint must cost a full prefill."""
+@pytest.mark.parametrize(
+    ("endpoint", "caller"),
+    [
+        # Moving a warm session to another endpoint must cost a full prefill.
+        pytest.param("b", "caller", id="other-endpoint"),
+        pytest.param("a", "other-caller", id="other-caller"),
+    ],
+)
+def test_warm_prefix_is_per_endpoint_and_caller(endpoint, caller):
     t = PrefillLoadTracker()
     t.release(t.acquire("a", 490_000, affinity_key="caller"), prefill_confirmed=True)
+    # The hint exists (so this is not vacuous) and reaches no other endpoint or caller.
     assert t.uncached_estimate("a", 500_000, "caller") == 10_000
-    assert t.uncached_estimate("b", 500_000, "caller") == 500_000
-
-
-@pytest.mark.unit
-def test_warm_prefix_is_per_caller():
-    t = PrefillLoadTracker()
-    t.release(t.acquire("a", 490_000, affinity_key="caller1"), prefill_confirmed=True)
-    # caller1's hint exists (so this is not vacuous) and does not reach caller2.
-    assert t.uncached_estimate("a", 500_000, "caller1") == 10_000
-    assert t.uncached_estimate("a", 500_000, "caller2") == 500_000
+    assert t.uncached_estimate(endpoint, 500_000, caller) == 500_000
 
 
 @pytest.mark.unit
