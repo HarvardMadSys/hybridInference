@@ -363,8 +363,8 @@ def test_export_applies_model_id_filter():
     assert "l.model_id ILIKE '%' || $3 || '%' ESCAPE '\\'" in query
 
 
-def test_export_applies_errors_only_filter():
-    """errors_only filter adds an error/status predicate to the SQL query."""
+def test_export_applies_the_errors_outcome():
+    """``outcome=errors`` adds an error/status predicate to the SQL query."""
     from serving.servers.app import app
     from serving.servers.deps import get_admin_audit_actor, get_db_logger
 
@@ -377,7 +377,7 @@ def test_export_applies_errors_only_filter():
         resp = client.get(
             "/admin/export/requests"
             "?start_time=2024-01-01T00:00:00Z&end_time=2024-12-31T23:59:59Z"
-            "&errors_only=true",
+            "&outcome=errors",
         )
     finally:
         app.dependency_overrides.clear()
@@ -398,7 +398,7 @@ def test_export_outcome_isolates_client_disconnects_and_is_audited():
 
     The export mirrors the Requests tab's filters, so an admin who has narrowed
     the table to client disconnects must download those rows — not the whole
-    error stream the older ``errors_only`` predicate would have matched.
+    error stream ``outcome=errors`` matches.
     """
     from serving.servers.app import app
     from serving.servers.deps import get_admin_audit_actor, get_db_logger

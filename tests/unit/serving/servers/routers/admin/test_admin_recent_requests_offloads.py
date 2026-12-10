@@ -173,7 +173,7 @@ async def test_outcome_filters_are_not_accepted_as_narrowing(offloads_client):
     """Every offloaded request is counted; the failures are a column, not a filter."""
     client, calls = offloads_client
 
-    resp = await client.get(URL, params={"outcome": "errors", "errors_only": "true"})
+    resp = await client.get(URL, params={"outcome": "errors"})
 
     assert resp.status_code == 200, resp.text
     query, _args = calls[0]

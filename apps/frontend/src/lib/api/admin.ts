@@ -1099,9 +1099,8 @@ export interface AdminRecentRequestsResponse {
 
 // Which outcome class of requests to list. `errors` is every non-2xx/3xx or
 // errored row — client disconnects (status 499, the caller hung up mid-stream)
-// included, which is what the backend's older `errors_only` flag has always
-// meant. The other two split that set so a burst of disconnects can be read on
-// its own, or kept out of the way while triaging real failures.
+// included. The other two split that set so a burst of disconnects can be read
+// on its own, or kept out of the way while triaging real failures.
 // `model_queued` is an on-demand model's upstream answering that the model waits
 // for capacity (a 503 whose error starts `UpstreamModelQueued:`). Nothing ran and
 // the batch worker retries it with the attempt unspent, so it is in neither
