@@ -20,102 +20,96 @@ from serving.utils.token_utils import (
 class TestExtractCacheTokens:
     """Tests for extract_cache_tokens()."""
 
-    # --- guard clauses ---
-
-    def test_none_input(self):
-        assert extract_cache_tokens(None) == (None, None)
-
-    def test_empty_dict(self):
-        assert extract_cache_tokens({}) == (None, None)
-
-    def test_non_dict_input(self):
-        assert extract_cache_tokens("not a dict") == (None, None)  # type: ignore[arg-type]
-
-    # --- cache read: direct fields ---
-
-    def test_anthropic_cache_read(self):
-        usage = {"cache_read_input_tokens": 50}
-        assert extract_cache_tokens(usage) == (50, None)
-
-    def test_direct_cache_read(self):
-        usage = {"cache_read_tokens": 30}
-        assert extract_cache_tokens(usage) == (30, None)
-
-    def test_deepseek_cache_hit(self):
-        usage = {"prompt_cache_hit_tokens": 100}
-        assert extract_cache_tokens(usage) == (100, None)
-
-    def test_sglang_cached_tokens(self):
-        """SGLang returns cached_tokens as a direct field."""
-        usage = {"cached_tokens": 913}
-        assert extract_cache_tokens(usage) == (913, None)
-
-    def test_zero_cache_read_is_recorded(self):
-        """An explicit 0 means 'supported but no hit' — should not be None."""
-        usage = {"cache_read_input_tokens": 0}
-        assert extract_cache_tokens(usage) == (0, None)
-
-    def test_anthropic_field_takes_priority(self):
-        """When multiple read fields exist, first match wins."""
-        usage = {"cache_read_input_tokens": 10, "cache_read_tokens": 20}
-        assert extract_cache_tokens(usage) == (10, None)
-
-    def test_sglang_field_priority_over_openai_nested(self):
-        """SGLang cached_tokens should be found before nested prompt_tokens_details."""
-        usage = {"cached_tokens": 913, "prompt_tokens_details": {"cached_tokens": 100}}
-        assert extract_cache_tokens(usage) == (913, None)
-
-    # --- cache read: nested (OpenAI / Azure) ---
-
-    def test_openai_nested_cached_tokens(self):
-        usage = {"prompt_tokens_details": {"cached_tokens": 80}}
-        assert extract_cache_tokens(usage) == (80, None)
-
-    def test_minimax_input_tokens_details_cached_tokens(self):
-        usage = {"input_tokens_details": {"cached_tokens": 80}}
-        assert extract_cache_tokens(usage) == (80, None)
-
-    def test_minimax_input_token_details_cached_tokens(self):
-        usage = {"input_token_details": {"cached_tokens": 80}}
-        assert extract_cache_tokens(usage) == (80, None)
-
-    def test_minimax_input_tokens_details_cache_read_tokens(self):
-        usage = {"input_tokens_details": {"cache_read_tokens": 80}}
-        assert extract_cache_tokens(usage) == (80, None)
-
-    def test_minimax_input_tokens_details_cache_hit_tokens(self):
-        usage = {"input_tokens_details": {"cache_hit_tokens": 80}}
-        assert extract_cache_tokens(usage) == (80, None)
-
-    def test_nested_cached_tokens_preferred_over_cache_read_tokens(self):
-        usage = {
-            "input_tokens_details": {
-                "cached_tokens": 80,
-                "cache_read_tokens": 60,
-                "cache_hit_tokens": 40,
-            }
-        }
-        assert extract_cache_tokens(usage) == (80, None)
-
-    def test_nested_zero_cached_tokens(self):
-        usage = {"prompt_tokens_details": {"cached_tokens": 0}}
-        assert extract_cache_tokens(usage) == (0, None)
-
-    def test_direct_field_preferred_over_nested(self):
-        """Direct field should be found first, nested should not override."""
-        usage = {
-            "cache_read_input_tokens": 50,
-            "prompt_tokens_details": {"cached_tokens": 80},
-        }
-        assert extract_cache_tokens(usage) == (50, None)
-
-    def test_nested_fallback_when_no_direct(self):
-        usage = {"prompt_tokens_details": {"cached_tokens": 42}}
-        assert extract_cache_tokens(usage) == (42, None)
-
-    def test_nested_non_dict_details_ignored(self):
-        usage = {"prompt_tokens_details": "not a dict"}
-        assert extract_cache_tokens(usage) == (None, None)
+    @pytest.mark.parametrize(
+        ("usage", "expected"),
+        [
+            pytest.param(None, (None, None), id="none"),
+            pytest.param({}, (None, None), id="empty-dict"),
+            pytest.param("not a dict", (None, None), id="non-dict"),
+            # --- cache read: direct fields ---
+            pytest.param({"cache_read_input_tokens": 50}, (50, None), id="anthropic-read"),
+            pytest.param({"cache_read_tokens": 30}, (30, None), id="direct-read"),
+            pytest.param({"prompt_cache_hit_tokens": 100}, (100, None), id="deepseek-hit"),
+            # SGLang returns cached_tokens as a direct field.
+            pytest.param({"cached_tokens": 913}, (913, None), id="sglang-cached-tokens"),
+            # An explicit 0 means 'supported but no hit' -- not None.
+            pytest.param({"cache_read_input_tokens": 0}, (0, None), id="zero-read-recorded"),
+            # When multiple read fields exist, first match wins.
+            pytest.param(
+                {"cache_read_input_tokens": 10, "cache_read_tokens": 20},
+                (10, None),
+                id="anthropic-field-first",
+            ),
+            # --- cache read: nested (OpenAI / Azure, MiniMax) ---
+            pytest.param(
+                {"prompt_tokens_details": {"cached_tokens": 80}}, (80, None), id="openai-nested"
+            ),
+            pytest.param(
+                {"input_tokens_details": {"cached_tokens": 80}},
+                (80, None),
+                id="minimax-input-tokens-details-cached-tokens",
+            ),
+            pytest.param(
+                {"input_token_details": {"cached_tokens": 80}},
+                (80, None),
+                id="minimax-input-token-details-cached-tokens",
+            ),
+            pytest.param(
+                {"input_tokens_details": {"cache_read_tokens": 80}},
+                (80, None),
+                id="minimax-input-tokens-details-cache-read-tokens",
+            ),
+            pytest.param(
+                {"input_tokens_details": {"cache_hit_tokens": 80}},
+                (80, None),
+                id="minimax-input-tokens-details-cache-hit-tokens",
+            ),
+            pytest.param(
+                {
+                    "input_tokens_details": {
+                        "cached_tokens": 80,
+                        "cache_read_tokens": 60,
+                        "cache_hit_tokens": 40,
+                    }
+                },
+                (80, None),
+                id="nested-cached-tokens-first",
+            ),
+            pytest.param(
+                {"prompt_tokens_details": {"cached_tokens": 0}}, (0, None), id="nested-zero"
+            ),
+            pytest.param(
+                {"prompt_tokens_details": "not a dict"}, (None, None), id="nested-non-dict-ignored"
+            ),
+            # A direct field is found first; a nested one does not override it.
+            pytest.param(
+                {"cache_read_input_tokens": 50, "prompt_tokens_details": {"cached_tokens": 80}},
+                (50, None),
+                id="direct-field-before-nested",
+            ),
+            pytest.param(
+                {"cached_tokens": 913, "prompt_tokens_details": {"cached_tokens": 100}},
+                (913, None),
+                id="sglang-field-before-openai-nested",
+            ),
+            # --- cache write ---
+            pytest.param({"cache_creation_input_tokens": 25}, (None, 25), id="anthropic-write"),
+            pytest.param({"cache_write_tokens": 15}, (None, 15), id="direct-write"),
+            pytest.param({"cache_write_tokens": 0}, (None, 0), id="zero-write-recorded"),
+            pytest.param(
+                {"cache_read_input_tokens": 50, "cache_creation_input_tokens": 25},
+                (50, 25),
+                id="read-and-write",
+            ),
+            # --- invalid values ---
+            pytest.param(
+                {"cache_read_input_tokens": "not_a_number"}, (None, None), id="non-numeric-ignored"
+            ),
+            pytest.param({"cache_read_input_tokens": -5}, (None, None), id="negative-ignored"),
+        ],
+    )
+    def test_extracts_read_and_write_counts(self, usage, expected):
+        assert extract_cache_tokens(usage) == expected
 
     # --- cache read: details present but null ---
     #
@@ -124,89 +118,46 @@ class TestExtractCacheTokens:
     # --enable-prompt-tokens-details send it on every request. Default is
     # "unknown"; only a route that declares it reports may read it as 0.
 
-    def test_null_prompt_tokens_details_stays_unknown_by_default(self):
+    @pytest.mark.parametrize(
+        "details_field", ["prompt_tokens_details", "input_tokens_details", "input_token_details"]
+    )
+    def test_null_details_is_a_reported_zero_only_when_licensed(self, details_field):
         """Unlicensed, a null details block must not become a measured 0.
 
         Reading it as 0 for an endpoint that never reports would replace an
-        honest NULL in api_logs with a fabricated miss.
+        honest NULL in api_logs with a fabricated miss. On a route that declares
+        it reports, the null is a measured miss: filing it as None there would
+        make it indistinguishable from a provider that cannot report cache usage.
         """
-        usage = {"prompt_tokens": 415, "prompt_tokens_details": None}
+        usage = {"prompt_tokens": 415, details_field: None}
         assert extract_cache_tokens(usage) == (None, None)
-
-    def test_null_input_tokens_details_stays_unknown_by_default(self):
-        assert extract_cache_tokens({"input_tokens_details": None}) == (None, None)
-
-    def test_null_input_token_details_stays_unknown_by_default(self):
-        assert extract_cache_tokens({"input_token_details": None}) == (None, None)
-
-    def test_null_prompt_tokens_details_is_a_reported_zero_when_licensed(self):
-        """On a route that declares it reports, the null is a measured miss.
-
-        Filing it as None there would make a measured miss indistinguishable
-        from a provider that cannot report cache usage at all.
-        """
-        usage = {"prompt_tokens": 415, "prompt_tokens_details": None}
         assert extract_cache_tokens(usage, null_details_means_miss=True) == (0, None)
 
-    def test_null_input_tokens_details_is_a_reported_zero_when_licensed(self):
-        usage = {"input_tokens_details": None}
-        assert extract_cache_tokens(usage, null_details_means_miss=True) == (0, None)
-
-    def test_null_input_token_details_is_a_reported_zero_when_licensed(self):
-        usage = {"input_token_details": None}
-        assert extract_cache_tokens(usage, null_details_means_miss=True) == (0, None)
-
-    def test_null_details_does_not_mask_a_populated_sibling(self):
-        """A null field must not short-circuit one that carries a real count."""
-        usage = {"prompt_tokens_details": None, "input_tokens_details": {"cached_tokens": 64}}
-        assert extract_cache_tokens(usage) == (64, None)
-        assert extract_cache_tokens(usage, null_details_means_miss=True) == (64, None)
-
-    def test_direct_field_preferred_over_null_details(self):
-        usage = {"cached_tokens": 128, "prompt_tokens_details": None}
-        assert extract_cache_tokens(usage) == (128, None)
-        assert extract_cache_tokens(usage, null_details_means_miss=True) == (128, None)
-
-    def test_no_cache_keys_at_all_stays_none(self):
-        """No details key at all is unknown even on a licensed route."""
-        usage = {"prompt_tokens": 415, "completion_tokens": 64, "total_tokens": 479}
-        assert extract_cache_tokens(usage) == (None, None)
-        assert extract_cache_tokens(usage, null_details_means_miss=True) == (None, None)
-
-    def test_null_details_does_not_affect_cache_write(self):
-        usage = {"prompt_tokens_details": None}
-        assert extract_cache_tokens(usage)[1] is None
-        assert extract_cache_tokens(usage, null_details_means_miss=True)[1] is None
-
-    # --- cache write ---
-
-    def test_anthropic_cache_write(self):
-        usage = {"cache_creation_input_tokens": 25}
-        assert extract_cache_tokens(usage) == (None, 25)
-
-    def test_direct_cache_write(self):
-        usage = {"cache_write_tokens": 15}
-        assert extract_cache_tokens(usage) == (None, 15)
-
-    def test_zero_cache_write_is_recorded(self):
-        usage = {"cache_write_tokens": 0}
-        assert extract_cache_tokens(usage) == (None, 0)
-
-    # --- both read and write ---
-
-    def test_both_read_and_write(self):
-        usage = {"cache_read_input_tokens": 50, "cache_creation_input_tokens": 25}
-        assert extract_cache_tokens(usage) == (50, 25)
-
-    # --- invalid values ---
-
-    def test_non_numeric_value_ignored(self):
-        usage = {"cache_read_input_tokens": "not_a_number"}
-        assert extract_cache_tokens(usage) == (None, None)
-
-    def test_negative_value_ignored(self):
-        usage = {"cache_read_input_tokens": -5}
-        assert extract_cache_tokens(usage) == (None, None)
+    @pytest.mark.parametrize(
+        ("usage", "expected"),
+        [
+            # A null field must not short-circuit one that carries a real count.
+            pytest.param(
+                {"prompt_tokens_details": None, "input_tokens_details": {"cached_tokens": 64}},
+                (64, None),
+                id="null-details-does-not-mask-a-populated-sibling",
+            ),
+            pytest.param(
+                {"cached_tokens": 128, "prompt_tokens_details": None},
+                (128, None),
+                id="direct-field-before-null-details",
+            ),
+            # No details key at all is unknown even on a licensed route.
+            pytest.param(
+                {"prompt_tokens": 415, "completion_tokens": 64, "total_tokens": 479},
+                (None, None),
+                id="no-cache-keys-at-all",
+            ),
+        ],
+    )
+    def test_licensing_null_details_changes_nothing_else(self, usage, expected):
+        assert extract_cache_tokens(usage) == expected
+        assert extract_cache_tokens(usage, null_details_means_miss=True) == expected
 
 
 # ---------------------------------------------------------------------------
@@ -217,56 +168,84 @@ class TestExtractCacheTokens:
 class TestNormalizeUsageCacheTokens:
     """Tests that normalize_usage() flattens cache tokens to top level."""
 
-    def test_none_returns_none(self):
-        assert normalize_usage(None) is None
+    @pytest.mark.parametrize("usage", [pytest.param(None, id="none"), pytest.param({}, id="empty")])
+    def test_no_usage_returns_none(self, usage):
+        assert normalize_usage(usage) is None
 
-    def test_empty_dict_returns_none(self):
-        assert normalize_usage({}) is None
-
-    def test_anthropic_format(self):
-        usage = {
-            "prompt_tokens": 100,
-            "completion_tokens": 50,
-            "cache_read_input_tokens": 30,
-            "cache_creation_input_tokens": 10,
-        }
+    @pytest.mark.parametrize(
+        ("usage", "cache_counts"),
+        [
+            pytest.param(
+                {
+                    "prompt_tokens": 100,
+                    "completion_tokens": 50,
+                    "cache_read_input_tokens": 30,
+                    "cache_creation_input_tokens": 10,
+                },
+                {"cache_read_tokens": 30, "cache_write_tokens": 10},
+                id="anthropic",
+            ),
+            pytest.param(
+                {
+                    "prompt_tokens": 100,
+                    "completion_tokens": 50,
+                    "prompt_tokens_details": {"cached_tokens": 80},
+                },
+                {"cache_read_tokens": 80},
+                id="openai-nested",
+            ),
+            pytest.param(
+                {"prompt_tokens": 100, "completion_tokens": 50, "prompt_cache_hit_tokens": 60},
+                {"cache_read_tokens": 60},
+                id="deepseek",
+            ),
+            # A valid alias count is still extracted after the pre-sanitize filter.
+            pytest.param(
+                {
+                    "prompt_tokens": 1000,
+                    "completion_tokens": 64,
+                    "cached_tokens": 256,
+                    "cache_creation_input_tokens": 0,
+                },
+                {"cache_read_tokens": 256, "cache_write_tokens": 0},
+                id="valid-alias-counts-survive-sanitizing",
+            ),
+            # A provider that sends no cache key at all is unknown, not a miss.
+            pytest.param({"prompt_tokens": 100, "completion_tokens": 50}, {}, id="no-cache-fields"),
+            # Verbatim sglang usage for a cold prompt (h200a :8003, 2026-08-28).
+            # normalize_usage has no route context, so the null block stays
+            # unknown; the adapter, which holds the route's
+            # null_cache_details_means_miss, records the miss as 0.
+            pytest.param(
+                {
+                    "prompt_tokens": 4817,
+                    "total_tokens": 4818,
+                    "completion_tokens": 1,
+                    "prompt_tokens_details": None,
+                    "reasoning_tokens": 0,
+                },
+                {},
+                id="null-details-without-route-context",
+            ),
+            # A 0 already resolved by the adapter must stay 0, not fall back to NULL.
+            pytest.param(
+                {
+                    "prompt_tokens": 4817,
+                    "total_tokens": 4818,
+                    "completion_tokens": 1,
+                    "cache_read_tokens": 0,
+                    "cached_tokens": 0,
+                    "prompt_tokens_details": {"cached_tokens": 0},
+                },
+                {"cache_read_tokens": 0},
+                id="adapter-reported-zero",
+            ),
+        ],
+    )
+    def test_flattens_cache_counts(self, usage, cache_counts):
         result = normalize_usage(usage)
-        assert result["cache_read_tokens"] == 30
-        assert result["cache_write_tokens"] == 10
-
-    def test_openai_nested_format(self):
-        usage = {
-            "prompt_tokens": 100,
-            "completion_tokens": 50,
-            "prompt_tokens_details": {"cached_tokens": 80},
-        }
-        result = normalize_usage(usage)
-        assert result["cache_read_tokens"] == 80
-
-    def test_deepseek_format(self):
-        usage = {
-            "prompt_tokens": 100,
-            "completion_tokens": 50,
-            "prompt_cache_hit_tokens": 60,
-        }
-        result = normalize_usage(usage)
-        assert result["cache_read_tokens"] == 60
-
-    def test_sglang_format(self):
-        """SGLang returns cached_tokens as a direct field."""
-        usage = {
-            "prompt_tokens": 914,
-            "completion_tokens": 1,
-            "cached_tokens": 913,
-        }
-        result = normalize_usage(usage)
-        assert result["cache_read_tokens"] == 913
-
-    def test_no_cache_fields_leaves_them_absent(self):
-        usage = {"prompt_tokens": 100, "completion_tokens": 50}
-        result = normalize_usage(usage)
-        assert "cache_read_tokens" not in result
-        assert "cache_write_tokens" not in result
+        flat = {k: result[k] for k in ("cache_read_tokens", "cache_write_tokens") if k in result}
+        assert flat == cache_counts
 
     def test_does_not_modify_original(self):
         usage = {"prompt_tokens": 100, "cache_read_input_tokens": 30}
@@ -284,49 +263,6 @@ class TestNormalizeUsageCacheTokens:
         assert result["reasoning_tokens"] == 20
         assert result["cache_read_tokens"] == 30
 
-    def test_sglang_prefix_cache_hit_flattens_to_count(self):
-        """Verbatim sglang usage for a warm prompt (h200a :8003, 2026-08-28)."""
-        usage = {
-            "prompt_tokens": 4817,
-            "total_tokens": 4818,
-            "completion_tokens": 1,
-            "prompt_tokens_details": {"cached_tokens": 4608},
-            "reasoning_tokens": 0,
-        }
-        result = normalize_usage(usage)
-        assert result["cache_read_tokens"] == 4608
-
-    def test_null_details_stays_absent_without_route_context(self):
-        """normalize_usage has no route context, so a null block stays unknown.
-
-        Verbatim sglang usage for a cold prompt (h200a :8003, 2026-08-28). Its
-        miss is recorded as 0 by the adapter, which does hold the route's
-        ``null_cache_details_means_miss``; this helper -- used on the gateway's
-        own already-normalized chunks and on the storage path -- must not guess.
-        """
-        usage = {
-            "prompt_tokens": 4817,
-            "total_tokens": 4818,
-            "completion_tokens": 1,
-            "prompt_tokens_details": None,
-            "reasoning_tokens": 0,
-        }
-        result = normalize_usage(usage)
-        assert "cache_read_tokens" not in result
-
-    def test_adapter_reported_zero_survives_the_storage_path(self):
-        """A 0 already resolved by the adapter must stay 0, not fall back to NULL."""
-        usage = {
-            "prompt_tokens": 4817,
-            "total_tokens": 4818,
-            "completion_tokens": 1,
-            "cache_read_tokens": 0,
-            "cached_tokens": 0,
-            "prompt_tokens_details": {"cached_tokens": 0},
-        }
-        result = normalize_usage(usage)
-        assert result["cache_read_tokens"] == 0
-
     def test_invalid_direct_cache_counts_are_removed(self):
         """Invalid canonical counts must not reach cost or persistence."""
         usage = {
@@ -340,12 +276,6 @@ class TestNormalizeUsageCacheTokens:
         assert "cache_read_tokens" not in result
         assert "cache_write_tokens" not in result
         assert usage["cache_read_tokens"] == -100  # the raw response is untouched
-
-    def test_provider_without_cache_reporting_stays_absent(self):
-        """A provider that sends no cache key at all is unknown, not a miss."""
-        usage = {"prompt_tokens": 415, "completion_tokens": 64, "total_tokens": 479}
-        result = normalize_usage(usage)
-        assert "cache_read_tokens" not in result
 
     def test_invalid_alias_cache_counts_are_removed_before_sanitizing(self):
         """An invalid alias count stays unknown: sanitize must not measure it as 0.
@@ -368,20 +298,6 @@ class TestNormalizeUsageCacheTokens:
         assert "cache_write_tokens" not in result
         assert result["prompt_tokens"] == 1000
         assert usage["cache_read_input_tokens"] == -100  # the raw response is untouched
-
-    def test_valid_alias_cache_counts_survive_sanitizing(self):
-        """A valid alias count is still extracted after the pre-sanitize filter."""
-        usage = {
-            "prompt_tokens": 1000,
-            "completion_tokens": 64,
-            "cached_tokens": 256,
-            "cache_creation_input_tokens": 0,
-        }
-
-        result = normalize_usage(usage)
-
-        assert result["cache_read_tokens"] == 256
-        assert result["cache_write_tokens"] == 0
 
 
 # ---------------------------------------------------------------------------
@@ -566,16 +482,6 @@ class TestUnknownFlagDropsALeftoverFlatCounter:
         assert "cache_read_tokens" not in normalized
         assert normalized.get("cache_read_reported") is False
 
-    def test_nested_zero_does_not_survive_an_unknown_flag(self):
-        usage = {
-            "prompt_tokens": 100,
-            "input_tokens_details": {"cached_tokens": 0},
-            "cache_read_reported": False,
-        }
-        normalized = normalize_usage(usage)
-        assert normalized is not None
-        assert "cache_read_tokens" not in normalized
-
     def test_a_measured_miss_keeps_its_zero(self):
         """The fix must not erase a real measurement."""
         usage = {
@@ -609,44 +515,29 @@ class TestOptionalTokenCount:
     the single coercion the cost and log call sites share.
     """
 
-    def test_none_stays_none(self):
-        assert optional_token_count(None) is None
-
-    def test_reported_zero_stays_zero(self):
-        # A real measurement: the provider said "0 cached".
-        assert optional_token_count(0) == 0
-
-    def test_positive_int_passes_through(self):
-        assert optional_token_count(25344) == 25344
-
-    def test_numeric_string_coerces(self):
-        assert optional_token_count("4096") == 4096
-
-    def test_non_numeric_is_unknown(self):
-        assert optional_token_count("not-a-number") is None
-
-    def test_negative_is_unknown(self):
-        # A negative count is nonsense; treat it as unreported, not as 0.
-        assert optional_token_count(-5) is None
-
-    def test_fractional_is_unknown(self):
-        # A fractional token count is not a real measurement -- reject it
-        # rather than silently truncating to a plausible-looking int.
-        assert optional_token_count(12.9) is None
-        assert optional_token_count(0.5) is None
-
-    def test_whole_float_is_accepted(self):
-        # 12.0 is exactly 12; no information is lost.
-        assert optional_token_count(12.0) == 12
-
-    def test_positive_infinity_is_unknown(self):
-        # int(float("inf")) raises OverflowError; must be caught as unknown.
-        assert optional_token_count(float("inf")) is None
-
-    def test_nan_is_unknown(self):
-        assert optional_token_count(float("nan")) is None
-
-    def test_bool_is_unknown(self):
-        # bool is an int subclass; True/False are not token counts.
-        assert optional_token_count(True) is None
-        assert optional_token_count(False) is None
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            pytest.param(None, None, id="none-stays-none"),
+            # A real measurement: the provider said "0 cached".
+            pytest.param(0, 0, id="reported-zero-stays-zero"),
+            pytest.param(25344, 25344, id="positive-int-passes-through"),
+            pytest.param("4096", 4096, id="numeric-string-coerces"),
+            # 12.0 is exactly 12; no information is lost.
+            pytest.param(12.0, 12, id="whole-float-is-accepted"),
+            pytest.param("not-a-number", None, id="non-numeric-is-unknown"),
+            # A negative count is nonsense; treat it as unreported, not as 0.
+            pytest.param(-5, None, id="negative-is-unknown"),
+            # A fractional token count is not a real measurement -- reject it
+            # rather than silently truncating to a plausible-looking int.
+            pytest.param(12.9, None, id="fractional-is-unknown"),
+            # int(float("inf")) raises OverflowError; must be caught as unknown.
+            pytest.param(float("inf"), None, id="positive-infinity-is-unknown"),
+            pytest.param(float("nan"), None, id="nan-is-unknown"),
+            # bool is an int subclass; True/False are not token counts.
+            pytest.param(True, None, id="true-is-unknown"),
+            pytest.param(False, None, id="false-is-unknown"),
+        ],
+    )
+    def test_coerces_a_reported_count(self, value, expected):
+        assert optional_token_count(value) == expected

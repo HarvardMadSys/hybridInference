@@ -196,15 +196,6 @@ def test_ttft_tracker_records_on_first_meaningful_delta():
     assert t.ttft_ms == first
 
 
-def test_ttft_tracker_restart_moves_reference_clock():
-    # Reference set 10s in the past — a failed primary attempt burned that time.
-    t = _TTFTTracker(time.time() - 10.0)
-    t.restart(time.time())
-    t.maybe_record(True)
-    # Measured from the restart, not the original reference.
-    assert t.ttft_ms < 5000
-
-
 def test_ttft_tracker_restart_is_noop_after_record():
     t = _TTFTTracker(time.time() - 0.1)
     t.maybe_record(True)
@@ -221,6 +212,7 @@ def test_ttft_tracker_entry_clock_survives_a_restart():
     t = _TTFTTracker(time.time() - 10.0)
     t.restart(time.time())
     t.maybe_record(True)
+    # Measured from the restart, not the original reference.
     assert t.ttft_ms < 5000
     assert t.from_entry_ms >= 10000
     metadata: dict = {}
@@ -552,6 +544,7 @@ async def test_a_fallback_row_keeps_the_clients_wait_beside_the_attempts_ttft():
 
 @pytest.mark.asyncio
 async def test_a_row_served_by_its_first_upstream_gains_no_entry_ttft():
+    """A non-fallback routing chunk keeps the request-entry TTFT reference."""
     cl_logger = MagicMock(spec=CompletionsLogger)
     session = _make_session(completions_logger=cl_logger, start_time=time.time() - 10.0)
     chunks = [
@@ -627,21 +620,6 @@ async def test_a_new_attempt_does_not_inherit_the_last_attempts_offload_marker()
     metadata = cl_logger.schedule_log.call_args.args[1]["metadata"]
     assert "offload" not in metadata
     assert metadata["fallback"] is True
-
-
-@pytest.mark.asyncio
-async def test_ttft_clock_not_restarted_by_primary_routing_chunk():
-    """A non-fallback routing chunk keeps the request-entry TTFT reference."""
-    cl_logger = MagicMock(spec=CompletionsLogger)
-    session = _make_session(completions_logger=cl_logger, start_time=time.time() - 10.0)
-    chunks = [
-        _routing_chunk("openai"),
-        _content_chunk("gpt-4", "hello", finish="stop"),
-    ]
-    await _consume(session.stream(_aiter(chunks)))
-
-    log_data = cl_logger.schedule_log.call_args.args[1]
-    assert log_data["ttft_ms"] >= 10000
 
 
 # ---------------------------------------------------------------------------

@@ -1141,51 +1141,6 @@ def test_an_existing_alias_still_reaches_the_same_adapter(tmp_path, monkeypatch)
     assert exe.routes["legacy-name"].adapters[0][0] is exe.routes["real-model"].adapters[0][0]
 
 
-def _paid_and_free_yaml() -> str:
-    return (
-        "models:\n"
-        "  - id: claude-compat\n"
-        "    name: Claude Compat\n"
-        "    provider: openai_compat\n"
-        "    pricing:\n"
-        '      prompt: "1.20"\n'
-        '      completion: "4.80"\n'
-        "    route:\n"
-        "      - kind: openai_compat\n"
-        "        weight: 1.0\n"
-        "        base_url: https://compat.example.test/v1\n"
-        "  - id: free-chat\n"
-        "    name: Free Chat\n"
-        "    provider: openai_compat\n"
-        "    pricing:\n"
-        '      prompt: "0"\n'
-        '      completion: "0"\n'
-        "    route:\n"
-        "      - kind: openai_compat\n"
-        "        weight: 1.0\n"
-        "        base_url: https://free.example.test/v1\n"
-    )
-
-
-@pytest.mark.unit
-def test_a_paid_model_without_required_role_defaults_to_pro(tmp_path, monkeypatch):
-    """Omitted roles on routes that may incur provider costs default to pro.
-
-    The Claude compatibility routes carried real upstream costs but no
-    ``required_role``, so the loader's unconditional ``"free"`` default let
-    free-tier keys reach paid upstreams. Zero user-facing prices do not prove
-    the upstream is free; use an explicit ``required_role`` for sponsored access.
-    """
-    p = tmp_path / "models.yaml"
-    p.write_text(_paid_and_free_yaml())
-
-    exe = FixedRouter()
-    register_models_file(exe, Path(p))
-
-    assert exe.routes["claude-compat"].required_role == "pro"
-    assert exe.routes["free-chat"].required_role == "pro"
-
-
 @pytest.mark.unit
 def test_endpointless_anthropic_defaults_to_pro_through_yaml_registry(tmp_path):
     p = tmp_path / "models.yaml"
@@ -1229,17 +1184,26 @@ def test_admin_only_model_without_required_role_stays_admin(tmp_path):
 
 
 @pytest.mark.unit
-def test_explicit_required_role_still_wins_over_the_pricing_default(tmp_path):
+@pytest.mark.parametrize(
+    ("prompt_price", "completion_price"),
+    [
+        pytest.param("2.00", "8.00", id="paid-route"),
+        pytest.param("0", "0", id="zero-priced-remote-route"),
+    ],
+)
+def test_explicit_required_role_still_wins_over_the_pricing_default(
+    tmp_path, prompt_price, completion_price
+):
     """An explicit ``required_role`` is never overridden by pricing."""
     yaml_text = (
         "models:\n"
-        "  - id: sponsored-pro\n"
-        "    name: Sponsored Pro\n"
+        "  - id: sponsored\n"
+        "    name: Sponsored\n"
         "    provider: openai_compat\n"
         "    required_role: free\n"
         "    pricing:\n"
-        '      prompt: "2.00"\n'
-        '      completion: "8.00"\n'
+        f'      prompt: "{prompt_price}"\n'
+        f'      completion: "{completion_price}"\n'
         "    route:\n"
         "      - kind: openai_compat\n"
         "        weight: 1.0\n"
@@ -1251,8 +1215,8 @@ def test_explicit_required_role_still_wins_over_the_pricing_default(tmp_path):
     exe = FixedRouter()
     register_models_file(exe, Path(p))
 
-    assert exe.routes["sponsored-pro"].admin_only is False
-    assert exe.routes["sponsored-pro"].required_role == "free"
+    assert exe.routes["sponsored"].admin_only is False
+    assert exe.routes["sponsored"].required_role == "free"
 
 
 def _admin_only_with_role_yaml(role: str) -> str:
@@ -1271,38 +1235,29 @@ def _admin_only_with_role_yaml(role: str) -> str:
 
 
 @pytest.mark.unit
-def test_admin_only_with_explicit_free_role_stays_admin(tmp_path):
-    """The legacy contradictory pair keeps the model admin-only.
-
-    ``register_route`` has always read ``admin_only: true`` beside
-    ``required_role: free`` as admin; the parser must not drop ``admin_only``
-    and publish the model free-tier.
-    """
+@pytest.mark.parametrize(
+    ("role", "gate"),
+    [
+        # The legacy contradictory pair keeps the model admin-only:
+        # ``register_route`` has always read ``admin_only: true`` beside
+        # ``required_role: free`` as admin; the parser must not drop
+        # ``admin_only`` and publish the model free-tier.
+        pytest.param("free", "admin", id="explicit-free-role-stays-admin"),
+        # Any other explicit role is the gate, as on dev: admin_only + pro is pro.
+        pytest.param("pro", "pro", id="explicit-pro-role-is-pro"),
+    ],
+)
+def test_admin_only_with_an_explicit_role(tmp_path, role, gate):
     p = tmp_path / "models.yaml"
-    p.write_text(_admin_only_with_role_yaml("free"))
+    p.write_text(_admin_only_with_role_yaml(role))
 
     exe = FixedRouter()
     register_models_file(exe, Path(p))
 
     route = exe.routes["legacy-admin"]
     assert route.admin_only is True
-    assert route.required_role == "admin"
-    assert baseline_required_role(route) == "admin"
-
-
-@pytest.mark.unit
-def test_admin_only_with_explicit_pro_role_is_pro(tmp_path):
-    """Any other explicit role is the gate, as on dev: admin_only + pro is pro."""
-    p = tmp_path / "models.yaml"
-    p.write_text(_admin_only_with_role_yaml("pro"))
-
-    exe = FixedRouter()
-    register_models_file(exe, Path(p))
-
-    route = exe.routes["legacy-admin"]
-    assert route.admin_only is True
-    assert route.required_role == "pro"
-    assert baseline_required_role(route) == "pro"
+    assert route.required_role == gate
+    assert baseline_required_role(route) == gate
 
 
 def _empty_route_list_yaml(*, provider: str, base_url: str, extra: str = "") -> str:
@@ -1357,31 +1312,6 @@ def test_empty_route_list_defaults_like_an_omitted_one(
     exe_omitted = FixedRouter()
     register_models_file(exe_omitted, Path(omitted))
     assert exe_omitted.routes["empty-routes"].required_role == expected
-
-
-@pytest.mark.unit
-def test_explicit_free_role_can_sponsor_zero_priced_remote_route(tmp_path):
-    yaml_text = (
-        "models:\n"
-        "  - id: sponsored-zero-price\n"
-        "    name: Sponsored Zero Price\n"
-        "    provider: openai_compat\n"
-        "    required_role: free\n"
-        "    pricing:\n"
-        '      prompt: "0"\n'
-        '      completion: "0"\n'
-        "    route:\n"
-        "      - kind: openai_compat\n"
-        "        weight: 1.0\n"
-        "        base_url: https://sponsored.example.test/v1\n"
-    )
-    p = tmp_path / "models.yaml"
-    p.write_text(yaml_text)
-
-    exe = FixedRouter()
-    register_models_file(exe, Path(p))
-
-    assert exe.routes["sponsored-zero-price"].required_role == "free"
 
 
 def _unknown_cost_yaml() -> str:
@@ -1454,6 +1384,7 @@ def test_unknown_cost_external_routes_default_to_pro_not_free(tmp_path, monkeypa
     exe = FixedRouter()
     register_models_file(exe, Path(p))
 
+    # Zero user-facing prices do not prove the upstream is free.
     assert exe.routes["zero-priced-remote"].required_role == "pro"
     assert exe.routes["explicit-paid"].required_role == "pro"
     assert exe.routes["unknown-cost-external"].required_role == "pro"

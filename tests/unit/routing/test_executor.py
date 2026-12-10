@@ -277,22 +277,6 @@ async def test_no_route_configured_raises():
 
 
 @pytest.mark.unit
-def test_all_circuits_open_raises_all_circuits_open_error(monkeypatch):
-    """Regression: when every circuit breaker is open, _select_adapter raises
-    AllCircuitsOpenError so the API layer can return 503 Service Unavailable
-    rather than a generic 500."""
-    exe = FixedRouter()
-    a = _EchoAdapter(_cfg("m", provider="A"))
-    b = _EchoAdapter(_cfg("m", provider="B"))
-    exe.register_route("m", [(a, 0.5), (b, 0.5)])
-
-    monkeypatch.setattr(exe._health_registry, "allow_request", lambda _endpoint_id: False)
-
-    with pytest.raises(AllCircuitsOpenError):
-        exe._select_adapter("m")  # type: ignore[attr-defined]
-
-
-@pytest.mark.unit
 @pytest.mark.asyncio
 async def test_concurrent_route_selection():
     """Verify concurrent selections do not race or corrupt state."""
@@ -889,7 +873,8 @@ def test_select_skips_zero_weight_when_positive_circuits_open():
     Pre-fix the cumulative-weight loop's terminal ``return pool[-1][0]``
     fallback could land on a weight=0 adapter when all positive-weight
     adapters were filtered out by the circuit breaker. AllCircuitsOpenError
-    is the correct outcome instead.
+    is the correct outcome instead: the API layer turns it into a 503 Service
+    Unavailable rather than a generic 500.
     """
     from routing.routers import AllCircuitsOpenError
 

@@ -2017,35 +2017,18 @@ async def test_put_provider_route_verify_failure_does_not_apply(admin_client):
     fake_routewise.refresh_route_table.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        pytest.param("http://169.254.169.254/latest", id="metadata-address"),
+        pytest.param("https://evil.example/v1", id="name-resolving-to-metadata"),
+    ],
+)
 @pytest.mark.asyncio
-async def test_put_provider_route_rejects_unsafe_base_url(admin_client):
+async def test_put_provider_route_rejects_a_metadata_base_url(admin_client, monkeypatch, base_url):
     client, op_store, route_executor, fake_routewise, verify_mock = admin_client
     op_store.get_provider_key_full.return_value = ("openrouter", "openrouter-db-key-1234567890")
-
-    response = await client.put(
-        "/admin/routing/provider-routes/minimax-fast/minimax-fast:featherless-api",
-        json={
-            "upstream_provider": "parasail",
-            "base_url": "http://169.254.169.254/latest",
-            "api_key_id": "db-openrouter",
-            "provider_model_id": "minimax/minimax-m2.5",
-        },
-        headers=AUTH,
-    )
-
-    assert response.status_code == 422
-    assert response.json()["detail"] == "base_url host is not allowed"
-    verify_mock.assert_not_awaited()
-    op_store.upsert_provider_route_config.assert_not_awaited()
-    current_adapter = route_executor.routes["minimax-fast"].raw_adapters[1][0]
-    assert current_adapter.config.provider == "featherless"
-    fake_routewise.refresh_route_table.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_put_provider_route_rejects_metadata_dns_base_url(admin_client, monkeypatch):
-    client, op_store, route_executor, fake_routewise, verify_mock = admin_client
-    op_store.get_provider_key_full.return_value = ("openrouter", "openrouter-db-key-1234567890")
+    # Every name resolves to the metadata address; an address is not looked up.
     monkeypatch.setattr(
         provider_routes.socket,
         "getaddrinfo",
@@ -2064,7 +2047,7 @@ async def test_put_provider_route_rejects_metadata_dns_base_url(admin_client, mo
         "/admin/routing/provider-routes/minimax-fast/minimax-fast:featherless-api",
         json={
             "upstream_provider": "parasail",
-            "base_url": "https://evil.example/v1",
+            "base_url": base_url,
             "api_key_id": "db-openrouter",
             "provider_model_id": "minimax/minimax-m2.5",
         },
@@ -7253,8 +7236,21 @@ async def test_route_update_drops_the_licence_when_the_endpoint_changes(admin_cl
     assert updated.config.null_cache_details_means_miss is False
 
 
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        pytest.param("https://llm.chutes.ai/v1", id="same-url"),
+        # A trailing slash is not a repointing. Adapters strip it before building
+        # the request URL, so the edit still points at the probed server; a raw
+        # string comparison would silently revoke the licence and send that
+        # endpoint's misses back to NULL.
+        pytest.param("https://llm.chutes.ai/v1/", id="equivalent-url-spelling"),
+    ],
+)
 @pytest.mark.asyncio
-async def test_route_update_keeps_the_licence_for_a_same_endpoint_key_rotation(admin_client):
+async def test_route_update_keeps_the_licence_for_a_same_endpoint_key_rotation(
+    admin_client, base_url
+):
     """Rotating the credential does not repoint the route, so the probe still holds."""
     client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
     _license_first_route(route_executor)
@@ -7274,45 +7270,7 @@ async def test_route_update_keeps_the_licence_for_a_same_endpoint_key_rotation(a
         "/admin/routing/provider-routes/minimax-fast/minimax-fast:chutes-api",
         json={
             "upstream_provider": "chutes",
-            "base_url": "https://llm.chutes.ai/v1",
-            "api_key_id": "db-chutes",
-            "provider_model_id": "MiniMaxAI/MiniMax-M2.5-TEE",
-        },
-        headers=AUTH,
-    )
-
-    assert response.status_code == 200, response.text
-    updated = route_executor.routes["minimax-fast"].raw_adapters[0][0]
-    assert updated.config.null_cache_details_means_miss is True
-
-
-@pytest.mark.asyncio
-async def test_route_update_keeps_the_licence_across_an_equivalent_url_spelling(admin_client):
-    """A trailing slash is not a repointing.
-
-    Adapters strip it before building the request URL, so the edit still points
-    at the probed server; a raw string comparison would silently revoke the
-    licence and send that endpoint's misses back to NULL.
-    """
-    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
-    _license_first_route(route_executor)
-    op_store.get_provider_key_full.return_value = ("chutes", "chutes-db-key-1234567890")
-    op_store.list_provider_keys.return_value = [
-        ProviderKeyRow(
-            id="db-chutes",
-            provider="chutes",
-            key_prefix="chutes...7890",
-            label="rotated",
-            status="active",
-            created_at=NOW,
-        )
-    ]
-
-    response = await client.put(
-        "/admin/routing/provider-routes/minimax-fast/minimax-fast:chutes-api",
-        json={
-            "upstream_provider": "chutes",
-            "base_url": "https://llm.chutes.ai/v1/",
+            "base_url": base_url,
             "api_key_id": "db-chutes",
             "provider_model_id": "MiniMaxAI/MiniMax-M2.5-TEE",
         },

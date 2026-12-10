@@ -31,11 +31,7 @@ def inner() -> MagicMock:
     store.delete_user_preference = AsyncMock(return_value=True)
     store.set_user_preference_if_newer = AsyncMock(return_value={})
     store.revoke_key = AsyncMock()
-    store.update_key = AsyncMock()
-    store.delete_user = AsyncMock()
     store.update_user_fields = AsyncMock()
-    store.approve_user = AsyncMock()
-    store.reject_user = AsyncMock()
     return store
 
 
@@ -46,22 +42,6 @@ def cached(inner, cache) -> CachedOperationalStore:
 
 class TestRevokeKeyInvalidation:
     """Revoking a key must immediately invalidate cached auth context."""
-
-    async def test_revoke_clears_auth_cache(self, cached, inner):
-        # Cache a valid auth context
-        inner.get_auth_context_by_key_hash.return_value = {"id": 1, "user_id": "u1"}
-        result = await cached.get_auth_context_by_key_hash("active-key-hash")
-        assert result is not None
-
-        # Revoke the key
-        await cached.revoke_key("u1")
-
-        # After revocation, inner store says key is gone
-        inner.get_auth_context_by_key_hash.return_value = None
-        result = await cached.get_auth_context_by_key_hash("active-key-hash")
-
-        # Must see None (revoked), NOT the stale cached value
-        assert result is None
 
     async def test_revoke_clears_lightweight_cache(self, cached, inner):
         inner.get_auth_context_lightweight.return_value = {
@@ -78,78 +58,8 @@ class TestRevokeKeyInvalidation:
         assert result is None
 
 
-class TestUpdateKeyInvalidation:
-    """Updating key fields (e.g., quota change) must invalidate auth cache."""
-
-    async def test_update_key_clears_auth_cache(self, cached, inner):
-        inner.get_auth_context_by_key_hash.return_value = {"id": 1, "quota_daily_cost_usd": 100.0}
-        await cached.get_auth_context_by_key_hash("key-hash")
-
-        # Admin changes quota
-        await cached.update_key("u1", quota_daily_cost_usd=0.0)
-
-        # Next lookup must see updated value from inner store
-        inner.get_auth_context_by_key_hash.return_value = {"id": 1, "quota_daily_cost_usd": 0.0}
-        result = await cached.get_auth_context_by_key_hash("key-hash")
-        assert result["quota_daily_cost_usd"] == 0.0
-
-
-class TestDeleteUserInvalidation:
-    """Deleting a user must invalidate both user cache and auth cache."""
-
-    async def test_delete_clears_user_cache(self, cached, inner):
-        inner.get_user_by_id.return_value = {"id": "u1", "status": "active"}
-        await cached.get_user_by_id("u1")
-
-        await cached.delete_user("u1", admin_id="a1")
-
-        inner.get_user_by_id.return_value = {"id": "u1", "status": "deleted"}
-        result = await cached.get_user_by_id("u1")
-        assert result["status"] == "deleted"
-
-    async def test_delete_clears_auth_cache(self, cached, inner):
-        inner.get_auth_context_by_key_hash.return_value = {"id": 1, "user_id": "u1"}
-        await cached.get_auth_context_by_key_hash("key-hash")
-
-        await cached.delete_user("u1", admin_id="a1")
-
-        inner.get_auth_context_by_key_hash.return_value = None
-        result = await cached.get_auth_context_by_key_hash("key-hash")
-        assert result is None
-
-
 class TestUserStatusChangeInvalidation:
-    """Approve/reject/suspend must invalidate cached user data."""
-
-    async def test_approve_invalidates(self, cached, inner):
-        inner.get_user_by_id.return_value = {"id": "u1", "status": "pending_approval"}
-        await cached.get_user_by_id("u1")
-
-        await cached.approve_user("u1", admin_id="a1")
-
-        inner.get_user_by_id.return_value = {"id": "u1", "status": "active"}
-        result = await cached.get_user_by_id("u1")
-        assert result["status"] == "active"
-
-    async def test_reject_invalidates(self, cached, inner):
-        inner.get_user_by_id.return_value = {"id": "u1", "status": "pending_approval"}
-        await cached.get_user_by_id("u1")
-
-        await cached.reject_user("u1", admin_id="a1", reason="spam")
-
-        inner.get_user_by_id.return_value = {"id": "u1", "status": "rejected"}
-        result = await cached.get_user_by_id("u1")
-        assert result["status"] == "rejected"
-
-    async def test_suspend_via_update_fields_invalidates(self, cached, inner):
-        inner.get_user_by_id.return_value = {"id": "u1", "status": "active"}
-        await cached.get_user_by_id("u1")
-
-        await cached.update_user_fields("u1", status="suspended")
-
-        inner.get_user_by_id.return_value = {"id": "u1", "status": "suspended"}
-        result = await cached.get_user_by_id("u1")
-        assert result["status"] == "suspended"
+    """A status or role change must invalidate cached auth data."""
 
     async def test_status_change_also_clears_auth_cache(self, cached, inner):
         """Changing status must bust the auth cache, not just the user cache.

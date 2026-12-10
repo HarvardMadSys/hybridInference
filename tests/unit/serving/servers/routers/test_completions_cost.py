@@ -76,45 +76,43 @@ def test_pricing_lookup_picks_up_embedded_dict_from_extra():
     assert pricing.cache_write_price == 0.0
 
 
-def test_pricing_lookup_fetches_from_registered_adapter_by_endpoint_id():
+def _registered_openai(endpoint_id: str | None) -> tuple[Any, PricingLookup, RoutingInfo]:
+    """One priced adapter, a lookup over it, and a routing that targets it."""
     adapter = _make_adapter(
         provider="openai",
         base_url="https://api.openai.com/v1",
         pricing={"prompt": "3.0", "completion": "15.0"},
-        endpoint_id="openai-prod",
+        endpoint_id=endpoint_id,
     )
-    router = _make_router({"gpt-4": [adapter]})
-    lookup = PricingLookup(router=router)
+    lookup = PricingLookup(router=_make_router({"gpt-4": [adapter]}))
     routing = RoutingInfo(
         request_id="rid",
         model="gpt-4",
         provider="openai",
         base_url="https://api.openai.com/v1",
-        endpoint_id="openai-prod",
+        endpoint_id=endpoint_id,
     )
+    return adapter, lookup, routing
+
+
+_LOOKUP_PATHS = [
+    pytest.param("openai-prod", id="by-endpoint-id"),
+    pytest.param(None, id="provider-base-url-fallback"),
+]
+
+
+@pytest.mark.parametrize("endpoint_id", _LOOKUP_PATHS)
+def test_pricing_lookup_fetches_from_the_registered_adapter(endpoint_id):
+    _adapter, lookup, routing = _registered_openai(endpoint_id)
     pricing = lookup.for_routing(routing)
     assert pricing is not None
     assert pricing.prompt_price == 3.0
     assert pricing.completion_price == 15.0
 
 
-def test_pricing_lookup_caches_by_endpoint_id():
-    adapter = _make_adapter(
-        provider="openai",
-        base_url="https://api.openai.com/v1",
-        pricing={"prompt": "3.0", "completion": "15.0"},
-        endpoint_id="openai-prod",
-    )
-    router = _make_router({"gpt-4": [adapter]})
-    # Use a counter to detect repeated walks.
-    lookup = PricingLookup(router=router)
-    routing = RoutingInfo(
-        request_id="rid",
-        model="gpt-4",
-        provider="openai",
-        base_url="https://api.openai.com/v1",
-        endpoint_id="openai-prod",
-    )
+@pytest.mark.parametrize("endpoint_id", _LOOKUP_PATHS)
+def test_pricing_lookup_caches(endpoint_id):
+    adapter, lookup, routing = _registered_openai(endpoint_id)
 
     # Prime the cache.
     first = lookup.for_routing(routing)
@@ -122,28 +120,6 @@ def test_pricing_lookup_caches_by_endpoint_id():
     adapter.config.pricing = {"prompt": "999.0", "completion": "999.0"}
     second = lookup.for_routing(routing)
     assert first == second
-
-
-def test_pricing_lookup_falls_back_to_provider_base_url_when_no_endpoint_id():
-    adapter = _make_adapter(
-        provider="anthropic",
-        base_url="https://api.anthropic.com/v1",
-        pricing={"prompt": "8.0", "completion": "24.0"},
-        endpoint_id=None,
-    )
-    router = _make_router({"claude-sonnet": [adapter]})
-    lookup = PricingLookup(router=router)
-    routing = RoutingInfo(
-        request_id="rid",
-        model="claude-sonnet",
-        provider="anthropic",
-        base_url="https://api.anthropic.com/v1",
-        endpoint_id=None,
-    )
-    pricing = lookup.for_routing(routing)
-    assert pricing is not None
-    assert pricing.prompt_price == 8.0
-    assert pricing.completion_price == 24.0
 
 
 def test_pricing_lookup_returns_none_when_adapter_has_no_pricing():
@@ -275,29 +251,6 @@ def test_pricing_lookup_for_routing_handles_invalid_dict_gracefully():
     )
     # Falls through to None when conversion fails.
     assert lookup.for_routing(routing) is None
-
-
-def test_pricing_lookup_caches_provider_base_url_fallback():
-    """Cache hits even on the (provider, base_url) fallback path."""
-    adapter = _make_adapter(
-        provider="anthropic",
-        base_url="https://api.anthropic.com/v1",
-        pricing={"prompt": "8.0", "completion": "24.0"},
-        endpoint_id=None,
-    )
-    router = _make_router({"claude-sonnet": [adapter]})
-    lookup = PricingLookup(router=router)
-    routing = RoutingInfo(
-        request_id="rid",
-        model="claude-sonnet",
-        provider="anthropic",
-        base_url="https://api.anthropic.com/v1",
-        endpoint_id=None,
-    )
-    first = lookup.for_routing(routing)
-    adapter.config.pricing = {"prompt": "999.0", "completion": "999.0"}
-    second = lookup.for_routing(routing)
-    assert first == second
 
 
 @pytest.mark.parametrize("old_pricing", [{"prompt": "1", "completion": "2"}, None])
@@ -692,17 +645,19 @@ async def test_cost_tracker_reported_cache_hit_earns_the_discount(op_store, empt
     assert enriched.upstream_cost_usd is None
 
 
-def test_calculate_cost_unknown_cache_uses_full_prompt_rate():
+@pytest.mark.parametrize(
+    "usage",
+    [
+        pytest.param({"prompt_tokens": 1000, "completion_tokens": 0}, id="no-cache-key"),
+        # An explicit None (not merely absent) must not raise.
+        pytest.param(
+            {"prompt_tokens": 1000, "completion_tokens": 0, "cache_read_tokens": None},
+            id="explicit-none-cache",
+        ),
+    ],
+)
+def test_calculate_cost_unknown_cache_uses_full_prompt_rate(usage):
     """The billing function applies no cache discount without a reported count."""
-    usage = {"prompt_tokens": 1000, "completion_tokens": 0}  # no cache key at all
-    pricing = {"prompt": "0.60", "completion": "2.40", "input_cache_reads": "0.03"}
-    cost = calculate_cost(usage, pricing)
-    assert cost == pytest.approx(1000 * 0.60 / 1_000_000)
-
-
-def test_calculate_cost_explicit_none_cache_does_not_crash():
-    """An explicit None (not merely absent) must not raise."""
-    usage = {"prompt_tokens": 1000, "completion_tokens": 0, "cache_read_tokens": None}
     pricing = {"prompt": "0.60", "completion": "2.40", "input_cache_reads": "0.03"}
     cost = calculate_cost(usage, pricing)
     assert cost == pytest.approx(1000 * 0.60 / 1_000_000)

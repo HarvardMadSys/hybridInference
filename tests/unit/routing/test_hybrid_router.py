@@ -436,25 +436,6 @@ async def test_closing_the_hybrid_stream_closes_the_downstream_iterator() -> Non
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_hybrid_streams_through_a_real_local_backend_in_order() -> None:
-    first = 'data: {"choices":[{"delta":{"content":"one"}}]}\n\n'
-    second = 'data: {"choices":[{"delta":{"content":"two"}}]}\n\n'
-    local = _adapter(_LOCAL_ENDPOINT, provider="local", stream_chunks=(first, second))
-    router = _hybrid(
-        policy=_ForceBackend("local"),
-        local=_local_backend(local),
-        cloud=_cloud_backend(_adapter(_CLOUD_ENDPOINT, provider="zai")),
-    )
-
-    stream = router.stream_chat_completion(_MODEL_ID, _MESSAGES, request_id="stream-finalize")
-    chunks = [chunk async for chunk in stream]
-
-    assert [chunk for chunk in chunks if '"content"' in chunk] == [first, second]
-    assert local.stream_calls == 1
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
 async def test_stream_exceptions_propagate_unchanged() -> None:
     local = _adapter(
         _LOCAL_ENDPOINT,
@@ -495,9 +476,16 @@ def test_observation_is_recorded_by_exactly_one_owning_backend() -> None:
 
 
 @pytest.mark.unit
-def test_ambiguous_feedback_without_a_dispatch_record_is_dropped() -> None:
-    local = _CountingBackend("local", owns=True)
-    cloud = _CountingBackend("cloud", owns=True)
+@pytest.mark.parametrize(
+    "owns",
+    [
+        pytest.param(True, id="ambiguous-without-a-dispatch-record"),
+        pytest.param(False, id="unclaimed"),
+    ],
+)
+def test_feedback_no_single_backend_claims_is_dropped_without_raising(owns: bool) -> None:
+    local = _CountingBackend("local", owns=owns)
+    cloud = _CountingBackend("cloud", owns=owns)
     router = _hybrid(policy=_ForceBackend("local"), local=local, cloud=cloud)
 
     router.record_observation(_observation(_SHARED_ENDPOINT))
@@ -547,18 +535,6 @@ def test_terminal_feedback_releases_the_dispatch_record() -> None:
 
     assert cloud.observations == [_SHARED_ENDPOINT]
     assert local.observations == []
-
-
-@pytest.mark.unit
-def test_unclaimed_observation_is_dropped_without_raising() -> None:
-    local = _CountingBackend("local", owns=False)
-    cloud = _CountingBackend("cloud", owns=False)
-    router = _hybrid(policy=_ForceBackend("local"), local=local, cloud=cloud)
-
-    router.record_observation(_observation(_SHARED_ENDPOINT))
-
-    assert local.observations == []
-    assert cloud.observations == []
 
 
 @pytest.mark.unit

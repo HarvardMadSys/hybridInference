@@ -77,22 +77,17 @@ async def test_purge_by_user(admin_client):
 
 
 @pytest.mark.asyncio
-async def test_purge_neither_param_returns_400(admin_client):
+@pytest.mark.parametrize(
+    "query_string",
+    [
+        pytest.param("", id="neither-param"),
+        pytest.param("?older_than_days=7&user_id=u1", id="both-params"),
+    ],
+)
+async def test_purge_needs_exactly_one_param(admin_client, query_string):
     client, op, _ = admin_client
     resp = await client.delete(
-        "/admin/login-events",
-        headers={"Authorization": "Bearer test-admin"},
-    )
-    assert resp.status_code == 400
-    op.purge_login_events_older_than.assert_not_awaited()
-    op.purge_login_events_for_user.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_purge_both_params_returns_400(admin_client):
-    client, op, _ = admin_client
-    resp = await client.delete(
-        "/admin/login-events?older_than_days=7&user_id=u1",
+        f"/admin/login-events{query_string}",
         headers={"Authorization": "Bearer test-admin"},
     )
     assert resp.status_code == 400

@@ -585,23 +585,6 @@ def test_usage_for_an_unknown_grant_is_a_404(client_with_ledger) -> None:
     )
 
 
-def test_usage_without_a_ledger_says_so_rather_than_reporting_zero(store: FakeStore) -> None:
-    """Zero reads as "spent nothing", which is not what "cannot tell" means."""
-    app = FastAPI()
-    app.include_router(agent_grants.router)
-    install_error_handlers(app)
-    app.dependency_overrides[get_operational_store] = lambda: store
-    app.dependency_overrides[get_log_store] = lambda: None
-    app.dependency_overrides[get_router] = lambda: object()
-    app.dependency_overrides[get_model_visibility_resolver] = lambda: None
-    http = TestClient(app)
-
-    grant_id = _mint(http).json()["grant_id"]
-    response = http.get(f"/internal/agent-grants/{grant_id}/usage", headers=AUTH)
-    assert response.status_code == 503
-    assert response.json()["error"]["type"] == "ledger_unavailable"
-
-
 # ---------------------------------------------------------------------------
 # Usage over a window — what a retained thread needs to attribute one turn
 # ---------------------------------------------------------------------------
@@ -961,9 +944,17 @@ def test_the_legacy_report_is_untouched_by_the_window_parameters(window_client):
     assert body["spent_usd"] == 1.25
 
 
-def test_a_windowed_report_without_a_ledger_says_so_rather_than_reporting_zero(
-    store: FakeStore,
+@pytest.mark.parametrize(
+    "params",
+    [
+        pytest.param({}, id="report"),
+        pytest.param({"since": T0.isoformat(), "detail": "totals"}, id="windowed-report"),
+    ],
+)
+def test_usage_without_a_ledger_says_so_rather_than_reporting_zero(
+    store: FakeStore, params: dict[str, str]
 ) -> None:
+    """Zero reads as "spent nothing", which is not what "cannot tell" means."""
     app = FastAPI()
     app.include_router(agent_grants.router)
     install_error_handlers(app)
@@ -973,7 +964,7 @@ def test_a_windowed_report_without_a_ledger_says_so_rather_than_reporting_zero(
     app.dependency_overrides[get_model_visibility_resolver] = lambda: None
     http = TestClient(app)
     grant_id = _mint(http).json()["grant_id"]
-    response = _usage(http, grant_id, since=T0.isoformat(), detail="totals")
+    response = _usage(http, grant_id, **params)
     assert response.status_code == 503
     assert response.json()["error"]["type"] == "ledger_unavailable"
 

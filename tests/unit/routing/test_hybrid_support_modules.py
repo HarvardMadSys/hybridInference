@@ -221,21 +221,25 @@ def test_attach_attempt_history_is_a_no_op_without_attempts() -> None:
 
 
 @pytest.mark.unit
-def test_tag_backend_records_the_domain_that_answered() -> None:
-    response: dict = {"_routing": {"endpoint_id": "combo:zai-api"}}
+@pytest.mark.parametrize(
+    ("routing", "backend"),
+    [
+        pytest.param(
+            {"endpoint_id": "combo:zai-api"}, "cloud", id="records-the-domain-that-answered"
+        ),
+        pytest.param(
+            {"backend": "reported-by-backend"},
+            "reported-by-backend",
+            id="keeps-a-domain-the-backend-already-reported",
+        ),
+    ],
+)
+def test_tag_backend(routing: dict, backend: str) -> None:
+    response: dict = {"_routing": routing}
 
     tag_backend(response, "cloud")
 
-    assert response["_routing"]["backend"] == "cloud"
-
-
-@pytest.mark.unit
-def test_tag_backend_keeps_a_domain_the_backend_already_reported() -> None:
-    response: dict = {"_routing": {"backend": "reported-by-backend"}}
-
-    tag_backend(response, "cloud")
-
-    assert response["_routing"]["backend"] == "reported-by-backend"
+    assert response["_routing"]["backend"] == backend
 
 
 @pytest.mark.unit
@@ -362,29 +366,33 @@ def test_attempt_history_chunk_reports_a_target_out_of_range() -> None:
 
 
 @pytest.mark.unit
-def test_the_synthetic_routing_frame_is_not_client_visible() -> None:
-    """Counting it as output would refuse a fallback the failure still allows."""
-    assert not is_client_visible('data: {"choices": [], "_routing": {"backend": "local"}}\n\n')
-
-
-@pytest.mark.unit
-def test_the_attempt_history_frame_is_not_client_visible() -> None:
-    frame = attempt_history_chunk(
-        [{"endpoint_id": "combo:local"}], target=None, resolved_endpoint=None
-    )
-
-    assert not is_client_visible(frame)
-
-
-@pytest.mark.unit
-def test_a_content_chunk_is_client_visible() -> None:
-    assert is_client_visible('data: {"choices": [{"delta": {"content": "hi"}}]}\n\n')
-
-
-@pytest.mark.unit
-def test_a_usage_only_frame_is_client_visible() -> None:
-    """A stream can end on usage alone; that is still output the client received."""
-    assert is_client_visible('data: {"choices": [], "usage": {"total_tokens": 3}}\n\n')
+@pytest.mark.parametrize(
+    ("chunk", "visible"),
+    [
+        # Counting it as output would refuse a fallback the failure still allows.
+        pytest.param(
+            'data: {"choices": [], "_routing": {"backend": "local"}}\n\n',
+            False,
+            id="synthetic-routing-frame",
+        ),
+        pytest.param(
+            attempt_history_chunk(
+                [{"endpoint_id": "combo:local"}], target=None, resolved_endpoint=None
+            ),
+            False,
+            id="attempt-history-frame",
+        ),
+        pytest.param(
+            'data: {"choices": [{"delta": {"content": "hi"}}]}\n\n', True, id="content-chunk"
+        ),
+        # A stream can end on usage alone; that is still output the client received.
+        pytest.param(
+            'data: {"choices": [], "usage": {"total_tokens": 3}}\n\n', True, id="usage-only-frame"
+        ),
+    ],
+)
+def test_is_client_visible(chunk: str, visible: bool) -> None:
+    assert is_client_visible(chunk) is visible
 
 
 @pytest.mark.unit

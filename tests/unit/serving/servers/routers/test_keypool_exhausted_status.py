@@ -23,18 +23,18 @@ from serving.servers.routers.completions_stream import _extract_exception_status
 from serving.servers.routers.routing_info import _status_code_from_exception
 
 
-def test_extract_exception_status_code_key_pool_exhausted_is_429():
-    assert _extract_exception_status_code(KeyPoolExhausted("all keys muted")) == 429
-
-
-def test_extract_exception_status_code_role_restricted_is_429():
-    """``KeyPoolRoleRestricted`` subclasses ``KeyPoolExhausted`` and is a
-    rate-limit-shaped answer for the caller it shuts out."""
-    assert _extract_exception_status_code(KeyPoolRoleRestricted("reserved for pro")) == 429
-
-
-def test_extract_exception_status_code_all_circuits_open_still_503():
-    assert _extract_exception_status_code(AllCircuitsOpenError("all open")) == 503
+@pytest.mark.parametrize(
+    ("exc", "status"),
+    [
+        pytest.param(KeyPoolExhausted("all keys muted"), 429, id="key-pool-exhausted"),
+        # ``KeyPoolRoleRestricted`` subclasses ``KeyPoolExhausted`` and is a
+        # rate-limit-shaped answer for the caller it shuts out.
+        pytest.param(KeyPoolRoleRestricted("reserved for pro"), 429, id="role-restricted"),
+        pytest.param(AllCircuitsOpenError("all open"), 503, id="all-circuits-open-still-503"),
+    ],
+)
+def test_extract_exception_status_code(exc: Exception, status: int):
+    assert _extract_exception_status_code(exc) == status
 
 
 def test_extract_exception_status_code_real_status_still_wins():

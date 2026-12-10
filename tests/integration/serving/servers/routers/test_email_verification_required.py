@@ -213,22 +213,26 @@ async def test_email_verification_can_be_disabled(auth_client, require_db, email
     assert "access_token" in response.json()
 
 
-async def test_disabled_verification_marks_new_user_verified(
-    auth_client, require_db, email_verification_flag
+@pytest.mark.parametrize(
+    ("required", "verified"),
+    [
+        # Regression: every new user used to be created with
+        # ``email_verified=False`` regardless of the setting, leaving users created
+        # while verification was disabled permanently unverified (and locked out if
+        # verification was later re-enabled).
+        pytest.param(False, True, id="disabled-verification-marks-verified"),
+        pytest.param(True, False, id="required-verification-marks-unverified"),
+    ],
+)
+async def test_a_new_user_is_stored_verified_unless_verification_is_required(
+    auth_client, require_db, email_verification_flag, required, verified
 ):
-    """New users are stored as verified when verification is disabled.
-
-    Regression test: previously every new user was created with
-    ``email_verified=False`` regardless of the verification setting, leaving
-    users created while verification was disabled permanently unverified (and
-    locked out if verification was later re-enabled).
-    """
-    await email_verification_flag(False)
+    await email_verification_flag(required)
 
     signup_data = {
-        "email": f"disabledverify_{os.urandom(4).hex()}@signuptest.dev",
+        "email": f"verifyflag_{os.urandom(4).hex()}@signuptest.dev",
         "password": "SecurePass123!",
-        "user_name": "Disabled Verify User",
+        "user_name": "Verify Flag User",
         "accepted_tos": True,
     }
 
@@ -237,28 +241,7 @@ async def test_disabled_verification_marks_new_user_verified(
 
     user_row = await require_db.get_user_by_email(signup_data["email"])
     assert user_row is not None
-    assert user_row["email_verified"] is True
-
-
-async def test_required_verification_marks_new_user_unverified(
-    auth_client, require_db, email_verification_flag
-):
-    """New users remain unverified when verification is required."""
-    await email_verification_flag(True)
-
-    signup_data = {
-        "email": f"requiredverify_{os.urandom(4).hex()}@signuptest.dev",
-        "password": "SecurePass123!",
-        "user_name": "Required Verify User",
-        "accepted_tos": True,
-    }
-
-    response = await auth_client.post("/auth/signup", json=signup_data)
-    assert response.status_code == 201
-
-    user_row = await require_db.get_user_by_email(signup_data["email"])
-    assert user_row is not None
-    assert user_row["email_verified"] is False
+    assert user_row["email_verified"] is verified
 
 
 async def test_unverified_user_cannot_access_protected_endpoint(

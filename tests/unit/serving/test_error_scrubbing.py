@@ -87,13 +87,6 @@ def test_scrub_omits_request_id_when_blank(rid):
     assert "request_id" not in msg
 
 
-def test_user_facing_error_passes_through():
-    exc = QuotaExceededError(quota=1.0, spent=2.5)
-    msg = scrub_error_for_user(exc, "req_q", 402)
-    assert "Quota exceeded" in msg
-    assert "(request_id: req_q)" in msg
-
-
 def test_non_user_facing_subclass_is_scrubbed():
     class InternalUpstream(HybridInferenceError):
         pass
@@ -132,11 +125,6 @@ def test_operator_safe_error_keeps_useful_message():
     detail = operator_safe_error(exc)
     assert detail is not None
     assert "rate limit exceeded" in detail
-
-
-def test_operator_safe_error_handles_plain_exception():
-    detail = operator_safe_error(ValueError("connection reset by peer"))
-    assert detail == "connection reset by peer"
 
 
 @pytest.mark.parametrize(

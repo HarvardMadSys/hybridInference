@@ -208,26 +208,29 @@ def test_openai_compat_openai_model_still_labels_as_openai(tmp_path, monkeypatch
 # --- parse_route_provider_label ------------------------------------------
 
 
-def test_parse_defaults_to_canonical_provider():
-    assert parse_route_provider_label({}, "vllm", "m") == ("vllm", None)
-
-
-def test_parse_returns_label_and_display_name():
-    route = {"provider": "local-a", "provider_display_name": "  Local box A  "}
-    assert parse_route_provider_label(route, "vllm", "m") == ("local-a", "Local box A")
-
-
-def test_parse_allows_display_name_without_a_label():
-    """Naming a provider without splitting it is a valid, useful config."""
-    assert parse_route_provider_label({"provider_display_name": "vLLM (local)"}, "vllm", "m") == (
-        "vllm",
-        "vLLM (local)",
-    )
-
-
-def test_parse_accepts_label_equal_to_its_own_reserved_canonical():
-    """Spelling the label out explicitly is a no-op, not a collision."""
-    assert parse_route_provider_label({"provider": "vllm"}, "vllm", "m") == ("vllm", None)
+@pytest.mark.parametrize(
+    ("route", "expected"),
+    [
+        pytest.param({}, ("vllm", None), id="defaults-to-canonical-provider"),
+        pytest.param(
+            {"provider": "local-a", "provider_display_name": "  Local box A  "},
+            ("local-a", "Local box A"),
+            id="label-and-display-name",
+        ),
+        # Naming a provider without splitting it is a valid, useful config.
+        pytest.param(
+            {"provider_display_name": "vLLM (local)"},
+            ("vllm", "vLLM (local)"),
+            id="display-name-without-a-label",
+        ),
+        # Spelling the label out explicitly is a no-op, not a collision.
+        pytest.param(
+            {"provider": "vllm"}, ("vllm", None), id="label-equal-to-its-own-reserved-canonical"
+        ),
+    ],
+)
+def test_parse_accepts(route, expected):
+    assert parse_route_provider_label(route, "vllm", "m") == expected
 
 
 @pytest.mark.parametrize(

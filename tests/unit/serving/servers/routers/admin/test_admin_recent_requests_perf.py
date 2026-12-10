@@ -143,43 +143,36 @@ async def test_list_default_days_is_seven(admin_client_capture):
 
 
 @pytest.mark.asyncio
-async def test_list_custom_days(admin_client_capture):
+@pytest.mark.parametrize(
+    ("days", "bound"),
+    [
+        pytest.param(30, 30, id="custom"),
+        pytest.param(200, 90, id="clamped-high"),
+        pytest.param(0, 1, id="clamped-low"),
+    ],
+)
+async def test_list_days_is_bound_within_one_to_ninety(admin_client_capture, days, bound):
     client, calls, _logger = admin_client_capture
-    resp = await client.get("/admin/recent-requests?days=30")
+    resp = await client.get(f"/admin/recent-requests?days={days}")
     assert resp.status_code == 200, resp.text
     _, count_args = calls["fetchrow"][0]
     _, select_args = calls["fetch"][0]
-    assert count_args[0] == 30
-    assert select_args[0] == 30
+    assert count_args[0] == bound
+    assert select_args[0] == bound
 
 
 @pytest.mark.asyncio
-async def test_list_days_clamped_high(admin_client_capture):
-    client, calls, _logger = admin_client_capture
-    resp = await client.get("/admin/recent-requests?days=200")
-    assert resp.status_code == 200, resp.text
-    _, count_args = calls["fetchrow"][0]
-    _, select_args = calls["fetch"][0]
-    assert count_args[0] == 90
-    assert select_args[0] == 90
-
-
-@pytest.mark.asyncio
-async def test_list_days_clamped_low(admin_client_capture):
-    client, calls, _logger = admin_client_capture
-    resp = await client.get("/admin/recent-requests?days=0")
-    assert resp.status_code == 200, resp.text
-    _, count_args = calls["fetchrow"][0]
-    _, select_args = calls["fetch"][0]
-    assert count_args[0] == 1
-    assert select_args[0] == 1
-
-
-@pytest.mark.asyncio
-async def test_list_model_filter_uses_partial_match(admin_client_capture):
+@pytest.mark.parametrize(
+    ("model_id", "bound"),
+    [
+        pytest.param("4O-MINI", "4O-MINI", id="partial-match"),
+        pytest.param("gpt%_mini\\v2", r"gpt\%\_mini\\v2", id="like-wildcards-escaped"),
+    ],
+)
+async def test_list_model_filter_is_a_partial_match(admin_client_capture, model_id, bound):
     client, calls, _logger = admin_client_capture
 
-    resp = await client.get("/admin/recent-requests?model_id=4O-MINI")
+    resp = await client.get(f"/admin/recent-requests?model_id={model_id}")
     assert resp.status_code == 200, resp.text
 
     count_query, count_args = calls["fetchrow"][0]
@@ -188,9 +181,9 @@ async def test_list_model_filter_uses_partial_match(admin_client_capture):
     assert "l.model_id ILIKE '%' || $2 || '%' ESCAPE '\\'" in count_query
     assert "l.model_id ILIKE '%' || $2 || '%' ESCAPE '\\'" in select_query
     assert count_args[0] == 7
-    assert count_args[1] == "4O-MINI"
+    assert count_args[1] == bound
     assert select_args[0] == 7
-    assert select_args[1] == "4O-MINI"
+    assert select_args[1] == bound
 
 
 @pytest.mark.asyncio
@@ -506,22 +499,6 @@ async def test_list_credential_state_is_absent_on_an_ordinary_row(admin_client_c
 
 
 @pytest.mark.asyncio
-async def test_list_model_filter_escapes_like_wildcards(admin_client_capture):
-    client, calls, _logger = admin_client_capture
-
-    resp = await client.get("/admin/recent-requests?model_id=gpt%_mini\\v2")
-    assert resp.status_code == 200, resp.text
-
-    count_query, count_args = calls["fetchrow"][0]
-    select_query, select_args = calls["fetch"][0]
-
-    assert "l.model_id ILIKE '%' || $2 || '%' ESCAPE '\\'" in count_query
-    assert "l.model_id ILIKE '%' || $2 || '%' ESCAPE '\\'" in select_query
-    assert count_args[1] == r"gpt\%\_mini\\v2"
-    assert select_args[1] == r"gpt\%\_mini\\v2"
-
-
-@pytest.mark.asyncio
 async def test_list_response_omits_prompt_and_response(admin_client_capture):
     """Even if a row carried prompt/response by accident, the model strips them."""
     client, _calls, logger = admin_client_capture
@@ -637,17 +614,20 @@ async def test_content_query_uses_request_id_param(admin_client_capture):
 
 
 @pytest.mark.asyncio
-async def test_content_requires_admin_auth():
+@pytest.mark.parametrize(
+    "path",
+    ["/admin/recent-requests/anything/content", "/admin/recent-requests/performance"],
+)
+async def test_recent_request_views_require_admin_auth(path):
     """Without an admin token the endpoint must reject the caller."""
     logger, _calls = _make_db_logger_with_capture()
-    router = FixedRouter()
     app = FastAPI(title="Admin Recent Requests Auth Test")
-    app.state.services = AppServices(router=router, db_logger=logger)  # type: ignore[attr-defined]
+    app.state.services = AppServices(router=FixedRouter(), db_logger=logger)  # type: ignore[attr-defined]
     # Note: NO override of verify_admin_access here, so the real dependency runs.
     app.include_router(admin.router)
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.get("/admin/recent-requests/anything/content")
+        resp = await client.get(path)
     assert resp.status_code in (401, 403), resp.text
 
 
@@ -664,10 +644,20 @@ _CHAT_PREDICATE = "(l.metadata->>'request_type') IS DISTINCT FROM 'embedding'"
 
 
 @pytest.mark.asyncio
-async def test_list_no_request_type_filter_by_default(admin_client_capture):
-    """Without request_type, neither query carries a request_type predicate."""
+@pytest.mark.parametrize(
+    "query_string",
+    [
+        pytest.param("", id="no-request-type"),
+        # An unrecognized request_type is ignored rather than 500ing or filtering.
+        pytest.param("?request_type=bogus", id="unknown-request-type"),
+    ],
+)
+async def test_list_request_type_filter_applies_only_to_a_known_type(
+    admin_client_capture, query_string
+):
+    """Without a known request_type, neither query carries a request_type predicate."""
     client, calls, _logger = admin_client_capture
-    resp = await client.get("/admin/recent-requests")
+    resp = await client.get(f"/admin/recent-requests{query_string}")
     assert resp.status_code == 200, resp.text
 
     count_query, _ = calls["fetchrow"][0]
@@ -712,20 +702,6 @@ async def test_list_request_type_chat_excludes_embeddings(admin_client_capture):
     select_query, _ = calls["fetch"][0]
     assert expected in count_query
     assert expected in select_query
-
-
-@pytest.mark.asyncio
-async def test_list_request_type_unknown_value_applies_no_filter(admin_client_capture):
-    """An unrecognized request_type is ignored rather than 500ing or filtering."""
-    client, calls, _logger = admin_client_capture
-    resp = await client.get("/admin/recent-requests?request_type=bogus")
-    assert resp.status_code == 200, resp.text
-
-    count_query, _ = calls["fetchrow"][0]
-    select_query, _ = calls["fetch"][0]
-    for query in (count_query, select_query):
-        assert _EMBEDDING_PREDICATE not in query
-        assert _CHAT_PREDICATE not in query
 
 
 # ---------------------------------------------------------------------------
@@ -972,26 +948,16 @@ async def test_perf_summary_reuses_list_filters(admin_client_capture):
 
 
 @pytest.mark.asyncio
-async def test_perf_summary_scopes_to_the_session(admin_client_capture):
-    """The summary follows the list's session filter.
+@pytest.mark.parametrize("path", ["performance", "performance/trend"])
+async def test_perf_views_scope_to_the_session(admin_client_capture, path):
+    """The summary and its trend follow the list's session filter.
 
-    It sits directly above the table and already mirrors user, model and type,
-    so a session filter it ignored would put one conversation's rows beside
+    They sit directly above the table and already mirror user, model and type,
+    so a session filter they ignored would put one conversation's rows beside
     every conversation's latency numbers.
     """
     client, calls, _logger = admin_client_capture
-    resp = await client.get("/admin/recent-requests/performance?session_id=sess-1")
-    assert resp.status_code == 200, resp.text
-
-    query, args = calls["fetch"][0]
-    assert "l.session_id = $2" in query
-    assert args[1] == "sess-1"
-
-
-@pytest.mark.asyncio
-async def test_perf_trend_scopes_to_the_session(admin_client_capture):
-    client, calls, _logger = admin_client_capture
-    resp = await client.get("/admin/recent-requests/performance/trend?session_id=sess-1")
+    resp = await client.get(f"/admin/recent-requests/{path}?session_id=sess-1")
     assert resp.status_code == 200, resp.text
 
     query, args = calls["fetch"][0]
@@ -1152,16 +1118,3 @@ async def test_perf_summary_repeat_request_is_served_from_cache(admin_client_cap
     assert (await client.get("/admin/recent-requests/performance?days=30")).status_code == 200
     assert len(calls["fetch"]) == 3
     assert calls["fetch"][-1][1][0] == 30
-
-
-@pytest.mark.asyncio
-async def test_perf_summary_requires_admin_auth():
-    logger, _calls = _make_db_logger_with_capture()
-    app = FastAPI(title="Admin Recent Requests Perf Auth Test")
-    app.state.services = AppServices(router=FixedRouter(), db_logger=logger)  # type: ignore[attr-defined]
-    # No verify_admin_access override: the real dependency runs.
-    app.include_router(admin.router)
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.get("/admin/recent-requests/performance")
-    assert resp.status_code in (401, 403), resp.text

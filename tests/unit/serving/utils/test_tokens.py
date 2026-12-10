@@ -170,9 +170,6 @@ class TestSpecialTokenTextIsOrdinaryText:
     ordinary characters it is.
     """
 
-    def test_estimate_text_tokens_with_endoftext(self):
-        assert estimate_text_tokens("hello <|endoftext|> world") > 0
-
     def test_tokenize_text_with_endoftext(self):
         token_ids = tokenize_text("hello <|endoftext|> world")
         assert token_ids

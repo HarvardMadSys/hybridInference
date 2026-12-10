@@ -427,33 +427,40 @@ def _build_admin_app(user_ctx: dict | None) -> FastAPI:
 
 
 @pytest.mark.asyncio
-async def test_admin_only_hidden_no_auth():
-    """Admin-only route not listed when user_ctx is None (unauthenticated)."""
-    app = _build_admin_app(user_ctx=None)
+@pytest.mark.parametrize(
+    ("user_ctx", "secret_listed"),
+    [
+        pytest.param(None, False, id="hidden-without-auth"),
+        pytest.param(
+            {"is_admin": True, "role": "admin", "user_id": "admin-user"},
+            True,
+            id="visible-to-admin",
+        ),
+    ],
+)
+async def test_admin_only_route_listing(user_ctx, secret_listed):
+    """An admin-only route is listed only when user_ctx has is_admin=True."""
+    app = _build_admin_app(user_ctx=user_ctx)
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.get("/v1/models")
         assert resp.status_code == status.HTTP_200_OK
         ids = [m["id"] for m in resp.json()["data"]]
         assert "public-model" in ids
-        assert "secret-model" not in ids
+        assert ("secret-model" in ids) is secret_listed
 
 
 @pytest.mark.asyncio
-async def test_admin_only_visible_to_admin():
-    """Admin-only route listed when user_ctx has is_admin=True."""
-    app = _build_admin_app(user_ctx={"is_admin": True, "role": "admin", "user_id": "admin-user"})
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.get("/v1/models")
-        assert resp.status_code == status.HTTP_200_OK
-        ids = [m["id"] for m in resp.json()["data"]]
-        assert "public-model" in ids
-        assert "secret-model" in ids
-
-
-@pytest.mark.asyncio
-async def test_models_runtime_visibility_override_hides_model_for_free_user():
+@pytest.mark.parametrize(
+    ("auth_dependency", "surface", "path"),
+    [
+        pytest.param(optional_verify_api_key, models.router, "/v1/models", id="v1-models"),
+        pytest.param(get_current_user, user_routes.router, "/user/models", id="user-models"),
+    ],
+)
+async def test_runtime_visibility_override_hides_model_for_free_user(
+    auth_dependency, surface, path
+):
     router = FixedRouter()
     visible = _Adapter(_cfg(id="visible-model"))
     hidden = _Adapter(_cfg(id="runtime-hidden-model"))
@@ -466,16 +473,16 @@ async def test_models_runtime_visibility_override_hides_model_for_free_user():
         db_logger=None,
         model_visibility_resolver=_VisibilityResolver({"runtime-hidden-model": "admin"}),
     )
-    app.dependency_overrides[optional_verify_api_key] = lambda: {
+    app.dependency_overrides[auth_dependency] = lambda: {
         "authenticated": True,
         "role": "free",
         "user_id": "free-user",
     }
-    app.include_router(models.router)
+    app.include_router(surface)
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.get("/v1/models")
+        resp = await client.get(path)
 
     assert resp.status_code == status.HTTP_200_OK
     ids = [m["id"] for m in resp.json()["data"]]
@@ -509,37 +516,6 @@ async def test_models_runtime_visibility_override_uses_canonical_model_id_for_al
     assert resp.status_code == status.HTTP_200_OK
     ids = [m["id"] for m in resp.json()["data"]]
     assert "canonical-model" not in ids
-
-
-@pytest.mark.asyncio
-async def test_user_models_runtime_visibility_override_hides_model_for_free_user():
-    router = FixedRouter()
-    visible = _Adapter(_cfg(id="visible-model"))
-    hidden = _Adapter(_cfg(id="runtime-hidden-model"))
-    router.register_route("visible-model", [(visible, 1.0)])
-    router.register_route("runtime-hidden-model", [(hidden, 1.0)])
-
-    app = FastAPI()
-    app.state.services = AppServices(  # type: ignore[attr-defined]
-        router=router,
-        db_logger=None,
-        model_visibility_resolver=_VisibilityResolver({"runtime-hidden-model": "admin"}),
-    )
-    app.dependency_overrides[get_current_user] = lambda: {
-        "authenticated": True,
-        "role": "free",
-        "user_id": "free-user",
-    }
-    app.include_router(user_routes.router)
-
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.get("/user/models")
-
-    assert resp.status_code == status.HTTP_200_OK
-    ids = [m["id"] for m in resp.json()["data"]]
-    assert "visible-model" in ids
-    assert "runtime-hidden-model" not in ids
 
 
 @pytest.mark.asyncio

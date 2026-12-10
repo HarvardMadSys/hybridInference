@@ -167,11 +167,21 @@ def test_recognises_each_upstreams_wording(message):
 
 
 @pytest.mark.unit
-def test_the_parameter_name_alone_is_not_a_refusal():
-    """A 400 naming the ``context_length`` parameter is about the request's fields, not its size."""
-    assert not exceeds_context_window(
-        _UpstreamStatusError(400, "Unrecognized request argument supplied: context_length")
-    )
+@pytest.mark.parametrize(
+    "exc",
+    [
+        # A 400 naming the ``context_length`` parameter is about the request's
+        # fields, not its size.
+        pytest.param(
+            _UpstreamStatusError(400, "Unrecognized request argument supplied: context_length"),
+            id="parameter-name-alone",
+        ),
+        pytest.param(_UpstreamStatusError(400, _TOOL_SCHEMA_400), id="other-400"),
+        pytest.param(_TransportError("context length"), id="statusless-failure"),
+    ],
+)
+def test_not_a_refusal(exc):
+    assert not exceeds_context_window(exc)
 
 
 @pytest.mark.unit
@@ -195,20 +205,10 @@ def test_reads_an_in_band_stream_error_frame():
 
 
 @pytest.mark.unit
-def test_other_400s_are_not_refusals():
-    assert not exceeds_context_window(_UpstreamStatusError(400, _TOOL_SCHEMA_400))
-
-
-@pytest.mark.unit
 @pytest.mark.parametrize("status", [403, 429, 500, 503])
 def test_window_wording_under_a_status_that_does_not_describe_the_request(status):
     """The status gate comes first: an overloaded or failing route is never a refusal."""
     assert not exceeds_context_window(_UpstreamStatusError(status, _SGLANG_REFUSAL_BODY))
-
-
-@pytest.mark.unit
-def test_statusless_failure_is_not_a_refusal():
-    assert not exceeds_context_window(_TransportError("context length"))
 
 
 # ---------------------------------------------------------------------------
@@ -221,11 +221,18 @@ _PATHS = pytest.mark.parametrize("stream", [True, False], ids=["stream", "chat"]
 @pytest.mark.unit
 @pytest.mark.asyncio
 @_PATHS
-async def test_a_route_with_the_same_window_is_not_sent_the_prompt(stream):
-    """The incident in one test. The backup would answer, which proves it was never asked."""
+@pytest.mark.parametrize(
+    "backup_window",
+    [
+        # The incident in one test. The backup would answer, which proves it was never asked.
+        pytest.param(262144, id="same-window"),
+        pytest.param(131072, id="narrower-window"),
+    ],
+)
+async def test_a_route_with_a_window_no_wider_is_not_sent_the_prompt(stream, backup_window):
     primary_error = _refusal()
     primary = _Adapter(_cfg("local-a", 262144), primary_error)
-    backup = _Adapter(_cfg("remote-b", 262144))
+    backup = _Adapter(_cfg("remote-b", backup_window))
     router = _router(primary, backup)
 
     with pytest.raises(_UpstreamStatusError) as exc_info:
@@ -235,20 +242,6 @@ async def test_a_route_with_the_same_window_is_not_sent_the_prompt(stream):
     assert backup.calls == 0
     # A route that was never contacted is not an attempt.
     assert [a["provider"] for a in exc_info.value._routing["failed_attempts"]] == ["local-a"]
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-@_PATHS
-async def test_a_route_with_a_narrower_window_is_not_sent_the_prompt(stream):
-    primary = _Adapter(_cfg("local-a", 262144), _refusal())
-    backup = _Adapter(_cfg("remote-b", 131072))
-    router = _router(primary, backup)
-
-    with pytest.raises(_UpstreamStatusError):
-        await _run(router, stream=stream)
-
-    assert backup.calls == 0
 
 
 @pytest.mark.unit

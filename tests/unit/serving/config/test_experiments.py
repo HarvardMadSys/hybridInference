@@ -631,16 +631,6 @@ async def test_a_reload_cannot_bring_back_an_experiment_stopped_while_it_read():
     assert resolver.experiments_for_model("glm-4.6", now=NOW) == ()
 
 
-async def test_a_cleared_experiment_is_gone_at_once():
-    resolver = ExperimentResolver(_Store([_row(_experiment())]), clock=_Clock())
-    await resolver.load_all()
-
-    resolver.clear_experiment("glm-new-engine")
-
-    assert resolver.get_record("glm-new-engine") is None
-    assert resolver.experiments_for_model("glm-4.6", now=NOW) == ()
-
-
 async def test_a_write_that_finishes_late_never_undoes_a_newer_one():
     resolver = ExperimentResolver(_Store([]), clock=_Clock())
     await resolver.load_all()

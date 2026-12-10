@@ -2285,58 +2285,32 @@ async def test_wecom_posts_markdown_and_accepts_errcode_zero():
     assert captured["json"] == {"msgtype": "markdown", "markdown": {"content": "hello"}}
 
 
+def _wecom_answers(status: int = 200, **content):
+    return lambda _request: httpx.Response(status, **content)
+
+
+def _wecom_times_out(request):
+    raise httpx.ReadTimeout("timed out", request=request)
+
+
 @pytest.mark.parametrize(
-    "body",
+    "handler",
     [
-        {"errcode": 40001, "errmsg": "invalid webhook url"},
-        {"errcode": "0"},
-        {"errcode": True},
-        {},
+        pytest.param(
+            _wecom_answers(json={"errcode": 40001, "errmsg": "invalid webhook url"}),
+            id="errcode-40001",
+        ),
+        pytest.param(_wecom_answers(json={"errcode": "0"}), id="errcode-string-zero"),
+        pytest.param(_wecom_answers(json={"errcode": True}), id="errcode-true"),
+        pytest.param(_wecom_answers(json={}), id="no-errcode"),
+        pytest.param(_wecom_answers(502, json={"errcode": 0}), id="non-2xx"),
+        pytest.param(_wecom_answers(text="not json"), id="non-json-response"),
+        pytest.param(_wecom_times_out, id="timeout"),
     ],
 )
-async def test_wecom_rejects_anything_but_an_integer_zero_errcode(body):
+async def test_wecom_counts_anything_but_a_2xx_integer_zero_errcode_as_a_failure(handler):
     url = "https://qyapi.weixin.test/cgi-bin/webhook/send?key=abc"
-    with patch(
-        "serving.observability.alerts.httpx.AsyncClient",
-        _real_client_over(lambda _request: httpx.Response(200, json=body)),
-    ):
-        sent = await _post_to_wecom(url, "body", dedupe_key="K")
-
-    assert sent is False
-
-
-async def test_wecom_non_2xx_is_a_failure():
-    url = "https://qyapi.weixin.test/cgi-bin/webhook/send?key=abc"
-    with patch(
-        "serving.observability.alerts.httpx.AsyncClient",
-        _real_client_over(lambda _request: httpx.Response(502, json={"errcode": 0})),
-    ):
-        sent = await _post_to_wecom(url, "body", dedupe_key="K")
-
-    assert sent is False
-
-
-async def test_wecom_non_json_response_is_a_failure():
-    url = "https://qyapi.weixin.test/cgi-bin/webhook/send?key=abc"
-    with patch(
-        "serving.observability.alerts.httpx.AsyncClient",
-        _real_client_over(lambda _request: httpx.Response(200, text="not json")),
-    ):
-        sent = await _post_to_wecom(url, "body", dedupe_key="K")
-
-    assert sent is False
-
-
-async def test_wecom_timeout_is_a_failure():
-    url = "https://qyapi.weixin.test/cgi-bin/webhook/send?key=abc"
-
-    def handler(request):
-        raise httpx.ReadTimeout("timed out", request=request)
-
-    with patch(
-        "serving.observability.alerts.httpx.AsyncClient",
-        _real_client_over(handler),
-    ):
+    with patch("serving.observability.alerts.httpx.AsyncClient", _real_client_over(handler)):
         sent = await _post_to_wecom(url, "body", dedupe_key="K")
 
     assert sent is False
@@ -2450,27 +2424,26 @@ class TestTheQueryStringIsRedacted:
         assert "key=" not in caplog.text
         assert url_fingerprint(url) in caplog.text
 
-    def test_a_target_with_the_query_is_scrubbed(self):
-        scrubbed = url_redaction(self.WEBHOOK).scrub(
-            "POST /cgi-bin/webhook/send?key=nOtArEaLtOkEn failed"
-        )
+    @pytest.mark.parametrize(
+        ("webhook", "text"),
+        [
+            pytest.param(
+                WEBHOOK,
+                "POST /cgi-bin/webhook/send?key=nOtArEaLtOkEn failed",
+                id="target-with-the-query",
+            ),
+            pytest.param(WEBHOOK, "key=nOtArEaLtOkEn was rejected", id="bare-query-mention"),
+            # A Slack webhook keeps its credential in the path, with no query.
+            pytest.param(
+                "https://hooks.slack.test/services/T00000000/B00000000/nOtArEaLtOkEn",
+                "POST /services/T00000000/B00000000/nOtArEaLtOkEn failed",
+                id="slack-webhook-without-a-query",
+            ),
+        ],
+    )
+    def test_the_credential_is_scrubbed(self, webhook, text):
+        scrubbed = url_redaction(webhook).scrub(text)
 
         assert "nOtArEaLtOkEn" not in scrubbed
         assert "key=" not in scrubbed
-        assert url_fingerprint(self.WEBHOOK) in scrubbed
-
-    def test_a_bare_query_mention_is_scrubbed(self):
-        scrubbed = url_redaction(self.WEBHOOK).scrub("key=nOtArEaLtOkEn was rejected")
-
-        assert "nOtArEaLtOkEn" not in scrubbed
-        assert url_fingerprint(self.WEBHOOK) in scrubbed
-
-    def test_a_slack_webhook_without_a_query_is_unaffected(self):
-        slack = "https://hooks.slack.test/services/T00000000/B00000000/nOtArEaLtOkEn"
-
-        scrubbed = url_redaction(slack).scrub(
-            "POST /services/T00000000/B00000000/nOtArEaLtOkEn failed"
-        )
-
-        assert "nOtArEaLtOkEn" not in scrubbed
-        assert url_fingerprint(slack) in scrubbed
+        assert url_fingerprint(webhook) in scrubbed

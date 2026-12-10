@@ -316,40 +316,6 @@ async def test_put_stores_an_engine_queue_limit_and_routing_applies_it(offload_c
     assert details["old_engine_queue_limit"] is None
 
 
-async def test_put_without_an_engine_queue_limit_clears_it(offload_client):
-    """The policy is replaced whole, so leaving the limit out turns the hold off."""
-    client, op_store, _router, _registry, resolver, audit = offload_client
-    await client.put(
-        f"/admin/routing/offload-routes/{MODEL}",
-        json={"route_id": RESERVED_ROUTE_ID, "wait_seconds": 4.0, "engine_queue_limit": 3},
-        headers=AUTH,
-    )
-
-    response = await _set(client, wait=4.0)
-
-    assert response.json()["offload"]["engine_queue_limit"] is None
-    _key, value, _value_type, _updated_by = op_store.set_setting.await_args.args
-    assert "engine_queue_limit" not in json.loads(value)
-    assert resolver.get_offload_policy(MODEL).engine_queue_limit is None
-    assert audit.await_args.kwargs["details"]["old_engine_queue_limit"] == 3
-
-
-@pytest.mark.parametrize("limit", [0, -2, 1.5, True, "3"])
-async def test_put_rejects_an_engine_queue_limit_that_is_not_a_whole_number_of_one_or_more(
-    offload_client, limit
-):
-    client, op_store, *_ = offload_client
-
-    response = await client.put(
-        f"/admin/routing/offload-routes/{MODEL}",
-        json={"route_id": RESERVED_ROUTE_ID, "wait_seconds": 4.0, "engine_queue_limit": limit},
-        headers=AUTH,
-    )
-
-    assert response.status_code == 422
-    op_store.set_setting.assert_not_awaited()
-
-
 async def test_put_stores_a_max_input_and_routing_applies_it(offload_client):
     client, op_store, _router, _registry, resolver, audit = offload_client
 
@@ -380,33 +346,37 @@ async def test_put_stores_a_max_input_and_routing_applies_it(offload_client):
     assert listed.json()["offload_routes"][0]["max_input_tokens"] == 32000
 
 
-async def test_put_without_a_max_input_clears_it(offload_client):
-    """The policy is replaced whole, so leaving the max input out lifts it."""
+@pytest.mark.parametrize(
+    ("field", "value"), [("engine_queue_limit", 3), ("max_input_tokens", 8000)]
+)
+async def test_put_without_a_limit_clears_it(offload_client, field, value):
+    """The policy is replaced whole, so leaving a limit out lifts it."""
     client, op_store, _router, _registry, resolver, audit = offload_client
     await client.put(
         f"/admin/routing/offload-routes/{MODEL}",
-        json={"route_id": RESERVED_ROUTE_ID, "wait_seconds": 4.0, "max_input_tokens": 8000},
+        json={"route_id": RESERVED_ROUTE_ID, "wait_seconds": 4.0, field: value},
         headers=AUTH,
     )
 
     response = await _set(client, wait=4.0)
 
-    assert response.json()["offload"]["max_input_tokens"] is None
-    _key, value, _value_type, _updated_by = op_store.set_setting.await_args.args
-    assert "max_input_tokens" not in json.loads(value)
-    assert resolver.get_offload_policy(MODEL).max_input_tokens is None
-    assert audit.await_args.kwargs["details"]["old_max_input_tokens"] == 8000
+    assert response.json()["offload"][field] is None
+    _key, stored, _value_type, _updated_by = op_store.set_setting.await_args.args
+    assert field not in json.loads(stored)
+    assert getattr(resolver.get_offload_policy(MODEL), field) is None
+    assert audit.await_args.kwargs["details"][f"old_{field}"] == value
 
 
-@pytest.mark.parametrize("max_input", [0, -2, 1.5, True, "3"])
-async def test_put_rejects_a_max_input_that_is_not_a_whole_number_of_one_or_more(
-    offload_client, max_input
+@pytest.mark.parametrize("field", ["engine_queue_limit", "max_input_tokens"])
+@pytest.mark.parametrize("value", [0, -2, 1.5, True, "3"])
+async def test_put_rejects_a_limit_that_is_not_a_whole_number_of_one_or_more(
+    offload_client, field, value
 ):
     client, op_store, *_ = offload_client
 
     response = await client.put(
         f"/admin/routing/offload-routes/{MODEL}",
-        json={"route_id": RESERVED_ROUTE_ID, "wait_seconds": 4.0, "max_input_tokens": max_input},
+        json={"route_id": RESERVED_ROUTE_ID, "wait_seconds": 4.0, field: value},
         headers=AUTH,
     )
 
@@ -486,11 +456,14 @@ async def test_delete_clears_the_policy_and_is_idempotent(offload_client):
     audit.assert_not_awaited()
 
 
-async def test_delete_audits_the_engine_queue_limit_it_cleared(offload_client):
+@pytest.mark.parametrize(
+    ("field", "value"), [("engine_queue_limit", 2), ("max_input_tokens", 16000)]
+)
+async def test_delete_audits_the_limit_it_cleared(offload_client, field, value):
     client, _op_store, _router, _registry, _resolver, audit = offload_client
     await client.put(
         f"/admin/routing/offload-routes/{MODEL}",
-        json={"route_id": RESERVED_ROUTE_ID, "wait_seconds": 4.0, "engine_queue_limit": 2},
+        json={"route_id": RESERVED_ROUTE_ID, "wait_seconds": 4.0, field: value},
         headers=AUTH,
     )
 
@@ -498,21 +471,7 @@ async def test_delete_audits_the_engine_queue_limit_it_cleared(offload_client):
 
     assert response.status_code == 200
     assert audit.await_args.kwargs["action"] == "routing.offload_routes.clear"
-    assert audit.await_args.kwargs["details"]["old_engine_queue_limit"] == 2
-
-
-async def test_delete_audits_the_max_input_it_cleared(offload_client):
-    client, _op_store, _router, _registry, _resolver, audit = offload_client
-    await client.put(
-        f"/admin/routing/offload-routes/{MODEL}",
-        json={"route_id": RESERVED_ROUTE_ID, "wait_seconds": 4.0, "max_input_tokens": 16000},
-        headers=AUTH,
-    )
-
-    await client.delete(f"/admin/routing/offload-routes/{MODEL}", headers=AUTH)
-
-    assert audit.await_args.kwargs["action"] == "routing.offload_routes.clear"
-    assert audit.await_args.kwargs["details"]["old_max_input_tokens"] == 16000
+    assert audit.await_args.kwargs["details"][f"old_{field}"] == value
 
 
 async def test_delete_works_for_a_model_that_no_longer_exists(offload_client):

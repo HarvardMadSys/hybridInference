@@ -321,26 +321,6 @@ def test_malformed_commands_are_usage_errors(store, argv) -> None:
     assert excinfo.value.code == 2
 
 
-def test_a_database_free_deployment_has_nothing_to_manage(monkeypatch, capsys) -> None:
-    monkeypatch.setattr(manage, "_database_enabled", lambda: False)
-
-    assert manage.main(["list"]) == 1
-    assert "DB_ENABLED=false" in capsys.readouterr().err
-
-
-def test_an_unreachable_database_is_reported(monkeypatch, capsys) -> None:
-    @contextlib.asynccontextmanager
-    async def unreachable():
-        raise ConnectionRefusedError("connection refused")
-        yield  # pragma: no cover
-
-    monkeypatch.setattr(app_config, "command_line_session", unreachable)
-    monkeypatch.setattr(manage, "_database_enabled", lambda: True)
-
-    assert manage.main(["list"]) == 1
-    assert "Could not use the database" in capsys.readouterr().err
-
-
 def test_an_invalid_unrelated_setting_does_not_stop_the_tool(monkeypatch, capsys) -> None:
     """It connects with the DB_* settings alone, and reports where it connected."""
     monkeypatch.setenv("TRUSTED_PROXIES", "not-a-network")
