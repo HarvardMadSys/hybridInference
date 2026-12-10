@@ -996,6 +996,15 @@ async def update_api_key(
 
     Only the fields sent change; ``null`` clears one. A blank name clears it
     too. The limits apply from the key's next request.
+
+    A key's status and expiry are the account's, set by an administrator
+    (``PATCH /admin/api-keys/{user_id}``), and do not change here. Once that
+    expiry has passed, the account's keys can still be renamed and their
+    limits changed, but the account gets no new key and none of its keys a
+    new secret: ``POST /user/api-keys``, ``POST /user/api-keys/regenerate``
+    and ``POST /user/api-keys/{key_prefix}/regenerate`` answer 409 until an
+    administrator extends the expiry, or the owner has revoked every key
+    whose expiry has passed.
     """
     if not op_store:
         raise HTTPException(status_code=500, detail="Database not available")

@@ -357,12 +357,20 @@ async def update_api_key(
     The fields describe the account and are written to every unrevoked key it
     holds. ``status`` and ``expires_at`` also bind the keys it gets later:
     while its keys are suspended it gets none and its owner revokes none of
-    them, and a new or regenerated key expires no later than they do.
-    ``status: active`` or ``expires_at: null`` lifts that. Revoked keys hold
-    neither, so an account whose keys are all revoked, by its owner too,
-    starts afresh: an expiry binds new keys only while a key carries it. Only
-    a suspension, of the keys or of the account, is a cut-off its owner cannot
-    undo.
+    them, and a new or regenerated key expires no later than they do. Once
+    that expiry has passed it gets none at all, as the key would be expired
+    from the start: a new key (``POST /user/api-keys``, ``POST /admin/api-keys``)
+    and a new secret for one (the owner's regenerate routes,
+    ``POST /admin/service-accounts/{user_id}/rotate-key``) are refused with
+    409, and API key authorization refuses the account with 403
+    (``keys_expired`` when the consent page asks for a code, ``access_denied``
+    at the exchange and for an application account). Its owner can still
+    rename the keys and change their limits. ``status: active`` lifts a
+    suspension, and an ``expires_at`` still ahead, or ``expires_at: null``, an
+    expiry. Revoked keys hold neither, so an account whose keys are all
+    revoked, by its owner too, starts afresh: an expiry binds new keys only
+    while a key carries it. Only a suspension, of the keys or of the account,
+    is a cut-off its owner cannot undo.
 
     Requires: Authorization: Bearer {ADMIN_TOKEN}
     """
