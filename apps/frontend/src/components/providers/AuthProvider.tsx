@@ -87,6 +87,8 @@ export interface AuthUser {
    * excepted, until it agrees or signs out. Absent from an older gateway.
    */
   research_consent_required?: boolean;
+  /** When the account was created (ISO 8601), as `/user/me` says. */
+  created_at?: string;
 }
 
 export interface AuthState {
@@ -238,6 +240,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           organization: me.organization ?? null,
           sso_only: me.sso_only ?? false,
           research_consent_required: me.research_consent_required ?? false,
+          created_at: me.created_at,
         },
       });
       return true;

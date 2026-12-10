@@ -9,7 +9,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: HybridInference \n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-08 15:10+0000\n"
+"POT-Creation-Date: 2026-12-09 12:27+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: zh_CN\n"
@@ -430,9 +430,9 @@ msgstr "在 openEval 中查看该端点的密钥。openEval 只显示一次；�
 
 #: ../developer/research-platform.md:175
 msgid ""
-"In **Admin → Providers**, add the endpoint as an OpenAI-compatible "
-"provider, with its Base URL and that key."
-msgstr "在 **Admin → Providers** 中，把该端点添加为 OpenAI 兼容的 provider，填入它的 Base URL 和这个密钥。"
+"In **Admin → Routing → Providers**, add the endpoint as an OpenAI-"
+"compatible provider, with its Base URL and that key."
+msgstr "在 **Admin → Routing → Providers** 中，把该端点添加为 OpenAI 兼容的 provider，填入它的 Base URL 和这个密钥。"
 
 #: ../developer/research-platform.md:177
 msgid ""

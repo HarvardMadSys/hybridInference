@@ -167,7 +167,14 @@ export function UsageStats(): JSX.Element {
   const [period, setPeriod] = useState<'today' | 'month' | 'all'>('today');
   const { data: stats, isLoading, error } = useUsageStats(period);
   const quota = stats?.quota;
-  const contactEmail = quota?.contact_email ?? branding.contactEmail;
+  // The API sends "" when the deployment publishes no address, so `||` lets
+  // the branding's address stand in, as it does before the quota loads.
+  const contactEmail = quota?.contact_email || branding.contactEmail;
+  // The deployment's own words (SITE_QUOTA_NOTE), shown as written: an
+  // operator's sentence has no catalog entry to translate it. Without them,
+  // the console's translated invitation to email the support address, or to
+  // ask the operator when there is none, as the 429 says.
+  const quotaNote = quota?.quota_note?.trim();
   const t = useT();
   const fmt = useFormatter();
   const helpLabel = (label: string) =>
@@ -192,6 +199,10 @@ export function UsageStats(): JSX.Element {
   const quotaCurrency = money.sourceCurrency(quota);
   const remainingToday = money.amount(quota, 'remaining_today') ?? 0;
   const dailyLimit = money.amount(quota, 'daily_limit');
+  // Sent where the gateway holds the account to a monthly limit (a user tag's),
+  // which refuses requests as the daily one does.
+  const monthlyLimit = money.amount(quota, 'monthly_limit');
+  const spentMonth = money.amount(quota, 'spent_month') ?? 0;
 
   const values = {
     cost: stats ? money.value(stats.usage, 'cost') : money.format(0),
@@ -286,6 +297,14 @@ export function UsageStats(): JSX.Element {
                     <ShareBar value={share(remainingToday, dailyLimit)} />
                   </div>
                 )}
+                {monthlyLimit != null && (
+                  <div className="mt-2 text-xs text-gray-500">
+                    {fill(t('dashboard.usage.month_used', 'This month: {spent} of {limit} used'), {
+                      spent: money.format(spentMonth, undefined, quotaCurrency),
+                      limit: money.format(monthlyLimit, undefined, quotaCurrency),
+                    })}
+                  </div>
+                )}
               </div>
               <div className="space-y-1 text-xs text-gray-500 sm:max-w-xs sm:text-right">
                 <div>
@@ -308,7 +327,9 @@ export function UsageStats(): JSX.Element {
                     )}
                   </div>
                 )}
-                {contactEmail && (
+                {quotaNote ? (
+                  <div>{quotaNote}</div>
+                ) : contactEmail ? (
                   <div>
                     {t('dashboard.usage.more_quota_lead', 'Need more quota? Email')}{' '}
                     <a
@@ -318,6 +339,13 @@ export function UsageStats(): JSX.Element {
                       {contactEmail}
                     </a>{' '}
                     {t('dashboard.usage.more_quota_tail', 'and explain your use case.')}
+                  </div>
+                ) : (
+                  <div>
+                    {t(
+                      'dashboard.usage.more_quota_operator',
+                      'Need more quota? Contact the operator of this deployment and explain your use case.',
+                    )}
                   </div>
                 )}
               </div>

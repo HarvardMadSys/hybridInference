@@ -51,7 +51,7 @@ class Category:
     """A group of entries in the admin console.
 
     Each is a section of the Settings tab, except the model catalog, which the
-    Providers tab's Models section shows with the per-model overrides.
+    Routing tab's Models section shows with the per-model overrides.
     """
 
     id: str
@@ -471,6 +471,14 @@ _STATIC_ENTRIES: tuple[ConfigEntry, ...] = (
         "Support address rendered into emails and help text. Falls back to the active "
         "distribution manifest.",
         setup=True,
+        one_time=True,
+    ),
+    ConfigEntry(
+        "SITE_QUOTA_NOTE",
+        "general",
+        "What users who run out of quota or ask for more are told, for example that "
+        "quotas adjust with usage and load. Empty: they are told to email the support "
+        "address.",
         one_time=True,
     ),
     ConfigEntry(
@@ -2022,8 +2030,8 @@ ENVIRONMENT_ONLY: Mapping[str, str] = {
 #: nor written here, and every boot that finds one warns about it once. An
 #: administrator may still delete the row.
 RETIRED_SETTINGS: Mapping[str, str] = {
-    "MODELS_CONFIG_PATH": "the model catalog is configured in Admin Providers > Models",
-    "MODELS_CONFIG": "the model catalog is configured in Admin Providers > Models",
+    "MODELS_CONFIG_PATH": "the model catalog is configured in Admin > Routing > Models",
+    "MODELS_CONFIG": "the model catalog is configured in Admin > Routing > Models",
     "ROUTING_CONFIG_PATH": "application documents are configured in Admin Settings",
     "ROUTING_CONFIG": "application documents are configured in Admin Settings",
     "ALERTS_CONFIG_PATH": "application documents are configured in Admin Settings",

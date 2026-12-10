@@ -12,11 +12,13 @@ from pydantic import (
     Field,
     StringConstraints,
     field_validator,
+    model_validator,
 )
 from pydantic.networks import validate_email
 
 from serving.accounting_api import MoneyInput, MoneyResponse
 from serving.config.site_identity import get_site_identity
+from serving.quota import quota_help
 from serving.schemas_organization import OrganizationRef
 from serving.utils.password import validate_password_strength
 from serving.utils.phone_auth import normalize_phone
@@ -698,8 +700,12 @@ class QuotaInfo(MoneyResponse):
     max_concurrency: int | None = None
     reset_at: datetime | None = None
     reset_timezone: str = "UTC"
-    contact_email: str = Field(default_factory=lambda: get_site_identity().support_email)
-    increase_request_message: str = Field(default_factory=lambda: _quota_message())
+    #: The three below come from one site-identity read (:meth:`_quota_help`).
+    contact_email: str = ""
+    #: The deployment's ``SITE_QUOTA_NOTE``, empty when it has none: the console
+    #: shows it as written, and otherwise its own translated invitation to email.
+    quota_note: str = ""
+    increase_request_message: str = ""
 
     daily_limit: float | None = None
     monthly_limit: float | None = None
@@ -707,20 +713,26 @@ class QuotaInfo(MoneyResponse):
     spent_month: float | None = None
     remaining_today: float | None = None
 
+    @model_validator(mode="before")
+    @classmethod
+    def _quota_help(cls, value: Any) -> Any:
+        """Fill the contact, the note and the message from one site-identity read.
 
-def _quota_message() -> str:
-    """Ask for more quota, naming an address only when there is one.
-
-    A deployment that has configured no support address renders the empty
-    string, and "Email  and explain your use case." reads as a bug in the
-    product rather than as a gap in its configuration. Same rule as the 429
-    path and the OpenRouter attribution headers: say the true thing or say
-    nothing, never say a blank.
-    """
-    contact = get_site_identity().support_email
-    if contact:
-        return f"Need more quota? Email {contact} and explain your use case."
-    return "Need more quota? Contact the operator of this deployment and explain your use case."
+        One read keeps the three from one snapshot of the settings, and the
+        message follows the contact and note this response carries.
+        """
+        keys = ("contact_email", "quota_note", "increase_request_message")
+        if not isinstance(value, dict) or all(key in value for key in keys):
+            return value
+        result = dict(value)
+        identity = get_site_identity()
+        result.setdefault("contact_email", identity.support_email)
+        result.setdefault("quota_note", identity.quota_note)
+        result.setdefault(
+            "increase_request_message",
+            quota_help(contact_email=result["contact_email"], quota_note=result["quota_note"]),
+        )
+        return result
 
 
 class UsageStats(MoneyResponse):
@@ -761,6 +773,141 @@ class UsageResponse(BaseModel):
     period: str
     quota: QuotaInfo
     usage: UsageStats
+
+
+class UsageActivityDay(UsageStats):
+    """One UTC day of the account's usage, with the figures ``/user/usage`` reports."""
+
+    bucket: datetime = Field(description="The UTC midnight that starts the day")
+
+
+class UsageActivityUsage(MoneyResponse):
+    """One group of the breakdown's requests: how they ended, and their tokens and cost."""
+
+    requests: int = 0
+    ok: int = Field(default=0, description="Requests that ended below status 400")
+    failed: int = Field(
+        default=0, description="Requests that ended at status 400 or above, waits excluded"
+    )
+    queued: int = Field(
+        default=0,
+        description="Requests the model could not take: it waited for capacity and nothing ran",
+    )
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    cached_tokens: int = Field(
+        default=0, description="Input tokens served from the prompt cache; part of prompt_tokens"
+    )
+    cost_usd: float = 0.0
+
+    cost: float | None = None
+
+
+class UsageActivityModel(UsageActivityUsage):
+    """One model of the breakdown: the requests that asked for it, and how they ended."""
+
+    model_id: str
+    avg_latency_ms: float | None = Field(
+        default=None, description="Mean latency of the OK requests; null when none recorded one"
+    )
+    avg_ttft_ms: float | None = Field(
+        default=None,
+        description="Mean time to first token of the OK requests that streamed; null for none",
+    )
+    p50_latency_ms: float | None = Field(
+        default=None, description="Median latency of the OK requests; null when none recorded one"
+    )
+    output_tokens_per_sec: float | None = Field(
+        default=None,
+        description=(
+            "Median output speed of the OK streams, in tokens a second after the first; "
+            "null when none decoded long enough to measure one"
+        ),
+    )
+
+
+class UsageActivityKey(UsageActivityUsage):
+    """The requests made with one API key, or without any."""
+
+    source: Literal["key", "no_key", "other"] = Field(
+        description=(
+            "key: one of the account's API keys; no_key: requests made without an API "
+            "key, such as the console's; other: keys the account no longer has"
+        )
+    )
+    key_prefix: str | None = Field(default=None, description="The key's prefix, for source key")
+    name: str | None = Field(default=None, description="The key's name, if it has one")
+    active: bool | None = Field(
+        default=None, description="Whether the key is still active; null unless source is key"
+    )
+
+
+class UsageActivityFailure(BaseModel):
+    """How many of the breakdown's failed requests ended with one status."""
+
+    status_code: int
+    requests: int
+
+
+class UsageActivityBreakdown(BaseModel):
+    """How the period's newest requests ended, their speed, and what they used."""
+
+    requests: int = Field(description="Requests covered: ok, failed and queued add up to it")
+    ok: int
+    failed: int
+    queued: int
+    window: int = Field(description="The most requests a breakdown covers: the newest")
+    capped: bool = Field(
+        description=(
+            "True when the period had more requests than window: the breakdown "
+            "covers only its newest ones"
+        )
+    )
+    avg_latency_ms: float | None = None
+    avg_ttft_ms: float | None = None
+    p50_latency_ms: float | None = Field(
+        default=None, description="Median latency of the OK requests"
+    )
+    p95_latency_ms: float | None = Field(
+        default=None, description="95th percentile latency of the OK requests"
+    )
+    p50_ttft_ms: float | None = Field(
+        default=None, description="Median time to first token of the OK streams"
+    )
+    p95_ttft_ms: float | None = Field(
+        default=None, description="95th percentile time to first token of the OK streams"
+    )
+    models: list[UsageActivityModel] = Field(
+        description="One entry per model, the highest cost first, then the most requests"
+    )
+    keys: list[UsageActivityKey] = Field(
+        default_factory=list,
+        description="One entry per API key, the highest cost first, then the most requests",
+    )
+    failures: list[UsageActivityFailure] = Field(
+        default_factory=list,
+        description="The failed requests by status, the commonest first; model-queued excluded",
+    )
+
+
+class UsageActivityResponse(BaseModel):
+    """The account's usage day by day over a period, and a breakdown of its requests."""
+
+    period: Literal["7d", "30d"]
+    days: list[UsageActivityDay] = Field(
+        description="Every UTC day of the period, oldest first, today the last"
+    )
+    previous: UsageStats | None = Field(
+        default=None,
+        description=(
+            "The totals of the as many UTC days before the period, to compare with; "
+            "null when they could not be read in time"
+        ),
+    )
+    breakdown: UsageActivityBreakdown | None = Field(
+        default=None,
+        description="Null when it could not be read in time; the days are answered all the same",
+    )
 
 
 # Password reset schemas (optional, for future)

@@ -2981,6 +2981,22 @@ class LogStore(ABC):
         old.
         """
 
+    @abstractmethod
+    async def get_user_activity(self, user_id: str, days: int) -> dict[str, Any]:
+        """Return a user's usage day by day over the last *days* UTC days, and a breakdown.
+
+        Used by the user dashboard ``/user/usage/activity`` endpoint. Returns
+        ``days``, one entry per UTC day of the period, today the last and quiet
+        days included, each with ``day`` and the figures of a window of
+        :meth:`get_user_usage_detail` plus ``cost_amount``; ``previous``, the
+        same figures summed over the as many days before the period; and
+        ``breakdown``, how the period's newest requests ended, how fast they
+        were, and which models and API keys (``key_id``) they used. Either of
+        the last two is ``None`` when it could not be read in time (see
+        :mod:`serving.storage.user_activity`). An implementation may answer
+        from a cache a minute old.
+        """
+
     async def get_batch_usage_amount(
         self, user_ids: list[str], period: Literal["today", "month"]
     ) -> dict[str, Decimal]:

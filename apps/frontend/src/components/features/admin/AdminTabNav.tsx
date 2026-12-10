@@ -10,7 +10,6 @@ const TABS = [
   { slug: 'users', label: 'Users' },
   { slug: 'organizations', label: 'Organizations' },
   { slug: 'requests', label: 'Recent Requests' },
-  { slug: 'providers', label: 'Providers' },
   { slug: 'routing', label: 'Routing' },
   { slug: 'experiments', label: 'Experiments' },
   { slug: 'batches', label: 'Batches' },

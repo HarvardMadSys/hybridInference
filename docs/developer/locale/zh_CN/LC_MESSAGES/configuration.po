@@ -3,7 +3,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version:  HybridInference\n"
 "Report-Msgid-Bugs-To: EMAIL@ADDRESS\n"
-"POT-Creation-Date: 2026-12-06 06:01+0000\n"
+"POT-Creation-Date: 2026-12-09 12:27+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: zh_CN\n"
@@ -12,7 +12,7 @@ msgstr ""
 "MIME-Version: 1.0\n"
 "Content-Type: text/plain; charset=utf-8\n"
 "Content-Transfer-Encoding: 8bit\n"
-"Generated-By: Babel 2.18.0\n"
+"Generated-By: Babel 2.19.0\n"
 
 #: ../developer/configuration.md ../developer/configuration.md:1
 msgid "Configuration"
@@ -57,8 +57,8 @@ msgid "Providers, credentials, live routes and overrides"
 msgstr "供应商、凭据、实时路由和覆盖项"
 
 #: ../developer/configuration.md
-msgid "**Admin → Providers** and **Admin → Routing** (operational store)"
-msgstr "**Admin → Providers** 和 **Admin → Routing**（运行数据存储）"
+msgid "**Admin → Routing** (operational store)"
+msgstr "**Admin → Routing**（运行数据存储）"
 
 #: ../developer/configuration.md
 msgid "[Experiments](experiments.md) and the three settings they share"
@@ -423,16 +423,56 @@ msgstr ""
 "key 之前，先把固定使用它的路由改指向别处：重启后的进程会丢弃 key 已不存在的路由。"
 
 #: ../developer/configuration.md:170
-msgid "Providers tab"
-msgstr "Providers 标签页"
+msgid "Routing tab"
+msgstr "Routing 标签页"
 
 #: ../developer/configuration.md:172
 msgid ""
-"**Admin → Providers → Overview** lists the providers; add, verify, edit "
-"or delete one there. Below the list are three sections:"
+"**Routes** creates models, verifies routes, edits their targets and "
+"capabilities, adjusts weights, and disables or removes routes. Resetting "
+"a route's override returns it to the catalog baseline, which the API "
+"labels source `yaml` (`yaml_weight`). **Models** edits the model catalog "
+"and the overrides on top of it: each model's required role, and whether "
+"it counts toward the per-user concurrency limit. **Providers** sets up "
+"the providers the routes send to, and **Performance** shows how they "
+"perform; both are described below."
+msgstr "**Routes** 用于创建模型、验证路由、编辑路由的目标和能力、调整权重，以及禁用或删除路由。重置路由的覆盖项会让它回到目录基线，API 把这个基线的来源标为 `yaml`（`yaml_weight`）。**Models** 编辑模型目录以及叠加在其上的覆盖项：每个模型要求的角色，以及它是否计入每用户并发限制。**Providers** 设置路由所发往的 provider，**Performance** 显示它们的表现；二者在下文介绍。"
+
+#: ../developer/configuration.md:181
+msgid ""
+"Saving a route whose base URL would send the provider's stored keys to a "
+"host, port or scheme none of its routes uses asks you to confirm first, "
+"with a code, your password or a new single sign-on, as for the other "
+"guarded changes. See [Routing](routing.md#api-endpoints)."
 msgstr ""
-"**Admin → Providers → Overview** 列出所有 provider；可以在这里添加、验证、编辑或删除 "
-"provider。列表下方有三个区域："
+"如果保存路由时，其 base URL "
+"会把提供方保存的密钥发送到该提供方的路由都未使用过的主机、端口或协议，控制台会先请你确认：用验证码、密码或重新单点登录，与其他受保护的修改相同。见[路由](routing.md"
+"#api-endpoints)。"
+
+#: ../developer/configuration.md:186
+msgid ""
+"The **Reasoning effort levels** summary shows the route's client choices "
+"and where they come from. **Advanced mapping** changes what each public "
+"level sends upstream, and **Use default effort settings** clears the "
+"effort override while keeping other capability changes. In the API, "
+"omitting `reasoning_effort_map` keeps the override and `null` clears it. "
+"See [Mapping reasoning-effort levels on a route](adding-models.md"
+"#mapping-reasoning-effort-levels-on-a-route)."
+msgstr ""
+"**Reasoning effort levels** 摘要显示该路由向客户端提供的选项及其来源。**Advanced mapping** "
+"修改每个公开等级发给上游的值，**Use default effort settings** 清除推理强度覆盖项，同时保留其他能力修改。在 API"
+" 中，省略 `reasoning_effort_map` 会保留覆盖项，传 `null` 则清除它。见[在路由上映射推理强度等级](adding-"
+"models.md#mapping-reasoning-effort-levels-on-a-route)。"
+
+#: ../developer/configuration.md:193
+msgid "Providers and Performance"
+msgstr "Providers 与 Performance"
+
+#: ../developer/configuration.md:195
+msgid ""
+"**Admin → Routing → Providers** lists the providers; add, verify, edit or"
+" delete one there. Below the list are three sections:"
+msgstr "**Admin → Routing → Providers** 列出所有 provider；可以在这里添加、验证、编辑或删除 provider。列表下方有三个区域："
 
 #: ../developer/configuration.md
 msgid "Section"
@@ -470,19 +510,19 @@ msgstr "**Availability**"
 msgid "Takes a provider out of routing for every model, and puts it back"
 msgstr "让某个 provider 对所有模型退出路由，或重新加入"
 
-#: ../developer/configuration.md:181
+#: ../developer/configuration.md:204
 msgid ""
-"**Admin → Providers → Performance** shows each model's providers' "
-"latency, errors, cache hits and throughput."
-msgstr "**Admin → Providers → Performance** 显示每个模型的各 provider 的延迟、错误、缓存命中和吞吐量。"
+"**Admin → Routing → Performance** shows each model's providers' latency, "
+"errors, cache hits and throughput."
+msgstr "**Admin → Routing → Performance** 显示每个模型的各 provider 的延迟、错误、缓存命中和吞吐量。"
 
-#: ../developer/configuration.md:184
+#: ../developer/configuration.md:207
 msgid ""
 "Credentials are write-only. Built-in adapter kinds and catalog-owned "
 "provider names are reserved."
 msgstr "凭据只能写入，不能读出。内置的 adapter kind 和目录占用的 provider 名称是保留的。"
 
-#: ../developer/configuration.md:187
+#: ../developer/configuration.md:210
 msgid ""
 "Editing a built-in provider, one the catalog or the gateway declares or "
 "that only routes added in **Routing** use, renames it in every Admin "
@@ -499,7 +539,7 @@ msgstr ""
 " provider 的每条路由都保留各自的 Base URL，要修改它，请在 **Routing** 中修改对应的路由。自定义 provider "
 "的名称和 Base URL 一起编辑。"
 
-#: ../developer/configuration.md:195
+#: ../developer/configuration.md:218
 msgid ""
 "A provider's Base URL may name any host, private and loopback addresses "
 "included, so you can add a self-hosted engine (vLLM, SGLang, Ollama). "
@@ -511,7 +551,7 @@ msgstr ""
 "地址，因此可以添加自托管的推理引擎（vLLM、SGLang、Ollama）。云实例元数据地址无论以何种写法出现，都一律拒绝。探测失败时，只有当上游的错误消息符合"
 " OpenAI 错误格式时才会显示。"
 
-#: ../developer/configuration.md:201
+#: ../developer/configuration.md:224
 msgid ""
 "The gateway follows no redirect from an upstream, since following one "
 "would send the request, and the provider key with it, wherever the "
@@ -520,10 +560,10 @@ msgid ""
 "`502`. Set the Base URL to the address the redirect names."
 msgstr ""
 "网关不会跟随上游返回的任何重定向，因为跟随重定向会把请求连同 provider "
-"密钥一起发往上游指向的任意地址。验证时会报告重定向；如果上游对某个请求返回重定向，该请求会像遇到其他上游错误一样失败，返回 "
-"`502`。请把 Base URL 设为重定向所指向的地址。"
+"密钥一起发往上游指向的任意地址。验证时会报告重定向；如果上游对某个请求返回重定向，该请求会像遇到其他上游错误一样失败，返回 `502`。请把 "
+"Base URL 设为重定向所指向的地址。"
 
-#: ../developer/configuration.md:201
+#: ../developer/configuration.md:230
 msgid ""
 "To keep Admin off the gateway's own network, set "
 "`ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS=0` (**Admin → Settings → "
@@ -540,54 +580,11 @@ msgstr ""
 "以及模型队列状态地址，都必须解析为公网地址，在校验时和每次建立连接时都会检查。单点登录的身份提供方也是如此，每次建立连接时都会检查：见[网关连接到哪里](sso.md"
 "#where-the-gateway-connects)。之前保存的路由会继续服务，因此也请在网络层限制网关的出站流量。"
 
-#: ../developer/configuration.md:207
-msgid "Routing tab"
-msgstr "Routing 标签页"
-
-#: ../developer/configuration.md:209
-msgid ""
-"**Routes** creates models, verifies routes, edits their targets and "
-"capabilities, adjusts weights, and disables or removes routes. Resetting "
-"a route's override returns it to the catalog baseline, which the API "
-"labels source `yaml` (`yaml_weight`). **Models** edits the model catalog "
-"and the overrides on top of it: each model's required role, and whether "
-"it counts toward the per-user concurrency limit."
-msgstr ""
-"**Routes** 用于创建模型、验证路由、编辑路由的目标和能力、调整权重，以及禁用或删除路由。重置路由的覆盖项会让它回到目录基线，API "
-"把这个基线的来源标为 `yaml`（`yaml_weight`）。**Models** "
-"编辑模型目录以及叠加在其上的覆盖项：每个模型要求的角色，以及它是否计入每用户并发限制。"
-
-#: ../developer/configuration.md:216
-msgid ""
-"Saving a route whose base URL would send the provider's stored keys to a "
-"host, port or scheme none of its routes uses asks you to confirm first, "
-"with a code, your password or a new single sign-on, as for the other "
-"guarded changes. See [Routing](routing.md#api-endpoints)."
-msgstr ""
-"如果保存路由时，其 base URL "
-"会把提供方保存的密钥发送到该提供方的路由都未使用过的主机、端口或协议，控制台会先请你确认：用验证码、密码或重新单点登录，与其他受保护的修改相同。见[路由](routing.md"
-"#api-endpoints)。"
-
-#: ../developer/configuration.md:221
-msgid ""
-"The **Reasoning effort levels** summary shows the route's client choices "
-"and where they come from. **Advanced mapping** changes what each public "
-"level sends upstream, and **Use default effort settings** clears the "
-"effort override while keeping other capability changes. In the API, "
-"omitting `reasoning_effort_map` keeps the override and `null` clears it. "
-"See [Mapping reasoning-effort levels on a route](adding-models.md"
-"#mapping-reasoning-effort-levels-on-a-route)."
-msgstr ""
-"**Reasoning effort levels** 摘要显示该路由向客户端提供的选项及其来源。**Advanced mapping** "
-"修改每个公开等级发给上游的值，**Use default effort settings** 清除推理强度覆盖项，同时保留其他能力修改。在 API"
-" 中，省略 `reasoning_effort_map` 会保留覆盖项，传 `null` 则清除它。见[在路由上映射推理强度等级](adding-"
-"models.md#mapping-reasoning-effort-levels-on-a-route)。"
-
-#: ../developer/configuration.md:228
+#: ../developer/configuration.md:236
 msgid "Experiments tab"
 msgstr "Experiments 标签页"
 
-#: ../developer/configuration.md:230
+#: ../developer/configuration.md:238
 msgid ""
 "**Admin → Experiments** holds the experiments, which run a sampled share "
 "of a model's requests again in shadow, with one part of the gateway "
@@ -604,11 +601,11 @@ msgstr ""
 "部分比较每个实验的两侧并列出其样本。启动实验或让实验运行更多请求时，需要用验证码、你的密码或一次新的单点登录确认，与其他受保护的更改相同。见[实验](experiments.md"
 "#the-experiments-tab)。"
 
-#: ../developer/configuration.md:239
+#: ../developer/configuration.md:247
 msgid "Settings tab"
 msgstr "Settings 标签页"
 
-#: ../developer/configuration.md:241
+#: ../developer/configuration.md:249
 msgid ""
 "**Admin → Settings** opens on **Overview**: how the site address, email, "
 "sign-up, API access and alerts stand, each with a link to the tab that "
@@ -631,26 +628,26 @@ msgstr ""
 "restore）。在某个网关上没有可设置内容的标签页不会列出。每个标签页的调优设置都放在 **Advanced settings** "
 "下。内置设置以易读的名称显示，旁边注明对应的变量名，搜索时两者都能找到它。每个设置项都会标明是否必填、是否需要重启。"
 
-#: ../developer/configuration.md:252
+#: ../developer/configuration.md:260
 msgid "How the two layers combine"
 msgstr "两层如何叠加"
 
-#: ../developer/configuration.md:254
+#: ../developer/configuration.md:262
 msgid ""
 "The model catalog is the baseline. Stored runtime models, routes, "
 "overrides, weights and availability apply on top; changing them never "
 "edits the catalog."
 msgstr "模型目录是基线。已保存的运行时模型、路由、覆盖项、权重和可用性叠加在它之上；修改它们从不改动目录本身。"
 
-#: ../developer/configuration.md:257
+#: ../developer/configuration.md:265
 msgid "Settings stored in the database"
 msgstr "存储在数据库中的设置项"
 
-#: ../developer/configuration.md:259
+#: ../developer/configuration.md:267
 msgid "Confirming a security-relevant change"
 msgstr "确认涉及安全的修改"
 
-#: ../developer/configuration.md:261
+#: ../developer/configuration.md:269
 msgid ""
 "Changing a secret, an application document, or a switch that decides who "
 "may sign in, whether inference needs a key, what is logged or what an "
@@ -666,18 +663,18 @@ msgstr ""
 "登录的账号要到那里重新登录，每次登录可在五分钟内确认一项修改。`ADMIN_TOKEN` "
 "无法用于确认。一次保存如果需要两次确认，就不会发送任何内容；请逐项保存这些修改。"
 
-#: ../developer/configuration.md:269
+#: ../developer/configuration.md:277
 msgid ""
 "Saves are conditional: if someone else saved after you started editing, "
 "yours is refused and the tab reloads the latest values, keeping your "
 "unsaved changes."
 msgstr "保存是有条件的：如果在你开始编辑之后有人保存过，你的保存会被拒绝，标签页会重新加载最新的值，同时保留你未保存的修改。"
 
-#: ../developer/configuration.md:272
+#: ../developer/configuration.md:280
 msgid "Backup and restore"
 msgstr "备份与恢复"
 
-#: ../developer/configuration.md:274
+#: ../developer/configuration.md:282
 msgid ""
 "**Backup** exports every application document, setting, provider, runtime"
 " route and override, without secret values; **Backup with secrets** "
@@ -692,7 +689,7 @@ msgstr ""
 "在你再次确认身份后包含这些秘密值。恢复会先预览涉及安全的修改，再在一个事务中应用整个备份包。备份包中没有的秘密保留原值。恢复会删除备份包中没有提到的已保存设置项，但应用文档和"
 " `CATALOG_SECRET_*` 凭据除外；这些需要显式重置。"
 
-#: ../developer/configuration.md:282
+#: ../developer/configuration.md:290
 msgid ""
 "This bundle is not a database backup. For accounts, sessions and request "
 "history too, run `make backup BACKUP=/private/path/gateway.dump` and "
@@ -703,11 +700,11 @@ msgstr ""
 "BACKUP=/private/path/gateway.dump`，并用 `make restore-check "
 "BACKUP=/private/path/gateway.dump` 检查；见[数据库](database.md#backup)。"
 
-#: ../developer/configuration.md:287
+#: ../developer/configuration.md:295
 msgid "When a change applies"
 msgstr "改动何时生效"
 
-#: ../developer/configuration.md:289
+#: ../developer/configuration.md:297
 msgid ""
 "Ordinary settings apply within about ten seconds. The model catalog, "
 "routing policy, alert rules and credentials used by catalog routes apply "
@@ -717,11 +714,11 @@ msgstr ""
 "普通设置项在大约十秒内生效。模型目录、路由策略、告警规则以及目录路由使用的凭据，在重启后端之后生效，Admin "
 "会标明这一点；重启会中断正在进行的请求，包括流式响应。"
 
-#: ../developer/configuration.md:294
+#: ../developer/configuration.md:302
 msgid "Settings that apply without a restart"
 msgstr "无需重启即可生效的设置项"
 
-#: ../developer/configuration.md:296
+#: ../developer/configuration.md:304
 msgid ""
 "A live group is a set of settings that every backend process applies "
 "together, without a restart, once an operator has activated it. The one "
@@ -760,7 +757,7 @@ msgstr "`FAILED_REQUEST_ALERT_THRESHOLD`、`FAILED_REQUEST_ALERT_WINDOW_MINUTES`
 msgid "When the failed-request alert pages"
 msgstr "失败请求告警何时发出"
 
-#: ../developer/configuration.md:305
+#: ../developer/configuration.md:313
 msgid ""
 "Once the group is active, a save reaches every process within about ten "
 "seconds. A process that finds two conflicting channels or a value out of "
@@ -774,7 +771,7 @@ msgstr ""
 "WeCom，请在同一次保存中清空 Slack 的 webhook 并填入 WeCom 的。清空所有 webhook 会暂停告警。只有设置了 "
 "`SLACK_WEBHOOK_URL` 或 `WECOM_ALERTS_WEBHOOK_URL` 时，失败请求告警才会运行。"
 
-#: ../developer/configuration.md:312
+#: ../developer/configuration.md:320
 msgid ""
 "The Alerts category shows, for each registered process, whether it has "
 "applied the saved revision. A process silent for over a minute counts as "
@@ -786,24 +783,24 @@ msgstr ""
 "**Send test notification** 检查这一点。`ALERTS_ENABLED` 和 `ALERT_RULES` "
 "仍然只在重启后生效。"
 
-#: ../developer/configuration.md:318
+#: ../developer/configuration.md:326
 msgid "Activating a live group"
 msgstr "激活实时配置组"
 
-#: ../developer/configuration.md:320
+#: ../developer/configuration.md:328
 msgid ""
 "A group stays inactive, its settings marked **Restart required**, until "
 "an operator activates it. Do so once every backend process runs a build "
 "that supports it:"
 msgstr "在运维人员激活之前，组保持未激活状态，其设置项标记为 **Restart required**。等每个后端进程都运行支持该组的版本后再激活："
 
-#: ../developer/configuration.md:324
+#: ../developer/configuration.md:332
 msgid ""
 "Deploy the build everywhere, and check that each process registered: "
 "`python -m serving.config.manage live status`."
 msgstr "把新版本部署到所有地方，并检查每个进程都已注册：`python -m serving.config.manage live status`。"
 
-#: ../developer/configuration.md:326
+#: ../developer/configuration.md:334
 msgid ""
 "Preview the activation: `python -m serving.config.manage live preview "
 "alerts.runtime`. Values saved while a restart was pending apply as soon "
@@ -812,7 +809,7 @@ msgstr ""
 "预览激活的效果：`python -m serving.config.manage live preview "
 "alerts.runtime`。在等待重启期间保存的值，会在激活后立即生效。"
 
-#: ../developer/configuration.md:329
+#: ../developer/configuration.md:337
 msgid ""
 "Activate with the version the preview printed and your number of backend "
 "processes: `python -m serving.config.manage live activate alerts.runtime "
@@ -824,11 +821,11 @@ msgstr ""
 "alerts.runtime --expect <epoch>:<revision> --expect-instances "
 "<N>`。如果预览之后配置有变化、某个进程不支持该组，或者进程数量不符，它会拒绝执行。"
 
-#: ../developer/configuration.md:334
+#: ../developer/configuration.md:342
 msgid "Check `live status` until every process has applied the latest revision."
 msgstr "反复检查 `live status`，直到每个进程都应用了最新的修订版本。"
 
-#: ../developer/configuration.md:336
+#: ../developer/configuration.md:344
 msgid ""
 "`live deactivate alerts.runtime --expect <epoch>:<revision>` turns the "
 "group off; running processes keep their last values until they restart. "
@@ -840,21 +837,21 @@ msgstr ""
 "会停用该组；正在运行的进程在重启之前保留最后应用的值。恢复整个数据库之后，请运行 `python -m serving.config.manage"
 " live reset-epoch --expect <epoch>:<revision>`，让每个进程重新注册。"
 
-#: ../developer/configuration.md:342
+#: ../developer/configuration.md:350
 msgid "Without the console"
 msgstr "不通过控制台"
 
-#: ../developer/configuration.md:344
+#: ../developer/configuration.md:352
 msgid "The recovery CLI reads the same database and applies the same validation:"
 msgstr "恢复 CLI 读取同一个数据库，并执行相同的验证："
 
-#: ../developer/configuration.md:354
+#: ../developer/configuration.md:362
 msgid ""
 "A file passed to `document` is imported once, not read at runtime. The "
 "CLI never prints a secret value."
 msgstr "传给 `document` 的文件只导入一次，运行时不会读取它。CLI 从不打印秘密值。"
 
-#: ../developer/configuration.md:357
+#: ../developer/configuration.md:365
 msgid ""
 "Give `set` a secret on standard input with `--value-file -` (or a file "
 "with `--value-file PATH`), not as an argument: an argument is visible in "
@@ -869,7 +866,7 @@ msgstr ""
 "CRLF）会被去掉；空值或只有空白的值会被拒绝，因此未设置的变量或空的管道不会保存任何内容。`read -rs` "
 "让值不显示在屏幕上；`docker exec` 需要用 `-i` 而不是 `-it`，管道才能传进去："
 
-#: ../developer/configuration.md:371
+#: ../developer/configuration.md:379
 msgid ""
 "Without a pipe, on a terminal (`docker exec -it ... set KEY --value-file "
 "-`), `set` asks for the value and does not show it as it is typed. A "
@@ -878,11 +875,11 @@ msgstr ""
 "不用管道、在终端上运行时（`docker exec -it ... set KEY --value-file -`），`set` "
 "会提示输入值，输入时不会显示。以参数形式给出的秘密值仍会被保存，但会显示一条警告。"
 
-#: ../developer/configuration.md:375
+#: ../developer/configuration.md:383
 msgid "Missing settings"
 msgstr "缺失的设置项"
 
-#: ../developer/configuration.md:377
+#: ../developer/configuration.md:385
 msgid ""
 "The console shows **Ask admin to configure**. Administrators can open "
 "Settings or Models from it, or create a model in Routing. The gateway "
@@ -895,11 +892,11 @@ msgstr ""
 "Routing 中创建模型。网关绝不会悄悄借用别处的 provider、模型或 key。目录引用的 provider key 或 URL "
 "从不算作缺失：在它被设置之前，需要它的路由会被跳过（连同其模型一起，除非该路由是 `optional: true`），后端日志会写明这一点。"
 
-#: ../developer/configuration.md:384
+#: ../developer/configuration.md:392
 msgid "Running with your configuration"
 msgstr "用你自己的配置运行"
 
-#: ../developer/configuration.md:392
+#: ../developer/configuration.md:400
 msgid ""
 "Set `GATEWAY_API_KEY` when the inference smoke needs authentication; it "
 "is real inference and uses quota. Set `ADMIN_ACCESS_TOKEN` for `make "
@@ -908,11 +905,11 @@ msgstr ""
 "推理冒烟测试需要认证时，请设置 `GATEWAY_API_KEY`；这是真实的推理，会消耗额度。设置 `ADMIN_ACCESS_TOKEN` "
 "后，`make doctor` 会报告正在运行的进程中待重启的修改。"
 
-#: ../developer/configuration.md:396
+#: ../developer/configuration.md:404
 msgid "Email and SMS delivery providers"
 msgstr "邮件与短信发送服务"
 
-#: ../developer/configuration.md:398
+#: ../developer/configuration.md:406
 msgid ""
 "`EMAIL_PROVIDER` defaults to `smtp` and `SMS_PROVIDER` to `none`. The "
 "built-in mail transports are `smtp` and `cloudflare` (Cloudflare Email "
@@ -927,7 +924,7 @@ msgstr ""
 "都只显示所选方式的设置项。其他发送服务是[扩展模块](#extension-"
 "providers)；没有加载某个服务的网关既不提供它，也不列出它。选择不可用的服务属于配置错误：发送永远不会退回到另一个服务。"
 
-#: ../developer/configuration.md:405
+#: ../developer/configuration.md:413
 msgid ""
 "**Admin → Settings → Email** sets up mail as one card: choose the "
 "service, then fill in its settings. **Send test email** sends a fixed "
@@ -941,26 +938,26 @@ msgstr ""
 "email** 通过已保存的设置，向你输入的地址或你自己的地址发送一封固定内容的邮件。邮件未发出时，控制台会说明原因（仍缺少的设置项、拒绝登录或 "
 "TLS 的 SMTP 服务器，或某个 Cloudflare 错误码的含义），且绝不包含凭据。群发会为每个未送达的收件人记录同样的原因。"
 
-#: ../developer/configuration.md:413
+#: ../developer/configuration.md:421
 msgid ""
 "`SMS_AUTH_ENABLED` turns on sign-up, sign-in and binding with a mobile "
 "number once an SMS provider is configured. A number an account binds in "
 "**Settings** signs it in with a code alone, so binding one also asks for "
 "the account's password, or a new sign-in at its identity provider, and "
-"the account's verified email is told. The owner removes a number the "
-"same way, which signs out the account's other sessions, unless it is the"
-" account's only way in; an administrator can remove one in **Admin → "
+"the account's verified email is told. The owner removes a number the same"
+" way, which signs out the account's other sessions, unless it is the "
+"account's only way in; an administrator can remove one in **Admin → "
 "Users**."
 msgstr ""
 "配置好短信服务后，`SMS_AUTH_ENABLED` 会开启用手机号注册、登录和绑定。账户在 **Settings** "
 "中绑定的号码仅凭验证码即可登录该账户，因此绑定时还需要输入账户密码，或在其身份提供方重新登录一次，并会通知账户已验证的邮箱。账户所有者用同样的方式移除号码，移除时该账户的其他会话会退出登录，但号码是账户唯一的登录方式时不能移除；管理员可以在"
 " **Admin → Users** 中移除号码。"
 
-#: ../developer/configuration.md:413
+#: ../developer/configuration.md:429
 msgid "SMTP"
 msgstr "SMTP"
 
-#: ../developer/configuration.md:415
+#: ../developer/configuration.md:431
 msgid ""
 "The backend checks the server's certificate before it sends the password."
 " Port 465 uses TLS from the first byte; any other `SMTP_PORT` must offer "
@@ -974,23 +971,23 @@ msgstr ""
 "有效，并由后端信任的证书颁发机构签发；否则会被拒绝，日志会写明原因。使用私有证书颁发机构时，请在后端环境中把 `SSL_CERT_FILE` "
 "设为一个同时包含该机构和系统信任机构的证书包。"
 
-#: ../developer/configuration.md:422
+#: ../developer/configuration.md:438
 msgid "Cloudflare Email Sending"
 msgstr "Cloudflare Email Sending"
 
-#: ../developer/configuration.md:424
+#: ../developer/configuration.md:440
 msgid ""
 "In the Cloudflare dashboard, onboard the sending domain under **Email "
 "Service > Email Sending**."
 msgstr "在 Cloudflare 控制台的 **Email Service > Email Sending** 中接入发件域名。"
 
-#: ../developer/configuration.md:426
+#: ../developer/configuration.md:442
 msgid ""
 "Create an API token with the **Email Sending: Edit** permission on that "
 "account."
 msgstr "创建一个对该账户具有 **Email Sending: Edit** 权限的 API 令牌。"
 
-#: ../developer/configuration.md:428
+#: ../developer/configuration.md:444
 msgid ""
 "Set `EMAIL_PROVIDER=cloudflare`, `CLOUDFLARE_ACCOUNT_ID` to the account's"
 " Account ID (32 hexadecimal digits) and `CLOUDFLARE_EMAIL_API_TOKEN` to "
@@ -999,7 +996,7 @@ msgstr ""
 "设置 `EMAIL_PROVIDER=cloudflare`，把 `CLOUDFLARE_ACCOUNT_ID` 设为该账户的 Account "
 "ID（32 位十六进制数字），把 `CLOUDFLARE_EMAIL_API_TOKEN` 设为该令牌。"
 
-#: ../developer/configuration.md:431
+#: ../developer/configuration.md:447
 msgid ""
 "Set `SMTP_FROM_EMAIL` to an address on that domain. `SMTP_FROM_EMAIL` and"
 " `SMTP_FROM_NAME` are the sender for both built-in transports."
@@ -1007,7 +1004,7 @@ msgstr ""
 "把 `SMTP_FROM_EMAIL` 设为该域名下的地址。`SMTP_FROM_EMAIL` 和 `SMTP_FROM_NAME` "
 "是两种内置发送方式共用的发件人。"
 
-#: ../developer/configuration.md:434
+#: ../developer/configuration.md:450
 msgid ""
 "The token can send mail from every domain on that account; the "
 "configuration API redacts it. Both values are read on every send, so a "
@@ -1025,11 +1022,11 @@ msgstr ""
 "只向已验证的地址投递。`smtp` 发送方式也可以经由 Cloudflare 发送：服务器 `smtp.mx.cloudflare.net`，端口"
 " 465，用户名 `api_token`，密码为该令牌。"
 
-#: ../developer/configuration.md:444
+#: ../developer/configuration.md:460
 msgid "Extension providers"
 msgstr "扩展发送服务"
 
-#: ../developer/configuration.md:446
+#: ../developer/configuration.md:462
 msgid ""
 "A trusted module listed in `BACKEND_EXTENSIONS` can add an email or SMS "
 "provider with `register_email_provider` or `register_sms_provider` "
@@ -1043,11 +1040,11 @@ msgstr ""
 "`register_config_entries`（`serving.config.app_config_registry`）添加它的设置项。这些设置项同样遵循通常的优先级、校验和秘密隐藏；模块用"
 " `config_value()` 读取它们。"
 
-#: ../developer/configuration.md:453
+#: ../developer/configuration.md:469
 msgid "Tencent Cloud SES and SMS"
 msgstr "腾讯云 SES 与短信"
 
-#: ../developer/configuration.md:455
+#: ../developer/configuration.md:471
 msgid ""
 "`serving.integrations.tencent_cloud` adds `EMAIL_PROVIDER=tencent_ses` "
 "and `SMS_PROVIDER=tencent` when listed in `BACKEND_EXTENSIONS`. A "
@@ -1109,7 +1106,7 @@ msgstr "短信"
 msgid "`SMS_REGION`, `SMS_SDK_APP_ID`, `SMS_SIGN_NAME`, `SMS_TEMPLATE_ID`"
 msgstr "`SMS_REGION`、`SMS_SDK_APP_ID`、`SMS_SIGN_NAME`、`SMS_TEMPLATE_ID`"
 
-#: ../developer/configuration.md:467
+#: ../developer/configuration.md:483
 msgid ""
 "Reference templates are in "
 "`apps/backend/serving/integrations/tencent_cloud/ses-templates/`. Replace"
@@ -1124,7 +1121,7 @@ msgstr ""
 "UTF-8 字节，因此过长或只有 HTML 的通知会发送失败；需要长篇或自由格式的 HTML 邮件时请使用 SMTP。SES 发送失败时绝不会退回"
 " SMTP，也不会重试。"
 
-#: ../developer/configuration.md:475
+#: ../developer/configuration.md:491
 msgid ""
 "The SMS template takes the code and its lifetime in minutes, in that "
 "order. It sends to mainland China numbers only: set "
@@ -1149,3 +1146,6 @@ msgstr ""
 #~ msgstr ""
 #~ "实验会把一个模型的一部分抽样请求以影子方式再运行一次，并改动网关的某一部分，与生产环境相比较；它目前还没有标签页，请使用[实验](experiments.md)中描述的"
 #~ " API。启动实验或扩大运行范围时，同样会请你确认。"
+
+#~ msgid "Providers tab"
+#~ msgstr "Providers 标签页"

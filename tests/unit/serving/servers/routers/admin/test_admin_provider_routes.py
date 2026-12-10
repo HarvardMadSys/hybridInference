@@ -224,6 +224,10 @@ async def test_nimbus_cloud_resource_candidates(admin_client, monkeypatch, route
     client, op_store, route_table, _, _ = admin_client
     services = client.app.state.services
     model_id = _register_nimbus_model(client, route_table)
+    # The engine's route, the template an added route is cloned from, says its
+    # process passes JSON formats on; an added cloud route has no process.
+    engine = route_table.routes[model_id].adapters[0][0]
+    engine.config.admission_json_formats = True
     owner = services.model_router_registry.get_router(model_id)
     inner = owner.cloud_routewise_router
     await provider_routes._start_restored_routewise_routers(services)
@@ -253,6 +257,12 @@ async def test_nimbus_cloud_resource_candidates(admin_client, monkeypatch, route
         assert added.status_code == 200, added.text
         row = added.json()
         assert row["admission"] is None
+        added_config = next(
+            adapter.config
+            for adapter, _weight in route_table.routes[model_id].adapters
+            if adapter.config.endpoint_id == row["endpoint_id"]
+        )
+        assert added_config.admission_json_formats is False
         assert row["route_type"] == route_type
         assert row["endpoint_id"] in {c.endpoint_id for c in inner.route_candidates[model_id]}
         if route_type == "quota":

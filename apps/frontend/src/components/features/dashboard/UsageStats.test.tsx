@@ -69,6 +69,46 @@ describe('UsageStats max_concurrency', () => {
   });
 });
 
+describe('UsageStats quota note', () => {
+  it('invites an email to the support address when the deployment has no note', () => {
+    mockedUseUsageStats.mockReturnValue({ data: baseStats, isLoading: false, error: null });
+    render(<UsageStats />);
+    expect(screen.getByText(/Need more quota\? Email/)).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'admin@example.com' })).toHaveAttribute(
+      'href',
+      'mailto:admin@example.com',
+    );
+  });
+
+  it('asks the operator, as the 429 does, when there is no address at all', () => {
+    mockedUseUsageStats.mockReturnValue({
+      data: { ...baseStats, quota: { ...baseStats.quota, contact_email: '' } },
+      isLoading: false,
+      error: null,
+    });
+    render(<UsageStats />);
+    expect(
+      screen.getByText(
+        'Need more quota? Contact the operator of this deployment and explain your use case.',
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: /@/ })).not.toBeInTheDocument();
+  });
+
+  it('shows the deployment’s note as written, in place of the email', () => {
+    const note = 'Quotas are dynamically adjusted based on usage and load.';
+    mockedUseUsageStats.mockReturnValue({
+      data: { ...baseStats, quota: { ...baseStats.quota, quota_note: note } },
+      isLoading: false,
+      error: null,
+    });
+    render(<UsageStats />);
+    expect(screen.getByText(note)).toBeInTheDocument();
+    expect(screen.queryByText(/Need more quota/)).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'admin@example.com' })).not.toBeInTheDocument();
+  });
+});
+
 describe('UsageStats help', () => {
   it('says Today and This Month start at 00:00 UTC, as the quota does', () => {
     mockedUseUsageStats.mockReturnValue({ data: baseStats, isLoading: false, error: null });
@@ -265,5 +305,30 @@ describe('UsageStats data policy', () => {
     renderWithNotice('Prompts are kept for 30 days.', true);
     expect(screen.getByText(/^Prompts are kept for 30 days\./)).toBeInTheDocument();
     expect(screen.queryByText(/open-sourced/)).not.toBeInTheDocument();
+  });
+});
+
+describe('UsageStats monthly limit', () => {
+  it('shows the month against its limit when the gateway reports one', () => {
+    mockedUseUsageStats.mockReturnValue({
+      data: {
+        ...baseStats,
+        quota: { ...baseStats.quota, monthly_limit_usd: 50, spent_month_usd: 12.3 },
+      },
+      isLoading: false,
+      error: null,
+    });
+    render(<UsageStats />);
+    expect(screen.getByText('This month: $12.30 of $50.00 used')).toBeInTheDocument();
+  });
+
+  it('says nothing of a month without a limit', () => {
+    mockedUseUsageStats.mockReturnValue({
+      data: { ...baseStats, quota: { ...baseStats.quota, spent_month_usd: 12.3 } },
+      isLoading: false,
+      error: null,
+    });
+    render(<UsageStats />);
+    expect(screen.queryByText(/This month:/)).not.toBeInTheDocument();
   });
 });

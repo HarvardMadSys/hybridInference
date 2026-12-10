@@ -55,6 +55,8 @@ CLOUD_ID = f"{MODEL}:cloud-api"
 CLOUD_URL = "https://cloud.example/v1"
 #: The cloud answers in 400 ms plus 0.1 ms per prompt token.
 CLOUD_TTFT = {"fixed_ms": 400, "per_input_token_ms": 0.1}
+#: A ``json_schema`` format's spec, with the name and schema the engine needs.
+JSON_SCHEMA = {"name": "answer", "schema": {"type": "object"}}
 
 
 class _Process(BaseAdapter):
@@ -242,8 +244,13 @@ def test_nimbus_params_refuse_what_they_cannot_mean(params):
         ({"response_format": {"type": "text"}}, None),
         ({"tool_choice": "auto", "tools": [{}]}, None),
         ({"tool_choice": "none"}, None),
-        ({"response_format": {"type": "json_object"}}, "response_format"),
+        # A JSON format is the route's to take (admission_json_formats).
+        ({"response_format": {"type": "json_object"}}, None),
+        ({"response_format": {"type": "json_schema", "json_schema": JSON_SCHEMA}}, None),
+        # A schema without the name and schema the engine needs, and any other
+        # format, no route of the process takes.
         ({"response_format": {"type": "json_schema", "json_schema": {}}}, "response_format"),
+        ({"response_format": {"type": "structural_tag"}}, "response_format"),
         ({"tool_choice": "required"}, "tool_choice"),
         ({"tool_choice": {"type": "function", "function": {"name": "f"}}}, "tool_choice"),
         ({"parallel_tool_calls": False}, "parallel_tool_calls"),
@@ -617,7 +624,8 @@ async def test_a_request_kept_from_the_process_is_logged_with_what_it_asked(capl
             "reason": OFFLOAD_UNSUPPORTED_LOCAL,
             "router": "nimbus",
             "request_id": "req-2",
-            "unsupported": unsupported_locally(params),
+            # Its route does not declare that the process passes formats on.
+            "unsupported": "response_format",
         },
     )
 
@@ -795,6 +803,63 @@ async def test_tools_go_to_a_process_whose_route_takes_them_and_past_one_that_do
     assert _content(chunks) == "cloud"
     assert _routing(chunks)["offload"] == OFFLOAD_UNSUPPORTED_LOCAL
     assert plain.calls == 0
+
+
+@pytest.mark.parametrize(
+    "form", [{"type": "json_object"}, {"type": "json_schema", "json_schema": JSON_SCHEMA}]
+)
+async def test_a_json_format_goes_to_a_process_that_passes_it_on_and_past_one_that_does_not(form):
+    passes = _Process(admission_json_formats=True, supports_structured_output=True)
+    chunks = await _stream(await _nimbus(passes, _Cloud()), response_format=form)
+    assert _content(chunks) == "engine"
+
+    # The process must pass the format on, and the adapter must send it one.
+    for declared in ({"supports_structured_output": True}, {"admission_json_formats": True}):
+        refuses, cloud = _Process(**declared), _Cloud()
+        chunks = await _stream(await _nimbus(refuses, cloud), response_format=form)
+        assert _content(chunks) == "cloud"
+        assert _routing(chunks)["offload"] == OFFLOAD_UNSUPPORTED_LOCAL
+        assert refuses.calls == 0
+
+
+@pytest.mark.parametrize(
+    ("routes", "local", "unsupported"),
+    [
+        # The filters run one after the other, so what is left takes both.
+        (["both", "tools", "json"], ["both"], None),
+        # The routes that take tools do not pass formats on.
+        (["tools", "json"], [], "response_format"),
+        # No route takes tools, so the format is never looked at.
+        (["json"], [], "tools"),
+    ],
+)
+async def test_tools_and_a_json_format_go_to_a_process_whose_route_takes_both(
+    routes, local, unsupported
+):
+    declares = {
+        "both": {
+            "supports_tools": True,
+            "admission_json_formats": True,
+            "supports_structured_output": True,
+        },
+        "tools": {"supports_tools": True},
+        "json": {"admission_json_formats": True, "supports_structured_output": True},
+    }
+    processes = {
+        name: _Process(port=18001 + index, **declares[name]) for index, name in enumerate(routes)
+    }
+    router = await _nimbus(*processes.values(), _Cloud())
+    asks = {
+        "tools": [{"type": "function", "function": {"name": "f"}}],
+        "response_format": {"type": "json_object"},
+    }
+    try:
+        plan = router.surface_plan(MODEL, 10, asks=asks)
+    finally:
+        await router.stop()
+
+    assert plan.local == {processes[name].config.endpoint_id for name in local}
+    assert plan.unsupported == unsupported
 
 
 async def test_a_request_the_caller_keeps_off_the_process_goes_to_the_cloud_as_a_last_resort():

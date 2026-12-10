@@ -364,7 +364,7 @@ def _validate_site_setting(item: ConfigBackupSiteSetting) -> tuple[str, str | No
         return key, value, value_type
 
     if key.startswith(DISPLAY_NAME_SETTING_PREFIX):
-        # Held to what Admin → Providers accepts when it stores the name.
+        # Held to what Admin → Routing → Providers accepts when it stores the name.
         provider = provider_from_display_name_setting_key(key)
         name = value.strip()
         if (

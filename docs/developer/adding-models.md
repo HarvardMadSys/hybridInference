@@ -371,8 +371,8 @@ routing policy can also shift weights between local and remote routes. See
 
 ## OpenRouter routes
 
-Add the OpenRouter key in **Admin → Providers** (the keys are on its overview
-page), then create the model and its OpenRouter route in **Admin → Routing**.
+Add the OpenRouter key in **Admin → Routing → Providers** (the keys are below
+the provider list), then create the model and its OpenRouter route in **Admin → Routing**.
 `config/examples/models.openrouter.json` is an example catalog to import into
 `MODEL_CATALOG`, including a local model with an OpenRouter fallback. Add the
 keys it references as secret settings first, and check its model ids and
@@ -422,7 +422,7 @@ page. 402 and 403 do not count by themselves, but on an `api_keys:` pool they
 rotate and then mute the key, so an account out of credit soon has no usable key
 and the circuit opens. 403 does not page, because providers also use it to
 refuse single requests. If every OpenRouter request returns 401, the gateway's
-key is wrong: check it in **Admin → Providers**.
+key is wrong: check it in **Admin → Routing → Providers**.
 
 ## Troubleshooting
 
@@ -430,7 +430,7 @@ key is wrong: check it in **Admin → Providers**.
 
 - At startup the backend logs `Registered N routes from the database route
   catalog`, or an error when the catalog is empty or was refused
-  (`The model catalog (MODEL_CATALOG in Admin > Providers > Models) was not
+  (`The model catalog (MODEL_CATALOG in Admin > Routing > Models) was not
   registered: …`).
 - A route whose `${VAR}` key or `base_url` is unset drops its model, and the log
   names the model and the variable. Mark the route `optional: true` to drop only

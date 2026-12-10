@@ -273,6 +273,7 @@ async def test_auth_quota_exceeded_returns_429(monkeypatch, mock_request, mock_o
     # and the message says who to ask instead of naming a stranger's inbox.
     assert exc.value.detail["contact_email"] == ""
     assert "operator of this deployment" in exc.value.detail["message"]
+    assert "resets at 00:00 UTC" in exc.value.detail["message"]
 
 
 @pytest.mark.asyncio

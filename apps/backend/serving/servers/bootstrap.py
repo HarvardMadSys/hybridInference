@@ -909,7 +909,7 @@ async def _init_router_and_models(
     except Exception as exc:
         # Registration is all or nothing, so nothing of the catalog is served.
         logger.error(
-            "The model catalog (MODEL_CATALOG in Admin > Providers > Models) was not registered: "
+            "The model catalog (MODEL_CATALOG in Admin > Routing > Models) was not registered: "
             f"{str(exc) or repr(exc)}. No model from it is served until an administrator "
             "corrects it; the console asks one to configure the deployment meanwhile."
         )
@@ -1357,7 +1357,7 @@ async def initialize() -> AppServices:
                         _BACKGROUND_TASKS.add(_usage_bf_task)
                         _usage_bf_task.add_done_callback(_BACKGROUND_TASKS.discard)
 
-                        # The Providers tab's percentile and TTFT-scatter views
+                        # Routing → Performance's percentile and TTFT-scatter views
                         # take seconds to minutes over a large api_logs and are
                         # served from their last stored result; build the
                         # percentiles' covering index and the request lists'

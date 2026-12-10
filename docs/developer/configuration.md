@@ -10,7 +10,7 @@ reads no model, routing, alert, distribution or branding YAML at runtime.
 |---|---|
 | Model catalog (`MODEL_CATALOG`) | **Admin → Routing → Models** |
 | Other application documents and settings (`app_config`) | **Admin → Settings** |
-| Providers, credentials, live routes and overrides | **Admin → Providers** and **Admin → Routing** (operational store) |
+| Providers, credentials, live routes and overrides | **Admin → Routing** (operational store) |
 | [Experiments](experiments.md) and the three settings they share | **Admin → Experiments** |
 | Database connection, host ports and container networking | `.env` and Compose; `.env.example` lists them |
 | Persistent lifecycle options | `.ops.env`, copied from `.ops.env.example` |
@@ -167,9 +167,32 @@ strategy. A disabled key is out of service in every process, and Admin refuses
 it for a new or edited route. Repoint the routes that pin a key before deleting
 it: a restarted process drops a route whose key is gone.
 
-### Providers tab
+### Routing tab
 
-**Admin → Providers → Overview** lists the providers; add, verify, edit or
+**Routes** creates models, verifies routes, edits their targets and
+capabilities, adjusts weights, and disables or removes routes. Resetting a
+route's override returns it to the catalog baseline, which the API labels
+source `yaml` (`yaml_weight`). **Models** edits the model catalog and the
+overrides on top of it: each model's required role, and whether it counts
+toward the per-user concurrency limit. **Providers** sets up the providers the
+routes send to, and **Performance** shows how they perform; both are described
+below.
+
+Saving a route whose base URL would send the provider's stored keys to a host,
+port or scheme none of its routes uses asks you to confirm first, with a code,
+your password or a new single sign-on, as for the other guarded changes. See
+[Routing](routing.md#api-endpoints).
+
+The **Reasoning effort levels** summary shows the route's client choices and
+where they come from. **Advanced mapping** changes what each public level sends
+upstream, and **Use default effort settings** clears the effort override while
+keeping other capability changes. In the API, omitting `reasoning_effort_map`
+keeps the override and `null` clears it. See
+[Mapping reasoning-effort levels on a route](adding-models.md#mapping-reasoning-effort-levels-on-a-route).
+
+#### Providers and Performance
+
+**Admin → Routing → Providers** lists the providers; add, verify, edit or
 delete one there. Below the list are three sections:
 
 | Section | What it does |
@@ -178,7 +201,7 @@ delete one there. Below the list are three sections:
 | **Quotas** | Shows each key's use of its plan's limits, where a quota extension reports them |
 | **Availability** | Takes a provider out of routing for every model, and puts it back |
 
-**Admin → Providers → Performance** shows each model's providers' latency,
+**Admin → Routing → Performance** shows each model's providers' latency,
 errors, cache hits and throughput.
 
 Credentials are write-only. Built-in adapter kinds and catalog-owned provider
@@ -212,27 +235,6 @@ single sign-on provider, at every connection: see
 [Where the gateway connects](sso.md#where-the-gateway-connects). Routes saved
 earlier keep serving, so restrict the gateway's egress at the network layer as
 well.
-
-### Routing tab
-
-**Routes** creates models, verifies routes, edits their targets and
-capabilities, adjusts weights, and disables or removes routes. Resetting a
-route's override returns it to the catalog baseline, which the API labels
-source `yaml` (`yaml_weight`). **Models** edits the model catalog and the
-overrides on top of it: each model's required role, and whether it counts
-toward the per-user concurrency limit.
-
-Saving a route whose base URL would send the provider's stored keys to a host,
-port or scheme none of its routes uses asks you to confirm first, with a code,
-your password or a new single sign-on, as for the other guarded changes. See
-[Routing](routing.md#api-endpoints).
-
-The **Reasoning effort levels** summary shows the route's client choices and
-where they come from. **Advanced mapping** changes what each public level sends
-upstream, and **Use default effort settings** clears the effort override while
-keeping other capability changes. In the API, omitting `reasoning_effort_map`
-keeps the override and `null` clears it. See
-[Mapping reasoning-effort levels on a route](adding-models.md#mapping-reasoning-effort-levels-on-a-route).
 
 ### Experiments tab
 

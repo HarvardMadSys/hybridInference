@@ -642,7 +642,7 @@ async def _get_cached_performance_metrics(
 
 
 async def warm_performance_caches(db_logger) -> None:
-    """Prepare the Providers tab's cached views before the first admin asks.
+    """Prepare Routing → Performance's cached views before the first admin asks.
 
     First the admin views' background indexes on api_logs -- the performance
     distributions' covering index and the request lists' source index -- each

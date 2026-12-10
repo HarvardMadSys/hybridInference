@@ -128,16 +128,21 @@ def cloud_ttft_ms(cloud_ttft: CloudTtft, prompt_tokens: int) -> float:
 def unsupported_locally(params: Mapping[str, Any]) -> str | None:
     """Return what in a request the admission process's route cannot serve as asked, or None.
 
-    The process sends the engine token ids and the sampling parameters alone and
-    reads tool calls from the reply itself, so it refuses a call it would have to
-    force or keep single and the legacy function fields, and cannot constrain a
-    reply's format. Sent anyway, each would come back as a 400 and spend one of
-    the request's two refusals before the cloud was asked; this names them first.
-    The list is the process's own (its ``unsupported``), restated here: one it
-    grows is still served, by that refusal and the cloud.
+    The process refuses a call it would have to force or keep single, the legacy
+    function fields, and a reply format other than text and JSON. A JSON format
+    it passes on only where its engine holds the reply to it, which the route
+    declares (:func:`_asks_for_json`, :meth:`NimbusRouter.surface_plan`). Sent
+    anyway, each would come back as a 400 and spend one of the request's two
+    refusals before the cloud was asked; this names them first. The list is the
+    process's own (its ``unsupported``), restated here: one it grows is still
+    served, by that refusal and the cloud.
     """
     form = params.get("response_format")
-    if form is not None and not (isinstance(form, Mapping) and form.get("type") == "text"):
+    if (
+        form is not None
+        and not (isinstance(form, Mapping) and form.get("type") == "text")
+        and not _asks_for_json(params)
+    ):
         return "response_format"
     if params.get("tool_choice") not in (None, "auto", "none"):
         return "tool_choice"
@@ -155,6 +160,29 @@ def _declined(exc: BaseException) -> bool:
 
 def _asks_for_tools(params: Mapping[str, Any]) -> bool:
     return bool(params.get("tools")) and params.get("tool_choice") != "none"
+
+
+def _asks_for_json(params: Mapping[str, Any]) -> bool:
+    """Whether the request asks for a JSON reply the process can pass on to its engine.
+
+    ``json_object``, or ``json_schema`` with the ``name`` and ``schema`` the
+    engine needs: the process refuses a schema without them even where it passes
+    formats on. It passes them on where its engine holds the reply to the
+    format, which Nimbus reports as ``json_formats`` in its ``/router/state``,
+    and the route declares as ``admission_json_formats``.
+    """
+    form = params.get("response_format")
+    if not isinstance(form, Mapping):
+        return False
+    if form.get("type") == "json_object":
+        return True
+    spec = form.get("json_schema")
+    return (
+        form.get("type") == "json_schema"
+        and isinstance(spec, Mapping)
+        and isinstance(spec.get("name"), str)
+        and isinstance(spec.get("schema"), Mapping)
+    )
 
 
 def _fits_window(adapter: Any, prompt_tokens: int) -> bool:
@@ -687,10 +715,18 @@ class NimbusRouter:
         if unsupported is None:
             in_range = _in_range(local_pool, imposed, model_id)
             if in_range and _asks_for_tools(asks):
-                reads_tools = self._reading_tools(in_range)
+                reads_tools = self._declaring(in_range, "supports_tools")
                 if not reads_tools:
                     unsupported = "tools"
                 in_range = reads_tools
+            if in_range and _asks_for_json(asks):
+                # The process passes the format on, and the adapter sends it one.
+                formats = self._declaring(
+                    in_range, "admission_json_formats", "supports_structured_output"
+                )
+                if not formats:
+                    unsupported = "response_format"
+                in_range = formats
             local, too_long_local = self._fitting(model_id, in_range, prompt_tokens)
         cloud, too_long_cloud, capped = self._cloud_range(
             model_id, imposed, prompt_tokens, required_modalities
@@ -714,13 +750,17 @@ class NimbusRouter:
             too_long=too_long_local | too_long_cloud,
         )
 
-    def _reading_tools(self, endpoints: frozenset[str]) -> frozenset[str]:
-        """Return the endpoints among ``endpoints`` whose route takes tools."""
+    def _declaring(self, endpoints: frozenset[str], *capabilities: str) -> frozenset[str]:
+        """Return the endpoints among ``endpoints`` whose route declares all ``capabilities``.
+
+        ``supports_tools`` for a request with tools, and ``admission_json_formats``
+        with ``supports_structured_output`` for one with a JSON reply format.
+        """
         return frozenset(
             endpoint_id_for_adapter(adapter)
             for adapter in self._declared_adapters()
             if endpoint_id_for_adapter(adapter) in endpoints
-            and getattr(adapter.config, "supports_tools", False)
+            and all(getattr(adapter.config, capability, False) for capability in capabilities)
         )
 
     def _fitting(

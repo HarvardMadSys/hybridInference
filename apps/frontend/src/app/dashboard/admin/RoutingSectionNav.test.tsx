@@ -11,6 +11,9 @@ vi.mock('next/navigation', () => ({
   usePathname: () => pathname,
 }));
 
+const revealMock = vi.hoisted(() => vi.fn());
+vi.mock('@/components/ui/revealHorizontally', () => ({ revealHorizontally: revealMock }));
+
 function current() {
   const nav = screen.getByRole('navigation', { name: 'Routing sections' });
   return within(nav)
@@ -22,9 +25,10 @@ function current() {
 describe('RoutingSectionNav', () => {
   afterEach(() => {
     cleanup();
+    revealMock.mockClear();
   });
 
-  it('links to the routes and to the model catalog', () => {
+  it('links to the routes, the model catalog, the providers and their performance', () => {
     render(<RoutingSectionNav />);
 
     const nav = screen.getByRole('navigation', { name: 'Routing sections' });
@@ -35,6 +39,8 @@ describe('RoutingSectionNav', () => {
     ).toEqual([
       ['Routes', '/dashboard/admin/routing'],
       ['Models', '/dashboard/admin/routing/models'],
+      ['Providers', '/dashboard/admin/routing/providers'],
+      ['Performance', '/dashboard/admin/routing/performance'],
     ]);
   });
 
@@ -42,13 +48,27 @@ describe('RoutingSectionNav', () => {
     for (const [path, shown] of [
       ['/dashboard/admin/routing', 'Routes'],
       ['/dashboard/admin/routing/models', 'Models'],
-      // An address below Models is still Models.
+      ['/dashboard/admin/routing/providers', 'Providers'],
+      ['/dashboard/admin/routing/performance', 'Performance'],
+      // An address below a section is still that section.
       ['/dashboard/admin/routing/models/anything', 'Models'],
+      ['/dashboard/admin/routing/performance/anything', 'Performance'],
     ]) {
       pathname = path;
       render(<RoutingSectionNav />);
       expect(current()).toEqual([shown]);
       cleanup();
     }
+  });
+
+  it('brings the section shown into view on a narrow screen', () => {
+    pathname = '/dashboard/admin/routing/performance';
+    render(<RoutingSectionNav />);
+
+    const nav = screen.getByRole('navigation', { name: 'Routing sections' });
+    expect(revealMock).toHaveBeenCalledWith(
+      nav,
+      within(nav).getByRole('link', { name: 'Performance' }),
+    );
   });
 });

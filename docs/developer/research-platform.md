@@ -172,7 +172,7 @@ terms allow it.
 
 1. In openEval, reveal the endpoint's key. openEval shows it once; the
    researcher's server must accept that key and no other.
-2. In **Admin → Providers**, add the endpoint as an OpenAI-compatible
+2. In **Admin → Routing → Providers**, add the endpoint as an OpenAI-compatible
    provider, with its Base URL and that key.
 3. In **Admin → Routing → Create model**, create a model for the endpoint,
    such as `research-<name>`, with required role `admin` and one route on that

@@ -25,7 +25,7 @@ export function refreshFailedMessage(reason: string): string {
 }
 
 /**
- * One server-kept admin view (the Providers tab's percentiles and TTFT
+ * One server-kept admin view (Routing → Performance's percentiles and TTFT
  * scatter): fetched, and polled while the server recomputes it.
  *
  * The server answers at once with the result it has, flagged `refreshing`

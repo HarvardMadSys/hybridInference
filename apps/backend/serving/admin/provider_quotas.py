@@ -1,4 +1,4 @@
-"""Provider quota reporting for the admin dashboard's Providers tab.
+"""Provider quota reporting for the admin dashboard's Routing → Providers page.
 
 The gateway ships the framework — key discovery, per-key result shaping, the
 disabled-key cards and ``gather_all`` — and no fetchers. Which vendors' account
