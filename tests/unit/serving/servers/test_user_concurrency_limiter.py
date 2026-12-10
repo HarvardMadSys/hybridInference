@@ -58,40 +58,22 @@ async def test_limit_for_returns_role_capacity():
 
 
 @pytest.mark.asyncio
-async def test_limit_for_admin_flag_overrides_role():
-    """is_admin=True yields the admin cap regardless of the role argument."""
+@pytest.mark.parametrize(
+    ("role", "is_admin", "cap", "label"),
+    [
+        # is_admin=True yields the admin cap regardless of the role argument.
+        pytest.param("free", True, 10, "admin", id="admin-flag-overrides-role"),
+        pytest.param("anything", True, 10, "admin", id="admin-flag-overrides-unknown-role"),
+        # A role's cap is the same whatever its case, as the endpoint reports it.
+        pytest.param("Pro", False, 3, "pro", id="mixed-case-role"),
+        # Unknown roles fall back to the most restrictive (free) cap.
+        pytest.param("unknown_role", False, 1, "free", id="unknown-role-falls-back-to-free"),
+        pytest.param("", False, 1, "free", id="empty-role-falls-back-to-free"),
+    ],
+)
+async def test_limit_for_reports_the_cap_and_label(role, is_admin, cap, label):
     lim = _limiter()
-    _, cap, label = await lim.try_acquire("a1", "free", is_admin=True)
-    assert cap == 10
-    assert label == "admin"
-
-    lim = _limiter()
-    _, cap, label = await lim.try_acquire("a2", "anything", is_admin=True)
-    assert cap == 10
-    assert label == "admin"
-
-
-@pytest.mark.asyncio
-async def test_limit_for_matches_a_mixed_case_role():
-    """A role's cap is the same whatever its case, as the endpoint reports it."""
-    lim = _limiter()
-    _, cap, label = await lim.try_acquire("u1", "Pro", is_admin=False)
-    assert cap == 3
-    assert label == "pro"
-
-
-@pytest.mark.asyncio
-async def test_limit_for_unknown_role_falls_back_to_free():
-    """Unknown roles fall back to the most restrictive (free) cap."""
-    lim = _limiter()
-    _, cap, label = await lim.try_acquire("u1", "unknown_role", is_admin=False)
-    assert cap == 1
-    assert label == "free"
-
-    lim = _limiter()
-    _, cap, label = await lim.try_acquire("u2", "", is_admin=False)
-    assert cap == 1
-    assert label == "free"
+    assert await lim.try_acquire("u1", role, is_admin=is_admin) == (True, cap, label)
 
 
 @pytest.mark.asyncio
@@ -124,25 +106,20 @@ async def test_two_users_have_independent_budgets():
 
 
 @pytest.mark.asyncio
-async def test_pro_user_gets_three_slots():
-    lim = _limiter()
-    user_id = "pro-1"
-    for _ in range(3):
-        granted, _, _ = await lim.try_acquire(user_id, "pro", is_admin=False)
-        assert granted is True
-    granted, _, _ = await lim.try_acquire(user_id, "pro", is_admin=False)
-    assert granted is False
-
-
-@pytest.mark.asyncio
-async def test_admin_user_gets_ten_slots():
-    lim = _limiter()
-    user_id = "admin-1"
-    for _ in range(10):
+@pytest.mark.parametrize(
+    ("role", "is_admin", "slots"),
+    [
+        pytest.param("pro", False, 3, id="pro-user-gets-three"),
         # role "free" but is_admin=True → admin cap
-        granted, _, _ = await lim.try_acquire(user_id, "free", is_admin=True)
+        pytest.param("free", True, 10, id="admin-user-gets-ten"),
+    ],
+)
+async def test_a_user_gets_as_many_slots_as_the_cap(role, is_admin, slots):
+    lim = _limiter()
+    for _ in range(slots):
+        granted, _, _ = await lim.try_acquire("user-1", role, is_admin=is_admin)
         assert granted is True
-    granted, _, _ = await lim.try_acquire(user_id, "free", is_admin=True)
+    granted, _, _ = await lim.try_acquire("user-1", role, is_admin=is_admin)
     assert granted is False
 
 
