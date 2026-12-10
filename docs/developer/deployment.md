@@ -614,8 +614,9 @@ and sends up to two cards, each an alert type you can mute on its own:
   a new target, muting or snoozing alerts, purging sign-in records, lifting an
   auth-failure block, restarting the backend, giving an account the admin or
   internal role, taking the admin role away or suspending an administrator,
-  reactivating, resuming or approving an account that has the admin or
-  internal role, starting an experiment or widening what one runs, and
+  reactivating, resuming or approving an account that has the admin or internal
+  role, `ADMIN_EMAILS` making an account an administrator (listed under that
+  name, with no address), starting an experiment or widening what one runs, and
   turning experiments on or raising their limits. Changing a setting that
   decides where alerts go, who may sign in or sign up, or which client
   addresses the backend believes, or any secret setting, counts too, and so
@@ -801,6 +802,15 @@ makes the account with a listed address an administrator when it signs in, at
 its next token refresh and when the gateway restarts, as long as it still has
 the default `free` role and its address is verified. You do not need it for the
 first administrator.
+
+Each time, one write gives the role and checks the account again as it does, so
+a role given in **Admin → Users**, an address changed or an authenticator
+removed after the gateway read the account leaves it as it is. Every account it
+makes an administrator gets an `admin_emails.promote` row in the audit log,
+written by the system, with the account as its target and, in its details, the
+address and what raised it: `sign_in`, `token` (a refresh or an account switch)
+or `startup`. The [administrator-activity check](#administrator-activity)
+reports it as a dangerous action.
 
 An address is verified once its owner opens a verification link mailed to it
 and presses **Verify this address** on the page it opens, or confirms it in

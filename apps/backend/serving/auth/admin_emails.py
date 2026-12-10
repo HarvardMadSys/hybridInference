@@ -13,6 +13,13 @@ account switch, and so the first refresh after a single sign-on or phone
 sign-in) -- through :func:`seed_admin_role`, and at every gateway start, where
 ``PostgresOperationalStore.initialize`` applies the same rule in one statement.
 
+Either way the role is written by one conditional statement that decides the
+rule again where it writes, so a role an administrator gives or takes in the
+meantime is never overwritten, and with an audit row in the same transaction
+(``admin_emails.promote``, by the system, the account its target), which the
+administrator-activity monitor reports
+(``serving.admin.admin_activity_monitor``).
+
 While ``ADMIN_TWO_FACTOR_REQUIRED`` is on, an account is raised only once it
 has a confirmed authenticator, as **Admin → Users** gives the role only then
 (``serving.servers.routers.admin.users``). Until then it signs in at its own
@@ -25,11 +32,14 @@ is listed.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from serving.auth.two_factor import admin_two_factor_required, has_authenticator
+from serving.auth.two_factor import admin_two_factor_required
 from serving.config.settings import is_admin_email
 from serving.utils.logging import get_logger
+
+if TYPE_CHECKING:
+    from serving.storage.base import PromotionTrigger
 
 logger = get_logger(__name__)
 
@@ -51,34 +61,41 @@ async def seed_admin_role(
     email: str | None,
     role: str | None,
     email_verified: bool | None,
+    trigger: PromotionTrigger,
 ) -> str:
     """Return the role to sign *user_id* in with, raising it to ``admin`` first if listed.
 
     The answer is *role* (``free`` when unset), unless :func:`awaits_promotion`
-    holds and, while administrators need a second factor, the account has a
-    confirmed authenticator: then the stored role becomes ``admin``, and so is
-    the answer. The authenticator is read only for a listed, verified ``free``
-    account while the requirement is on.
+    holds and the store raises the account
+    (:meth:`~serving.storage.base.OperationalStore.promote_listed_account`,
+    told what *trigger* it is for the audit row): a write that requires again
+    the address, its verification, the default role and, while administrators
+    need a second factor, a confirmed authenticator. Only then is the answer
+    ``admin``. Nothing is read or written for any other account.
     """
     user_role = role or "free"
     if not awaits_promotion(email, user_role, email_verified):
         return user_role
-    if admin_two_factor_required() and not has_authenticator(
-        await op_store.get_two_factor(user_id)
+    require_authenticator = admin_two_factor_required()
+    if await op_store.promote_listed_account(
+        user_id,
+        email=email or "",
+        require_authenticator=require_authenticator,
+        trigger=trigger,
     ):
-        # Administrator access needs a code from an authenticator, so the
-        # role waits for the account to have one. Whose it is, this cannot
-        # tell: anyone with the account's password who adds theirs is raised
-        # too, which is why deployment.md asks the owner to add one before
-        # the address is listed. Debug: it is decided again at every sign-in
-        # and token refresh of the account.
-        logger.debug(
-            "ADMIN_EMAILS account %s stays %s until it has an authenticator "
-            "(ADMIN_TWO_FACTOR_REQUIRED)",
-            user_id,
-            user_role,
-        )
-        return user_role
-    await op_store.update_user_fields(user_id, role="admin")
-    logger.info(f"Bootstrap-seeded user {user_id} to admin (ADMIN_EMAILS)")
-    return "admin"
+        logger.info(f"Bootstrap-seeded user {user_id} to admin (ADMIN_EMAILS)")
+        return "admin"
+    # Not raised: the account has no authenticator while administrators need
+    # one, or it changed after it was read (another role, another address).
+    # Administrator access needs a code from an authenticator, so the role
+    # waits for the account to have one. Whose it is, this cannot tell: anyone
+    # with the account's password who adds theirs is raised too, which is why
+    # deployment.md asks the owner to add one before the address is listed.
+    # Debug: it is decided again at every sign-in and token refresh.
+    logger.debug(
+        "ADMIN_EMAILS account %s stays %s (no authenticator while one is required, "
+        "or the account changed)",
+        user_id,
+        user_role,
+    )
+    return user_role

@@ -713,6 +713,7 @@ async def login(
         email=user_row["email"],
         role=user_row["role"],
         email_verified=user_row["email_verified"],
+        trigger="sign_in",
     )
 
     # Stored only while the account still has the password checked above. A

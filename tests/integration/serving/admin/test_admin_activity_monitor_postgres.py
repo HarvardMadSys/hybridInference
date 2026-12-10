@@ -5,7 +5,9 @@ and runs :func:`serving.admin.admin_activity_monitor.run_monitor` with the
 channel's post patched: what each card says, the ``admin_activity.alerted``
 audit rows that record what was reported, and that each finding is reported
 once, again after an undelivered card, and after its type's mute ends rather
-than never.
+than never. ``ADMIN_EMAILS`` giving an account the admin role is written by
+the store itself (``PostgresOperationalStore.promote_listed_account``), so the
+card reads the row that write leaves.
 """
 
 from __future__ import annotations
@@ -21,6 +23,8 @@ import pytest_asyncio
 from serving.admin import admin_activity_monitor as monitor
 from serving.observability.alert_config import AdminActivity
 from serving.observability.alerts import reset_dedupe_state, reset_transition_state
+from serving.storage.base import ADMIN_EMAILS_PROMOTION
+from serving.storage.postgres_operational import PostgresOperationalStore
 from tests.fixtures import postgres
 
 pytestmark = [pytest.mark.integration, pytest.mark.dbtest]
@@ -137,7 +141,7 @@ async def pool(monkeypatch):
     )
     try:
         async with pool.acquire() as db:
-            for table in ("users", "login_events", "admin_audit_log"):
+            for table in ("users", "login_events", "admin_audit_log", "user_two_factor"):
                 await db.execute(f"CREATE TABLE {table} (LIKE public.{table} INCLUDING ALL)")
             await _seed(db)
         yield pool
@@ -354,3 +358,36 @@ async def test_a_delivered_card_that_is_not_recorded_is_sent_again(pool, monkeyp
     assert again == {"admin_new_address": 5, "admin_dangerous_action": 6}
     assert sorted(_posted(post)) == sorted(monitor.ALERT_TITLES.values())
     assert len(await _alerted_rows(pool)) == 2
+
+
+async def test_admin_emails_giving_an_account_the_admin_role_is_reported(pool):
+    # A listed account the gateway raised at its sign-in, two minutes ago: the
+    # store's own write, then moved into the window this run reads.
+    async with pool.acquire() as db:
+        await db.execute(
+            "INSERT INTO users (id, email, password_hash, role, status, email_verified) "
+            "VALUES ('owner', 'owner@example.org', 'fixture', 'free', 'active', TRUE)"
+        )
+    store = PostgresOperationalStore(pool)
+    assert await store.promote_listed_account(
+        "owner", email="owner@example.org", require_authenticator=False, trigger="sign_in"
+    )
+    async with pool.acquire() as db:
+        await db.execute(
+            "UPDATE admin_audit_log SET timestamp = $1 WHERE action = $2",
+            ago(minutes=2),
+            ADMIN_EMAILS_PROMOTION,
+        )
+
+    with patch(
+        "serving.observability.alerts._post_to_slack", new=AsyncMock(return_value=True)
+    ) as post:
+        reported = await monitor.run_monitor(pool, AdminActivity(), now=NOW)
+
+    assert reported == {"admin_new_address": 5, "admin_dangerous_action": 7}
+    actions = _posted(post)["Dangerous administrator actions"]
+    moment = ago(minutes=2).strftime("%Y-%m-%d %H:%M UTC")
+    # By the system, which acted for no client: no address is named.
+    assert f"ADMIN_EMAILS gave an account the admin role (owner@example.org) at {moment}" in actions
+    # The system's other rows are still not reported.
+    assert actions.count("permanently deleted") == 1

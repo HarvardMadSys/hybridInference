@@ -22,7 +22,10 @@ sends up to two cards to the configured Slack or WeCom channel
   :data:`SENSITIVE_SETTINGS` or to a secret one, a model created or removed or
   a route pointed at a new target, or an experiment started or widened, or
   experiments turned on or their limits raised, by an administrator or the
-  admin token. Refused attempts count too.
+  admin token. Refused attempts count too. So does ``ADMIN_EMAILS`` giving an
+  account the admin role, which no administrator did: the gateway records it
+  as the system (:data:`~serving.storage.base.ADMIN_EMAILS_PROMOTION`), and a
+  card names it ``ADMIN_EMAILS``, with no address.
 
 **Each finding is reported once.** A run holds an advisory lock, so replicas
 take turns, and starts where the last report ended: once a card is delivered,
@@ -62,6 +65,7 @@ from serving.audit import AuditActor, AuditTarget, audit_columns
 from serving.observability.alert_config import AdminActivity
 from serving.observability.alerts import AlertSeverity, alert_on_transition, configured_sink
 from serving.storage.audit_schema import insert_audit_row
+from serving.storage.base import ADMIN_EMAILS_PROMOTION
 from serving.utils.client_addresses import address_key
 from serving.utils.logging import get_logger
 
@@ -101,6 +105,9 @@ STARTED_ACTION = "admin_activity.started"
 #: How findings name the shared admin token, which belongs to no account.
 TOKEN_LABEL = "ADMIN_TOKEN"
 _TOKEN = "token"
+#: How findings name ``ADMIN_EMAILS`` giving an account the admin role: the
+#: only row by the system that a card reports.
+ADMIN_EMAILS_LABEL = "ADMIN_EMAILS"
 
 #: Audited actions that are dangerous whatever their details: they grant or
 #: remove access, change how an administrator's own account signs in, expose
@@ -141,6 +148,8 @@ DANGEROUS_ACTIONS: dict[str, str] = {
     "login_events.purge": "purged sign-in records",
     "auth_blocks.clear": "lifted an auth-failure block",
     "system.restart": "restarted the gateway",
+    # By the system: ADMIN_EMAILS raised an account (serving.auth.admin_emails).
+    ADMIN_EMAILS_PROMOTION: "gave an account the admin role",
 }
 
 #: Route saves that are dangerous when they send a model's requests somewhere:
@@ -367,7 +376,9 @@ def dangerous_findings(rows: Iterable[Mapping[str, Any]]) -> list[Finding]:
     """One finding per dangerous action among audit *rows*, oldest first.
 
     Each row has ``at``, ``action``, ``actor_label``, ``ip``, ``target_label``
-    (may be empty), ``success`` and ``details`` (a mapping or None).
+    (may be empty), ``success`` and ``details`` (a mapping or None), and may
+    have ``actor_type``: a row by the ``system`` came from no client, so its
+    finding names no address.
     """
     findings = []
     for row in rows:
@@ -376,11 +387,15 @@ def dangerous_findings(rows: Iterable[Mapping[str, Any]]) -> list[Finding]:
             continue
         target = f" ({row['target_label']})" if row.get("target_label") else ""
         refused = ", refused," if row["success"] is False else ""
-        where = row["ip"] or "an unrecorded address"
+        where = (
+            ""
+            if row.get("actor_type") == "system"
+            else f" from {row['ip'] or 'an unrecorded address'}"
+        )
         findings.append(
             Finding(
                 row["at"],
-                f"{row['actor_label']} {description}{target}{refused} from {where} "
+                f"{row['actor_label']} {description}{target}{refused}{where} "
                 f"at {_moment(row['at'])}",
             )
         )
@@ -426,8 +441,9 @@ _SIGN_INS_SQL = """
 """
 
 #: Audited actions in the window by an administrator's session -- on an admin
-#: route (``admin``) or on its own account's routes (``user``) -- or the token.
-_ACTIONS_SQL = """
+#: route (``admin``) or on its own account's routes (``user``) -- or the token,
+#: and ``ADMIN_EMAILS`` giving an account the admin role (by the ``system``).
+_ACTIONS_SQL = f"""
     SELECT a.timestamp AS at, a.action, a.actor_type, a.actor_id, a.source_ip AS ip,
            a.success, a.details, a.target_type, a.target_id,
            COALESCE(actor.email, actor.login_name, actor.phone, a.actor_id) AS actor_label,
@@ -438,7 +454,8 @@ _ACTIONS_SQL = """
     LEFT JOIN users target ON target.id = a.target_user_id
     WHERE a.timestamp > $1 AND a.timestamp <= $2
       AND (a.actor_type IN ('admin', 'admin_token')
-           OR (a.actor_type = 'user' AND actor.role = 'admin'))
+           OR (a.actor_type = 'user' AND actor.role = 'admin')
+           OR (a.actor_type = 'system' AND a.action = '{ADMIN_EMAILS_PROMOTION}'))
 """
 
 #: The addresses each administrator, and the token, used in the lookback:
@@ -494,7 +511,11 @@ def _who(actor_type: str, actor_id: str | None) -> str:
 
 
 def _actor_label(row: Mapping[str, Any]) -> str:
-    return TOKEN_LABEL if row["actor_type"] == "admin_token" else row["actor_label"]
+    if row["actor_type"] == "admin_token":
+        return TOKEN_LABEL
+    if row["actor_type"] == "system" and row["action"] == ADMIN_EMAILS_PROMOTION:
+        return ADMIN_EMAILS_LABEL
+    return row["actor_label"]
 
 
 async def _new_address(
@@ -553,6 +574,7 @@ def _dangerous(action_rows: Iterable[Mapping[str, Any]]) -> list[Finding]:
             {
                 "at": row["at"],
                 "action": row["action"],
+                "actor_type": row["actor_type"],
                 "actor_label": _actor_label(row),
                 "ip": row["ip"],
                 "target_label": target,

@@ -1,4 +1,4 @@
-"""The ``ADMIN_EMAILS`` seed at a gateway start, against real PostgreSQL.
+"""The writes that give ``ADMIN_EMAILS`` accounts the admin role, against real PostgreSQL.
 
 ``PostgresOperationalStore.initialize`` gives the admin role to the listed
 accounts still at ``free`` whose address is verified, in one statement, by the
@@ -7,15 +7,25 @@ rule ``serving.auth.admin_emails`` applies at sign-in and at every token: while
 authenticator is raised. The setting is read from the environment alone, so
 turning it on means a restart, and that restart runs this seed.
 
+Sign-in and every token raise one account through
+``PostgresOperationalStore.promote_listed_account``, a write that decides the
+rule again where it writes, so that a role given, an address changed or an
+authenticator removed after the account was read is never overwritten. Every
+account either write raises gets an ``admin_emails.promote`` audit row, by the
+system, in the same transaction.
+
 Run with: make test-db-local ARGS="tests/integration/serving/storage/test_admin_emails_seed_postgres.py"
 """
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from serving.auth import two_factor as tf
 from serving.config.settings import get_settings
+from serving.storage.base import ADMIN_EMAILS_PROMOTION
 from serving.storage.postgres_operational import PostgresOperationalStore
 from tests.fixtures.auth_helpers import seed_test_user
 
@@ -47,10 +57,11 @@ def listed(auth_env, monkeypatch):
     return settings
 
 
-async def _accounts(store: PostgresOperationalStore) -> None:
+async def _accounts(store: PostgresOperationalStore) -> dict[str, str]:
     """One account for each case: an authenticator, a setup never confirmed, neither.
 
     ``UNPROVEN`` has an authenticator too, and an address nobody proved.
+    Returns each account's id by its address.
     """
     emails = (ENROLLED, UNPROVEN, PENDING, WITHOUT, GIVEN, UNLISTED)
     ids = {
@@ -73,6 +84,7 @@ async def _accounts(store: PostgresOperationalStore) -> None:
             sid="enrolling",
             environment="browser",
         )
+    return ids
 
 
 async def _roles(pool) -> dict[str, str]:
@@ -81,12 +93,57 @@ async def _roles(pool) -> dict[str, str]:
     return {row["email"]: row["role"] for row in rows}
 
 
+async def _promotions(pool) -> dict[str, list[tuple]]:
+    """The promotion audit rows about this test's accounts, by the address of each.
+
+    Each row as (actor type, actor id, source address, target type, target
+    id, target_user_id, success, details).
+    """
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT u.email, a.actor_type, a.actor_id, a.source_ip, a.target_type, "
+            "a.target_id, a.target_user_id, a.success, a.details "
+            "FROM admin_audit_log a JOIN users u ON u.id = a.target_id "
+            "WHERE a.action = $1 ORDER BY a.id",
+            ADMIN_EMAILS_PROMOTION,
+        )
+    promotions: dict[str, list[tuple]] = {}
+    for row in rows:
+        promotions.setdefault(row["email"], []).append(
+            (
+                row["actor_type"],
+                row["actor_id"],
+                row["source_ip"],
+                row["target_type"],
+                row["target_id"],
+                row["target_user_id"],
+                row["success"],
+                json.loads(row["details"]),
+            )
+        )
+    return promotions
+
+
+def _promoted(user_id: str, email: str, trigger: str) -> tuple:
+    """The audit row of ``ADMIN_EMAILS`` raising *user_id*: by the system, from no address."""
+    return (
+        "system",
+        None,
+        None,
+        "user",
+        user_id,
+        user_id,
+        True,
+        {"email": email, "trigger": trigger},
+    )
+
+
 async def test_with_a_second_factor_required_only_an_account_with_an_authenticator_is_raised(
     pool, listed, monkeypatch
 ):
     monkeypatch.setattr(listed, "admin_two_factor_required", True)
     store = PostgresOperationalStore(pool)
-    await _accounts(store)
+    ids = await _accounts(store)
 
     await store.initialize()
 
@@ -98,6 +155,7 @@ async def test_with_a_second_factor_required_only_an_account_with_an_authenticat
         GIVEN: "internal",
         UNLISTED: "free",
     }
+    assert await _promotions(pool) == {ENROLLED: [_promoted(ids[ENROLLED], ENROLLED, "startup")]}
 
 
 async def test_without_the_requirement_every_listed_free_proven_account_is_raised(
@@ -105,7 +163,7 @@ async def test_without_the_requirement_every_listed_free_proven_account_is_raise
 ):
     monkeypatch.setattr(listed, "admin_two_factor_required", False)
     store = PostgresOperationalStore(pool)
-    await _accounts(store)
+    ids = await _accounts(store)
 
     await store.initialize()
 
@@ -117,3 +175,100 @@ async def test_without_the_requirement_every_listed_free_proven_account_is_raise
         GIVEN: "internal",
         UNLISTED: "free",
     }
+    recorded = {
+        email: [_promoted(ids[email], email, "startup")] for email in (ENROLLED, PENDING, WITHOUT)
+    }
+    assert await _promotions(pool) == recorded
+
+    # The next start finds them administrators already: nothing to raise or record.
+    await store.initialize()
+    assert await _promotions(pool) == recorded
+
+
+# --- one account at sign-in or a token ------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("email", "require_authenticator", "raised"),
+    [
+        (WITHOUT, False, True),
+        (PENDING, False, True),
+        (ENROLLED, True, True),
+        (WITHOUT, True, False),
+        (PENDING, True, False),
+        (UNPROVEN, False, False),
+        (UNPROVEN, True, False),
+        (GIVEN, False, False),
+    ],
+    ids=[
+        "proven",
+        "setup-never-confirmed-but-not-required",
+        "authenticator-required-and-present",
+        "authenticator-required-none",
+        "authenticator-required-setup-never-confirmed",
+        "unproven",
+        "unproven-with-authenticator",
+        "given-another-role",
+    ],
+)
+async def test_the_write_raises_only_an_account_the_rule_still_holds_for(
+    pool, listed, email, require_authenticator, raised
+):
+    store = PostgresOperationalStore(pool)
+    ids = await _accounts(store)
+    before = await _roles(pool)
+
+    # As sign-in passes it: the address as the account was read, in any case.
+    assert (
+        await store.promote_listed_account(
+            ids[email],
+            email=f" {email.upper()} ",
+            require_authenticator=require_authenticator,
+            trigger="sign_in",
+        )
+        is raised
+    )
+
+    assert await _roles(pool) == ({**before, email: "admin"} if raised else before)
+    assert await _promotions(pool) == (
+        {email: [_promoted(ids[email], email, "sign_in")]} if raised else {}
+    )
+
+
+async def test_an_account_changed_after_it_was_read_is_left_as_it_is(pool, listed):
+    # Each was read listed, verified and free; before the write, an
+    # administrator gave one a role, another moved to an address of its own,
+    # and the third's address was marked unverified.
+    store = PostgresOperationalStore(pool)
+    ids = await _accounts(store)
+    await store.update_user_fields(ids[WITHOUT], role="pro")
+    await store.update_user_fields(ids[PENDING], email="moved@example.edu")
+    await store.update_user_fields(ids[ENROLLED], email_verified=False)
+
+    for email in (WITHOUT, PENDING, ENROLLED):
+        assert not await store.promote_listed_account(
+            ids[email], email=email, require_authenticator=False, trigger="token"
+        )
+
+    roles = await _roles(pool)
+    assert (roles[WITHOUT], roles["moved@example.edu"], roles[ENROLLED]) == ("pro", "free", "free")
+    assert await _promotions(pool) == {}
+
+
+async def test_an_account_is_raised_and_recorded_once(pool, listed, monkeypatch):
+    monkeypatch.setattr(listed, "admin_two_factor_required", False)
+    store = PostgresOperationalStore(pool)
+    ids = await _accounts(store)
+
+    assert await store.promote_listed_account(
+        ids[WITHOUT], email=WITHOUT, require_authenticator=False, trigger="token"
+    )
+    # Every later token, and a gateway start, find it an administrator already.
+    assert not await store.promote_listed_account(
+        ids[WITHOUT], email=WITHOUT, require_authenticator=False, trigger="token"
+    )
+    await store.initialize()
+
+    promotions = await _promotions(pool)
+    assert promotions[WITHOUT] == [_promoted(ids[WITHOUT], WITHOUT, "token")]
+    assert sorted(promotions) == sorted([ENROLLED, PENDING, WITHOUT])

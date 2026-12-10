@@ -22,7 +22,7 @@ from serving.adapters.upstream_limiter import (
     infer_deployment_type,
     resolve_deployment_classification,
 )
-from serving.audit import AuditTarget, audit_columns
+from serving.audit import AuditActor, AuditTarget, audit_columns
 from serving.config.settings import (
     ROLE_RANK,
     VALID_ROLES,
@@ -48,6 +48,7 @@ from serving.storage.audit_schema import (
     insert_audit_row,
 )
 from serving.storage.base import (
+    ADMIN_EMAILS_PROMOTION,
     USER_PREFERENCES_MAX_BYTES,
     BrowserSignIn,
     CostIncrement,
@@ -83,7 +84,7 @@ if TYPE_CHECKING:
 
     import asyncpg
 
-    from serving.audit import AuditActor
+    from serving.storage.base import PromotionTrigger
 
 logger = get_logger(__name__)
 
@@ -482,6 +483,38 @@ def _parse_command_tag_count(command_tag: str) -> int:
 def _parse_admin_emails(raw: str) -> list[str]:
     """Return normalized admin email addresses from a comma-separated env var."""
     return [email.strip().lower() for email in raw.split(",") if email.strip()]
+
+
+def _promotable(require_authenticator: str) -> str:
+    """The rows ``ADMIN_EMAILS`` raises (``serving.auth.admin_emails``), as SQL.
+
+    Still at the default role, the address verified and, while the boolean
+    parameter *require_authenticator* holds, with a confirmed authenticator.
+    """
+    return (
+        "role = 'free' AND email_verified "
+        f"AND (NOT {require_authenticator}::boolean OR EXISTS ("
+        "SELECT 1 FROM user_two_factor t "
+        "WHERE t.user_id = users.id AND t.confirmed_at IS NOT NULL))"
+    )
+
+
+async def _audit_promotion(
+    conn: asyncpg.Connection, user_id: str, email: str, trigger: PromotionTrigger
+) -> None:
+    """Record, on *conn*, that ``ADMIN_EMAILS`` raised *user_id*: the system acted."""
+    await insert_audit_row(
+        conn,
+        columns=audit_columns(
+            admin_ip=None,
+            target_user_id=None,
+            actor=AuditActor.system(),
+            target=AuditTarget.user(user_id),
+        ),
+        action=ADMIN_EMAILS_PROMOTION,
+        details={"email": email, "trigger": trigger},
+        success=True,
+    )
 
 
 def _decode_grant(row: Any) -> Row:
@@ -1346,26 +1379,25 @@ class PostgresOperationalStore(
         an email never matches. While ``ADMIN_TWO_FACTOR_REQUIRED`` is on, only
         an account with a confirmed authenticator is promoted: the rule sign-in
         and every token apply (``serving.auth.admin_emails``), here in one
-        statement.
+        statement. Each account it raises gets an ``ADMIN_EMAILS_PROMOTION``
+        audit row in the same transaction.
         """
         settings = get_settings()
         admin_emails = _parse_admin_emails(settings.admin_emails or "")
         if not admin_emails:
             return
-        async with self._pool.acquire() as conn:
-            tag = await conn.execute(
+        async with self._pool.acquire() as conn, conn.transaction():
+            raised = await conn.fetch(
                 "UPDATE users SET role = 'admin' "
-                "WHERE lower(trim(email)) = ANY($1::text[]) "
-                "AND role IN ('free') AND email_verified "
-                "AND (NOT $2::boolean OR EXISTS ("
-                "SELECT 1 FROM user_two_factor t "
-                "WHERE t.user_id = users.id AND t.confirmed_at IS NOT NULL))",
+                f"WHERE lower(trim(email)) = ANY($1::text[]) AND {_promotable('$2')} "
+                "RETURNING id, email",
                 admin_emails,
                 bool(settings.admin_two_factor_required),
             )
-        seeded = _parse_command_tag_count(tag)
-        if seeded:
-            logger.info("Seeded %d admin role assignments from ADMIN_EMAILS.", seeded)
+            for row in raised:
+                await _audit_promotion(conn, row["id"], row["email"], "startup")
+        if raised:
+            logger.info("Seeded %d admin role assignments from ADMIN_EMAILS.", len(raised))
 
     async def cleanup(self) -> None:
         """No-op — pool lifecycle is managed externally."""
@@ -1653,6 +1685,29 @@ class PostgresOperationalStore(
         sql = f"UPDATE users SET {', '.join(set_parts)} WHERE id = $1"
         async with self._pool.acquire() as conn:
             await conn.execute(sql, *params)
+
+    async def promote_listed_account(
+        self,
+        user_id: str,
+        *,
+        email: str,
+        require_authenticator: bool,
+        trigger: PromotionTrigger,
+    ) -> bool:
+        """Raise *user_id* for ``ADMIN_EMAILS`` in one conditional write, audited with it."""
+        async with self._pool.acquire() as conn, conn.transaction():
+            row = await conn.fetchrow(
+                "UPDATE users SET role = 'admin' "
+                "WHERE id = $1 AND lower(trim(email)) = lower(trim($2)) "
+                f"AND {_promotable('$3')} RETURNING id, email",
+                user_id,
+                email,
+                require_authenticator,
+            )
+            if row is None:
+                return False
+            await _audit_promotion(conn, row["id"], row["email"], trigger)
+        return True
 
     async def suspend_user(self, user_id: str, **fields: Any) -> None:
         """Suspend *user_id* and revoke its keys and sessions atomically.

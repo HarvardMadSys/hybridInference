@@ -12,6 +12,8 @@ from httpx import AsyncClient
 
 import serving.config.settings as settings_module
 from serving.auth.mail_links import hash_link_token
+from serving.storage.base import ADMIN_EMAILS_PROMOTION
+from serving.utils.jwt import verify_access_token
 from tests.fixtures.auth_factories import create_signup_request, create_test_user
 from tests.fixtures.auth_helpers import sign_in_on_new_browser
 
@@ -35,6 +37,43 @@ async def _get_user_role(op_store, user_id: str) -> str:
     """Fetch the current role for a user."""
     user = await op_store.get_user_by_id(user_id)
     return user["role"]
+
+
+async def _promotions(op_store, user_id: str) -> list[tuple]:
+    """The ``ADMIN_EMAILS`` promotions of *user_id*, as Admin's audit log lists them.
+
+    Each as (actor type, actor id, source address, target type, target id, details).
+    """
+    _total, rows = await op_store.list_audit_log(
+        action=ADMIN_EMAILS_PROMOTION, target_user_id=user_id
+    )
+    return [
+        (
+            row["actor_type"],
+            row["actor_id"],
+            row["source_ip"],
+            row["target_type"],
+            row["target_id"],
+            json.loads(row["details"]),
+        )
+        for row in rows
+    ]
+
+
+def _promotion(user: dict, trigger: str) -> tuple:
+    """The row an ``ADMIN_EMAILS`` promotion of *user* by *trigger* leaves.
+
+    Recorded as the system's doing, for the administrator-activity monitor,
+    with the address as the account holds it (stored in lowercase).
+    """
+    return (
+        "system",
+        None,
+        None,
+        "user",
+        user["id"],
+        {"email": user["email"].lower(), "trigger": trigger},
+    )
 
 
 @pytest_asyncio.fixture
@@ -753,6 +792,9 @@ class TestRoleBootstrap:
         assert data["user"]["role"] == role_after
         assert data["user"]["is_admin"] is (role_after == "admin")
         assert await _get_user_role(operational_store, auth_test_user["id"]) == role_after
+        assert await _promotions(operational_store, auth_test_user["id"]) == (
+            [_promotion(auth_test_user, "sign_in")] if role_after == "admin" else []
+        )
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -784,6 +826,9 @@ class TestRoleBootstrap:
 
         assert response.status_code == 200
         assert await _get_user_role(operational_store, auth_test_user["id"]) == role_after
+        assert await _promotions(operational_store, auth_test_user["id"]) == (
+            [_promotion(auth_test_user, "token")] if role_after == "admin" else []
+        )
 
         me_response = await auth_app_client.get(
             "/user/me",
@@ -792,6 +837,53 @@ class TestRoleBootstrap:
         assert me_response.status_code == 200
         assert me_response.json()["role"] == role_after
         assert me_response.json()["is_admin"] is (role_after == "admin")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("path", ["sign-in", "refresh"])
+    async def test_bootstrap_leaves_a_role_given_after_the_account_was_read(
+        self,
+        auth_app_client: AsyncClient,
+        auth_backend,
+        auth_test_user,
+        monkeypatch,
+        path,
+    ) -> None:
+        """A role an administrator gives between the read and the write stays.
+
+        The route read the account listed and at ``free``; the write decides
+        again, so it neither overwrites the role nor records a promotion.
+        """
+        operational_store, _, _, _ = auth_backend
+        user_id = auth_test_user["id"]
+        monkeypatch.setattr(settings_module.settings, "admin_emails", auth_test_user["email"])
+        await _set_user_role(operational_store, user_id, "free")
+        write = operational_store.promote_listed_account
+
+        async def an_administrator_acts_first(*args, **kwargs):
+            await _set_user_role(operational_store, user_id, "internal")
+            return await write(*args, **kwargs)
+
+        monkeypatch.setattr(
+            operational_store, "promote_listed_account", an_administrator_acts_first
+        )
+
+        if path == "sign-in":
+            response = await auth_app_client.post(
+                "/auth/login",
+                json={"email": auth_test_user["email"], "password": auth_test_user["password"]},
+            )
+        else:
+            refresh_token, _sid = await sign_in_on_new_browser(operational_store, user_id)
+            response = await auth_app_client.post(
+                "/auth/refresh", cookies={"refresh_token": refresh_token}
+            )
+
+        assert response.status_code == 200, response.text
+        # The token is not an administrator's, and the role given stays.
+        claims = verify_access_token(response.json()["access_token"])
+        assert (claims["role"], claims.get("is_admin", False)) == ("free", False)
+        assert await _get_user_role(operational_store, user_id) == "internal"
+        assert await _promotions(operational_store, user_id) == []
 
 
 class TestEmailVerification:

@@ -31,7 +31,7 @@ if TYPE_CHECKING:
 
     from serving.audit import AuditActor, AuditTarget
 
-    from .base import BrowserSignIn, SignupConsent
+    from .base import BrowserSignIn, PromotionTrigger, SignupConsent
 
 
 # ---------------------------------------------------------------------------
@@ -360,6 +360,23 @@ class CachedOperationalStore(OperationalStore):
         await self._cache.delete(self._user_key(user_id))
         if fields.keys() & {"role", "status"}:
             await self.invalidate_user_auth_caches(user_id)
+
+    async def promote_listed_account(
+        self,
+        user_id: str,
+        *,
+        email: str,
+        require_authenticator: bool,
+        trigger: PromotionTrigger,
+    ) -> bool:
+        """Delegate, then invalidate the user and its auth entries if its role changed."""
+        promoted = await self._store.promote_listed_account(
+            user_id, email=email, require_authenticator=require_authenticator, trigger=trigger
+        )
+        if promoted:
+            await self._cache.delete(self._user_key(user_id))
+            await self.invalidate_user_auth_caches(user_id)
+        return promoted
 
     async def suspend_user(self, user_id: str, **fields: Any) -> None:
         """Delegate then invalidate the user, its sessions and its keys' auth entries."""

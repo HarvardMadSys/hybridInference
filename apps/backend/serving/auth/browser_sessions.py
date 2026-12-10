@@ -433,6 +433,7 @@ async def issue_account_token(op_store: Any, account: dict[str, Any]) -> tuple[s
         email=account["email"],
         role=account["role"],
         email_verified=account.get("email_verified"),
+        trigger="token",
     )
     access_token, jti = create_access_token(
         user_id=account["user_id"],

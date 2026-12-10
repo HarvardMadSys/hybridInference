@@ -29,6 +29,7 @@ from serving.observability.alerts import (
     reset_dedupe_state,
     reset_transition_state,
 )
+from serving.storage.base import ADMIN_EMAILS_PROMOTION
 
 AT = datetime(2026, 11, 28, 13, 5, tzinfo=UTC)
 ROOT = "user:root"
@@ -437,6 +438,28 @@ def test_dangerous_findings_read_as_who_did_what_from_where() -> None:
         "from an unrecorded address at 2026-11-28 13:05 UTC",
         "root@example.org permanently deleted an account (u1@example.org) "
         "from 203.0.113.9 at 2026-11-28 13:10 UTC",
+    ]
+
+
+def test_admin_emails_giving_an_account_the_admin_role_is_named_without_an_address() -> None:
+    # The audit row as the store writes it and the card's query reads it: by
+    # the system, which acted for no client, so no address is named.
+    row = {
+        "at": AT,
+        "action": ADMIN_EMAILS_PROMOTION,
+        "actor_type": "system",
+        "actor_id": None,
+        "actor_label": None,
+        "ip": None,
+        "success": True,
+        "details": '{"email": "owner@example.org", "trigger": "sign_in"}',
+        "target_type": "user",
+        "target_id": "u-owner",
+        "target_user_label": "owner@example.org",
+    }
+
+    assert [finding.text for finding in monitor._dangerous([row])] == [
+        "ADMIN_EMAILS gave an account the admin role (owner@example.org) at 2026-11-28 13:05 UTC"
     ]
 
 

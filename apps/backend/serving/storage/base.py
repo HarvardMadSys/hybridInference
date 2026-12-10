@@ -64,6 +64,19 @@ Their saved prober layout, the largest entry, comes to a few KiB even listing
 every model of a deployment of dozens; the language choice is under 100 bytes.
 """
 
+ADMIN_EMAILS_PROMOTION = "admin_emails.promote"
+"""The audit action of ``ADMIN_EMAILS`` raising an account to ``admin``.
+
+Written by the system, in the transaction that raises it, with the account as
+the target and the address and the trigger (:data:`PromotionTrigger`) in the
+details; the administrator-activity monitor reports it
+(``serving.admin.admin_activity_monitor``).
+"""
+
+PromotionTrigger = Literal["sign_in", "token", "startup"]
+"""What raised an account through ``ADMIN_EMAILS``: its sign-in, a later token
+of a signed-in account (a refresh or an account switch), or a gateway start."""
+
 SignupConsent = Literal["terms", "research", "none"]
 """What an account confirmed when it was created: ``users.signup_consent``.
 
@@ -662,6 +675,28 @@ class OperationalStore(ABC):
 
         Accepted keyword arguments map directly to column names, e.g.
         ``update_user_fields(uid, role="admin", status="active")``.
+        """
+
+    @abstractmethod
+    async def promote_listed_account(
+        self,
+        user_id: str,
+        *,
+        email: str,
+        require_authenticator: bool,
+        trigger: PromotionTrigger,
+    ) -> bool:
+        """Give *user_id* the ``admin`` role for ``ADMIN_EMAILS``, if that still applies.
+
+        The caller found *email* listed on the account as it read it. One
+        write decides again, so that nothing changed in between is
+        overwritten: the account must still hold *email* (compared as
+        lowercase), verified, at the default role ``free``, and, with
+        *require_authenticator*, have a confirmed authenticator. A role an
+        administrator set meanwhile, a new or unverified address or a removed
+        authenticator leaves it as it is. When it is raised, an
+        :data:`ADMIN_EMAILS_PROMOTION` audit row is written in the same
+        transaction. Returns whether it was.
         """
 
     @abstractmethod
