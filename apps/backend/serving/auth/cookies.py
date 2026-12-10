@@ -214,11 +214,31 @@ def _domains_above(host: str) -> list[str]:
     return [".".join(labels[i:]) for i in range(len(labels) - 1)]
 
 
+def _is_cookie_path(path: str) -> bool:
+    """Whether *path* can stand as it is in the ``Path`` attribute of a ``Set-Cookie`` header.
+
+    Printable ASCII without ``;`` or ``,``. The path comes from the request,
+    as Starlette decodes it, so the client chooses it: a ``;`` would end the
+    attribute and add others of the client's choosing to the gateway's own
+    header, a comma can split a header that something folded with another,
+    and a control character or one beyond Latin-1 makes the response fail.
+    A browser sends whitespace, control characters and anything beyond ASCII
+    in a path percent-encoded, so none of its copies lies on a path that
+    holds one of them decoded.
+    """
+    return all("!" <= char <= "~" and char not in ";," for char in path)
+
+
 def _paths_above(path: str) -> list[str]:
     """The cookie paths a cookie sent with a request for *path* can have (RFC 6265 5.1.4).
 
     Shortest first, at most :data:`MAX_PATHS` of them and none longer than
     :data:`MAX_PATH_LENGTH`: no more of *path* is read, however long it is.
+    Only those a ``Path`` attribute can carry as they are
+    (:func:`_is_cookie_path`): ``/``, and each one above the first character
+    of *path* that cannot stand there. The console's own requests have no
+    such character, and a copy that only a path holding one would carry
+    reaches none of them.
     """
     paths = ["/"]
     for index, char in enumerate(path[:MAX_PATH_LENGTH]):
@@ -226,7 +246,7 @@ def _paths_above(path: str) -> list[str]:
             paths += [path[:index], path[: index + 1]]
     if len(path) <= MAX_PATH_LENGTH:
         paths.append(path)
-    return list(dict.fromkeys(paths))[:MAX_PATHS]
+    return [found for found in dict.fromkeys(paths) if _is_cookie_path(found)][:MAX_PATHS]
 
 
 def expire_every_copy(
@@ -249,8 +269,10 @@ def expire_every_copy(
     which a client that is no browser can name as it likes, so how many
     places that adds is bounded: a name of more than :data:`MAX_HOST_LABELS`
     labels, or none a browser would send, adds only the host-only copy, and
-    only :data:`MAX_PATHS` paths are expired. A ``__Host-`` cookie has only
-    one place to be.
+    only :data:`MAX_PATHS` paths are expired. The client chooses the path as
+    well, and each path expired is written into a ``Set-Cookie`` header, so
+    only paths that can stand there as they are are expired
+    (:func:`_paths_above`). A ``__Host-`` cookie has only one place to be.
 
     What this cannot reach: a copy set ``Partitioned``, which only a
     ``Partitioned`` cookie replaces, and a nameless cookie whose value is

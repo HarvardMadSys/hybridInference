@@ -218,6 +218,70 @@ def test_only_the_shortest_paths_of_a_long_path_are_read():
     assert all(len(found) <= MAX_PATH_LENGTH for found in paths)
 
 
+#: The paths above ``/auth/sso/<segment>/callback`` that stand before the segment.
+_ABOVE_THE_SEGMENT = ("/", "/auth", "/auth/", "/auth/sso", "/auth/sso/")
+
+
+@pytest.mark.parametrize(
+    "segment",
+    [
+        # A ";" ends the Path attribute; what follows would be the client's attributes.
+        "campus;Domain=attacker.example;Max-Age=31536000",
+        "campus;Partitioned",
+        # A comma, and whitespace, which a browser's own path never holds as it is.
+        "campus,x",
+        "campus x",
+        # A control character, and one beyond Latin-1: the header cannot be built.
+        "campus\x01",
+        "campus\x7f",
+        "\u4e2d",
+        # Beyond ASCII within Latin-1: written into the header as a raw byte.
+        "caf\xe9",
+    ],
+)
+def test_a_path_that_cannot_stand_in_a_header_is_not_expired(segment):
+    """The client chooses the request's path, and each path expired is written into a header.
+
+    A route reads the path as Starlette decodes it, and the single sign-on
+    callback takes any segment for its provider. The paths up to the first
+    character that cannot stand in a ``Path`` attribute are still expired;
+    nothing of the segment reaches a ``Set-Cookie`` header.
+    """
+    request = _request(
+        "session=one; session=two",
+        path=f"/auth/sso/{segment}/callback",
+        host="console.example.org",
+    )
+    response = Response()
+
+    expire_every_copy(
+        request, response, "session", domain="example.org", secure=True, samesite="lax"
+    )
+
+    for header in response.headers.getlist("set-cookie"):
+        assert header.isascii() and header.isprintable(), header
+        names = [part.strip().partition("=")[0].lower() for part in header.split(";")[1:]]
+        # The attributes the gateway writes, each once: none of the client's.
+        assert len(names) == len(set(names)), header
+    assert {(cookie.get("domain"), cookie["path"]) for cookie in _expired(response)} == {
+        (domain, path)
+        for domain in (None, "example.org", "console.example.org")
+        for path in _ABOVE_THE_SEGMENT
+    }
+
+
+def test_a_path_of_printable_ascii_is_expired_whole():
+    """Only ``;`` and ``,`` keep a printable character out of a ``Path`` attribute."""
+    # "/" would make more paths, and "?" and "#" end the path a request has.
+    segment = "".join(chr(code) for code in range(0x21, 0x7F) if chr(code) not in ";,/?#")
+    path = f"/auth/sso/{segment}/callback"
+    request = _request("session=one; session=two", path=path, host="console.example.org")
+
+    paths = list(dict.fromkeys(found for _, found in _places(request)))
+
+    assert paths == [*_ABOVE_THE_SEGMENT, f"/auth/sso/{segment}", f"/auth/sso/{segment}/", path]
+
+
 def test_whatever_a_request_names_the_deletions_are_bounded():
     host = ".".join(f"label{index}" for index in range(MAX_HOST_LABELS))
     path = "/" + "/".join(["segment"] * 1000)

@@ -170,6 +170,56 @@ async def test_a_repeated_flow_cookie_claims_nothing_and_every_copy_is_expired(
     assert {(None, "/"), (None, "/auth/sso"), ("example.edu", "/")} <= expired
 
 
+@pytest.mark.parametrize(
+    "provider",
+    [
+        # What follows a ";" would be attributes of the page's choosing.
+        "example-univ%3BDomain%3Dattacker.example%3BMax-Age%3D31536000",
+        # A control character, and one beyond Latin-1: no header could hold them.
+        "example-univ%01",
+        "%E4%B8%AD",
+    ],
+)
+async def test_a_callback_path_no_cookie_can_lie_on_adds_nothing_to_the_deletions(
+    app, sso, idp, provider
+):
+    """A page chooses the callback path it sends a browser to, and copies are expired on its paths.
+
+    The callback takes any segment for its provider, decoded. The paths above
+    that segment are expired, and none of it reaches a ``Set-Cookie`` header:
+    the answer is the redirect any other provider's callback gets.
+    """
+    sso.configure(auto_create=True, require_approval=False)
+    async with browser_at(app, "http://test") as browser:
+        started, _ = await start(browser)
+        [(name, binding, _)] = cookies_named(started, "_sso_flow_")
+        browser.cookies.clear()
+
+        response = await browser.get(
+            f"/auth/sso/{provider}/callback",
+            headers={
+                "Cookie": f"{name}={binding}; {name}=planted",
+                "X-Forwarded-Host": "console.example.edu",
+            },
+        )
+
+    assert _location(response) == ("/login", {"sso_error": ["expired"]})
+    for header in response.headers.get_list("set-cookie"):
+        assert "attacker" not in header, header
+        names = [part.strip().partition("=")[0].lower() for part in header.split(";")[1:]]
+        assert len(names) == len(set(names)), header
+    expired = {
+        (attributes.get("domain"), attributes["path"])
+        for _, _, attributes in cookies_named(response, name)
+        if attributes.get("max-age") == "0"
+    }
+    assert expired == {
+        (domain, path)
+        for domain in (None, "example.edu", "console.example.edu")
+        for path in ("/", "/auth", "/auth/", "/auth/sso", "/auth/sso/")
+    }
+
+
 async def test_with_a_cookie_domain_the_flow_cookie_takes_the_secure_prefix(
     app, https, idp, monkeypatch
 ):
