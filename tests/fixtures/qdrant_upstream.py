@@ -6,7 +6,9 @@ makes upstream, so a test puts it in place of ``AsyncHTTPClient.shared()``;
 HTTP client. It reads the path of a request as Qdrant does
 (:func:`qdrant_path`), so a test sees the collection Qdrant would act on rather
 than the name the proxy put in its URL, and refuses a collection name Qdrant
-refuses.
+refuses. It reads the field of a payload index, in an index create's body and
+in a drop's URL, as Qdrant does too (:func:`qdrant_field`): as a JSON path, so
+that several spellings name one index, which it reports under one name.
 
 It keeps the collections created through it as Qdrant does -- their settings,
 strict mode included, and their payload indexes -- so the requests the proxy
@@ -15,11 +17,11 @@ answer. ``GET /collections`` answers :attr:`FakeQdrant.listing` with those
 collections added; every other request answers what
 :meth:`FakeQdrant.set_response` set.
 
-As Qdrant does, it applies the creates and deletes it takes one at a time, in
-the order it took them, and whatever becomes of their requests: a caller that
-stops waiting for one does not stop it. :meth:`FakeQdrant.busy` holds them all
-back, as a slow create would, and :meth:`FakeQdrant.settled` waits until they
-are applied.
+As Qdrant does, it applies the creates and deletes of collections and of
+payload indexes it takes one at a time, in the order it took them, and
+whatever becomes of their requests: a caller that stops waiting for one does
+not stop it. :meth:`FakeQdrant.busy` holds them all back, as a slow create
+would, and :meth:`FakeQdrant.settled` waits until they are applied.
 
 ``applies_strict_mode = False`` stands for a Qdrant that ignores strict mode,
 ``create_delay`` for the time Qdrant takes to create a collection, and
@@ -29,9 +31,12 @@ it stopped waiting for with an error and applies it all the same (unless
 ``applies_creates`` is False): the error is answered at once, before the
 create is applied when something holds it back. ``create_answer_delay`` stands
 for an answer that comes after the collection is made: past the caller's
-timeout, none at all. ``delete_status`` does the same for a delete: a 5xx is
-answered at once and the delete applied all the same, a 4xx refuses it.
-:data:`IDE_COLLECTION` is the collection the proxy exists for.
+timeout, none at all. ``delete_status`` does the same for a delete of a
+collection or of an index: a 5xx is answered at once and the delete applied
+all the same, a 4xx refuses it. ``index_status``, ``applies_indexes``,
+``index_answer_delay`` and ``while_indexing`` stand for the same as their
+create counterparts, for an index create. :data:`IDE_COLLECTION` is the
+collection the proxy exists for.
 """
 
 from __future__ import annotations
@@ -71,6 +76,75 @@ def qdrant_path(url: str) -> list[str]:
     return [unquote(segment) for segment in raw.split("/")] if raw else []
 
 
+#: The largest array index Qdrant reads in a JSON path (a ``usize``).
+_MAX_PATH_INDEX = 2**64 - 1
+
+
+def _is_bare_key_char(char: str) -> bool:
+    """Whether *char* may be in a key Qdrant writes without quotes: a letter, a digit, _ or -."""
+    return char.isalnum() or char in "_-"
+
+
+def _path_key(path: str, at: int) -> tuple[str, int] | None:
+    """The key of a JSON path that starts at *at* in *path*, and where it ends; None for none.
+
+    A key is a run of letters, digits, ``_`` and ``-``, or any text without a
+    ``"`` or a ``\\`` between double quotes.
+    """
+    if path.startswith('"', at):
+        end = path.find('"', at + 1)
+        if end < 0 or "\\" in path[at + 1 : end]:
+            return None
+        return path[at + 1 : end], end + 1
+    end = at
+    while end < len(path) and _is_bare_key_char(path[end]):
+        end += 1
+    return (path[at:end], end) if end > at else None
+
+
+def _shown_key(key: str) -> str:
+    """*key* as Qdrant writes it in a path: in double quotes only when it must be."""
+    return key if key and all(_is_bare_key_char(char) for char in key) else f'"{key}"'
+
+
+def qdrant_field(name: str) -> str | None:
+    """The name Qdrant reports a payload index on field *name* under; None if it cannot read it.
+
+    Qdrant reads a field name as a JSON path (``lib/segment/src/json_path``):
+    a key, then any number of ``.`` and a key, ``[n]`` (one element of an
+    array) and ``[]`` (every one). It writes the path back with a key quoted
+    only when it must be and an index without leading zeros, and reports an
+    index under that name: ``"x"`` names ``x``, ``a."b"`` names ``a.b`` and
+    ``a[01]`` names ``a[1]``. (Qdrant takes any Unicode letter or digit in a
+    key; :meth:`str.isalnum`, which this uses, differs from it on a few.)
+    """
+    first = _path_key(name, 0)
+    if first is None:
+        return None
+    key, at = first
+    shown = [_shown_key(key)]
+    while at < len(name):
+        if name.startswith(".", at):
+            item = _path_key(name, at + 1)
+            if item is None:
+                return None
+            key, at = item
+            shown.append(f".{_shown_key(key)}")
+        elif name.startswith("[]", at):
+            shown.append("[]")
+            at += 2
+        elif name.startswith("[", at):
+            end = name.find("]", at)
+            digits = name[at + 1 : end] if end > at else ""
+            if not (digits.isascii() and digits.isdigit()) or int(digits) > _MAX_PATH_INDEX:
+                return None
+            shown.append(f"[{int(digits)}]")
+            at = end + 1
+        else:
+            return None
+    return "".join(shown)
+
+
 def _answer(result: Any, status: int = 200) -> tuple[int, bytes, str]:
     body = {"result": result, "status": "ok", "time": 0.0}
     return status, json.dumps(body).encode(), "application/json"
@@ -108,13 +182,23 @@ class FakeQdrant:
         #: Seconds between making a collection and answering its create with
         #: 200 or 409.
         self.create_answer_delay = 0.0
-        #: The status a delete of a collection is answered with in place of
-        #: 200. A 5xx is that of a delete whose commit Qdrant stopped waiting
-        #: for: answered at once, and applied all the same. A 4xx is a refusal:
-        #: nothing is deleted.
+        #: The status a delete of a collection, or of a payload index, is
+        #: answered with in place of 200. A 5xx is that of a delete whose
+        #: commit Qdrant stopped waiting for: answered at once, and applied all
+        #: the same. A 4xx is a refusal: nothing is deleted.
         self.delete_status = 200
+        #: As ``create_status`` and the rest, for a payload index: the status a
+        #: create is answered with in place of 200, at once, and applied all
+        #: the same unless ``applies_indexes`` is False; the seconds between
+        #: indexing the field and answering; what another gateway process does
+        #: meanwhile, called with the collection's name.
+        self.index_status = 200
+        self.applies_indexes = True
+        self.index_answer_delay = 0.0
+        self.while_indexing: Callable[[str], None] | None = None
         #: Held while a create or a delete is applied, as Qdrant holds its
-        #: ``collection_create_lock``: one at a time, in the order taken.
+        #: ``collection_create_lock`` and a cluster commits them: one at a
+        #: time, in the order taken.
         self._collection_lock = asyncio.Lock()
         #: The creates and deletes taken and not yet applied.
         self._applying: set[asyncio.Task[Any]] = set()
@@ -224,6 +308,10 @@ class FakeQdrant:
             return await self._create(name, data)
         if rest == "" and method == "DELETE":
             return await self._remove(name)
+        if rest == "/index" and method == "PUT":
+            return await self._create_index(name, json.loads(data) if data else {})
+        if rest.startswith("/index/") and method == "DELETE":
+            return await self._drop_index(name, rest.removeprefix("/index/"))
         held = self.collections.get(name)
         if held is None:
             return None
@@ -250,10 +338,6 @@ class FakeQdrant:
                     **strict_mode,
                 }
             return _answer(True)
-        if rest == "/index" and method == "PUT":
-            index = json.loads(data) if data else {}
-            held["payload_schema"][index["field_name"]] = {"params": index.get("field_schema")}
-            return _answer({"operation_id": 1, "status": "completed"})
         return None
 
     async def _create(self, name: str, data: bytes | None) -> tuple[int, bytes, str]:
@@ -309,6 +393,72 @@ class FakeQdrant:
     async def _delete(self, name: str) -> bool:
         """Remove a collection created through the fake; whether it held one."""
         return self.collections.pop(name, None) is not None
+
+    async def _create_index(self, name: str, index: dict[str, Any]) -> tuple[int, bytes, str]:
+        """Answer a payload index create, applied in turn as a create of a collection is.
+
+        Its field is read as Qdrant reads it (:func:`qdrant_field`); one that
+        cannot be read is refused (400).
+        """
+        asked = index.get("field_name")
+        field = qdrant_field(asked) if isinstance(asked, str) else None
+        if field is None:
+            return _error(400, f"Bad request: field_name {asked!r} is no path")
+        index = {**index, "field_name": field}
+        applying = self._take(self._apply_index(name, index))
+        if self.index_status != 200:
+            await asyncio.sleep(0)
+            return _error(
+                self.index_status,
+                "Service internal error: waiting for consensus operation commit failed",
+            )
+        held = await asyncio.shield(applying)
+        if self.index_answer_delay:
+            await asyncio.sleep(self.index_answer_delay)
+        if not held:
+            return _error(404, f"Not found: Collection `{name}` doesn't exist!")
+        return _answer({"operation_id": 1, "status": "completed"})
+
+    async def _apply_index(self, name: str, index: dict[str, Any]) -> bool:
+        """Index a field of the collection unless ``applies_indexes`` is False.
+
+        Returns whether the collection is held.
+        """
+        if self.while_indexing is not None:
+            self.while_indexing(name)
+        held = self.collections.get(name)
+        if held is not None and self.applies_indexes:
+            held["payload_schema"][index["field_name"]] = {"params": index.get("field_schema")}
+        return held is not None
+
+    async def _drop_index(self, name: str, field_name: str) -> tuple[int, bytes, str]:
+        """Answer a drop of a payload index, applied in turn as an index create is.
+
+        The field, from the drop's URL, is read as an index create's is
+        (:func:`qdrant_field`); one that cannot be read is refused (400).
+        """
+        field = qdrant_field(field_name)
+        if field is None:
+            return _error(400, f"Bad request: field_name {field_name!r} is no path")
+        if 400 <= self.delete_status < 500:
+            return _error(self.delete_status, f"Forbidden: index `{field}` is not dropped")
+        applying = self._take(self._apply_drop(name, field))
+        if self.delete_status != 200:
+            await asyncio.sleep(0)
+            return _error(
+                self.delete_status,
+                "Service internal error: waiting for consensus operation commit failed",
+            )
+        if await asyncio.shield(applying):
+            return _answer(True)
+        return _error(404, f"Not found: Collection `{name}` doesn't exist!")
+
+    async def _apply_drop(self, name: str, field_name: str) -> bool:
+        """Drop the index of a field, if there is one; whether the collection is held."""
+        held = self.collections.get(name)
+        if held is not None:
+            held["payload_schema"].pop(field_name, None)
+        return held is not None
 
 
 @asynccontextmanager

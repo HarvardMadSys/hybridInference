@@ -58,7 +58,17 @@ is bounded:
   :data:`MAX_PAYLOAD_UPDATE_BYTES`; a collection has at most
   :data:`MAX_PAYLOAD_INDEXES` payload indexes, of the types and with the
   options :data:`_INDEX_OPTIONS` lists, kept on disk but a boolean one,
-  whatever placement (``memory``) the request asks for;
+  whatever placement (``memory``) the request asks for. An index's field is
+  taken only in the form Qdrant reports it, and in at most
+  :data:`MAX_FIELD_NAME_LENGTH` characters (:data:`_FIELD_NAME_RE`): Qdrant
+  reads a field as a JSON path, which can be spelled several ways, while the
+  proxy counts, reads back and drops an index by the name it was sent. An
+  index create is checked as a collection's is (:func:`_create_payload_index`):
+  after any answer but a refusal (4xx), the collection's indexes are read
+  back, and the new index is dropped again when the collection is past its
+  share, when it cannot be read back or when it is not there yet. A drop
+  Qdrant refuses or never gets, or answers late and then does not apply, can
+  leave one behind; each is logged (:func:`_drop_index`);
 - an account keeps at most :data:`MAX_COLLECTIONS_PER_USER` collections. Its
   creates are serialized in the process, and a collection a create made is
   read back and followed by a count of the account's collections, so a create
@@ -172,6 +182,12 @@ MAX_PAYLOAD_UPDATE_BYTES = 4 * _MIB
 
 #: Most payload indexes a collection may have. Roo Code creates six.
 MAX_PAYLOAD_INDEXES = 16
+
+#: Most characters in a payload index's field name. IDE indexers use a few
+#: (Roo Code indexes ``type`` and ``pathSegments.0`` to ``pathSegments.4``).
+#: The proxy drops an index it cannot keep with a request that names the field
+#: in its URL, and Qdrant reads a URL only up to a length.
+MAX_FIELD_NAME_LENGTH = 256
 
 #: How long the proxy waits for Qdrant, in seconds. A ``timeout`` a client asks
 #: Qdrant for is held to it, so Qdrant does not work on after the proxy gave up.
@@ -424,6 +440,19 @@ _INDEX_OPTIONS: dict[str, frozenset[str]] = {
 _PAYLOAD_INDEX_TYPES = frozenset(_INDEX_OPTIONS)
 _ON_DISK_INDEX_TYPES = _PAYLOAD_INDEX_TYPES - {"bool"}
 
+#: A payload index's field name, in the one form the proxy takes: the form
+#: Qdrant reports the index under. Qdrant reads a field name as a JSON path,
+#: so several spellings name one index -- a quoted key is the bare key
+#: (``"x"`` is ``x``), a zero-padded array index the plain one (``a[01]`` is
+#: ``a[1]``) -- and reports each index, in ``payload_schema``, under one of
+#: them. The proxy compares the field a create names with those Qdrant
+#: reports, and drops by name what it cannot keep, so it takes only names that
+#: are their own form: keys of ASCII letters, digits, ``_`` and ``-``, joined
+#: by ``.``, each followed by any number of ``[]`` (every element of an array)
+#: and ``[n]`` (one, without a leading zero).
+_FIELD_KEY = r"[A-Za-z0-9_-]+(?:\[(?:0|[1-9][0-9]*)?\])*"
+_FIELD_NAME_RE = re.compile(rf"{_FIELD_KEY}(?:\.{_FIELD_KEY})*")
+
 
 class _Refused(Exception):
     """A request the proxy will not forward; the message tells the client why."""
@@ -622,7 +651,9 @@ def _bounded_payload_update(data: dict[str, Any]) -> dict[str, Any]:
 def _bounded_index(data: dict[str, Any]) -> dict[str, Any]:
     """The payload index to create, of an allowed type and kept on disk, or refused.
 
-    Only the options :data:`_INDEX_OPTIONS` lists for its type are kept.
+    Only the options :data:`_INDEX_OPTIONS` lists for its type are kept. Its
+    field is taken only in the form Qdrant reports it (:data:`_FIELD_NAME_RE`),
+    and in at most :data:`MAX_FIELD_NAME_LENGTH` characters.
     """
     field, schema = data.get("field_name"), data.get("field_schema")
     kind = schema.get("type") if isinstance(schema, dict) else schema
@@ -633,6 +664,13 @@ def _bounded_index(data: dict[str, Any]) -> dict[str, Any]:
         raise _Refused(
             "A payload index takes a field_name and a field_schema of one of these types "
             f"through this proxy: {allowed}"
+        )
+    if len(field) > MAX_FIELD_NAME_LENGTH or not _FIELD_NAME_RE.fullmatch(field):
+        raise _Refused(
+            "A payload index's field_name is taken through this proxy only as Qdrant reports "
+            f"it, in at most {MAX_FIELD_NAME_LENGTH} characters: keys of ASCII letters, "
+            "digits, _ and -, joined by '.', each followed by any number of [] and [n] "
+            "(n without a leading zero)"
         )
     if isinstance(schema, dict):
         schema = {key: value for key, value in schema.items() if key in _INDEX_OPTIONS[kind]}
@@ -1180,25 +1218,193 @@ async def _create_collection(
         return status, body, content_type
 
 
-async def _refuse_past_index_limit(
-    client: Any, base_url: str, headers: Mapping[str, str], scoped_name: str, field_name: str
-) -> None:
-    """Refuse (403) a new payload index on a collection that has its share already.
+def _index_limit_reached() -> HTTPException:
+    return HTTPException(
+        403,
+        f"Payload index limit reached: a collection may have at most {MAX_PAYLOAD_INDEXES} "
+        "payload indexes",
+    )
 
-    Indexing a field that has an index already is left for Qdrant to answer,
-    as is a collection that does not exist.
+
+async def _payload_indexes(
+    client: Any, base_url: str, headers: Mapping[str, str], scoped_name: str
+) -> set[str] | None:
+    """The fields Qdrant reports one collection's payload indexes for, or None for no collection.
+
+    502 when unreadable, as when Qdrant reports them as anything but an object.
     """
     info = await _collection_info(client, base_url, headers, scoped_name)
     if info is None:
+        return None
+    schema = info.get("payload_schema", {})
+    if not isinstance(schema, dict):
+        raise HTTPException(502, "Qdrant backend unavailable")
+    return set(schema)
+
+
+def _past_index_limit(
+    indexed: set[str], field_name: str, scoped_name: str, request_id: str
+) -> bool:
+    """Whether *indexed* and *field_name* are past a collection's share of indexes; logged."""
+    if len(indexed | {field_name}) <= MAX_PAYLOAD_INDEXES:
+        return False
+    logger.warning(
+        "qdrant_proxy payload_index_over_limit",
+        extra={"request_id": request_id, "collection": scoped_name, "detail": field_name},
+    )
+    return True
+
+
+async def _drop_index(
+    client: Any,
+    base_url: str,
+    headers: Mapping[str, str],
+    scoped_name: str,
+    field_name: str,
+    request_id: str,
+) -> None:
+    """Drop a payload index the proxy created and cannot keep; log it unless Qdrant confirms it.
+
+    As for a collection (:func:`_delete_collection`): a drop Qdrant refused, or
+    never got, leaves the index there (``payload_index_not_removed``); one it
+    did not answer in time, or answered with a 5xx, may still be applied
+    (``unconfirmed_index_drop``).
+    """
+    url = f"{_collection_url(base_url, scoped_name)}/index/{quote(field_name, safe='')}"
+    removed, status = await _remove(client, url, headers)
+    if removed:
         return
-    schema = info.get("payload_schema")
-    indexed = schema if isinstance(schema, dict) else {}
-    if field_name not in indexed and len(indexed) >= MAX_PAYLOAD_INDEXES:
-        raise HTTPException(
-            403,
-            f"Payload index limit reached: a collection may have at most {MAX_PAYLOAD_INDEXES} "
-            "payload indexes",
-        )
+    extra = {
+        "request_id": request_id,
+        "collection": scoped_name,
+        "detail": field_name,
+        "upstream_status": status,
+    }
+    if removed is None:
+        logger.warning("qdrant_proxy unconfirmed_index_drop", extra=extra)
+    else:
+        logger.error("qdrant_proxy payload_index_not_removed", extra=extra)
+
+
+async def _check_unconfirmed_index(
+    client: Any,
+    base_url: str,
+    headers: Mapping[str, str],
+    scoped_name: str,
+    field_name: str,
+    request_id: str,
+) -> None:
+    """Keep or drop the index a create Qdrant neither confirmed nor refused may have made.
+
+    As for a collection (:func:`_check_unconfirmed_create`): an index that is
+    there is kept if the collection is within its share with it. Any other is
+    dropped: one past the share or that cannot be checked, and one that is
+    not there yet, as Qdrant may still be applying its create. Qdrant applies
+    the drop after that create -- a cluster commits index changes in the order
+    they were proposed -- so a create it applies late is not left unchecked
+    and uncounted. What was done is logged.
+    """
+    outcome = "kept"
+    try:
+        indexed = await _payload_indexes(client, base_url, headers, scoped_name)
+        if indexed is None or field_name not in indexed:
+            outcome = "dropped: not there yet"
+        elif _past_index_limit(indexed, field_name, scoped_name, request_id):
+            outcome = "dropped: past the limit"
+    except (HTTPException, *_NO_ANSWER):
+        # Qdrant cannot be read: what it may have made is not kept unchecked.
+        outcome = "dropped: cannot be read"
+    logger.info(
+        "qdrant_proxy unconfirmed_index",
+        extra={
+            "request_id": request_id,
+            "collection": scoped_name,
+            "detail": field_name,
+            "outcome": outcome,
+        },
+    )
+    if outcome != "kept":
+        await _drop_index(client, base_url, headers, scoped_name, field_name, request_id)
+
+
+async def _create_payload_index(
+    client: Any,
+    base_url: str,
+    headers: Mapping[str, str],
+    scoped_name: str,
+    field_name: str,
+    user_id: str,
+    request_id: str,
+    send: Callable[[], Awaitable[tuple[int, bytes, str]]],
+) -> tuple[int, bytes, str]:
+    """Index *field_name* of *scoped_name* with *send*, within the collection's share of indexes.
+
+    One index create at a time per account in this process: the count read
+    before it is the count it changes. A field indexed already is let past a
+    full share, for Qdrant to answer, as is a collection that does not exist.
+
+    As for a collection (:func:`_create_collection`), only a 4xx says Qdrant
+    made nothing, and it is answered as it is. A distributed Qdrant creates an
+    index through consensus, and may answer one whose commit it stopped
+    waiting for with an error and apply it later; an answer can also come too
+    late. So whenever this request may have made the index -- after any other
+    answer, or none, for a field that had no index -- the proxy reads the
+    collection's indexes back, for creates racing in another process and for
+    those Qdrant applies late. After a 2xx, an index past the share is dropped
+    again and the request refused. After an error, or no answer, the index is
+    kept or dropped (:func:`_check_unconfirmed_index`), and the client gets
+    Qdrant's error, or a 502 for no answer. An index that cannot be read back,
+    or whose create was cut short before it was checked, is dropped as well.
+    """
+    async with _account_lock(user_id):
+        indexed = await _payload_indexes(client, base_url, headers, scoped_name)
+        existed = indexed is not None and field_name in indexed
+        if indexed is not None and not existed and len(indexed) >= MAX_PAYLOAD_INDEXES:
+            raise _index_limit_reached()
+        # Whether this request may have made the index: until Qdrant says
+        # that it did (2xx) or that it did not (4xx), a create for a field
+        # that had no index may have.
+        made = not existed
+        try:
+            try:
+                status, body, content_type = await send()
+            except _NO_ANSWER:
+                # No answer is no refusal: kept or dropped there, not again below.
+                if made:
+                    await _check_unconfirmed_index(
+                        client, base_url, headers, scoped_name, field_name, request_id
+                    )
+                    made = False
+                raise
+            if 400 <= status < 500:
+                # Refused: nothing was made.
+                return status, body, content_type
+            if not 200 <= status < 300:
+                # Neither made nor refused, as far as the answer says.
+                if made:
+                    await _check_unconfirmed_index(
+                        client, base_url, headers, scoped_name, field_name, request_id
+                    )
+                return status, body, content_type
+            if made:
+                indexed = await _payload_indexes(client, base_url, headers, scoped_name)
+                # A collection gone since takes its indexes with it.
+                if indexed is not None and _past_index_limit(
+                    indexed, field_name, scoped_name, request_id
+                ):
+                    raise _index_limit_reached()
+        except BaseException:
+            # Past the share, unreadable, or cancelled, even while Qdrant
+            # makes it: an index that cannot be kept, or was not checked, is
+            # not kept. The drop is shielded from the request's deadline, as
+            # a collection's delete is (:func:`_create_collection`).
+            if made:
+                with anyio.CancelScope(shield=True):
+                    await _drop_index(
+                        client, base_url, headers, scoped_name, field_name, request_id
+                    )
+            raise
+        return status, body, content_type
 
 
 def _held_to_strict_mode(normalized: str, method: str) -> bool:
@@ -1327,9 +1533,9 @@ async def _forward(
             )
         elif method == "PUT" and _INDEX_PATH_RE.match(normalized):
             field_name = json.loads(scoped_body)["field_name"]
-            async with _account_lock(user_id):
-                await _refuse_past_index_limit(client, base_url, headers, scoped_name, field_name)
-                status, resp_body, resp_content_type = await send()
+            status, resp_body, resp_content_type = await _create_payload_index(
+                client, base_url, headers, scoped_name, field_name, user_id, request_id, send
+            )
         else:
             if _held_to_strict_mode(normalized, method):
                 await _ensure_strict_mode(client, base_url, headers, scoped_name, request_id)

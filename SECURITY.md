@@ -212,7 +212,21 @@ instance hold (the limits are constants in
   (`is_tenant`, `is_principal`, `lookup`, `range` and `enable_hnsw`): any
   other, such as a placement (`memory`), a prefix index (`prefix`), an entry
   for each element of an array (`nested`) or one a later Qdrant adds, is
-  dropped.
+  dropped. An index's field is taken only as Qdrant reports it: at most 256
+  characters, keys of ASCII letters, digits, `_` and `-` joined by `.`, each
+  followed by any number of `[]` and `[n]` (`n` without a leading zero).
+  Qdrant reads a field as a JSON path, in which a quoted key is the bare key
+  and `[01]` is `[1]`, while the proxy counts, reads back and drops an index
+  by the name it was sent, so any other spelling is refused. An index create
+  is checked as a collection create is: after any answer but a refusal (4xx),
+  the proxy reads the collection's indexes back, and drops the new index
+  again when the collection is past its share, when the indexes cannot be
+  read back or when the new one is not there yet. A drop Qdrant refused, or
+  never got, is logged as
+  `qdrant_proxy payload_index_not_removed`: the index stays, and can take the
+  collection past its share. One it did not answer in time, or answered with
+  a 5xx, is logged as `qdrant_proxy unconfirmed_index_drop`: Qdrant may still
+  apply it, and the index stays if it does not.
 
 The proxy reads strict mode back from Qdrant. A Qdrant that does not apply every
 limit (a version from before them) creates no collection through the proxy and

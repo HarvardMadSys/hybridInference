@@ -36,7 +36,13 @@ from serving.servers.routers.qdrant_proxy import (
     router,
 )
 from serving.utils import context as req_ctx
-from tests.fixtures.qdrant_upstream import IDE_COLLECTION, FakeQdrant, qdrant_path, serve_over_tcp
+from tests.fixtures.qdrant_upstream import (
+    IDE_COLLECTION,
+    FakeQdrant,
+    qdrant_field,
+    qdrant_path,
+    serve_over_tcp,
+)
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -1959,14 +1965,17 @@ def _unconfirmed_outcomes(mock_logger) -> list[str]:
 #: What the proxy logs of a delete of its own that Qdrant did not confirm.
 _REMOVAL_LINES = ("qdrant_proxy unconfirmed_delete", "qdrant_proxy collection_not_removed")
 
+#: The same, for a drop of a payload index.
+_DROP_LINES = ("qdrant_proxy unconfirmed_index_drop", "qdrant_proxy payload_index_not_removed")
 
-def _removals(mock_logger) -> list[tuple[str, str]]:
-    """The level and line of each delete the proxy logged as unconfirmed or failed."""
+
+def _removals(mock_logger, lines: tuple[str, ...] = _REMOVAL_LINES) -> list[tuple[str, str]]:
+    """The level and line of each delete (or drop) the proxy logged as unconfirmed or failed."""
     return [
         (level, call.args[0])
         for level in ("info", "warning", "error")
         for call in getattr(mock_logger, level).call_args_list
-        if call.args[0] in _REMOVAL_LINES
+        if call.args[0] in lines
     ]
 
 
@@ -2767,6 +2776,445 @@ class TestPayloadIndexes:
             json={"field_name": "f3", "field_schema": "keyword"},
         )
         assert again.status_code == status.HTTP_200_OK
+        assert qdrant_proxy._account_locks == {}
+
+
+class TestFieldNames:
+    """A payload index's field is taken only in the form Qdrant reports it.
+
+    Qdrant reads a field name as a JSON path, so several spellings name one
+    index, and reports the index, in ``payload_schema``, under one of them --
+    as the stand-in does (``qdrant_field``). The proxy counts, reads back and
+    drops an index by the name it was sent, so it takes a name only when it is
+    the one Qdrant reports: two names it takes are then two indexes. It drops
+    an index with a request that names the field in its URL, so the name is
+    also short enough for Qdrant to read that URL.
+    """
+
+    @staticmethod
+    async def _index(client: AsyncClient, field: str):
+        return await client.put(
+            "/v1/qdrant/collections/mine/index",
+            json={"field_name": field, "field_schema": "keyword"},
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "field",
+        [
+            pytest.param("type", id="key"),
+            pytest.param("pathSegments.0", id="nested-key"),
+            pytest.param("a-b_c.D9", id="every-kind-of-key"),
+            pytest.param("tags[]", id="every-element"),
+            pytest.param("tags[0]", id="one-element"),
+            pytest.param("rows[10][]", id="nested-arrays"),
+            pytest.param("a[2].b[].c", id="path"),
+            pytest.param("x" * qdrant_proxy.MAX_FIELD_NAME_LENGTH, id="longest"),
+        ],
+    )
+    async def test_a_field_in_the_form_qdrant_reports_is_forwarded_as_sent(
+        self, client: AsyncClient, mock_upstream, field: str
+    ):
+        name = _scoped("mine")
+        mock_upstream.add_collection(name, strict_mode=STRICT_MODE)
+
+        resp = await self._index(client, field)
+
+        assert resp.status_code == status.HTTP_200_OK
+        [sent] = mock_upstream.requests_to("PUT", f"/collections/{name}/index")
+        assert json.loads(sent["data"])["field_name"] == field
+        # Qdrant reports the index under the very name the proxy compares.
+        assert set(mock_upstream.collections[name]["payload_schema"]) == {field}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("spelling", "field"),
+        [
+            pytest.param('"x"', "x", id="quoted-key"),
+            pytest.param('"pathSegments".0', "pathSegments.0", id="quoted-first-key"),
+            pytest.param('a."b"', "a.b", id="quoted-inner-key"),
+            pytest.param("a[01]", "a[1]", id="leading-zero"),
+            pytest.param("a[00]", "a[0]", id="zeros"),
+            pytest.param("rows[1][007]", "rows[1][7]", id="nested-leading-zeros"),
+        ],
+    )
+    async def test_of_the_spellings_of_one_index_only_its_name_is_taken(
+        self, client: AsyncClient, mock_upstream, spelling: str, field: str
+    ):
+        # Qdrant reads both as one index, which it reports as *field*.
+        assert qdrant_field(spelling) == qdrant_field(field) == field
+        name = _scoped("mine")
+        mock_upstream.add_collection(name, strict_mode=STRICT_MODE)
+
+        refused = await self._index(client, spelling)
+        taken = await self._index(client, field)
+
+        assert refused.status_code == status.HTTP_403_FORBIDDEN
+        assert "only as Qdrant reports it" in refused.json()["detail"]
+        assert taken.status_code == status.HTTP_200_OK
+        [sent] = mock_upstream.requests_to("PUT", f"/collections/{name}/index")
+        assert json.loads(sent["data"])["field_name"] == field
+        assert set(mock_upstream.collections[name]["payload_schema"]) == {field}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "field",
+        [
+            # Qdrant reports these as sent, but the proxy takes no quoted key,
+            # and no key past ASCII, whose quoting it would have to know.
+            pytest.param('"a b"', id="key-that-needs-quotes"),
+            pytest.param("clé", id="non-ascii-key"),
+            # Qdrant cannot read these as a path.
+            pytest.param("a b", id="space"),
+            pytest.param(".a", id="leading-dot"),
+            pytest.param("a.", id="trailing-dot"),
+            pytest.param("a..b", id="empty-key"),
+            pytest.param("[0]", id="no-key"),
+            pytest.param("a[-1]", id="negative-index"),
+            pytest.param("a[1", id="open-bracket"),
+            pytest.param("a/b", id="slash"),
+            pytest.param("a\nb", id="newline"),
+            pytest.param("a\n", id="trailing-newline"),
+            # Longer than a drop's URL should carry.
+            pytest.param("x" * (qdrant_proxy.MAX_FIELD_NAME_LENGTH + 1), id="too-long"),
+        ],
+    )
+    async def test_a_field_in_any_other_form_is_refused(
+        self, client: AsyncClient, mock_upstream, field: str
+    ):
+        mock_upstream.add_collection(_scoped("mine"), strict_mode=STRICT_MODE)
+
+        resp = await self._index(client, field)
+
+        assert resp.status_code == status.HTTP_403_FORBIDDEN
+        assert "only as Qdrant reports it" in resp.json()["detail"]
+        assert mock_upstream.requests == []
+
+    @pytest.mark.asyncio
+    async def test_over_the_wire_a_field_too_long_to_drop_is_refused(
+        self, client: AsyncClient, over_tcp: FakeQdrant
+    ):
+        """While Qdrant is slow, fields too long for a drop's URL could not be dropped again.
+
+        The stand-in's HTTP server (aiohttp) reads a request line of at most
+        8190 bytes. Qdrant's limit is larger, but there is one; a body, which
+        names the field of a create, may be far longer.
+        """
+        limit = qdrant_proxy.MAX_PAYLOAD_INDEXES
+        name = _scoped("mine")
+        indexed = {f"f{i}": {"data_type": "keyword"} for i in range(limit - 1)}
+        over_tcp.add_collection(name, strict_mode=STRICT_MODE, payload_schema=indexed)
+        over_tcp.index_status = over_tcp.delete_status = 500
+
+        with patch("serving.servers.routers.qdrant_proxy.logger") as mock_logger:
+            async with over_tcp.busy():
+                responses = [await self._index(client, char * 9000) for char in "xyz"]
+            await over_tcp.settled()
+
+        assert [resp.status_code for resp in responses] == [status.HTTP_403_FORBIDDEN] * 3
+        assert (
+            f"at most {qdrant_proxy.MAX_FIELD_NAME_LENGTH} characters"
+            in (responses[0].json()["detail"])
+        )
+        assert over_tcp.requests == []
+        assert set(over_tcp.collections[name]["payload_schema"]) == set(indexed)
+        mock_logger.error.assert_not_called()
+
+
+def _index_outcomes(mock_logger) -> list[str]:
+    """What the proxy logged it did with each index create Qdrant did not confirm."""
+    return [
+        call.kwargs["extra"]["outcome"]
+        for call in mock_logger.info.call_args_list
+        if call.args[0] == "qdrant_proxy unconfirmed_index"
+    ]
+
+
+class TestUnconfirmedIndexes:
+    """An index create Qdrant answered with an error, or not in time, may have made it all the same.
+
+    A distributed Qdrant creates a payload index through consensus, as it
+    creates a collection, and may apply one whose commit it stopped waiting
+    for. After any answer but a refusal (4xx), the proxy reads the
+    collection's indexes back: an index past the collection's share is
+    dropped again, as is one not there yet, and Qdrant applies the drop after
+    the create.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _mine(self, mock_upstream):
+        """The caller's collection, one payload index short of its share."""
+        indexed = {
+            f"f{i}": {"data_type": "keyword"} for i in range(qdrant_proxy.MAX_PAYLOAD_INDEXES - 1)
+        }
+        mock_upstream.add_collection(
+            _scoped("mine"), strict_mode=STRICT_MODE, payload_schema=indexed
+        )
+
+    @pytest.fixture(params=["server-error", "no-answer"])
+    def unconfirmed(self, request, monkeypatch, mock_upstream) -> _Unconfirmed:
+        """Qdrant indexes the field but answers its create with a 500, or too late."""
+        if request.param == "server-error":
+            mock_upstream.index_status = 500
+            return _Unconfirmed(500, "consensus operation commit failed")
+        monkeypatch.setattr(qdrant_proxy, "_UPSTREAM_TIMEOUT_S", 0.05)
+        mock_upstream.index_answer_delay = 5
+        return _Unconfirmed(502, "Qdrant backend unavailable")
+
+    @staticmethod
+    async def _index(client: AsyncClient, field: str):
+        return await client.put(
+            "/v1/qdrant/collections/mine/index",
+            json={"field_name": field, "field_schema": "keyword"},
+        )
+
+    @staticmethod
+    def _indexed(mock_upstream) -> set[str]:
+        return set(mock_upstream.collections[_scoped("mine")]["payload_schema"])
+
+    @staticmethod
+    def _another_process_indexes(mock_upstream) -> None:
+        """Another gateway process indexes a field of the collection as Qdrant applies a create."""
+
+        def index(collection: str) -> None:
+            schema = mock_upstream.collections[collection]["payload_schema"]
+            schema["theirs"] = {"data_type": "keyword"}
+
+        mock_upstream.while_indexing = index
+
+    @pytest.mark.asyncio
+    async def test_an_index_made_within_the_share_is_checked_and_kept(
+        self, client: AsyncClient, mock_upstream, unconfirmed: _Unconfirmed
+    ):
+        name = _scoped("mine")
+
+        with patch("serving.servers.routers.qdrant_proxy.logger") as mock_logger:
+            resp = await self._index(client, "path")
+
+        assert resp.status_code == unconfirmed.status
+        assert unconfirmed.says in resp.text
+        # Read back, as after a 200.
+        assert [(r["method"], r["path"]) for r in mock_upstream.requests] == [
+            ("GET", f"/collections/{name}"),
+            ("PUT", f"/collections/{name}/index"),
+            ("GET", f"/collections/{name}"),
+        ]
+        assert "path" in self._indexed(mock_upstream)
+        assert _index_outcomes(mock_logger) == ["kept"]
+
+    @pytest.mark.asyncio
+    async def test_an_index_made_past_the_share_is_dropped_again(
+        self, client: AsyncClient, mock_upstream, unconfirmed: _Unconfirmed
+    ):
+        self._another_process_indexes(mock_upstream)
+
+        with patch("serving.servers.routers.qdrant_proxy.logger") as mock_logger:
+            resp = await self._index(client, "path")
+        await mock_upstream.settled()
+
+        assert resp.status_code == unconfirmed.status
+        assert unconfirmed.says in resp.text
+        assert mock_upstream.requests_to("DELETE", f"/collections/{_scoped('mine')}/index/path")
+        assert "path" not in self._indexed(mock_upstream)
+        assert "theirs" in self._indexed(mock_upstream)
+        assert len(self._indexed(mock_upstream)) == qdrant_proxy.MAX_PAYLOAD_INDEXES
+        warnings = [call.args[0] for call in mock_logger.warning.call_args_list]
+        assert "qdrant_proxy payload_index_over_limit" in warnings
+        assert _index_outcomes(mock_logger) == ["dropped: past the limit"]
+
+    @pytest.mark.asyncio
+    async def test_an_index_that_cannot_be_read_back_is_dropped_again(
+        self, client: AsyncClient, mock_upstream, monkeypatch, unconfirmed: _Unconfirmed
+    ):
+        answer = mock_upstream.request
+        name = _scoped("mine")
+
+        async def unreadable(method, url, **kwargs):
+            asked = mock_upstream.requests_to("PUT", f"/collections/{name}/index")
+            if method == "GET" and asked:
+                raise aiohttp.ClientConnectionError("down")
+            return await answer(method, url, **kwargs)
+
+        monkeypatch.setattr(mock_upstream, "request", unreadable)
+
+        with patch("serving.servers.routers.qdrant_proxy.logger") as mock_logger:
+            resp = await self._index(client, "path")
+        await mock_upstream.settled()
+
+        assert resp.status_code == unconfirmed.status
+        assert unconfirmed.says in resp.text
+        assert "path" not in self._indexed(mock_upstream)
+        assert _index_outcomes(mock_logger) == ["dropped: cannot be read"]
+
+    @pytest.mark.asyncio
+    async def test_an_index_not_there_is_dropped_all_the_same(
+        self, client: AsyncClient, mock_upstream, unconfirmed: _Unconfirmed
+    ):
+        """Qdrant may still be applying the create: it applies the drop after it."""
+        mock_upstream.applies_indexes = False
+        name = _scoped("mine")
+
+        with patch("serving.servers.routers.qdrant_proxy.logger") as mock_logger:
+            resp = await self._index(client, "path")
+
+        assert resp.status_code == unconfirmed.status
+        assert unconfirmed.says in resp.text
+        assert [(r["method"], r["path"]) for r in mock_upstream.requests] == [
+            ("GET", f"/collections/{name}"),
+            ("PUT", f"/collections/{name}/index"),
+            ("GET", f"/collections/{name}"),
+            ("DELETE", f"/collections/{name}/index/path"),
+        ]
+        assert _index_outcomes(mock_logger) == ["dropped: not there yet"]
+        assert _removals(mock_logger, _DROP_LINES) == []
+
+    @pytest.mark.asyncio
+    async def test_indexes_qdrant_applies_after_the_check_are_dropped_too(
+        self, client: AsyncClient, mock_upstream, monkeypatch, unconfirmed: _Unconfirmed
+    ):
+        """Qdrant is slow: the account's index creates are applied only after the proxy looked.
+
+        Each create is counted while none of the others is there, so each is
+        let through at the collection's last free place. Each is dropped all
+        the same, and Qdrant applies each drop after its create, even one the
+        proxy stopped waiting for: the collection ends where it started.
+        """
+        monkeypatch.setattr(qdrant_proxy, "_UPSTREAM_TIMEOUT_S", 0.05)
+        fields = [f"late-{i}" for i in range(3)]
+        before = self._indexed(mock_upstream)
+
+        with patch("serving.servers.routers.qdrant_proxy.logger") as mock_logger:
+            async with mock_upstream.busy():
+                responses = [await self._index(client, field) for field in fields]
+                assert self._indexed(mock_upstream) == before
+        await mock_upstream.settled()
+
+        assert [r.status_code for r in responses] == [unconfirmed.status] * len(fields)
+        assert self._indexed(mock_upstream) == before
+        for field in fields:
+            path = f"/collections/{_scoped('mine')}/index/{field}"
+            assert len(mock_upstream.requests_to("DELETE", path)) == 1
+        assert _index_outcomes(mock_logger) == ["dropped: not there yet"] * len(fields)
+        # Each drop went unanswered in time and was applied after: logged as one
+        # Qdrant may still apply, not as one that failed.
+        assert _removals(mock_logger, _DROP_LINES) == [
+            ("warning", "qdrant_proxy unconfirmed_index_drop")
+        ] * len(fields)
+
+    @pytest.mark.asyncio
+    async def test_an_index_the_collection_has_is_left_alone(
+        self, client: AsyncClient, mock_upstream, unconfirmed: _Unconfirmed
+    ):
+        """An error does not say that the index there is a new one: it is the collection's."""
+        name = _scoped("mine")
+
+        resp = await self._index(client, "f3")
+
+        assert resp.status_code == unconfirmed.status
+        assert unconfirmed.says in resp.text
+        assert "f3" in self._indexed(mock_upstream)
+        assert [(r["method"], r["path"]) for r in mock_upstream.requests] == [
+            ("GET", f"/collections/{name}"),
+            ("PUT", f"/collections/{name}/index"),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_an_index_made_past_the_share_after_a_200_is_dropped_and_refused(
+        self, client: AsyncClient, mock_upstream
+    ):
+        """A create racing in another gateway process takes the collection's last place first."""
+        self._another_process_indexes(mock_upstream)
+        name = _scoped("mine")
+
+        with patch("serving.servers.routers.qdrant_proxy.logger") as mock_logger:
+            resp = await self._index(client, "path")
+
+        assert resp.status_code == status.HTTP_403_FORBIDDEN
+        limit = qdrant_proxy.MAX_PAYLOAD_INDEXES
+        assert f"at most {limit} payload indexes" in resp.json()["detail"]
+        assert [(r["method"], r["path"]) for r in mock_upstream.requests] == [
+            ("GET", f"/collections/{name}"),
+            ("PUT", f"/collections/{name}/index"),
+            ("GET", f"/collections/{name}"),
+            ("DELETE", f"/collections/{name}/index/path"),
+        ]
+        assert "path" not in self._indexed(mock_upstream)
+        assert len(self._indexed(mock_upstream)) == limit
+        warnings = [call.args[0] for call in mock_logger.warning.call_args_list]
+        assert "qdrant_proxy payload_index_over_limit" in warnings
+        assert qdrant_proxy._account_locks == {}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("answer", "logged", "stays"),
+        [
+            pytest.param(
+                500, [("warning", "qdrant_proxy unconfirmed_index_drop")], False, id="server-error"
+            ),
+            pytest.param(
+                403, [("error", "qdrant_proxy payload_index_not_removed")], True, id="refused"
+            ),
+        ],
+    )
+    async def test_a_drop_is_logged_by_what_qdrant_answered(
+        self,
+        client: AsyncClient,
+        mock_upstream,
+        answer: int,
+        logged: list[tuple[str, str]],
+        stays: bool,
+    ):
+        self._another_process_indexes(mock_upstream)
+        mock_upstream.delete_status = answer
+
+        with patch("serving.servers.routers.qdrant_proxy.logger") as mock_logger:
+            resp = await self._index(client, "path")
+        await mock_upstream.settled()
+
+        assert resp.status_code == status.HTTP_403_FORBIDDEN
+        assert _removals(mock_logger, _DROP_LINES) == logged
+        assert ("path" in self._indexed(mock_upstream)) is stays
+
+    @pytest.mark.asyncio
+    async def test_an_index_create_qdrant_refused_is_answered_as_it_is(
+        self, client: AsyncClient, mock_upstream
+    ):
+        """A 4xx means nothing was made: Qdrant's answer, and no request of the proxy's own."""
+        mock_upstream.set_response(404, b'{"status":{"error":"Not found"}}')
+        name = _scoped("gone")
+
+        resp = await client.put(
+            "/v1/qdrant/collections/gone/index",
+            json={"field_name": "path", "field_schema": "keyword"},
+        )
+
+        assert resp.status_code == status.HTTP_404_NOT_FOUND
+        assert [(r["method"], r["path"]) for r in mock_upstream.requests] == [
+            ("GET", f"/collections/{name}"),
+            ("PUT", f"/collections/{name}/index"),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_an_index_create_cut_short_is_not_kept(self, mock_upstream):
+        """Qdrant has indexed the field, but its answer comes after the request's deadline."""
+        base_url = "http://qdrant:6333"
+        name = _scoped("mine")
+        index = {"field_name": "path", "field_schema": {"type": "keyword", "on_disk": True}}
+
+        async def send():
+            await mock_upstream.request(
+                "PUT", f"{base_url}/collections/{name}/index", data=json.dumps(index).encode()
+            )
+            await asyncio.Event().wait()
+
+        with anyio.move_on_after(0.1) as deadline:
+            await qdrant_proxy._create_payload_index(
+                mock_upstream, base_url, {}, name, "path", TEST_USER_ID, "request-1", send
+            )
+
+        assert deadline.cancelled_caught
+        assert mock_upstream.requests_to("DELETE", f"/collections/{name}/index/path")
+        assert "path" not in self._indexed(mock_upstream)
         assert qdrant_proxy._account_locks == {}
 
 
