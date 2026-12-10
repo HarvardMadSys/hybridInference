@@ -40,8 +40,9 @@ _DISPLAY_NAME_REFUSED = r"\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u20
 _REFUSED_CHARACTER = re.compile(f"[{_DISPLAY_NAME_REFUSED}]")
 #: Lone surrogates (U+D800-U+DFFF): what a JSON ``\ud800`` escape decodes to,
 #: half of a UTF-16 pair. No UTF-8 text holds one, so PostgreSQL cannot store a
-#: name with one. A name a person chooses never gets that far: pydantic refuses
-#: it while checking the name's length (``string_unicode``, a 422).
+#: name with one. A name a person sends never gets that far: the gateway
+#: refuses the request body first (a 400 from ``RequestBodyUnicodeMiddleware``),
+#: and pydantic, checking the name's length, refuses it too (``string_unicode``).
 _LONE_SURROGATES = r"\ud800-\udfff"
 #: A run of refused characters, lone surrogates and spaces (U+0020), matched
 #: whole, so a search never starts inside one and takes time linear in the
