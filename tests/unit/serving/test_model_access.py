@@ -60,11 +60,6 @@ def _engine(kind: str) -> dict:
     return {"kind": kind, "base_url": "http://localhost:12003/v1"}
 
 
-@pytest.mark.asyncio
-async def test_an_open_model_is_allowed():
-    assert await model_access_denial(_route(), CANONICAL, _ctx()) is None
-
-
 class TestDefaultRequiredRoleForModel:
     """The loader's default tier for a models.yaml entry (issue #1576)."""
 

@@ -512,12 +512,6 @@ async def test_alerter_swallows_query_exception():
     mock_alert.assert_not_awaited()
 
 
-# Smoke check: timedelta math is what we expect — fences the cooldown semantics.
-def test_cooldown_arithmetic_uses_timedelta():
-    base = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
-    assert (base + timedelta(minutes=5)) - base == timedelta(minutes=5)
-
-
 # ── Rate rule ────────────────────────────────────────────────────────────
 
 
