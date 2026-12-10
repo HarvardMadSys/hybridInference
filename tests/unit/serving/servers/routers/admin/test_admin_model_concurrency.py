@@ -80,8 +80,18 @@ async def admin_client(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_list_model_concurrency_defaults_to_not_exempt(admin_client):
-    client, _ = admin_client
+@pytest.mark.parametrize(
+    "exempt", [pytest.param(False, id="not-exempt"), pytest.param(True, id="exempt")]
+)
+@pytest.mark.parametrize(
+    "model_id",
+    [pytest.param("public-model", id="chat-model"), pytest.param("bge-m3", id="embedding-model")],
+)
+async def test_list_model_concurrency_reports_the_exemption(admin_client, model_id, exempt):
+    client, op_store = admin_client
+    op_store.list_model_concurrency_exemptions.return_value = (
+        [{"model_id": model_id}] if exempt else []
+    )
 
     response = await client.get(
         "/admin/models/concurrency",
@@ -89,49 +99,43 @@ async def test_list_model_concurrency_defaults_to_not_exempt(admin_client):
     )
 
     assert response.status_code == 200
-    data = response.json()
-    model = _model_by_id(data["models"], "public-model")
-    assert model["model_id"] == "public-model"
-    assert model["exempt"] is False
+    model = _model_by_id(response.json()["models"], model_id)
+    assert model["exempt"] is exempt
 
 
 @pytest.mark.asyncio
-async def test_patch_model_concurrency_sets_exemption(admin_client):
+@pytest.mark.parametrize(
+    "model_id",
+    [
+        pytest.param("public-model", id="chat-model"),
+        pytest.param("provider/model", id="slash-model-id"),
+        pytest.param("bge-m3", id="embedding-model"),
+    ],
+)
+async def test_patch_model_concurrency_sets_exemption(admin_client, model_id):
     client, op_store = admin_client
 
     response = await client.patch(
-        "/admin/models/public-model/concurrency",
+        f"/admin/models/{model_id}/concurrency",
         json={"exempt": True},
         headers={"Authorization": "Bearer test-admin"},
     )
 
     assert response.status_code == 200
     assert response.json()["exempt"] is True
-    op_store.set_model_concurrency_exemption.assert_awaited_once_with("public-model", "admin-token")
+    op_store.set_model_concurrency_exemption.assert_awaited_once_with(model_id, "admin-token")
 
 
 @pytest.mark.asyncio
-async def test_patch_model_concurrency_supports_slash_model_ids(admin_client):
-    client, op_store = admin_client
-
-    response = await client.patch(
-        "/admin/models/provider/model/concurrency",
-        json={"exempt": True},
-        headers={"Authorization": "Bearer test-admin"},
-    )
-
-    assert response.status_code == 200
-    op_store.set_model_concurrency_exemption.assert_awaited_once_with(
-        "provider/model", "admin-token"
-    )
-
-
-@pytest.mark.asyncio
-async def test_patch_model_concurrency_on_alias_returns_404(admin_client):
+@pytest.mark.parametrize(
+    "model_id",
+    [pytest.param("public-model-alias", id="alias"), pytest.param("does-not-exist", id="unknown")],
+)
+async def test_patch_model_concurrency_on_a_non_canonical_id_returns_404(admin_client, model_id):
     client, _ = admin_client
 
     response = await client.patch(
-        "/admin/models/public-model-alias/concurrency",
+        f"/admin/models/{model_id}/concurrency",
         json={"exempt": True},
         headers={"Authorization": "Bearer test-admin"},
     )
@@ -155,22 +159,6 @@ async def test_patch_model_concurrency_false_clears_exemption(admin_client):
 
 
 @pytest.mark.asyncio
-async def test_list_model_concurrency_reflects_exemption(admin_client):
-    client, op_store = admin_client
-    op_store.list_model_concurrency_exemptions.return_value = [{"model_id": "public-model"}]
-
-    response = await client.get(
-        "/admin/models/concurrency",
-        headers={"Authorization": "Bearer test-admin"},
-    )
-
-    assert response.status_code == 200
-    data = response.json()
-    model = _model_by_id(data["models"], "public-model")
-    assert model["exempt"] is True
-
-
-@pytest.mark.asyncio
 async def test_ambiguous_concurrency_write_fences_cached_exemption(admin_client):
     client, op_store = admin_client
     resolver = client.app.state.services.model_concurrency_resolver
@@ -189,60 +177,3 @@ async def test_ambiguous_concurrency_write_fences_cached_exemption(admin_client)
         )
 
     assert await resolver.is_exempt("public-model") is False
-
-
-@pytest.mark.asyncio
-async def test_list_model_concurrency_includes_embedding_models(admin_client):
-    client, _ = admin_client
-
-    response = await client.get(
-        "/admin/models/concurrency",
-        headers={"Authorization": "Bearer test-admin"},
-    )
-
-    assert response.status_code == 200
-    model = _model_by_id(response.json()["models"], "bge-m3")
-    assert model["exempt"] is False
-
-
-@pytest.mark.asyncio
-async def test_list_model_concurrency_reflects_embedding_exemption(admin_client):
-    client, op_store = admin_client
-    op_store.list_model_concurrency_exemptions.return_value = [{"model_id": "bge-m3"}]
-
-    response = await client.get(
-        "/admin/models/concurrency",
-        headers={"Authorization": "Bearer test-admin"},
-    )
-
-    assert response.status_code == 200
-    model = _model_by_id(response.json()["models"], "bge-m3")
-    assert model["exempt"] is True
-
-
-@pytest.mark.asyncio
-async def test_patch_embedding_model_concurrency_sets_exemption(admin_client):
-    client, op_store = admin_client
-
-    response = await client.patch(
-        "/admin/models/bge-m3/concurrency",
-        json={"exempt": True},
-        headers={"Authorization": "Bearer test-admin"},
-    )
-
-    assert response.status_code == 200
-    assert response.json()["exempt"] is True
-    op_store.set_model_concurrency_exemption.assert_awaited_once_with("bge-m3", "admin-token")
-
-
-@pytest.mark.asyncio
-async def test_patch_unknown_model_concurrency_returns_404(admin_client):
-    client, _ = admin_client
-
-    response = await client.patch(
-        "/admin/models/does-not-exist/concurrency",
-        json={"exempt": True},
-        headers={"Authorization": "Bearer test-admin"},
-    )
-
-    assert response.status_code == 404
