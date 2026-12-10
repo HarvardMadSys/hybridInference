@@ -95,11 +95,15 @@ def _make_db_logger() -> AsyncMock:
 
 
 @pytest.mark.asyncio
-async def test_create_api_key_uses_role_specific_quota():
+@pytest.mark.parametrize(
+    ("role", "quota"),
+    [pytest.param("pro", 250.0, id="pro"), pytest.param("free", 75.0, id="free")],
+)
+async def test_create_api_key_uses_role_specific_quota(role, quota):
     """create_api_key must seed the key with the role-specific quota."""
-    rt = _make_rt(250.0)
+    rt = _make_rt(quota)
     op_store = _make_op_store()
-    current_user = _make_current_user(role="pro")
+    current_user = _make_current_user(role=role)
     request = _make_request()
     db_logger = _make_db_logger()
 
@@ -111,32 +115,10 @@ async def test_create_api_key_uses_role_specific_quota():
             db_logger=db_logger,
         )
 
-    rt.get_float.assert_awaited_with("user_daily_quota_pro")
+    rt.get_float.assert_awaited_with(f"user_daily_quota_{role}")
     op_store.create_key.assert_awaited_once()
     call_kwargs = op_store.create_key.call_args.kwargs
-    assert call_kwargs["quota_daily_cost_usd"] == Decimal("250.0")
-
-
-@pytest.mark.asyncio
-async def test_create_api_key_free_role_uses_role_specific_quota():
-    """create_api_key respects the 'free' role key."""
-    rt = _make_rt(75.0)
-    op_store = _make_op_store()
-    current_user = _make_current_user(role="free")
-    request = _make_request()
-    db_logger = _make_db_logger()
-
-    with _patch_auth(), patch.object(user_routes, "get_runtime_settings_instance", return_value=rt):
-        await create_api_key(
-            request=request,
-            current_user=current_user,
-            op_store=op_store,
-            db_logger=db_logger,
-        )
-
-    rt.get_float.assert_awaited_with("user_daily_quota_free")
-    call_kwargs = op_store.create_key.call_args.kwargs
-    assert call_kwargs["quota_daily_cost_usd"] == Decimal("75.0")
+    assert call_kwargs["quota_daily_cost_usd"] == Decimal(str(quota))
 
 
 @pytest.mark.asyncio
