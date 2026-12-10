@@ -910,64 +910,40 @@ async def test_run_routewise_probe_does_not_silently_skip_required_public_method
 
 
 @pytest.mark.asyncio
-async def test_patch_routewise_daily_quota_no_longer_exposed(admin_client):
-    """Quota limits are route-level config now, not an admin runtime setting."""
+@pytest.mark.parametrize(
+    ("key", "value", "status", "detail"),
+    [
+        # Quota limits are route-level config now, not an admin runtime setting.
+        pytest.param(
+            "routewise_daily_quota", 5000, 404, "Unknown setting", id="retired-daily-quota"
+        ),
+        pytest.param(
+            "routewise_latency_slo_sec", 0.05, 400, "below min", id="latency-slo-below-min"
+        ),
+        pytest.param("routewise_budget_alpha", 1.5, 400, "above max", id="budget-alpha-above-max"),
+        pytest.param(
+            "routewise_latency_slo_sec",
+            True,
+            400,
+            "expects a numeric value",
+            id="boolean-for-float",
+        ),
+    ],
+)
+async def test_patch_routewise_setting_refuses_a_bad_key_or_value(
+    admin_client, key, value, status, detail
+):
     client, op_store, _ = admin_client
     op_store.get_setting = AsyncMock(return_value=None)
 
     response = await client.patch(
-        "/admin/routewise/settings/routewise_daily_quota",
-        json={"value": 5000},
+        f"/admin/routewise/settings/{key}",
+        json={"value": value},
         headers={"Authorization": "Bearer test-admin"},
     )
 
-    assert response.status_code == 404
-    assert "Unknown setting" in response.json()["detail"]
-
-
-@pytest.mark.asyncio
-async def test_patch_routewise_setting_rejects_latency_slo_below_min(admin_client):
-    client, op_store, _ = admin_client
-    op_store.get_setting = AsyncMock(return_value=None)
-
-    response = await client.patch(
-        "/admin/routewise/settings/routewise_latency_slo_sec",
-        json={"value": 0.05},
-        headers={"Authorization": "Bearer test-admin"},
-    )
-
-    assert response.status_code == 400
-    assert "below min" in response.json()["detail"]
-
-
-@pytest.mark.asyncio
-async def test_patch_routewise_setting_rejects_budget_alpha_above_max(admin_client):
-    client, op_store, _ = admin_client
-    op_store.get_setting = AsyncMock(return_value=None)
-
-    response = await client.patch(
-        "/admin/routewise/settings/routewise_budget_alpha",
-        json={"value": 1.5},
-        headers={"Authorization": "Bearer test-admin"},
-    )
-
-    assert response.status_code == 400
-    assert "above max" in response.json()["detail"]
-
-
-@pytest.mark.asyncio
-async def test_patch_routewise_setting_rejects_boolean_for_float(admin_client):
-    client, op_store, _ = admin_client
-    op_store.get_setting = AsyncMock(return_value=None)
-
-    response = await client.patch(
-        "/admin/routewise/settings/routewise_latency_slo_sec",
-        json={"value": True},
-        headers={"Authorization": "Bearer test-admin"},
-    )
-
-    assert response.status_code == 400
-    assert "expects a numeric value" in response.json()["detail"]
+    assert response.status_code == status
+    assert detail in response.json()["detail"]
 
 
 @pytest.mark.asyncio
