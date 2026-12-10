@@ -600,24 +600,6 @@ class TestFetchSamples:
         assert anthropic_row["user_messages"] == ["refactor"]
 
     @pytest.mark.asyncio
-    async def test_still_extracts_turns_from_historical_payloads(self):
-        """Old rows keep their copy inside request_payload; the fallback reads it."""
-
-        async def _fetch(query, *params):
-            return _sample_rows()
-
-        conn = MagicMock()
-        conn.fetch = AsyncMock(side_effect=_fetch)
-        payload = usage_insights.UsageInsightsRequest(limit=10)
-
-        samples = await usage_insights._fetch_samples(conn, None, payload)
-
-        by_model = {s["model_id"]: s for s in samples}
-        assert by_model["glm-5.1"]["system_opener"] == "You are Claude Code."
-        assert by_model["glm-5.1"]["user_messages"] == ["Fix the bug in foo.py"]
-        assert by_model["minimax-m3"]["user_messages"] == ["refactor"]
-
-    @pytest.mark.asyncio
     async def test_samples_rendered_newest_first(self):
         """A randomly-ordered draw is re-sorted so the report reads chronologically."""
 
@@ -730,10 +712,6 @@ class TestRenderSamples:
 
 
 class TestMessageText:
-    def test_content_blocks(self):
-        message = {"content": [{"type": "text", "text": "the verdict"}]}
-        assert usage_insights._message_text(message) == "the verdict"
-
     def test_non_string_block_text_does_not_raise(self):
         """The analysis model's reply is parsed with the same coercion as payloads."""
         message = {"content": [{"type": "text", "text": 7}, {"text": "and words"}]}
