@@ -1308,7 +1308,9 @@ class StreamSession:
         a few milliseconds whatever the size of the conversation. When the
         stream's reasoning was hidden, the output is at least the floor the
         dispatch record sets for it (:meth:`_hidden_reasoning_floor`), recorded
-        in ``_output_floor`` when it is what the output is billed at.
+        in ``_output_floor`` when it is what the output is billed at. A floor
+        that fails is logged and left out: the stream is still billed its
+        estimate, never nothing.
         """
         if self._usage_data:
             normalized = normalize_usage(self._usage_data)
@@ -1327,7 +1329,16 @@ class StreamSession:
                 tool_texts = (json.dumps(tools),)
         prompt_tokens = estimate_prompt_tokens_bounded(self._messages, extra_texts=tool_texts)
         relayed = self._relayed_output_tokens()
-        floor = self._hidden_reasoning_floor()
+        try:
+            floor = self._hidden_reasoning_floor()
+        except Exception:
+            # Billed without the floor rather than not at all, as /v1/messages is.
+            logger.warning(
+                f"Hidden-reasoning floor failed, billed without it: model={self._model}, "
+                f"request_id={self._request_id}",
+                exc_info=True,
+            )
+            floor = NO_FLOOR
         if floor.tokens and floor.tokens >= relayed:
             # The floor is what the output is billed at.
             self._output_floor = floor

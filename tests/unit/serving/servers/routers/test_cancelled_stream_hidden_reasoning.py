@@ -545,6 +545,56 @@ async def test_chat_cut_after_a_plain_claude_answer_keeps_the_estimate(gateway, 
     assert "usage_output_floor" not in row["metadata"]
 
 
+def _broken(*_args: Any, **_kwargs: Any) -> Any:
+    raise RuntimeError("floor broke")
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [
+        "serving.adapters.dispatch_watch.config_value",
+        "serving.adapters.dispatch_watch.DispatchRecord.output_floor",
+    ],
+    ids=["setting-read", "dispatch-record"],
+)
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        (
+            "/v1/chat/completions",
+            {"model": CLAUDE, "messages": QUESTION, "stream": True, "max_tokens": 1500},
+        ),
+        (
+            "/v1/responses",
+            {"model": CLAUDE, "input": QUESTION[0]["content"], "stream": True, "store": False},
+        ),
+        ("/v1/messages", _messages_body()),
+    ],
+    ids=["chat", "responses", "messages"],
+)
+async def test_a_failing_floor_bills_the_cut_without_it(
+    gateway, monkeypatch, caplog, path, body, broken
+):
+    """A floor that raises is left out and logged: the prompt and the text relayed are billed."""
+    _anthropic_upstream(monkeypatch, [MESSAGE_START, *OMITTED, *ANSWER_FRAMES])
+    monkeypatch.setattr(broken, _broken)
+
+    with caplog.at_level("WARNING"):
+        await _leave_after(gateway, path, body, MARKER)
+        charged = await gateway.charged()
+
+    (row,) = gateway.rows
+    assert row["status_code"] == 499
+    assert row["usage"]["prompt_tokens"] > 0
+    assert row["usage"]["completion_tokens"] == estimate_text_tokens(ANSWER + MARKER + "\n")
+    assert row["metadata"]["usage_estimated"] is True
+    assert "usage_output_floor" not in row["metadata"]
+    assert charged > 0
+    assert charged == pytest.approx(_billed(row))
+    (record,) = [r for r in caplog.records if "floor failed" in r.getMessage()]
+    assert record.levelname == "WARNING"
+
+
 # --- an OpenAI-compatible reasoning model -------------------------------------------
 
 

@@ -3990,8 +3990,11 @@ async def execute_messages(
                         try:
                             output_floor = _hidden_reasoning_floor(final_acc, upstream_dispatch)
                         except Exception:
-                            # Billed as before rather than not at all.
-                            logger.exception(f"[{request_id}] hidden-reasoning floor failed")
+                            # Billed without the floor rather than not at all.
+                            logger.warning(
+                                f"[{request_id}] hidden-reasoning floor failed, billed without it",
+                                exc_info=True,
+                            )
                     try:
                         if stream_failed or not upstream_dispatch.sent:
                             resolved_usage, usage_estimated = request_usage, False

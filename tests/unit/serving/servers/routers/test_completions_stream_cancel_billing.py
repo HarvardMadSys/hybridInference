@@ -379,6 +379,55 @@ async def test_hidden_reasoning_below_the_output_relayed_bills_the_estimate(monk
     assert "usage_output_floor_bound" not in row["metadata"]
 
 
+def _raise(*_args: Any, **_kwargs: Any) -> Any:
+    raise RuntimeError("floor broke")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "broken",
+    [
+        "serving.servers.routers.completions_stream.hidden_reasoning_rate",
+        "serving.adapters.dispatch_watch.DispatchRecord.output_floor",
+    ],
+    ids=["setting-read", "dispatch-record"],
+)
+async def test_a_failing_floor_still_bills_the_prompt_and_the_output_relayed(
+    monkeypatch, caplog, broken
+):
+    """The floor is left out, never the charge: logged, and billed as with no hidden reasoning."""
+    monkeypatch.setattr(broken, _raise)
+    harness = _Harness()
+    with caplog.at_level("WARNING", logger="serving.servers.routers.completions_stream"):
+        await harness.run_then_cancel(
+            [
+                _routing_chunk(),
+                lambda: report_hidden_reasoning(3000),
+                _delta_chunk({"content": ANSWER}),
+                lambda: harness.clock.advance(3600.0),
+            ]
+        )
+
+    prompt = estimate_prompt_tokens_bounded(MESSAGES, extra_texts=(json.dumps(TOOLS),))
+    output = estimate_texts_tokens_bounded([ANSWER], max_chars=INLINE_ESTIMATE_MAX_CHARS)
+    expected = calculate_cost({"prompt_tokens": prompt, "completion_tokens": output}, PRICING)
+    charged = await harness.charged()
+    assert [(user, cost) for user, cost, _ in charged] == [("user-1", pytest.approx(expected))]
+    row = harness.row()
+    assert row["status_code"] == 499
+    assert row["usage"] == {
+        "prompt_tokens": prompt,
+        "completion_tokens": output,
+        "total_tokens": prompt + output,
+    }
+    assert row["metadata"]["usage_estimated"] is True
+    assert "usage_output_floor" not in row["metadata"]
+    assert row["pricing"] == PRICING
+    (record,) = [r for r in caplog.records if "floor failed" in r.getMessage()]
+    assert record.levelname == "WARNING"
+    assert "request_id=rid" in record.getMessage()
+
+
 @pytest.mark.asyncio
 async def test_hidden_reasoning_with_nothing_relayed_bills_no_floor():
     harness = _Harness()
