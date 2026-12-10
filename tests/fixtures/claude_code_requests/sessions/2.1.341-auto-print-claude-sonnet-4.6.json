@@ -536,9 +536,9 @@
        "permission_mode": "auto",
        "platform": "linux",
        "live_cwd": "/work",
-       "home_dir": "/home/user",
+       "home_dir": "/home/dev",
        "rule_roots": {
-        "userSettings": "/home/user/.claude",
+        "userSettings": "/home/dev/.claude",
         "projectSettings": "/work",
         "localSettings": "/work",
         "flagSettings": "/work",
