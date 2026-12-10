@@ -756,6 +756,16 @@ failed `routing.provider_routes.model.create` or
 `routing.provider_routes.model.delete`. The last route of a model created in
 Admin is deleted without one.
 
+A created model is open to exactly its `required_role`. A visibility override
+(`PATCH /admin/models/{model_id}/visibility`) is kept by the model's id, and
+one that an earlier model of the id left is dropped when the model is created;
+the audit row's `discarded_override_required_role` names it. While
+`MODEL_CATALOG` lists the id, or cannot be read, such an override may be a
+catalog model's, so the create answers `409` instead, before anything is
+confirmed. A catalog model that leaves `MODEL_CATALOG` loses an override that
+let more accounts use it than its catalog entry did, when each process stops
+serving it.
+
 See
 [Runtime configuration from the admin console](configuration.md#runtime-configuration-from-the-admin-console)
 for the console tabs behind these endpoints.

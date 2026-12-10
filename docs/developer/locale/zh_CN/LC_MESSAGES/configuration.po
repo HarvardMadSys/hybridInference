@@ -486,6 +486,18 @@ msgid ""
 msgstr ""
 "如果保存路由时，其 base URL 会把提供方保存的密钥发送到该提供方的路由都未使用过的主机、端口或协议，控制台会先请你确认：用验证码、密码或重新单点登录，与其他受保护的修改相同。创建可见范围超出仅管理员的模型，以及删除模型目录中某个模型的最后一条路由（这会把该模型连同其所需角色一起移出模型目录）时，也需要同样的确认。见[路由](routing.md#api-endpoints)。"
 
+#: ../developer/configuration.md:238
+msgid ""
+"A required role set on **Models** is kept by the model's id and can "
+"outlive the model. A model you create is open to exactly the role you "
+"give it: a role an earlier model of its id left there is dropped, or, "
+"while the model catalog still lists the id, refuses the new model. A "
+"model removed from the catalog loses a role set there that opened it to "
+"more accounts than its catalog entry did, once the processes serving it "
+"drop it."
+msgstr ""
+"在 **Models** 中设置的所需角色按模型 id 保存，可能比模型本身留存得更久。你创建的模型恰好向你指定的角色开放：同一 id 的早先模型在那里留下的角色会被丢弃；但如果模型目录仍列出这个 id，新模型会因此被拒绝创建。从模型目录中移除的模型，如果在那里设置的角色让比其目录条目更多的账户可以使用它，那么在提供该模型的各个进程不再提供它时，这个角色会被移除。"
+
 #: ../developer/configuration.md:186
 msgid ""
 "The **Reasoning effort levels** summary shows the route's client choices "

@@ -204,6 +204,13 @@ creating a model whose visibility is wider than admins only, and deleting a
 catalog model's last route, which takes the model out of the model catalog with
 its required role. See [Routing](routing.md#api-endpoints).
 
+A required role set on **Models** is kept by the model's id and can outlive the
+model. A model you create is open to exactly the role you give it: a role an
+earlier model of its id left there is dropped, or, while the model catalog
+still lists the id, refuses the new model. A model removed from the catalog
+loses a role set there that opened it to more accounts than its catalog entry
+did, once the processes serving it drop it.
+
 The **Reasoning effort levels** summary shows the route's client choices and
 where they come from. **Advanced mapping** changes what each public level sends
 upstream, and **Use default effort settings** clears the effort override while

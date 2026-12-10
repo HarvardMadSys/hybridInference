@@ -48,7 +48,10 @@ API keys and sign administrator tokens, so protect database access and backups.
   sign-up allowlist or the tiers a provider key serves, adding a custom provider
   (its base URL receives the requests routed to it and the key stored for it),
   deleting a built-in provider (which takes its routes out of the model
-  catalog), and muting the administrator-activity alerts.
+  catalog), and muting the administrator-activity alerts. A model created in
+  Admin is open to exactly the role it is created with: it drops a visibility
+  override an earlier model of its id left, and a catalog model that may still
+  own such an override refuses it.
   Depending on the account, the administrator confirms with an authenticator
   code, the password, or a new single sign-on login (see
   [Configuration](docs/developer/configuration.md#on-the-settings-tab)).

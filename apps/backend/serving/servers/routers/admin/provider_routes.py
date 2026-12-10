@@ -49,6 +49,7 @@ from serving.config.offload_routes import offload_route_setting_key
 from serving.config.reasoning_effort_presets import find_reasoning_effort_preset
 from serving.config.route_states import ENABLED, RouteState
 from serving.config.settings import (
+    ROLE_RANK,
     ROUTE_TYPE_ORDER,
     VALID_ROLES,
     get_settings,
@@ -56,6 +57,7 @@ from serving.config.settings import (
 )
 from serving.exceptions import AdminConfirmationRequiredError
 from serving.http import UpstreamRedirectRefused, probe_session
+from serving.model_access import baseline_required_role
 from serving.model_effort_capabilities import adapter_effort_domain
 from serving.schemas_admin import (
     CreateProviderRouteModelRequest,
@@ -4683,6 +4685,19 @@ async def _delete_weight_overrides_for_model(
         )
 
 
+def _invalidate_model_visibility(services, model_id: str) -> None:
+    """Drop this process's cached visibility override of *model_id*.
+
+    The resolver keeps an override for up to its TTL. A model that leaves this
+    process drops it, so a model later created or restored under the same id
+    is not served with the earlier model's access for that long.
+    """
+    resolver = getattr(services, "model_visibility_resolver", None)
+    invalidate = getattr(resolver, "invalidate_model", None)
+    if callable(invalidate):
+        invalidate(model_id)
+
+
 async def _teardown_runtime_model_locked(
     services,
     op_store,
@@ -4756,11 +4771,7 @@ async def _teardown_runtime_model_locked(
                 exc,
             )
 
-    resolver = getattr(services, "model_visibility_resolver", None)
-    if resolver is not None:
-        invalidate = getattr(resolver, "invalidate_model", None)
-        if callable(invalidate):
-            invalidate(model_id)
+    _invalidate_model_visibility(services, model_id)
 
     if not persistence_cleared:
         try:
@@ -5322,6 +5333,69 @@ async def update_provider_route_strategy(
     )
 
 
+async def _refuse_persisted_runtime_model_state(op_store, model_id: str) -> None:
+    """Refuse to create *model_id* while rows of an earlier runtime model of that id remain.
+
+    A crash can leave them behind, and the new model would take them over.
+
+    Raises:
+        HTTPException: 409 when a route, a route edit or a model setting is
+            still stored under the id.
+    """
+    persisted_candidates = await op_store.list_provider_route_candidates_for_model(model_id)
+    persisted_configs = await op_store.list_provider_route_configs_for_model(model_id)
+    persisted_settings = [
+        await op_store.get_setting(setting_key)
+        for setting_key in _config_model_setting_keys(model_id)
+    ]
+    if persisted_candidates or persisted_configs or any(persisted_settings):
+        raise HTTPException(
+            status_code=409,
+            detail=f"Persisted runtime model state already exists: {model_id}",
+        )
+
+
+async def _visibility_override_to_discard(op_store, model_id: str) -> dict[str, Any] | None:
+    """A visibility override that an earlier model of *model_id* left, which a new one drops.
+
+    Who may use a model is its override when it has one, else its own role
+    (:class:`~serving.config.model_visibility.ModelVisibilityResolver`), and an
+    override is keyed by the model's id alone. Removing a model from the model
+    catalog leaves its override stored, so a model created under the same id
+    would be open to whom that override opened the earlier one, whatever role
+    it was created with. The new model drops it instead, as it drops the
+    earlier model's capability overrides, so it is open to exactly the role it
+    is created with, which the administrator confirms unless it is ``admin``.
+
+    An override stays while the stored model catalog lists the id, or cannot be
+    read to show it does not: it may belong to a catalog model of that id that
+    this process does not serve, which takes a runtime model of the same id
+    over at the next start, and dropping its override would open it unconfirmed.
+    Creating the model is refused then.
+
+    Returns:
+        The override row to drop, or None when none is stored.
+
+    Raises:
+        HTTPException: 409 when an override is stored and the catalog lists
+            the id or cannot be read.
+    """
+    row = await op_store.get_model_visibility_override(model_id)
+    if row is None:
+        return None
+    listed = _stored_catalog_model_ids()
+    if listed is None or model_id in listed:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"A visibility override is stored for {model_id}, and the model catalog lists "
+                f"{model_id} or cannot be read: the override may be a catalog model's. Remove "
+                f"{model_id} from the model catalog, or create the model under another id."
+            ),
+        )
+    return row
+
+
 @router.post("/routing/provider-route-models", response_model=ProviderRouteItem)
 async def create_provider_route_model(
     request: Request,
@@ -5339,7 +5413,10 @@ async def create_provider_route_model(
     use a model is (``PATCH /admin/models/{model_id}/visibility``): otherwise
     removing a model's last route and creating it again would widen who may
     use it unconfirmed. ``ADMIN_TOKEN`` cannot confirm, so it creates only
-    admin-only models.
+    admin-only models. A visibility override an earlier model of the same id
+    left is dropped, so the model is open to exactly that role
+    (:func:`_visibility_override_to_discard`). What would refuse the model is
+    checked before the confirmation, so a refused model spends none.
     """
     if op_store is None:
         raise HTTPException(status_code=500, detail="Database not configured")
@@ -5352,6 +5429,9 @@ async def create_provider_route_model(
         payload=payload,
     )
     model_id = candidate.adapter.config.id
+    # Checked again under the model's transition lock, once confirmed.
+    await _refuse_persisted_runtime_model_state(op_store, model_id)
+    await _visibility_override_to_discard(op_store, model_id)
     await _verify_for_save(
         request,
         op_store,
@@ -5382,6 +5462,8 @@ async def create_provider_route_model(
     persisted_setting_keys: list[str] = []
     transition_committed = False
     model_published = False
+    # Read again under the model's transition lock.
+    discarded_override: dict[str, Any] | None = None
 
     async def persist_model() -> None:
         nonlocal persisted_candidate
@@ -5389,6 +5471,12 @@ async def create_provider_route_model(
         # overrides can leave rows behind; the new model declares its own.
         for row in await op_store.list_route_capability_overrides_for_model(model_id):
             await op_store.delete_route_capability_override(model_id, str(row["route_id"]))
+        # Before the role marker commits the model, so no start serves it with
+        # the earlier model's override. A create that fails later does not put
+        # the override back: no model had the id to open.
+        if discarded_override is not None:
+            await op_store.delete_model_visibility_override(model_id)
+            _invalidate_model_visibility(services, model_id)
         persisted_candidate = True
         await op_store.upsert_provider_route_candidate(
             model_id,
@@ -5440,27 +5528,30 @@ async def create_provider_route_model(
         transition_committed = True
 
     async def audit_model_create() -> None:
+        details: dict[str, Any] = {
+            "model_id": model_id,
+            "strategy": payload.strategy,
+            "required_role": payload.required_role,
+            "route_id": candidate.route_id,
+            "route_type": candidate.route_type,
+            "upstream_provider": candidate.upstream_provider,
+            "openrouter_sort": candidate.openrouter_sort,
+            "endpoint_id": candidate.endpoint_id,
+            "api_key_id": candidate.api_key_id,
+            "quota_limit": candidate.quota_limit,
+            "concurrency_limit": candidate.concurrency_limit,
+            "weight": candidate.weight,
+            "capabilities": _declared_capabilities(candidate.adapter),
+            "deployment_type": candidate.adapter.config.deployment_type,
+        }
+        if discarded_override is not None:
+            details["discarded_override_required_role"] = discarded_override.get("required_role")
         await log_admin_action(
             op_store,
             action="routing.provider_routes.model.create",
             actor=actor,
             target=AuditTarget.model(model_id),
-            details={
-                "model_id": model_id,
-                "strategy": payload.strategy,
-                "required_role": payload.required_role,
-                "route_id": candidate.route_id,
-                "route_type": candidate.route_type,
-                "upstream_provider": candidate.upstream_provider,
-                "openrouter_sort": candidate.openrouter_sort,
-                "endpoint_id": candidate.endpoint_id,
-                "api_key_id": candidate.api_key_id,
-                "quota_limit": candidate.quota_limit,
-                "concurrency_limit": candidate.concurrency_limit,
-                "weight": candidate.weight,
-                "capabilities": _declared_capabilities(candidate.adapter),
-                "deployment_type": candidate.adapter.config.deployment_type,
-            },
+            details=details,
         )
 
     async def persist_and_publish_without_registry() -> None:
@@ -5472,22 +5563,8 @@ async def create_provider_route_model(
 
     async with model_router_transition_lock(services, model_id):
         try:
-            persisted_candidates = await op_store.list_provider_route_candidates_for_model(model_id)
-            persisted_configs = await op_store.list_provider_route_configs_for_model(model_id)
-            persisted_settings = [
-                await op_store.get_setting(setting_key)
-                for setting_key in (
-                    _model_required_role_setting_key(model_id),
-                    _model_strategy_setting_key(model_id),
-                    *model_routewise_setting_keys(model_id),
-                    offload_route_setting_key(model_id),
-                )
-            ]
-            if persisted_candidates or persisted_configs or any(persisted_settings):
-                raise HTTPException(
-                    status_code=409,
-                    detail=f"Persisted runtime model state already exists: {model_id}",
-                )
+            await _refuse_persisted_runtime_model_state(op_store, model_id)
+            discarded_override = await _visibility_override_to_discard(op_store, model_id)
             _install_provider_route_model(
                 services,
                 candidate,
@@ -7524,12 +7601,65 @@ async def _remove_config_model_locked(
     await _finish_router_transition_on_cancellation(persist_and_remove())
 
 
+def _role_rank(role: object) -> int:
+    """How few accounts *role* admits: a role nobody holds ranks above admin."""
+    return ROLE_RANK.get(role, len(ROLE_RANK)) if isinstance(role, str) else len(ROLE_RANK)
+
+
+async def _drop_override_that_opened_a_removed_model(services, model_id: str, route) -> None:
+    """Delete a retired catalog model's visibility override when it opened the model wider.
+
+    The override is keyed by the model's id and outlives the model. One that
+    let more accounts use the model than its catalog entry did would open the
+    next model under that id, a catalog entry added back or a model created in
+    Admin, to the same accounts unasked, so it goes. One that narrowed the
+    model stays: another process serves the model until its own next refresh,
+    and deleting a narrowing override would open the model there meanwhile. So
+    does any override once a model has been created in Admin under the id (its
+    ``model_required_role:`` marker is stored), as that model's own.
+
+    A model that leaves the catalog while no process runs to retire it keeps
+    its override; a model created under the id drops it
+    (:func:`_visibility_override_to_discard`).
+    """
+    op_store = getattr(services, "operational_store", None)
+    if op_store is None:
+        return
+    try:
+        row = await op_store.get_model_visibility_override(model_id)
+        if row is None:
+            return
+        override = row.get("required_role")
+        # The resolver serves an unknown override as admin.
+        override_rank = _role_rank(override) if override in VALID_ROLES else ROLE_RANK["admin"]
+        if override_rank >= _role_rank(baseline_required_role(route)):
+            return
+        if await op_store.get_setting(_model_required_role_setting_key(model_id)) is not None:
+            return
+        await op_store.delete_model_visibility_override(model_id)
+        logger.info(
+            "Deleted the visibility override that opened removed catalog model=%s to role=%s",
+            model_id,
+            override,
+        )
+    except Exception:
+        logger.warning(
+            "Failed to delete the visibility override of removed catalog model=%s",
+            model_id,
+            exc_info=True,
+        )
+    finally:
+        _invalidate_model_visibility(services, model_id)
+
+
 async def retire_models_removed_from_catalog(services) -> None:
     """Drop catalog models this process still serves that the stored catalog lacks.
 
     Runtime-created models are not in the catalog and stay. A catalog that
     cannot be read drops nothing. Each model is retired under its transition
-    lock, and checked again there, so an edit that put it back is kept.
+    lock, and checked again there, so an edit that put it back is kept. An
+    override that opened a retired model to more accounts than its catalog
+    entry did goes with it (:func:`_drop_override_that_opened_a_removed_model`).
     """
     present = _stored_catalog_model_ids()
     if present is None:
@@ -7560,6 +7690,7 @@ async def retire_models_removed_from_catalog(services) -> None:
                 "Stopped serving catalog model removed from configuration model=%s",
                 model_id,
             )
+            await _drop_override_that_opened_a_removed_model(services, model_id, route)
 
 
 @router.post(
@@ -8451,6 +8582,7 @@ async def _retire_runtime_model(services, model_id: str, route) -> None:
     entries = _raw_route_entries(route)
     previous_router = _detach_model_router_strategy_override(services, model_id)
     _mutate_router_routes(services, lambda: services.router.routes.pop(model_id, None))
+    _invalidate_model_visibility(services, model_id)
     for adapter, _weight, _endpoint_id in entries:
         _unregister_dynamic_adapter(adapter)
     try:
@@ -8485,6 +8617,9 @@ async def _install_runtime_model(
 
     def publish() -> None:
         nonlocal published
+        # Who may use it is read afresh: a model another process created under
+        # the id of one this process served may have dropped that one's override.
+        _invalidate_model_visibility(services, model_id)
         _publish_provider_route_model(
             services,
             staged[0],

@@ -22,6 +22,7 @@ from serving.adapters import ModelConfig, OpenAICompatAdapter, dynamic_keys, pro
 from serving.adapters.provider_registry import RuntimeProviderDefinition
 from serving.audit import AuditActor, AuditTarget
 from serving.config.batch_routes import BatchRouteResolver
+from serving.config.model_visibility import ModelVisibilityResolver
 from serving.config.route_states import RouteState, RouteStateResolver
 from serving.config.routewise_model_settings import model_routewise_setting_keys
 from serving.config.settings import get_settings
@@ -8799,6 +8800,208 @@ async def test_one_confirmation_covers_the_role_and_the_keys_new_address(console
     assert op_store.get_user_by_id.await_count == 1
     verify_mock.assert_awaited_once()
     assert route_executor.routes["deepseek-v4-flash"].required_role == "pro"
+
+
+# --- a model created under an earlier model's id does not keep who could use it --
+
+#: The catalog entry of a model this process does not serve, under OPEN_MODEL's id.
+CATALOG_ENTRY = {"id": "deepseek-v4-flash", "provider": "vllm", "base_url": "http://localhost:9/v1"}
+
+
+class _VisibilityOverrides:
+    """The ``model_visibility_overrides`` table on the fixture's store, and a resolver of it."""
+
+    def __init__(self, client, op_store, rows: dict[str, str]) -> None:
+        self.rows = dict(rows)
+
+        async def get(model_id):
+            role = self.rows.get(model_id)
+            return None if role is None else {"model_id": model_id, "required_role": role}
+
+        async def delete(model_id):
+            return self.rows.pop(model_id, None) is not None
+
+        op_store.get_model_visibility_override = AsyncMock(side_effect=get)
+        op_store.delete_model_visibility_override = AsyncMock(side_effect=delete)
+        self.resolver = ModelVisibilityResolver(op_store)
+        client.app.state.services.model_visibility_resolver = self.resolver
+
+    async def effective(self, model_id: str, default_role: str) -> str:
+        return await self.resolver.get_effective_required_role(model_id, default_role)
+
+
+@pytest.mark.asyncio
+async def test_the_admin_token_cannot_reopen_a_model_through_an_override_its_id_kept(
+    admin_client,
+):
+    """A catalog model opened to every account, then removed from the catalog, leaves its
+    override stored; an admin-only model created under its id does not take it over."""
+    client, op_store, route_executor, _fake_routewise, verify_mock = admin_client
+    await _store_catalog({"models": []})
+    overrides = _VisibilityOverrides(client, op_store, {"deepseek-v4-flash": "free"})
+    # This process served the earlier model, and holds its override.
+    assert await overrides.effective("deepseek-v4-flash", "admin") == "free"
+    provider_routes.log_admin_action.reset_mock()
+
+    response = await _create_open_model(client, op_store, "admin")
+
+    assert response.status_code == 200, response.text
+    verify_mock.assert_awaited_once()
+    assert overrides.rows == {}
+    route = route_executor.routes["deepseek-v4-flash"]
+    assert route.required_role == "admin"
+    assert await overrides.effective("deepseek-v4-flash", route.required_role) == "admin"
+    created = provider_routes.log_admin_action.await_args.kwargs
+    assert created["action"] == "routing.provider_routes.model.create"
+    assert created["details"]["required_role"] == "admin"
+    assert created["details"]["discarded_override_required_role"] == "free"
+
+
+@pytest.mark.asyncio
+async def test_the_override_an_id_kept_lets_the_admin_token_skip_no_confirmation(admin_client):
+    """An override already open to free accounts confirms nothing for a model created as free."""
+    client, op_store, route_executor, _fake_routewise, verify_mock = admin_client
+    await _store_catalog({"models": []})
+    overrides = _VisibilityOverrides(client, op_store, {"deepseek-v4-flash": "free"})
+
+    response = await _create_open_model(client, op_store, "free")
+
+    assert response.status_code == 403, response.text
+    assert "admin token cannot confirm" in response.json()["detail"]
+    verify_mock.assert_not_awaited()
+    assert "deepseek-v4-flash" not in route_executor.routes
+    assert overrides.rows == {"deepseek-v4-flash": "free"}
+
+
+@pytest.mark.asyncio
+async def test_a_confirmed_model_is_open_to_its_own_role_not_an_earlier_models(console_admin):
+    client, op_store, route_executor, _fake_routewise, _verify_mock = console_admin
+    await _store_catalog({"models": []})
+    overrides = _VisibilityOverrides(client, op_store, {"deepseek-v4-flash": "internal"})
+
+    asked = await _create_open_model(client, op_store, "free")
+
+    assert asked.status_code == 403, asked.text
+    assert asked.json()["error_code"] == "ADMIN_CONFIRMATION_REQUIRED"
+    assert overrides.rows == {"deepseek-v4-flash": "internal"}
+
+    created = await _create_open_model(client, op_store, "free", password=ADMIN_PASSWORD)
+
+    assert created.status_code == 200, created.text
+    assert overrides.rows == {}
+    route = route_executor.routes["deepseek-v4-flash"]
+    assert await overrides.effective("deepseek-v4-flash", route.required_role) == "free"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("catalog", ["lists-the-id", "not-loaded"])
+async def test_no_model_is_created_over_an_override_a_catalog_model_may_own(console_admin, catalog):
+    """While the catalog lists the id, or cannot be read, the override may be a catalog
+    model's that this process does not serve: dropping it would open that model."""
+    client, op_store, route_executor, _fake_routewise, verify_mock = console_admin
+    if catalog == "lists-the-id":
+        await _store_catalog({"models": [CATALOG_ENTRY]})
+    overrides = _VisibilityOverrides(client, op_store, {"deepseek-v4-flash": "pro"})
+    provider_routes.log_admin_action.reset_mock()
+
+    response = await _create_open_model(client, op_store, "free")
+
+    # Refused before the administrator is asked to confirm, or the route is tried.
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"].startswith(
+        "A visibility override is stored for deepseek-v4-flash"
+    )
+    op_store.get_user_by_id.assert_not_awaited()
+    verify_mock.assert_not_awaited()
+    provider_routes.log_admin_action.assert_not_awaited()
+    op_store.upsert_provider_route_candidate.assert_not_awaited()
+    assert "deepseek-v4-flash" not in route_executor.routes
+    assert overrides.rows == {"deepseek-v4-flash": "pro"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("catalog", "status"), [({"models": []}, 200), ({"models": [CATALOG_ENTRY]}, 409)]
+)
+async def test_an_override_stored_while_the_route_was_checked_is_read_again(
+    admin_client, catalog, status
+):
+    client, op_store, route_executor, _fake_routewise, verify_mock = admin_client
+    await _store_catalog(catalog)
+    overrides = _VisibilityOverrides(client, op_store, {})
+
+    async def stored_meanwhile(*_args, **_kwargs):
+        overrides.rows["deepseek-v4-flash"] = "free"
+
+    verify_mock.side_effect = stored_meanwhile
+
+    response = await _create_open_model(client, op_store, "admin")
+
+    assert response.status_code == status, response.text
+    verify_mock.assert_awaited_once()
+    if status == 200:
+        assert overrides.rows == {}
+        assert route_executor.routes["deepseek-v4-flash"].required_role == "admin"
+    else:
+        assert overrides.rows == {"deepseek-v4-flash": "free"}
+        op_store.upsert_provider_route_candidate.assert_not_awaited()
+        assert "deepseek-v4-flash" not in route_executor.routes
+
+
+@pytest.mark.asyncio
+async def test_a_model_refused_for_state_its_id_kept_spends_no_confirmation(console_admin):
+    """What would refuse the model is checked before the administrator is asked to confirm."""
+    client, op_store, route_executor, _fake_routewise, verify_mock = console_admin
+    op_store.get_setting.side_effect = lambda key: (
+        "free" if key == "model_required_role:deepseek-v4-flash" else None
+    )
+
+    response = await _create_open_model(client, op_store, "free", password=ADMIN_PASSWORD)
+
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"] == (
+        "Persisted runtime model state already exists: deepseek-v4-flash"
+    )
+    op_store.get_user_by_id.assert_not_awaited()
+    verify_mock.assert_not_awaited()
+    assert "deepseek-v4-flash" not in route_executor.routes
+
+
+@pytest.mark.asyncio
+async def test_a_process_reads_who_may_use_a_model_another_process_replaced_afresh(
+    admin_client,
+):
+    """Another process removed the model, or created it again: this one drops its cached
+    override, so a new model of the id is not served with the earlier one's access."""
+    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
+    table = _CandidateTable(op_store)
+    assert (await _create_open_model(client, op_store, "admin")).status_code == 200
+    [stored_row] = [
+        row for (model, _route), row in table.rows.items() if model == OPEN_MODEL["model_id"]
+    ]
+    services = client.app.state.services
+    resolver = MagicMock()
+    services.model_visibility_resolver = resolver
+
+    async with provider_routes.model_router_transition_lock(services, "deepseek-v4-flash"):
+        await provider_routes.reconcile_model_from_store(
+            services, op_store, "deepseek-v4-flash", None
+        )
+
+    assert "deepseek-v4-flash" not in route_executor.routes
+    resolver.invalidate_model.assert_called_once_with("deepseek-v4-flash")
+
+    resolver.reset_mock()
+    stored = provider_routes.StoredModelRoutes(
+        [stored_row], {}, [], strategy="fixed", required_role="admin"
+    )
+    async with provider_routes.model_router_transition_lock(services, "deepseek-v4-flash"):
+        await provider_routes.reconcile_model_from_store(
+            services, op_store, "deepseek-v4-flash", stored
+        )
+
+    assert route_executor.routes["deepseek-v4-flash"].required_role == "admin"
+    resolver.invalidate_model.assert_called_once_with("deepseek-v4-flash")
 
 
 async def _down_to_its_last_catalog_route(client, op_store, route_executor):
