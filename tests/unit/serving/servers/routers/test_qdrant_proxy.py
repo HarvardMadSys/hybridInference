@@ -467,12 +467,16 @@ class TestProxyForwarding:
         assert mock_upstream.last_request["headers"]["api-key"] == "test-qdrant-key"
 
     @pytest.mark.asyncio
-    async def test_preserves_query_params(self, client: AsyncClient, mock_upstream):
-        mock_upstream.set_response(200, b'{"result":{}}')
+    async def test_preserves_a_querys_timeout(self, client: AsyncClient, mock_upstream):
+        """A query's ``timeout`` reaches Qdrant as sent; the client's other parameters do not."""
+        mock_upstream.set_response(200, b'{"result":[]}')
         mock_upstream.add_collection(_scoped("my_col"), strict_mode=STRICT_MODE)
-        await client.put("/v1/qdrant/collections/my_col/points?wait=true", content=b'{"points":[]}')
+        await client.post(
+            "/v1/qdrant/collections/my_col/points/search?timeout=5&consistency=all",
+            json={"vector": [0.1], "limit": 5},
+        )
         assert mock_upstream.last_request is not None
-        assert "wait=true" in mock_upstream.last_request["url"]
+        assert urlsplit(mock_upstream.last_request["url"]).query == "timeout=5"
 
     @pytest.mark.asyncio
     async def test_upstream_4xx_forwarded(self, client: AsyncClient, mock_upstream):

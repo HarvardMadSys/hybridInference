@@ -180,8 +180,8 @@ _inflight: dict[str, int] = {}
 _account_locks: dict[str, tuple[asyncio.Lock, int]] = {}
 
 #: Collections (their upstream URLs, from :func:`_collection_url`) this process
-#: has seen carry :data:`STRICT_MODE`, so a write to one is not preceded by a
-#: check each time.
+#: has seen carry :data:`STRICT_MODE`, so a query of, or a write to, one is not
+#: preceded by a check each time.
 #: Forgotten wholesale past :data:`_MAX_REMEMBERED`; a check is one request.
 _bounded_collections: set[str] = set()
 _MAX_REMEMBERED = 10_000
