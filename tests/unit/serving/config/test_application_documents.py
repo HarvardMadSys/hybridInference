@@ -13,13 +13,17 @@ from serving.config.distribution import get_active_distribution_config
 from serving.config.documents import (
     WITHHELD_COOKIE,
     DocumentError,
+    encode,
     get,
     inline_cookies,
+    parse,
     resolve_credentials,
     separate_secrets,
     validate,
     withhold_inline_cookies,
 )
+from serving.model_effort_capabilities import model_effort_domain
+from serving.servers.registry import register_from_models_document
 from serving.servers.routers import site_config
 from tests.fixtures.app_config_store import FakeAppConfigStore
 
@@ -150,6 +154,24 @@ def test_import_secret_names_never_depend_on_credential_values():
     )
     assert first == second
     assert list(first_secrets) == list(second_secrets)
+
+
+def test_a_saved_catalog_lists_a_routes_effort_levels_in_the_order_it_declares():
+    """A saved catalog keeps its key order, so a route's effort levels are listed as declared.
+
+    The command-line import and Admin's model and provider removals save the
+    whole catalog through ``encode``. Sorting its keys listed every route's
+    levels alphabetically, ``none`` between ``medium`` and ``xhigh``.
+    """
+    effort_map = {"none": "none", "low": "low", "medium": "high", "high": "high", "xhigh": "max"}
+    route = {"kind": "vllm", "base_url": "http://127.0.0.1:1", "reasoning_effort_map": effort_map}
+    document = {"models": [{"id": "reasoner", "name": "reasoner", "route": [route]}]}
+
+    router = FixedRouter()
+    register_from_models_document(router, parse(encode(document)))
+
+    adapters = [adapter for adapter, _weight in router.routes["reasoner"].adapters]
+    assert model_effort_domain(adapters) == list(effort_map)
 
 
 @pytest.mark.parametrize(
