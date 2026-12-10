@@ -221,20 +221,25 @@ msgid ""
 "(not when `max_tokens` cut it off). If no attempt conforms, the last "
 "reply is returned as is, and `metadata.structured_output` in the request "
 "log records the attempts. The check runs on the event loop, so it is "
-"bounded. It runs none of the schema's regexes or formats, and it does not "
-"apply a schema of more than 64 KiB of JSON text, 64 levels of nesting, "
-"8,192 objects and arrays, 1,000 members in one of them or 2,048 values in "
-"`enum` and `const`, nor one with a `$ref` other than a JSON pointer of up "
-"to 32 segments into the schema, a dynamic or recursive reference or "
+"bounded. It runs none of the schema's regexes or formats, and it does not"
+" apply a schema of more than 64 KiB of JSON text, 64 levels of nesting, "
+"8,192 objects and arrays, 1,000 members in one of them or 2,048 values in"
+" `enum` and `const`, nor one with a `$ref` other than a JSON pointer of "
+"up to 32 segments into the schema, a dynamic or recursive reference or "
 "anchor, an `$id` or `$schema` below its root, or `true` or `false` among "
 "the branches of an `anyOf` or `oneOf`. The checks of one request, its "
-"retries' included, stop after 5 ms of processor time or 10 ms of "
-"wall-clock time in all. A reply that is not checked against its schema is "
-"held only to being JSON, and the log records "
-"`structured_output_unchecked` with the reason. That leaves larger replies "
-"unchecked: past some 800 values in a list of three-property objects, or "
-"60 under a 20-way `anyOf`. An upstream that enforces the schema still "
-"does."
+"retries' included, stop after 5 ms of processor time or 10 ms of wall-"
+"clock time in all; building the check for a schema text not checked "
+"recently can take a few milliseconds more, outside that budget. A reply "
+"that is not checked against its schema is held only to being JSON, and "
+"`metadata.structured_output` counts it as conforming. The log records "
+"`structured_output_unchecked` with the reason; a schema refused when its "
+"check is built is logged then, not with each reply. The time limit leaves"
+" larger replies unchecked. How large depends on the machine and on the "
+"reply's shape: of the order of a few hundred small objects or a thousand "
+"integers, but only some ten items under a 20-way `anyOf` when each "
+"matches one of its last branches. An upstream that enforces the schema "
+"still does."
 msgstr ""
 "**结构化输出**。设置 `\"supports_structured_output\": true` 后，转发 "
 "`response_format`。网关自己也会检查回复：端点不支持该格式时，兼容 OpenAI 的 adapter "
@@ -243,14 +248,17 @@ msgstr ""
 "最多重试两次（被 `max_tokens` 截断的回复除外）。如果没有一次符合要求，就原样返回最后一次回复，请求日志的 "
 "`metadata.structured_output` 会记录这些尝试。这项检查在事件循环上运行，所以有上限。它不运行 schema "
 "里的正则表达式，也不检查格式；JSON 文本超过 64 KiB、嵌套超过 64 层、对象和数组共超过 8,192 个、其中一个的成员超过 "
-"1,000 个，或 `enum` 与 `const` 的值共超过 2,048 个的 schema 不会被应用；`$ref` 不是指向 schema "
-"内部、最多 32 段的 JSON pointer，含有动态或递归的引用或锚点，在根以下含有 `$id` 或 `$schema`，或者 "
-"`anyOf`、`oneOf` 的分支里有 `true` 或 `false` 的 schema 也不会。一个请求的各次检查（包括重试时的）合计用掉 "
-"5 ms 处理器时间或 10 ms 挂钟时间就停止。没有按 schema 检查的回复只要求是 JSON，日志会记录 "
-"`structured_output_unchecked` 及原因。这样较大的回复就不再检查：三个属性的对象组成的列表超过约 800 个值，或 "
-"20 路 `anyOf` 下超过约 60 个值。自己执行 schema 的上游仍会执行。"
+"1,000 个，或 `enum` 与 `const` 的值共超过 2,048 个的 schema 不会被应用；`$ref` 不是指向 schema"
+" 内部、最多 32 段的 JSON pointer，含有动态或递归的引用或锚点，在根以下含有 `$id` 或 `$schema`，或者 "
+"`anyOf`、`oneOf` 的分支里有 `true` 或 `false` 的 schema 也不会。一个请求的各次检查（包括重试时的）合计用掉"
+" 5 ms 处理器时间或 10 ms 挂钟时间就停止；为最近没有检查过的 schema "
+"文本构建检查，可能还要多花几毫秒，这部分不计入上述预算。没有按 schema 检查的回复只要求是 "
+"JSON，`metadata.structured_output` 会把它记为符合要求。日志会记录 "
+"`structured_output_unchecked` 及原因；在构建检查时就被拒绝的 schema "
+"只在构建时记录，不会随每个回复记录。这一时间限制使较大的回复得不到检查。多大取决于机器和回复的形状：量级是几百个小对象或一千个整数，但在 20 路"
+" `anyOf` 下，如果每一项都匹配最后几个分支之一，只有十项左右。自己执行 schema 的上游仍会执行。"
 
-#: ../developer/provider-adapters.md:391
+#: ../developer/provider-adapters.md:396
 msgid ""
 "**Concurrency.** Do not add a limiter. The gateway caps open requests per"
 " provider key and lowers the cap on 429 (see [Outbound "
@@ -262,11 +270,11 @@ msgstr ""
 "时降低上限（见[出站并发](routing.md#outbound-concurrency)）；像内置 adapter 一样，用 "
 "`apps/backend/serving/adapters/upstream_limiter.py` 提供的槽位包住上游调用即可。"
 
-#: ../developer/provider-adapters.md:397
+#: ../developer/provider-adapters.md:402
 msgid "Checklist"
 msgstr "检查清单"
 
-#: ../developer/provider-adapters.md:399
+#: ../developer/provider-adapters.md:404
 msgid ""
 "Return the OpenAI response shape from `format_response()`, with integer "
 "`UsageInfo` fields and a `finish_reason` of `stop`, `length`, "
@@ -275,7 +283,7 @@ msgstr ""
 "用 `format_response()` 返回 OpenAI 响应格式，`UsageInfo` 字段为整数，`finish_reason` 取 "
 "`stop`、`length`、`content_filter` 或 `tool_calls`。"
 
-#: ../developer/provider-adapters.md:402
+#: ../developer/provider-adapters.md:407
 msgid ""
 "Prefer provider-reported usage; fall back to `estimate_prompt_tokens()` "
 "and `estimate_text_tokens()`."
@@ -283,7 +291,7 @@ msgstr ""
 "优先使用 provider 报告的用量；没有时退回 `estimate_prompt_tokens()` 和 "
 "`estimate_text_tokens()`。"
 
-#: ../developer/provider-adapters.md:404
+#: ../developer/provider-adapters.md:409
 #, python-brace-format
 msgid ""
 "Stream SSE lines (`data: {json}\\n\\n`) with `format_stream_chunk()`. "
@@ -296,24 +304,24 @@ msgstr ""
 "token 时间以它为准），然后发送最后的用量块（`make_final_usage_chunk()`），最后是 "
 "`done_sentinel()`。跳过不是有效 JSON 的行。"
 
-#: ../developer/provider-adapters.md:408
+#: ../developer/provider-adapters.md:413
 msgid ""
 "Use `self.http.json_post_with_retry()` and give provider errors useful "
 "messages."
 msgstr "使用 `self.http.json_post_with_retry()`，并为 provider 的错误提供有用的消息。"
 
-#: ../developer/provider-adapters.md:410
+#: ../developer/provider-adapters.md:415
 msgid ""
 "Keep request and response shapes aligned with "
 "`apps/backend/serving/schemas.py`, and keep provider-specific logic out "
 "of shared code."
 msgstr "请求和响应的结构要与 `apps/backend/serving/schemas.py` 保持一致，provider 特有的逻辑不要放进共享代码。"
 
-#: ../developer/provider-adapters.md:413
+#: ../developer/provider-adapters.md:418
 msgid "Test streaming and non-streaming paths, including large prompts."
 msgstr "测试流式和非流式两条路径，包括超长提示词。"
 
-#: ../developer/provider-adapters.md:414
+#: ../developer/provider-adapters.md:419
 #, python-brace-format
 msgid ""
 "Put keys, cookies and endpoints in settings and reference them as "
@@ -321,7 +329,7 @@ msgid ""
 " the key they sit under."
 msgstr "把 key、cookie 和端点放在设置项中，用 `${NAME}` 引用；模型目录不接受内联凭据，并按凭据所在的键来识别它们。"
 
-#: ../developer/provider-adapters.md:417
+#: ../developer/provider-adapters.md:423
 msgid ""
 "For examples, read `apps/backend/serving/adapters/gemini.py` (a non-"
 "OpenAI format) and the `deepseek` profile in "

@@ -72,11 +72,12 @@ MAX_CHECKED_SCHEMA_CHARS = 64 * 1024
 #: may take time in proportion to the reply, as parsing it does, or to the
 #: schema, which :func:`_schema_past_limits` bounds. The limits are of the
 #: order of what the rest of an ordinary request takes of the loop, some 6 ms.
-#: The cost of the bound: a reply whose check needs more -- past some 800
-#: values in a list of three-property objects, 1,000 integers or 60 values
-#: under a 20-way ``anyOf`` -- is held only to being JSON, whether it conforms
-#: or not. An upstream that enforces the schema itself, where the route
-#: forwards it, still does.
+#: The cost of the bound: a reply whose check needs more is held only to being
+#: JSON, whether it conforms or not. How large such a reply is depends on the
+#: machine and on its shape: of the order of a few hundred small objects or a
+#: thousand integers, but some ten items under a 20-way ``anyOf`` when each
+#: matches one of its last branches. An upstream that enforces the schema
+#: itself, where the route forwards it, still does.
 _CHECK_PROCESSOR_SECONDS = 0.005
 _CHECK_WALL_SECONDS = 0.010
 
@@ -295,7 +296,11 @@ def _schema_mismatch(value: Any, wanted: RequestedFormat, budget: CheckBudget) -
 
 
 def _unchecked(reason: str) -> None:
-    """Log that a reply is held only to being JSON, not to its schema, and why."""
+    """Log why replies are held only to being JSON, not to their schema.
+
+    For each check that stops short of a verdict, but for a schema refused when
+    its check is built (:func:`_validator`) only then, not for each reply.
+    """
     logger.info(
         "structured_output_unchecked",
         extra={"event": "structured_output_unchecked", "reason": reason},
@@ -543,7 +548,8 @@ _GatewayValidator = create_validator_class(
 #: bound what the time limits cannot interrupt -- one keyword's own loop over
 #: its value, one reference looked up -- and the work of building a check, which
 #: a caller that sends a new schema text with every request makes the gateway
-#: do every time: a few milliseconds for 64 KiB (:func:`_schema_past_limits`).
+#: do every time: a few milliseconds for 64 KiB, on top of the request's time
+#: for its checks (:func:`_schema_past_limits`).
 _MAX_SCHEMA_DEPTH = 64
 _MAX_SCHEMA_NODES = 8_192
 _MAX_SCHEMA_MEMBERS = 1_000
