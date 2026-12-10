@@ -29,6 +29,7 @@ from serving.config.routewise_model_settings import model_routewise_setting_keys
 from serving.config.settings import get_settings
 from serving.exceptions import TwoFactorRequiredError
 from serving.pricing import PricingSchedule, effective_pricing
+from serving.reserved_models import ENV_RESERVED_MODELS
 from serving.servers.bootstrap import _EffectiveRouteRefreshState, _reload_effective_route_state
 from serving.servers.deps import AppServices, verify_admin_access
 from serving.servers.middleware.exception_handler import install_exception_handlers
@@ -8870,6 +8871,97 @@ async def test_one_confirmation_covers_the_role_and_the_keys_new_address(console
     assert op_store.get_user_by_id.await_count == 1
     verify_mock.assert_awaited_once()
     assert route_executor.routes["deepseek-v4-flash"].required_role == "pro"
+
+
+#: An application that API_KEY_AUTHORIZATION_RESERVED_MODELS reserves OPEN_MODEL's id for.
+RESERVING_APPLICATION = "agent.example.org"
+
+
+@pytest.fixture
+def reserved_open_model(monkeypatch):
+    """OPEN_MODEL's id reserved for an application, whose users it serves whatever its role."""
+    monkeypatch.setenv(ENV_RESERVED_MODELS, f"{RESERVING_APPLICATION}=deepseek-v4-flash")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("password", [None, "anything"], ids=["no-password", "a-password"])
+async def test_the_admin_token_creates_no_admin_only_model_an_application_reserved(
+    admin_client, reserved_open_model, password
+):
+    """A reserved model serves every user of its application whatever role it requires, so
+    an admin-only one is as open as a free one, and confirmed like one."""
+    client, op_store, route_executor, _fake_routewise, verify_mock = admin_client
+    provider_routes.log_admin_action.reset_mock()
+    body = {} if password is None else {"password": password}
+
+    response = await _create_open_model(client, op_store, "admin", **body)
+
+    assert response.status_code == 403, response.text
+    assert "admin token cannot confirm" in response.json()["detail"]
+    verify_mock.assert_not_awaited()
+    op_store.upsert_provider_route_candidate.assert_not_awaited()
+    assert "deepseek-v4-flash" not in route_executor.routes
+    refused = provider_routes.log_admin_action.await_args.kwargs
+    assert refused["action"] == "routing.provider_routes.model.create"
+    assert refused["success"] is False
+    assert refused["details"]["required_role"] == "admin"
+    assert refused["details"]["reserved_for"] == [RESERVING_APPLICATION]
+    assert refused["details"]["error"] == "the confirmation was refused (HTTP 403)"
+    assert dangerous_description(refused["action"], refused["details"]) == (
+        "created a model that accounts other than administrators may use"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_reserved_admin_only_model_is_asked_for_then_created(
+    console_admin, reserved_open_model
+):
+    client, op_store, route_executor, _fake_routewise, verify_mock = console_admin
+    provider_routes.log_admin_action.reset_mock()
+
+    asked = await _create_open_model(client, op_store, "admin")
+
+    assert asked.status_code == 403, asked.text
+    assert asked.json()["error_code"] == "ADMIN_CONFIRMATION_REQUIRED"
+    assert asked.json()["detail"].startswith(
+        "Creating a model that accounts other than administrators may use needs"
+    )
+    verify_mock.assert_not_awaited()
+    assert "deepseek-v4-flash" not in route_executor.routes
+
+    created = await _create_open_model(client, op_store, "admin", password=ADMIN_PASSWORD)
+
+    assert created.status_code == 200, created.text
+    verify_mock.assert_awaited_once()
+    assert route_executor.routes["deepseek-v4-flash"].required_role == "admin"
+    audited = provider_routes.log_admin_action.await_args.kwargs
+    assert audited["action"] == "routing.provider_routes.model.create"
+    assert audited["details"]["reserved_for"] == [RESERVING_APPLICATION]
+    assert dangerous_description(audited["action"], audited["details"]) == (
+        "created a model that accounts other than administrators may use"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reservations",
+    [f"{RESERVING_APPLICATION}=another-model", "=deepseek-v4-flash"],
+    ids=["another-model", "for-no-application"],
+)
+async def test_a_reservation_no_one_reaches_the_model_by_confirms_nothing(
+    admin_client, monkeypatch, reservations
+):
+    """Another model's reservation, or one naming no application, which no caller passes."""
+    monkeypatch.setenv(ENV_RESERVED_MODELS, reservations)
+    client, op_store, route_executor, _fake_routewise, verify_mock = admin_client
+    provider_routes.log_admin_action.reset_mock()
+
+    response = await _create_open_model(client, op_store, "admin")
+
+    assert response.status_code == 200, response.text
+    verify_mock.assert_awaited_once()
+    assert route_executor.routes["deepseek-v4-flash"].required_role == "admin"
+    assert "reserved_for" not in provider_routes.log_admin_action.await_args.kwargs["details"]
 
 
 # --- a model created under an earlier model's id does not keep who could use it --

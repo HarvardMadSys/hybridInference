@@ -342,7 +342,9 @@ def dangerous_description(action: str, details: Mapping[str, Any] | None) -> str
     if action in _RESTORED:
         return f"{_RESTORED[action]} with the {held} role" if held in RAISED_ROLES else None
     if action == _MODEL_CREATE:
-        if details.get("required_role", "admin") != "admin":
+        # A model reserved for an application (``reserved_for``) serves its
+        # users whatever its role.
+        if details.get("required_role", "admin") != "admin" or details.get("reserved_for"):
             return "created a model that accounts other than administrators may use"
         return "created a model with a route to its target"
     if action == _ROUTE_EDIT and details.get("verified") is True:

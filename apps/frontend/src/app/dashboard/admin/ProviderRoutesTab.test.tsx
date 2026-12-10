@@ -5743,23 +5743,45 @@ describe('ProviderRoutesTab', () => {
       expect(toast.success).toHaveBeenCalledWith('Model created');
     });
 
-    it('still asks about the keys alone for an admin-only model', async () => {
-      vi.mocked(createProviderRouteModel).mockRejectedValueOnce(
-        new APIError(
-          'ADMIN_CONFIRMATION_REQUIRED',
-          "Sending the provider's stored API keys where none of its routes sends them needs " +
-            'your confirmation: your password, or the code or single sign-on your account ' +
-            'confirms with.',
-          403,
-        ),
-      );
+    // The gateway asks to confirm an admin-only model when its route sends the
+    // keys somewhere new, or when an application has its id reserved, whose
+    // users reach it whatever its role.
+    it.each([
+      [
+        'its route sends the keys somewhere new',
+        "Sending the provider's stored API keys where none of its routes sends them needs " +
+          'your confirmation: your password, or the code or single sign-on your account ' +
+          'confirms with.',
+      ],
+      [
+        'an application has its id reserved',
+        'Creating a model that accounts other than administrators may use needs your ' +
+          'confirmation: your password, or the code or single sign-on your account confirms with.',
+      ],
+    ])('asks to confirm an admin-only model when %s, naming both reasons', async (_why, detail) => {
+      vi.mocked(createProviderRouteModel)
+        .mockRejectedValueOnce(new APIError('ADMIN_CONFIRMATION_REQUIRED', detail, 403))
+        .mockResolvedValueOnce(created);
 
       await createModelFor('admin');
+      const dialog = await screen.findByRole('dialog', { name: 'Confirm creating this model?' });
 
-      expect(
-        await screen.findByRole('dialog', { name: "Send the provider's keys to a new address?" }),
-      ).toBeInTheDocument();
       expect(screen.queryByRole('dialog', { name: prompt })).toBeNull();
+      expect(dialog).toHaveTextContent('https://openrouter.ai/api/v1');
+      expect(dialog).toHaveTextContent("none of the provider's routes uses yet");
+      expect(dialog).toHaveTextContent('an application has deepseek-v4-flash reserved');
+      fireEvent.change(within(dialog).getByLabelText('Your password'), {
+        target: { value: 'admin-password' },
+      });
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Create model' }));
+
+      await waitFor(() => expect(createProviderRouteModel).toHaveBeenCalledTimes(2));
+      const [first, second] = sentPayloads();
+      expect(first).not.toHaveProperty('password');
+      expect(first.required_role).toBe('admin');
+      expect(second).toEqual({ ...first, password: 'admin-password' });
+      await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+      expect(toast.success).toHaveBeenCalledWith('Model created');
     });
   });
 });

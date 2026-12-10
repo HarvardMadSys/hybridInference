@@ -59,6 +59,7 @@ from serving.exceptions import AdminConfirmationRequiredError
 from serving.http import UpstreamRedirectRefused, probe_session
 from serving.model_access import baseline_required_role
 from serving.model_effort_capabilities import adapter_effort_domain
+from serving.reserved_models import reserved_for
 from serving.schemas_admin import (
     CreateProviderRouteModelRequest,
     CreateProviderRouteRequest,
@@ -4369,7 +4370,9 @@ async def _verify_dry_run(
 #: host: the console tells the request for a confirmation by its error code,
 #: which a message matching another code's words would hide.
 _KEYS_ELSEWHERE = "Sending the provider's stored API keys where none of its routes sends them"
-#: What creating a model accounts other than administrators may use asks to confirm.
+#: What creating a model accounts other than administrators may use asks to confirm:
+#: one whose role is not ``admin``, or one reserved for an application, whose
+#: users reach it whatever its role (:mod:`serving.reserved_models`).
 _MODEL_FOR_OTHER_ACCOUNTS = "Creating a model that accounts other than administrators may use"
 #: What removing a catalog model with its last route asks to confirm.
 _CATALOG_MODEL_REMOVAL = "Removing a model from the model catalog with its last route"
@@ -5402,7 +5405,8 @@ async def _visibility_override_to_discard(op_store, model_id: str) -> dict[str, 
     would be open to whom that override opened the earlier one, whatever role
     it was created with. The new model drops it instead, as it drops the
     earlier model's capability overrides, so it is open to exactly the role it
-    is created with, which the administrator confirms unless it is ``admin``.
+    is created with, which the administrator confirms unless it is ``admin``
+    and the model is reserved for no application.
 
     An override stays while the stored model catalog lists the id, or cannot be
     read to show it does not: it may belong to a catalog model of that id that
@@ -5445,13 +5449,17 @@ async def create_provider_route_model(
     """Create a DB-backed runtime model with its first provider route.
 
     Its route is checked against the upstream first (:func:`_verify_for_save`).
-    A model whose ``required_role`` lets accounts other than administrators use
-    it is confirmed by the signed-in administrator first, as changing who may
-    use a model is (``PATCH /admin/models/{model_id}/visibility``): otherwise
-    removing a model's last route and creating it again would widen who may
-    use it unconfirmed. ``ADMIN_TOKEN`` cannot confirm, so it creates only
-    admin-only models. A visibility override an earlier model of the same id
-    left is dropped, so the model is open to exactly that role
+    A model that accounts other than administrators may use is confirmed by
+    the signed-in administrator first, as changing who may use a model is
+    (``PATCH /admin/models/{model_id}/visibility``): otherwise removing a
+    model's last route and creating it again would widen who may use it
+    unconfirmed. That is a model whose ``required_role`` is not ``admin``, and
+    one whose id ``API_KEY_AUTHORIZATION_RESERVED_MODELS`` reserves for an
+    application, which serves every user of that application whatever the
+    role (:mod:`serving.reserved_models`). ``ADMIN_TOKEN`` cannot confirm, so
+    it creates only admin-only models that no application has reserved. A
+    visibility override an earlier model of the same id left is dropped, so
+    the model is open to exactly that role
     (:func:`_visibility_override_to_discard`). What would refuse the model is
     checked before the confirmation, so a refused model spends none.
     """
@@ -5469,6 +5477,8 @@ async def create_provider_route_model(
     # Checked again under the model's transition lock, once confirmed.
     await _refuse_persisted_runtime_model_state(op_store, model_id)
     await _visibility_override_to_discard(op_store, model_id)
+    # The applications whose users the model serves whatever its role.
+    reserved = reserved_for(model_id)
     await _verify_for_save(
         request,
         op_store,
@@ -5479,13 +5489,14 @@ async def create_provider_route_model(
         password=payload.password,
         also_confirm=(
             None
-            if payload.required_role == "admin"
+            if payload.required_role == "admin" and not reserved
             else _AlsoConfirm(
                 action=_MODEL_FOR_OTHER_ACCOUNTS,
                 audited_as="routing.provider_routes.model.create",
                 details={
                     "model_id": model_id,
                     "required_role": payload.required_role,
+                    **({"reserved_for": reserved} if reserved else {}),
                     "route_id": candidate.route_id,
                     "upstream_provider": candidate.upstream_provider,
                     "base_url": candidate.base_url,
@@ -5581,6 +5592,8 @@ async def create_provider_route_model(
             "capabilities": _declared_capabilities(candidate.adapter),
             "deployment_type": candidate.adapter.config.deployment_type,
         }
+        if reserved:
+            details["reserved_for"] = reserved
         if discarded_override is not None:
             details["discarded_override_required_role"] = discarded_override.get("required_role")
         await log_admin_action(

@@ -43,15 +43,18 @@ API keys and sign administrator tokens, so protect database access and backups.
 - The same confirmation guards changing or resetting those settings on the
   Settings tab, raising an account's role, creating an API key for another
   account, changing who may use a model, creating a model that accounts other
-  than administrators may use, deleting a catalog model's last route (which
-  takes the model out of the model catalog, with who may use it), changing the
-  sign-up allowlist or the tiers a provider key serves, adding a custom provider
-  (its base URL receives the requests routed to it and the key stored for it),
-  deleting a built-in provider (which takes its routes out of the model
-  catalog), and muting the administrator-activity alerts. A model created in
-  Admin is open to exactly the role it is created with: it drops a visibility
-  override an earlier model of its id left, and a catalog model that may still
-  own such an override refuses it.
+  than administrators may use (one whose role is not `admin`, or one reserved
+  for an application, whose users reach it whatever its role), changing which
+  applications a model is reserved for, deleting a catalog model's last route
+  (which takes the model out of the model catalog, with who may use it),
+  changing the sign-up allowlist or the tiers a provider key serves, adding a
+  custom provider (its base URL receives the requests routed to it and the key
+  stored for it), deleting a built-in provider (which takes its routes out of
+  the model catalog), and muting the administrator-activity alerts. A model
+  created in Admin is open to exactly the role it is created with, and to the
+  users of an application that has it reserved: it drops a visibility override
+  an earlier model of its id left, and a catalog model that may still own such
+  an override refuses it.
   It guards every action that takes administrator access away too: taking
   the admin role from another administrator, and suspending, deleting,
   permanently deleting or rejecting one. Giving an account its role back is

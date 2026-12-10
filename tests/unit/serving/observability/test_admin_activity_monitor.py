@@ -380,6 +380,17 @@ def test_sending_a_models_requests_somewhere_new_is_dangerous(action, details, d
             {"model_id": "m", "required_role": "internal"},
             "created a model that accounts other than administrators may use",
         ),
+        # A model reserved for an application serves its users whatever its role.
+        (
+            "routing.provider_routes.model.create",
+            {"model_id": "m", "required_role": "admin", "reserved_for": ["agent.example.org"]},
+            "created a model that accounts other than administrators may use",
+        ),
+        (
+            "routing.provider_routes.model.create",
+            {"model_id": "m", "required_role": "admin", "reserved_for": []},
+            "created a model with a route to its target",
+        ),
         # Removing a model drops its overrides, the required role among them.
         (
             "routing.provider_routes.model.delete",

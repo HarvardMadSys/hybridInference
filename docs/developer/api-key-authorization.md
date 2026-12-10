@@ -90,10 +90,13 @@ role. Everything else still applies to the application's requests: the
 account's quota, its disabled models and every allowlist.
 
 Changes apply without a restart, and saving either setting asks the
-administrator to confirm: removing a reservation gives the model to every
-caller its role allows. An entry that names no application, which only an
-environment value can hold, keeps its model from everyone. An application
-with no secret reaches no reserved model.
+administrator to confirm: a reservation gives the model to every user of its
+application, and removing one gives the model to every caller its role allows.
+Creating a model under a reserved id in **Admin → Routing** asks for the same
+confirmation even when the model is for administrators only, and the admin
+token, which cannot confirm, creates no such model. An entry that names no
+application, which only an environment value can hold, keeps its model from
+everyone. An application with no secret reaches no reserved model.
 
 To replace a secret, list the new one beside the old, change the application,
 then remove the old one.

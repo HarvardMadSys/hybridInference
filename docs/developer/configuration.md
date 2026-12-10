@@ -202,7 +202,11 @@ port or scheme none of its routes uses asks you to confirm first, with a code,
 your password or a new single sign-on, as for the other guarded changes. So do
 creating a model whose visibility is wider than admins only, and deleting a
 catalog model's last route, which takes the model out of the model catalog with
-its required role. See [Routing](routing.md#api-endpoints).
+its required role. A model whose id `API_KEY_AUTHORIZATION_RESERVED_MODELS`
+reserves for an application is wider than admins only whatever its role, since
+every user of the application reaches it (see [Reserve models for an
+application](api-key-authorization.md#reserve-models-for-an-application)). See
+[Routing](routing.md#api-endpoints).
 
 A required role set on **Models** is kept by the model's id and can outlive the
 model. A model you create is open to exactly the role you give it: a role an

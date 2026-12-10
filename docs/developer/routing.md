@@ -745,9 +745,12 @@ that only asks is not.
 
 Two other writes need the same confirmation. Creating a model with a
 `required_role` other than `admin` opens it to accounts other than
-administrators, as changing who may use a model does; when its route would also
-send the keys somewhere new, one confirmation covers both. Deleting a catalog
-model's last route, with
+administrators, as changing who may use a model does, and so does creating one,
+whatever its role, under an id that `API_KEY_AUTHORIZATION_RESERVED_MODELS`
+reserves for an application, whose every user reaches it (the audit row's
+`reserved_for` names the applications); when its route would also send the keys
+somewhere new, one confirmation covers both. Deleting a catalog model's last
+route, with
 `POST .../provider-route-removals/{model_id}/{route_id}` or
 `DELETE .../provider-route-candidates/{model_id}/{route_id}`, takes the model
 out of `MODEL_CATALOG` with its overrides, its required role among them; the
@@ -756,7 +759,8 @@ failed `routing.provider_routes.model.create` or
 `routing.provider_routes.model.delete`. The last route of a model created in
 Admin is deleted without one.
 
-A created model is open to exactly its `required_role`. A visibility override
+A created model is open to exactly its `required_role`, and to the users of an
+application that has its id reserved. A visibility override
 (`PATCH /admin/models/{model_id}/visibility`) is kept by the model's id, and
 one that an earlier model of the id left is dropped when the model is created;
 the audit row's `discarded_override_required_role` names it. While

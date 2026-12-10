@@ -2065,7 +2065,11 @@ export function ProviderRoutesTab() {
       toast.success(model ? 'Model created' : 'Provider route added');
     };
     // A model accounts other than administrators may use is confirmed whether
-    // or not its route sends the provider's keys somewhere new.
+    // or not its route sends the provider's keys somewhere new. An admin-only
+    // model is confirmed too when an application has its id reserved, whose
+    // users reach it whatever its role, as well as when its route sends the
+    // keys somewhere new: the gateway does not say which, so its prompt names
+    // both.
     const visibleTo = MODEL_ROLE_OPTIONS.find((option) => option.value === newModelRequiredRole);
     const prompt: RouteSavePrompt | undefined =
       modelPayload && newModelRequiredRole !== 'admin'
@@ -2083,7 +2087,24 @@ export function ProviderRoutesTab() {
             confirmLabel: 'Create model',
             missingPassword: 'Enter your password to create this model.',
           }
-        : undefined;
+        : modelPayload
+          ? {
+              title: 'Confirm creating this model?',
+              body: (
+                <>
+                  Saving checks the route at{' '}
+                  <code className="text-[12px]">{routePayload.base_url}</code> with the
+                  provider&apos;s stored API keys. Creating the model needs your confirmation when
+                  that sends the keys to a host, port or scheme none of the provider&apos;s routes
+                  uses yet, or when an application has{' '}
+                  <code className="text-[12px]">{modelPayload.model_id}</code> reserved: a reserved
+                  model serves every user of that application, whatever role it requires.
+                </>
+              ),
+              confirmLabel: 'Create model',
+              missingPassword: 'Enter your password to create this model.',
+            }
+          : undefined;
     const failure = await performRouteSave(save, routePayload.base_url, prompt);
     if (failure) setCreateError(failure);
   };

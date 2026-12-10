@@ -3016,7 +3016,9 @@ class CreateProviderRouteModelRequest(CreateProviderRouteRequest):
         max_length=1024,
         description=(
             "The signed-in administrator's confirmation, needed when the model's required_role "
-            "lets accounts other than administrators use it, or when the route would send the "
+            "lets accounts other than administrators use it, when "
+            "API_KEY_AUTHORIZATION_RESERVED_MODELS reserves its id for an application, whose "
+            "users reach it whatever its role, or when the route would send the "
             "provider's stored API keys to a scheme, host and port none of its routes uses: "
             "their password, or an empty string when the account confirms with an authenticator "
             "code or a fresh single sign-on instead. Verify ignores it"

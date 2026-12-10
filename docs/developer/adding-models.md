@@ -3,9 +3,11 @@
 Add a model in **Admin → Routing → Create model**: choose its router, pricing,
 context and output limits, input capabilities, required role and first
 provider route, then verify the route and save. A required role other than
-admin opens the model to other accounts, so saving it asks you to confirm first,
-with a code, your password or a new single sign-on. Route edits apply across
-all backend processes without a restart.
+admin opens the model to other accounts, and so does an id that
+`API_KEY_AUTHORIZATION_RESERVED_MODELS` reserves for an application, whose users
+reach the model whatever its role. Saving such a model asks you to confirm
+first, with a code, your password or a new single sign-on. Route edits apply
+across all backend processes without a restart.
 
 A provider with its own protocol needs an adapter first; see
 [Writing a Provider Adapter](provider-adapters.md). Local inference servers use
