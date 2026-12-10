@@ -30,6 +30,7 @@ from serving.servers.middleware.error import install_error_handlers
 from serving.servers.routers import compat, completions, responses
 from tests.fixtures.structured_output import (
     MOST_CHECK_SECONDS,
+    chain_of,
     chain_under_items,
     exponential_schema,
     lift_limits,
@@ -174,6 +175,26 @@ async def test_a_long_reply_to_a_schema_costly_for_each_item_takes_a_few_millise
 
     await _ask(app, route, chain_under_items(12))
 
+    assert sum(taken) < MOST_CHECK_SECONDS
+
+
+@pytest.mark.parametrize("route", ROUTES)
+@pytest.mark.parametrize("keyword", ["anyOf", "not"])
+async def test_a_long_reply_described_at_each_level_on_the_way_back_takes_a_few_milliseconds(
+    monkeypatch, route, keyword
+):
+    production_limits(monkeypatch)
+    upstream = _Upstream()
+    app = _app(monkeypatch, upstream)
+    taken = time_checks(monkeypatch)
+    # The reply misses the last of 60 levels, and each anyOf, or every other
+    # not, describes it on the way back up, once its sub-checks are done,
+    # where the time was not checked: 25-115 ms a request.
+    reply = json.dumps(list(range(20_000)))
+    upstream.answer(reply)
+    gc.collect()
+
+    assert await _ask(app, route, chain_of(keyword)) == reply
     assert sum(taken) < MOST_CHECK_SECONDS
 
 

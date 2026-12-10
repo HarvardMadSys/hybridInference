@@ -6,11 +6,14 @@ from __future__ import annotations
 import gc
 import json
 import logging
+import random
 import time
 import urllib.request
+from collections import Counter
 from typing import Any
 
 import pytest
+from jsonschema import Draft202012Validator
 
 from serving.protocols import structured_output
 from serving.protocols.structured_output import (
@@ -25,8 +28,10 @@ from serving.protocols.structured_output import (
 )
 from tests.fixtures.structured_output import (
     MOST_CHECK_SECONDS,
+    chain_of,
     chain_under_items,
     exponential_schema,
+    nested_any_of,
     production_limits,
     time_checks,
 )
@@ -624,6 +629,119 @@ def test_true_and_false_still_decide_as_subschemas(schema, reply, conforms):
     assert check_reply(reply, _schema(schema)).ok is conforms
 
 
+# --- check_reply: a check with time left decides as jsonschema does --------------------------
+
+_KEYS = ("a", "b", "c")
+# No float equal to an integer: the gateway's uniqueItems tells 1 from 1.0.
+_SCALARS = (None, True, False, -1, 0, 1, 2, 0.5, 2.5, "", "a", "b", "ab")
+_TYPES = ("null", "boolean", "integer", "number", "string", "array", "object")
+
+
+def _random_value(rng: random.Random, depth: int = 3) -> Any:
+    roll = rng.random()
+    if depth and roll < 0.25:
+        return [_random_value(rng, depth - 1) for _ in range(rng.randrange(4))]
+    if depth and roll < 0.5:
+        return {key: _random_value(rng, depth - 1) for key in rng.sample(_KEYS, rng.randrange(4))}
+    return rng.choice(_SCALARS)
+
+
+def _random_schema(rng: random.Random, depth: int, references: list[str]) -> Any:
+    """A schema of up to three of the keywords the gateway applies, *depth* levels deep at most."""
+    if depth <= 0 or rng.random() < 0.2:
+        return rng.choice([True, False, {}, {"type": rng.choice(_TYPES)}])
+    schema: dict[str, Any] = {}
+    for _ in range(rng.randint(1, 3)):
+        schema.update(rng.choice(_RANDOM_KEYWORDS)(rng, depth - 1, references))
+    return schema
+
+
+def _random_branch(rng: random.Random, depth: int, references: list[str]) -> dict[str, Any]:
+    # The gateway does not apply true or false among the branches of anyOf or oneOf.
+    schema = _random_schema(rng, depth, references)
+    return schema if isinstance(schema, dict) else {"type": rng.choice(_TYPES)}
+
+
+#: Each makes one or more keywords for a schema ``depth`` levels deep at most.
+_RANDOM_KEYWORDS = [
+    lambda r, d, refs: {"type": r.choice(_TYPES) if r.random() < 0.7 else r.sample(_TYPES, 2)},
+    lambda r, d, refs: {"enum": [_random_value(r, 1) for _ in range(r.randint(1, 3))]},
+    lambda r, d, refs: {"const": _random_value(r, 1)},
+    lambda r, d, refs: {
+        r.choice(["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"]): r.choice(
+            [-1, 0, 1, 0.5]
+        )
+    },
+    lambda r, d, refs: {"multipleOf": r.choice([1, 2, 0.5])},
+    lambda r, d, refs: {
+        r.choice(
+            ["minLength", "maxLength", "minItems", "maxItems", "minProperties", "maxProperties"]
+        ): r.randrange(4)
+    },
+    lambda r, d, refs: {"uniqueItems": r.random() < 0.8},
+    lambda r, d, refs: {"required": r.sample(_KEYS, r.randint(1, 2))},
+    lambda r, d, refs: {"dependentRequired": {r.choice(_KEYS): r.sample(_KEYS, 1)}},
+    lambda r, d, refs: {
+        "properties": {key: _random_schema(r, d, refs) for key in r.sample(_KEYS, r.randint(1, 2))}
+    },
+    lambda r, d, refs: {"additionalProperties": _random_schema(r, d, refs)},
+    lambda r, d, refs: {"propertyNames": _random_schema(r, d, refs)},
+    lambda r, d, refs: {"items": _random_schema(r, d, refs)},
+    lambda r, d, refs: {
+        "prefixItems": [_random_schema(r, d, refs) for _ in range(r.randint(1, 2))]
+    },
+    lambda r, d, refs: {
+        "contains": _random_schema(r, d, refs),
+        **({"minContains": r.randrange(3)} if r.random() < 0.3 else {}),
+        **({"maxContains": r.randrange(3)} if r.random() < 0.3 else {}),
+    },
+    lambda r, d, refs: {"allOf": [_random_schema(r, d, refs) for _ in range(r.randint(1, 3))]},
+    lambda r, d, refs: {
+        r.choice(["anyOf", "oneOf"]): [_random_branch(r, d, refs) for _ in range(r.randint(1, 3))]
+    },
+    lambda r, d, refs: {"not": _random_schema(r, d, refs)},
+    lambda r, d, refs: {
+        keyword: _random_schema(r, d, refs)
+        for keyword in ("if", "then", "else")
+        if r.random() < 0.7
+    },
+    lambda r, d, refs: {"dependentSchemas": {r.choice(_KEYS): _random_schema(r, d, refs)}},
+    lambda r, d, refs: {"$ref": f"#/$defs/{r.choice(refs)}"} if refs else {},
+]
+
+
+def _random_document(rng: random.Random) -> dict[str, Any]:
+    """A schema with up to three definitions, each referring only to those after it."""
+    names = [f"d{i}" for i in range(rng.randrange(4))]
+    defs = {names[i]: _random_schema(rng, 3, names[i + 1 :]) for i in reversed(range(len(names)))}
+    schema = _random_schema(rng, 3, names)
+    if not isinstance(schema, dict):
+        schema = {"allOf": [schema]}
+    if defs:
+        schema["$defs"] = defs
+    return schema
+
+
+def test_a_check_with_time_left_decides_every_reply_as_jsonschema_does(monkeypatch):
+    # Random schemas of the keywords the gateway applies, each with a random
+    # reply: the time checks, the first error per keyword and the keywords the
+    # gateway applies its own way leave jsonschema's verdict as it is.
+    unchecked: list[str] = []
+    monkeypatch.setattr(structured_output, "_unchecked", unchecked.append)
+    rng = random.Random(20261210)
+    decided: Counter[bool] = Counter()
+    for _ in range(4_000):
+        schema, value = _random_document(rng), _random_value(rng)
+
+        mismatch = structured_output._schema_mismatch(value, _schema(schema), CheckBudget())
+
+        assert unchecked == [], schema
+        conforms = Draft202012Validator(schema).is_valid(value)
+        assert (mismatch is None) is conforms, (schema, value, mismatch)
+        decided[conforms] += 1
+    assert min(decided[True], decided[False]) > 1_000
+
+
 # --- with_instruction -----------------------------------------------------------------------
 
 
@@ -797,6 +915,25 @@ async def test_a_long_reply_to_a_schema_costly_for_each_item_takes_a_few_millise
     # 2**12 steps for each of 239 integers: a short schema within its limits.
     reply = json.dumps(list(range(239)))
     await _request(check_times, chain_under_items(12), reply, reply, reply)
+
+    assert sum(check_times) < MOST_CHECK_SECONDS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "schema",
+    [chain_of("anyOf"), chain_of("oneOf"), chain_of("not"), nested_any_of()],
+    ids=["anyOf-chain", "oneOf-chain", "not-chain", "nested-anyOf"],
+)
+async def test_a_long_reply_described_at_each_level_on_the_way_back_takes_a_few_milliseconds(
+    check_times, schema
+):
+    # The reply misses the last level, and each anyOf or oneOf above it, or
+    # every other not, describes the whole reply in its error once its
+    # sub-checks are done, where the time was not checked: 40-115 ms for
+    # these 20,000 integers.
+    reply = json.dumps(list(range(20_000)))
+    await _request(check_times, schema, reply, reply, reply)
 
     assert sum(check_times) < MOST_CHECK_SECONDS
 

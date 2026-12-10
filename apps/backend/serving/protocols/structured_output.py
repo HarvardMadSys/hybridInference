@@ -67,11 +67,15 @@ MAX_CHECKED_SCHEMA_CHARS = 64 * 1024
 #: loop's waits for the GIL or a processor. A schema can make jsonschema's
 #: work grow exponentially (an ``allOf`` of two ``$ref`` to the next level,
 #: thirty levels deep, is 2**30 steps), so a check that runs out stops at its
-#: next step -- a schema object, keyword or ``contains`` item -- and holds its
-#: reply only to being JSON, as it does the request's later replies. One step
-#: may take time in proportion to the reply, as parsing it does, or to the
-#: schema, which :func:`_schema_past_limits` bounds. The limits are of the
-#: order of what the rest of an ordinary request takes of the loop, some 6 ms.
+#: next step -- a schema object, keyword, error a keyword gives or
+#: ``contains`` item -- and holds its reply only to being JSON, as it does the
+#: request's later replies. The step under way when the time runs out
+#: finishes, so the checks can take one step longer than their limits. One
+#: step may take time in proportion to the schema, which
+#: :func:`_schema_past_limits` bounds, or to the reply: an error describes the
+#: part of the reply it is about, which can take up to a few times as long as
+#: parsing that part. The limits are of the order of what the rest of an
+#: ordinary request takes of the loop, some 6 ms.
 #: The cost of the bound: a reply whose check needs more is held only to being
 #: JSON, whether it conforms or not. How large such a reply is depends on the
 #: machine and on its shape: of the order of a few hundred small objects or a
@@ -486,11 +490,11 @@ _PASSED_WHEN_TRUE = frozenset({"items", "propertyNames", "additionalProperties"}
 def _applied(name: str, keyword: Callable[..., Any]) -> Callable[..., Any]:
     """Return *keyword* as the gateway applies it: while time is left, to its first error.
 
-    The time is checked at each keyword as well as at each schema object:
+    The time is checked at each keyword as well as at each schema object --
     ``contains`` applies the keywords it looked up once to every item of the
-    reply. One error is all a check needs, where jsonschema would gather a
-    keyword's every error inside an ``anyOf`` branch, each describing the
-    reply.
+    reply -- and at the error a keyword gives (:func:`_error_in_time`). One
+    error is all a check needs, where jsonschema would gather a keyword's
+    every error inside an ``anyOf`` branch, each describing the reply.
     """
     fits = _KEYWORD_SHAPES.get(name)
     passed_when_true = name in _PASSED_WHEN_TRUE
@@ -501,9 +505,30 @@ def _applied(name: str, keyword: Callable[..., Any]) -> Callable[..., Any]:
             raise _Unchecked(f"the schema's {name!r} is invalid")
         if passed_when_true and value is True:
             return ()
-        return islice(keyword(validator, value, instance, schema) or (), 1)
+        # map and islice add no frame to the stack, where a generator here
+        # would cut by a third how deep a schema's references can nest before
+        # the interpreter's recursion limit stops its check.
+        errors = keyword(validator, value, instance, schema) or ()
+        return islice(map(_error_in_time, errors), 1)
 
     return apply
+
+
+def _error_in_time(error: ValidationError) -> ValidationError:
+    """Hand on the error a keyword gave, if the check still has time left.
+
+    Building an error can take as long as describing the part of the reply it
+    is about, and jsonschema builds those of ``anyOf``, ``oneOf`` and ``not``
+    after their sub-checks: a reply that misses the end of a chain of them is
+    described at each level on the way back up. With the time checked at each
+    error, a check that runs out on the way back stops at its next level, as
+    it does on the way down.
+
+    Raises:
+        _Unchecked: The check's time is up.
+    """
+    _require_time_left()
+    return error
 
 
 _STOCK_KEYWORDS = Draft202012Validator.VALIDATORS

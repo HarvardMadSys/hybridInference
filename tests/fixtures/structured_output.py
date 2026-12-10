@@ -93,3 +93,27 @@ def chain_under_items(depth: int = 12) -> dict[str, Any]:
     defs = exponential_schema(depth)["$defs"]
     defs[f"d{depth}"] = {"type": "integer"}
     return {"$defs": defs, "type": "array", "items": {"$ref": "#/$defs/d0"}}
+
+
+def chain_of(keyword: str, levels: int = 60) -> dict[str, Any]:
+    """*levels* references in a row, each in one ``anyOf`` or ``oneOf`` branch or a ``not``, to a string.
+
+    A reply that is not a string misses the last level, and jsonschema builds
+    the error of each ``anyOf`` or ``oneOf`` level above it, or of every other
+    ``not``, after that level's sub-checks, describing the whole reply. Few
+    enough levels that the way down takes a fraction of a request's time.
+    """
+    defs: dict[str, Any] = {}
+    for i in range(levels):
+        reference = {"$ref": f"#/$defs/d{i + 1}"}
+        defs[f"d{i}"] = {keyword: reference if keyword == "not" else [reference]}
+    defs[f"d{levels}"] = {"type": "string"}
+    return {"$defs": defs, "$ref": "#/$defs/d0"}
+
+
+def nested_any_of(levels: int = 31) -> dict[str, Any]:
+    """A string's schema inside *levels* one-branch ``anyOf``: 31 fit in 64 levels of nesting."""
+    schema: dict[str, Any] = {"type": "string"}
+    for _ in range(levels):
+        schema = {"anyOf": [schema]}
+    return schema
