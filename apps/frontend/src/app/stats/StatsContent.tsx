@@ -393,17 +393,23 @@ function StatsBody({ stats }: { stats: PublicStats }) {
           id="stats-countries"
           title={t('stats.countries.title', 'Countries and territories')}
         >
-          {fill(
-            t(
-              'stats.countries.intro',
-              'Requests came from {count} countries and territories on {continents} continents.',
-            ),
-            { count: String(countries.total), continents: String(countries.continents) },
-          )}
-          {countriesSince &&
-            ` ${fill(t('stats.countries.since', 'Country counts start on {date}.'), {
-              date: f.date(countriesSince),
-            })}`}
+          {(() => {
+            const intro = fill(
+              t(
+                'stats.countries.intro',
+                'Requests came from {count} countries and territories on {continents} continents.',
+              ),
+              { count: String(countries.total), continents: String(countries.continents) },
+            );
+            if (!countriesSince) return intro;
+            // Joined in the catalog, as Chinese sentences take no space between them.
+            return fill(t('stats.countries.intro_and_since', '{intro} {since}'), {
+              intro,
+              since: fill(t('stats.countries.since', 'Country counts start on {date}.'), {
+                date: f.date(countriesSince),
+              }),
+            });
+          })()}
         </SectionHeading>
         <div className="grid items-start gap-4 lg:grid-cols-2">
           <Card>

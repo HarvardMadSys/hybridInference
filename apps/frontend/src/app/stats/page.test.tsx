@@ -197,10 +197,13 @@ describe('StatsPage', () => {
         .map((r) => r.firstChild?.textContent);
     expect(names()).toEqual(['glm-5.1', 'minimax-m3', 'Other models']);
     expect(body.getByRole('cell', { name: '600B' })).toBeInTheDocument();
+    // The rows are a table to assistive technology, named by their heading.
+    expect(body.getByRole('table', { name: 'Tokens per day, by model' })).toBeInTheDocument();
 
     fireEvent.click(body.getByRole('button', { name: 'Requests' }));
     expect(names()).toEqual(['minimax-m3', 'glm-5.1', 'Other models']);
     expect(body.getByRole('cell', { name: '6M' })).toBeInTheDocument();
+    expect(body.getByRole('table', { name: 'Requests per day, by model' })).toBeInTheDocument();
 
     fireEvent.focus(body.getByRole('img', { name: /^glm-5\.1, requests per day/ }));
     expect(body.getByRole('status')).toHaveTextContent('1 request');
@@ -319,8 +322,32 @@ describe('StatsPage', () => {
 
   it('reports a failed load without breaking the page', async () => {
     vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline')));
-    render(<StatsPage />);
+    const { container } = render(<StatsPage />);
     expect(await screen.findByText(/could not be loaded/)).toBeInTheDocument();
+    expect(container.querySelector('.animate-pulse')).toBeNull();
+  });
+
+  it('holds the page in place while the snapshot loads', async () => {
+    let answer: (response: unknown) => void = () => {};
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        () =>
+          new Promise((resolve) => {
+            answer = resolve;
+          }),
+      ),
+    );
+    const { container } = render(<StatsPage />);
+
+    expect(await screen.findByText('Loading usage stats…')).toBeInTheDocument();
+    // Placeholders where the tiles and first chart will be, hidden from screen readers.
+    const placeholder = container.querySelector('.animate-pulse');
+    expect(placeholder?.closest('[aria-hidden="true"]')).toBeInTheDocument();
+
+    answer({ ok: true, status: 200, json: async () => stats });
+    expect(await screen.findByText('832B')).toBeInTheDocument();
+    expect(container.querySelector('.animate-pulse')).toBeNull();
   });
 
   it('leaves out account tiles for snapshots made before they were counted', async () => {
@@ -356,7 +383,21 @@ describe('StatsPage, for a reader who chose Chinese', () => {
   });
 
   it('writes every section, number and name in Chinese', async () => {
-    mockFetch({ json: async () => ({ ...stats, models }) });
+    // More languages than the list shows, and country counts that start late,
+    // so the toggle and the start date are written too.
+    const codes = ['en', 'zh', 'ru', 'es', 'pt', 'ja', 'de', 'fr', 'ko', 'vi', 'id', 'it', 'pl'];
+    const languages = {
+      ...stats.languages,
+      items: codes.map((code, i) => ({ code, accounts: 400 - i })),
+    };
+    mockFetch({
+      json: async () => ({
+        ...stats,
+        models,
+        languages,
+        countries: { ...stats.countries, since: '2026-08-02' },
+      }),
+    });
     render(
       <LocaleProvider locale="zh-CN" catalog={zhCN as Catalog} moduleLocale="">
         <StatsContent />
@@ -379,6 +420,15 @@ describe('StatsPage, for a reader who chose Chinese', () => {
     expect(screen.getAllByText('美国').length).toBeGreaterThan(0);
     expect(screen.getByText('已通过的用户').nextElementSibling).toHaveTextContent('1,466');
     expect(screen.getByText('其他模型')).toBeInTheDocument();
+    // Chinese sentences join without a space between them.
+    expect(
+      screen.getByText(
+        '请求来自 6 个大洲的 83 个国家和地区。国家和地区的统计从 2026年8月2日 开始。',
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getAllByText('不完整的一周')).toHaveLength(3);
+    expect(screen.getByText('没有请求')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '显示全部 13 种语言' })).toBeInTheDocument();
 
     // No sentence escaped translation: runs of three or more English words
     // with no Chinese in them. Product and model names are shorter than that.

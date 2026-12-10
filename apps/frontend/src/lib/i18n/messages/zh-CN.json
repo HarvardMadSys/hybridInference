@@ -7041,6 +7041,10 @@
     "source": "Requests came from {count} countries and territories on {continents} continents.",
     "text": "请求来自 {continents} 个大洲的 {count} 个国家和地区。"
   },
+  "stats.countries.intro_and_since": {
+    "source": "{intro} {since}",
+    "text": "{intro}{since}"
+  },
   "stats.countries.legend": {
     "source": "Hover or tap a country on the map, or hover a code, for its name.",
     "text": "把鼠标移到或点按地图上的国家，或把鼠标移到代码上，可以看到名称。"
