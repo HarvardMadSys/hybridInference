@@ -13,8 +13,10 @@ tolerates the ones that do not:
   code fence or surrounded by prose is unwrapped, and only a reply that still
   does not parse, or does not match the schema, counts as a miss. The schema
   is the caller's and the check runs on the event loop, so it is bounded: the
-  caller's regexes are not run, references resolve only inside the schema, and
-  a check that would take too long holds the reply only to being JSON;
+  caller's regexes are not run, a schema past the limits of
+  ``_schema_past_limits`` is not applied, and the checks of one request share
+  a few milliseconds (``_CHECK_PROCESSOR_SECONDS``). A reply that cannot be
+  checked within them is held only to being JSON;
 * a miss is asked again, with the schema in the prompt
   (``with_instruction``), a bounded number of times before the last reply is
   returned as it is.
@@ -29,8 +31,10 @@ import math
 import re
 import time
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from itertools import islice
 from typing import TYPE_CHECKING, Any
+from urllib.parse import unquote
 
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import ValidationError
@@ -41,7 +45,7 @@ from referencing.jsonschema import DRAFT202012
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Iterator
 
 logger = get_logger(__name__)
 
@@ -57,12 +61,24 @@ _JSON_TYPES = ("json_schema", "json_object")
 #: caller's. Generous: a structured-output schema is usually a few KiB.
 MAX_CHECKED_SCHEMA_CHARS = 64 * 1024
 
-#: Event-loop time one reply check may take. A typical schema and reply take
-#: well under a millisecond, but a schema can make jsonschema's work grow
-#: exponentially (an ``allOf`` of two ``$ref`` to the next level, thirty levels
-#: deep, is 2**30 steps), so a check that runs out of time stops and holds the
-#: reply only to being JSON.
-_CHECK_SECONDS = 0.05
+#: Event-loop time all the schema checks of one request may take together,
+#: the first reply's and every retry's, however long the replies: processor
+#: time, the checks' own work, and wall-clock time, which also counts the
+#: loop's waits for the GIL or a processor. A schema can make jsonschema's
+#: work grow exponentially (an ``allOf`` of two ``$ref`` to the next level,
+#: thirty levels deep, is 2**30 steps), so a check that runs out stops at its
+#: next step -- a schema object, keyword or ``contains`` item -- and holds its
+#: reply only to being JSON, as it does the request's later replies. One step
+#: may take time in proportion to the reply, as parsing it does, or to the
+#: schema, which :func:`_schema_past_limits` bounds. The limits are of the
+#: order of what the rest of an ordinary request takes of the loop, some 6 ms.
+#: The cost of the bound: a reply whose check needs more -- past some 800
+#: values in a list of three-property objects, 1,000 integers or 60 values
+#: under a 20-way ``anyOf`` -- is held only to being JSON, whether it conforms
+#: or not. An upstream that enforces the schema itself, where the route
+#: forwards it, still does.
+_CHECK_PROCESSOR_SECONDS = 0.005
+_CHECK_WALL_SECONDS = 0.010
 
 #: The longest description of a schema mismatch a check keeps, for the log.
 _MAX_REASON_CHARS = 300
@@ -104,15 +120,31 @@ class RequestedFormat:
         except (TypeError, ValueError, RecursionError):
             return None
         if len(text) > MAX_CHECKED_SCHEMA_CHARS:
-            logger.info(
-                "structured_output_unchecked",
-                extra={
-                    "event": "structured_output_unchecked",
-                    "reason": f"schema of {len(text)} characters",
-                },
-            )
+            _unchecked(f"schema of {len(text)} characters")
             return None
         return text
+
+    @functools.cached_property
+    def _checked_validator(self) -> Any | None:
+        """The validator replies are held to (:func:`_validator`), or None.
+
+        Looked up once per request, so a retry does not build it again when
+        other requests' schemas have pushed it out of the cache.
+        """
+        text = self._checked_schema_text
+        return None if text is None else _validator(text)
+
+
+@dataclass
+class CheckBudget:
+    """The time one request's schema checks have left (:data:`_CHECK_PROCESSOR_SECONDS`).
+
+    :func:`conform_reply` makes one per request and checks every attempt's
+    reply out of it.
+    """
+
+    processor: float = field(default_factory=lambda: _CHECK_PROCESSOR_SECONDS)
+    wall: float = field(default_factory=lambda: _CHECK_WALL_SECONDS)
 
 
 @dataclass(frozen=True)
@@ -185,8 +217,14 @@ def _extract_json(text: str) -> Any:
     raise ValueError("no JSON value in the reply")
 
 
-def check_reply(content: Any, wanted: RequestedFormat) -> ReplyCheck:
-    """Check one reply's text against the format the request asked for."""
+def check_reply(
+    content: Any, wanted: RequestedFormat, budget: CheckBudget | None = None
+) -> ReplyCheck:
+    """Check one reply's text against the format the request asked for.
+
+    The schema check takes its time out of *budget*, the request's, or out of
+    a whole request's time of its own without one.
+    """
     if not isinstance(content, str) or not content.strip():
         return ReplyCheck(ok=False, reason="empty reply")
     try:
@@ -195,7 +233,7 @@ def check_reply(content: Any, wanted: RequestedFormat) -> ReplyCheck:
         return ReplyCheck(ok=False, reason="reply is not JSON")
     if wanted.kind == "json_object" and not isinstance(value, dict):
         return ReplyCheck(ok=False, reason="reply is not a JSON object")
-    mismatch = _schema_mismatch(value, wanted)
+    mismatch = _schema_mismatch(value, wanted, budget or CheckBudget())
     if mismatch is not None:
         return ReplyCheck(ok=False, reason=f"reply does not match the schema: {mismatch}")
     if _is_plain_json(content):
@@ -208,34 +246,39 @@ def check_reply(content: Any, wanted: RequestedFormat) -> ReplyCheck:
     return ReplyCheck(ok=True, content=unwrapped)
 
 
-def _schema_mismatch(value: Any, wanted: RequestedFormat) -> str | None:
+def _schema_mismatch(value: Any, wanted: RequestedFormat, budget: CheckBudget) -> str | None:
     """Describe how *value* misses the requested schema, or return None.
 
     None as well when the reply cannot be held to the schema: there is none,
-    it is too long or invalid, or applying it fails or runs out of time. None
-    of that is the reply's fault, so the reply is then held only to being
-    JSON.
+    it is too long, invalid or past the limits of :func:`_schema_past_limits`,
+    or applying it fails or runs out of the request's time. None of that is
+    the reply's fault, so the reply is then held only to being JSON.
     """
-    text = wanted._checked_schema_text
-    validator = _validator(text) if text is not None else None
+    validator = wanted._checked_validator
     if validator is None:
         return None
-    token = _check_deadline.set(time.monotonic() + _CHECK_SECONDS)
+    if budget.processor <= 0 or budget.wall <= 0:
+        _unchecked("the request's time for schema checks has run out")
+        return None
+    processor, wall = time.thread_time(), time.monotonic()
+    token = _check_deadline.set(
+        (
+            wall + min(budget.processor, budget.wall),
+            processor + budget.processor,
+            wall + budget.wall,
+        )
+    )
     try:
         error = next(iter(validator.iter_errors(value)), None)
     except Exception as exc:
         # The schema is the caller's: whatever applying it does -- run out of
         # time, recurse too deep, point at nothing -- is not the reply's fault.
-        logger.info(
-            "structured_output_unchecked",
-            extra={
-                "event": "structured_output_unchecked",
-                "reason": str(exc) if isinstance(exc, _Unchecked) else type(exc).__name__,
-            },
-        )
+        _unchecked(str(exc) if isinstance(exc, _Unchecked) else type(exc).__name__)
         return None
     finally:
         _check_deadline.reset(token)
+        budget.processor -= time.thread_time() - processor
+        budget.wall -= time.monotonic() - wall
     if error is None:
         return None
     message = error.message
@@ -244,19 +287,41 @@ def _schema_mismatch(value: Any, wanted: RequestedFormat) -> str | None:
     return message
 
 
+def _unchecked(reason: str) -> None:
+    """Log that a reply is held only to being JSON, not to its schema, and why."""
+    logger.info(
+        "structured_output_unchecked",
+        extra={"event": "structured_output_unchecked", "reason": reason},
+    )
+
+
 class _Unchecked(Exception):
     """Applying the schema to a reply stopped before it reached a verdict."""
 
 
-#: When the reply check in progress has to stop (``time.monotonic``).
-_check_deadline: ContextVar[float] = ContextVar(
-    "structured_output_check_deadline", default=math.inf
+#: When the reply check in progress has to stop: ``(early, processor, wall)``.
+#: ``processor`` is read against ``time.thread_time``, the others against
+#: ``time.monotonic``. Before ``early`` neither can have been reached, as a
+#: thread takes no more processor time than passes.
+_check_deadline: ContextVar[tuple[float, float, float]] = ContextVar(
+    "structured_output_check_deadline", default=(math.inf, math.inf, math.inf)
 )
 
 
 def _require_time_left() -> None:
-    """Raise ``_Unchecked`` once the reply check in progress has run out of time."""
-    if time.monotonic() > _check_deadline.get():
+    """Raise ``_Unchecked`` once the reply check in progress has run out of time.
+
+    Until ``early`` neither limit can have been reached, so the processor
+    clock, slower to read, is read only after it. It is then read before the
+    wall clock and compared first: a step that overran both limits counts
+    against the check's own work, not as a wait.
+    """
+    early, processor, wall = _check_deadline.get()
+    if time.monotonic() <= early:
+        return
+    if time.thread_time() > processor:
+        raise _Unchecked("the check ran out of processor time")
+    if time.monotonic() > wall:
         raise _Unchecked("the check ran out of time")
 
 
@@ -308,6 +373,26 @@ def _unique_items(validator: Any, unique: Any, instance: Any, schema: Any) -> An
             yield ValidationError("the array has non-unique elements")
             return
         seen.add(key)
+
+
+class _TimedItems(list):
+    """A reply's array whose items each check the time as they are read (:func:`_contains`)."""
+
+    def __iter__(self) -> Iterator[Any]:
+        for item in super().__iter__():
+            _require_time_left()
+            yield item
+
+
+def _contains(validator: Any, contains: Any, instance: Any, schema: Any) -> Any:
+    """``contains``, checking the time at each item of the reply.
+
+    jsonschema applies its schema to each item with the keywords it looked up
+    once, and ``true``, ``false`` or a schema without keywords has none.
+    """
+    if isinstance(instance, list):
+        instance = _TimedItems(instance)
+    return _STOCK_KEYWORDS["contains"](validator, contains, instance, schema)
 
 
 def _is_schema(value: Any) -> bool:
@@ -380,13 +465,31 @@ _KEYWORD_SHAPES: dict[str, Callable[[Any], bool]] = {
 }
 
 
-def _shape_checked(name: str, keyword: Callable[..., Any]) -> Callable[..., Any]:
-    fits = _KEYWORD_SHAPES[name]
+#: Keywords that ``true`` makes pass whatever the reply holds. jsonschema
+#: would still apply it to each item or property of the reply, in a loop no
+#: time check interrupts.
+_PASSED_WHEN_TRUE = frozenset({"items", "propertyNames", "additionalProperties"})
+
+
+def _applied(name: str, keyword: Callable[..., Any]) -> Callable[..., Any]:
+    """Return *keyword* as the gateway applies it: while time is left, to its first error.
+
+    The time is checked at each keyword as well as at each schema object:
+    ``contains`` applies the keywords it looked up once to every item of the
+    reply. One error is all a check needs, where jsonschema would gather a
+    keyword's every error inside an ``anyOf`` branch, each describing the
+    reply.
+    """
+    fits = _KEYWORD_SHAPES.get(name)
+    passed_when_true = name in _PASSED_WHEN_TRUE
 
     def apply(validator: Any, value: Any, instance: Any, schema: Any) -> Any:
-        if not fits(value):
+        _require_time_left()
+        if fits is not None and not fits(value):
             raise _Unchecked(f"the schema's {name!r} is invalid")
-        return keyword(validator, value, instance, schema)
+        if passed_when_true and value is True:
+            return ()
+        return islice(keyword(validator, value, instance, schema) or (), 1)
 
     return apply
 
@@ -406,12 +509,13 @@ _STOCK_KEYWORDS = Draft202012Validator.VALIDATORS
 #: ``format`` is an annotation: no format checker is given, so no format,
 #: ``regex`` included, is checked.
 _KEYWORDS: dict[str, Callable[..., Any]] = {
-    name: _shape_checked(name, keyword) if name in _KEYWORD_SHAPES else keyword
+    name: _applied(name, keyword)
     for name, keyword in {
         **_STOCK_KEYWORDS,
         "pattern": _not_applied,
         "patternProperties": _not_applied,
         "additionalProperties": _additional_properties,
+        "contains": _contains,
         "unevaluatedItems": _not_applied,
         "unevaluatedProperties": _not_applied,
         "uniqueItems": _unique_items,
@@ -427,36 +531,133 @@ _GatewayValidator = create_validator_class(
 )
 
 
+#: Limits on the schemas replies are held to, far past what a structured-output
+#: schema needs. A schema past one holds its replies only to being JSON. They
+#: bound what the time limits cannot interrupt -- one keyword's own loop over
+#: its value, one reference looked up -- and the work of building a check, which
+#: a caller that sends a new schema text with every request makes the gateway
+#: do every time: a few milliseconds for 64 KiB (:func:`_schema_past_limits`).
+_MAX_SCHEMA_DEPTH = 64
+_MAX_SCHEMA_NODES = 8_192
+_MAX_SCHEMA_MEMBERS = 1_000
+_MAX_LITERAL_VALUES = 2_048
+_MAX_POINTER_SEGMENTS = 32
+
+#: Keywords whose schema is not applied: ``$schema`` switches jsonschema to
+#: that dialect's own keywords, regexes among them; an ``$id`` below the root,
+#: or a dynamic or recursive reference or anchor, makes referencing search the
+#: whole schema for what a reference names, at each use. The root's ``$schema``
+#: and ``$id`` are dropped instead (:func:`_validator`).
+_UNAPPLIED_KEYWORDS = frozenset(
+    {"$schema", "$id", "$dynamicRef", "$dynamicAnchor", "$recursiveRef", "$recursiveAnchor"}
+)
+_LIMITED_KEYWORDS = _UNAPPLIED_KEYWORDS | {"$ref", "anyOf", "oneOf"}
+_CONTAINERS = (dict, list)
+
+
+def _schema_past_limits(schema: Any) -> str | None:
+    """Return which limit on the schemas replies are held to *schema* is past, or None.
+
+    One pass over it, without recursion, that reads each object and array once
+    and stops at the first limit passed:
+
+    * how deeply they nest, how many there are -- objects, so ``$ref`` too --
+      and how many members each has, which bounds a keyword's own loop over
+      its value (``type``, ``required``, ``properties``, an ``allOf`` of
+      ``true``);
+    * how many values ``enum`` and ``const`` hold in all, each compared with a
+      part of the reply;
+    * a ``$ref`` is ``#`` or a JSON pointer from the root of at most
+      :data:`_MAX_POINTER_SEGMENTS` segments: referencing's walk down a pointer
+      is quadratic in its length, and a reference to an anchor searches the
+      whole schema at each use;
+    * none of :data:`_UNAPPLIED_KEYWORDS`;
+    * no ``true`` or ``false`` among the branches of an ``anyOf`` or ``oneOf``:
+      jsonschema applies a boolean schema without asking for its keywords, so
+      without a time check, and describes the reply at each one that fails.
+
+    Every object counts and every key is read as a keyword, inside ``enum``
+    values and as a property's name too, so a schema can be refused for what
+    is only data in it: its replies are then held to less than they could be,
+    never to more.
+    """
+    nodes = literals = 0
+    stack: list[tuple[Any, int, bool]] = []
+    if isinstance(schema, _CONTAINERS):
+        stack.append((schema, 1, False))
+    while stack:
+        node, depth, literal = stack.pop()
+        nodes += 1
+        if nodes > _MAX_SCHEMA_NODES:
+            return f"schema of more than {_MAX_SCHEMA_NODES} objects and arrays"
+        if depth > _MAX_SCHEMA_DEPTH:
+            return f"schema nested more than {_MAX_SCHEMA_DEPTH} deep"
+        if len(node) > _MAX_SCHEMA_MEMBERS:
+            return f"schema with an object or array of more than {_MAX_SCHEMA_MEMBERS} members"
+        if literal:
+            literals += len(node)
+            if literals > _MAX_LITERAL_VALUES:
+                return f"schema with more than {_MAX_LITERAL_VALUES} values in enum and const"
+        depth += 1
+        if isinstance(node, list):
+            stack += [(item, depth, literal) for item in node if isinstance(item, _CONTAINERS)]
+            continue
+        for key, value in node.items():
+            if key in _LIMITED_KEYWORDS and (reason := _keyword_past_limits(key, value)):
+                return reason
+            if isinstance(value, _CONTAINERS):
+                stack.append((value, depth, literal or key in ("enum", "const")))
+    return None
+
+
+def _keyword_past_limits(key: str, value: Any) -> str | None:
+    """Return which limit of :func:`_schema_past_limits` one keyword is past, or None."""
+    if key == "$ref":
+        # Counted as referencing reads it: percent-decoded, then split.
+        if value == "#" or (
+            isinstance(value, str)
+            and value.startswith("#/")
+            and unquote(value).count("/") <= _MAX_POINTER_SEGMENTS
+        ):
+            return None
+        return "schema with a $ref that is not a short JSON pointer into it"
+    if key in ("anyOf", "oneOf"):
+        # A list too long is refused when it is reached, before it is read.
+        if (
+            isinstance(value, list)
+            and len(value) <= _MAX_SCHEMA_MEMBERS
+            and any(isinstance(branch, bool) for branch in value)
+        ):
+            return f"schema with true or false among the branches of {key}"
+        return None
+    return f"schema with {key}"
+
+
 @functools.lru_cache(maxsize=64)
 def _validator(schema_text: str) -> Any | None:
     """Return the gateway's validator for a schema, or None when it holds replies only to JSON.
 
     Keyed by the schema's JSON text: a batch sends one schema thousands of
-    times. The schema's own ``$schema`` is dropped -- the check is draft
-    2020-12 with the gateway's keywords -- and a schema that names a dialect
-    anywhere else is not used: jsonschema switches to its stock validator, and
-    so to the keywords the gateway does not apply, for a schema object that
-    names one. References resolve only inside the schema: jsonschema would
-    fetch a remote ``$ref`` itself, from wherever it points, on the event loop
-    and with no timeout.
+    times. The schema's own ``$schema`` and ``$id`` are dropped -- the check
+    is draft 2020-12 with the gateway's keywords, and references resolve
+    within the schema, from its root -- and a schema past the limits of
+    :func:`_schema_past_limits` is not used. A reference never leaves the
+    schema: jsonschema would fetch a remote ``$ref`` itself, from wherever it
+    points, on the event loop and with no timeout.
     """
     schema = json.loads(schema_text)
     if isinstance(schema, dict):
         schema.pop("$schema", None)
-    if '"$schema"' in json.dumps(schema):
-        logger.info(
-            "structured_output_unchecked",
-            extra={"event": "structured_output_unchecked", "reason": "schema names a dialect"},
-        )
+        schema.pop("$id", None)
+    reason = _schema_past_limits(schema)
+    if reason is not None:
+        _unchecked(reason)
         return None
     try:
         resolver = Registry().resolver_with_root(DRAFT202012.create_resource(schema))
         return _GatewayValidator(schema, format_checker=None, _resolver=resolver)
     except Exception as exc:
-        logger.info(
-            "structured_output_unchecked",
-            extra={"event": "structured_output_unchecked", "reason": type(exc).__name__},
-        )
+        _unchecked(type(exc).__name__)
         return None
 
 
@@ -547,9 +748,11 @@ async def conform_reply(
     When no attempt conforms, or a retry fails outright, the last reply the
     caller could have been given is returned unchanged: the gateway never
     turns a reply into an error just because it is not the requested shape.
+    Every attempt's reply is checked out of one :class:`CheckBudget`.
     """
     attempts = 1
-    check = check_reply(reply_content(response)[0], wanted)
+    budget = CheckBudget()
+    check = check_reply(reply_content(response)[0], wanted, budget)
     while not check.ok and attempts <= MAX_STRUCTURED_RETRIES and worth_retrying(response):
         logger.info(
             "structured_output_retry",
@@ -565,7 +768,7 @@ async def conform_reply(
             break
         attempts += 1
         response = candidate
-        check = check_reply(reply_content(response)[0], wanted)
+        check = check_reply(reply_content(response)[0], wanted, budget)
     if (
         check.ok
         and check.content is not None

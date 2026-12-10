@@ -374,7 +374,20 @@ self.http         # AsyncHTTPClient (apps/backend/serving/http.py), shared
   and a non-streaming reply that is not valid JSON for the schema is retried up
   to twice with the schema in the prompt (not when `max_tokens` cut it off).
   If no attempt conforms, the last reply is returned as is, and
-  `metadata.structured_output` in the request log records the attempts.
+  `metadata.structured_output` in the request log records the attempts. The
+  check runs on the event loop, so it is bounded. It runs none of the schema's
+  regexes or formats, and it does not apply a schema of more than 64 KiB of
+  JSON text, 64 levels of nesting, 8,192 objects and arrays, 1,000 members in
+  one of them or 2,048 values in `enum` and `const`, nor one with a `$ref`
+  other than a JSON pointer of up to 32 segments into the schema, a dynamic or
+  recursive reference or anchor, an `$id` or `$schema` below its root, or
+  `true` or `false` among the branches of an `anyOf` or `oneOf`. The checks of
+  one request, its retries' included, stop after 5 ms of processor time or
+  10 ms of wall-clock time in all. A reply that is not checked against its
+  schema is held only to being JSON, and the log records
+  `structured_output_unchecked` with the reason. That leaves larger replies
+  unchecked: past some 800 values in a list of three-property objects, or 60
+  under a 20-way `anyOf`. An upstream that enforces the schema still does.
 - **Concurrency.** Do not add a limiter. The gateway caps open requests per
   provider key and lowers the cap on 429 (see
   [Outbound concurrency](routing.md#outbound-concurrency)); wrap your upstream

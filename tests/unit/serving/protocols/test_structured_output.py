@@ -3,7 +3,9 @@ how a miss is asked again, and that a reply is never turned into an error."""
 
 from __future__ import annotations
 
+import gc
 import json
+import logging
 import time
 import urllib.request
 from typing import Any
@@ -14,11 +16,19 @@ from serving.protocols import structured_output
 from serving.protocols.structured_output import (
     MAX_CHECKED_SCHEMA_CHARS,
     MAX_STRUCTURED_RETRIES,
+    CheckBudget,
     RequestedFormat,
     check_reply,
     conform_reply,
     requested_format,
     with_instruction,
+)
+from tests.fixtures.structured_output import (
+    MOST_CHECK_SECONDS,
+    chain_under_items,
+    exponential_schema,
+    production_limits,
+    time_checks,
 )
 
 SCHEMA = {
@@ -241,26 +251,33 @@ def test_a_remote_reference_is_not_fetched(monkeypatch):
     assert check.ok
 
 
-def test_a_schema_whose_check_grows_exponentially_stops_in_time():
-    # allOf of two references to the next level: 2**30 steps.
-    depth = 30
-    defs: dict[str, Any] = {
-        f"d{i}": {"allOf": [{"$ref": f"#/$defs/d{i + 1}"}, {"$ref": f"#/$defs/d{i + 1}"}]}
-        for i in range(depth)
-    }
-    defs[f"d{depth}"] = {"type": "object"}
-
-    elapsed, check = _timed_check('{"a": 1}', _schema({"$defs": defs, "$ref": "#/$defs/d0"}))
-
-    assert elapsed < 2.0
-    assert check.ok
+@pytest.mark.parametrize(
+    "spent", [CheckBudget(processor=0.0), CheckBudget(wall=0.0)], ids=["processor", "wall"]
+)
+def test_a_spent_budget_holds_the_reply_only_to_being_json(spent):
+    assert check_reply('{"answer": "E"}', STRICT, spent).ok
+    assert not check_reply("prose", STRICT, spent).ok
 
 
-def test_a_check_out_of_time_holds_the_reply_only_to_being_json(monkeypatch):
-    monkeypatch.setattr(structured_output, "_CHECK_SECONDS", -1.0)
+def test_a_check_takes_its_time_out_of_the_budget_it_is_given():
+    budget = CheckBudget()
+    processor, wall = budget.processor, budget.wall
 
-    assert check_reply('{"answer": "E"}', STRICT).ok
-    assert not check_reply("prose", STRICT).ok
+    assert not check_reply('{"answer": "E"}', STRICT, budget).ok
+    assert budget.processor < processor
+    assert budget.wall < wall
+
+
+def test_a_step_past_both_limits_is_out_of_processor_time_not_waiting(caplog):
+    caplog.set_level(logging.INFO, logger=structured_output.__name__)
+
+    assert check_reply('{"answer": "E"}', STRICT, CheckBudget(processor=1e-9, wall=1e-9)).ok
+
+    assert [
+        record.reason
+        for record in caplog.records
+        if record.getMessage() == "structured_output_unchecked"
+    ] == ["the check ran out of processor time"]
 
 
 @pytest.mark.parametrize(
@@ -331,12 +348,224 @@ def test_a_schema_too_long_to_check_holds_the_reply_only_to_being_json():
 
 
 def test_a_long_mismatch_is_described_briefly():
-    wanted = _schema({"enum": [f"value-{i}" for i in range(2_000)]})
+    wanted = _schema({"enum": [f"value-{i}" for i in range(1_000)]})
 
     check = check_reply('"nope"', wanted)
 
     assert not check.ok
     assert len(check.reason) < 400
+
+
+# --- check_reply: the limits on the schemas replies are held to ------------------------------
+
+
+def _nested(levels: int) -> dict[str, Any]:
+    """Arrays of arrays, *levels* schema objects deep, of integers."""
+    schema: dict[str, Any] = {"type": "integer"}
+    for _ in range(levels - 1):
+        schema = {"type": "array", "items": schema}
+    return schema
+
+
+def _nested_miss(levels: int) -> str:
+    return "[" * (levels - 1) + '"x"' + "]" * (levels - 1)
+
+
+def _with_containers(count: int) -> dict[str, Any]:
+    """An integer's schema of *count* objects and arrays in all, most of them empty arrays."""
+    rows: list[list[Any]] = []
+    left = count - 2  # the schema itself and its list of rows
+    while left:
+        rows.append([[] for _ in range(min(left - 1, 999))])
+        left -= 1 + len(rows[-1])
+    return {"type": "integer", "$comment": rows}
+
+
+def _pointer(segments: int) -> dict[str, Any]:
+    """An integer's schema behind a ``$ref`` of *segments* (even) JSON-pointer segments."""
+    target: dict[str, Any] = {"type": "integer"}
+    for _ in range(segments // 2):
+        target = {"$defs": {"a": target}}
+    return {**target, "$ref": "#" + "/$defs/a" * (segments // 2)}
+
+
+def _literals(count: int) -> dict[str, Any]:
+    """An integer's schema with *count* values in its enums."""
+    enums = [list(range(start, min(start + 1_000, count))) for start in range(0, count, 1_000)]
+    return {"type": "integer", "anyOf": [{"enum": values} for values in enums]}
+
+
+def _deep_pointer() -> dict[str, Any]:
+    # 63 KB: a $ref down 5,800 levels of "if", to nowhere. referencing walks a
+    # pointer in time quadratic in its length: 0.2 s at each use.
+    inner: dict[str, Any] = {}
+    for _ in range(5_800):
+        inner = {"if": inner}
+    return {"$defs": {"a": inner}, "$ref": "#/$defs/a" + "/if" * 5_800 + "/nope"}
+
+
+def _anchor_references(properties: int = 1_000) -> dict[str, Any]:
+    # Each use of a reference to an anchor searches the whole schema for it.
+    return {
+        "$defs": {"o": {"$anchor": "o", "type": "integer"}},
+        "properties": {f"p{i}": {"$ref": "#o"} for i in range(properties)},
+        "required": ["missing"],
+    }
+
+
+#: Schemas past the limits of ``_schema_past_limits``, with a reply each that misses them.
+PAST_THE_LIMITS = {
+    "nested-65-deep": (_nested(65), _nested_miss(65)),
+    "8193-objects-and-arrays": (_with_containers(8_193), '"x"'),
+    "1001-members": ({"type": "object", "required": [f"p{i}" for i in range(1_001)]}, "{}"),
+    "2049-enum-values": (_literals(2_049), "-1"),
+    "64-kib-enum": ({"enum": [0] * 21_000}, "5"),
+    "34-pointer-segments": (_pointer(34), '"x"'),
+    "deep-pointer": (_deep_pointer(), "{}"),
+    "anchor-reference": (_anchor_references(), "{}"),
+    "remote-reference": ({"$ref": "https://schemas.example/other.json"}, "{}"),
+    "dynamic-reference": (
+        {"$dynamicRef": "#node", "$defs": {"n": {"$dynamicAnchor": "node", "type": "string"}}},
+        "5",
+    ),
+    "dynamic-anchor": ({"$dynamicAnchor": "node", "type": "string"}, "5"),
+    "recursive-reference": ({"$recursiveRef": "#", "type": "string"}, "5"),
+    "recursive-anchor": ({"$recursiveAnchor": True, "type": "string"}, "5"),
+    "nested-id": ({"$defs": {"s": {"$id": "s.json"}}, "type": "string"}, "5"),
+    "nested-dialect": ({"$defs": {"s": {"$schema": "x"}}, "type": "string"}, "5"),
+    "false-among-anyOf": ({"anyOf": [False, {"type": "string"}]}, "5"),
+    "true-among-oneOf": ({"oneOf": [{"type": "string"}, True], "type": "string"}, "5"),
+}
+
+
+@pytest.mark.parametrize(("schema", "miss"), PAST_THE_LIMITS.values(), ids=PAST_THE_LIMITS)
+def test_a_schema_past_the_limits_holds_the_reply_only_to_being_json(schema, miss):
+    wanted = _schema(schema)
+
+    assert check_reply(miss, wanted).ok
+    assert not check_reply("prose", wanted).ok
+
+
+#: Schemas at the limits, still applied: each reply misses its schema.
+AT_THE_LIMITS = {
+    "nested-64-deep": (_nested(64), _nested_miss(64)),
+    "8192-objects-and-arrays": (_with_containers(8_192), '"x"'),
+    "1000-members": ({"type": "object", "required": [f"p{i}" for i in range(1_000)]}, "{}"),
+    "2048-enum-values": (_literals(2_048), "-1"),
+    "32-pointer-segments": (_pointer(32), '"x"'),
+    "percent-encoded-pointer": ({**_pointer(2), "$ref": "#/%24defs/a"}, '"x"'),
+}
+
+
+@pytest.mark.parametrize(("schema", "miss"), AT_THE_LIMITS.values(), ids=AT_THE_LIMITS)
+def test_a_schema_at_the_limits_is_still_applied(schema, miss):
+    assert "schema" in check_reply(miss, _schema(schema)).reason
+
+
+ADDRESS = {
+    "type": "object",
+    "properties": {"street": {"type": "string"}, "city": {"type": "string"}},
+    "required": ["street", "city"],
+}
+
+#: Ordinary schemas, each with a reply that conforms and one that misses.
+ORDINARY = {
+    "nested": (
+        {
+            "$defs": {
+                "Address": ADDRESS,
+                "Person": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "age": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+                        "address": {"$ref": "#/$defs/Address"},
+                        "tags": {"type": "array", "items": {"type": "string"}},
+                    },
+                    "required": ["name", "age", "address", "tags"],
+                },
+            },
+            "type": "object",
+            "properties": {"people": {"type": "array", "items": {"$ref": "#/$defs/Person"}}},
+            "required": ["people"],
+        },
+        {
+            "people": [
+                {"name": "a", "age": 1, "address": {"street": "s", "city": "c"}, "tags": ["x"]},
+                {"name": "b", "age": None, "address": {"street": "s", "city": "c"}, "tags": []},
+            ]
+        },
+        {
+            "people": [
+                {"name": "a", "age": 1, "address": {"street": "s", "city": "c"}, "tags": ["x"]},
+                {"name": "b", "age": None, "address": {"street": "s"}, "tags": []},
+            ]
+        },
+    ),
+    "non-ascii": (
+        {
+            "$defs": {"住所": {"type": "string", "minLength": 2}, "état": {"enum": ["oui", "non"]}},
+            "type": "object",
+            "properties": {
+                "名前": {"type": "string"},
+                "住所": {"$ref": "#/$defs/住所"},
+                "état": {"$ref": "#/$defs/%C3%A9tat"},
+            },
+            "required": ["名前", "住所", "état"],
+            "additionalProperties": False,
+        },
+        {"名前": "山田", "住所": "東京都", "état": "oui"},
+        {"名前": "山田", "住所": "東京都", "état": "peut-être"},
+    ),
+    "keywords-as-property-names": (
+        {
+            "type": "object",
+            "properties": {
+                "enum": {"type": "string"},
+                "anyOf": {"type": "array", "items": {"type": "integer"}},
+                "items": {"type": "integer"},
+            },
+            "required": ["enum", "anyOf"],
+        },
+        {"enum": "x", "anyOf": [1, 2], "items": 3},
+        {"enum": "x", "anyOf": [1, "two"]},
+    ),
+}
+
+
+@pytest.mark.parametrize(("schema", "conforming", "missing"), ORDINARY.values(), ids=list(ORDINARY))
+def test_an_ordinary_schema_is_applied_in_full(monkeypatch, schema, conforming, missing):
+    # Within the gateway's own limit on processor time; waits for a processor
+    # on a loaded runner are no doing of the check.
+    production_limits(monkeypatch, wall=False)
+    wanted = _schema(schema)
+
+    assert check_reply(json.dumps(conforming, ensure_ascii=False), wanted).ok
+    assert "schema" in check_reply(json.dumps(missing, ensure_ascii=False), wanted).reason
+
+
+@pytest.mark.parametrize(
+    ("schema", "reply", "conforms"),
+    [
+        ({"items": True, "minItems": 2}, "[1, 2]", True),
+        ({"items": True, "minItems": 2}, "[1]", False),
+        ({"prefixItems": [{"type": "integer"}], "items": False}, "[1, 2]", False),
+        ({"propertyNames": True, "required": ["a"]}, '{"a": 1}', True),
+        ({"propertyNames": False}, '{"a": 1}', False),
+        (
+            {"additionalProperties": True, "properties": {"a": {"type": "string"}}},
+            '{"a": 1}',
+            False,
+        ),
+        ({"additionalProperties": True}, '{"b": 1}', True),
+        ({"additionalProperties": False, "properties": {"a": {}}}, '{"b": 1}', False),
+        ({"contains": True, "maxContains": 1}, "[1, 2]", False),
+        ({"contains": False, "minContains": 0}, "[1, 2]", True),
+        ({"contains": {}, "minContains": 3}, "[1, 2]", False),
+    ],
+)
+def test_true_and_false_still_decide_as_subschemas(schema, reply, conforms):
+    assert check_reply(reply, _schema(schema)).ok is conforms
 
 
 # --- with_instruction -----------------------------------------------------------------------
@@ -443,3 +672,132 @@ async def test_a_reply_another_attempt_cannot_fix_is_not_retried(first):
 
     assert retry.calls == []
     assert summary["conforms"] is False
+
+
+# --- conform_reply: one request's checks share a few milliseconds ---------------------------
+
+
+@pytest.mark.asyncio
+async def test_every_attempt_of_a_request_is_checked_out_of_one_budget(monkeypatch):
+    budgets: list[Any] = []
+    check = structured_output.check_reply
+
+    def recording(content: Any, wanted: RequestedFormat, budget: Any = None) -> Any:
+        budgets.append(budget)
+        return check(content, wanted, budget)
+
+    monkeypatch.setattr(structured_output, "check_reply", recording)
+    retry = Retry(*[_reply("prose") for _ in range(MAX_STRUCTURED_RETRIES)])
+
+    await conform_reply(_reply("prose"), STRICT, retry, USER)
+
+    assert len(budgets) == 1 + MAX_STRUCTURED_RETRIES
+    assert isinstance(budgets[0], CheckBudget)
+    assert all(budget is budgets[0] for budget in budgets)
+
+
+@pytest.fixture
+def check_times(monkeypatch) -> list[float]:
+    """The processor time of each reply check, within the gateway's own limits."""
+    production_limits(monkeypatch)
+    return time_checks(monkeypatch)
+
+
+async def _request(check_times: list[float], schema: dict[str, Any], *replies: str) -> None:
+    """Answer one request's attempts with *replies* in turn, timing only its checks."""
+    retry = Retry(*[_reply(content) for content in replies[1:]])
+    check_times.clear()
+    gc.collect()
+    await conform_reply(_reply(replies[0]), _schema(schema), retry, USER)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("new_text", [False, True], ids=["same-schema", "new-title-each-time"])
+async def test_the_reported_schema_takes_a_request_a_few_milliseconds(check_times, new_text):
+    # 2**30 steps for "{}", and "5" misses at once, so it is asked again. Each
+    # of the three checks was allowed 50 ms.
+    for round_ in range(4):
+        schema = exponential_schema(title=f"round {round_ if new_text else 0}")
+        await _request(check_times, schema, "5", "5", "{}")
+
+        assert sum(check_times) < MOST_CHECK_SECONDS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "replies", [("{}", "{}", "{}"), ("5", "{}", "{}")], ids=["each-reply", "after-a-quick-miss"]
+)
+async def test_replies_that_each_take_long_to_miss_share_a_few_milliseconds(check_times, replies):
+    # 2**10 steps for "{}", which then misses "type" and is asked again.
+    await _request(check_times, exponential_schema(10, type="array"), *replies)
+
+    assert sum(check_times) < MOST_CHECK_SECONDS
+
+
+@pytest.mark.asyncio
+async def test_a_long_reply_to_a_schema_costly_for_each_item_takes_a_few_milliseconds(
+    check_times,
+):
+    # 2**12 steps for each of 239 integers: a short schema within its limits.
+    reply = json.dumps(list(range(239)))
+    await _request(check_times, chain_under_items(12), reply, reply, reply)
+
+    assert sum(check_times) < MOST_CHECK_SECONDS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"contains": False, "minContains": 0},
+        {"contains": {}, "minContains": 300_001},
+        {"items": True},
+    ],
+    ids=["contains-false", "contains-anything", "items-true"],
+)
+async def test_a_long_array_takes_a_few_milliseconds_where_no_keyword_is_applied_to_items(
+    check_times, schema
+):
+    # jsonschema runs through the items without applying a keyword to them,
+    # where the time is checked: up to 0.7 s for these 300,000.
+    reply = json.dumps([0] * 300_000)
+    await _request(check_times, schema, reply, reply, reply)
+
+    assert sum(check_times) < MOST_CHECK_SECONDS
+
+
+def _fill(entry: Any, count: int = 1_000) -> Any:
+    """*count* copies of *entry*, each told apart by its number, as a schema text of under 60 KiB."""
+    text = json.dumps(entry)
+    assert count * (len(text) + 8) < 60 * 1024
+    return [json.loads(text.replace("#", f"{i:04d}")) for i in range(count)]
+
+
+#: Schema texts of up to 64 KiB, past the limits on the schemas replies are
+#: held to or within them, each with a reply that misses it if applied.
+NEW_SCHEMA_TEXTS = {
+    "deep-pointer": (_deep_pointer(), "{}"),
+    "64-kib-enum": ({"enum": [0] * 21_000}, "5"),
+    "anchor-references": (_anchor_references(), json.dumps({f"p{i}": 1 for i in range(50)})),
+    "8193-objects-and-arrays": (_with_containers(8_193), '"x"'),
+    "8192-objects-and-arrays": (_with_containers(8_192), '"x"'),
+    "1000-properties": (
+        {
+            "type": "object",
+            "properties": dict(_fill(["p#", {"type": "string", "description": "a field"}])),
+        },
+        '{"p0001": 1}',
+    ),
+    "1000-strings-enum": ({"enum": _fill("value # " + "v" * 40)}, '"nope"'),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("schema", "miss"), NEW_SCHEMA_TEXTS.values(), ids=NEW_SCHEMA_TEXTS)
+async def test_a_new_schema_text_of_up_to_64_kib_takes_a_request_a_few_milliseconds(
+    check_times, schema, miss
+):
+    for round_ in range(3):
+        await _request(check_times, {**schema, "title": f"round {round_}"}, miss, miss, miss)
+
+        assert sum(check_times) < MOST_CHECK_SECONDS
