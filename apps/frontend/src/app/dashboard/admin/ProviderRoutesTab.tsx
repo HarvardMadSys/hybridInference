@@ -2069,8 +2069,9 @@ export function ProviderRoutesTab() {
     // or not its route sends the provider's keys somewhere new. An admin-only
     // model is confirmed too when an application has its id reserved, whose
     // users reach it whatever its role, as well as when its route sends the
-    // keys somewhere new: the gateway does not say which, so its prompt names
-    // both.
+    // keys somewhere new. Both come back with the same error code, and the
+    // console goes by the code, not by the words of the gateway's message, so
+    // its prompt names both.
     const visibleTo = MODEL_ROLE_OPTIONS.find((option) => option.value === newModelRequiredRole);
     const prompt: RouteSavePrompt | undefined =
       modelPayload && newModelRequiredRole !== 'admin'
