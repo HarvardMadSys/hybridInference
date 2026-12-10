@@ -1710,6 +1710,7 @@ async def initialize() -> AppServices:
                 _config_managed_provider_names,
                 _configured_provider_specs,
                 config_route_provider_labels,
+                warn_of_custom_providers_under_reserved_names,
             )
 
             config_specs = _configured_provider_specs()
@@ -1718,6 +1719,7 @@ async def initialize() -> AppServices:
                 reserved_providers=_config_managed_provider_names(config_specs),
                 config_label_providers=config_route_provider_labels(config_specs),
             )
+            warn_of_custom_providers_under_reserved_names()
         except Exception as exc:
             logger.warning(f"Failed to apply DB-backed provider definitions at boot: {exc}")
         try:

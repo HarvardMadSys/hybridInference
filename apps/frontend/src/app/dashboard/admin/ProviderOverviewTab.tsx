@@ -16,7 +16,7 @@ import {
   probeProviderDefinition,
   updateProviderDefinition,
 } from '@/lib/api/admin';
-import { getErrorMessage } from '@/lib/utils/errors';
+import { conflictMessage, getErrorMessage } from '@/lib/utils/errors';
 import { diffFields } from '@/components/features/admin/confirm/ChangeList';
 import { EditBar } from '@/components/features/admin/confirm/EditBar';
 import {
@@ -236,7 +236,10 @@ function AddProviderModal({ open, onClose, onCreated }: AddProviderModalProps) {
     const failure = await writes.perform({
       run: async () => {
         await spendSso(() => createProviderDefinition(payload)).catch((err: unknown) => {
-          throw new Error(withoutSecret(getErrorMessage(err), payload.api_key));
+          // A refused name says why in the gateway's own words: the shared
+          // text for a 409 is about sign-up ("already registered").
+          const reason = conflictMessage(err) ?? getErrorMessage(err);
+          throw new Error(withoutSecret(reason, payload.api_key));
         });
         password.current = '';
         toast.success('Provider added');

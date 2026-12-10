@@ -65,14 +65,18 @@ API keys and sign administrator tokens, so protect database access and backups.
   the scheme, host and port of the provider's own base URL or of one its routes
   uses. A custom provider's own base URL counts only for the keys added to it in
   Admin; a key from the environment (`DEEPSEEK_API_KEY` and the like) or the
-  model catalog counts only where one of its live routes already sends it. No
-  custom provider may take the name of a built-in adapter or of a provider whose
-  keys come from the environment, so none is handed the gateway's own keys.
+  model catalog counts only where one of its live routes already sends it.
   Saving a route that would send them anywhere else, plain http or another
   port on the provider's host included, needs the same confirmation first, so
   `ADMIN_TOKEN` cannot do it; so does changing a custom provider's base URL,
   which moves its stored keys. The audit log records every check, Verify's and
   a save's, a failed one too, and every refused confirmation.
+- A new custom provider may not take the name of a built-in adapter or of a
+  provider whose keys come from the environment. One added under such a name
+  before it was reserved, or restored from a backup, still pools the keys
+  configured for the name, and the routes saved to it before keep sending them
+  to its base URL; the gateway names it in a warning at start. Add it again
+  under another name, move its routes and delete it.
 - Without a database, secrets come from the environment. While user
   authentication is enabled, an empty or whitespace-only secret stops the
   gateway before it opens stores or starts background tasks; only a gateway

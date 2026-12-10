@@ -49,12 +49,15 @@ from serving.servers.routers.admin.provider_routes import (
 )
 from serving.servers.routers.admin.reauthentication import ask_then_confirm_administrator
 from serving.utils.admin_upstreams import admin_upstream_socket
+from serving.utils.logging import get_logger
 from serving.utils.upstream_errors import (
     MAX_ERROR_BODY_BYTES,
     connection_failure,
     error_message,
     one_line,
 )
+
+logger = get_logger(__name__)
 
 router = APIRouter(prefix="/admin")
 
@@ -189,18 +192,63 @@ def _reserved_for_built_in_adapters(provider: str) -> bool:
     """Whether a new custom provider may not take *provider* as its name.
 
     These names are not managed providers, so a definition already stored
-    under one keeps loading; only creating one is refused. A name with
-    environment key settings (``DEEPSEEK_API_KEY`` for ``deepseek``, and any an
-    extension adds) pools the deployment's keys under it, so a custom provider
-    by that name would list them on the Keys tab and could send them to its own
-    Base URL. An adapter kind or provider label the gateway builds
-    (:data:`RESERVED_PROVIDER_LABELS`, which an extension's adapters join) names
-    that adapter's traffic in reports and the disable switch. Both are read at
-    request time, so an extension's additions count.
+    under one keeps loading, with a warning at start
+    (:func:`warn_of_custom_providers_under_reserved_names`); only creating one
+    is refused. A name with environment key settings (``DEEPSEEK_API_KEY`` for
+    ``deepseek``, and any an extension adds) pools the deployment's keys under
+    it, so a custom provider by that name would list them on the Keys tab and
+    could send them to its own Base URL. An adapter kind or provider label the
+    gateway builds (:data:`RESERVED_PROVIDER_LABELS`, which an extension's
+    adapters join) names that adapter's traffic in reports and the disable
+    switch. Both are read at request time, so an extension's additions count.
     """
     return bool(dynamic_keys.provider_env_key_setting_names(provider)) or (
         provider in RESERVED_PROVIDER_LABELS
     )
+
+
+def warn_of_custom_providers_under_reserved_names() -> list[str]:
+    """Log a warning for each loaded custom provider whose name is reserved.
+
+    Creating a custom provider under such a name is refused
+    (:func:`_reserved_for_built_in_adapters`), but one added before the name
+    was reserved, or restored from a backup that holds one, still loads: a
+    stored definition is never dropped unasked. It still pools the keys
+    configured for its name, from the environment (``DEEPSEEK_API_KEY`` for
+    ``deepseek``) or a catalog route of that name, and routes saved to it
+    before then keep sending them to its Base URL. A new route cannot send
+    them there unconfirmed, as its own Base URL counts only for the keys
+    stored for it (``provider_routes._origins_given_keys``), but nothing moves
+    what is saved, so the warning names the provider for an administrator to
+    move.
+
+    Returns:
+        The names warned about, in the registry's order.
+    """
+    named: list[str] = []
+    for definition in provider_registry.list_provider_definitions():
+        provider = definition.provider
+        if not _reserved_for_built_in_adapters(provider):
+            continue
+        named.append(provider)
+        env_names = dynamic_keys.provider_env_key_setting_names(provider)
+        source = (
+            f"keys from the environment ({env_names[0]})"
+            if env_names
+            else "one of its own adapters"
+        )
+        logger.warning(
+            "Custom provider %r has a name the gateway reserves for %s. It was added "
+            "before the name was reserved, or restored from a backup, and still pools the "
+            "keys configured for %r, which routes saved to it may send to its Base URL %s. "
+            "Add the provider again under another name, move its routes there, and delete "
+            "this one.",
+            provider,
+            source,
+            provider,
+            definition.default_base_url,
+        )
+    return named
 
 
 def config_route_provider_labels(
@@ -1005,9 +1053,17 @@ async def create_provider_definition(
     if (
         provider in _config_managed_provider_names()
         or provider in dynamic_keys.get_known_providers()
-        or _reserved_for_built_in_adapters(provider)
     ):
         raise HTTPException(status_code=409, detail="provider is reserved or already registered")
+    if _reserved_for_built_in_adapters(provider):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"The name {provider} is reserved for the gateway's built-in providers: "
+                "a built-in adapter or the deployment's environment keys use it. "
+                "Choose another name."
+            ),
+        )
     if await op_store.get_provider_definition(provider) is not None:
         raise HTTPException(status_code=409, detail="provider already exists")
     display_name = payload.display_name.strip()

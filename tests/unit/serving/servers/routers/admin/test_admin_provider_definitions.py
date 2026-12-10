@@ -1685,54 +1685,71 @@ _BUILT_IN_ADAPTER_NAMES = [
 ]
 
 
+def _reserved_name(provider: str) -> str:
+    """Why a custom provider may not take *provider* as its name."""
+    return (
+        f"The name {provider} is reserved for the gateway's built-in providers: a built-in "
+        "adapter or the deployment's environment keys use it. Choose another name."
+    )
+
+
+async def _post_definition(api, provider: str, headers: dict[str, str] | None = None):
+    """Add a custom provider over HTTP, without a password: the name is checked first.
+
+    Sent with ``ADMIN_TOKEN`` unless *headers* says otherwise.
+    """
+    return await api.client.post(
+        "/admin/provider-definitions",
+        json={
+            "provider": provider,
+            "display_name": "Mirror",
+            "adapter_kind": "openai_compat",
+            "default_base_url": "https://api.mirror.test/v1",
+            "api_key": _KEY,
+            "probe_model_id": "mirror/model",
+        },
+        headers=TOKEN if headers is None else headers,
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("provider", _BUILT_IN_ADAPTER_NAMES)
-async def test_create_refuses_a_name_the_gateways_own_keys_or_adapters_use(wiring, provider):
+async def test_create_refuses_a_name_the_gateways_own_keys_or_adapters_use(
+    registry_api, monkeypatch, provider
+):
     """A custom provider by such a name would be handed what the deployment holds for it.
 
     ``DEEPSEEK_API_KEY`` pools under ``deepseek`` whatever defines it, so a
     custom provider by that name listed the deployment's key and sent it to its
-    own Base URL.
+    own Base URL. Neither the catalog nor a stored key names any of them here,
+    so the name alone refuses it.
     """
-    store = _KeyStore()
+    monkeypatch.setattr(provider_definitions, "_configured_provider_specs", dict)
 
-    with pytest.raises(HTTPException) as caught:
-        await provider_definitions.create_provider_definition(
-            _console_request(),
-            _create_request(provider=provider),
-            admin_id="admin",
-            actor=ADMIN_ACTOR,
-            op_store=store,
-            services=_empty_services(),
-        )
+    response = await _post_definition(registry_api, provider)
 
-    assert caught.value.status_code == 409
-    assert caught.value.detail == "provider is reserved or already registered"
-    assert wiring["probes"] == [] and store.rows == {} and store.keys == []
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"] == _reserved_name(provider)
+    assert registry_api.probes == [] and registry_api.audits == []
+    assert registry_api.store.rows == {} and registry_api.store.keys == []
+    assert provider_registry.get_provider_definition(provider) is None
 
 
 @pytest.mark.asyncio
-async def test_create_refuses_a_name_an_extension_gave_environment_keys(wiring, monkeypatch):
+async def test_create_refuses_a_name_an_extension_gave_environment_keys(registry_api, monkeypatch):
     """Read when the request comes, so a name an extension adds counts too."""
     monkeypatch.setitem(
         provider_definitions.dynamic_keys._PROVIDER_ENV_KEY_VARS,
         "acme",
         ("ACME_API_KEY", "ACME_API_KEY"),
     )
-    store = _KeyStore()
+    registry_api.sign_in()
 
-    with pytest.raises(HTTPException) as caught:
-        await provider_definitions.create_provider_definition(
-            _console_request(),
-            _create_request(),
-            admin_id="admin",
-            actor=ADMIN_ACTOR,
-            op_store=store,
-            services=_empty_services(),
-        )
+    response = await _post_definition(registry_api, "acme", headers={})
 
-    assert caught.value.status_code == 409
-    assert wiring["probes"] == [] and store.rows == {}
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"] == _reserved_name("acme")
+    assert registry_api.probes == [] and registry_api.store.rows == {}
 
 
 @pytest.mark.asyncio
@@ -1765,6 +1782,44 @@ async def test_a_definition_stored_under_such_a_name_still_loads(monkeypatch):
         assert provider_registry.get_provider_definition("deepseek") is not None
     finally:
         provider_registry.unregister_provider_definition("deepseek")
+
+
+def test_a_custom_provider_under_a_reserved_name_is_named_at_start(monkeypatch, caplog):
+    """It still pools the keys configured for its name, which routes saved to it earlier
+    may send to its Base URL. The warning names it, and where those keys come from, never
+    a key."""
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-deepseek-env-secret-0123456789")
+    now = datetime.now(UTC)
+    rows = [
+        ProviderDefinitionRow(
+            provider=provider,
+            display_name=provider,
+            adapter_kind="openai_compat",
+            default_base_url=f"https://{provider}-mirror.test/v1",
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+        for provider in ("deepseek", "vllm", "acme")
+    ]
+    for row in rows:
+        provider_registry.register_provider_definition(row)
+    try:
+        with caplog.at_level("WARNING"):
+            named = provider_definitions.warn_of_custom_providers_under_reserved_names()
+    finally:
+        for row in rows:
+            provider_registry.unregister_provider_definition(row.provider)
+
+    assert sorted(named) == ["deepseek", "vllm"]
+    warnings = [record.getMessage() for record in caplog.records]
+    [deepseek] = [text for text in warnings if "'deepseek'" in text]
+    assert "reserves for keys from the environment (DEEPSEEK_API_KEY)" in deepseek
+    assert "Base URL https://deepseek-mirror.test/v1" in deepseek
+    [vllm] = [text for text in warnings if "'vllm'" in text]
+    assert "reserves for one of its own adapters" in vllm
+    assert not [text for text in warnings if "'acme'" in text]
+    assert "sk-deepseek-env-secret" not in caplog.text
 
 
 @pytest.mark.asyncio

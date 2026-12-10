@@ -110,6 +110,7 @@ from serving.servers.routers.admin.provider_definitions import (
     _config_managed_provider_names,
     _configured_provider_specs,
     config_route_provider_labels,
+    warn_of_custom_providers_under_reserved_names,
 )
 from serving.servers.routers.admin.provider_routes import (
     MODEL_REQUIRED_ROLE_SETTING_PREFIX,
@@ -1636,6 +1637,9 @@ async def _refresh_live_caches(services: Any, op_store: Any) -> None:
                     reserved_providers=_config_managed_provider_names(config_specs),
                     config_label_providers=config_route_provider_labels(config_specs),
                 )
+                # A backup taken before a name was reserved can hold a custom
+                # provider under it.
+                warn_of_custom_providers_under_reserved_names()
             except Exception:
                 logger.warning(
                     "Failed to refresh provider definitions after restore", exc_info=True
