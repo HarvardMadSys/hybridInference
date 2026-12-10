@@ -809,9 +809,9 @@ Two pull requests that change no file in common, so both can be open at the same
 2. **Console:** the entry, the area and its five pages, the dialogs, the strings and their translation, and
    their tests. The shared components of §13 are commits of their own, because they change Admin pages.
 
-A later pull request drops the tables of revision `0015` (`organizations`, `org_members`, `projects.org_id`,
-`api_keys.org_id` and the triggers of revision `0018`). It takes two releases: one that stops the writes,
-then the contract revision.
+Two later revisions drop the tables of revision `0015` (`organizations`, `org_members`, `projects.org_id`,
+`api_keys.org_id` and the triggers of revision `0018`): `0030_legacy_orgs_unused` stops the writes, then
+the contract revision `0042_drop_legacy_objects` drops them.
 
 The gateway merges first. Between the two merges, nothing that a user sees changes: no organization exists
 until the platform administrator makes one, and a console from before the second pull request shows no

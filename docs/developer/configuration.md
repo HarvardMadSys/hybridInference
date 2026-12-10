@@ -73,9 +73,9 @@ The upgrade migration copies `route_catalog` rows into `MODEL_CATALOG` and
 `ROUTING_POLICY`, unless an administrator already saved those settings, and
 moves embedded credentials into secret settings (`CATALOG_SECRET_*`). A catalog
 the previous release could run still registers; one it could not registers no
-model, with the reason in Admin and the log. The legacy rows stay for a
-rollback, and catalog changes saved later are copied back to them, so a rollback
-runs the latest catalog it can.
+model, with the reason in Admin and the log. A later migration,
+`0042_drop_legacy_objects`, drops the legacy rows: a release that read them can
+no longer be rolled back to.
 
 Site identity, branding and alert rules kept in files are not imported, and the
 new release reads none of those files. Until those settings are stored it runs

@@ -2752,8 +2752,7 @@ async def restore_rows(
             await check_plan(transaction, plan.summary)
         for key in sorted(plan.to_delete):
             await transaction.delete(key)
-        # A row the restore keeps is not rewritten: rewriting the catalog would
-        # replace the previous release's copy of it (0014's mirror) as well.
+        # A row the restore keeps is not rewritten.
         written = [row for key, row in plan.target_rows.items() if key not in plan.untouched]
         if written:
             await transaction.write(written)

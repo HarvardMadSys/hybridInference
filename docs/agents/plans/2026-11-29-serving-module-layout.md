@@ -26,11 +26,11 @@ A move must not collide with:
   is in progress (`servers/handoff.py`, `servers/concurrency.py`, and the spend
   budget as an open gate in its section 4.5). The
   [shared spend plan](2026-11-14-shared-spend-admission-and-settlement.md) is
-  implemented but not activated; its section 7 is open. Of the organizations
+  implemented but not activated; its section 7 is open. The organizations
   records ([admin console](../specs/2026-11-18-organization-admin-console-design.md),
-  [platform administrator](../specs/2026-11-21-platform-organizations-design.md),
-  [the 0015 organizations](../specs/2026-11-28-drop-legacy-organizations-design.md)),
-  release 2 of the last is not merged.
+  [platform administrator](../specs/2026-11-21-platform-organizations-design.md))
+  are not deleted yet; `0042_drop_legacy_objects` dropped the 0015
+  organizations.
 - **Open pull requests** (11 on 2026-11-29). #1733 changes `exceptions.py` and
   `schemas_admin.py`. #1625 adds a module that imports `accounting_api`,
   `exceptions` and `schemas_auth`, and names `serving/auto_mode.py` in a
@@ -163,7 +163,7 @@ becomes `models/effort_capabilities.py`.
 | 1 | `protocols/`: `openai_chat_serializer`, `request_limits`, `responses_translator`, `structured_output` | Nothing (below) | `ops/ci/pytest-file-durations.json`, and comments that name the old paths |
 | 2 | `protocols/`: `stream`, `schemas`; `auth/`: `setup_state` | Phase 1 in a published release, so a deployment and the overlay's guards have run with an alias | provider-adapters.md, and the zh_CN entry of its `schemas.py` sentence; `serving.setup_state` in three test modules (section 5) |
 | 3 | `spend/`: all five | The shared spend plan: its section 7 lands, or its owner agrees and the plan's paths change in the same pull request; #1625 merged or closed | architecture.md, accounting.md and their zh_CN catalogs; four `serving.spend_ledger.*` patch targets |
-| 4 | `accounts/`, `api_schemas/` | The organizations work: release 2 (`0032_drop_legacy_orgs`) merged and the three records deleted as shipped; #1733 and #1625 merged or closed | The example extension's import; the user-tags.md link and its zh_CN entry |
+| 4 | `accounts/`, `api_schemas/` | The organizations work: its two records deleted as shipped; #1733 and #1625 merged or closed | The example extension's import; the user-tags.md link and its zh_CN entry |
 | 5 | `models/` | AGENTS.md 6.6 changed in the same pull request, once the cloud agent's maintainers confirm nothing there names the paths; #1625 merged or closed | architecture.md and its zh_CN catalog |
 
 Phases 3 to 5 are independent of each other; each starts when its own condition
