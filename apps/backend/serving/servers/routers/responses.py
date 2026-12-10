@@ -80,6 +80,10 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Mapping
 
 logger = get_logger(__name__)
+
+#: How many dropped hosted-tool types one warning names; it counts the rest.
+_LOGGED_DROPPED_TOOL_TYPES = 8
+
 router = APIRouter()
 
 # `no-transform` stops intermediary CDNs (e.g. Cloudflare) from buffering the
@@ -366,11 +370,14 @@ async def execute_responses(
     input_messages = responses_input_to_messages(body.get("input"))
     params, dropped_tools = responses_request_to_chat_params(body)
     if dropped_tools:
-        # Each as text: a ``type`` may be any JSON value, and a list (unhashable)
-        # or a mix of types (unorderable) made this warning a 500.
+        # Each is a short name (_dropped_tool_name), and the warning names a few:
+        # a request may send any number of hosted tools.
+        names = sorted(set(dropped_tools))
+        unnamed = len(names) - _LOGGED_DROPPED_TOOL_TYPES
         logger.warning(
-            "Dropped unsupported hosted tool types for Responses request: %s",
-            sorted({str(tool_type) for tool_type in dropped_tools}),
+            "Dropped unsupported hosted tool types for Responses request: %s%s",
+            names[:_LOGGED_DROPPED_TOOL_TYPES],
+            f" and {unnamed} more" if unnamed > 0 else "",
         )
 
     # The instructions lead, then the conversation, with every system-role
@@ -414,7 +421,7 @@ async def execute_responses(
     # chat lets go of once it has built what it serves the request from
     # (execute_chat).
     chatting = execute_chat(chat_body, chat_ctx, services.chat, ChatOptions.delegated())
-    del body, chat_body, turn, instructions, prior_messages, input_messages
+    del body, chat_body, turn, instructions, prior_messages, input_messages, params, dropped_tools
     outcome = await chatting
 
     if is_stream:

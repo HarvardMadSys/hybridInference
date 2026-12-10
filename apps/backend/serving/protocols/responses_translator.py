@@ -223,6 +223,34 @@ def responses_input_to_messages(input_value: Any) -> list[dict[str, Any]]:
     return messages
 
 
+#: The longest hosted-tool ``type`` a dropped tool is named by.
+MAX_DROPPED_TOOL_TYPE_CHARS = 64
+
+#: The kind a dropped tool's ``type`` is named by when it is not a short string.
+_JSON_KINDS: dict[type, str] = {
+    dict: "object",
+    list: "array",
+    str: "string",
+    bool: "boolean",
+    int: "number",
+    float: "number",
+    type(None): "null",
+}
+
+
+def _dropped_tool_name(ttype: Any) -> str:
+    """Name a dropped hosted tool by its ``type``, or by that value's kind.
+
+    A ``type`` may be any JSON value, as long as the body allows: one that is
+    not a string of at most :data:`MAX_DROPPED_TOOL_TYPE_CHARS` characters is
+    named ``<array>``, ``<string>`` and so on, so what the route keeps and logs
+    of a dropped tool is small whatever was sent.
+    """
+    if isinstance(ttype, str) and len(ttype) <= MAX_DROPPED_TOOL_TYPE_CHARS:
+        return ttype
+    return f"<{_JSON_KINDS.get(type(ttype), 'value')}>"
+
+
 def _convert_tools(tools: Any) -> tuple[list[dict[str, Any]], list[str]]:
     """Translate Responses tools to chat-completions tools.
 
@@ -231,7 +259,8 @@ def _convert_tools(tools: Any) -> tuple[list[dict[str, Any]], list[str]]:
     hosted tools (``web_search``, ``file_search``, ``code_interpreter``, ...)
     have no chat-completions equivalent and are dropped.
 
-    Returns ``(chat_tools, dropped_tool_types)``.
+    Returns ``(chat_tools, dropped_tool_types)``, each dropped tool named by
+    :func:`_dropped_tool_name`.
     """
     if not isinstance(tools, list):
         return [], []
@@ -255,7 +284,7 @@ def _convert_tools(tools: Any) -> tuple[list[dict[str, Any]], list[str]]:
                 fn["strict"] = tool["strict"]
             chat_tools.append({"type": "function", "function": fn})
         else:
-            dropped.append(ttype)
+            dropped.append(_dropped_tool_name(ttype))
     return chat_tools, dropped
 
 
@@ -309,8 +338,8 @@ def responses_request_to_chat_params(body: dict[str, Any]) -> tuple[dict[str, An
 
     Returns ``(params, dropped)`` where ``params`` is a dict that can be merged
     into a chat request body alongside ``model`` and ``messages`` (it never
-    contains either of those), and ``dropped`` lists unsupported hosted-tool
-    types for best-effort warning logging.
+    contains either of those), and ``dropped`` names the unsupported hosted
+    tools (:func:`_dropped_tool_name`) for best-effort warning logging.
 
     Field mapping: ``max_output_tokens`` → ``max_tokens``; ``reasoning.effort``
     → ``reasoning_effort``; ``text.format`` → ``response_format``; ``tools`` /

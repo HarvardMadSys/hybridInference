@@ -388,6 +388,8 @@ async def test_a_held_stream_keeps_a_small_field_it_does_not_read(held) -> None:
         ("/v1/completions", {"prompt": "hi"}, "pad"),
         (RESPONSES, {"input": "hi", "reasoning": {"effort": "low"}}, "reasoning.pad"),
         (RESPONSES, {"input": "hi"}, "client_metadata.pad"),
+        # A hosted tool's type, which the route drops and names in a warning.
+        (RESPONSES, {"input": "hi", "tools": [{"type": "web_search"}]}, "tools.0.type"),
     ],
 )
 async def test_a_request_waiting_for_its_upstream_keeps_no_copy_of_its_body(

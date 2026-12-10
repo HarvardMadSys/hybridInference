@@ -15,6 +15,7 @@ import pytest
 
 from serving.protocols import responses_translator
 from serving.protocols.responses_translator import (
+    MAX_DROPPED_TOOL_TYPE_CHARS,
     ResponsesStreamTranslator,
     SharedText,
     assistant_message_from_chat,
@@ -269,6 +270,26 @@ def test_params_full_mapping():
     ]
     assert params["tool_choice"] == {"type": "function", "function": {"name": "f"}}
     assert dropped == ["web_search"]
+
+
+@pytest.mark.parametrize(
+    ("ttype", "named"),
+    [
+        ("web_search", "web_search"),
+        ("x" * MAX_DROPPED_TOOL_TYPE_CHARS, "x" * MAX_DROPPED_TOOL_TYPE_CHARS),
+        ("x" * (MAX_DROPPED_TOOL_TYPE_CHARS + 1), "<string>"),
+        (["web_search"], "<array>"),
+        ({"name": "web_search"}, "<object>"),
+        (1, "<number>"),
+        (1.5, "<number>"),
+        (True, "<boolean>"),
+        (None, "<null>"),
+    ],
+)
+def test_a_dropped_hosted_tool_is_named_by_a_short_type_or_its_kind(ttype: Any, named: str):
+    """A ``type`` may be any JSON value: the route keeps and logs a short name for it."""
+    _, dropped = responses_request_to_chat_params({"tools": [{"type": ttype}]})
+    assert dropped == [named]
 
 
 def test_params_json_object_format():
