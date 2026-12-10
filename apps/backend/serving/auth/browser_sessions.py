@@ -39,6 +39,7 @@ from serving.agent_access import AgentAccessPolicyUnavailable, resolve_agent_acc
 from serving.auth.cookies import (
     HOST_PREFIX,
     cookie_values,
+    copies_to_act_on,
     expire_every_copy,
     only_cookie,
     prefix_of,
@@ -81,6 +82,14 @@ def get_refresh_token_cookie(request: Request) -> str | None:
 def session_cookie_values(request: Request) -> list[str]:
     """Every value the request carries for the session cookie, in the order sent."""
     return cookie_values(request, get_settings().refresh_token_cookie_name)
+
+
+def session_cookie_copies(request: Request) -> list[str]:
+    """The session cookie's distinct values that a sign-out acts on, at most ``MAX_COPIES``.
+
+    See :func:`serving.auth.cookies.copies_to_act_on`.
+    """
+    return copies_to_act_on(request, get_settings().refresh_token_cookie_name)
 
 
 def session_cookie_repeated(request: Request) -> bool:

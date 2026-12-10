@@ -27,8 +27,8 @@ from serving.auth.browser_sessions import (
     resolve_browser_session,
     rotate_cookie,
     send_pending_cookie,
+    session_cookie_copies,
     session_cookie_repeated,
-    session_cookie_values,
     session_live,
 )
 from serving.auth.mail_links import hash_link_token, new_link_token
@@ -755,13 +755,15 @@ async def logout_all(
     A cookie the request carries more than once has a copy another host set,
     and which copy is the browser's own cannot be told. Signing out acts as
     no account, so every session a copy names is signed out, and every copy
-    is expired.
+    is expired. Only so many copies are looked up
+    (:func:`~serving.auth.browser_sessions.session_cookie_copies`); one
+    beyond them is expired unread.
     """
     if not op_store:
         raise HTTPException(status_code=500, detail="Database not available")
 
     if session_cookie_repeated(request):
-        for secret in session_cookie_values(request):
+        for secret in session_cookie_copies(request):
             await _revoke_what_cookie_names(op_store, secret)
         clear_session_cookie(request, response)
         return LogoutResponse(message="Logged out of all accounts")

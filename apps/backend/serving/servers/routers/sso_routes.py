@@ -39,6 +39,7 @@ from serving.auth import oidc, sso_accounts
 from serving.auth.browser_sessions import prepare_sign_in
 from serving.auth.cookies import (
     cookie_values,
+    copies_to_act_on,
     expire_every_copy,
     gateway_cookie_scope,
     only_cookie,
@@ -855,13 +856,15 @@ async def cancel_pending_link(
 
     Each copy of the cookie the browser sent is dropped and expired: one
     left behind, set by another host, would be what the browser has waiting.
+    Only so many copies are looked up
+    (:func:`~serving.auth.cookies.copies_to_act_on`); one beyond them is
+    expired unread.
     """
-    tokens = cookie_values(request, _link_cookie())
     if op_store:
-        for token in tokens:
+        for token in copies_to_act_on(request, _link_cookie()):
             if token:
                 await op_store.delete_sso_pending_link(oidc.hash_value(token))
-    if len(tokens) > 1:
+    if len(cookie_values(request, _link_cookie())) > 1:
         _clear_every_copy(request, response, _link_cookie())
     else:
         _clear_cookie(response, _link_cookie())

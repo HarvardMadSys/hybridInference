@@ -8,6 +8,7 @@ from starlette.requests import Request
 
 from serving.auth.request_origin import (
     CROSS_ORIGIN_REQUEST,
+    addressed_authority,
     from_the_console,
     require_console_origin,
     trusted_origins,
@@ -136,3 +137,55 @@ async def test_an_unsafe_request_from_another_page_is_refused_with_403(method):
 
     assert refused.value.status_code == 403
     assert refused.value.detail["error"]["type"] == CROSS_ORIGIN_REQUEST
+
+
+@pytest.mark.parametrize(
+    ("headers", "expected"),
+    [
+        # The console's relay names the host the browser addressed.
+        (
+            {"x_forwarded_host": "Console.Example.org:3001", "host": "gw:8000"},
+            ("console.example.org", 3001),
+        ),
+        ({"host": "console.example.org"}, ("console.example.org", None)),
+        ({"host": "[::1]:3001"}, ("::1", 3001)),
+        ({"host": "127.0.0.1:8080"}, ("127.0.0.1", 8080)),
+        ({"host": "console.example.org."}, ("console.example.org.", None)),
+        # One host, however many the header lists.
+        ({"x_forwarded_host": "console.example.org, a.b.c, d.e.f"}, ("console.example.org", None)),
+    ],
+)
+def test_the_host_addressed_is_the_first_one_named(headers, expected):
+    assert addressed_authority(_request(**headers)) == expected
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        ":443",
+        "console.example.org:99999",
+        "console..example.org",
+        "console.example.org/../evil",
+        "console.example.org?x",
+        "user@console.example.org",
+        "bad_chäracter.example.org",
+        "x" * 64 + ".example.org",
+        ".".join(["a"] * 127) + ".org",
+        ".".join(["a"] * 4000),
+    ],
+)
+def test_a_host_no_browser_sends_counts_as_none(value):
+    # A client that is no browser can send any Host; it addresses nothing.
+    assert addressed_authority(_request(host=value)) is None
+    assert addressed_authority(_request(x_forwarded_host=value, host="console.example.org")) is None
+
+
+def test_no_host_is_none():
+    assert addressed_authority(_request()) is None
+    assert addressed_authority(_request(host="")) is None
+
+
+def test_without_fetch_metadata_a_host_no_browser_sends_matches_no_origin():
+    origin = "https://other.example.org"
+    assert from_the_console(_request(origin=origin, host="other.example.org"))
+    assert not from_the_console(_request(origin=origin, host="other.example.org/x"))

@@ -58,7 +58,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from serving.auth.cookies import cookie_values, expire_every_copy, unprefixed
+from serving.auth.cookies import cookie_values, copies_to_act_on, expire_every_copy, unprefixed
 from serving.config.settings import settings
 from serving.utils.jwt import get_jwt_secret
 
@@ -194,12 +194,14 @@ def _entries(value: str | None) -> Iterator[_Entry]:
 
 
 def _request_entries(request: Request) -> Iterator[_Entry]:
-    """Yield the well-formed entries of every copy of the cookie *request* carries.
+    """Yield the well-formed entries of each copy of the cookie *request* carries.
 
     Not only the copy ``request.cookies`` would choose: another host can set a
-    copy, and the browser sends it beside its own.
+    copy, and the browser sends it beside its own. Only as many copies as the
+    gateway acts on (:func:`~serving.auth.cookies.copies_to_act_on`), the last
+    ones the request lists, among which the browser's own stays.
     """
-    for value in cookie_values(request, device_cookie_name()):
+    for value in copies_to_act_on(request, device_cookie_name()):
         yield from _entries(value)
 
 

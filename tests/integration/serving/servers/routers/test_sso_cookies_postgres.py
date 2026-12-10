@@ -21,6 +21,8 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 from httpx import ASGITransport, AsyncClient, Response
 
+from serving.auth import oidc
+from serving.auth.cookies import MAX_COPIES
 from serving.config.settings import get_settings
 from tests.fixtures.oidc_provider import id_token_claims, sign_id_token
 from tests.fixtures.sso_app import (
@@ -201,3 +203,29 @@ async def test_behind_https_the_pending_link_cookie_takes_the_host_prefix(app, h
         browser.cookies.clear()
         repeated = {"Cookie": f"{name}={token}; {name}=planted"}
         assert (await browser.get("/auth/sso/link", headers=repeated)).status_code == 404
+
+
+async def test_cancelling_a_link_looks_up_only_so_many_copies(app, https, idp, store, monkeypatch):
+    await _existing_user(store)
+    async with browser_at(app) as browser:
+        _, params = await start(browser)
+        [(name, token, _)] = cookies_named(await come_back(browser, idp, params), "_sso_link")
+        deleted: list[str] = []
+        original = store.delete_sso_pending_link
+
+        async def counting(token_hash: str) -> None:
+            deleted.append(token_hash)
+            await original(token_hash)
+
+        monkeypatch.setattr(store, "delete_sso_pending_link", counting)
+        browser.cookies.clear()
+        # Copies on longer paths come first; the browser's own comes last.
+        copies = [f"planted-{index:03d}" for index in range(500)] + [token]
+        cancelled = await browser.post(
+            "/auth/sso/link/cancel", headers={"Cookie": "; ".join(f"{name}={c}" for c in copies)}
+        )
+
+    assert cancelled.status_code == 200, cancelled.text
+    assert len(deleted) <= MAX_COPIES
+    assert oidc.hash_value(token) in deleted
+    assert await store.get_sso_pending_link(oidc.hash_value(token)) is None

@@ -8,9 +8,14 @@ from starlette.responses import Response
 
 from serving.auth.cookies import (
     HOST_PREFIX,
+    MAX_COPIES,
+    MAX_HOST_LABELS,
+    MAX_PATH_LENGTH,
+    MAX_PATHS,
     SECURE_PREFIX,
     CookieScope,
     cookie_values,
+    copies_to_act_on,
     expire_every_copy,
     gateway_cookie_scope,
     only_cookie,
@@ -104,6 +109,90 @@ def test_every_place_a_copy_can_lie_is_expired():
         assert cookie["name"] == "session"
         assert {"httponly", "secure"} <= cookie.keys()
         assert cookie["samesite"] == "lax"
+
+
+def _places(
+    request: Request, *, domain: str | None = "example.org"
+) -> list[tuple[str | None, str]]:
+    response = Response()
+    expire_every_copy(request, response, "session", domain=domain, secure=True, samesite="lax")
+    return [(cookie.get("domain"), cookie["path"]) for cookie in _expired(response)]
+
+
+def test_only_the_first_forwarded_host_is_read():
+    request = _request(
+        "session=one; session=two",
+        path="/auth",
+        host="gateway:8000",
+        x_forwarded_host="console.example.org, a.attacker.example, b.attacker.example",
+    )
+
+    assert {domain for domain, _ in _places(request)} == {
+        None,
+        "example.org",
+        "console.example.org",
+    }
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        # Thousands of labels: the shape that once made 16 MB of Set-Cookie.
+        ".".join(["a"] * 4000),
+        # A name DNS allows, but deeper than any console's.
+        ".".join(["a"] * (MAX_HOST_LABELS + 1)),
+        # Nothing a browser would send.
+        "console.example.org/x",
+    ],
+)
+def test_a_host_no_console_has_adds_no_domain(host):
+    request = _request("session=one; session=two", path="/auth/accounts", x_forwarded_host=host)
+
+    assert _places(request) == [
+        (domain, path)
+        for path in ("/", "/auth", "/auth/", "/auth/accounts")
+        for domain in (None, "example.org")
+    ]
+
+
+def test_only_the_shortest_paths_of_a_long_path_are_read():
+    path = "/auth/accounts/" + "a/" * 5000
+    request = _request("session=one; session=two", path=path, host="console.example.org")
+
+    paths = list(dict.fromkeys(path for _, path in _places(request)))
+    assert (
+        paths
+        == [
+            "/",
+            "/auth",
+            "/auth/",
+            "/auth/accounts",
+            "/auth/accounts/",
+            "/auth/accounts/a",
+            "/auth/accounts/a/",
+            "/auth/accounts/a/a",
+        ][:MAX_PATHS]
+    )
+    assert all(len(found) <= MAX_PATH_LENGTH for found in paths)
+
+
+def test_whatever_a_request_names_the_deletions_are_bounded():
+    host = ".".join(f"label{index}" for index in range(MAX_HOST_LABELS))
+    path = "/" + "/".join(["segment"] * 1000)
+    request = _request(";".join(["session=x"] * 1000), path=path, x_forwarded_host=host)
+
+    places = _places(request, domain="cookie-domain.example")
+
+    assert len(places) == len(set(places)) == (MAX_HOST_LABELS + 1) * MAX_PATHS
+
+
+def test_the_copies_acted_on_are_the_last_distinct_ones():
+    values = [f"v{index}" for index in range(3 * MAX_COPIES)]
+    request = _request("; ".join(f"session={value}" for value in values + values[:2]))
+
+    assert copies_to_act_on(request, "session") == values[-MAX_COPIES:]
+    assert copies_to_act_on(_request("session=a; session=b; session=a"), "session") == ["a", "b"]
+    assert copies_to_act_on(_request("other=a"), "session") == []
 
 
 def test_an_address_has_no_domain_above_it():

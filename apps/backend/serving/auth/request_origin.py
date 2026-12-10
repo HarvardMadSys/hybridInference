@@ -37,6 +37,8 @@ request; ``*`` trusts nothing here.
 
 from __future__ import annotations
 
+import ipaddress
+import re
 from urllib.parse import urlsplit
 
 from fastapi import HTTPException, Request
@@ -45,6 +47,14 @@ from serving.config.settings import get_settings
 from serving.utils.logging import get_logger
 
 logger = get_logger(__name__)
+
+#: One label of a host name as a browser sends it in ``Host``: ASCII letters,
+#: digits, hyphens and underscores, at most 63 of them (an international name
+#: arrives in punycode). ``urlsplit`` has already lower-cased it.
+_HOST_LABEL = re.compile(r"[a-z0-9_-]{1,63}")
+
+#: The longest host name DNS allows, without its trailing dot.
+_MAX_HOST_NAME = 253
 
 #: Methods for which no route under ``/auth`` changes anything; the guard leaves
 #: them alone, the single sign-on callback, a navigation from the provider, included.
@@ -79,30 +89,60 @@ def trusted_origins() -> set[tuple[str, str, int]]:
     return {origin for url in configured if url and (origin := _origin(url)) is not None}
 
 
-def _addressed_origin(request: Request, scheme: str) -> tuple[str, str, int] | None:
-    """The origin the browser sent the request to, its scheme *scheme* unless known.
-
-    The host is the first ``X-Forwarded-Host``, as the console's relay sets
-    it, else ``Host``. A page cannot choose either: ``Host`` is the browser's,
-    and a cross-origin page cannot add ``X-Forwarded-Host`` without the CORS
-    permission it lacks. The scheme is HTTPS where ``COOKIE_SECURE`` says the
-    console is served over it: a page on the same name over plain HTTP is
-    another origin, and anyone on the network path can write one.
-    """
-    if get_settings().cookie_secure:
-        scheme = "https"
-    forwarded = request.headers.get("x-forwarded-host")
-    value = forwarded.split(",")[0] if forwarded else request.headers.get("host")
-    if not value:
-        return None
+def _is_host_name(hostname: str) -> bool:
+    """Whether *hostname* is an address, or a name a browser could have put in ``Host``."""
     try:
-        parts = urlsplit(f"//{value.strip()}")
+        ipaddress.ip_address(hostname)
+    except ValueError:
+        pass
+    else:
+        return True
+    name = hostname.removesuffix(".")
+    return 0 < len(name) <= _MAX_HOST_NAME and all(
+        _HOST_LABEL.fullmatch(label) for label in name.split(".")
+    )
+
+
+def addressed_authority(request: Request) -> tuple[str, int | None] | None:
+    """The host name, lower-cased, and the port the browser sent *request* to; None if unknown.
+
+    The first ``X-Forwarded-Host``, as the console's relay sets it, else
+    ``Host``: one host, however many the headers list. A page cannot choose
+    either: ``Host`` is the browser's, and a cross-origin page cannot add
+    ``X-Forwarded-Host`` without the CORS permission it lacks. Any other
+    client can send what it likes, so a value no browser sends, a name longer
+    than DNS allows or with a character no host name has, counts as none.
+    """
+    forwarded = request.headers.get("x-forwarded-host")
+    value = (forwarded.split(",")[0] if forwarded else request.headers.get("host") or "").strip()
+    try:
+        parts = urlsplit(f"//{value}")
         port = parts.port
     except ValueError:
         return None
-    if not parts.hostname:
+    # Nothing but host and port: no user, path, query or fragment.
+    if parts.netloc != value or "@" in value:
         return None
-    return scheme, parts.hostname, port or _DEFAULT_PORTS[scheme]
+    if not parts.hostname or not _is_host_name(parts.hostname):
+        return None
+    return parts.hostname, port
+
+
+def _addressed_origin(request: Request, scheme: str) -> tuple[str, str, int] | None:
+    """The origin the browser sent the request to, its scheme *scheme* unless known.
+
+    The host is :func:`addressed_authority`'s. The scheme is HTTPS where
+    ``COOKIE_SECURE`` says the console is served over it: a page on the same
+    name over plain HTTP is another origin, and anyone on the network path can
+    write one.
+    """
+    if get_settings().cookie_secure:
+        scheme = "https"
+    authority = addressed_authority(request)
+    if authority is None:
+        return None
+    hostname, port = authority
+    return scheme, hostname, port or _DEFAULT_PORTS[scheme]
 
 
 def from_the_console(request: Request) -> bool:

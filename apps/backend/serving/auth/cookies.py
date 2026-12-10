@@ -16,7 +16,12 @@ Two defences, used together:
   origin and ``Secure``, so every host under the cookie's domain can still set
   it. Browsers match both prefixes without regard to case.
 * **Never choose between copies.** :func:`only_cookie` returns a cookie the
-  request carries exactly once, and nothing when it carries more.
+  request carries exactly once, and nothing when it carries more, and
+  :func:`expire_every_copy` expires each copy the gateway can name.
+
+Whatever a request carries, and whoever sends it, what its copies make the
+gateway do is bounded: at most :data:`MAX_COPIES` of them are acted on, and at
+most ``(MAX_HOST_LABELS + 1) * MAX_PATHS`` deletions are sent for one cookie.
 """
 
 from __future__ import annotations
@@ -24,10 +29,10 @@ from __future__ import annotations
 import ipaddress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
-from urllib.parse import urlsplit
 
 from starlette.requests import cookie_parser
 
+from serving.auth.request_origin import addressed_authority
 from serving.config.settings import get_settings
 
 if TYPE_CHECKING:
@@ -35,6 +40,25 @@ if TYPE_CHECKING:
 
 HOST_PREFIX = "__Host-"
 SECURE_PREFIX = "__Secure-"
+
+#: The most copies of one cookie the gateway acts on, each costing a lookup or
+#: a deletion. A browser sends one copy per domain and path that match, a few
+#: at most; a request can carry hundreds.
+MAX_COPIES = 8
+
+#: The most labels a host name can have for the domains above it to be
+#: expired. No console is served on a deeper name, and a client that is no
+#: browser can name any host it likes: a deeper one adds no domain.
+MAX_HOST_LABELS = 8
+
+#: The most paths above a request's path that are expired, shortest first. The
+#: deepest route that expires copies, ``/auth/sso/<provider>/callback``, has
+#: eight.
+MAX_PATHS = 8
+
+#: The longest cookie path that is expired. The console's own requests have
+#: short paths, and a copy only a longer one would carry reaches none of them.
+MAX_PATH_LENGTH = 200
 
 
 def prefix_of(name: str) -> str:
@@ -55,8 +79,9 @@ def cookie_values(request: Request, name: str) -> list[str]:
     """Return every value the request carries for cookie *name*, in the order sent.
 
     Split and unquoted as ``request.cookies`` splits them (Starlette's
-    ``cookie_parser``, over every ``Cookie`` header), so these are exactly the
-    values it chose one of.
+    ``cookie_parser``), from every ``Cookie`` header the request has.
+    ``request.cookies`` reads only the first, and a browser sends one, but a
+    copy in a second header is a copy all the same.
     """
     return [
         value
@@ -65,6 +90,17 @@ def cookie_values(request: Request, name: str) -> list[str]:
         for key, value in cookie_parser(chunk).items()
         if key == name
     ]
+
+
+def copies_to_act_on(request: Request, name: str) -> list[str]:
+    """The distinct values of cookie *name* that the gateway acts on: the last :data:`MAX_COPIES`.
+
+    The last, because a browser lists a copy on a longer path before one on a
+    shorter path: however many copies another host adds on longer paths than
+    the gateway's own, they come before it. Only a few can come after it, on
+    the same path or a shorter one, one for each domain its host lies in.
+    """
+    return list(dict.fromkeys(cookie_values(request, name)))[-MAX_COPIES:]
 
 
 def only_cookie(request: Request, name: str) -> str | None:
@@ -105,27 +141,12 @@ def gateway_cookie_scope(path: str) -> CookieScope:
     return CookieScope(HOST_PREFIX, "/", None, True)
 
 
-def _addressed_hosts(request: Request) -> set[str]:
-    """The host names the browser may have addressed, without ports, lower-cased.
-
-    ``X-Forwarded-Host`` as the console's relay sets it, and ``Host``. Neither
-    needs trusting: a browser refuses a cookie for a domain its request's host
-    is not in, so a wrong name only adds a ``Set-Cookie`` it drops.
-    """
-    hosts: set[str] = set()
-    for header in ("x-forwarded-host", "host"):
-        for value in (request.headers.get(header) or "").split(","):
-            try:
-                hostname = urlsplit(f"//{value.strip()}").hostname
-            except ValueError:
-                continue
-            if hostname:
-                hosts.add(hostname.rstrip("."))
-    return hosts
-
-
 def _domains_above(host: str) -> list[str]:
-    """*host* and every domain it lies in that has a dot; none for an address."""
+    """*host* and every domain it lies in that has a dot.
+
+    None for an address, which lies in no domain, and none for a name of more
+    than :data:`MAX_HOST_LABELS` labels.
+    """
     try:
         ipaddress.ip_address(host)
     except ValueError:
@@ -133,17 +154,24 @@ def _domains_above(host: str) -> list[str]:
     else:
         return []
     labels = host.split(".")
+    if len(labels) > MAX_HOST_LABELS:
+        return []
     return [".".join(labels[i:]) for i in range(len(labels) - 1)]
 
 
 def _paths_above(path: str) -> list[str]:
-    """Every cookie path a cookie sent with a request for *path* can have (RFC 6265 5.1.4)."""
+    """The cookie paths a cookie sent with a request for *path* can have (RFC 6265 5.1.4).
+
+    Shortest first, at most :data:`MAX_PATHS` of them and none longer than
+    :data:`MAX_PATH_LENGTH`: no more of *path* is read, however long it is.
+    """
     paths = ["/"]
-    for index, char in enumerate(path):
+    for index, char in enumerate(path[:MAX_PATH_LENGTH]):
         if char == "/" and index > 0:
             paths += [path[:index], path[: index + 1]]
-    paths.append(path)
-    return list(dict.fromkeys(paths))
+    if len(path) <= MAX_PATH_LENGTH:
+        paths.append(path)
+    return list(dict.fromkeys(paths))[:MAX_PATHS]
 
 
 def expire_every_copy(
@@ -161,14 +189,25 @@ def expire_every_copy(
     domain that host lies in, with a path the request's path lies under, and
     a browser replaces a copy only with a cookie of the same name, domain and
     path. So each such domain and path is expired, along with *domain*, the
-    one the gateway sets the cookie for, and no copy is left to stand in for
-    the browser's own. A ``__Host-`` cookie has only one place to be.
+    one the gateway sets the cookie for. The host is the one the browser
+    addressed (:func:`~serving.auth.request_origin.addressed_authority`),
+    which a client that is no browser can name as it likes, so how many
+    places that adds is bounded: a name of more than :data:`MAX_HOST_LABELS`
+    labels, or none a browser would send, adds only the host-only copy, and
+    only :data:`MAX_PATHS` paths are expired. A ``__Host-`` cookie has only
+    one place to be.
+
+    What this cannot reach: a copy set ``Partitioned``, which only a
+    ``Partitioned`` cookie replaces, and a nameless cookie whose value is
+    *name*, ``=`` and a value, which a browser sends as though it had that
+    name. A browser lets no other host set either under a ``__Host-`` name.
     """
     if prefix_of(name) == HOST_PREFIX:
         places: list[tuple[str | None, str]] = [(None, "/")]
     else:
-        above = (found for host in _addressed_hosts(request) for found in _domains_above(host))
-        domains = list(dict.fromkeys([None, domain or None, *sorted(above)]))
+        authority = addressed_authority(request)
+        above = _domains_above(authority[0].rstrip(".")) if authority else []
+        domains = list(dict.fromkeys([None, domain or None, *above]))
         places = [(where, path) for path in _paths_above(request.url.path) for where in domains]
     for where, path in places:
         response.delete_cookie(

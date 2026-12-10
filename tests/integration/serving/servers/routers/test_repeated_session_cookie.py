@@ -19,6 +19,7 @@ import jwt
 import pytest
 import pytest_asyncio
 
+from serving.auth.cookies import MAX_COPIES, MAX_HOST_LABELS, MAX_PATHS
 from serving.servers.routers import internal
 from serving.servers.routers.auth_routes import hash_refresh_token
 from serving.utils.jwt import get_jwt_secret
@@ -234,3 +235,56 @@ async def test_pgadmin_admits_no_copy(auth_app_client, auth_test_app, auth_backe
     response = await send(auth_app_client, "GET", "/internal/verify-admin", own, admin)
 
     assert response.status_code == 401
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "forwarded_host",
+    [
+        # 8 KB of labels once answered with 16,000 Set-Cookie headers (66 MB).
+        ".".join(["a"] * 4000),
+        # A list of hosts: only the first is the host the browser addressed.
+        ", ".join(f"h{index}.a.b.c.d.e.f" for index in range(500)),
+    ],
+)
+async def test_a_host_named_by_the_request_cannot_make_the_answer_grow(
+    auth_app_client, forwarded_host
+):
+    # No account and no Origin: anyone can send this.
+    response = await send(
+        auth_app_client,
+        "GET",
+        "/auth/accounts",
+        "x",
+        "y",
+        headers={"X-Forwarded-Host": forwarded_host},
+    )
+
+    assert response.status_code == 401, response.text
+    assert response.json()["error"]["type"] == "session_cookie_repeated"
+    assert len(response.headers.get_list("set-cookie")) <= (MAX_HOST_LABELS + 1) * MAX_PATHS
+
+
+@pytest.mark.asyncio
+async def test_logout_all_looks_up_only_so_many_copies(
+    auth_app_client, auth_backend, test_user, own, monkeypatch
+):
+    operational_store, _, _, _ = auth_backend
+    lookups: list[str] = []
+    original = operational_store.get_browser_session
+
+    async def counting(secret_hash: str):
+        lookups.append(secret_hash)
+        return await original(secret_hash)
+
+    monkeypatch.setattr(operational_store, "get_browser_session", counting)
+    # Copies on longer paths come first; the browser's own, on /, comes last.
+    planted = [f"planted-{index:03d}" for index in range(500)]
+
+    response = await send(auth_app_client, "POST", "/auth/logout-all", *planted, own)
+
+    assert response.status_code == 200, response.text
+    assert len(lookups) <= MAX_COPIES
+    assert hash_refresh_token(own) in lookups
+    monkeypatch.setattr(operational_store, "get_browser_session", original)
+    assert await refreshed_subject(auth_app_client, own) is None
