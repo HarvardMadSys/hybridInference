@@ -44,6 +44,11 @@ The bundled stack runs `postgres:16.16` (`-E UTF8 --locale=C.UTF-8`) and
 publishes it on `127.0.0.1:${DB_PORT:-5432}` only. Use an SSH tunnel to reach it
 from another machine rather than widening the binding.
 
+PostgreSQL cannot store a NUL character (U+0000) in text, nor the `\u0000`
+escape it becomes in `jsonb`. A request whose text holds one gets a 400 on any
+route, saying that the text holds a character that cannot be stored, instead
+of a 500. The log names the database error, never the text.
+
 ## How the schema is created
 
 The migrations in `apps/backend/migrations/` create and change every table. A

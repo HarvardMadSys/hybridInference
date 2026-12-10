@@ -199,6 +199,25 @@ class TestSignup:
         assert await op_store.get_user_by_email(signup_data["email"]) is None
 
     @pytest.mark.asyncio
+    async def test_signup_use_case_the_database_cannot_store(
+        self, auth_app_client: AsyncClient, auth_app_services, mock_email_service
+    ):
+        """A NUL in the use case is a 400 that says why, and creates nothing.
+
+        PostgreSQL cannot store a NUL in text; the use case keeps any other
+        character, so it reached the database and failed there, a 500.
+        """
+        signup_data = create_signup_request(use_case="Research\x00 sk-secret-value")
+
+        response = await auth_app_client.post("/auth/signup", json=signup_data)
+
+        assert response.status_code == 400, response.text
+        assert "cannot be stored" in response.json()["detail"]
+        assert "sk-secret-value" not in response.text
+        op_store = auth_app_services.operational_store
+        assert await op_store.get_user_by_email(signup_data["email"]) is None
+
+    @pytest.mark.asyncio
     async def test_signup_missing_fields(self, auth_app_client: AsyncClient):
         """Test signup with missing fields fails."""
         response = await auth_app_client.post(

@@ -1063,6 +1063,34 @@ class TestLLMProberLayout:
         prefs = await operational_store.get_user_preferences(test_user["id"])
         assert prefs["llm_prober_layout"] == saved
 
+    @pytest.mark.asyncio
+    async def test_a_layout_the_database_cannot_store_is_a_400(
+        self, auth_app_client: AsyncClient, test_user, auth_headers, auth_backend
+    ):
+        """A NUL in a name is a 400 that says why, and the saved layout stays.
+
+        The layout is stored as jsonb, which refuses the escape a NUL becomes
+        there: the request used to fail with a 500.
+        """
+        operational_store, _, _, _ = auth_backend
+        saved = {"direct_models": ["glm-4.7"], "direct_providers": {}, "e2e_models": []}
+        assert (
+            await auth_app_client.put(
+                "/user/preferences/llm-prober-layout", headers=auth_headers, json=saved
+            )
+        ).status_code == 200
+
+        response = await auth_app_client.put(
+            "/user/preferences/llm-prober-layout",
+            headers=auth_headers,
+            json={"direct_models": ["glm\x00-4.7"], "direct_providers": {}, "e2e_models": []},
+        )
+
+        assert response.status_code == 400, response.text
+        assert "cannot be stored" in response.json()["detail"]
+        prefs = await operational_store.get_user_preferences(test_user["id"])
+        assert prefs["llm_prober_layout"] == saved
+
 
 class TestLocalePreference:
     """The account's interface language, through /user/me and its PUT."""

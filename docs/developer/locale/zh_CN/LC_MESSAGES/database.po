@@ -210,6 +210,17 @@ msgstr ""
 "`127.0.0.1:${DB_PORT:-5432}`。从其他机器访问请用 SSH 隧道，不要放宽绑定地址。"
 
 #: ../developer/database.md:47
+msgid ""
+"PostgreSQL cannot store a NUL character (U+0000) in text, nor the "
+"`\\u0000` escape it becomes in `jsonb`. A request whose text holds one "
+"gets a 400 on any route, saying that the text holds a character that "
+"cannot be stored, instead of a 500. The log names the database error, "
+"never the text."
+msgstr ""
+"PostgreSQL 无法在文本中存储 NUL 字符（U+0000），也无法在 `jsonb` 中存储 NUL 对应的 `\\u0000` "
+"转义。请求的文本含有这样的字符时，任何路由都会返回 400，说明文本含有无法存储的字符，而不是返回 500。日志只记下数据库错误的名称，从不记录文本本身。"
+
+#: ../developer/database.md:47
 msgid "How the schema is created"
 msgstr "表结构是怎么创建出来的"
 
