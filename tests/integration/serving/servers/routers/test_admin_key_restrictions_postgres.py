@@ -180,10 +180,16 @@ async def _application_account(gw: Gateway) -> Account:
     return Account(user_id, key, issue)
 
 
-async def _minted_account(gw: Gateway) -> Account:
-    """An account whose keys an administrator signed in to the console mints."""
+async def _administrator(gw: Gateway) -> tuple[dict[str, Any], dict[str, str]]:
+    """An administrator signed in to the console, and their session."""
     admin, admin_headers = await _signed_in(gw, "restrict-admin@signuptest.dev")
     await gw.store.update_user_fields(admin["id"], role="admin")
+    return admin, admin_headers
+
+
+async def _minted_account(gw: Gateway) -> Account:
+    """An account whose keys an administrator signed in to the console mints."""
+    admin, admin_headers = await _administrator(gw)
     user = await seed_test_user(gw.store, email="restrict-minted@signuptest.dev")
 
     async def issue() -> tuple[int, str | None]:
@@ -292,7 +298,8 @@ async def test_the_owner_cannot_lift_a_key_suspension_and_resuming_does(gateway:
 
     assert revoked.status_code == 409
     assert (created.status_code, _message(created)) == (409, AccountKeysSuspendedError.MESSAGE)
-    assert regenerated.status_code == 409
+    # Its only key is not active, so there is none to regenerate.
+    assert regenerated.status_code == 404
 
     await _restrict(gateway, account.user_id, status="active")
     status, key = await account.issue()
@@ -417,3 +424,52 @@ async def test_a_regenerated_key_takes_the_accounts_expiry(gateway: Gateway):
     regenerated = response.json()["api_key"]
     assert await _expiry(gateway, regenerated) == deadline
     assert not await _serves(gateway, regenerated)
+
+
+async def test_regenerating_a_key_the_account_does_not_hold_is_not_found(gateway: Gateway):
+    """Which key is meant is settled before the account's keys are read: 404 as for any account."""
+    account = await _console_account(gateway)
+    _, gone = await account.issue()
+    assert gone is not None
+    revoked = await gateway.client.delete(f"/user/api-keys/{gone[:12]}", headers=account.headers)
+    assert revoked.status_code == 200, revoked.text
+    await _restrict(gateway, account.user_id, status="suspended")
+    before = await _keys(gateway, account.user_id)
+
+    for prefix in (gone[:12], "hyi-nosuchke"):
+        response = await gateway.client.post(
+            f"/user/api-keys/{prefix}/regenerate", headers=account.headers
+        )
+        assert response.status_code == 404, (prefix, response.text)
+
+    assert await _keys(gateway, account.user_id) == before
+
+
+async def _service_account(gw: Gateway) -> tuple[str, str, dict[str, str], str]:
+    """A service account an administrator made: its id and key, their session and password."""
+    admin, headers = await _administrator(gw)
+    created = await gw.client.post(
+        "/admin/service-accounts",
+        headers=headers,
+        json={"name": "Nightly evaluation", "password": admin["password"]},
+    )
+    assert created.status_code == 201, created.text
+    return created.json()["user_id"], created.json()["api_key"], headers, admin["password"]
+
+
+async def test_rotating_a_service_account_key_it_does_not_hold_is_not_found(gateway: Gateway):
+    """An administrator's rotation finds the key first, as the owner's regeneration does."""
+    user_id, key, headers, password = await _service_account(gateway)
+    await _restrict(gateway, user_id, status="suspended")
+    before = await _keys(gateway, user_id)
+
+    # Its only key is suspended, so it holds no active key at all.
+    for prefix in ("hyi-nosuchke", key[:12]):
+        response = await gateway.client.post(
+            f"/admin/service-accounts/{user_id}/rotate-key",
+            headers=headers,
+            json={"key_prefix": prefix, "password": password},
+        )
+        assert response.status_code == 404, (prefix, response.text)
+
+    assert await _keys(gateway, user_id) == before

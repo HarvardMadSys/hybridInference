@@ -986,6 +986,26 @@ async def test_a_rotated_key_expires_no_later_than_the_accounts_keys(keys):
     assert await store.get_auth_context_with_spend("hash-rotexp-new") is None
 
 
+async def test_a_key_the_account_does_not_hold_is_not_found_before_its_keys_are_read(keys):
+    """No such active key is None (a 404), not the refusal the account's other keys would earn.
+
+    The account's keys used to be read first, so an unknown or revoked prefix
+    on an account with suspended keys was refused as if it existed.
+    """
+    store, pool = keys
+    uid = "u-admkey-rotmiss"
+    await _user(store, uid)
+    await _key(pool, uid, "rotmiss-held", "suspended")
+    await _key(pool, uid, "rotmiss-gone", "revoked")
+    before = await _rows(pool, uid)
+
+    # A suspended key is no active key either, by its prefix or as the only one.
+    for name in ("rotmiss-unknown", "rotmiss-gone", "rotmiss-held", None):
+        assert await _rotate(store, uid, name, "rotmiss-new") is None, name
+
+    assert await _rows(pool, uid) == before
+
+
 @asynccontextmanager
 async def _row_held(pool: Any, name: str) -> AsyncIterator[int]:
     """Hold the row lock of key ``{_PREFIX}-{name}``; yield the holder's backend pid."""

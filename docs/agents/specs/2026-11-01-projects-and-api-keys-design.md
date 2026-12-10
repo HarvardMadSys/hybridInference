@@ -141,7 +141,7 @@ audited.
 | `POST /user/api-keys` | Creates an additional key `{name?, project_id?}`, in the Default project when none is given. 409 at the safety ceiling, or while the account's keys are suspended |
 | `GET /user/api-keys/all` | Lists keys with name, project, limits and spend today and this month |
 | `PATCH /user/api-keys/{key_prefix}` | Name, `budget_daily_usd`, `budget_monthly_usd`, `allowed_models`. An omitted field is unchanged, `null` clears it |
-| `POST /user/api-keys/{key_prefix}/regenerate` | Rotates that key in place. 409 while the account's keys are suspended |
+| `POST /user/api-keys/{key_prefix}/regenerate` | Rotates that key in place. 404 unless it is an active key of the account; otherwise 409 while the account's keys are suspended |
 | `POST /user/api-keys/{key_prefix}/reveal` | Shows one key's full value, audited |
 | `DELETE /user/api-keys/{key_prefix}` | Revokes an active key, removes a revoked one |
 | `GET/POST /user/projects`, `GET/PATCH /user/projects/{id}`, `POST /user/projects/{id}/archive` | Project CRUD with budgets, concurrency cap and allowlist. Archiving revokes the project's keys; 409 while one of them is suspended |
@@ -159,9 +159,9 @@ Limit validation on write:
   An id the account cannot use, or an empty list, is rejected with 422. `null`
   means all models.
 
-The legacy `POST /user/api-keys/regenerate` rotates the only active key and
-answers 409 when the account has several. `GET /user/api-keys` returns the
-newest active key.
+The legacy `POST /user/api-keys/regenerate` rotates the only active key,
+answers 404 when the account has none and 409 when it has several.
+`GET /user/api-keys` returns the newest active key.
 
 The console has a key detail page (`/dashboard/keys/{key_prefix}`) with spend
 against budgets and the limits form, and a project list and editor.
@@ -175,8 +175,10 @@ its old quota or status. So every write that adds a key or changes all of an
 account's keys (create, rotate, admin update and revoke, suspension, deletion)
 takes a transaction-scoped advisory lock on the account first. A create or
 rotation reads the account's key status and expiry after taking it, so an
-administrator's update that held the lock binds the new key or secret. A write
-that spans accounts (the per-role quota bulk apply) takes one all-accounts lock
+administrator's update that held the lock binds the new key or secret. A
+rotation first settles which key it rotates, so a key the account does not hold
+as active is not found, whatever the status of its other keys. A write that
+spans accounts (the per-role quota bulk apply) takes one all-accounts lock
 exclusively, and per-account writers hold it in shared mode before the account
 lock, so the two cannot deadlock. A single global lock is used because one lock
 per account could exhaust the shared lock table. The legacy regenerate picks its

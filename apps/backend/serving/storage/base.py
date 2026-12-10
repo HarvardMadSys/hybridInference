@@ -1249,7 +1249,8 @@ class OperationalStore(ABC):
         A new secret is bound as a new key is (:meth:`create_key`): no key is
         rotated while one of the account's unrevoked keys is suspended, and the
         rotated key takes the soonest of their expiries when it comes before
-        its own.
+        its own. Which key is meant is settled first, so an account without it
+        gets None whatever its other keys are.
 
         Raises:
             AmbiguousAPIKeyError: *key_prefix* is None and the account holds

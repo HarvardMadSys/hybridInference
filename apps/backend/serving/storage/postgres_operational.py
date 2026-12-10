@@ -3312,7 +3312,9 @@ class PostgresOperationalStore(
         One transaction under the account lock. A *key_prefix* of None means the
         account's only active key, for clients written when an account held
         one. Which key that is gets decided under the lock, so a key created
-        meanwhile is never rotated in its place.
+        meanwhile is never rotated in its place. The key is found before the
+        account's keys are read, so a prefix the account holds no active key
+        under is answered as such, whatever its other keys are.
 
         Returns ``{"id", "created_at", "old_key_prefix"}``, or None when the
         account has no such active key.
@@ -3325,7 +3327,6 @@ class PostgresOperationalStore(
         """
         async with self._pool.acquire() as conn, conn.transaction():
             await _lock_account_keys(conn, account_id)
-            account_expiry = await _account_key_expiry(conn, account_id, None)
             if key_prefix is None:
                 live = await conn.fetch(
                     "SELECT key_prefix FROM api_keys "
@@ -3337,6 +3338,14 @@ class PostgresOperationalStore(
                 if not live:
                     return None
                 key_prefix = live[0]["key_prefix"]
+            elif not await conn.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM api_keys "
+                "WHERE account_id = $1 AND key_prefix = $2 AND status = 'active')",
+                account_id,
+                key_prefix,
+            ):
+                return None
+            account_expiry = await _account_key_expiry(conn, account_id, None)
             row = await conn.fetchrow(
                 "UPDATE api_keys SET key_hash = $3, key_prefix = $4, api_key_encrypted = $5, "
                 "expires_at = LEAST(expires_at, $6::timestamptz) "
