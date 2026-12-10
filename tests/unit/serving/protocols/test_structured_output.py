@@ -82,6 +82,8 @@ def test_a_conforming_reply_is_returned_as_it_is(content):
         '```json\n{"answer": "B"}\n```',
         'Sure! Here it is: {"answer": "B"} Hope that helps.',
         '```\n{"answer": "B"}',
+        # A few stray brackets before it are still passed over.
+        'See {this} and [that] (or {so}): {"answer": "B"}',
     ],
 )
 def test_json_inside_a_fence_or_prose_is_unwrapped(content):
@@ -107,13 +109,6 @@ def test_a_reply_that_misses_the_schema(content, reason):
 
     assert not check.ok
     assert reason in check.reason
-
-
-def test_json_after_a_few_stray_brackets_is_still_found():
-    check = check_reply('See {this} and [that] (or {so}): {"answer": "B"}', STRICT)
-
-    assert check.ok
-    assert json.loads(check.content) == {"answer": "B"}
 
 
 @pytest.mark.parametrize(
