@@ -599,6 +599,30 @@ async def _finish_login(
         )
         return _login_error("browser_full")
 
+    target = _with_param(_LOGIN_PAGE, "sso", "complete")
+    response = _redirect(_with_param(target, "next", flow["return_to"]))
+    try:
+        await start_user_session(
+            op_store, response, browser, user, user_role=user.get("role") or "free", request=request
+        )
+    except HTTPException as exc:
+        if exc.status_code != 401:
+            raise
+        # The browser's cookie was rotated after this request read it: the
+        # sign-in added the account nowhere, and the page asks to start again.
+        await _record_login(
+            op_store,
+            request,
+            provider=provider,
+            email=identity.email or user.get("email"),
+            outcome="failure",
+            failure_reason="browser_session_changed",
+            user_id=user["id"],
+        )
+        return _login_error("expired")
+    # Only once the account is signed in: a sign-in refused above is no
+    # sign-in, and a success here makes its address a known one for the
+    # administrator-activity alerts.
     await op_store.update_user_last_login(user["id"])
     if resolution.identity_id:
         await op_store.touch_user_identity(resolution.identity_id)
@@ -611,18 +635,6 @@ async def _finish_login(
         failure_reason=None,
         user_id=user["id"],
     )
-    target = _with_param(_LOGIN_PAGE, "sso", "complete")
-    response = _redirect(_with_param(target, "next", flow["return_to"]))
-    try:
-        await start_user_session(
-            op_store, response, browser, user, user_role=user.get("role") or "free", request=request
-        )
-    except HTTPException as exc:
-        if exc.status_code != 401:
-            raise
-        # The browser's cookie was rotated after this request read it: the
-        # sign-in added the account nowhere, and the page asks to start again.
-        return _login_error("expired")
     logger.info(f"User signed in through single sign-on: {user['id']} ({provider.id})")
     return response
 

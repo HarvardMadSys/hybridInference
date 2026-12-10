@@ -6,9 +6,10 @@ from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from httpx import ASGITransport, AsyncClient
 
+from serving.auth.browser_sessions import SESSION_CHANGED
 from serving.config import settings as settings_module
 from serving.config.settings import get_settings
 from serving.servers.deps import get_operational_store
@@ -463,6 +464,53 @@ async def test_a_listed_account_is_raised_only_while_it_has_the_password_checked
     else:
         assert resp.status_code == 401, resp.text
         assert (kw["outcome"], kw["failure_reason"]) == ("failure", "invalid_password")
+
+
+@pytest.mark.asyncio
+async def test_a_sign_in_refused_because_the_cookie_changed_is_recorded_as_refused(
+    app, fake_op_store, monkeypatch
+):
+    """Another request rotated the browser's cookie after this one read it.
+
+    The account was added nowhere (``complete_sign_in`` answers 401), so the
+    sign-in is recorded as a failure that names the cause, and the account's
+    last sign-in is not stamped.
+    """
+    fake_op_store.get_user_by_email.return_value = {
+        "id": "u1",
+        "email": "a@b.com",
+        "user_name": "A",
+        "password_hash": "$argon2id$checked",
+        "role": "free",
+        "status": "active",
+        "email_verified": True,
+        "created_at": datetime(2025, 1, 1, tzinfo=UTC),
+        "last_login_at": None,
+    }
+    monkeypatch.setattr("serving.utils.password.verify_password", lambda a, b: True)
+    monkeypatch.setattr(
+        "serving.config.settings.settings.signup_require_email_verification",
+        False,
+        raising=False,
+    )
+
+    async def rotated_meanwhile(*args, **kwargs):
+        raise HTTPException(status_code=401, detail=SESSION_CHANGED)
+
+    monkeypatch.setattr("serving.servers.routers.auth_routes.complete_sign_in", rotated_meanwhile)
+
+    resp = await _post_login(app, email="a@b.com")
+
+    assert resp.status_code == 401
+    assert resp.json()["detail"] == SESSION_CHANGED
+    fake_op_store.record_login_event.assert_awaited_once()
+    kw = fake_op_store.record_login_event.await_args.kwargs
+    assert (kw["outcome"], kw["failure_reason"], kw["user_id"]) == (
+        "failure",
+        "browser_session_changed",
+        "u1",
+    )
+    fake_op_store.update_user_last_login.assert_not_awaited()
 
 
 @pytest.mark.asyncio

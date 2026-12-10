@@ -759,3 +759,13 @@ async def test_a_sign_in_hands_nothing_to_whoever_rotated_the_cookie_meanwhile(
             "/auth/accounts", headers={"Cookie": f"refresh_token={rotated}"}
         )
     assert [account["id"] for account in listing.json()["accounts"]] == [mallory]
+    # Refused, and recorded as refused with what refused it: no success, which
+    # would make the address a known one to the administrator-activity alerts,
+    # and no last sign-in, for the account or for its identity.
+    assert [
+        (event["outcome"], event["failure_reason"])
+        for event in await _login_events(auth_backend)
+        if event["user_id"] == alice["id"]
+    ] == [("failure", "browser_session_changed")]
+    assert alice["last_login_at"] is None
+    assert (await store.get_user_identity(ISSUER, "subject-1"))["last_login_at"] is None

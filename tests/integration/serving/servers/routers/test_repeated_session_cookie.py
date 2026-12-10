@@ -341,6 +341,18 @@ async def test_a_sign_in_hands_nothing_to_whoever_rotated_the_cookie_meanwhile(
             "SELECT revoked FROM auth_sessions WHERE user_id = $1", test_user["id"]
         )
     assert [row["revoked"] for row in revoked] == [True]
+    # Refused, and recorded as refused with what refused it; not signed in, so
+    # no last sign-in either.
+    async with db_logger.pool.acquire() as conn:
+        events = await conn.fetch(
+            "SELECT outcome, failure_reason FROM login_events WHERE user_id = $1 ORDER BY id",
+            test_user["id"],
+        )
+        last_login_at = await conn.fetchval(
+            "SELECT last_login_at FROM users WHERE id = $1", test_user["id"]
+        )
+    assert [tuple(event) for event in events] == [("failure", "browser_session_changed")]
+    assert last_login_at is None
 
     # The browser still holds the value it presented, which names nothing now:
     # signing in again starts a browser session of its own.

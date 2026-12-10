@@ -723,15 +723,24 @@ async def login(
     # reset or a change that committed since then ended every session, and
     # one stored after it would outlive them: by now the password is a wrong
     # one, and it is answered and recorded as one.
-    login_response = await start_user_session(
-        op_store,
-        response,
-        browser,
-        user_row,
-        user_role=user_role,
-        request=request,
-        password_hash=user_row["password_hash"],
-    )
+    try:
+        login_response = await start_user_session(
+            op_store,
+            response,
+            browser,
+            user_row,
+            user_role=user_role,
+            request=request,
+            password_hash=user_row["password_hash"],
+        )
+    except HTTPException as exc:
+        if exc.status_code == 401:
+            # The browser's cookie was rotated after this request read it: the
+            # sign-in added the account nowhere, so it is recorded as refused.
+            await _record(
+                "failure", failure_reason="browser_session_changed", user_id=user_row["id"]
+            )
+        raise
     if login_response is None:
         await _record("failure", failure_reason="invalid_password", user_id=user_row["id"])
         raise await _wrong_credentials(op_store, identifier)
