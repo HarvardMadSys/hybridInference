@@ -17,6 +17,7 @@ from serving.config.runtime_settings import get_runtime_settings
 from serving.config.settings import has_role
 from serving.model_access import model_access_denial
 from serving.model_effort_capabilities import model_effort_domain
+from serving.protocols.request_limits import MAX_MESSAGES, MAX_TOOLS
 from serving.servers.auth import (
     _account_quotas,
     _gate,
@@ -46,7 +47,11 @@ from serving.servers.deps import (
     get_user_concurrency_limiter,
     require_role,
 )
-from serving.servers.request_body import json_body_after, json_body_schema
+from serving.servers.request_body import (
+    json_body_after,
+    json_body_schema,
+    refuse_excess_json_values,
+)
 from serving.servers.routers.anthropic_messages import (
     MALFORMED_BODY,
     MessagesConstraints,
@@ -424,15 +429,21 @@ async def list_models(
 
 
 class PlaygroundChatRequest(BaseModel):
-    """Request body for playground chat completion."""
+    """Request body for playground chat completion.
+
+    Its lists are bounded as the public route bounds them
+    (:mod:`serving.protocols.request_limits`), but here, where they are
+    validated, so that a long list stops validation at its limit rather than
+    costing an error per element.
+    """
 
     model: str
     system_prompt: str = ""
-    messages: list[dict[str, Any]]
+    messages: list[dict[str, Any]] = Field(max_length=MAX_MESSAGES)
     temperature: float = Field(default=0.7, ge=0.0, le=2.0)
     max_tokens: int = Field(default=4096, ge=1, le=32768)
     reasoning_effort: str | None = None
-    tools: list[dict[str, Any]] | None = None
+    tools: list[dict[str, Any]] | None = Field(default=None, max_length=MAX_TOOLS)
     tool_choice: str | dict[str, Any] | None = None
     provider: str | None = None
 
@@ -680,6 +691,7 @@ async def playground_responses(
     the playground exercises the real translation, routing, logging and billing
     with the caller's own identity instead of an API key.
     """
+    await refuse_excess_json_values(request)
     try:
         body = await request.json()
     except Exception as exc:
@@ -732,6 +744,7 @@ async def playground_messages(
     Same execution as ``/v1/messages``, on the console session rather than an
     API key, so the real translation, routing, logging and billing apply.
     """
+    await refuse_excess_json_values(request)
     try:
         body: Any = await request.json()
     except Exception:

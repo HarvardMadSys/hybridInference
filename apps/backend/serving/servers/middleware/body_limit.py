@@ -181,13 +181,23 @@ def _describe(limit: int) -> str:
     return f"{limit} bytes"
 
 
+def too_large_detail(message: str) -> dict[str, Any]:
+    """The detail of an ``HTTPException`` that refuses a body as this middleware does.
+
+    For a refusal made once the body has been read: the 413's body here, which
+    the application's exception handler puts in the Anthropic envelope, type
+    ``request_too_large``, on those surfaces.
+    """
+    return _build_error_response(message, code=413, typ=_ERROR_TYPE)
+
+
 def _too_large_body(path: str, limit: int) -> bytes:
     message = f"Request body exceeds the size limit of {_describe(limit)}"
     content: dict[str, Any]
     if path.startswith(_ANTHROPIC_PATH_PREFIXES):
         content = {"type": "error", "error": {"type": _ERROR_TYPE, "message": message}}
     else:
-        content = _build_error_response(message, code=413, typ=_ERROR_TYPE)
+        content = too_large_detail(message)
     return json.dumps(content).encode()
 
 

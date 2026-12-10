@@ -149,7 +149,12 @@ It also enforces the key's budgets and the project's and account's quotas,
 answering `429` from one shared builder (`apps/backend/serving/quota.py`).
 `enforce_user_concurrency` then holds a per-user in-flight slot for the whole
 request. It reads the body first (a concurrency-exempt model draws on its own
-budget), and a caller may have at most four bodies being read at once.
+budget), and a caller may have at most four bodies being read at once. A body
+that holds more JSON values than any request needs is refused with `413` before
+it is decoded, as one over the size limit is (`body_values_problem` in
+`apps/backend/serving/protocols/request_limits.py`). The refusal says that the
+quotes, commas, colons and brackets of text count too, and to send structured
+text as a file or attachment where the API takes one.
 
 The quota check reads the counter tables (`user_daily_cost`,
 `api_key_daily_cost`). The spend ledger (`apps/backend/serving/spend_ledger.py`)

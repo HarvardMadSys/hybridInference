@@ -289,6 +289,7 @@ from .deps import (
     get_router,
     get_user_concurrency_limiter,
 )
+from .request_body import refuse_excess_json_values
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Iterable, Iterator, Mapping
@@ -711,10 +712,13 @@ async def _request_model(
     A body that never arrives ends the request here with the 400 the route
     would answer, instead of admitting it: the client went away, or the request
     body limit refused the body (it answers 413 itself and reports a
-    disconnect), and either way there is nothing to hold a slot for.
+    disconnect), and either way there is nothing to hold a slot for. A body
+    with more JSON values than a request needs is refused with 413 before it is
+    decoded (:func:`~serving.servers.request_body.refuse_excess_json_values`).
     """
     if router is None or request.method != "POST":
         return None, None
+    await refuse_excess_json_values(request)
     try:
         body = await request.json()
     except ClientDisconnect:

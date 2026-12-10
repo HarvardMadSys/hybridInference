@@ -32,6 +32,7 @@ from tests.fixtures.on_behalf import (
     on_behalf_request,
     with_claims,
 )
+from tests.fixtures.request_bodies import with_too_many_values
 
 
 @pytest.fixture
@@ -1174,6 +1175,29 @@ async def test_on_behalf_of_a_body_that_names_no_model_is_refused(
         await _on_behalf(monkeypatch, store, mock_ls, request=request)
 
     assert exc.value.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_on_behalf_of_a_body_of_too_many_values_is_refused_before_it_is_decoded(
+    monkeypatch, mock_op_store, mock_ls
+):
+    """The check that reads the model counts the body's values first, as every reader does.
+
+    It reads the body before the concurrency gate, which counts only a body
+    it decodes itself: a body this decoded uncounted would never be counted.
+    """
+    store = _on_behalf_store(mock_op_store, quota_rows=[])
+    _hashed_key(monkeypatch, "hyi-rag-service")  # the secret an assertion is made with
+    request = on_behalf_request("end-user-1")
+    request.body = AsyncMock(return_value=with_too_many_values({"model": MODEL}))
+
+    with pytest.raises(HTTPException) as exc:
+        await _on_behalf(monkeypatch, store, mock_ls, request=request)
+
+    assert exc.value.status_code == 413
+    assert "too many JSON values" in exc.value.detail["error"]["message"]
+    request.json.assert_not_awaited()
+    store.get_user_by_id.assert_not_awaited()
 
 
 @pytest.mark.asyncio

@@ -134,6 +134,7 @@ from serving.servers.deps import (
     get_router,
 )
 from serving.servers.model_availability import model_not_found_detail
+from serving.servers.request_body import refuse_excess_json_values
 from serving.servers.routers.routing_info import RoutingInfo, merge_adapter_routing
 from serving.servers.routewise_compat import RouteWiseRouter
 from serving.servers.surface_http import client_origin, timeout_probe
@@ -248,6 +249,7 @@ _ERROR_TYPE_BY_STATUS = {
     401: "authentication_error",
     403: "permission_error",
     404: "not_found_error",
+    413: "request_too_large",
     429: "rate_limit_error",
     500: "api_error",
     502: "api_error",
@@ -2837,6 +2839,7 @@ async def anthropic_messages(
     An experiment may take its copy of the request once it is authenticated and
     admitted (``serving.experiments.edge``).
     """
+    await refuse_excess_json_values(request)
     try:
         body: Any = await request.json()
     except Exception:
@@ -4485,11 +4488,12 @@ async def anthropic_count_tokens(
     which left its context tracking blind). Returns ``{"input_tokens": N}``.
 
     Counting is not billed, so it is bounded instead: the body by the request
-    size limit, the caller by a per-user slot of its own
-    (:func:`enforce_count_tokens_concurrency`), and the work by running the
-    translation and the encode in the tokenizer pool, off the event loop,
+    size limit and its count of JSON values, the caller by a per-user slot of
+    its own (:func:`enforce_count_tokens_concurrency`), and the work by running
+    the translation and the encode in the tokenizer pool, off the event loop,
     tokenizing at most :data:`COUNT_TOKENS_MAX_CHARS` characters.
     """
+    await refuse_excess_json_values(request)
     try:
         body = await request.json()
     except Exception:

@@ -25,6 +25,7 @@ from serving.servers.deps import (
     get_pricing_lookup,
     get_router,
 )
+from serving.servers.request_body import refuse_excess_json_values
 
 from .completions import (
     ChatServices,
@@ -60,6 +61,7 @@ async def single_completion(
 
     Served as /v1/chat/completions serves the provided payload.
     """
+    await refuse_excess_json_values(request)
     try:
         body = await request.json()
     except Exception as e:
@@ -107,6 +109,7 @@ async def legacy_completions(
 ):
     """OpenAI-style legacy completions endpoint: convert to chat format."""
     # A client's malformed body is a 400 here as on /completion, not a 500.
+    await refuse_excess_json_values(request)
     try:
         body = await request.json()
     except Exception as e:

@@ -8,6 +8,9 @@ route that legitimately takes a large body declares none, and reads it through
 :func:`json_body_after` instead, a dependency that depends on the route's
 authentication -- so nothing is read until the caller is known -- and answers
 an invalid body exactly as FastAPI would, with the 422 that names the fields.
+
+Every reader of an inference request's JSON body calls
+:func:`refuse_excess_json_values` before decoding it.
 """
 
 from __future__ import annotations
@@ -20,10 +23,43 @@ from fastapi import Depends, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, ValidationError
 
+from serving.protocols.request_limits import body_values_problem
+from serving.servers.middleware.body_limit import too_large_detail
+from serving.utils.logging import get_logger
+
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
+logger = get_logger(__name__)
+
 ModelT = TypeVar("ModelT", bound=BaseModel)
+
+
+async def refuse_excess_json_values(request: Request) -> None:
+    """Refuse a body that holds more JSON values than a request needs, before it is decoded.
+
+    The decoder builds every value a body holds, and the per-element limits
+    are counted only once it has, so this is where that cost is refused: 413,
+    in the request body limit's error shape, when
+    :func:`~serving.protocols.request_limits.body_values_problem` finds one. A
+    body already decoded (a dependency checked it first) is not counted again,
+    and one that cannot be read is left to the decode that follows, which
+    answers it as it always has.
+    """
+    if hasattr(request, "_json"):
+        return
+    try:
+        raw = await request.body()
+    except Exception:
+        return
+    problem = body_values_problem(raw)
+    if problem is None:
+        return
+    logger.warning(
+        "request_body_too_many_values",
+        extra={"path": request.url.path, "method": request.method, "body_bytes": len(raw)},
+    )
+    raise HTTPException(status_code=413, detail=too_large_detail(problem))
 
 
 def _is_json(content_type: str | None) -> bool:
@@ -55,6 +91,7 @@ async def validated_json_body(request: Request, model: type[ModelT]) -> ModelT:
     payload: Any = None
     if raw:
         if _is_json(request.headers.get("content-type")):
+            await refuse_excess_json_values(request)
             try:
                 payload = await request.json()
             except json.JSONDecodeError as exc:

@@ -66,6 +66,7 @@ from serving.servers.deps import (
     get_router,
 )
 from serving.servers.model_availability import model_not_found_detail
+from serving.servers.request_body import refuse_excess_json_values
 from serving.servers.routers.completions_cost import charge_kwargs
 from serving.servers.routers.completions_stream import StreamSession, ToolCallAccumulator
 from serving.servers.routers.routing_info import (
@@ -1015,6 +1016,7 @@ async def chat_completions(
     An experiment takes its copy of the request before this runs, once it is
     admitted (``serving.experiments.edge``).
     """
+    await refuse_excess_json_values(request)
     try:
         body = await request.json()
     except Exception as e:

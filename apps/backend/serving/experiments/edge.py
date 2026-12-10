@@ -43,6 +43,7 @@ from fastapi import Depends, Request
 
 from serving.experiments import observe
 from serving.servers.auth import verify_api_key
+from serving.servers.request_body import refuse_excess_json_values
 from serving.servers.surface_http import client_origin
 from serving.storage.batch_store import TARGET_CHAT, TARGET_RESPONSES
 from serving.storage.experiment_store import ArmOutcome
@@ -148,6 +149,9 @@ async def _take(
             return None
         # Both are cached on the request: the concurrency dependency read the
         # body before admitting it, and the handler reads it again after this.
+        # A body with too many values is not decoded here; the handler
+        # refuses it.
+        await refuse_excess_json_values(request)
         body = await request.json()
         if not isinstance(body, dict) or not isinstance(body.get("model"), str):
             return None

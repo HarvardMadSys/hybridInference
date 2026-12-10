@@ -53,6 +53,7 @@ from serving.servers.deps import (
     get_router,
 )
 from serving.servers.middleware.body_limit import configured_max_body_bytes
+from serving.servers.request_body import refuse_excess_json_values
 from serving.servers.routers.completions import (
     ChatOptions,
     ChatResponse,
@@ -241,6 +242,7 @@ async def create_response(
     An experiment takes its copy of the request before this runs, once it is
     admitted (``serving.experiments.edge``).
     """
+    await refuse_excess_json_values(request)
     try:
         body = await request.json()
     except Exception as exc:

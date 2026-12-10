@@ -10,9 +10,11 @@ from routing.routers import FixedRouter
 from serving.adapters.base import BaseAdapter, ModelConfig
 from serving.protocols.request_limits import MAX_MESSAGES, MAX_PARTS_PER_MESSAGE
 from serving.servers.auth import verify_api_key
+from serving.servers.concurrency import enforce_user_concurrency
 from serving.servers.deps import AppServices
 from serving.servers.middleware.error import install_error_handlers
 from serving.servers.routers import compat, completions
+from tests.fixtures.request_bodies import record_decodes, with_too_many_values
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -211,6 +213,45 @@ async def test_a_malformed_body_is_a_400_that_says_what_is_wrong(
 
 
 _HI = [{"role": "user", "content": "hi"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reader", ["gate", "handler"])
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        ("/v1/chat/completions", {"model": "trk", "messages": _HI}),
+        ("/completion", {"model": "trk", "messages": _HI}),
+        ("/v1/completions", {"model": "trk", "prompt": "hi"}),
+    ],
+    ids=["chat", "completion", "v1-completions"],
+)
+async def test_a_body_of_too_many_values_is_a_413_before_it_is_decoded(
+    compat_app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    body: dict[str, Any],
+    reader: str,
+):
+    """The concurrency gate reads the body first; the handler checks it too when nothing did."""
+    if reader == "handler":
+        compat_app.dependency_overrides[enforce_user_concurrency] = lambda: None
+    adapter = compat_app.state.services.router.routes["trk"].adapters[0][0]  # type: ignore[attr-defined]
+    decoded = record_decodes(monkeypatch)
+
+    transport = ASGITransport(app=compat_app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.post(
+            path,
+            content=with_too_many_values(body),
+            headers={"content-type": "application/json"},
+        )
+
+    assert resp.status_code == 413
+    error = resp.json()["error"]
+    assert (error["type"], error["code"]) == ("request_too_large", 413)
+    assert decoded == []
+    assert adapter.last_messages is None
 
 
 @pytest.mark.asyncio

@@ -18,8 +18,10 @@ import pytest
 from serving.adapters.anthropic import AnthropicAdapter
 from serving.adapters.key_pool import KeyPoolExhausted
 from serving.adapters.upstream_limiter import UpstreamSaturated
+from serving.protocols import request_limits
 from serving.protocols.request_limits import MAX_MESSAGES
 from serving.servers.routers import anthropic_messages as amod
+from tests.fixtures.request_bodies import record_decodes, with_too_many_values
 
 NATIVE_MODEL = "claude-opus-4.7"
 OPENAI_MODEL = "glm-4.7"
@@ -339,6 +341,31 @@ async def test_a_malformed_request_gets_an_anthropic_400(
         "type": "error",
         "error": {"type": "invalid_request_error", "message": message},
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/v1/messages", "/v1/messages/count_tokens"])
+async def test_a_body_of_too_many_values_gets_an_anthropic_413_before_it_is_decoded(
+    anthropic_test_client, monkeypatch, path
+):
+    """Counted on the bytes, so it is refused before any of the 400s above can be found."""
+    decoded = record_decodes(monkeypatch)
+    r = await anthropic_test_client.post(
+        path,
+        content=with_too_many_values({"model": OPENAI_MODEL}),
+        headers={**_auth(), "content-type": "application/json"},
+    )
+
+    assert r.status_code == 413
+    assert r.json() == {
+        "type": "error",
+        "error": {
+            "type": "request_too_large",
+            "message": "Request body holds too many JSON values: "
+            f"more than {request_limits.MAX_BODY_VALUES}. {request_limits.VALUES_ADVICE}.",
+        },
+    }
+    assert decoded == []
 
 
 @pytest.mark.asyncio
