@@ -70,7 +70,9 @@ ADMIN_EMAILS_PROMOTION = "admin_emails.promote"
 Written by the system, in the transaction that raises it, with the account as
 the target and the address and the trigger (:data:`PromotionTrigger`) in the
 details; the administrator-activity monitor reports it
-(``serving.admin.admin_activity_monitor``).
+(``serving.admin.admin_activity_monitor``). Permanently deleting the account
+keeps the row, with the trigger alone in its details
+(:meth:`OperationalStore.hard_delete_user`).
 """
 
 PromotionTrigger = Literal["sign_in", "token", "startup"]
@@ -821,7 +823,9 @@ class OperationalStore(ABC):
           loss accepted at the caller level); rows the account performed as
           an actor about other objects are kept, and so are the
           ``update_user`` rows that gave it the admin role or took it away,
-          with their details reduced to that role change
+          with their details reduced to that role change, and the
+          :data:`ADMIN_EMAILS_PROMOTION` rows that gave it the role, with
+          their details reduced to the trigger (the address goes)
         - ``users`` row itself
         - Inserts a NEW ``admin_audit_log`` row for the hard-delete itself,
           attributed to *actor*.

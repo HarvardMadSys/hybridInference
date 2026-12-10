@@ -9,7 +9,8 @@ administrator, nor reactivate, resume or approve an account with any other
 role above free or an address in ADMIN_EMAILS; a console session can, once its
 administrator confirms; a batch approval leaves such an account pending; the
 audit rows record the role, as the administrator-activity alerts read it; and
-erasing an account keeps who made it an administrator.
+erasing an account keeps who made it an administrator, an administrator or
+ADMIN_EMAILS.
 """
 
 from __future__ import annotations
@@ -31,6 +32,7 @@ from serving.config.settings import get_settings
 from serving.servers.deps import AppServices
 from serving.servers.middleware.exception_handler import install_exception_handlers
 from serving.servers.routers import admin as admin_router, auth_routes
+from serving.storage.base import ADMIN_EMAILS_PROMOTION
 from serving.storage.postgres_log import PostgresLogStore
 from serving.utils import login_rate_limit
 from tests.fixtures import postgres
@@ -363,3 +365,77 @@ async def test_erasing_an_account_keeps_who_gave_it_the_admin_role_and_who_took_
         "gave an account the admin role",
         "took the admin role from an account",
     ]
+
+
+async def _rows(pool: Any, user_id: str) -> list[dict[str, Any]]:
+    """Every column of the audit rows about *user_id*, oldest first."""
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT * FROM admin_audit_log WHERE target_user_id = $1 ORDER BY id", user_id
+        )
+    return [dict(row) for row in rows]
+
+
+@pytest.mark.parametrize("demoted", [True, False], ids=["demoted-first", "still-an-administrator"])
+async def test_erasing_an_account_keeps_that_admin_emails_gave_it_the_admin_role(
+    gateway, monkeypatch, demoted
+):
+    """The grant stays, with what raised the account and without its address.
+
+    The account became an administrator at its sign-in, because its address is
+    in ADMIN_EMAILS: the system's row is the only record of how it got the
+    role, and the administrator-activity alerts report it, however soon the
+    account is erased.
+    """
+    client, browser, store, pool = gateway
+    actor = await _account(store, role="admin")
+    console = await _sign_in(browser, actor)
+    confirmed = {"password": actor["password"]}
+    listed = await _account(store)
+    monkeypatch.setattr(settings_module.settings, "admin_emails", listed["email"])
+    await _sign_in(browser, listed)
+    assert await _row(pool, listed["id"]) == {"role": "admin", "status": "active"}
+    target = f"/admin/users/{listed['id']}"
+
+    steps = [("PATCH", "", {"role": "pro", **confirmed})] if demoted else []
+    # An administrator's deletion is confirmed; once demoted, it asks nothing.
+    still = {} if demoted else confirmed
+    steps += [
+        ("POST", "/delete", {"reason": "left", **still}),
+        ("POST", "/hard-delete", {"confirm": True, **still}),
+    ]
+    for method, path, body in steps:
+        response = await client.request(method, f"{target}{path}", headers=console, json=body)
+        assert response.status_code == 200, (path, response.text)
+    assert await _row(pool, listed["id"]) is None
+
+    kept = await _audit(pool, listed["id"])
+
+    role_changes = [(ADMIN_EMAILS_PROMOTION, {"trigger": "sign_in"})]
+    if demoted:
+        role_changes.append(
+            (
+                "update_user",
+                {"updated_fields": ["role"], "values": {"role": "pro"}, "previous_role": "admin"},
+            )
+        )
+    assert kept[:-1] == role_changes
+    assert kept[-1][0] == "hard_delete_user"
+    # Reported as the administrator-activity alerts read the rows.
+    assert [dangerous_description(*row) for row in kept[:-1]] == [
+        "gave an account the admin role",
+        *(["took the admin role from an account"] if demoted else []),
+    ]
+    # No column of a kept row holds the address. (The hard delete's own row
+    # names the account it erased.)
+    *before, _erasure = await _rows(pool, listed["id"])
+    assert len(before) == len(role_changes)
+    for row in before:
+        assert listed["email"].lower() not in json.dumps(row, default=str).lower(), row
+    promotion = before[0]
+    assert (promotion["actor_type"], promotion["actor_id"], promotion["source_ip"]) == (
+        "system",
+        None,
+        None,
+    )
+    assert (promotion["target_type"], promotion["target_id"]) == ("user", listed["id"])

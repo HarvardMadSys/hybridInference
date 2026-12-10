@@ -16,6 +16,7 @@ from unittest.mock import MagicMock
 
 from serving.audit import AuditActor
 from serving.storage.audit_schema import ATTRIBUTION_COLUMNS, INSERT_COLUMNS, INSERT_SQL
+from serving.storage.base import ADMIN_EMAILS_PROMOTION
 from serving.storage.postgres_operational import PostgresOperationalStore
 
 _COLUMNS = INSERT_COLUMNS
@@ -196,12 +197,13 @@ async def test_hard_delete_erases_rows_about_the_user_but_not_rows_by_actors():
     assert row["target_user_id"] == "u-target"
 
 
-async def test_hard_delete_keeps_admin_role_changes_reduced_to_the_role_in_its_transaction():
+async def test_hard_delete_keeps_admin_role_changes_reduced_to_the_change_in_its_transaction():
     """Erasing an account does not erase who made it an administrator.
 
-    ``test_erasing_an_account_keeps_who_gave_it_the_admin_role_and_who_took_it``
-    in ``tests/integration/serving/servers/routers/admin/test_admin_actions_against_administrators_postgres.py``
-    runs the statements against PostgreSQL.
+    Neither an administrator's grant, or its removal, nor ``ADMIN_EMAILS``'s:
+    the tests ``test_erasing_an_account_keeps_*`` in
+    ``tests/integration/serving/servers/routers/admin/test_admin_actions_against_administrators_postgres.py``
+    run the statements against PostgreSQL.
     """
     conn = _hard_delete_conn()
 
@@ -212,15 +214,24 @@ async def test_hard_delete_keeps_admin_role_changes_reduced_to_the_role_in_its_t
         for sql, args, in_tx in conn.statements
         if "admin_audit_log" in sql and sql != INSERT_SQL
     ]
-    [(reduce, reduce_args, reduce_tx), (erase, _erase_args, erase_tx)] = audit_writes
-    # The rows kept are cut down to the role change before the rest go.
-    assert reduce.startswith("UPDATE admin_audit_log SET details = jsonb_build_object(")
-    assert "WHERE target_user_id = $1 AND " in reduce
-    assert reduce_args == ("u-target",)
-    assert erase.startswith("DELETE FROM admin_audit_log")
-    # The condition that keeps a row is the one that reduced it.
-    assert reduce.split("WHERE target_user_id = $1 AND ")[1] == erase.split("AND NOT ")[1]
-    assert reduce_tx and erase_tx
+    [roles, promotions, erase] = [sql for sql, _args, _in_tx in audit_writes]
+    # The rows kept are cut down before the rest go: an administrator's to the
+    # role it set and the one before, ADMIN_EMAILS's to what raised the
+    # account, without its address.
+    assert roles.startswith(
+        "UPDATE admin_audit_log SET details = jsonb_build_object('updated_fields', "
+    )
+    assert promotions == (
+        "UPDATE admin_audit_log "
+        "SET details = jsonb_build_object('trigger', details -> 'trigger') "
+        f"WHERE target_user_id = $1 AND action = '{ADMIN_EMAILS_PROMOTION}'"
+    )
+    # The conditions that keep a row are the ones that reduced it, and only those.
+    kept = [sql.split("WHERE target_user_id = $1 AND ")[1] for sql in (roles, promotions)]
+    assert erase == "DELETE FROM admin_audit_log WHERE target_user_id = $1 " + " ".join(
+        f"AND NOT {condition}" for condition in kept
+    )
+    assert all(args == ("u-target",) and in_tx for _sql, args, in_tx in audit_writes)
 
 
 async def test_first_run_setup_is_attributed_to_bootstrap_not_an_account():

@@ -64,7 +64,9 @@ API keys and sign administrator tokens, so protect database access and backups.
   account pending, and where administrators need an authenticator
   (`ADMIN_TWO_FACTOR_REQUIRED`), an administrator without one is not made
   active again. Permanently deleting an account keeps the audit entries that
-  gave it the admin role or took it away, reduced to that change.
+  gave it the admin role, an administrator's or `ADMIN_EMAILS`'s, or took it
+  away, reduced to that change (for `ADMIN_EMAILS`, what raised the account,
+  without its address).
   Depending on the account, the administrator confirms with an authenticator
   code, the password, or a new single sign-on login (see
   [Configuration](docs/developer/configuration.md#confirming-a-security-relevant-change)).

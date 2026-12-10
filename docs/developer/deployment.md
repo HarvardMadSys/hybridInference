@@ -816,7 +816,8 @@ makes an administrator gets an `admin_emails.promote` row in the audit log,
 written by the system, with the account as its target and, in its details, the
 address and what raised it: `sign_in`, `token` (a refresh or an account switch)
 or `startup`. The [administrator-activity check](#administrator-activity)
-reports it as a dangerous action.
+reports it as a dangerous action. Permanently deleting the account keeps the
+row, with what raised it and without the address.
 
 An address is verified once its owner opens a verification link mailed to it
 and presses **Verify this address** on the page it opens, or confirms it in

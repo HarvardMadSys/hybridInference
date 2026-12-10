@@ -332,6 +332,11 @@ _ADMIN_ROLE_CHANGE_SQL = """
     )
 """
 
+#: An audit row of ``ADMIN_EMAILS`` giving its account the admin role, which the
+#: system writes (:func:`_audit_promotion`). ``action`` is NOT NULL, so ``NOT``
+#: it is safe in a WHERE too.
+_ADMIN_EMAILS_PROMOTION_SQL = f"action = '{ADMIN_EMAILS_PROMOTION}'"
+
 # The preferences entries a request acts on: the models an administrator has
 # disabled for the account (serving.model_access.DISABLED_MODELS_PREFERENCE_KEY)
 # and, for the console, its interface language. The lookups every request makes
@@ -1969,7 +1974,9 @@ class PostgresOperationalStore(
         The erased audit rows are those whose user target is this account;
         rows it wrote as an actor about something else keep its id. So do the
         rows that gave it the admin role or took it away, reduced to that
-        change: they record what administrators did.
+        change: they record what administrators did, and what ``ADMIN_EMAILS``
+        did (an :data:`ADMIN_EMAILS_PROMOTION` row keeps its trigger, not the
+        address).
         """
         audit = audit_columns(actor=actor, target=AuditTarget.user(user_id))
 
@@ -2033,12 +2040,15 @@ class PostgresOperationalStore(
                 "DELETE FROM spend_reservations WHERE user_id = $1", user_id
             )
             # Who gave this account the admin role, or took it away, is a
-            # record of what administrators did: erasing the account must not
-            # take it along (an account made an administrator, used and erased
-            # within the hour would otherwise leave the administrator-activity
-            # alerts no grant to report). Each such row is kept with the role
-            # change alone, so nothing else it said about the account (a note,
-            # a message) stays.
+            # record of what administrators did, and of what ADMIN_EMAILS did
+            # when the list gave it: erasing the account must not take it
+            # along (an account made an administrator, used and erased within
+            # the hour would otherwise leave the administrator-activity alerts
+            # no grant to report, and nothing would say how it got the role).
+            # Each such row is kept with the change alone, so nothing else it
+            # said about the account (a note, a message, its address) stays:
+            # an administrator's with the role it set and the one before,
+            # ADMIN_EMAILS's with what raised the account (its trigger).
             await conn.execute(
                 "UPDATE admin_audit_log SET details = jsonb_build_object("
                 "'updated_fields', jsonb_build_array('role'), "
@@ -2047,9 +2057,15 @@ class PostgresOperationalStore(
                 f"WHERE target_user_id = $1 AND {_ADMIN_ROLE_CHANGE_SQL}",
                 user_id,
             )
+            await conn.execute(
+                "UPDATE admin_audit_log "
+                "SET details = jsonb_build_object('trigger', details -> 'trigger') "
+                f"WHERE target_user_id = $1 AND {_ADMIN_EMAILS_PROMOTION_SQL}",
+                user_id,
+            )
             audit_status = await conn.execute(
-                "DELETE FROM admin_audit_log "
-                f"WHERE target_user_id = $1 AND NOT {_ADMIN_ROLE_CHANGE_SQL}",
+                "DELETE FROM admin_audit_log WHERE target_user_id = $1 "
+                f"AND NOT {_ADMIN_ROLE_CHANGE_SQL} AND NOT {_ADMIN_EMAILS_PROMOTION_SQL}",
                 user_id,
             )
             user_status = await conn.execute("DELETE FROM users WHERE id = $1", user_id)
