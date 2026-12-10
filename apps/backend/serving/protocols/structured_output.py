@@ -796,7 +796,7 @@ def _reply_past_depth_limit(value: Any, text: str | None = None) -> str | None:
     it reads, a few percent of what applying even a simple schema to them
     takes, but most of a check whose schema decides at the reply's first
     item. Two stretches of it have no time check: reading the text before the
-    walk, some 2 ns a character, and letting go of the arrays and objects of
+    walk, some 1 to 4 ns a character, and letting go of the arrays and objects of
     a level it has read, some 8 ns each. Both take time in proportion to the
     reply's length, of the order of parsing it: under a millisecond for a
     reply of 256 KB, and up to some 8 ms for one of 4 MB, a million arrays

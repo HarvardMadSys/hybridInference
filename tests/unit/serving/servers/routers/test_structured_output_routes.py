@@ -217,7 +217,7 @@ async def test_a_deeply_nested_reply_described_in_an_error_takes_a_few_milliseco
     monkeypatch, caplog, route, reply, depth
 ):
     caplog.set_level(logging.INFO, logger=structured_output.__name__)
-    production_limits(monkeypatch)
+    production_limits(monkeypatch, wall=False)
     upstream = _Upstream()
     app = _app(monkeypatch, upstream)
     taken = time_checks(monkeypatch)

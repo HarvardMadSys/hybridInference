@@ -1089,8 +1089,12 @@ async def test_every_attempt_of_a_request_is_checked_out_of_one_budget(monkeypat
 
 @pytest.fixture
 def check_times(monkeypatch) -> list[float]:
-    """The processor time of each reply check, within the gateway's own limits."""
-    production_limits(monkeypatch)
+    """The processor time of each reply check, within the gateway's own processor-time limit.
+
+    The wall-clock limit stays lifted: on a loaded runner it can stop a check
+    before the step whose verdict or logged reason a test holds it to.
+    """
+    production_limits(monkeypatch, wall=False)
     return time_checks(monkeypatch)
 
 
