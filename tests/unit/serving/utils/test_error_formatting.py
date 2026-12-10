@@ -15,6 +15,7 @@ from serving.exceptions import (
     is_model_queued_log_error,
     not_model_queued_log_sql,
 )
+from serving.utils import errors as errors_module
 from serving.utils.errors import (
     ECHOED_VALUE_MAX_CHARS,
     categorize_exception,
@@ -150,6 +151,33 @@ def test_validation_summary_names_a_union_field_once_with_its_alternatives():
 def test_validation_summary_keeps_list_positions_and_nested_fields():
     data = {"name": "n", "size": 1, "items": [{"label": "a", "count": 1}, {"count": "x"}]}
     assert _summary(data) == "items.1.label: Field required (and 1 more)"
+
+
+class _Many(BaseModel):
+    values: list[int]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("count", "suffix"), [(2, " (and 1 more)"), (64, " (and 63 more)"), (65, " (and more)")]
+)
+def test_validation_summary_reads_only_the_first_errors(monkeypatch, count: int, suffix: str):
+    """A body can fail once per element: past the first 64 errors, none is read."""
+    data = {"values": ["x"] * count}
+    with pytest.raises(ValidationError) as caught:
+        _Many.model_validate(data)
+    read: list[tuple] = []
+    locate = errors_module._input_location
+
+    def counted(data: object, loc: tuple, **kwargs: object) -> str:
+        read.append(loc)
+        return locate(data, loc, **kwargs)
+
+    monkeypatch.setattr(errors_module, "_input_location", counted)
+    assert summarize_validation_error(caught.value, data) == (
+        "values.0: Input should be a valid integer, unable to parse string as an integer" + suffix
+    )
+    assert len(read) == min(count, 64)
 
 
 @pytest.mark.unit
