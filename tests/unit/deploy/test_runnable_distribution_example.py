@@ -17,7 +17,7 @@ import yaml
 from routing.routers import FixedRouter
 from serving.config.distribution import DistributionConfig
 from serving.config.documents import validate
-from serving.servers.registry import register_from_models_yaml
+from tests.fixtures.model_catalog import register_models_file
 
 REPO = Path(__file__).resolve().parents[3]
 EXAMPLE = REPO / "distributions" / "example"
@@ -105,7 +105,7 @@ def test_example_registry_loads_with_its_fake_upstream_env(
     monkeypatch.setenv("EXAMPLE_UPSTREAM_MODEL", "example-upstream")
 
     router = FixedRouter()
-    count, infos = register_from_models_yaml(router, EXAMPLE / "config" / "models.json")
+    count, infos = register_models_file(router, EXAMPLE / "config" / "models.json")
 
     assert count == 1
     assert [info.model_id for info in infos] == ["example-chat"]
@@ -1438,8 +1438,7 @@ def test_full_smoke_reuses_the_exact_key_after_backend_recreate(
         if path == "/auth/setup/status":
             return 200, {"setup_required": False}
         if path == f"/user/api-keys/{state.key_prefix}/reveal":
-            # The listing masks the key; the reveal route shows it. The password
-            # is still sent, for a previous release that asks for it.
+            # The listing masks the key; the reveal route shows it.
             reveals.append((kwargs.get("bearer"), kwargs.get("payload")))
             return 200, {"key_prefix": state.key_prefix, "api_key": state.api_key}
         return 200, {
@@ -1473,7 +1472,7 @@ def test_full_smoke_reuses_the_exact_key_after_backend_recreate(
     )
 
     assert used_keys == [state.api_key]
-    assert reveals == [("original-jwt", {"password": "not-printed"})]
+    assert reveals == [("original-jwt", None)]
     # The recreated backend found the setup marker in the database.
     assert paths[0] == "/auth/setup/status"
 
@@ -2063,7 +2062,7 @@ def _listing(**key: object) -> dict[str, object]:
     return {"keys": [{"status": "active", "key_prefix": "kp1", **key}]}
 
 
-def test_the_full_smoke_reveals_a_masked_key_with_the_password(monkeypatch) -> None:
+def test_the_full_smoke_reveals_a_masked_key(monkeypatch) -> None:
     smoke = _load_module("example_full_smoke_reveal", FULL_SMOKE)
     calls: list[tuple[str, object]] = []
 
@@ -2073,30 +2072,14 @@ def test_the_full_smoke_reveals_a_masked_key_with_the_password(monkeypatch) -> N
 
     monkeypatch.setattr(smoke, "_request_json", fake_request)
 
-    key = smoke._active_key(
-        "http://console", "token", "pw", _listing(api_key=None, revealable=True)
-    )
+    key = smoke._active_key("http://console", "token", _listing(revealable=True))
 
     assert key == ("revealed-1", "kp1")
-    assert calls == [("/user/api-keys/kp1/reveal", {"password": "pw"})]
+    assert calls == [("/user/api-keys/kp1/reveal", None)]
 
 
-def test_the_full_smoke_accepts_a_previous_release_that_lists_the_full_key(monkeypatch) -> None:
-    """The restore drill runs this smoke against the image from before masking."""
-    smoke = _load_module("example_full_smoke_previous", FULL_SMOKE)
-    monkeypatch.setattr(
-        smoke, "_request_json", lambda *a, **k: pytest.fail("no reveal on a full listing")
-    )
-
-    key = smoke._active_key("http://console", "token", "pw", _listing(api_key="listed-1"))
-
-    assert key == ("listed-1", "kp1")
-
-
-def test_the_full_smoke_refuses_a_masking_release_that_lists_the_full_key() -> None:
+def test_the_full_smoke_refuses_a_listing_that_carries_the_full_key() -> None:
     smoke = _load_module("example_full_smoke_leak", FULL_SMOKE)
 
     with pytest.raises(smoke.SmokeError, match="returned a full key"):
-        smoke._active_key(
-            "http://console", "token", "pw", _listing(api_key="listed-1", revealable=True)
-        )
+        smoke._active_key("http://console", "token", _listing(api_key="listed-1", revealable=True))

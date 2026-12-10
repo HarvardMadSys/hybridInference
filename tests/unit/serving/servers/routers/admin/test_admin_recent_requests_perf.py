@@ -986,10 +986,10 @@ async def test_perf_summary_cache_is_keyed_on_the_session(admin_client_capture):
 
 @pytest.mark.asyncio
 async def test_perf_summary_ignores_error_filters(admin_client_capture):
-    """errors_only / status_code are not accepted: this view is success-scoped."""
+    """outcome / status_code are not accepted: this view is success-scoped."""
     client, calls, _logger = admin_client_capture
     resp = await client.get(
-        "/admin/recent-requests/performance?errors_only=true&status_code=500",
+        "/admin/recent-requests/performance?outcome=errors&status_code=500",
     )
     assert resp.status_code == 200, resp.text
 

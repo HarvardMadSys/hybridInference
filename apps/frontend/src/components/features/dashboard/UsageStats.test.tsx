@@ -34,7 +34,16 @@ const baseStats = {
     reset_timezone: 'UTC',
     contact_email: 'admin@example.com',
   },
-  usage: { requests: 0, prompt_tokens: 0, completion_tokens: 0, cost_usd: 0 },
+  usage: {
+    requests: 0,
+    prompt_tokens: 0,
+    completion_tokens: 0,
+    cache_read_tokens: 0,
+    cache_write_tokens: 0,
+    reasoning_tokens: null,
+    reasoning_tokens_known_requests: 0,
+    cost_usd: 0,
+  },
 };
 
 describe('UsageStats max_concurrency', () => {
@@ -163,8 +172,7 @@ describe('UsageStats cache and reasoning tokens', () => {
     expect(detail('Reasoning tokens')).toBe('80');
   });
 
-  it('hides cache writes when none were reported and treats missing fields as zero', () => {
-    // An older backend omits the new fields entirely.
+  it('hides cache writes when none were reported', () => {
     mockedUseUsageStats.mockReturnValue({ data: baseStats, isLoading: false, error: null });
     render(<UsageStats />);
     expect(detail('Cache reads')).toBe('0 · 0%');
@@ -222,11 +230,6 @@ describe('UsageStats reasoning reporting', () => {
   it('shows an exact sum when every request reported', () => {
     renderUsage({ reasoning_tokens: 1250, reasoning_tokens_known_requests: 4 });
     expect(detail('Reasoning tokens')).toBe('1,250');
-  });
-
-  it('reads an older backend without a reporting count as an exact sum', () => {
-    renderUsage({ reasoning_tokens: 80 });
-    expect(detail('Reasoning tokens')).toBe('80');
   });
 });
 

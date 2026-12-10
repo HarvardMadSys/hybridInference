@@ -20,7 +20,8 @@ from httpx import ASGITransport, AsyncClient
 
 from serving.servers.deps import get_operational_store
 from serving.servers.routers import auth_routes
-from serving.storage.cache import CachedOperationalStore, InMemoryCache
+from serving.storage.cache import CachedOperationalStore
+from serving.storage.cache_backend import InMemoryCache
 from serving.storage.postgres_operational import PostgresOperationalStore
 from serving.utils import password as password_utils
 from tests.fixtures import postgres

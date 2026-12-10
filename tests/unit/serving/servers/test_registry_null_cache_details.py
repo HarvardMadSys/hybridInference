@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from routing.routers import FixedRouter
-from serving.servers.registry import register_from_models_yaml
+from tests.fixtures.model_catalog import register_models_file
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -49,7 +49,7 @@ def _load(tmp_path: Path, monkeypatch, body: str) -> list:
     path = tmp_path / "models.yaml"
     path.write_text(textwrap.dedent(body))
     router = FixedRouter()
-    register_from_models_yaml(router, path)
+    register_models_file(router, path)
     return [adapter.config for adapter, _weight in router.routes["ds-test"].adapters]
 
 
@@ -190,7 +190,7 @@ def test_flag_reaches_the_adapter_usage_normalizer(tmp_path, monkeypatch):
     path = tmp_path / "models.yaml"
     path.write_text(textwrap.dedent(_SGLANG_PLUS_VLLM))
     router = FixedRouter()
-    register_from_models_yaml(router, path)
+    register_models_file(router, path)
     local_adapter, remote_adapter = (a for a, _w in router.routes["ds-test"].adapters)
 
     cold = {

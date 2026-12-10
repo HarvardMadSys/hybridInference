@@ -504,9 +504,7 @@ async def test_resume_race_resume_wins(fence_store):
     from serving.storage.postgres_operational import PostgresOperationalStore
 
     op_store = PostgresOperationalStore(pool)
-    await op_store.resume_user(
-        _OWNER, admin_ip="127.0.0.1", admin_id="admin", reason="test", email="a@b.com"
-    )
+    await op_store.resume_user(_OWNER, admin_id="admin", reason="test", email="a@b.com")
 
     async with pool.acquire() as conn:
         row = await conn.fetchrow("SELECT status FROM users WHERE id = $1", _OWNER)
@@ -546,9 +544,7 @@ async def test_resume_race_hard_delete_wins(fence_store):
     from serving.exceptions import HardDeleteStateChanged
 
     with pytest.raises(HardDeleteStateChanged):
-        await op_store.resume_user(
-            _OWNER, admin_ip="127.0.0.1", admin_id="admin", reason="test", email="a@b.com"
-        )
+        await op_store.resume_user(_OWNER, admin_id="admin", reason="test", email="a@b.com")
 
     async with pool.acquire() as conn:
         row = await conn.fetchrow("SELECT status FROM users WHERE id = $1", _OWNER)
@@ -587,7 +583,6 @@ async def test_failed_hard_delete_claim_can_be_released(fence_store):
         await op_store.hard_delete_user(
             _OWNER,
             claim_token=first_token,
-            admin_ip="127.0.0.1",
             admin_id="admin",
             reason="stale attempt",
             email="a@b.com",

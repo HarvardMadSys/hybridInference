@@ -124,13 +124,13 @@ async def test_self_service_delete_is_the_account_acting_on_itself():
     assert "admin_id" not in row["details"]
 
 
-async def test_a_legacy_delete_call_still_writes_a_row_with_no_actor():
+async def test_a_delete_without_an_actor_records_none_but_still_its_target():
     conn = _Conn()
 
-    await _store(conn).delete_user("u-target", admin_ip="ops@example.test", admin_id="ops")
+    await _store(conn).delete_user("u-target", admin_id="ops")
 
     [(row, _in_tx)] = conn.audit_rows()
-    assert row["admin_ip"] == "ops@example.test"
+    assert row["admin_ip"] == "unknown"
     assert row["actor_type"] is row["actor_id"] is row["source_ip"] is None
     # The method itself knows its target is the account it deletes.
     assert (row["target_type"], row["target_user_id"]) == ("user", "u-target")

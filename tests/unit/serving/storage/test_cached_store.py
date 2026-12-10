@@ -10,11 +10,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from serving.storage.cache import (
-    _AUTH_CONTEXT_TTL,
-    CachedOperationalStore,
-    InMemoryCache,
-)
+from serving.storage.cache import _AUTH_CONTEXT_TTL, CachedOperationalStore
+from serving.storage.cache_backend import InMemoryCache
 
 
 @pytest.fixture
@@ -310,7 +307,7 @@ class TestWriteInvalidation:
         await cached.get_user_by_id("u1")
         await cached.get_auth_context_by_key_hash("h1")
 
-        await cached.delete_user("u1", admin_ip="1.2.3.4", admin_id="a1")
+        await cached.delete_user("u1", admin_id="a1")
 
         # Both caches should be cleared
         await cached.get_user_by_id("u1")

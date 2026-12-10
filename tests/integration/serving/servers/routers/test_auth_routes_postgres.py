@@ -5,15 +5,14 @@ Run with: make test-db
 
 import json
 from datetime import UTC, datetime, timedelta
-from uuid import uuid4
 
 import pytest
 import pytest_asyncio
 from httpx import AsyncClient
 
 import serving.config.settings as settings_module
-from serving.servers.routers.auth_routes import hash_refresh_token
 from tests.fixtures.auth_factories import create_signup_request, create_test_user
+from tests.fixtures.auth_helpers import sign_in_on_new_browser
 
 # Import fixtures from conftest_auth
 pytest_plugins = ["tests.fixtures.auth_backend"]
@@ -35,18 +34,6 @@ async def _get_user_role(op_store, user_id: str) -> str:
     """Fetch the current role for a user."""
     user = await op_store.get_user_by_id(user_id)
     return user["role"]
-
-
-async def _create_refresh_session(op_store, user_id: str, refresh_token: str) -> None:
-    """Insert a valid refresh session for the given user."""
-    await op_store.create_session(
-        session_id=str(uuid4()),
-        user_id=user_id,
-        refresh_token_hash=hash_refresh_token(refresh_token),
-        jti=str(uuid4()),
-        sid=str(uuid4()),
-        expires_at=datetime.now(UTC) + timedelta(days=1),
-    )
 
 
 @pytest_asyncio.fixture
@@ -722,10 +709,9 @@ class TestRoleBootstrap:
         role_after: str,
     ) -> None:
         operational_store, _, _, _ = auth_backend
-        refresh_token = f"test-refresh-bootstrap-{role}"
         monkeypatch.setattr(settings_module.settings, "admin_emails", auth_test_user["email"])
         await _set_user_role(operational_store, auth_test_user["id"], role)
-        await _create_refresh_session(operational_store, auth_test_user["id"], refresh_token)
+        refresh_token, _sid = await sign_in_on_new_browser(operational_store, auth_test_user["id"])
 
         response = await auth_app_client.post(
             "/auth/refresh",

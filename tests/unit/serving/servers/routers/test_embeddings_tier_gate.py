@@ -34,8 +34,8 @@ from serving.servers.deps import (
     get_operational_store,
     get_router,
 )
-from serving.servers.registry import register_from_models_yaml
 from serving.servers.routers import embeddings
+from tests.fixtures.model_catalog import register_models_file
 
 # ---------------------------------------------------------------------------
 # Registry: the embedding branch records the gate the chat branch parses.
@@ -70,7 +70,7 @@ def test_embedding_model_records_required_role_gate(tmp_path):
     p = _write_models_yaml(tmp_path, _embedding_yaml(role="pro"))
 
     exe = FixedRouter()
-    count, _infos = register_from_models_yaml(exe, p, {})
+    count, _infos = register_models_file(exe, p, {})
 
     assert count == 2  # model + alias
     gate = exe.embedding_routes["emb-x"]
@@ -129,7 +129,7 @@ def test_embedding_model_records_the_gates_role(tmp_path, body, required_role, a
     p = _write_models_yaml(tmp_path, body)
 
     exe = FixedRouter()
-    register_from_models_yaml(exe, p, {})
+    register_models_file(exe, p, {})
 
     gate = exe.embedding_routes["emb-x"]
     assert gate.required_role == required_role
@@ -163,7 +163,7 @@ models:
 
     exe = FixedRouter()
     adapters: dict = {}
-    count, _infos = register_from_models_yaml(exe, p, adapters)
+    count, _infos = register_models_file(exe, p, adapters)
 
     assert count == 1
     assert "emb-x" in adapters
@@ -182,7 +182,7 @@ def test_embedding_with_only_unconfigured_optional_routes_is_skipped(tmp_path, m
 
     exe = FixedRouter()
     adapters: dict = {}
-    count, _infos = register_from_models_yaml(exe, p, adapters)
+    count, _infos = register_models_file(exe, p, adapters)
 
     assert count == 0
     assert adapters == {}
@@ -200,7 +200,7 @@ def test_embedding_model_zero_weight_route_still_gated(tmp_path):
     p = _write_models_yaml(tmp_path, _embedding_yaml(role="pro", route_extra="\n        weight: 0"))
 
     exe = FixedRouter()
-    register_from_models_yaml(exe, p, {})
+    register_models_file(exe, p, {})
 
     gate = exe.embedding_routes["emb-x"]
     assert gate.required_role == "pro"
@@ -361,7 +361,7 @@ async def test_yaml_admin_only_with_free_role_is_served_to_admins_only(tmp_path,
 
     p = _write_models_yaml(tmp_path, _admin_only_embedding_yaml("free"))
     exe = FixedRouter()
-    register_from_models_yaml(exe, p, {})
+    register_models_file(exe, p, {})
     adapter = _CountingAdapter()
     app = _build_app(exe, _CapturingLogger(), user_role=user_role)
     # Dispatch goes to a local fake; the gate is the one the YAML registered.

@@ -2,8 +2,7 @@
 
 CachedOperationalStore wraps any OperationalStore and caches hot-path reads
 behind a CacheBackend interface. The backend interface and the default
-in-memory implementation live in :mod:`serving.storage.cache_backend`; this
-module keeps the store wrapper and re-exports the backend for compatibility.
+in-memory implementation live in :mod:`serving.storage.cache_backend`.
 """
 
 from __future__ import annotations
@@ -19,11 +18,7 @@ from .base import (
     ResetRedemption,
     Row,
 )
-from .cache_backend import (
-    CacheBackend,
-    InMemoryCache as InMemoryCache,
-    _snapshot,
-)
+from .cache_backend import CacheBackend, _snapshot
 from .organizations import DELETED, UPDATED
 from .phone_auth import PHONE_UNBOUND
 from .sso import LINKED
@@ -392,7 +387,6 @@ class CachedOperationalStore(OperationalStore):
         self,
         user_id: str,
         *,
-        admin_ip: str | None = None,
         admin_id: str | None = None,
         reason: str | None = None,
         email: str | None = None,
@@ -402,7 +396,6 @@ class CachedOperationalStore(OperationalStore):
         """Delegate then invalidate user + auth caches."""
         await self._store.delete_user(
             user_id,
-            admin_ip=admin_ip,
             admin_id=admin_id,
             reason=reason,
             email=email,
@@ -431,7 +424,6 @@ class CachedOperationalStore(OperationalStore):
         self,
         user_id: str,
         *,
-        admin_ip: str | None = None,
         admin_id: str | None = None,
         reason: str | None = None,
         email: str | None = None,
@@ -440,7 +432,6 @@ class CachedOperationalStore(OperationalStore):
         """Delegate then invalidate user + auth caches."""
         await self._store.resume_user(
             user_id,
-            admin_ip=admin_ip,
             admin_id=admin_id,
             reason=reason,
             email=email,
@@ -454,7 +445,6 @@ class CachedOperationalStore(OperationalStore):
         user_id: str,
         *,
         claim_token: str,
-        admin_ip: str | None = None,
         admin_id: str | None = None,
         reason: str | None = None,
         email: str | None = None,
@@ -464,7 +454,6 @@ class CachedOperationalStore(OperationalStore):
         counts = await self._store.hard_delete_user(
             user_id,
             claim_token=claim_token,
-            admin_ip=admin_ip,
             admin_id=admin_id,
             reason=reason,
             email=email,
@@ -771,7 +760,6 @@ class CachedOperationalStore(OperationalStore):
         marker_key: str,
         marker_value: str,
         code_key: str,
-        admin_ip: str | None = None,
         actor: AuditActor | None = None,
     ) -> bool:
         """Delegate to wrapped store (a new user id has nothing cached)."""
@@ -783,7 +771,6 @@ class CachedOperationalStore(OperationalStore):
             marker_key=marker_key,
             marker_value=marker_value,
             code_key=code_key,
-            admin_ip=admin_ip,
             actor=actor,
         )
 
@@ -940,10 +927,6 @@ class CachedOperationalStore(OperationalStore):
             sid=sid,
             expires_at=expires_at,
         )
-
-    async def get_session_by_token_hash(self, token_hash: str) -> Row | None:
-        """Delegate to wrapped store."""
-        return await self._store.get_session_by_token_hash(token_hash)
 
     async def rotate_session(
         self, session_id: str, *, new_refresh_token_hash: str, new_jti: str
@@ -1895,9 +1878,7 @@ class CachedOperationalStore(OperationalStore):
     async def log_admin_action(
         self,
         *,
-        admin_ip: str | None = None,
         action: str,
-        target_user_id: str | None = None,
         details: dict[str, Any] | None = None,
         success: bool = True,
         actor: AuditActor | None = None,
@@ -1906,9 +1887,7 @@ class CachedOperationalStore(OperationalStore):
     ) -> None:
         """Delegate to wrapped store."""
         return await self._store.log_admin_action(
-            admin_ip=admin_ip,
             action=action,
-            target_user_id=target_user_id,
             details=details,
             success=success,
             actor=actor,
@@ -2713,9 +2692,4 @@ class CachedOperationalStore(OperationalStore):
         return await self._store.list_all_provider_env_key_reservations()
 
 
-__all__ = [
-    "CacheBackend",
-    "CachedOperationalStore",
-    "InMemoryCache",
-    "_snapshot",
-]
+__all__ = ["CachedOperationalStore"]

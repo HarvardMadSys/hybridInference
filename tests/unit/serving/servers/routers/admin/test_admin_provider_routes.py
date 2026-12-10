@@ -30,7 +30,7 @@ from serving.pricing import PricingSchedule, effective_pricing
 from serving.servers.bootstrap import _EffectiveRouteRefreshState, _reload_effective_route_state
 from serving.servers.deps import AppServices, verify_admin_access
 from serving.servers.middleware.exception_handler import install_exception_handlers
-from serving.servers.registry import _make_adapter, register_from_models_text
+from serving.servers.registry import _make_adapter
 from serving.servers.routers.admin import provider_routes, reauthentication
 from serving.servers.routers.admin.provider_routes import (
     apply_persisted_provider_route_candidates,
@@ -46,6 +46,7 @@ from tests.fixtures.admin_routes import (
     _openrouter_deepinfra_adapter,
     _register_on_demand_only_route,
 )
+from tests.fixtures.model_catalog import register_models_text
 
 
 def test_extensions_can_register_replace_and_remove_provider_targets(monkeypatch):
@@ -10781,7 +10782,7 @@ async def test_effort_preset_matches_catalog_preview_and_credential_edit(
         label="Verified preset",
         effort_map=ROUTE_EFFORT_MAP,
     )
-    register_from_models_text(
+    register_models_text(
         route_executor,
         f"""
 models:

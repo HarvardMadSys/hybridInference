@@ -79,6 +79,15 @@ function entry(overrides: Partial<ConfigEntry>): ConfigEntry {
     used_by: [],
     updated_at: null,
     updated_by: null,
+    locked: false,
+    choices: [],
+    case_sensitive: false,
+    applies_when: null,
+    origin: 'static',
+    security_relevant: false,
+    document: false,
+    group: null,
+    apply_mode: 'live',
     ...overrides,
   };
 }
@@ -111,6 +120,8 @@ function config(overrides: Partial<ConfigResponse> = {}): ConfigResponse {
     pending_restart: [],
     restart_supported: true,
     source_version: v(1),
+    saved_version: null,
+    groups: [],
     ...overrides,
   };
 }
@@ -172,6 +183,9 @@ describe('the live configuration on Admin → Settings sub-tabs', () => {
     const form = screen.getByRole('form', { name: 'Add variable' });
     fireEvent.change(within(form).getByLabelText('Name'), { target: { value: 'MY_REGION' } });
     fireEvent.change(within(form).getByLabelText('Value'), { target: { value: 'eu-west' } });
+    fireEvent.change(within(form).getByLabelText('Your password'), {
+      target: { value: 'admin-password' },
+    });
 
     // A save of another category, on another sub-tab, while the form is open.
     await openSettingsTab(/^General/);
@@ -215,7 +229,11 @@ describe('the live configuration on Admin → Settings sub-tabs', () => {
     fireEvent.click(within(form).getByRole('button', { name: 'Add again' }));
     await waitFor(() => expect(screen.queryByRole('form', { name: 'Add variable' })).toBeNull());
     expect(vi.mocked(patchConfig).mock.calls[2]).toEqual([
-      { values: { MY_REGION: 'eu-west' }, secrets: { MY_REGION: false } },
+      {
+        values: { MY_REGION: 'eu-west' },
+        secrets: { MY_REGION: false },
+        password: 'admin-password',
+      },
       { expectedVersion: v(4) },
     ]);
   });

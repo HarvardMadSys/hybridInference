@@ -449,11 +449,11 @@ _KEY_INSERT_COLUMNS = (
 )
 _KEY_INSERT_VALUES = "$1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11, $12, $13"
 
-#: The columns of a project row the store returns, by name. ``SELECT *`` would
-#: return ``projects.org_id`` too, which a later revision drops while this
-#: release serves: a statement a pooled connection prepared before then would
-#: change its result columns, and PostgreSQL refuses it inside a transaction
-#: (asyncpg's ``InvalidCachedStatementError``).
+#: The columns of a project row the store returns, by name. With ``SELECT *`` a
+#: revision that drops a column while this release serves would change the
+#: result columns of a statement a pooled connection prepared before it, and
+#: PostgreSQL refuses that inside a transaction (asyncpg's
+#: ``InvalidCachedStatementError``).
 PROJECT_COLUMNS = (
     "id, user_id, name, description, is_default, status, budget_daily_usd, "
     "budget_monthly_usd, budget_daily_amount, budget_monthly_amount, accounting_currency, "
@@ -1087,26 +1087,6 @@ async def _insert_key(
     return dict(row)
 
 
-async def _delete_legacy_organization(conn: asyncpg.Connection, user_id: str) -> None:
-    """Delete the account's personal organization of ``0015_projects``, where it still exists.
-
-    Nothing writes or reads it any more, but the first projects release named
-    it after the account (``user_name``), so an erasure deletes it too. A
-    database the revision that drops ``organizations`` has reached has no such
-    table; one that revision reaches between the check and the delete loses only
-    this statement, in a savepoint of its own.
-    """
-    import asyncpg
-
-    if await conn.fetchval("SELECT to_regclass('organizations')") is None:
-        return
-    try:
-        async with conn.transaction():
-            await conn.execute("DELETE FROM organizations WHERE id = $1", f"org_p_{user_id}")
-    except asyncpg.UndefinedTableError:
-        pass
-
-
 def _coerce_user_row(row: Any) -> Row | None:
     """Convert an asyncpg Row to a dict, decoding the JSONB preferences field.
 
@@ -1405,7 +1385,6 @@ class PostgresOperationalStore(
         marker_key: str,
         marker_value: str,
         code_key: str,
-        admin_ip: str | None = None,
         actor: AuditActor | None = None,
     ) -> bool:
         """Create the first administrator unless setup has already completed.
@@ -1418,9 +1397,7 @@ class PostgresOperationalStore(
         """
         from serving.storage.project_backfill import ensure_default_project
 
-        audit = audit_columns(
-            admin_ip=admin_ip, target_user_id=None, actor=actor, target=AuditTarget.user(user_id)
-        )
+        audit = audit_columns(actor=actor, target=AuditTarget.user(user_id))
         async with self._pool.acquire() as conn, conn.transaction():
             await conn.execute(_FIRST_RUN_SETUP_LOCK_SQL)
             if await conn.fetchval("SELECT 1 FROM site_settings WHERE key = $1", marker_key):
@@ -1625,7 +1602,6 @@ class PostgresOperationalStore(
         self,
         user_id: str,
         *,
-        admin_ip: str | None = None,
         admin_id: str | None = None,
         reason: str | None = None,
         email: str | None = None,
@@ -1639,9 +1615,7 @@ class PostgresOperationalStore(
         requires the account to still be active and not an administrator
         under the row lock; otherwise ``SelfDeleteRefused`` rolls it all back.
         """
-        audit = audit_columns(
-            admin_ip=admin_ip, target_user_id=None, actor=actor, target=AuditTarget.user(user_id)
-        )
+        audit = audit_columns(actor=actor, target=AuditTarget.user(user_id))
         details: dict[str, Any] = {"email": email, "reason": reason}
         if admin_id is not None:
             details["admin_id"] = admin_id
@@ -1749,7 +1723,6 @@ class PostgresOperationalStore(
         self,
         user_id: str,
         *,
-        admin_ip: str | None = None,
         admin_id: str | None = None,
         reason: str | None = None,
         email: str | None = None,
@@ -1765,9 +1738,7 @@ class PostgresOperationalStore(
         hard-delete claim. The row lock makes resume and the operational
         hard-delete claim mutually exclusive.
         """
-        audit = audit_columns(
-            admin_ip=admin_ip, target_user_id=None, actor=actor, target=AuditTarget.user(user_id)
-        )
+        audit = audit_columns(actor=actor, target=AuditTarget.user(user_id))
         async with self._pool.acquire() as conn, conn.transaction():
             row = await conn.fetchrow(
                 "SELECT status, hard_delete_pending FROM users WHERE id = $1 FOR UPDATE",
@@ -1789,7 +1760,6 @@ class PostgresOperationalStore(
         user_id: str,
         *,
         claim_token: str,
-        admin_ip: str | None = None,
         admin_id: str | None = None,
         reason: str | None = None,
         email: str | None = None,
@@ -1805,9 +1775,7 @@ class PostgresOperationalStore(
         The erased audit rows are those whose user target is this account;
         rows it wrote as an actor about something else keep its id.
         """
-        audit = audit_columns(
-            admin_ip=admin_ip, target_user_id=None, actor=actor, target=AuditTarget.user(user_id)
-        )
+        audit = audit_columns(actor=actor, target=AuditTarget.user(user_id))
 
         def _row_count(status: str) -> int:
             # asyncpg execute() returns "DELETE <n>" / "UPDATE <n>" — parse n
@@ -1838,7 +1806,6 @@ class PostgresOperationalStore(
             )
             await conn.execute("DELETE FROM projects WHERE user_id = $1", user_id)
             await conn.execute("DELETE FROM account_quotas WHERE user_id = $1", user_id)
-            await _delete_legacy_organization(conn, user_id)
 
             keys_status = await conn.execute(
                 "DELETE FROM api_keys WHERE account_id = $1 OR user_id = $1",
@@ -3346,16 +3313,6 @@ class PostgresOperationalStore(
                 False,
             )
 
-    async def get_session_by_token_hash(self, token_hash: str) -> Row | None:
-        """Fetch session row by refresh_token_hash."""
-        async with self._pool.acquire() as conn:
-            row = await conn.fetchrow(
-                "SELECT id, user_id, sid, expires_at, revoked "
-                "FROM auth_sessions WHERE refresh_token_hash = $1",
-                token_hash,
-            )
-        return dict(row) if row else None
-
     async def session_is_live(self, user_id: str, sid: str) -> bool:
         """Whether *user_id*'s session *sid* exists, unrevoked and unexpired.
 
@@ -4154,9 +4111,7 @@ class PostgresOperationalStore(
     async def log_admin_action(
         self,
         *,
-        admin_ip: str | None = None,
         action: str,
-        target_user_id: str | None = None,
         details: dict[str, Any] | None = None,
         success: bool = True,
         actor: AuditActor | None = None,
@@ -4164,13 +4119,7 @@ class PostgresOperationalStore(
         organization_id: str | None = None,
     ) -> None:
         """Insert a row into admin_audit_log, attributed to *actor* and *target*."""
-        columns = audit_columns(
-            admin_ip=admin_ip,
-            target_user_id=target_user_id,
-            actor=actor,
-            target=target,
-            organization_id=organization_id,
-        )
+        columns = audit_columns(actor=actor, target=target, organization_id=organization_id)
         async with self._pool.acquire() as conn:
             await insert_audit_row(
                 conn, columns=columns, action=action, details=details, success=success

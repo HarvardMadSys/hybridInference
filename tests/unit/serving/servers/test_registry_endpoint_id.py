@@ -6,7 +6,8 @@ import pytest
 
 from routing.routers import FixedRouter
 from routing.routewise.router import ProviderType, RouteWiseRouter
-from serving.servers.registry import _make_adapter, _make_provider_id, register_from_models_yaml
+from serving.servers.registry import _make_adapter, _make_provider_id
+from tests.fixtures.model_catalog import register_models_file
 
 # ---------------------------------------------------------------------------
 # Endpoint IDs — local endpoints must include port to avoid collisions
@@ -108,7 +109,7 @@ def test_tool_capable_kinds_request_stream_usage(kind: str) -> None:
     assert adapter.config.include_usage_in_stream is True
 
 
-def test_register_from_models_yaml_merges_route_entry_route_metadata(tmp_path) -> None:
+def test_register_merges_route_entry_route_metadata(tmp_path) -> None:
     path = tmp_path / "models.yaml"
     path.write_text(
         """
@@ -137,7 +138,7 @@ models:
     )
     fixed = FixedRouter()
 
-    register_from_models_yaml(fixed, path)
+    register_models_file(fixed, path)
 
     adapter = fixed.routes["glm-4.7"].adapters[0][0]
     assert adapter.config.route_metadata == {

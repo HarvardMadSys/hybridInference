@@ -17,6 +17,7 @@ from serving.admin.provider_key_probe import probe_provider_key_with_existing_ro
 from serving.schemas_admin import ProviderQuotaResult
 from serving.servers import bootstrap, registry
 from serving.servers.routers.admin import provider_routes
+from tests.fixtures.model_catalog import register_models_file
 
 
 @pytest.fixture(autouse=True)
@@ -269,7 +270,7 @@ async def test_yaml_adapter_and_key_probe_use_registered_factory(tmp_path, monke
         "        api_keys: [original-key]\n"
     )
     router = FixedRouter()
-    registry.register_from_models_yaml(router, models)
+    register_models_file(router, models)
     original = adapters[0]
 
     await probe_provider_key_with_existing_route(

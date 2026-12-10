@@ -174,15 +174,13 @@ interface CategorySave {
 
 /** The keys among `keys` whose change needs the administrator's password. */
 function securityRelevantKeys(group: ConfigGroup, keys: readonly string[]): string[] {
-  return keys.filter(
-    (key) => group.entries.find((entry) => entry.key === key)?.security_relevant === true,
-  );
+  return keys.filter((key) => group.entries.find((entry) => entry.key === key)?.security_relevant);
 }
 
 /**
  * The `If-Match` for a write: the version the category's changes were made on,
- * or, within one save, the previous request's own `saved_version`. An older
- * backend reports none, and its writes stay unconditional.
+ * or, within one save, the previous request's own `saved_version`. Without one
+ * the write is unconditional.
  */
 function versioned(
   version: ConfigSourceVersion | null | undefined,
@@ -348,11 +346,7 @@ export function useConfigurationEditor({
     try {
       setConfig(await getConfig());
     } catch (e) {
-      setLoadError(
-        e instanceof APIError && e.statusCode === 404
-          ? 'This backend does not support database-backed configuration. Upgrade it to edit settings here.'
-          : getErrorMessage(e),
-      );
+      setLoadError(getErrorMessage(e));
     } finally {
       setLoading(false);
       setSettled(true);
@@ -687,16 +681,6 @@ export function useConfigurationEditor({
         const committed = committedVersion(next, base);
         chain(base, committed);
         base = committed;
-        // Claim nothing the response does not show: a backend that ignored the
-        // flag would answer with the variable unchanged.
-        const unmarked = secrets.find(
-          (key) => !next.entries.some((candidate) => candidate.key === key && candidate.secret),
-        );
-        if (unmarked) {
-          // The values in the same PATCH were written; the flag was not.
-          if (keys.length > 0) applyResponse(next, keys);
-          throw new Error(`The backend answered, but ${unmarked} is still not secret.`);
-        }
         applyResponse(next, attempted);
         written += attempted.length;
         // The channel is written now; a retry after a failed reset must not send it again.
@@ -946,13 +930,7 @@ export function useConfigurationEditor({
     const previewed: { result?: ConfigRestorePreview } = {};
     const failure = await backupConfirmation.perform({
       run: async () => {
-        try {
-          previewed.result = await previewConfigRestore(parsed);
-        } catch (e) {
-          // A gateway older than the preview restores as it always has.
-          if (!(e instanceof APIError) || (e.statusCode !== 404 && e.statusCode !== 405)) throw e;
-          previewed.result = { security_changes: [], secrets_not_restored: [] };
-        }
+        previewed.result = await previewConfigRestore(parsed);
       },
     });
     if (failure) {
@@ -1537,10 +1515,6 @@ export function AddVariableControl({ editor }: { editor: ConfigurationEditor }) 
     return (
       <AddVariableForm
         existingKeys={new Set(editor.config.entries.map((entry) => entry.key))}
-        // A backend that marks security-relevant settings asks for the password
-        // to add a variable, which a configuration file reads; an older one does
-        // not mark them, and asks for nothing.
-        askPassword={editor.config.entries.some((entry) => entry.security_relevant !== undefined)}
         expectedVersion={editor.addVariableVersion}
         onCancel={close}
         onConflict={editor.reloadForAdd}
@@ -1628,15 +1602,12 @@ export function ConfigurationBackupSection({ editor }: { editor: ConfigurationEd
 /** A custom variable: a `${VAR}` reference in models.yaml the registry cannot see. */
 function AddVariableForm({
   existingKeys,
-  askPassword,
   expectedVersion,
   onAdded,
   onCancel,
   onConflict,
 }: {
   existingKeys: ReadonlySet<string>;
-  /** Whether the backend asks for the administrator's password to add a variable. */
-  askPassword: boolean;
   /**
    * The version the add is conditional on: the one the form opened on, moved
    * only by this page's own writes and by `onConflict`. A save elsewhere since
@@ -1711,7 +1682,7 @@ function AddVariableForm({
       setError(`${key} is already listed. Edit it in its category.`);
       return;
     }
-    if (askPassword && !password) {
+    if (!password) {
       setError('Enter your password: a configuration file reads the variable you add.');
       return;
     }
@@ -1727,7 +1698,7 @@ function AddVariableForm({
           {
             values: { [key]: value },
             secrets: { [key]: secret },
-            ...(askPassword ? { password } : {}),
+            password,
           },
           ...versioned(base),
         ).catch((err: unknown) => {
@@ -1813,22 +1784,20 @@ function AddVariableForm({
           A name like this one is always secret.
         </p>
       ) : null}
-      {askPassword ? (
-        <div className="mt-3 max-w-sm">
-          <label htmlFor={`${baseId}-password`} className={FORM_LABEL}>
-            Your password
-          </label>
-          <input
-            id={`${baseId}-password`}
-            type="password"
-            value={password}
-            onChange={(event) => setPassword(event.target.value)}
-            disabled={saving}
-            autoComplete="current-password"
-            className={TEXT_FIELD}
-          />
-        </div>
-      ) : null}
+      <div className="mt-3 max-w-sm">
+        <label htmlFor={`${baseId}-password`} className={FORM_LABEL}>
+          Your password
+        </label>
+        <input
+          id={`${baseId}-password`}
+          type="password"
+          value={password}
+          onChange={(event) => setPassword(event.target.value)}
+          disabled={saving}
+          autoComplete="current-password"
+          className={TEXT_FIELD}
+        />
+      </div>
       {error ? (
         <p className="mt-2 text-[12px] text-red-600" role="alert">
           {error}

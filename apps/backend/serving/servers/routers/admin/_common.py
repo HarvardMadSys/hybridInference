@@ -203,17 +203,10 @@ REQUEST_OUTCOME_FILTERS: dict[str, str] = {
 }
 
 
-def resolve_request_outcome_filter(
-    outcome: str | None,
-    *,
-    errors_only: bool = False,
-) -> str:
+def resolve_request_outcome_filter(outcome: str | None) -> str:
     """Return the SQL predicate for a Recent Requests ``outcome`` filter.
 
-    Returns an empty string when no outcome predicate applies. ``outcome`` wins
-    over the older boolean ``errors_only``, which stays supported so existing
-    callers (and bookmarked admin URLs) keep working: it is exactly
-    ``outcome="errors"``.
+    Returns an empty string when no outcome predicate applies.
 
     Unlike the ``request_type`` filter, an unrecognized value is rejected rather
     than ignored. Silently dropping a mistyped outcome would answer "show me the
@@ -221,7 +214,7 @@ def resolve_request_outcome_filter(
     page has no way to tell it apart from a window with no disconnects in it.
     """
     if outcome is None or outcome == "":
-        return REQUEST_OUTCOME_FILTERS["errors"] if errors_only else ""
+        return ""
     try:
         return REQUEST_OUTCOME_FILTERS[outcome]
     except KeyError:

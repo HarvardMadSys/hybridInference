@@ -13,6 +13,9 @@ export const EMPTY_CONFIG: ConfigResponse = {
   missing: [],
   pending_restart: [],
   restart_supported: false,
+  source_version: null,
+  saved_version: null,
+  groups: [],
 };
 
 /** Open a tab of Admin → Settings by its name, once the page shows it. */

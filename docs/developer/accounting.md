@@ -93,7 +93,7 @@ Each process reports protocol `2`, its mode, currency and rate in its `config_in
    ```
 
    The preview is read-only. It shows both policies and, per monetary column, the row counts, the USD total and the proposed native total. Logs and their rollups describe overlapping usage, so reconcile each table on its own.
-4. Run the same command with `--apply`. In one serializable transaction it fills every native amount at the rate, records `accounting:policy` and `accounting:migration` in `site_settings`, writes an audit row to `accounting_currency_migrations`, and raises the compatibility floor to `0022_ledger_currency`. Keep the JSON result and check that `applied` and `migration_complete` are true. The `*_usd` values are not touched. Running the same policy again returns `already_applied` and changes nothing; any other policy, including another rate, is refused.
+4. Run the same command with `--apply`. In one serializable transaction it fills every native amount at the rate, records `accounting:policy` and `accounting:migration` in `site_settings` and writes an audit row to `accounting_currency_migrations`. Keep the JSON result and check that `applied` and `migration_complete` are true. The `*_usd` values are not touched. Running the same policy again returns `already_applied` and changes nothing; any other policy, including another rate, is refused.
 5. Before the gateway starts, declare the currency in `SITE_CONFIGURATION`, for example with `python -m serving.config.manage set SITE_CONFIGURATION '<json>'` in the backend image:
 
    ```json
@@ -105,12 +105,7 @@ Each process reports protocol `2`, its mode, currency and rate in its `config_in
 
 ## Compatibility and rollback
 
-| Database | Images that start on it |
-|---|---|
-| USD, at `0022_ledger_currency` | this release and the previous one (the revision only expands the schema) |
-| CNY, migrated by `ops/accounting_currency.py` | this release and later ones; older images refuse to start, because the compatibility floor is `0022_ledger_currency` |
-
-Older images know only USD and would charge a CNY tariff as dollars, which the floor prevents. A failed `--apply` rolls back its transaction: keep services stopped, fix the cause and run it again with the same inputs.
+Images older than `0022_ledger_currency` know only USD and would charge a CNY tariff as dollars. None of them starts on this release's database: its compatibility floor, `0030_legacy_orgs_unused` since `0042_drop_legacy_objects`, is later. A failed `--apply` rolls back its transaction: keep services stopped, fix the cause and run it again with the same inputs.
 
 An applied CNY policy cannot be reversed or given another rate in place. To go back, stop every client, restore the pre-migration backup and the previous configuration, and account for the writes accepted after the backup. Never imitate a rollback by editing the declaration or the policy rows, or by applying an inverse rate. No schema downgrade is involved: the downgrade of `0022_ledger_currency` keeps every column.
 

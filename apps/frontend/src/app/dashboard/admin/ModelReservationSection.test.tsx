@@ -181,12 +181,4 @@ describe('ModelReservationSection', () => {
 
     expect(await screen.findByText('No application to reserve models for.')).toBeInTheDocument();
   });
-
-  it('shows nothing on a backend without reservations', async () => {
-    api.listModelVisibility.mockResolvedValue({ models: [model('glm-5.3')] });
-    renderSection();
-
-    await waitFor(() => expect(api.listModelVisibility).toHaveBeenCalled());
-    await waitFor(() => expect(screen.queryByText('Reserved Models')).not.toBeInTheDocument());
-  });
 });

@@ -274,9 +274,9 @@ export function ApiKeyManager(): JSX.Element {
               )
             : t('dashboard.keys.confirm_remove', 'Remove this revoked API Key from the dashboard?');
 
-  /** The key's full value when this page holds it: revealed here, or from an older gateway. */
+  /** The key's full value when this page holds it, revealed here. */
   function keyValue(apiKey: ApiKeyListItem): string | null {
-    return keyValues[apiKey.key_prefix] ?? apiKey.api_key ?? null;
+    return keyValues[apiKey.key_prefix] ?? null;
   }
 
   /** Fetch a saved key's full value, then show or copy it. */

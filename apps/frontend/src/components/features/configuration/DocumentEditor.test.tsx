@@ -46,6 +46,14 @@ function documentEntry(overrides: Partial<ConfigEntry> = {}): ConfigEntry {
     updated_at: null,
     updated_by: null,
     document: true,
+    locked: false,
+    choices: [],
+    case_sensitive: false,
+    applies_when: null,
+    origin: 'static',
+    security_relevant: false,
+    group: null,
+    apply_mode: 'restart',
     ...overrides,
   };
 }
@@ -301,8 +309,8 @@ describe('a JSON document as fields', () => {
     );
   });
 
-  it('is plain text on a backend that does not say it is a document', () => {
-    renderDocument(documentEntry({ document: undefined }));
+  it('is plain text for an entry that is not a document', () => {
+    renderDocument(documentEntry({ document: false }));
 
     expect(screen.getByRole('textbox', { name: 'ALERT_RULES' })).toHaveValue(CATALOG);
     expect(screen.queryByRole('button', { name: 'Fields' })).not.toBeInTheDocument();

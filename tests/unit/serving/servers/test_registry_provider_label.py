@@ -23,8 +23,8 @@ from serving.config.provider_labels import (
 from serving.servers.registry import (
     RESERVED_PROVIDER_LABELS,
     parse_route_provider_label,
-    register_from_models_yaml,
 )
+from tests.fixtures.model_catalog import register_models_file
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -66,7 +66,7 @@ def _two_local_boxes_yaml(tmp_path: Path, extra: str = "") -> Path:
 def test_same_kind_routes_get_distinct_provider_labels(tmp_path, monkeypatch):
     monkeypatch.setenv("LOCAL_API_KEY", "local-key")
     router = FixedRouter()
-    register_from_models_yaml(router, _two_local_boxes_yaml(tmp_path))
+    register_models_file(router, _two_local_boxes_yaml(tmp_path))
 
     adapters = router.routes["qwen-local"].adapters
     assert [a.config.provider for a, _w in adapters] == ["local-a", "local-b"]
@@ -81,7 +81,7 @@ def test_same_kind_routes_get_distinct_provider_labels(tmp_path, monkeypatch):
 def test_label_records_upstream_identity_in_metadata(tmp_path, monkeypatch):
     monkeypatch.setenv("LOCAL_API_KEY", "local-key")
     router = FixedRouter()
-    register_from_models_yaml(router, _two_local_boxes_yaml(tmp_path))
+    register_models_file(router, _two_local_boxes_yaml(tmp_path))
 
     adapter = router.routes["qwen-local"].adapters[0][0]
     metadata = adapter.config.route_metadata
@@ -100,7 +100,7 @@ def test_relabelled_routes_share_the_kind_key_pool(tmp_path, monkeypatch):
     monkeypatch.setenv("LOCAL_API_KEY", "local-key")
     dynamic_keys.reset()
     router = FixedRouter()
-    register_from_models_yaml(router, _two_local_boxes_yaml(tmp_path))
+    register_models_file(router, _two_local_boxes_yaml(tmp_path))
 
     # Keys live under the provider actually being talked to, not the label, so
     # one LOCAL_API_KEY still serves both boxes.
@@ -133,7 +133,7 @@ def test_explicit_route_metadata_wins_over_the_pins(tmp_path, monkeypatch):
         """,
     )
     router = FixedRouter()
-    register_from_models_yaml(router, yaml_path)
+    register_models_file(router, yaml_path)
 
     metadata = router.routes["qwen-local"].adapters[0][0].config.route_metadata
     assert metadata["upstream_provider"] == "chutes"
@@ -144,7 +144,7 @@ def test_explicit_route_metadata_wins_over_the_pins(tmp_path, monkeypatch):
 def test_display_names_are_exposed_for_the_dashboard(tmp_path, monkeypatch):
     monkeypatch.setenv("LOCAL_API_KEY", "local-key")
     router = FixedRouter()
-    register_from_models_yaml(router, _two_local_boxes_yaml(tmp_path))
+    register_models_file(router, _two_local_boxes_yaml(tmp_path))
 
     assert display_names_from_router(router) == {"local-a": "Local box A", "local-b": "Local box B"}
     resolved = resolve_display_names(router)
@@ -171,7 +171,7 @@ def test_route_without_label_is_unchanged(tmp_path, monkeypatch):
         """,
     )
     router = FixedRouter()
-    register_from_models_yaml(router, yaml_path)
+    register_models_file(router, yaml_path)
 
     adapter = router.routes["plain"].adapters[0][0]
     assert adapter.config.provider == "vllm"
@@ -201,7 +201,7 @@ def test_openai_compat_openai_model_still_labels_as_openai(tmp_path, monkeypatch
         """,
     )
     router = FixedRouter()
-    register_from_models_yaml(router, yaml_path)
+    register_models_file(router, yaml_path)
     assert router.routes["gpt-x"].adapters[0][0].config.provider == "openai"
 
 
@@ -281,7 +281,7 @@ def test_bad_label_fails_the_load(tmp_path, monkeypatch):
     )
     router = FixedRouter()
     with pytest.raises(ValueError, match="must use lowercase"):
-        register_from_models_yaml(router, yaml_path)
+        register_models_file(router, yaml_path)
 
 
 def test_reserved_labels_cover_every_dispatchable_kind():

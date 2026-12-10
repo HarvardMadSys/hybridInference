@@ -12,11 +12,11 @@ from httpx import ASGITransport, AsyncClient
 
 from routing.routers import FixedRouter
 from serving.adapters.base import BaseAdapter, ModelConfig
-from serving.servers import registry
 from serving.servers.auth import optional_verify_api_key
 from serving.servers.deps import AppServices, get_current_user
 from serving.servers.routers import models, user_routes
 from serving.utils import context as req_ctx
+from tests.fixtures.model_catalog import register_models_file
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -236,7 +236,7 @@ async def test_models_openai_provider_is_preserved_for_gpt_style_entry(tmp_path,
     monkeypatch.setenv("CLI_PROXY_API_KEY", "sk-test")
 
     router = FixedRouter()
-    registry.register_from_models_yaml(router, p)
+    register_models_file(router, p)
 
     app = FastAPI()
     app.state.services = AppServices(router=router, db_logger=None)  # type: ignore[attr-defined]
@@ -267,7 +267,7 @@ async def test_example_chat_is_public_but_unpriced_external_route_stays_restrict
     example_models = (
         Path(__file__).resolve().parents[5] / "distributions/example/config/models.json"
     )
-    registry.register_from_models_yaml(router, example_models)
+    register_models_file(router, example_models)
 
     remote_models = tmp_path / "remote-models.yaml"
     remote_models.write_text(
@@ -282,7 +282,7 @@ async def test_example_chat_is_public_but_unpriced_external_route_stays_restrict
         "        api_key: test-key\n"
         "        provider_model_id: upstream-model\n"
     )
-    registry.register_from_models_yaml(router, remote_models)
+    register_models_file(router, remote_models)
 
     assert router.routes["example-chat"].required_role == "free"
     assert router.routes["unconfigured-remote"].required_role == "pro"

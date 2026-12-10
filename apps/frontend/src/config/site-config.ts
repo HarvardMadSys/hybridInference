@@ -82,11 +82,7 @@ const runtimeBrandingSchema = z
         docs_url: publicBaseLinkSchema,
         status_url: publicLinkSchema,
         github_url: publicBaseLinkSchema,
-        // Optional in both directions on purpose: the strict object rejects
-        // an unknown key, and a required one rejects a document that predates
-        // the field. Either would drop a rolling deployment's whole branding
-        // back to the neutral build-time values over one added link.
-        nav: z.array(navLinkSchema).optional(),
+        nav: z.array(navLinkSchema),
       })
       .strict(),
     example: z
@@ -164,10 +160,8 @@ const featuresSchema = z
 // First-run setup and configuration health. Top-level siblings of `features`
 // rather than members of it: `features` is strict, so a key added there would
 // make an older console refuse the whole document, while unknown top-level keys
-// pass through. Optional for the same reason in the other direction — a gateway
-// that predates them has no setup flow and no configuration registry, which is
-// "not required" and "complete". The inner objects are not strict, so a later
-// field (a count, say) does not take this console down either.
+// pass through. The inner objects are not strict, so a later field (a count,
+// say) does not take this console down either.
 const accountingSchema = z.object({
   currency: z.enum(['USD', 'CNY']),
   usd_to_currency_rate: z.string().optional(),
@@ -189,16 +183,15 @@ const versionedSiteConfigDocumentSchema = z
     distribution: distributionSchema,
     site: siteSchema,
     features: featuresSchema,
-    // Parse branding independently. A deployment can roll the v1 endpoint out
-    // before its branding document without replacing the compatibility values
-    // already baked into the transition image.
+    // Parse branding independently: a deployment without a branding document
+    // sends null and keeps the build-time branding.
     branding: z.unknown().nullable(),
-    setup: setupStateSchema.nullish(),
-    configuration: configurationStateSchema.nullish(),
+    setup: setupStateSchema,
+    configuration: configurationStateSchema,
     // Public number-input policy; transport credentials remain server-only.
     phone_auth_policy: phoneAuthPolicySchema.nullish(),
     sso: ssoStateSchema.nullish(),
-    accounting: accountingSchema.optional(),
+    accounting: accountingSchema,
   })
   // Unknown *top-level* keys are ignored rather than refused, and the asymmetry
   // with the branding object below is deliberate. This envelope is what a
@@ -252,13 +245,13 @@ export interface RuntimeSiteConfig {
   configuration: {
     incomplete: boolean;
   };
-  /** Older backends do not publish a phone-input policy. */
+  /** Absent while phone sign-in is off: the gateway publishes no policy then. */
   phoneAuthPolicy?: {
     defaultCountryCode: string;
   };
   /**
-   * Single sign-on through an organization's identity provider. Off for a
-   * gateway that does not say otherwise, which includes every older one.
+   * Single sign-on through an organization's identity provider. Off unless the
+   * gateway says otherwise: it sends the block only while a provider is enabled.
    */
   sso: {
     enabled: boolean;
@@ -306,7 +299,7 @@ function resolveBranding(input: unknown, displayName: string, supportEmail: stri
     docsUrl: document.links.docs_url,
     statusUrl: document.links.status_url,
     githubUrl,
-    navLinks: document.links.nav ?? [],
+    navLinks: document.links.nav,
     commitUrlBase: githubUrl ? `${githubUrl}/commit` : '',
     contactEmail: supportEmail.trim(),
     exampleApiBase: document.example.api_base.replace(/\/+$/, ''),
@@ -355,7 +348,7 @@ export function resolveRuntimeSiteConfig(input: unknown): RuntimeSiteConfig {
 
   return {
     branding,
-    accounting: document.accounting ?? { currency: 'USD' },
+    accounting: document.accounting,
     agentsUrl: '',
     openinfraUrl: '',
     distribution: {
@@ -378,8 +371,8 @@ export function resolveRuntimeSiteConfig(input: unknown): RuntimeSiteConfig {
       // Opt-in: research terms need an explicit true.
       researchConsent: document.features.research_consent === true,
     },
-    setup: { required: document.setup?.required === true },
-    configuration: { incomplete: document.configuration?.incomplete === true },
+    setup: { required: document.setup.required },
+    configuration: { incomplete: document.configuration.incomplete },
     ...(phoneAuthPolicy ? { phoneAuthPolicy } : {}),
     sso: { enabled: document.sso?.enabled === true },
   };

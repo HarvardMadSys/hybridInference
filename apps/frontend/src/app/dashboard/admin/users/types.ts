@@ -25,8 +25,8 @@ export interface UserRow {
   reviewed_by: string | null;
   signup_reason: string | null;
   admin_note: string | null;
-  /** Admin-created API-key-only account; absent from an older gateway. */
-  is_service_account?: boolean;
+  /** Admin-created API-key-only account. */
+  is_service_account: boolean;
   created_at: string;
   last_login_at: string | null;
   has_key: boolean;
@@ -40,16 +40,16 @@ export interface UserRow {
   usage_alltime_usd: string;
   usage_alltime_requests: number | null;
   usage_alltime_tokens: number | null;
-  /** All-time input tokens; null until loaded, absent from an older gateway. */
-  usage_alltime_prompt_tokens?: number | null;
-  /** All-time output tokens; null until loaded, absent from an older gateway. */
-  usage_alltime_completion_tokens?: number | null;
-  /** The part of the input tokens read from a prompt cache, all-time. */
-  usage_alltime_cache_read_tokens?: number | null;
-  /** The organization the account is a member of and its role there; absent from an older gateway. */
-  organization?: OrganizationRef | null;
-  /** The user tags that apply to the account; absent from an older gateway. */
-  tags?: string[];
+  /** All-time input tokens; null until loaded. */
+  usage_alltime_prompt_tokens: number | null;
+  /** All-time output tokens; null until loaded. */
+  usage_alltime_completion_tokens: number | null;
+  /** The part of the input tokens read from a prompt cache, all-time; null until loaded. */
+  usage_alltime_cache_read_tokens: number | null;
+  /** The organization the account is a member of and its role there. */
+  organization: OrganizationRef | null;
+  /** The user tags that apply to the account. */
+  tags: string[];
 }
 
 export interface CostHistoryPoint {

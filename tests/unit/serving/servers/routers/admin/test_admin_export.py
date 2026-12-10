@@ -266,7 +266,7 @@ def test_export_no_db_returns_500():
         pytest.param(
             "model_id", "gpt-4o", ["l.model_id ILIKE '%' || $3 || '%' ESCAPE '\\'"], id="model-id"
         ),
-        pytest.param("errors_only", True, ["l.error IS NOT NULL"], id="errors-only"),
+        pytest.param("outcome", "errors", ["l.error IS NOT NULL"], id="errors-outcome"),
         # The error predicate with the disconnects held back: status and terminal
         # state together, under IS NOT TRUE so a NULL-status failure stays in.
         pytest.param(
@@ -367,7 +367,7 @@ def test_export_outcome_isolates_client_disconnects_and_is_audited():
 
     The export mirrors the Requests tab's filters, so an admin who has narrowed
     the table to client disconnects must download those rows — not the whole
-    error stream the older ``errors_only`` predicate would have matched.
+    error stream ``outcome=errors`` matches.
     """
     from serving.servers.app import app
     from serving.servers.deps import get_admin_audit_actor, get_db_logger

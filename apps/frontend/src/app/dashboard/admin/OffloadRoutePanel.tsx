@@ -138,8 +138,8 @@ export function OffloadRoutePanel({
       : [
           draftRouteId !== offload.route_id,
           !validatedWait.ok || validatedWait.value !== offload.wait_seconds,
-          !validatedLimit.ok || validatedLimit.value !== (offload.engine_queue_limit ?? null),
-          !validatedMaxInput.ok || validatedMaxInput.value !== (offload.max_input_tokens ?? null),
+          !validatedLimit.ok || validatedLimit.value !== offload.engine_queue_limit,
+          !validatedMaxInput.ok || validatedMaxInput.value !== offload.max_input_tokens,
         ].filter(Boolean).length;
   // A new offload route is one change, whatever its prefilled settings. Its
   // other fields can be filled in first, but it can be saved only with a route.

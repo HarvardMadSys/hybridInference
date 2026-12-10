@@ -474,24 +474,20 @@ def test_revoking_an_unknown_grant_is_a_404(client) -> None:
     assert http.post("/internal/agent-grants/agr_nope/revoke", headers=AUTH).status_code == 404
 
 
-# ── The column that stays in the database ──────────────────────────────
+# ── The columns a grant statement names ────────────────────────────────
 #
-# `allowed_mcp` is gone from the DDL and from every statement, and the physical
-# column is deliberately **not** dropped. A rolling deploy runs both versions at
-# once: the old one still selects and inserts that column, so dropping it would
-# break the instances that have not restarted yet, and would make a rollback
-# impossible. `DROP COLUMN` is a separate, human-approved migration for after
-# the rollback window closes; see MIGRATION notes.
+# `allowed_mcp` is gone from the DDL and from every statement.
+# `0042_drop_legacy_objects` drops the column from a database the service
+# created before the versioned migrations, the only kind that still has it.
 
 
 def test_every_grant_statement_names_its_columns() -> None:
-    """**Why an existing `allowed_mcp` column costs nothing.**
+    """**A column the code does not know never reaches a grant response.**
 
-    An explicit column list on the way in means the orphan takes its
-    `DEFAULT '[]'`, and an explicit list on the way out means it is never read.
-    A `SELECT *` would return it and put it back into a grant response — the
-    field would reappear on the wire from a table nobody edited, which is
-    exactly the sort of resurrection nobody goes looking for.
+    An explicit column list on the way out means such a column is never read.
+    A `SELECT *` would return it and put it into a grant response — a field
+    would appear on the wire from a table nobody edited, which is exactly the
+    sort of resurrection nobody goes looking for.
     """
     from pathlib import Path
 

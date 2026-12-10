@@ -11,7 +11,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from serving.storage.cache import CachedOperationalStore, InMemoryCache
+from serving.storage.cache import CachedOperationalStore
+from serving.storage.cache_backend import InMemoryCache
 
 
 @pytest.fixture
@@ -188,14 +189,12 @@ class TestAccountChangesInvalidation:
             (
                 "resume_user",
                 None,
-                lambda c: c.resume_user("u1", admin_ip="203.0.113.1", admin_id="a1"),
+                lambda c: c.resume_user("u1", admin_id="a1"),
             ),
             (
                 "hard_delete_user",
                 {"users": 1},
-                lambda c: c.hard_delete_user(
-                    "u1", claim_token="claim", admin_ip="203.0.113.1", admin_id="a1"
-                ),
+                lambda c: c.hard_delete_user("u1", claim_token="claim", admin_id="a1"),
             ),
         ],
     )

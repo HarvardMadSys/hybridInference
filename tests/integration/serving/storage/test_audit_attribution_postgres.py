@@ -20,7 +20,8 @@ from migrations.baseline.ddl import existing_columns
 from serving.audit import AuditActor, AuditTarget, audit_columns
 from serving.servers.auth import log_admin_action
 from serving.storage.audit_schema import ATTRIBUTION_COLUMNS, insert_audit_row
-from serving.storage.cache import CachedOperationalStore, InMemoryCache
+from serving.storage.cache import CachedOperationalStore
+from serving.storage.cache_backend import InMemoryCache
 from serving.storage.postgres_operational import PostgresOperationalStore
 from tests.fixtures import postgres
 
@@ -85,10 +86,7 @@ async def test_new_rows_on_a_migrated_table_carry_their_attribution(legacy_conn)
     # column a later revision (``0029_orgs``) adds.
     await conn.execute("ALTER TABLE admin_audit_log ADD COLUMN organization_id TEXT")
     columns = audit_columns(
-        admin_ip=None,
-        target_user_id=None,
-        actor=AuditActor.admin("u-admin", "192.0.2.20"),
-        target=AuditTarget.model("glm-4.6"),
+        actor=AuditActor.admin("u-admin", "192.0.2.20"), target=AuditTarget.model("glm-4.6")
     )
 
     await insert_audit_row(
@@ -129,7 +127,7 @@ async def store():
 
 
 @pytest.mark.parametrize("writer_kind", ["store", "cache", "legacy_pool"])
-async def test_the_store_round_trips_attribution_and_legacy_rows(store, writer_kind):
+async def test_the_store_round_trips_attribution(store, writer_kind):
     op_store, pool = store
     writer = {
         "store": op_store,
@@ -143,10 +141,8 @@ async def test_the_store_round_trips_attribution_and_legacy_rows(store, writer_k
         target=AuditTarget.provider("openrouter"),
         details={"disabled": True},
     )
-    await log_admin_action(writer, "ops@example.test", "itest.attr.legacy", "openrouter")
 
     _total, new_rows = await op_store.list_audit_log(action="itest.attr.new")
-    _total, legacy_rows = await op_store.list_audit_log(action="itest.attr.legacy")
 
     [new] = new_rows
     assert (new["actor_type"], new["actor_id"], new["source_ip"]) == (
@@ -159,10 +155,6 @@ async def test_the_store_round_trips_attribution_and_legacy_rows(store, writer_k
         "openrouter",
         None,
     )
-    [legacy] = legacy_rows
-    assert legacy["admin_ip"] == "ops@example.test"
-    assert legacy["target_user_id"] == "openrouter"
-    assert all(legacy[column] is None for column in ATTRIBUTION_COLUMNS)
     # The user filter matches only rows whose target_user_id says so.
     total, _rows = await op_store.list_audit_log(
         action="itest.attr.new", target_user_id="openrouter"

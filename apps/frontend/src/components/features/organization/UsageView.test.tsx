@@ -64,6 +64,8 @@ const MODELS: ModelUsage[] = [
     prompt_tokens: 2_400_000,
     completion_tokens: 310_000,
     cost_usd: 32.87,
+    cached_tokens: 0,
+    total_tokens: 2710000,
   },
   {
     model_id: 'free-model',
@@ -72,6 +74,8 @@ const MODELS: ModelUsage[] = [
     prompt_tokens: 9_000,
     completion_tokens: 800,
     cost_usd: 0,
+    cached_tokens: 0,
+    total_tokens: 9800,
   },
   {
     model_id: 'glm-4.6',
@@ -80,6 +84,8 @@ const MODELS: ModelUsage[] = [
     prompt_tokens: 5_100_000,
     completion_tokens: 640_000,
     cost_usd: 49.92,
+    cached_tokens: 0,
+    total_tokens: 5740000,
   },
 ];
 
@@ -97,6 +103,11 @@ function usage(over: Partial<OrganizationMember>): OrganizationMember {
     cost_usd: 24.46,
     spent_month_usd: 76.7,
     monthly_limit_source: 'none',
+    protected: false,
+    spent_today_usd: 0,
+    spent_7d_usd: 0,
+    spent_alltime_usd: 0,
+    spend_days: [],
     ...over,
   };
 }

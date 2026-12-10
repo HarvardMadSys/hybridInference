@@ -36,6 +36,8 @@ vi.mock('@/components/providers/SiteConfigProvider', () => ({
     branding: { appName: 'Test Console', logoUrl: '', orgName: '' },
     distribution: { id: 'test', release: '' },
     features: { publicSignup: true, rag: false, agents: false, publicStats: false },
+    setup: { required: false },
+    configuration: { incomplete: false },
   }),
   useBranding: () => ({ appName: 'Test Console', logoUrl: '', orgName: '' }),
 }));

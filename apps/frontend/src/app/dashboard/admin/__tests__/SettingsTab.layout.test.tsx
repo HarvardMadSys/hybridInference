@@ -40,6 +40,15 @@ function entry(overrides: Partial<ConfigEntry>): ConfigEntry {
     used_by: [],
     updated_at: null,
     updated_by: null,
+    locked: false,
+    choices: [],
+    case_sensitive: false,
+    applies_when: null,
+    origin: 'static',
+    security_relevant: false,
+    document: false,
+    group: null,
+    apply_mode: 'live',
     ...overrides,
   };
 }
@@ -90,6 +99,7 @@ const CONFIG: ConfigResponse = {
       description: 'Model catalog as JSON.',
       one_time: true,
       restart_required: true,
+      apply_mode: 'restart',
     }),
     entry({
       key: 'SITE_BRANDING',
@@ -160,6 +170,9 @@ const CONFIG: ConfigResponse = {
   missing: ['SMTP_HOST', 'ZAI_API_KEY'],
   pending_restart: [],
   restart_supported: true,
+  source_version: null,
+  saved_version: null,
+  groups: [],
 };
 
 /** CONFIG, with `key` changed as `overrides` say. */
@@ -179,6 +192,7 @@ function runtime(key: string, value: boolean | number): RuntimeSettingItem {
     description: key,
     min: null,
     max: null,
+    security_relevant: false,
   };
 }
 
@@ -937,32 +951,6 @@ describe('Admin → Settings sub-tabs', () => {
     );
   });
 
-  it('keeps the order of a backend that does not say what is set once', async () => {
-    vi.mocked(getConfig).mockResolvedValueOnce({
-      ...CONFIG,
-      entries: CONFIG.entries.map((item) => {
-        const { one_time: _oneTime, ...rest } = item;
-        return rest;
-      }),
-    });
-    await renderLoaded('Alerts');
-
-    const alerts = screen.getByRole('region', { name: 'Alerts' });
-    expect(
-      within(alerts)
-        .getByText('Notification channel')
-        .compareDocumentPosition(within(alerts).getByLabelText('Alert engine')),
-    ).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
-    openAdvanced();
-    expect(rowsOf('Alerts (advanced)')).toEqual([
-      'DEPLOYMENT_ENV',
-      'FAILED_REQUEST_ALERT_THRESHOLD',
-    ]);
-    await openSettingsTab(/^Sign-in/);
-    openAdvanced();
-    expect(rowsOf('Security (advanced)')).toEqual(['COOKIE_DOMAIN', 'LOGIN_RATE_LIMIT_PER_15MIN']);
-  });
-
   it('opens the sub-tab a link names, and puts the one chosen in the address', async () => {
     await renderLoaded(undefined, { initialTab: 'alerts' });
     expectSelected('Alerts');
@@ -1162,13 +1150,13 @@ describe('Admin → Settings sub-tabs', () => {
     expect(replaceMock).toHaveBeenLastCalledWith('/dashboard/admin/settings', { scroll: false });
   });
 
-  it('keeps the runtime settings when the backend has no configuration API', async () => {
-    vi.mocked(getConfig).mockRejectedValueOnce(new APIError('HTTP_404', 'Not Found', 404));
+  it('keeps the runtime settings when the configuration cannot be read', async () => {
+    vi.mocked(getConfig).mockRejectedValueOnce(
+      new APIError('HTTP_500', 'Configuration unavailable', 500),
+    );
     await renderLoaded();
 
-    expect(screen.getByRole('alert')).toHaveTextContent(
-      'does not support database-backed configuration',
-    );
+    expect(screen.getByRole('alert')).toHaveTextContent('Configuration unavailable');
 
     // Only the tabs with runtime settings or sections of their own are listed.
     expectTabs([

@@ -821,7 +821,6 @@ async def test_add_persists_and_seeds_pool(client):
     target = store.audit[0]["target"]
     assert (target.type, target.id, target.user_id) == ("provider_key", body["key"]["id"], None)
     assert store.audit[0]["actor"].type == "admin_token"
-    assert store.audit[0]["target_user_id"] is None
 
 
 @pytest.mark.asyncio

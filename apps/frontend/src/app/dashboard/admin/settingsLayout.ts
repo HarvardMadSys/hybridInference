@@ -186,8 +186,6 @@ export const ADVANCED_SETTINGS: Readonly<Record<string, readonly string[]>> = {
     'SIGNUP_REQUIRE_RESOLVED_CLIENT_IP',
     'UNRESOLVED_SIGNUP_RATE_LIMIT_PER_HOUR',
     'UNRESOLVED_SIGNUP_RATE_LIMIT_PER_DAY',
-    // Deprecated: the per-role daily quotas replace it.
-    'SIGNUP_DEFAULT_DAILY_QUOTA_USD',
   ],
   // The administrators, whether a failing client is blocked, and the addresses
   // never blocked stay at the top, with the single sign-on secrets.
