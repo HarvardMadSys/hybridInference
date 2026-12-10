@@ -810,6 +810,14 @@ administrator, give it the role in **Admin → Users**. Before you list an addre
 that already belongs to an account, check there whose account it is: the role
 goes to whichever account holds the address.
 
+**Account Settings → Email Address** mails one inbox at most three links an
+hour, however its address is spelled (with a `+tag`, or with dots at Gmail),
+and one account can ask for at most five an hour. Each client address shares
+ten an hour with the password-reset and verification mail. Any signed-in
+account can use up an inbox's three for an hour, and so keep its owner from
+adding the address for that hour; each request it spends mails the owner a
+link.
+
 ```{warning}
 Never combine open signup (`signup_enabled`), disabled email verification
 (`signup_require_email_verification` off) and `ADMIN_EMAILS` on an instance

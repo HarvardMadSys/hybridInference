@@ -21,13 +21,19 @@ from serving.schemas_auth import (
 from serving.servers.routers import auth_routes, phone_auth_routes, reauth, user_routes
 from serving.storage.base import PasswordChangedError
 from serving.utils import password as password_utils
+from serving.utils.mail_rate_limit import (
+    MAIL_REQUESTS_PER_ACCOUNT_PER_HOUR,
+    MAIL_REQUESTS_PER_ADDRESS_PER_HOUR,
+)
 
 PHONE = "+8613800138000"
 PASSWORD = "Correct-Horse-1"
 PASSWORD_HASH = password_utils.hash_password(PASSWORD)
 
 
-def request(authorization=None):
+def request(authorization=None, client="127.0.0.1"):
+    # 127.0.0.1 is a client whose address is never resolved, as a browser
+    # behind the console's proxy is; a public address such as 8.8.4.4 is.
     headers = [(b"user-agent", b"owner-change-test")]
     if authorization:
         headers.append((b"authorization", authorization.encode()))
@@ -38,7 +44,7 @@ def request(authorization=None):
             "scheme": "https",
             "path": "/",
             "headers": headers,
-            "client": ("127.0.0.1", 1),
+            "client": (client, 1),
             "server": ("test", 443),
         }
     )
@@ -123,9 +129,14 @@ def setup(monkeypatch):
     )
 
 
-async def bind(store, body, tasks=None):
+async def bind(store, body, tasks=None, client="127.0.0.1"):
     return await auth_routes.bind_email(
-        request(), body, tasks or BackgroundTasks(), {"user_id": store.row["id"]}, store, None
+        request(client=client),
+        body,
+        tasks or BackgroundTasks(),
+        {"user_id": store.row["id"]},
+        store,
+        None,
     )
 
 
@@ -308,6 +319,86 @@ async def test_an_administrator_binds_a_listed_address(setup, listed):
     store.get_verification_token.return_value = token_row(pending_email=LISTED)
     await auth_routes.verify_email("link", BackgroundTasks(), store)
     store.bind_user_email.assert_awaited_once_with("owner", LISTED)
+
+
+# -- how often a bind mails ---------------------------------------------------
+
+
+def sender(n):
+    return Store(account(id=f"sender-{n}", email=f"sender{n}@e2e-mail.org"))
+
+
+@pytest.mark.asyncio
+async def test_an_address_receives_at_most_three_bind_links_an_hour_from_any_accounts(setup):
+    # The owner's confirmation bounds how often one account asks, never how
+    # often one inbox is mailed: any account may name any address.
+    tasks = BackgroundTasks()
+    for n in range(MAIL_REQUESTS_PER_ADDRESS_PER_HOUR):
+        body = BindEmailRequest(email="victim@e2e-mail.org", password=PASSWORD)
+        await bind(sender(n), body, tasks, client=f"8.8.{n}.4")
+    assert [task.args[0] for task in tasks.tasks] == [
+        "victim@e2e-mail.org"
+    ] * MAIL_REQUESTS_PER_ADDRESS_PER_HOUR
+
+    late = sender(9)
+    for client in ("8.8.9.4", "127.0.0.1"):
+        with pytest.raises(HTTPException) as exc:
+            await bind(
+                late,
+                BindEmailRequest(email="Victim@E2E-mail.org", password=PASSWORD),
+                client=client,
+            )
+        assert exc.value.status_code == 429
+    # Refused before the address is looked up, so it says nothing about
+    # whether it is taken, and before a link is made.
+    late.get_user_by_email.assert_not_awaited()
+    late.create_verification_token.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_one_account_asks_for_at_most_five_bind_links_an_hour(setup):
+    # Whatever the addresses, and from a client that is never resolved, where
+    # no window per client applies.
+    store = Store(account())
+    tasks = BackgroundTasks()
+    for n in range(MAIL_REQUESTS_PER_ACCOUNT_PER_HOUR):
+        await bind(store, BindEmailRequest(email=f"new{n}@e2e-mail.org", password=PASSWORD), tasks)
+    with pytest.raises(HTTPException) as exc:
+        await bind(store, BindEmailRequest(email="another@e2e-mail.org", password=PASSWORD))
+    assert exc.value.status_code == 429
+    assert len(tasks.tasks) == MAIL_REQUESTS_PER_ACCOUNT_PER_HOUR
+
+    # Another account is not held back.
+    other = sender(1)
+    await bind(other, BindEmailRequest(email="another@e2e-mail.org", password=PASSWORD))
+    other.create_verification_token.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_bind_without_the_password_spends_no_window(setup):
+    # Otherwise a session without the password could use up an address's
+    # window and hold back its owner's own bind.
+    store = Store(account())
+    for _ in range(MAIL_REQUESTS_PER_ACCOUNT_PER_HOUR + 1):
+        with pytest.raises(HTTPException) as exc:
+            await bind(store, BindEmailRequest(email="new@e2e-mail.org", password="Wrong-Horse-1"))
+        assert exc.value.status_code == 400
+    tasks = BackgroundTasks()
+    for _ in range(MAIL_REQUESTS_PER_ADDRESS_PER_HOUR):
+        await bind(store, BindEmailRequest(email="new@e2e-mail.org", password=PASSWORD), tasks)
+    assert len(tasks.tasks) == MAIL_REQUESTS_PER_ADDRESS_PER_HOUR
+
+
+@pytest.mark.asyncio
+async def test_the_account_s_own_address_costs_no_mail_and_no_window(setup):
+    store = Store(account())
+    for _ in range(MAIL_REQUESTS_PER_ACCOUNT_PER_HOUR + 1):
+        result = await bind(store, BindEmailRequest(email="Owner@e2e-mail.org", password=PASSWORD))
+        assert result.email_verified is True
+    tasks = BackgroundTasks()
+    for n in range(MAIL_REQUESTS_PER_ACCOUNT_PER_HOUR):
+        await bind(store, BindEmailRequest(email=f"new{n}@e2e-mail.org", password=PASSWORD), tasks)
+    assert len(tasks.tasks) == MAIL_REQUESTS_PER_ACCOUNT_PER_HOUR
 
 
 # -- following the link -------------------------------------------------------

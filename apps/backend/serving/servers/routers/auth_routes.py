@@ -148,17 +148,21 @@ def _binding_promotes(account: dict[str, Any] | None, email: str) -> bool:
     return is_admin_email(email) and (account is None or (account.get("role") or "free") != "admin")
 
 
-async def _refuse_mail_flood(request: Request, kind: MailKind, email: str) -> None:
-    """Raise 429 when *email* or this client has asked for too much mail of *kind*.
+async def _refuse_mail_flood(
+    request: Request, kind: MailKind, email: str, *, account: str | None = None
+) -> None:
+    """Raise 429 when *email*, this client or *account* has asked for too much mail.
 
-    One answer for either window, decided before any account is looked up, so
+    One answer for every window, decided before any account is looked up, so
     it says nothing about whether the address has one. A client whose address
-    could not be resolved is limited per address alone: counting every such
-    client together would let any one of them stop everyone's mail.
+    could not be resolved is not limited per client: counting every such
+    client together would let any one of them stop everyone's mail. *account*
+    is the signed-in account that asks, on a route that has one; it is limited
+    whatever its client.
     """
     client = get_client_ip_info(request)
     allowed, _reason = await check_and_record_mail_request(
-        kind, email, client.client_ip if client.resolved else None
+        kind, email, client.client_ip if client.resolved else None, account=account
     )
     if not allowed:
         raise HTTPException(
@@ -1394,7 +1398,9 @@ async def bind_email(
     verified. The mail names the account that asked, so the address's owner
     can tell a request for someone else's account from their own. The current
     address stays until the link is followed, and it is told when it is
-    replaced.
+    replaced. The link is limited per address, per client and per account
+    (:mod:`serving.utils.mail_rate_limit`), so no account, nor several, can
+    flood an inbox with it.
 
     An ``ADMIN_EMAILS`` address is refused unless the account is an
     administrator already (:func:`_binding_promotes`): it would promote the
@@ -1441,6 +1447,10 @@ async def bind_email(
         purpose="bind_email",
         sid=current_user.get("sid"),
     )
+    # Counted once the owner has confirmed, so a session without the password
+    # cannot use up an address's window and hold back its owner's own bind,
+    # and before the lookup, so a refusal does not say whether it is taken.
+    await _refuse_mail_flood(request, "bind_email", normalized_email, account=user_id)
 
     existing_user = await op_store.get_user_by_email(normalized_email)
     if (existing_user and existing_user["id"] != user_id) or _binding_promotes(

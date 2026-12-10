@@ -1966,6 +1966,20 @@ msgstr ""
 "/auth/email/bind`）给自己添加列出的地址：账号的密码是提出请求的人选定的，地址的主人只是点开了链接。这样的请求会像添加其他账号已占用的地址一样被拒绝；如果地址在此期间被列入，链接也会被拒绝。要把现有账号设为管理员，请在 "
 "**Admin → Users** 中授予它这个角色。在列出一个已经属于某个账号的地址之前，先在那里确认那是谁的账号：角色会授予持有该地址的账号。"
 
+#: ../developer/deployment.md:714
+msgid ""
+"**Account Settings → Email Address** mails one inbox at most three links "
+"an hour, however its address is spelled (with a `+tag`, or with dots at "
+"Gmail), and one account can ask for at most five an hour. Each client "
+"address shares ten an hour with the password-reset and verification mail. "
+"Any signed-in account can use up an inbox's three for an hour, and so "
+"keep its owner from adding the address for that hour; each request it "
+"spends mails the owner a link."
+msgstr ""
+"**Account Settings → Email Address** 每小时最多向一个收件箱发送三封链接邮件，无论它的地址怎样书写（带 "
+"`+tag`，或在 Gmail "
+"中带点）；一个账号每小时最多请求五次。每个客户端地址每小时的十次额度与重置密码邮件和验证邮件共享。任何已登录的账号都可以在一小时内用完某个收件箱的三次额度，使该地址的主人在这一小时内无法添加这个地址；它用掉的每一次请求都会给地址的主人发一封链接邮件。"
+
 #: ../developer/deployment.md:696
 msgid ""
 "Never combine open signup (`signup_enabled`), disabled email verification"
