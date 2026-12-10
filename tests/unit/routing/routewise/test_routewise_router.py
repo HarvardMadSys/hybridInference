@@ -2369,9 +2369,29 @@ class TestRouteWiseSCDecision:
 class TestRouteWiseSCLifecycle:
     """Async slot lifecycle tests for S_C concurrency providers."""
 
+    @pytest.mark.parametrize(
+        ("outcome", "raised"),
+        [
+            pytest.param(
+                {"return_value": {"choices": [{"message": {"content": "ok"}}]}},
+                contextlib.nullcontext(),
+                id="success",
+            ),
+            pytest.param(
+                {"side_effect": RuntimeError("provider error")},
+                pytest.raises(RuntimeError, match="provider error"),
+                id="provider-error",
+            ),
+            pytest.param(
+                {"side_effect": asyncio.CancelledError()},
+                pytest.raises(asyncio.CancelledError),
+                id="cancelled",
+            ),
+        ],
+    )
     @pytest.mark.asyncio
-    async def test_slot_acquired_and_released_on_success(self):
-        """Slot released after successful execution."""
+    async def test_slot_acquired_and_released(self, outcome, raised):
+        """The slot selection acquires is released however execution ends."""
         router, conc_adapter, _api_adapter = _make_router_with_conc_and_api()
 
         for _ in range(25):
@@ -2383,31 +2403,8 @@ class TestRouteWiseSCLifecycle:
         assert _conc_pool(router).active == 1
 
         conc_adapter.reports_leg_outcomes = False
-        conc_adapter.chat_completion = AsyncMock(
-            return_value={"choices": [{"message": {"content": "ok"}}]}
-        )
-        await router._execute_adapter(
-            decision,
-            "test-model",
-            [{"role": "user", "content": "hi"}],
-        )
-        assert _conc_pool(router).active == 0
-
-    @pytest.mark.asyncio
-    async def test_slot_released_on_provider_error(self):
-        """Slot released even when adapter raises an exception."""
-        router, conc_adapter, _api_adapter = _make_router_with_conc_and_api()
-
-        for _ in range(25):
-            router.predictor.update("test-model", prompt_tokens=0, output_tokens=500)
-
-        decision = router._select_decision("test-model", {"prompt_tokens": 1000})
-        assert _bound_adapter(decision.adapter) is conc_adapter
-        assert _conc_pool(router).active == 1
-
-        conc_adapter.reports_leg_outcomes = False
-        conc_adapter.chat_completion = AsyncMock(side_effect=RuntimeError("provider error"))
-        with pytest.raises(RuntimeError, match="provider error"):
+        conc_adapter.chat_completion = AsyncMock(**outcome)
+        with raised:
             await router._execute_adapter(
                 decision,
                 "test-model",
@@ -2441,28 +2438,6 @@ class TestRouteWiseSCLifecycle:
                 async for _ in router._execute_stream_adapter(decision, "test-model", []):
                     pass
 
-        assert _conc_pool(router).active == 0
-
-    @pytest.mark.asyncio
-    async def test_slot_released_on_cancel(self):
-        """Slot released on asyncio.CancelledError."""
-        router, conc_adapter, _api_adapter = _make_router_with_conc_and_api()
-
-        for _ in range(25):
-            router.predictor.update("test-model", prompt_tokens=0, output_tokens=500)
-
-        decision = router._select_decision("test-model", {"prompt_tokens": 1000})
-        assert _bound_adapter(decision.adapter) is conc_adapter
-        assert _conc_pool(router).active == 1
-
-        conc_adapter.reports_leg_outcomes = False
-        conc_adapter.chat_completion = AsyncMock(side_effect=asyncio.CancelledError())
-        with pytest.raises(asyncio.CancelledError):
-            await router._execute_adapter(
-                decision,
-                "test-model",
-                [{"role": "user", "content": "hi"}],
-            )
         assert _conc_pool(router).active == 0
 
     @pytest.mark.asyncio
@@ -3089,55 +3064,18 @@ class TestRouteWiseDecisionMetadata:
         assert routewise["fallback_attempts"] == 1
         assert routewise["fallback_excluded_endpoints"] == ["test-model:primary"]
 
+    @pytest.mark.parametrize(
+        ("fallback_mode", "status", "detail"),
+        [
+            # A non-transient provider error surfaces directly but keeps S_Q attempts charged.
+            pytest.param("policy", 400, "bad request", id="nonretryable-error"),
+            # A 429 is retryable; in policy mode it would re-solve onto conc, but
+            # strict mode must surface the failure and never touch the backup.
+            pytest.param("strict", 429, "quota 429", id="strict-mode-retryable-error"),
+        ],
+    )
     @pytest.mark.asyncio
-    async def test_chat_completion_does_not_resolve_after_nonretryable_error(self):
-        """Non-transient provider errors surface directly but keep S_Q attempts charged."""
-        quota = _make_adapter(
-            provider_type="quota",
-            endpoint_id="test-model:quota-provider",
-            quota={"limit": 10_000},
-        )
-        conc = _make_adapter(
-            provider_type="concurrency",
-            endpoint_id="test-model:conc-provider",
-            concurrency={"limit": 1},
-        )
-        fr = _FakeRouteTable()
-        fr.add("test-model", [(quota, 0.5), (conc, 0.5)])
-        router = RouteWiseRouter(route_table=fr, config=RouteWiseConfig())
-        _seed_quota_snapshots(router)
-        _warm_envelope(router, lower=0.0000001, upper=0.001)
-
-        def _choose(candidates, _solution):
-            by_id = {candidate.endpoint_id: candidate for candidate in candidates}
-            return by_id.get("test-model:quota-provider") or by_id["test-model:conc-provider"]
-
-        router._sample_solution = _choose  # type: ignore[method-assign]
-        quota.chat_completion = AsyncMock(side_effect=_StatusError(400, "bad request"))
-        conc.chat_completion = AsyncMock(
-            return_value={"choices": [{"message": {"content": "should not run"}}]}
-        )
-
-        with pytest.raises(_StatusError, match="bad request") as exc_info:
-            await router.chat_completion(
-                "test-model",
-                [{"role": "user", "content": "hi"}],
-                request_id="req-nonretryable",
-            )
-
-        assert quota.chat_completion.await_count == 1
-        assert conc.chat_completion.await_count == 0
-        assert _quota_pool(router).remaining == 9999
-
-        routing = getattr(exc_info.value, "_routing", None)
-        assert routing is not None
-        assert "routewise" in routing
-        assert routing["routewise"]["fallback_attempts"] == 0
-        assert routing["routewise"]["fallback_policy"] is None
-
-    @pytest.mark.asyncio
-    async def test_strict_fallback_mode_does_not_resolve_after_retryable_error(self):
-        """fallback_mode='strict' surfaces even a retryable failure without re-solving."""
+    async def test_chat_completion_does_not_resolve(self, fallback_mode, status, detail):
         quota = _make_adapter(
             provider_type="quota",
             endpoint_id="test-model:quota-provider",
@@ -3152,7 +3090,7 @@ class TestRouteWiseDecisionMetadata:
         fr.add("test-model", [(quota, 0.5), (conc, 0.5)])
         router = RouteWiseRouter(
             route_table=fr,
-            config=RouteWiseConfig(fallback_mode="strict"),
+            config=RouteWiseConfig(fallback_mode=fallback_mode),
         )
         _seed_quota_snapshots(router)
         _warm_envelope(router, lower=0.0000001, upper=0.001)
@@ -3162,18 +3100,16 @@ class TestRouteWiseDecisionMetadata:
             return by_id.get("test-model:quota-provider") or by_id["test-model:conc-provider"]
 
         router._sample_solution = _choose  # type: ignore[method-assign]
-        # A 429 is retryable; in policy mode it would re-solve onto conc, but
-        # strict mode must surface the failure and never touch the backup.
-        quota.chat_completion = AsyncMock(side_effect=_StatusError(429, "quota 429"))
+        quota.chat_completion = AsyncMock(side_effect=_StatusError(status, detail))
         conc.chat_completion = AsyncMock(
             return_value={"choices": [{"message": {"content": "should not run"}}]}
         )
 
-        with pytest.raises(_StatusError, match="quota 429") as exc_info:
+        with pytest.raises(_StatusError, match=detail) as exc_info:
             await router.chat_completion(
                 "test-model",
                 [{"role": "user", "content": "hi"}],
-                request_id="req-strict",
+                request_id="req-no-resolve",
             )
 
         assert quota.chat_completion.await_count == 1
