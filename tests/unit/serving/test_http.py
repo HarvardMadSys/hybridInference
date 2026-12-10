@@ -5,7 +5,7 @@ import json
 import aiohttp
 import pytest
 
-from serving.http import AsyncHTTPClient
+from serving.http import MAX_ERROR_BODY_BYTES, AsyncHTTPClient
 from tests.fixtures.upstream_errors import (
     _ErrorResp,
 )
@@ -374,6 +374,9 @@ def test_undecodable_media_500_is_raised_as_a_400():
         # Only the 500 is reinterpreted; any other status stands as sent.
         (503, _SGLANG_UNDECODABLE_IMAGE),
         (500, ""),
+        # A body nested deeper than the JSON parser goes holds no error code.
+        pytest.param(503, "[" * MAX_ERROR_BODY_BYTES, id="503-nested-deeper-than-the-parser"),
+        pytest.param(504, "[" * MAX_ERROR_BODY_BYTES, id="504-nested-deeper-than-the-parser"),
     ],
 )
 def test_other_upstream_errors_keep_their_status(status, body):

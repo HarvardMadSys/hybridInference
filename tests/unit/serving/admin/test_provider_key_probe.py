@@ -121,10 +121,16 @@ def test_reason_codes(exc, reason):
         ('["not", "an", "object"]', ""),
         ("not json", ""),
         ("", ""),
+        # Deeper than the JSON parser goes: RecursionError, not a decode error.
+        pytest.param("[" * MAX_ERROR_BODY_BYTES, "", id="nested-deeper-than-the-parser"),
     ],
 )
 def test_the_upstream_message_is_read_from_any_common_shape(body, message):
     assert probe._upstream_error_message(_http_error(400, body)) == message
+
+
+def test_a_403_nested_deeper_than_the_json_parser_goes_is_an_auth_failure():
+    assert probe.probe_error_reason(_http_error(403, "[" * MAX_ERROR_BODY_BYTES)) == "auth_failed"
 
 
 # --- which route probes a key -------------------------------------------------

@@ -12,11 +12,15 @@ from serving.exceptions import (
     HybridInferenceError,
     QuotaExceededError,
     UserFacingError,
+    is_model_queued_body,
+    is_upstream_timeout_body,
     operator_safe_error,
     scrub_error_for_user,
     scrub_provider_identity,
+    user_safe_error_for_log,
     user_safe_upstream_error,
 )
+from serving.http import MAX_ERROR_BODY_BYTES
 
 
 def _make_client_response_error(
@@ -447,6 +451,27 @@ def test_user_safe_upstream_error_truncates_long_messages():
     out = user_safe_upstream_error("x" * 5000)
     assert out is not None
     assert len(out) <= 500
+
+
+#: Upstream bodies of 64 KiB nested deeper than the JSON parser goes, on any
+#: supported Python: ``json.loads`` raises ``RecursionError`` for them, which is
+#: not a ``ValueError``.
+NESTED_BODIES = {
+    "arrays": "[" * MAX_ERROR_BODY_BYTES,
+    "objects": '{"a":' * (MAX_ERROR_BODY_BYTES // 5),
+}
+
+
+@pytest.mark.parametrize("body", NESTED_BODIES.values(), ids=NESTED_BODIES.keys())
+def test_a_body_nested_deeper_than_the_json_parser_goes_is_read_as_text(body):
+    """It holds no error object: the user is shown its start, live and in their log."""
+    live = scrub_error_for_user(_make_client_response_error(400, error_body=body), "req_1", 400)
+    stored = f"ClientPayloadError: Response payload is not completed | upstream_body={body}"
+
+    assert live == body[:499] + "… (request_id: req_1)"
+    assert user_safe_error_for_log(stored, 502) == body[:499] + "…"
+    assert not is_model_queued_body(body)
+    assert not is_upstream_timeout_body(body)
 
 
 # ---------------------------------------------------------------------------

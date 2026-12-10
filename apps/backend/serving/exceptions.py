@@ -372,7 +372,8 @@ def _upstream_error_code(body: str | None) -> str | None:
         return None
     try:
         data = json.loads(body)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):
+        # RecursionError: nested deeper than the parser goes (_message_from_json).
         return None
     error = data.get("error") if isinstance(data, dict) else None
     code = error.get("code") if isinstance(error, dict) else None
@@ -720,10 +721,15 @@ def _message_from_json(text: str) -> str | None:
 
     Handles the common OpenAI/Anthropic-style shapes:
     ``{"error": {"message": ...}}``, ``{"error": "..."}``, ``{"message": ...}``.
+    Text that is not JSON has none, and neither has text nested deeper than the
+    parser goes, which raises ``RecursionError``. The parser stops at about a
+    thousand levels on Python 3.11 and ten thousand on 3.12 and 3.13: an
+    upstream's 64 KiB body can nest that deep on any of them, and a stored row
+    of 4096 characters on 3.11.
     """
     try:
         data = json.loads(text)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         return None
     if not isinstance(data, dict):
         return None

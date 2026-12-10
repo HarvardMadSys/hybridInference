@@ -879,6 +879,29 @@ class TestRecentRequests:
 
         assert shown == lead + "Connection to timed out (connect timeout=10)"
 
+    @pytest.mark.asyncio
+    async def test_recent_requests_show_a_deeply_nested_error_as_text(
+        self, auth_app_client: AsyncClient, test_user_with_key, auth_headers, auth_db_logger
+    ):
+        """An upstream body nested deeper than the JSON parser goes is read as text.
+
+        The parser raised ``RecursionError`` for it, and the user's whole request
+        log answered 500. A row is read as stored: the gateway keeps at most 4096
+        characters of an error, which nest too deep for the parser on Python
+        3.11, and a row stored before errors were bounded can be longer.
+        """
+        shown = await _shown_error(
+            auth_app_client,
+            auth_headers,
+            auth_db_logger,
+            test_user_with_key["id"],
+            error="ClientPayloadError: Response payload is not completed | upstream_body="
+            + "[" * 20_000,
+            status_code=502,
+        )
+
+        assert shown == "[" * 499 + "…"
+
 
 async def _shown_error(
     client: AsyncClient, headers, db_logger, user_id: str, *, error: str, status_code: int
