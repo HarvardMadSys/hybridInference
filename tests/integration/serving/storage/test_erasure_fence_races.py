@@ -918,136 +918,26 @@ async def test_database_logger_race_log_write_wins(fence_store):
 # ---------------------------------------------------------------------------
 
 
-async def _count_identifying(pool, account_id: str) -> int:
-    """Count api_logs rows identifying the account via either column."""
-    async with pool.acquire() as conn:
-        row = await conn.fetchrow(
-            "SELECT COUNT(*) AS n FROM api_logs "
-            "WHERE request_id LIKE 'req-fence-%' "
-            "AND (user_id = $1 OR metadata->>'credential_owner_id' = $1)",
-            account_id,
-        )
-    return row["n"]
-
-
 @pytest.mark.asyncio
-async def test_dual_identity_same_user_and_owner(fence_store):
-    """user_id=A, credential_owner_id=A — single identity, fenced correctly."""
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        # A single identity, named in one column or both.
+        pytest.param({"user_id": _OWNER, "credential_owner_id": _OWNER}, id="same-user-and-owner"),
+        pytest.param({"user_id": _OWNER}, id="user-only"),
+        pytest.param({"credential_owner_id": _OWNER, "rejection": True}, id="owner-only"),
+        # user_id=B, credential_owner_id=A: the row identifies A through
+        # credential_owner_id, so it is suppressed even though B is not fenced.
+        pytest.param({"user_id": _BYSTANDER, "credential_owner_id": _OWNER}, id="different-owner"),
+        # user_id=A, credential_owner_id=B: the row identifies A through user_id.
+        pytest.param({"user_id": _OWNER, "credential_owner_id": _BYSTANDER}, id="different-user"),
+    ],
+)
+async def test_dual_identity_fenced(fence_store, metadata):
+    """A row naming the hard-deleted account through either column is not written."""
     store, pool = fence_store
 
-    # Hard-delete establishes the fence.
-    await store.hard_delete_user_data(_OWNER)
-    assert await store.account_has_erasure_fence(_OWNER) is True
-
-    # Attempt to log a row with both identifiers = A.
-    from serving.storage.database import DatabaseLogger
-
-    logger = DatabaseLogger({}, fence_secret=_SECRET)
-    logger.pool = pool
-
-    await logger.log_request(
-        request_id="req-fence-dual-same",
-        model_id="m",
-        provider="p",
-        prompt="hello",
-        response={"text": "hi"},
-        usage={"prompt_tokens": 1, "completion_tokens": 1},
-        latency_ms=10,
-        status_code=200,
-        metadata={"user_id": _OWNER, "credential_owner_id": _OWNER},
-    )
-
-    # Zero identifying rows should exist.
-    assert await _count_identifying(pool, _OWNER) == 0
-
-    # Cleanup.
-    async with pool.acquire() as conn:
-        await conn.execute("DELETE FROM erasure_fence")
-
-
-@pytest.mark.asyncio
-async def test_dual_identity_user_only(fence_store):
-    """user_id=A, credential_owner_id=None — fenced correctly."""
-    store, pool = fence_store
-
-    await store.hard_delete_user_data(_OWNER)
-    assert await store.account_has_erasure_fence(_OWNER) is True
-
-    from serving.storage.database import DatabaseLogger
-
-    logger = DatabaseLogger({}, fence_secret=_SECRET)
-    logger.pool = pool
-
-    await logger.log_request(
-        request_id="req-fence-dual-user-only",
-        model_id="m",
-        provider="p",
-        prompt="hello",
-        response={"text": "hi"},
-        usage={"prompt_tokens": 1, "completion_tokens": 1},
-        latency_ms=10,
-        status_code=200,
-        metadata={"user_id": _OWNER},
-    )
-
-    assert await _count_identifying(pool, _OWNER) == 0
-
-    # Cleanup.
-    async with pool.acquire() as conn:
-        await conn.execute("DELETE FROM erasure_fence")
-
-
-@pytest.mark.asyncio
-async def test_dual_identity_owner_only(fence_store):
-    """user_id=None, credential_owner_id=A — fenced correctly."""
-    store, pool = fence_store
-
-    await store.hard_delete_user_data(_OWNER)
-    assert await store.account_has_erasure_fence(_OWNER) is True
-
-    from serving.storage.database import DatabaseLogger
-
-    logger = DatabaseLogger({}, fence_secret=_SECRET)
-    logger.pool = pool
-
-    await logger.log_request(
-        request_id="req-fence-dual-owner-only",
-        model_id="m",
-        provider="p",
-        prompt="hello",
-        response={"text": "hi"},
-        usage={"prompt_tokens": 1, "completion_tokens": 1},
-        latency_ms=10,
-        status_code=200,
-        metadata={"credential_owner_id": _OWNER, "rejection": True},
-    )
-
-    assert await _count_identifying(pool, _OWNER) == 0
-
-    # Cleanup.
-    async with pool.acquire() as conn:
-        await conn.execute("DELETE FROM erasure_fence")
-
-
-@pytest.mark.asyncio
-async def test_dual_identity_different_owner_fenced(fence_store):
-    """user_id=B, credential_owner_id=A while A is hard-deleted.
-
-    The row identifies A through credential_owner_id. Hard-delete A must
-    suppress the INSERT even though user_id=B is not fenced.
-    """
-    store, pool = fence_store
-
-    # Seed user B as well.
-    async with pool.acquire() as conn:
-        await conn.execute(
-            "INSERT INTO users (id, email, password_hash, status) "
-            "VALUES ($1, $1 || '@example.com', 'x', 'deleted') "
-            "ON CONFLICT (id) DO UPDATE SET status = 'deleted'",
-            _BYSTANDER,
-        )
-
-    # Hard-delete A (OWNER) but not B (BYSTANDER).
+    # Hard-delete A (OWNER) but not B (BYSTANDER); the fixture seeds both.
     await store.hard_delete_user_data(_OWNER)
     assert await store.account_has_erasure_fence(_OWNER) is True
     assert await store.account_has_erasure_fence(_BYSTANDER) is False
@@ -1057,9 +947,8 @@ async def test_dual_identity_different_owner_fenced(fence_store):
     logger = DatabaseLogger({}, fence_secret=_SECRET)
     logger.pool = pool
 
-    # Log a row with user_id=B, credential_owner_id=A.
     await logger.log_request(
-        request_id="req-fence-dual-diff-owner",
+        request_id="req-fence-dual",
         model_id="m",
         provider="p",
         prompt="hello",
@@ -1067,65 +956,11 @@ async def test_dual_identity_different_owner_fenced(fence_store):
         usage={"prompt_tokens": 1, "completion_tokens": 1},
         latency_ms=10,
         status_code=200,
-        metadata={"user_id": _BYSTANDER, "credential_owner_id": _OWNER},
+        metadata=metadata,
     )
 
     # Zero identifying rows for A should exist.
     assert await _count_identifying(pool, _OWNER) == 0
-
-    # Cleanup.
-    async with pool.acquire() as conn:
-        await conn.execute("DELETE FROM erasure_fence")
-        await conn.execute("DELETE FROM users WHERE id = $1", _BYSTANDER)
-
-
-@pytest.mark.asyncio
-async def test_dual_identity_different_user_fenced(fence_store):
-    """user_id=A, credential_owner_id=B while A is hard-deleted.
-
-    The row identifies A through user_id. Hard-delete A must suppress the
-    INSERT even though credential_owner_id=B is not fenced.
-    """
-    store, pool = fence_store
-
-    # Seed user B.
-    async with pool.acquire() as conn:
-        await conn.execute(
-            "INSERT INTO users (id, email, password_hash, status) "
-            "VALUES ($1, $1 || '@example.com', 'x', 'deleted') "
-            "ON CONFLICT (id) DO UPDATE SET status = 'deleted'",
-            _BYSTANDER,
-        )
-
-    # Hard-delete A (OWNER) but not B (BYSTANDER).
-    await store.hard_delete_user_data(_OWNER)
-    assert await store.account_has_erasure_fence(_OWNER) is True
-
-    from serving.storage.database import DatabaseLogger
-
-    logger = DatabaseLogger({}, fence_secret=_SECRET)
-    logger.pool = pool
-
-    # Log a row with user_id=A, credential_owner_id=B.
-    await logger.log_request(
-        request_id="req-fence-dual-diff-user",
-        model_id="m",
-        provider="p",
-        prompt="hello",
-        response={"text": "hi"},
-        usage={"prompt_tokens": 1, "completion_tokens": 1},
-        latency_ms=10,
-        status_code=200,
-        metadata={"user_id": _OWNER, "credential_owner_id": _BYSTANDER},
-    )
-
-    # Zero identifying rows for A should exist.
-    assert await _count_identifying(pool, _OWNER) == 0
-
-    # Cleanup.
-    async with pool.acquire() as conn:
-        await conn.execute("DELETE FROM erasure_fence")
-        await conn.execute("DELETE FROM users WHERE id = $1", _BYSTANDER)
 
 
 @pytest.mark.asyncio
