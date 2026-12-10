@@ -109,6 +109,26 @@ def test_json_inside_a_fence_or_prose_is_unwrapped(content):
 
 
 @pytest.mark.parametrize(
+    ("content", "unwrapped"),
+    [
+        ('```json\n{"名前": "山田"}\n```', '{"名前": "山田"}'),
+        ('```json\n"\\ud800"\n```', '"\\ud800"'),
+        ('Here: {"\\udfff": ["é", "\\ud83d"]}', '{"\\udfff": ["\\u00e9", "\\ud83d"]}'),
+    ],
+    ids=["non-ascii", "lone-surrogate", "lone-surrogates-in-prose"],
+)
+def test_json_unwrapped_from_a_reply_is_text_a_response_can_carry(content, unwrapped):
+    # Written out with every character as it is, a lone surrogate the reply
+    # had escaped made text no response could encode: a 500 once the upstream
+    # had answered.
+    check = check_reply(content, RequestedFormat("json_schema"))
+
+    assert check.ok
+    assert check.content == unwrapped
+    check.content.encode("utf-8")
+
+
+@pytest.mark.parametrize(
     ("content", "reason"),
     [
         ("B. Eremophilane O-acetyltransferase", "not JSON"),

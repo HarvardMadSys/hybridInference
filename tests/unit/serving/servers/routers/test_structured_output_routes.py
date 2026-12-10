@@ -271,3 +271,16 @@ async def test_a_schema_nested_as_deep_as_the_body_parser_takes_never_fails_the_
             assert response.status_code == 200, levels
             assert response.json()["choices"][0]["message"]["content"] == '"x"'
             assert upstream.calls == 1
+
+
+@pytest.mark.parametrize("route", ROUTES)
+async def test_a_reply_unwrapped_around_a_lone_surrogate_is_returned_not_a_500(monkeypatch, route):
+    # Unwrapped from its fence with every character as it is, the JSON held
+    # the lone surrogate the reply had escaped, which no response can encode:
+    # a 500 once the upstream had answered.
+    upstream = _Upstream()
+    app = _app(monkeypatch, upstream)
+    upstream.answer('```json\n"\\ud800"\n```')
+
+    assert json.loads(await _ask(app, route, {"type": "string"})) == "\ud800"
+    assert upstream.calls == 1

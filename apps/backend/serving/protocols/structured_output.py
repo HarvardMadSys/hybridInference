@@ -245,10 +245,26 @@ def check_reply(
         return ReplyCheck(ok=True, content=content)
     # Fenced or wrapped in prose: return just the JSON the caller asked for.
     try:
-        unwrapped = json.dumps(value, ensure_ascii=False)
+        unwrapped = _json_text(value)
     except (ValueError, RecursionError):
         return ReplyCheck(ok=True)
     return ReplyCheck(ok=True, content=unwrapped)
+
+
+def _json_text(value: Any) -> str:
+    """Return *value* as JSON text that a response can carry, non-ASCII as it is.
+
+    A string in the reply's JSON can hold a lone surrogate, escaped. Written
+    out as it is, it would make text that does not encode as UTF-8, and the
+    response would fail to render once the upstream had answered, so such a
+    value is written with every character past ASCII escaped instead.
+    """
+    text = json.dumps(value, ensure_ascii=False)
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return json.dumps(value)
+    return text
 
 
 def _schema_mismatch(value: Any, wanted: RequestedFormat, budget: CheckBudget) -> str | None:
