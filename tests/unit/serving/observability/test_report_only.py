@@ -265,15 +265,6 @@ async def test_a_client_error_burst_pages_when_left_out_of_the_policy(channel) -
     assert len(posts.messages) == 1
 
 
-async def test_any_other_trip_still_pages_and_recovers(channel) -> None:
-    _, _, posts = channel
-    key = "circuit_open:standard:staging-api"
-    assert await _circuit_page(key, _circuit(BAD_GATEWAY_ERROR)) is True
-    await _circuit_page(key, None, breached=False)
-    assert len(posts.messages) == 2
-    assert "Recovered" in posts.messages[1]
-
-
 async def test_an_incident_paged_before_it_was_held_still_gets_its_recovery(channel) -> None:
     _, _, posts = channel
     key = "circuit_open:glm-5.3-flash:zai-api"

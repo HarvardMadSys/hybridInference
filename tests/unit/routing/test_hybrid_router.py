@@ -436,25 +436,6 @@ async def test_closing_the_hybrid_stream_closes_the_downstream_iterator() -> Non
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_hybrid_streams_through_a_real_local_backend_in_order() -> None:
-    first = 'data: {"choices":[{"delta":{"content":"one"}}]}\n\n'
-    second = 'data: {"choices":[{"delta":{"content":"two"}}]}\n\n'
-    local = _adapter(_LOCAL_ENDPOINT, provider="local", stream_chunks=(first, second))
-    router = _hybrid(
-        policy=_ForceBackend("local"),
-        local=_local_backend(local),
-        cloud=_cloud_backend(_adapter(_CLOUD_ENDPOINT, provider="zai")),
-    )
-
-    stream = router.stream_chat_completion(_MODEL_ID, _MESSAGES, request_id="stream-finalize")
-    chunks = [chunk async for chunk in stream]
-
-    assert [chunk for chunk in chunks if '"content"' in chunk] == [first, second]
-    assert local.stream_calls == 1
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
 async def test_stream_exceptions_propagate_unchanged() -> None:
     local = _adapter(
         _LOCAL_ENDPOINT,

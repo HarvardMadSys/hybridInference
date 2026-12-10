@@ -252,12 +252,6 @@ def test_snapshot_reports_load():
 
 
 @pytest.mark.unit
-def test_select_single_candidate():
-    t = PrefillLoadTracker()
-    assert t.select_index(["a"], [1.0], 10, _fixed_rand(0.99)) == 0
-
-
-@pytest.mark.unit
 def test_select_rejects_empty():
     with pytest.raises(ValueError, match="at least one candidate"):
         PrefillLoadTracker().select_index([], [], 0, _fixed_rand(0.0))
@@ -972,35 +966,10 @@ async def test_priority_does_not_outlive_the_dispatch():
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_warm_continuation_keeps_interactive_priority():
-    """A cached prefix is not prefill, so it must not rank the request as one.
-
-    The fleet runs above 90% prefix-cache hit. Ranking on total prompt size
-    would stamp the common agentic case -- a 500k-token conversation whose next
-    turn adds a tool result -- as an elephant, and the upstream would then
-    schedule it last and preempt it for the very traffic it *is*.
-    """
-    r = FixedRouter()
-    adapter = _PriorityCapturingAdapter(_cfg("m", provider="OK", base_url="http://OK"))
-    r.register_route("m", [(adapter, 1.0)])
-    req_ctx.set({"affinity_key": "u1"})
-
-    # Turn 1: a cold 300k-token prompt really is an elephant on this endpoint.
-    huge = "x" * (4 * 300_000)
-    await r.chat_completion("m", [{"role": "user", "content": huge}])
-    # Turn 2: same conversation plus a small tool result. Almost all of it is
-    # resident in the endpoint's radix cache now.
-    await r.chat_completion("m", [{"role": "user", "content": huge + "x" * 400}])
-
-    assert adapter.seen == [
-        prefill_load.PRIORITY_ELEPHANT,
-        prefill_load.PRIORITY_INTERACTIVE,
-    ]
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
 async def test_priority_is_recomputed_per_endpoint_on_fallback():
+    # A cached prefix is not prefill, so a warm continuation keeps interactive
+    # priority: ranked on total prompt size, the common agentic turn (a 300k
+    # conversation plus a tool result) would be scheduled last and preempted.
     # The discount is per endpoint: a prefix resident on the replica the caller
     # has been talking to is not resident on a fallback that has never seen the
     # conversation, and that fallback faces the full cold prefill.

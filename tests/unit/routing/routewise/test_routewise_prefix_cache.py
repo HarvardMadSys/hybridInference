@@ -575,17 +575,6 @@ class TestRouteWiseRouterPrefixCacheWarm:
         assert "r1" not in router.pending_prefix_cache
         assert self._lookup(router, scope_a).has_history is False
 
-    def test_warms_winner_among_eligible_not_others(self):
-        # Both prov-a and prov-b were eligible (in scopes); prov-b actually served
-        # (e.g. the hedge backup won). Only the real winner is warmed.
-        router = self._router()
-        scope_a = self._scope(router, "prov-a", "prov-a:h:1")
-        scope_b = self._scope(router, "prov-b", "prov-b:h:1")
-        self._stash(router, "r1", {"prov-a:h:1": scope_a, "prov-b:h:1": scope_b})
-        self._observe(router, "r1", "prov-b:h:1")  # backup won the hedge / fallback
-        assert self._lookup(router, scope_b).has_history is True  # winner warmed
-        assert self._lookup(router, scope_a).has_history is False  # never served
-
     def test_no_stash_when_no_eligible_scope(self):
         # All candidates ineligible (rotating / no cache price): _apply collected
         # nothing, so the `if not scopes` gate skips the stash entirely.

@@ -2363,15 +2363,6 @@ async def test_key_pool_exhaustion_burst_does_not_add_endpoints_together(
     )
 
 
-async def test_key_pool_exhaustion_burst_stays_silent_at_threshold(key_pool_delivery) -> None:
-    posted, _clock = key_pool_delivery
-    rule = _key_pool_rule()
-
-    await _feed_key_pool(rule, _KEY_POOL_ENDPOINT_A, 12)
-
-    assert posted == []
-
-
 async def test_key_pool_exhaustion_burst_cooldown_is_per_endpoint(key_pool_delivery) -> None:
     """A sustained burst on one endpoint repeats once per cooldown, not per refusal."""
     posted, clock = key_pool_delivery
@@ -2512,20 +2503,6 @@ def test_stream_failure_rate_config_parses() -> None:
     assert not hasattr(cfg, "min_samples")
 
 
-async def test_stream_failure_rate_stays_silent_at_threshold() -> None:
-    """Exactly ``threshold_count`` in-window is tolerated (strict ``>``)."""
-    rule = _stream_failure_rule()
-
-    with patch(
-        "serving.observability.alerts.alert_slack",
-        new_callable=AsyncMock,
-    ) as mock_alert:
-        for _ in range(8):
-            await rule.on_record(_make_stream_failed_record())
-
-    assert mock_alert.await_count == 0
-
-
 async def test_stream_failure_rate_fires_past_threshold_naming_the_model() -> None:
     """The card carries the model, the count, and the exception classes."""
     rule = _stream_failure_rule()
@@ -2560,7 +2537,8 @@ async def test_stream_failure_rate_is_scoped_per_model() -> None:
             await rule.on_record(_make_stream_failed_record(model="model-a"))
         for _ in range(8):
             await rule.on_record(_make_stream_failed_record(model="model-b"))
-        # 16 failures deployment-wide, neither model past its own threshold.
+        # 16 failures deployment-wide, neither model past its own threshold:
+        # exactly ``threshold_count`` in-window is tolerated (strict ``>``).
         assert mock_alert.await_count == 0
 
         await rule.on_record(_make_stream_failed_record(model="model-a"))

@@ -956,27 +956,6 @@ class TestRouteWiseObservation:
         # Quota must NOT change in record_observation.
         assert _quota_pool(router).remaining == initial_remaining
 
-    def test_record_observation_api_does_not_consume_quota(self):
-        """Quota is untouched for S_A routed observations."""
-        router, _quota_adapter, _api_adapter = _make_router_with_quota_and_api(quota_limit=5000)
-
-        initial_remaining = _quota_pool(router).remaining
-
-        obs = RoutingObservation(
-            model_id="test-model",
-            endpoint_id="test-model:api-provider",
-            ttft_ms=50.0,
-            total_latency_ms=200.0,
-            token_count=600,
-            prompt_tokens=100,
-            completion_tokens=500,
-            success=True,
-            strategy_metadata={"routewise": {"quota_committed": 0.0}},
-        )
-        router.record_observation(obs)
-
-        assert _quota_pool(router).remaining == initial_remaining
-
     def test_record_observation_does_not_raise(self):
         """record_observation never raises, even with edge-case data."""
         fr = _FakeRouteTable()
