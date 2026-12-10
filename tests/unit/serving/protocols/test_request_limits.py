@@ -8,6 +8,7 @@ import os
 import random
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 
@@ -24,6 +25,9 @@ from serving.protocols.request_limits import (
     messages_limit_problem,
     responses_limit_problem,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Iterator
 
 _TEXT = {"type": "text", "text": "x"}
 _CALL = {"id": "c", "type": "function", "function": {"name": "f", "arguments": "{}"}}
@@ -511,7 +515,6 @@ def test_a_value_just_over_its_limit_is_over():
     "value",
     [
         pytest.param(lambda: [0] * 3_000_000, id="a long list"),
-        pytest.param(lambda: {str(index): 0 for index in range(500_000)}, id="many keys"),
         pytest.param(lambda: ["a"] * 3_000_000, id="many strings"),
         pytest.param(lambda: [[[[0] * 3_000_000]]], id="a long list nested"),
     ],
@@ -525,6 +528,34 @@ def test_a_large_option_is_refused_at_a_cost_its_limit_bounds(value):
 
     assert over
     assert elapsed < 0.05
+
+
+class _CountedKeys(dict):
+    """An object that counts the keys a walk takes from it."""
+
+    def __init__(self, items: Iterable[tuple[str, int]]) -> None:
+        super().__init__(items)
+        self.taken = 0
+
+    def __iter__(self) -> Iterator[str]:
+        for key in super().__iter__():
+            self.taken += 1
+            yield key
+
+
+def test_a_large_object_is_refused_after_the_keys_its_limit_allows():
+    """The walk weighs an object's keys one at a time and stops once past the limit.
+
+    Each key takes four characters at least, its quotes, its colon and one of
+    its own, so the walk takes at most a quarter of the limit in keys, however
+    many the object holds: here about 129,000 of 500,000. Counted, not timed:
+    those keys took some 13 ms of processor time here and 79 ms under CI's
+    coverage tracer.
+    """
+    large = _CountedKeys((str(index), 0) for index in range(500_000))
+
+    assert json_chars_over(large, MAX_RESPONSE_FORMAT_CHARS)
+    assert 0 < large.taken <= MAX_RESPONSE_FORMAT_CHARS // 4 + 1
 
 
 def test_an_option_nested_deeper_than_the_decoder_goes_is_counted_without_recursion():
