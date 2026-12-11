@@ -25,6 +25,7 @@ import {
 } from '@/components/features/admin/adminStyles';
 import { agoText, clockText, exactText } from '@/components/features/admin/batchHealthText';
 import { useConfirmAction } from '@/components/features/admin/confirm/useConfirmAction';
+import { Switch } from '@/components/ui/Switch';
 import {
   deleteLabMachine,
   getLabMachines,
@@ -333,38 +334,6 @@ function memoryText(gpu: GpuView): string {
 // ---------------------------------------------------------------------------
 // Parts
 // ---------------------------------------------------------------------------
-
-function Switch({
-  checked,
-  label,
-  disabled,
-  onClick,
-}: {
-  checked: boolean;
-  label: string;
-  disabled: boolean;
-  onClick: () => void;
-}) {
-  return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={checked}
-      aria-label={label}
-      disabled={disabled}
-      onClick={onClick}
-      className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-gray-400 focus:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-40 ${
-        checked ? 'bg-gray-900' : 'bg-gray-200'
-      }`}
-    >
-      <span
-        className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
-          checked ? 'translate-x-5' : 'translate-x-0'
-        }`}
-      />
-    </button>
-  );
-}
 
 function RoutesTable({
   machine,
@@ -889,9 +858,9 @@ function MachinePanel({
           )}
           <Switch
             checked={switchedOn}
-            label={`Batch work on ${machine.id}`}
+            aria-label={`Batch work on ${machine.id}`}
             disabled={locked}
-            onClick={onToggle}
+            onCheckedChange={onToggle}
           />
         </div>
       </div>
@@ -1213,9 +1182,9 @@ export function LabMachinesTab() {
           </div>
           <Switch
             checked={data.enabled}
-            label={GLOBAL_SWITCH}
+            aria-label={GLOBAL_SWITCH}
             disabled={writes.busy || !data.ready}
-            onClick={toggleGlobal}
+            onCheckedChange={toggleGlobal}
           />
         </div>
 

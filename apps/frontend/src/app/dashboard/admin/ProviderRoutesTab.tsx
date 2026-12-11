@@ -236,6 +236,21 @@ function routeKey(route: Pick<ProviderRoute, 'model_id' | 'route_id'>) {
   return `${route.model_id}\u0000${route.route_id}`;
 }
 
+/**
+ * `routes` with the model-wide levels of `fresh`'s model taken from `fresh`.
+ *
+ * A save answers with the one row it changed, but the levels `/v1/models`
+ * lists for the model can change with it, and every row of the model carries
+ * them. The server computed `fresh`'s after the change, so they hold for all.
+ */
+function withModelLevels(routes: ProviderRoute[], fresh: ProviderRoute): ProviderRoute[] {
+  return routes.map((route) =>
+    route.model_id === fresh.model_id
+      ? { ...route, model_reasoning_efforts_published: fresh.model_reasoning_efforts_published }
+      : route,
+  );
+}
+
 function routeWeightKey(route: Pick<RouteWeight, 'model_id' | 'endpoint_id'>) {
   return `${route.model_id}\u0000${route.endpoint_id}`;
 }
@@ -1693,7 +1708,9 @@ export function ProviderRoutesTab() {
 
   const updateRoute = useCallback((updated: ProviderRoute) => {
     setRoutes((current) =>
-      current.map((route) => (routeKey(route) === routeKey(updated) ? updated : route)),
+      withModelLevels(current, updated).map((route) =>
+        routeKey(route) === routeKey(updated) ? updated : route,
+      ),
     );
   }, []);
 
@@ -2074,7 +2091,7 @@ export function ProviderRoutesTab() {
       const created = modelPayload
         ? await createProviderRouteModel({ ...modelPayload, ...confirmed })
         : await createProviderRouteCandidate(targetModel, { ...routePayload, ...confirmed });
-      setRoutes((current) => [...current, created]);
+      setRoutes((current) => [...withModelLevels(current, created), created]);
       if (model) {
         router.refresh();
         setSelectedModel(created.model_id);
@@ -3559,6 +3576,8 @@ export function ProviderRoutesTab() {
                   disabled={confirmation.busy}
                   effort={{
                     mappable: true,
+                    // A new route joins the model's others: their shared levels.
+                    modelLevels: createTargetRoutes[0]?.model_reasoning_efforts_published,
                     defaultMap: selectedEffortPreset?.reasoning_effort_map,
                     presetLabel: selectedEffortPreset?.label,
                     onRestore:
@@ -4192,6 +4211,7 @@ export function ProviderRoutesTab() {
                       published: editEffortTargetChanged
                         ? (selectedLegacyEffort?.reasoning_efforts_published ?? null)
                         : (editingRoute.reasoning_efforts_published ?? null),
+                      modelLevels: editingRoute.model_reasoning_efforts_published,
                       defaultMap: editCapabilityDefaults.reasoning_effort_map,
                       presetLabel:
                         editEffortTargetChanged && !hasConfiguredEffortDefault

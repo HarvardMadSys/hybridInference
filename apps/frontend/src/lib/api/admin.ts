@@ -4223,6 +4223,11 @@ export interface ProviderRoute {
   reasoning_effort_mappable?: boolean;
   /** The public levels the live route delivers; `null` when unknown. */
   reasoning_efforts_published?: string[] | null;
+  /**
+   * The public levels `/v1/models` lists for the whole model now: only those
+   * every one of its routes delivers; `null` while any route's are unknown.
+   */
+  model_reasoning_efforts_published?: string[] | null;
   reasoning_effort_source?: 'preset' | 'override' | 'configured' | 'unknown';
   reasoning_effort_preset_label?: string | null;
 }
