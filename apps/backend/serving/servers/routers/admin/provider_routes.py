@@ -2070,6 +2070,39 @@ async def _withhold_disabled_keys(
             pool.remove_key(key)
 
 
+async def _serves_without_keys(op_store, key_provider: str) -> bool:
+    """Whether *key_provider* is a custom provider that was given no API key at all.
+
+    Such a provider is a server that takes none -- a vLLM or SGLang engine
+    started without ``--api-key``, Ollama -- which an administrator added
+    without a key (``POST /admin/provider-definitions``), so its routes send
+    no ``Authorization`` header. A key added later on the Keys tab joins every
+    such route's adapter, which promotes it to a key pool
+    (``dynamic_keys.add_key_to_provider``).
+
+    Only a custom provider qualifies: a built-in one is an API that needs its
+    key. Nor does one with any key row, disabled ones included: disabling a
+    provider's last key stops its routes, and must not leave them sending
+    requests without one. Nor does one the environment gives a key, which
+    pools under its name whether or not it is disabled.
+
+    Raises:
+        HTTPException: 503 when the provider's key rows cannot be read.
+    """
+    if provider_registry.get_provider_definition(key_provider) is None:
+        return False
+    if dynamic_keys.env_key_candidates(key_provider):
+        return False
+    try:
+        rows = await op_store.list_provider_keys(key_provider)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Failed to load provider keys for {key_provider}: {exc}",
+        ) from exc
+    return not rows
+
+
 async def _resolve_key_material(
     op_store,
     *,
@@ -2099,6 +2132,8 @@ async def _resolve_key_material(
         keys.extend(db_keys)
         keys = _unique([key for key in keys if key.strip()])
         if not keys:
+            if await _serves_without_keys(op_store, key_provider):
+                return None, None
             raise HTTPException(
                 status_code=400,
                 detail=f"No API keys configured for provider {key_provider!r}",
@@ -3511,8 +3546,22 @@ def _replace_route_entries(
         raise
 
 
+def _joins_provider_keys(adapter: Any) -> bool:
+    """Whether a runtime route's *adapter* registers for its provider's keys.
+
+    One with a key pool does, so the keys added, disabled and re-tiered on the
+    Keys tab reach it. So does one that holds no key at all: a route to a
+    custom provider added without one (``_serves_without_keys``), which the
+    first key added for that provider promotes to a pool
+    (``dynamic_keys.add_key_to_provider``) instead of it going on sending none.
+    """
+    if getattr(adapter, "_key_pool", None) is not None:
+        return True
+    return callable(getattr(adapter, "add_runtime_key", None)) and not _route_secrets(adapter)
+
+
 def _unregister_dynamic_adapter(adapter: Any) -> None:
-    if getattr(adapter, "_key_pool", None) is None:
+    if not _joins_provider_keys(adapter):
         return
     try:
         key_provider = _target_for_provider(_upstream_provider(adapter)).key_provider
@@ -3538,7 +3587,7 @@ def _install_route_update(services, update: PreparedRouteUpdate) -> None:
 
     dynamic_keys.register_known_provider(update.key_provider)
     registered = False
-    if getattr(update.adapter, "_key_pool", None) is not None:
+    if _joins_provider_keys(update.adapter):
         dynamic_keys.register_adapter_for_provider(
             update.key_provider,
             update.adapter,
@@ -3584,7 +3633,7 @@ def _install_route_candidate(services, candidate: PreparedRouteCandidate) -> Non
 
     dynamic_keys.register_known_provider(candidate.key_provider)
     registered = False
-    if getattr(candidate.adapter, "_key_pool", None) is not None:
+    if _joins_provider_keys(candidate.adapter):
         dynamic_keys.register_adapter_for_provider(
             candidate.key_provider,
             candidate.adapter,
@@ -4017,7 +4066,7 @@ def _install_route_candidate_edit(services, edit: PreparedRouteCandidateEdit) ->
 
     dynamic_keys.register_known_provider(candidate.key_provider)
     registered = False
-    if getattr(candidate.adapter, "_key_pool", None) is not None:
+    if _joins_provider_keys(candidate.adapter):
         dynamic_keys.register_adapter_for_provider(
             candidate.key_provider,
             candidate.adapter,
@@ -4072,7 +4121,7 @@ def _install_provider_route_model(
         candidate.route = route
 
         dynamic_keys.register_known_provider(candidate.key_provider)
-        if getattr(candidate.adapter, "_key_pool", None) is not None:
+        if _joins_provider_keys(candidate.adapter):
             dynamic_keys.register_adapter_for_provider(
                 candidate.key_provider,
                 candidate.adapter,
@@ -4660,7 +4709,7 @@ async def _prepare_update_context_from_payload(
 def _discard_provider_route_model_install(services, candidate: PreparedRouteCandidate) -> None:
     """Best-effort cleanup for a runtime model installed only in memory."""
     model_id = candidate.adapter.config.id
-    if getattr(candidate.adapter, "_key_pool", None) is not None:
+    if _joins_provider_keys(candidate.adapter):
         unregister = getattr(dynamic_keys, "unregister_adapter_for_provider", None)
         if unregister is not None:
             unregister(candidate.key_provider, candidate.adapter)
@@ -8090,7 +8139,7 @@ async def restore_config_provider_route(
             try:
                 if update is not None:
                     dynamic_keys.register_known_provider(update.key_provider)
-                    if getattr(update.adapter, "_key_pool", None) is not None:
+                    if _joins_provider_keys(update.adapter):
                         dynamic_keys.register_adapter_for_provider(
                             update.key_provider,
                             update.adapter,
@@ -8815,7 +8864,7 @@ def _publish_reconciled_entries(
         if id(item.adapter) not in in_use:
             continue
         dynamic_keys.register_known_provider(item.key_provider)
-        if getattr(item.adapter, "_key_pool", None) is not None:
+        if _joins_provider_keys(item.adapter):
             dynamic_keys.register_adapter_for_provider(
                 item.key_provider,
                 item.adapter,

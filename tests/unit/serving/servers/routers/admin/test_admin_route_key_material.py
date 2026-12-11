@@ -167,6 +167,75 @@ async def test_an_unreadable_store_is_a_503_not_a_smaller_key_set(keys, fail, de
     assert await _status(Store(fail={fail})) == (503, detail)
 
 
+# --- a custom provider given no key: a server that takes none ----------------------
+
+
+class KeyRowsStore(Store):
+    """A store whose Keys tab lists *listed* rows for the provider, enabled or not."""
+
+    def __init__(self, *, listed=(), **kwargs):
+        super().__init__(**kwargs)
+        self.listed = list(listed)
+        self.listings: list[str] = []
+
+    async def list_provider_keys(self, provider):
+        self.listings.append(provider)
+        if "listed" in self.fail:
+            raise RuntimeError("key rows down")
+        return list(self.listed)
+
+
+@pytest.fixture
+def gpu_box(monkeypatch):
+    """``gpu-box`` is a custom provider, as Connect GPU server adds one."""
+    monkeypatch.setattr(
+        provider_routes.provider_registry,
+        "get_provider_definition",
+        lambda provider: object() if provider == "gpu-box" else None,
+    )
+
+
+async def _gpu_box_refusal(store) -> tuple[int, str]:
+    with pytest.raises(HTTPException) as caught:
+        await _resolve(store, provider="gpu-box")
+    return caught.value.status_code, caught.value.detail
+
+
+async def test_a_custom_provider_given_no_key_serves_without_one(keys, gpu_box):
+    assert await _resolve(KeyRowsStore(), provider="gpu-box") == (None, None)
+
+
+async def test_a_custom_provider_whose_keys_are_all_disabled_is_refused(keys, gpu_box):
+    """Disabling the last key stops a provider's routes; it never sends requests without one."""
+    store = KeyRowsStore(listed=["a disabled row"])
+
+    assert await _gpu_box_refusal(store) == (400, "No API keys configured for provider 'gpu-box'")
+
+
+async def test_a_custom_provider_the_environment_gives_a_key_is_refused(keys, gpu_box):
+    # A settings key by the provider's name pools under it, disabled or not.
+    keys["settings"] = [ENV_A]
+
+    assert await _gpu_box_refusal(KeyRowsStore(disabled=[ENV_A])) == (
+        400,
+        "No API keys configured for provider 'gpu-box'",
+    )
+
+
+async def test_a_custom_providers_unreadable_key_rows_are_a_503(keys, gpu_box):
+    assert await _gpu_box_refusal(KeyRowsStore(fail={"listed"})) == (
+        503,
+        "Failed to load provider keys for gpu-box: key rows down",
+    )
+
+
+async def test_a_built_in_provider_given_no_key_is_refused_unasked(keys, gpu_box):
+    store = KeyRowsStore()
+
+    assert await _status(store) == (400, "No API keys configured for provider 'zai'")
+    assert store.listings == []
+
+
 # --- one settings key by id ---------------------------------------------------------
 
 

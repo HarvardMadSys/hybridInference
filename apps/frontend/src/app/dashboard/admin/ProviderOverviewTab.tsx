@@ -30,15 +30,7 @@ import { ProviderToggle } from '@/components/features/admin/ProviderToggle';
 import { useNarrow } from '@/components/features/admin/useNarrow';
 import { BUTTON_PRIMARY, BUTTON_SECONDARY } from '@/components/features/admin/adminStyles';
 import { ADMIN_ROUTING_PATH } from '@/components/features/configuration/paths';
-
-function slugify(value: string): string {
-  return value
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9_-]+/g, '_')
-    .replace(/^_+|_+$/g, '')
-    .slice(0, 64);
-}
+import { ConnectGpuServerModal, slugify } from './ConnectGpuServerModal';
 
 function formatBaseUrl(value: string): string {
   if (!value) return '—';
@@ -153,7 +145,8 @@ function AddProviderModal({ open, onClose, onCreated }: AddProviderModalProps) {
     [baseUrl, apiKey, probeModelId],
   );
   const probeCurrent = probeResult != null && verifiedSignature === signature;
-  const canProbe = baseUrl.trim() && apiKey.trim() && probeModelId.trim();
+  // The key is optional: a server started without one is asked without one.
+  const canProbe = baseUrl.trim() && probeModelId.trim();
   const canSave =
     probeCurrent && displayName.trim() && provider.trim() && canProbe && !probing && !saving;
 
@@ -197,7 +190,7 @@ function AddProviderModal({ open, onClose, onCreated }: AddProviderModalProps) {
     try {
       const result = await probeProviderDefinition({
         default_base_url: baseUrl.trim(),
-        api_key: key,
+        api_key: key || null,
         probe_model_id: probeModelId.trim(),
       });
       setProbeResult(result);
@@ -225,8 +218,8 @@ function AddProviderModal({ open, onClose, onCreated }: AddProviderModalProps) {
       display_name: displayName.trim(),
       adapter_kind: 'openai_compat' as const,
       default_base_url: baseUrl.trim(),
-      api_key: apiKey.trim(),
-      api_key_label: apiKeyLabel.trim() || null,
+      api_key: apiKey.trim() || null,
+      api_key_label: (apiKey.trim() && apiKeyLabel.trim()) || null,
       probe_model_id: probeModelId.trim(),
       // Sent with the provider, so the gateway need not ask: '' when a code or a
       // fresh single sign-on confirms instead of the password.
@@ -238,7 +231,7 @@ function AddProviderModal({ open, onClose, onCreated }: AddProviderModalProps) {
         await spendSso(() => createProviderDefinition(payload)).catch((err: unknown) => {
           // A refused name says why in the gateway's own words.
           const reason = conflictMessage(err) ?? getErrorMessage(err);
-          throw new Error(withoutSecret(reason, payload.api_key));
+          throw new Error(withoutSecret(reason, payload.api_key ?? ''));
         });
         password.current = '';
         toast.success('Provider added');
@@ -361,9 +354,13 @@ function AddProviderModal({ open, onClose, onCreated }: AddProviderModalProps) {
                   disabled={saving}
                   autoComplete="off"
                   spellCheck={false}
+                  aria-describedby="provider-api-key-help"
                   className="mt-1 w-full rounded-lg border border-gray-200 bg-white px-3 py-2 font-mono text-[13px] focus:border-gray-400 focus:outline-none"
-                  required
                 />
+                <p id="provider-api-key-help" className="mt-1 text-[11px] leading-5 text-gray-500">
+                  Optional: leave it blank for a server that takes none. A key added later under
+                  Manage keys is used from then on.
+                </p>
               </div>
               <div>
                 <label
@@ -376,7 +373,7 @@ function AddProviderModal({ open, onClose, onCreated }: AddProviderModalProps) {
                   id="provider-key-label"
                   value={apiKeyLabel}
                   onChange={(event) => setApiKeyLabel(event.target.value)}
-                  disabled={saving}
+                  disabled={saving || !apiKey.trim()}
                   placeholder="Initial key"
                   className="mt-1 w-full rounded-lg border border-gray-200 bg-white px-3 py-2 text-[13px] focus:border-gray-400 focus:outline-none"
                 />
@@ -492,7 +489,7 @@ function EditProviderModal({ provider, onClose, onUpdated }: EditProviderModalPr
   const baseUrlChanged =
     customProvider && provider != null && baseUrl.trim() !== provider.default_base_url;
   const probeCurrent = probeResult != null && verifiedSignature === signature;
-  const canProbe = baseUrlChanged && baseUrl.trim() && apiKey.trim() && probeModelId.trim();
+  const canProbe = baseUrlChanged && baseUrl.trim() && probeModelId.trim();
 
   if (!provider) return null;
 
@@ -519,7 +516,7 @@ function EditProviderModal({ provider, onClose, onUpdated }: EditProviderModalPr
     try {
       const result = await probeProviderDefinition({
         default_base_url: baseUrl.trim(),
-        api_key: key,
+        api_key: key || null,
         probe_model_id: probeModelId.trim(),
       });
       setProbeResult(result);
@@ -545,7 +542,7 @@ function EditProviderModal({ provider, onClose, onUpdated }: EditProviderModalPr
       return;
     }
     if (baseUrlChanged && !probeCurrent) {
-      setSaveError('Probe the new Base URL with an API key and probe model before saving.');
+      setSaveError('Probe the new Base URL with a probe model before saving.');
       return;
     }
     const given = password.current;
@@ -559,7 +556,7 @@ function EditProviderModal({ provider, onClose, onUpdated }: EditProviderModalPr
     };
     if (baseUrlChanged) {
       payload.default_base_url = baseUrl.trim();
-      payload.api_key = apiKey.trim();
+      payload.api_key = apiKey.trim() || null;
       payload.probe_model_id = probeModelId.trim();
       // Sent with the change, so the gateway need not ask: '' when a code or a
       // fresh single sign-on confirms instead of the password.
@@ -695,7 +692,6 @@ function EditProviderModal({ provider, onClose, onUpdated }: EditProviderModalPr
                       autoComplete="off"
                       spellCheck={false}
                       className="mt-1 w-full rounded-lg border border-gray-200 bg-white px-3 py-2 font-mono text-[13px] focus:border-gray-400 focus:outline-none"
-                      required
                     />
                   </div>
                   <div>
@@ -719,7 +715,8 @@ function EditProviderModal({ provider, onClose, onUpdated }: EditProviderModalPr
                   </div>
                 </div>
                 <p className="text-[11px] leading-5 text-gray-500">
-                  The new Base URL is probed with this key and model; neither is stored.
+                  The new Base URL is probed with this model, and with this key if the server takes
+                  one; neither is stored.
                 </p>
                 <div className="space-y-1">
                   <p className="text-[12px] text-gray-700">
@@ -814,6 +811,7 @@ export function ProviderOverviewTab({
   const [loaded, setLoaded] = useState(false);
   const [loading, setLoading] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
+  const [connectOpen, setConnectOpen] = useState(false);
   const [editTarget, setEditTarget] = useState<ProviderDefinitionItem | null>(null);
 
   const providerSummary = useMemo(
@@ -953,6 +951,13 @@ export function ProviderOverviewTab({
             className={`${BUTTON_SECONDARY} whitespace-nowrap`}
           >
             Refresh
+          </button>
+          <button
+            type="button"
+            onClick={() => setConnectOpen(true)}
+            className={`${BUTTON_SECONDARY} whitespace-nowrap`}
+          >
+            Connect GPU server
           </button>
           <button
             type="button"
@@ -1194,6 +1199,15 @@ export function ProviderOverviewTab({
         open={addOpen}
         onClose={() => setAddOpen(false)}
         onCreated={registryChanged}
+      />
+      <ConnectGpuServerModal
+        open={connectOpen}
+        onClose={() => setConnectOpen(false)}
+        onConnected={async () => {
+          // The server's models are routes now, and its provider is in the registry.
+          routing?.reload();
+          await registryChanged();
+        }}
       />
       <EditProviderModal
         provider={editTarget}

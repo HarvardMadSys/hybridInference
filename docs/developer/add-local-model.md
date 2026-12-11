@@ -43,6 +43,50 @@ server on another machine, see
 
 ## Step 2: Register the model
 
+Both ways below apply at once, with no restart. **Connect GPU server** adds the
+server and the models you choose from it in one step. **Create model** adds one
+model with a route to it, and the model catalog holds what the dashboard does
+not set.
+
+### Connect a GPU server
+
+In **Admin → Routing → Providers**, choose **Connect GPU server**:
+
+1. Name the server, and give its Base URL (its OpenAI-compatible API, ending
+   in `/v1`) and the API key it was started with, if any. The name's slug is
+   the server's provider name in every provider view. **Find models** asks the
+   server for its model list and saves nothing.
+2. Choose the models to serve. Each one gets a model id, the name clients send
+   as `model`: the last part of the name the server serves it under, in lower
+   case, unless you change it. Set its context length (vLLM and SGLang report
+   it) and maximum output, say whether it accepts tool calls and images, and
+   give a new model its prices. A model id that already exists adds a route to
+   that model instead.
+3. Choose **Connect** and confirm it with a code, your password or a new single
+   sign-on. The gateway adds the server as a custom provider after a streaming
+   probe of the first chosen model, then saves each model after one short
+   check. A model that fails its check is listed with the reason, and the
+   others are kept.
+
+Each route is a self-hosted engine (`deployment_type: self_hosted`) with weight
+1 and no concurrency limit; edit it in **Routing → Routes** like any other. A
+new model is open to administrators only: try it, then open it to users in
+**Routing → Models**.
+
+Without an API key, the gateway sends the server no `Authorization` header, and
+anyone who can reach the server can use it. Start the engine with `--api-key`
+unless only the gateway can reach it. A key added later under **Manage keys**
+is sent from then on, and disabling the provider's keys stops its routes rather
+than sending requests without one.
+
+The Base URL passes the same checks as any route's: a cloud metadata address
+is refused, and so is a private one when the deployment sets
+`ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS=0`. The gateway must be able to reach
+the server; for one on another network, see
+[A server on another machine](#a-server-on-another-machine).
+
+### Create a model
+
 Create the model in **Admin → Routing → Create model** with a route to the
 server; it applies at once. For aliases or other metadata, add an entry to the
 `models` list of the model catalog (see

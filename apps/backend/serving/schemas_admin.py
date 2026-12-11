@@ -4238,10 +4238,15 @@ class ListProviderDefinitionsResponse(BaseModel):  # type: ignore[no-any-unimpor
 
 
 class ProbeProviderDefinitionRequest(BaseModel):  # type: ignore[no-any-unimported]
-    """Request body for probing a custom OpenAI-compatible provider."""
+    """Request body for probing a custom OpenAI-compatible provider.
+
+    ``api_key`` is optional: a self-hosted engine started without one (vLLM or
+    SGLang without ``--api-key``, Ollama) is probed without an
+    ``Authorization`` header.
+    """
 
     default_base_url: str = Field(..., min_length=1, max_length=2048)
-    api_key: str = Field(..., min_length=1, max_length=4096)
+    api_key: str | None = Field(None, max_length=4096)
     probe_model_id: str = Field(..., min_length=1, max_length=512)
 
 
@@ -4255,14 +4260,54 @@ class ProbeProviderDefinitionResponse(BaseModel):  # type: ignore[no-any-unimpor
     preview: str | None = None
 
 
+class DiscoverProviderModelsRequest(BaseModel):  # type: ignore[no-any-unimported]
+    """Request body for ``POST /admin/provider-definitions/discover``.
+
+    The server's Base URL and the key the administrator typed for it, if it
+    takes one. No stored key is ever sent with it.
+    """
+
+    default_base_url: str = Field(..., min_length=1, max_length=2048)
+    api_key: str | None = Field(None, max_length=4096)
+
+
+class DiscoveredProviderModel(BaseModel):  # type: ignore[no-any-unimported]
+    """One model a server lists at ``GET <Base URL>/models``.
+
+    ``context_length`` is the context window the server reports for it
+    (vLLM and SGLang's ``max_model_len``), or None when it reports none.
+    """
+
+    id: str
+    owned_by: str | None = None
+    context_length: int | None = None
+
+
+class DiscoverProviderModelsResponse(BaseModel):  # type: ignore[no-any-unimported]
+    """The models a server serves, as its model list names them.
+
+    ``base_url`` is the Base URL as the gateway read it (a scheme added when it
+    had none). ``truncated`` says the list held more models than are returned.
+    """
+
+    base_url: str
+    models: list[DiscoveredProviderModel]
+    truncated: bool = False
+
+
 class CreateProviderDefinitionRequest(BaseModel):  # type: ignore[no-any-unimported]
-    """Request body for creating an admin-managed custom provider."""
+    """Request body for creating an admin-managed custom provider.
+
+    Without an ``api_key`` (absent, null or blank) the provider is stored with
+    no key: a server that takes none, whose routes send no ``Authorization``
+    header until a key is added on the Keys tab.
+    """
 
     provider: str = Field(..., min_length=1, max_length=64)
     display_name: str = Field(..., min_length=1, max_length=PROVIDER_DISPLAY_NAME_MAX_LENGTH)
     adapter_kind: Literal["openai_compat"] = "openai_compat"
     default_base_url: str = Field(..., min_length=1, max_length=2048)
-    api_key: str = Field(..., min_length=1, max_length=4096)
+    api_key: str | None = Field(None, max_length=4096)
     api_key_label: str | None = Field(None, max_length=255)
     probe_model_id: str = Field(..., min_length=1, max_length=512)
     #: The signed-in administrator's password, confirming the new provider: its
@@ -4279,6 +4324,8 @@ class UpdateProviderDefinitionRequest(BaseModel):  # type: ignore[no-any-unimpor
         None, min_length=1, max_length=PROVIDER_DISPLAY_NAME_MAX_LENGTH
     )
     default_base_url: str | None = Field(None, min_length=1, max_length=2048)
+    #: The key a new Base URL is probed with, and ``probe_model_id`` the model;
+    #: neither is stored. A server that takes no key is probed without one.
     api_key: str | None = Field(None, min_length=1, max_length=4096)
     probe_model_id: str | None = Field(None, min_length=1, max_length=512)
     #: The signed-in administrator's password, confirming a new Base URL; empty

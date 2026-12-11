@@ -7,8 +7,11 @@ import { ProviderOverviewTab, type ProviderRouting } from './ProviderOverviewTab
 
 vi.mock('@/lib/api/admin', () => ({
   createProviderDefinition: vi.fn(),
+  createProviderRouteModel: vi.fn(),
   deleteProviderDefinition: vi.fn(),
+  discoverProviderModels: vi.fn(),
   listProviderDefinitions: vi.fn(),
+  listProviderRoutes: vi.fn(),
   probeProviderDefinition: vi.fn(),
   updateProviderDefinition: vi.fn(),
 }));
@@ -23,12 +26,15 @@ vi.mock('react-hot-toast', () => ({
 import toast from 'react-hot-toast';
 import {
   createProviderDefinition,
+  createProviderRouteModel,
   deleteProviderDefinition,
+  discoverProviderModels,
   listProviderDefinitions,
+  listProviderRoutes,
   probeProviderDefinition,
   updateProviderDefinition,
 } from '@/lib/api/admin';
-import type { ProviderDefinitionItem } from '@/lib/api/admin';
+import type { ProviderDefinitionItem, ProviderRoute } from '@/lib/api/admin';
 import { APIError } from '@/lib/utils/errors';
 
 const SECRET = 'typed-provider-key-value';
@@ -434,6 +440,36 @@ describe('ProviderOverviewTab', () => {
       expect(toast.success).toHaveBeenCalledWith('Provider added');
     });
 
+    it('adds a server that takes no key without one', async () => {
+      vi.mocked(probeProviderDefinition).mockResolvedValue(PROBE_OK);
+      vi.mocked(createProviderDefinition).mockResolvedValue({ ...ACME, provider: 'new_co' });
+      await fillAddForm();
+      fireEvent.change(screen.getByLabelText('API key'), { target: { value: '  ' } });
+      fireEvent.change(screen.getByLabelText('Key label'), { target: { value: 'Unused' } });
+      expect(screen.getByLabelText('API key')).toHaveAccessibleDescription(
+        'Optional: leave it blank for a server that takes none. A key added later under ' +
+          'Manage keys is used from then on.',
+      );
+      // A label names a key; without one there is nothing to name.
+      expect(screen.getByLabelText('Key label')).toBeDisabled();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Probe' }));
+      await screen.findByText('Probe successful');
+      expect(probeProviderDefinition).toHaveBeenCalledWith({
+        default_base_url: 'https://api.new.test/v1',
+        api_key: null,
+        probe_model_id: 'm-1',
+      });
+      confirmWithPassword();
+      fireEvent.click(screen.getByRole('button', { name: 'Add' }));
+
+      await waitFor(() => expect(screen.queryByLabelText('Display name')).toBeNull());
+      expect(vi.mocked(createProviderDefinition).mock.calls[0][0]).toMatchObject({
+        api_key: null,
+        api_key_label: null,
+      });
+    });
+
     it('holds the form while the provider is being added, and adds it once', async () => {
       let finish!: (value: ProviderDefinitionItem) => void;
       vi.mocked(probeProviderDefinition).mockResolvedValue(PROBE_OK);
@@ -504,6 +540,49 @@ describe('ProviderOverviewTab', () => {
       await waitFor(() => expect(screen.queryByLabelText('Display name')).toBeNull());
       expect(createProviderDefinition).toHaveBeenCalledTimes(2);
       expect(toast.success).toHaveBeenCalledWith('Provider added');
+    });
+  });
+
+  describe('connecting a GPU server', () => {
+    it('reads the registry and routing again once a server is connected', async () => {
+      vi.mocked(discoverProviderModels).mockResolvedValue({
+        base_url: 'http://10.0.0.5:8000/v1',
+        models: [{ id: 'Qwen/Qwen3-8B', owned_by: 'vllm', context_length: 32768 }],
+        truncated: false,
+      });
+      vi.mocked(listProviderRoutes).mockResolvedValue({ provider_options: [], routes: [] });
+      vi.mocked(createProviderDefinition).mockResolvedValue({ ...ACME, provider: 'lab_gpu' });
+      vi.mocked(createProviderRouteModel).mockResolvedValue({} as ProviderRoute);
+      const reload = vi.fn();
+      const onRegistryChange = vi.fn();
+      render(
+        <ProviderOverviewTab
+          onManageKeys={vi.fn()}
+          onRegistryChange={onRegistryChange}
+          routing={{ providers: [], busy: false, onToggle: vi.fn(), reload }}
+        />,
+      );
+      await screen.findByText('Acme');
+
+      fireEvent.click(screen.getByRole('button', { name: 'Connect GPU server' }));
+      fireEvent.change(screen.getByLabelText('Server name'), { target: { value: 'Lab GPU' } });
+      fireEvent.change(screen.getByLabelText('Base URL'), {
+        target: { value: 'http://10.0.0.5:8000/v1' },
+      });
+      fireEvent.click(screen.getByRole('button', { name: 'Find models' }));
+      await screen.findByRole('heading', { name: 'Choose models to serve' });
+      fireEvent.change(screen.getByLabelText('Your password'), {
+        target: { value: 'admin-password' },
+      });
+      fireEvent.click(screen.getByRole('button', { name: 'Connect' }));
+
+      expect(await screen.findByRole('heading', { name: 'GPU server connected' })).toBeVisible();
+      expect(reload).toHaveBeenCalledTimes(1);
+      await waitFor(() => expect(listProviderDefinitions).toHaveBeenCalledTimes(2));
+      expect(onRegistryChange).toHaveBeenCalledTimes(1);
+
+      fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+      expect(screen.queryByRole('heading', { name: 'GPU server connected' })).toBeNull();
     });
   });
 
@@ -649,7 +728,9 @@ describe('ProviderOverviewTab', () => {
 
       // The key and model only check the new Base URL, and the editor says so.
       expect(
-        screen.getByText('The new Base URL is probed with this key and model; neither is stored.'),
+        screen.getByText(
+          'The new Base URL is probed with this model, and with this key if the server takes one; neither is stored.',
+        ),
       ).toBeInTheDocument();
 
       save();
@@ -685,6 +766,38 @@ describe('ProviderOverviewTab', () => {
           },
         ],
       ]);
+    });
+
+    it('moves a server that takes no key to a new Base URL without one', async () => {
+      vi.mocked(probeProviderDefinition).mockResolvedValue(PROBE_OK);
+      vi.mocked(updateProviderDefinition).mockResolvedValue({
+        ...ACME,
+        default_base_url: 'http://10.0.0.6:8000/v1',
+      });
+      await openEditor();
+      fireEvent.change(screen.getByLabelText('Base URL'), {
+        target: { value: 'http://10.0.0.6:8000/v1' },
+      });
+      fireEvent.change(screen.getByLabelText('Probe model ID'), { target: { value: 'm-1' } });
+
+      fireEvent.click(screen.getByRole('button', { name: 'Probe' }));
+      await screen.findByText('Probe successful');
+      expect(probeProviderDefinition).toHaveBeenCalledWith({
+        default_base_url: 'http://10.0.0.6:8000/v1',
+        api_key: null,
+        probe_model_id: 'm-1',
+      });
+      fireEvent.change(screen.getByLabelText('Your password'), {
+        target: { value: 'admin-password' },
+      });
+      save();
+
+      await waitFor(() => expect(updateProviderDefinition).toHaveBeenCalledTimes(1));
+      expect(vi.mocked(updateProviderDefinition).mock.calls[0][1]).toMatchObject({
+        default_base_url: 'http://10.0.0.6:8000/v1',
+        api_key: null,
+        probe_model_id: 'm-1',
+      });
     });
 
     it('asks no password for a rename that keeps the Base URL', async () => {

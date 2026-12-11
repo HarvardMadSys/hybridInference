@@ -280,18 +280,30 @@ async def test_an_unreachable_provider_is_a_400(upstream, monkeypatch):
     assert refused.detail.startswith("Provider probe failed:")
 
 
-@pytest.mark.parametrize(
-    ("overrides", "says"),
-    [
-        ({"api_key": "   "}, "api_key must not be blank"),
-        ({"probe_model_id": " "}, "probe_model_id must not be blank"),
-    ],
-)
-async def test_blank_inputs_are_refused_before_any_request(upstream, overrides, says):
-    refused = await _refused(upstream, **overrides)
+async def test_a_blank_model_is_refused_before_any_request(upstream):
+    refused = await _refused(upstream, probe_model_id=" ")
 
-    assert (refused.status_code, refused.detail) == (422, says)
+    assert (refused.status_code, refused.detail) == (422, "probe_model_id must not be blank")
     assert upstream.requests == []
+
+
+@pytest.mark.parametrize("api_key", [None, "", "   "])
+async def test_a_server_without_a_key_is_probed_without_one(upstream, api_key):
+    """A self-hosted engine started without ``--api-key`` is asked without credentials."""
+    upstream.handler = lambda request: web.Response(body=_sse(_delta("hi"), "[DONE]"))
+
+    assert (await _probe(upstream, api_key=api_key)).preview == "hi"
+    [sent] = upstream.requests
+    assert "Authorization" not in sent["headers"]
+
+
+async def test_a_server_that_wants_a_key_says_so_when_none_was_given(upstream):
+    upstream.handler = lambda request: web.Response(status=401)
+
+    refused = await _refused(upstream, api_key=None)
+
+    assert refused.status_code == 400
+    assert refused.detail == "The server asks for an API key. Enter the key it was started with."
 
 
 async def test_a_base_url_that_already_names_the_endpoint_is_refused(upstream):

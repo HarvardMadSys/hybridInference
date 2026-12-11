@@ -1570,6 +1570,33 @@ async def test_a_key_that_cannot_be_stored_leaves_no_keyless_provider(wiring, co
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("api_key", [None, "", "   "])
+async def test_a_server_that_takes_no_key_is_added_without_one(wiring, confirmations, api_key):
+    """A vLLM or SGLang engine started without ``--api-key``: probed and stored key-less."""
+    store = _KeyStore()
+
+    item = await provider_definitions.create_provider_definition(
+        _console_request(),
+        _create_request(api_key=api_key),
+        admin_id="admin",
+        actor=ADMIN_ACTOR,
+        op_store=store,
+        services=_empty_services(),
+    )
+
+    assert item.provider == "acme" and item.source == "custom"
+    # Its Base URL is a new destination for requests all the same.
+    assert confirmations == [(_CREATE, "admin-password")]
+    [probe] = wiring["probes"]
+    assert probe["api_key"] == ""
+    assert store.keys == [] and wiring["pooled"] == []
+    assert [row.provider for row in wiring["registered"]] == ["acme"]
+    [(action, details)] = wiring["audits"]
+    assert action == "provider_definition.create"
+    assert details["provider_key_id"] is None
+
+
+@pytest.mark.asyncio
 async def test_a_failed_probe_writes_nothing(wiring, confirmations, monkeypatch):
     async def refuse(**_kwargs):
         raise HTTPException(status_code=400, detail="Authentication failed. Check the API key.")
@@ -1783,14 +1810,16 @@ def test_a_custom_provider_under_a_reserved_name_is_named_at_start(monkeypatch, 
 
 
 @pytest.mark.asyncio
-async def test_a_base_url_change_needs_a_key_and_model_to_probe(wiring):
+async def test_a_base_url_change_needs_a_model_to_probe(wiring):
     store = _KeyStore({"acme": _acme_row()})
 
     with pytest.raises(HTTPException) as caught:
         await provider_definitions.update_provider_definition(
             _console_request(),
             "acme",
-            UpdateProviderDefinitionRequest(default_base_url="https://new.acme.test/v1"),
+            UpdateProviderDefinitionRequest(
+                default_base_url="https://new.acme.test/v1", api_key=_KEY
+            ),
             admin_id="admin",
             actor=ADMIN_ACTOR,
             op_store=store,
@@ -1798,7 +1827,39 @@ async def test_a_base_url_change_needs_a_key_and_model_to_probe(wiring):
         )
 
     assert caught.value.status_code == 422
+    assert caught.value.detail == "probe_model_id is required when changing Base URL"
     assert wiring["probes"] == [] and store.upserts == []
+
+
+@pytest.mark.asyncio
+async def test_a_server_that_takes_no_key_moves_without_one(wiring, monkeypatch):
+    store = _KeyStore({"acme": _acme_row("http://10.20.30.40:8000/v1")})
+    confirmed: list[str] = []
+
+    async def confirm(_request, _store, _password, *, action):
+        confirmed.append(action)
+
+    monkeypatch.setattr(provider_definitions, "ask_then_confirm_administrator", confirm)
+
+    item = await provider_definitions.update_provider_definition(
+        _console_request(),
+        "acme",
+        UpdateProviderDefinitionRequest(
+            default_base_url="http://10.20.30.41:8000/v1",
+            probe_model_id="Qwen/Qwen3-8B",
+            password="admin-password",
+        ),
+        admin_id="admin",
+        actor=ADMIN_ACTOR,
+        op_store=store,
+        services=_empty_services(),
+    )
+
+    assert confirmed == ["Changing where Acme and its stored API keys are sent"]
+    [probe] = wiring["probes"]
+    assert probe["default_base_url"] == "http://10.20.30.41:8000/v1"
+    assert probe["api_key"] is None
+    assert item.default_base_url == "http://10.20.30.41:8000/v1"
 
 
 @pytest.mark.asyncio

@@ -5374,6 +5374,146 @@ async def test_a_custom_providers_stored_key_goes_to_its_url_unconfirmed(
     ]
 
 
+# --- a custom provider added without a key: a server that takes none -------------
+
+#: A self-hosted engine on the lab's network, started without ``--api-key``.
+GPU_SERVER_URL = "http://10.20.30.40:8000/v1"
+
+
+@pytest.fixture
+def keyless_gpu_server(admin_client):
+    """A custom provider ``gpu-box`` added without a key, as Connect GPU server adds one."""
+    provider_registry.register_provider_definition(
+        RuntimeProviderDefinition(
+            provider="gpu-box",
+            display_name="GPU box",
+            adapter_kind="openai_compat",
+            default_base_url=GPU_SERVER_URL,
+        )
+    )
+    try:
+        yield admin_client
+    finally:
+        provider_registry.unregister_provider_definition("gpu-box")
+
+
+async def _gpu_server_route(client, kind: str):
+    """Save a route of ``gpu-box`` at its own URL, as a new model or a new route."""
+    target = {
+        "route_type": "on_demand",
+        "upstream_provider": "gpu-box",
+        "base_url": GPU_SERVER_URL,
+        "deployment_type": "self_hosted",
+        "provider_model_id": "Qwen/Qwen3-8B",
+        "capabilities": RUNTIME_CAPABILITIES,
+    }
+    if kind == "create-model":
+        payload = {"model_id": "qwen3-8b", "pricing": RUNTIME_PRICING, **target}
+        return await client.post("/admin/routing/provider-route-models", json=payload, headers=AUTH)
+    return await client.post(
+        "/admin/routing/provider-route-candidates/minimax-fast", json=target, headers=AUTH
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["create-model", "add-route"])
+async def test_a_custom_provider_added_without_a_key_serves_without_one(keyless_gpu_server, kind):
+    client, op_store, _route_executor, _fake_routewise, verify_mock = keyless_gpu_server
+
+    response = await _gpu_server_route(client, kind)
+
+    assert response.status_code == 200, response.text
+    assert response.json()["deployment_type"] == "self_hosted"
+    # Checked against the server before it was saved, as every route save is.
+    verify_mock.assert_awaited_once()
+    adapter = verify_mock.await_args.args[0].adapter
+    assert adapter.config.api_key is None and not adapter.config.api_keys
+    assert "Authorization" not in adapter._build_headers()
+    op_store.upsert_provider_route_candidate.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_key_added_later_joins_a_keyless_route(keyless_gpu_server):
+    client, _op_store, route_executor, _fake_routewise, _verify_mock = keyless_gpu_server
+    assert (await _gpu_server_route(client, "add-route")).status_code == 200
+    adapter = route_executor.routes["minimax-fast"].raw_adapters[-1][0]
+
+    dynamic_keys.add_key_to_provider("gpu-box", "sk-gpu-box-later-1234567890")
+
+    assert adapter._key_pool is not None
+    assert adapter._key_pool.snapshot_keys() == ["sk-gpu-box-later-1234567890"]
+
+
+@pytest.mark.asyncio
+async def test_a_deleted_keyless_route_takes_no_key_added_later(keyless_gpu_server):
+    client, _op_store, route_executor, _fake_routewise, _verify_mock = keyless_gpu_server
+    saved = await _gpu_server_route(client, "add-route")
+    assert saved.status_code == 200, saved.text
+    adapter = route_executor.routes["minimax-fast"].raw_adapters[-1][0]
+    assert dynamic_keys.get_registered_base_urls("gpu-box") == [GPU_SERVER_URL]
+
+    response = await client.delete(
+        f"/admin/routing/provider-route-candidates/minimax-fast/{saved.json()['route_id']}",
+        headers=AUTH,
+    )
+
+    assert response.status_code == 200, response.text
+    assert dynamic_keys.get_registered_base_urls("gpu-box") == []
+    assert dynamic_keys.add_key_to_provider("gpu-box", "sk-gpu-box-later-1234567890") == 0
+    assert adapter._key_pool is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["create-model", "add-route"])
+async def test_a_custom_provider_whose_keys_are_disabled_still_cannot_serve(
+    keyless_gpu_server, kind
+):
+    """Disabling a provider's last key stops its routes; it never sends requests without one."""
+    client, op_store, _route_executor, _fake_routewise, verify_mock = keyless_gpu_server
+    op_store.list_provider_keys.return_value = [
+        ProviderKeyRow(
+            id="db-gpu-box",
+            provider="gpu-box",
+            key_prefix="sk-gpu-...7890",
+            label="Initial key",
+            status="disabled",
+            created_at=NOW,
+        )
+    ]
+
+    response = await _gpu_server_route(client, kind)
+
+    assert response.status_code == 400, response.text
+    assert response.json()["detail"] == "No API keys configured for provider 'gpu-box'"
+    verify_mock.assert_not_awaited()
+    op_store.upsert_provider_route_candidate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_built_in_provider_without_keys_still_cannot_serve(admin_client, monkeypatch):
+    """Only a custom provider can be a server that takes no key; a built-in one is an API."""
+    client, _op_store, _route_executor, _fake_routewise, verify_mock = admin_client
+    monkeypatch.delenv("MINIMAX_API_KEY", raising=False)
+
+    response = await client.post(
+        "/admin/routing/provider-route-models",
+        json={
+            "model_id": "minimax-direct",
+            "route_type": "on_demand",
+            "upstream_provider": "minimax",
+            "base_url": "https://api.minimax.io/v1",
+            "provider_model_id": "MiniMax-M2.5",
+            "pricing": RUNTIME_PRICING,
+            "capabilities": RUNTIME_CAPABILITIES,
+        },
+        headers=AUTH,
+    )
+
+    assert response.status_code == 400, response.text
+    assert response.json()["detail"] == "No API keys configured for provider 'minimax'"
+    verify_mock.assert_not_awaited()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("api_key_id", ["db-minimax", None], ids=["named-key", "provider-keys"])
 async def test_a_check_never_sends_a_stored_key_to_a_host_its_routes_do_not_use(

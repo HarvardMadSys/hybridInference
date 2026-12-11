@@ -4726,7 +4726,12 @@ interface ListProviderDefinitionsResponse {
 
 interface ProbeProviderDefinitionPayload {
   default_base_url: string;
-  api_key: string;
+  /**
+   * The key the server takes. Leave it out (or `null`) for a server started
+   * without one, such as vLLM or SGLang without `--api-key`, or Ollama: it is
+   * then asked without an `Authorization` header, and so are its routes.
+   */
+  api_key?: string | null;
   probe_model_id: string;
 }
 
@@ -4736,6 +4741,28 @@ export interface ProbeProviderDefinitionResponse {
   first_event_ttft_ms: number | null;
   first_content_ttft_ms: number | null;
   preview: string | null;
+}
+
+interface DiscoverProviderModelsPayload {
+  default_base_url: string;
+  /** As for a probe: only the key typed here is sent, never a stored one. */
+  api_key?: string | null;
+}
+
+/** One model a server lists: the name it serves it under, its route's provider model ID. */
+export interface DiscoveredProviderModel {
+  id: string;
+  owned_by: string | null;
+  /** The context window the server reports (vLLM's `max_model_len`), when it does. */
+  context_length: number | null;
+}
+
+export interface DiscoverProviderModelsResponse {
+  /** The Base URL as the gateway read it: `https://` added when it had no scheme. */
+  base_url: string;
+  models: DiscoveredProviderModel[];
+  /** The server listed more models than the gateway returns. */
+  truncated: boolean;
 }
 
 interface CreateProviderDefinitionPayload extends ProbeProviderDefinitionPayload {
@@ -4786,6 +4813,22 @@ export async function probeProviderDefinition(
     body: JSON.stringify(payload),
   });
   return jsonOrThrow<ProbeProviderDefinitionResponse>(resp);
+}
+
+/**
+ * The models an OpenAI-compatible server serves (`GET <Base URL>/models`),
+ * for **Connect GPU server** to offer before anything is saved. Sends only the
+ * key given here, and saves and audits nothing.
+ */
+export async function discoverProviderModels(
+  payload: DiscoverProviderModelsPayload,
+): Promise<DiscoverProviderModelsResponse> {
+  const resp = await fetchWithAuth(API_BASE, '/admin/provider-definitions/discover', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return jsonOrThrow<DiscoverProviderModelsResponse>(resp);
 }
 
 export async function createProviderDefinition(
