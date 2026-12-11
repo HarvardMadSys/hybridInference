@@ -524,13 +524,16 @@ msgstr ""
 msgid "Providers and Performance"
 msgstr "Providers 与 Performance"
 
-#: ../developer/configuration.md:195
+#: ../developer/configuration.md:227
 msgid ""
 "**Admin → Routing → Providers** lists the providers; add, verify, edit or"
-" delete one there. Below the list are three sections:"
+" delete one there, or connect a GPU server and serve its models (see "
+"[Connect a GPU server](add-local-model.md#connect-a-gpu-server)). Below "
+"the list are three sections:"
 msgstr ""
 "**Admin → Routing → Providers** 列出所有 provider；可以在这里添加、验证、编辑或删除 "
-"provider。列表下方有三个区域："
+"provider，也可以连接一台 GPU 服务器并提供它的模型（见[连接 GPU 服务器](add-local-"
+"model.md#connect-a-gpu-server)）。列表下方有三个区域："
 
 #: ../developer/configuration.md
 msgid "Section"
@@ -574,24 +577,29 @@ msgid ""
 "errors, cache hits and throughput."
 msgstr "**Admin → Routing → Performance** 显示每个模型的各 provider 的延迟、错误、缓存命中和吞吐量。"
 
-#: ../developer/configuration.md:207
+#: ../developer/configuration.md:241
 msgid ""
 "Credentials are write-only. Built-in adapter kinds, catalog-owned "
 "provider names and the names of providers whose keys come from the "
 "environment (`deepseek`, which `DEEPSEEK_API_KEY` serves, for example) "
 "are reserved, so a new custom provider is not handed the gateway's own "
-"keys; Admin says so when it refuses a name. A custom provider added under "
-"such a name before it was reserved keeps loading, and the gateway names "
+"keys; Admin says so when it refuses a name. A custom provider added under"
+" such a name before it was reserved keeps loading, and the gateway names "
 "it in a warning at start: add it again under another name, move its "
 "routes and delete it. Adding a custom provider, whose Base URL then "
-"receives the requests routed to it and the key stored for it, and "
+"receives the requests routed to it and any key stored for it, and "
 "deleting a built-in provider, which takes its routes out of the model "
 "catalog, ask you to confirm first, with a code, your password or a new "
 "single sign-on."
 msgstr ""
-"凭据只能写入，不能读出。内置的 adapter kind、目录占用的 provider 名称，以及密钥来自环境变量的 provider 名称（例如由 `DEEPSEEK_API_KEY` 提供密钥的 `deepseek`）都是保留的，因此新的自定义 provider 拿不到网关自己的密钥；Admin 拒绝这类名称时会说明原因。在这些名称被保留之前就以这类名称添加的自定义 provider 仍会加载，网关启动时会在一条警告中点出它：请用另一个名称重新添加它，把它的路由移过去，然后删除它。添加自定义 provider（此后路由到它的请求和为它保存的密钥都会发往它的 Base URL）和删除内置 provider（会把它的路由移出模型目录）都会先请你确认：用验证码、你的密码或一次新的单点登录。"
+"凭据只能写入，不能读出。内置的 adapter kind、目录占用的 provider 名称，以及密钥来自环境变量的 provider "
+"名称（例如由 `DEEPSEEK_API_KEY` 提供密钥的 `deepseek`）都是保留的，因此新的自定义 provider "
+"拿不到网关自己的密钥；Admin 拒绝这类名称时会说明原因。在这些名称被保留之前就以这类名称添加的自定义 provider "
+"仍会加载，网关启动时会在一条警告中点出它：请用另一个名称重新添加它，把它的路由移过去，然后删除它。添加自定义 "
+"provider（此后路由到它的请求和为它保存的任何密钥都会发往它的 Base URL）和删除内置 "
+"provider（会把它的路由移出模型目录）都会先请你确认：用验证码、你的密码或一次新的单点登录。"
 
-#: ../developer/configuration.md:210
+#: ../developer/configuration.md:253
 msgid ""
 "Editing a built-in provider, one the catalog or the gateway declares or "
 "that only routes added in **Routing** use, renames it in every Admin "
@@ -600,13 +608,16 @@ msgid ""
 " backup carries it; setting the original name again removes the stored "
 "one. Each of a built-in provider's routes keeps its own Base URL, which "
 "you change on that route in **Routing**. A custom provider's name and "
-"Base URL are edited together."
+"Base URL are edited together. A new Base URL is probed before it is "
+"saved, with a probe model and, if the server takes one, a key that is not"
+" stored."
 msgstr ""
 "编辑内置 provider（目录或网关声明的 provider，或只被在 **Routing** 中添加的路由使用的 provider），会在 "
 "Admin "
 "的每个视图中为它改名。每个后端进程都会立即显示新名称，无需重启。名称与运行时设置项保存在一起，因此配置备份会包含它；重新设为原来的名称会删除保存的名称。内置"
 " provider 的每条路由都保留各自的 Base URL，要修改它，请在 **Routing** 中修改对应的路由。自定义 provider "
-"的名称和 Base URL 一起编辑。"
+"的名称和 Base URL 一起编辑。新的 Base URL 保存前会先经过探测：用一个探测模型，服务器接受 key 时再加上一个不会保存的 "
+"key。"
 
 #: ../developer/configuration.md:218
 msgid ""
@@ -619,6 +630,18 @@ msgstr ""
 "provider 的 Base URL 可以指向任何主机，包括私有地址和 loopback "
 "地址，因此可以添加自托管的推理引擎（vLLM、SGLang、Ollama）。云实例元数据地址无论以何种写法出现，都一律拒绝。探测失败时，只有当上游的错误消息符合"
 " OpenAI 错误格式时才会显示。"
+
+#: ../developer/configuration.md:269
+msgid ""
+"A custom provider's API key is optional, for a server that takes none. "
+"Added without a key, the provider sends no `Authorization` header, and "
+"Admin shows **No key** for it and its routes. That lasts only until it is"
+" given a key under **Keys**: from then on it needs a key like any other, "
+"and deleting or disabling its keys stops its routes."
+msgstr ""
+"自定义 provider 的 API key 是可选的，用于不需要 key 的服务器。不带 key 添加的 provider 不发送 "
+"`Authorization` 请求头，Admin 会为它和它的路由显示 **No key**。这只持续到它在 **Keys** 中获得 key "
+"为止：此后它和其他 provider 一样需要 key，删除或禁用它的全部 key 会让它的路由停止服务。"
 
 #: ../developer/configuration.md:224
 msgid ""
@@ -1229,4 +1252,3 @@ msgstr ""
 
 #~ msgid "Providers tab"
 #~ msgstr "Providers 标签页"
-

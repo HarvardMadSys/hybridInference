@@ -225,7 +225,9 @@ keeps the override and `null` clears it. See
 #### Providers and Performance
 
 **Admin → Routing → Providers** lists the providers; add, verify, edit or
-delete one there. Below the list are three sections:
+delete one there, or connect a GPU server and serve its models (see
+[Connect a GPU server](add-local-model.md#connect-a-gpu-server)). Below the
+list are three sections:
 
 | Section | What it does |
 |---|---|
@@ -243,7 +245,7 @@ new custom provider is not handed the gateway's own keys; Admin says so when it
 refuses a name. A custom provider added under such a name before it was
 reserved keeps loading, and the gateway names it in a warning at start: add it
 again under another name, move its routes and delete it. Adding a custom
-provider, whose Base URL then receives the requests routed to it and the key
+provider, whose Base URL then receives the requests routed to it and any key
 stored for it, and deleting a built-in provider, which takes its routes out of
 the model catalog, ask you to confirm first, with a code, your password or a new
 single sign-on.
@@ -254,13 +256,21 @@ backend process shows the new name at once, without a restart. The name is
 stored with the runtime settings, so a configuration backup carries it;
 setting the original name again removes the stored one. Each of a built-in
 provider's routes keeps its own Base URL, which you change on that route in
-**Routing**. A custom provider's name and Base URL are edited together.
+**Routing**. A custom provider's name and Base URL are edited together. A new
+Base URL is probed before it is saved, with a probe model and, if the server
+takes one, a key that is not stored.
 
 A provider's Base URL may name any host, private and loopback addresses
 included, so you can add a self-hosted engine (vLLM, SGLang, Ollama). Cloud
 instance metadata addresses are always refused, in every spelling. A failed
 probe shows the upstream's error message only when it is in the OpenAI error
 format.
+
+A custom provider's API key is optional, for a server that takes none. Added
+without a key, the provider sends no `Authorization` header, and Admin shows
+**No key** for it and its routes. That lasts only until it is given a key under
+**Keys**: from then on it needs a key like any other, and deleting or disabling
+its keys stops its routes.
 
 The gateway follows no redirect from an upstream, since following one would
 send the request, and the provider key with it, wherever the upstream pointed.
