@@ -28,6 +28,7 @@ from serving.config.route_states import RouteState, RouteStateResolver
 from serving.config.routewise_model_settings import model_routewise_setting_keys
 from serving.config.settings import get_settings
 from serving.exceptions import TwoFactorRequiredError
+from serving.model_effort_capabilities import model_effort_domain
 from serving.pricing import PricingSchedule, effective_pricing
 from serving.reserved_models import ENV_RESERVED_MODELS
 from serving.servers.bootstrap import _EffectiveRouteRefreshState, _reload_effective_route_state
@@ -11458,6 +11459,36 @@ async def test_setting_a_map_serves_it_and_publishes_its_public_levels(admin_cli
     # The map is its own declaration: supported_params are left as they were.
     assert adapter.config.supported_params == params_before
     assert _stored_capabilities(op_store) == _stored_form(_with_effort_map(DEFAULT_CAPABILITIES))
+
+
+@pytest.mark.asyncio
+async def test_each_row_carries_the_levels_the_model_listing_publishes(admin_client):
+    """A row also says what /v1/models lists for the whole model: the levels every route takes."""
+    client, _op_store, route_executor, _routewise, _verify = admin_client
+    maps = {
+        "minimax-fast:chutes-api": {"low": "low", "high": "high", "max": "max"},
+        "minimax-fast:featherless-api": ROUTE_EFFORT_MAP,
+        "minimax-fast:openrouter[deepinfra]-api": {"max": "max", "high": "high"},
+    }
+    published = []
+    for route_id, effort_map in maps.items():
+        response = await client.put(
+            f"/admin/routing/provider-route-capabilities/minimax-fast/{route_id}",
+            json=_with_effort_map(DEFAULT_CAPABILITIES, effort_map),
+            headers=AUTH,
+        )
+        assert response.status_code == 200, response.text
+        published.append(response.json()["model_reasoning_efforts_published"])
+
+    # Unknown while any route has no declaration; then the shared levels, in
+    # the order of the model's first route.
+    assert published == [None, None, ["high", "max"]]
+    adapters = (adapter for adapter, _ in route_executor.routes["minimax-fast"].adapters)
+    assert model_effort_domain(adapters) == ["high", "max"]
+    listed = await client.get("/admin/routing/provider-routes/minimax-fast", headers=AUTH)
+    assert {tuple(row["model_reasoning_efforts_published"]) for row in listed.json()["routes"]} == {
+        ("high", "max")
+    }
 
 
 @pytest.mark.asyncio

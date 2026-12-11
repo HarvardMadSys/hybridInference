@@ -5300,6 +5300,72 @@ describe('ProviderRoutesTab', () => {
         expect(updateProviderRoute).not.toHaveBeenCalled();
       });
 
+      it("updates the model's levels on its other routes after a save", async () => {
+        const levels = ['low', 'high', 'max'];
+        const first: ProviderRoute = {
+          ...mappedRoute,
+          reasoning_efforts_published: levels,
+          model_reasoning_efforts_published: levels,
+        };
+        const sibling: ProviderRoute = {
+          ...first,
+          route_id: 'minimax-fast:chutes-api',
+          endpoint_id: 'minimax-fast:chutes-api',
+          provider: 'chutes',
+          upstream_provider: 'chutes',
+          key_provider: 'chutes',
+          base_url: 'https://llm.chutes.ai/v1',
+        };
+        vi.mocked(listProviderRoutes).mockResolvedValue({
+          provider_options: providerOptions,
+          openrouter_provider_options: openRouterProviderOptions,
+          routes: [first, sibling],
+        });
+        vi.mocked(listProviderKeys).mockResolvedValue({ provider: 'featherless', keys: [] });
+        vi.mocked(updateProviderRouteCapabilities).mockResolvedValue({
+          ...first,
+          capabilities: {
+            ...ROUTE_CAPABILITIES,
+            reasoning_effort_map: { high: 'high', max: 'max' },
+          },
+          capabilities_overridden: true,
+          reasoning_efforts_published: ['high', 'max'],
+          model_reasoning_efforts_published: ['high', 'max'],
+        });
+        render(<ProviderRoutesTab />);
+        // The editor names its route by provider: "Save changes to minimax-fast / chutes".
+        const openEditor = async (provider: string) => {
+          const target = `minimax-fast / ${provider}`;
+          const edits = await screen.findAllByRole('button', { name: 'Edit' });
+          for (const edit of edits) {
+            fireEvent.click(edit);
+            const dialog = await screen.findByRole('dialog', { name: 'Edit provider route' });
+            if (within(dialog).queryByRole('button', { name: `Save changes to ${target}` })) {
+              return dialog;
+            }
+            fireEvent.click(within(dialog).getByRole('button', { name: /^Cancel editing / }));
+            await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+          }
+          throw new Error(`no editor for ${target}`);
+        };
+
+        const dialog = await openEditor(first.provider);
+        addRow(dialog, 'high', 'high');
+        addRow(dialog, 'max', 'max');
+        saveRouteEdit();
+        await waitFor(() => expect(updateProviderRouteCapabilities).toHaveBeenCalledTimes(1));
+        await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+        const other = await openEditor(sibling.provider);
+        expect(
+          within(other).getByText(
+            'The model lists high, max in /v1/models, the levels all its routes take.',
+          ),
+        ).toBeInTheDocument();
+        // The sibling still takes low, but the model no longer lists it.
+        expect(within(other).queryByText(/which the model lists now/)).toBeNull();
+      });
+
       it('refuses a half-filled or repeated row and blocks Save', async () => {
         const dialog = await renderWithRoute(mappedRoute);
         addRow(dialog, 'low', '');

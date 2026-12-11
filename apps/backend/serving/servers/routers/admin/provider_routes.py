@@ -58,7 +58,7 @@ from serving.config.settings import (
 from serving.exceptions import AdminConfirmationRequiredError
 from serving.http import UpstreamRedirectRefused, probe_session
 from serving.model_access import baseline_required_role
-from serving.model_effort_capabilities import adapter_effort_domain
+from serving.model_effort_capabilities import adapter_effort_domain, model_effort_domain
 from serving.reserved_models import reserved_for
 from serving.schemas_admin import (
     CreateProviderRouteModelRequest,
@@ -5021,6 +5021,12 @@ async def _route_row(
     preset = inherited_effort_map(adapter.config)
     published = adapter_effort_domain(adapter)
     live_route = services.router.routes.get(model_id)
+    # What /v1/models lists for the model: only the levels every route delivers.
+    model_published = (
+        model_effort_domain(live_adapter for live_adapter, _ in live_route.adapters)
+        if live_route is not None
+        else None
+    )
     overrides = getattr(live_route, CAPABILITY_OVERRIDES_ATTR, None) or {}
     if overrides.get(route_id, {}).get(EFFORT_MAP_FIELD) and EFFORT_MAP_FIELD in capabilities:
         effort_source = "override"
@@ -5076,6 +5082,7 @@ async def _route_row(
         capabilities_overridden=isinstance(route_metadata.get(_CAPABILITY_BASELINE), dict),
         reasoning_effort_mappable=bool(getattr(adapter, "forwards_reasoning_effort", False)),
         reasoning_efforts_published=published,
+        model_reasoning_efforts_published=model_published,
         reasoning_effort_source=effort_source,
         reasoning_effort_preset_label=(
             adapter.config.reasoning_effort_preset_label if uses_preset_baseline else None
