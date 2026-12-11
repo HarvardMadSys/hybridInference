@@ -286,13 +286,19 @@ class ConfigBackupSiteSetting(BaseModel):
 
 
 class ConfigBackupProviderDefinition(BaseModel):
-    """One custom provider definition in a configuration backup."""
+    """One custom provider definition in a configuration backup.
+
+    ``serves_without_key`` records a provider created without a key, as a
+    server that takes none. A backup without it, or one that lists any key of
+    the provider, withheld or not, restores the provider as needing a key.
+    """
 
     provider: str
     display_name: str
     adapter_kind: str = "openai_compat"
     default_base_url: str
     status: Literal["active", "disabled"] = "active"
+    serves_without_key: bool = False
 
 
 class ConfigBackupProviderKey(BaseModel):

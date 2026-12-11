@@ -2728,13 +2728,18 @@ class UpdateRouteWeightRequest(BaseModel):
 
 
 class ProviderRouteApiKeyRef(BaseModel):
-    """Masked API key reference used by provider route overrides."""
+    """Masked API key reference used by provider route overrides.
+
+    ``source`` is ``"none"`` for a route bound to no key whose adapter holds no
+    key at all, such as a route to a custom provider that serves without one:
+    it sends no ``Authorization`` header.
+    """
 
     id: str | None = None
     provider: str
     label: str | None = None
     key_prefix: str | None = None
-    source: Literal["default", "db", "env", "missing"]
+    source: Literal["default", "db", "env", "missing", "none"]
 
 
 class ProviderRouteOption(BaseModel):
@@ -4216,7 +4221,12 @@ PROVIDER_DISPLAY_NAME_MAX_LENGTH = 120
 
 
 class ProviderDefinitionItem(BaseModel):  # type: ignore[no-any-unimported]
-    """Provider registry row for the admin Providers overview."""
+    """Provider registry row for the admin Providers overview.
+
+    ``serves_without_key`` is true for a custom provider created without a key
+    and never given one since, whose routes are built without a key and send
+    no ``Authorization`` header.
+    """
 
     provider: str
     display_name: str
@@ -4226,6 +4236,7 @@ class ProviderDefinitionItem(BaseModel):  # type: ignore[no-any-unimported]
     status: str = "active"
     keys_count: int = 0
     models_count: int = 0
+    serves_without_key: bool = False
     created_at: datetime | None = None
     updated_at: datetime | None = None
 
@@ -4274,8 +4285,10 @@ class DiscoverProviderModelsRequest(BaseModel):  # type: ignore[no-any-unimporte
 class DiscoveredProviderModel(BaseModel):  # type: ignore[no-any-unimported]
     """One model a server lists at ``GET <Base URL>/models``.
 
-    ``context_length`` is the context window the server reports for it
-    (vLLM and SGLang's ``max_model_len``), or None when it reports none.
+    ``context_length`` is the context window the server reports for it (vLLM
+    and SGLang's ``max_model_len``, llama-server's ``meta.n_ctx``; a LoRA
+    adapter listed without one takes its base model's), or None when it
+    reports none.
     """
 
     id: str

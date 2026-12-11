@@ -17,7 +17,9 @@ import asyncio
 import json
 import socket
 from collections.abc import AsyncIterator, Callable
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
@@ -25,6 +27,7 @@ from aiohttp import web
 from fastapi import HTTPException
 
 from serving.servers.routers.admin import provider_definitions, provider_routes
+from tests.fixtures.admin_routes import AUTH
 
 pytestmark = pytest.mark.asyncio
 
@@ -137,12 +140,73 @@ async def test_the_preview_is_one_line_of_at_most_160_characters(upstream):
     assert result.preview.startswith("ab c ab c")
 
 
-async def test_reasoning_content_counts_as_an_answer(upstream):
+async def test_a_lone_surrogate_is_left_out_of_the_preview(upstream):
+    """No UTF-8 answer can carry one: kept, it would turn the probe's answer into a 500."""
+    upstream.handler = lambda request: web.Response(body=_sse(_delta("hi\ud800 there"), "[DONE]"))
+
+    assert (await _probe(upstream)).preview == "hi there"
+
+
+@pytest.mark.parametrize(
+    ("delta", "shown"),
+    [
+        ({"reasoning_content": "thinking"}, "thinking"),  # SGLang, llama-server
+        ({"reasoning": "thinking"}, "thinking"),  # vLLM, Ollama
+        ({"thinking": "thinking"}, "thinking"),
+        # Read in the adapter's order: the answer, then each reasoning field.
+        ({"content": "answer", "reasoning": "thinking"}, "answer"),
+        ({"content": "", "reasoning_content": "first", "reasoning": "second"}, "first"),
+        ({"reasoning_content": ["not", "text"], "reasoning": "thinking"}, "thinking"),
+    ],
+)
+async def test_reasoning_counts_as_an_answer_under_each_name_engines_give_it(
+    upstream, delta, shown
+):
     upstream.handler = lambda request: web.Response(
-        body=_sse({"choices": [{"index": 0, "delta": {"reasoning_content": "thinking"}}]}, "[DONE]")
+        body=_sse({"choices": [{"index": 0, "delta": delta}]}, "[DONE]")
     )
 
-    assert (await _probe(upstream)).preview == "thinking"
+    result = await _probe(upstream)
+
+    assert result.preview == shown
+    assert result.first_content_ttft_ms is not None
+
+
+#: A thinking model cut off at the probe's 64 tokens, as vLLM streams it: the
+#: role with empty content, then reasoning alone.
+VLLM_REASONING_ONLY = [
+    {"choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}}]},
+    {"choices": [{"index": 0, "delta": {"reasoning": "Okay, the user"}}]},
+    {"choices": [{"index": 0, "delta": {"reasoning": " says hello."}, "finish_reason": "length"}]},
+]
+#: The same from Ollama, which sends an empty content beside each piece of reasoning.
+OLLAMA_REASONING_ONLY = [
+    {
+        "choices": [
+            {
+                "index": 0,
+                "delta": {"role": "assistant", "content": "", "reasoning": "Okay, the user"},
+            }
+        ]
+    },
+    {"choices": [{"index": 0, "delta": {"content": "", "reasoning": " says hello."}}]},
+    {"choices": [{"index": 0, "delta": {}, "finish_reason": "length"}]},
+]
+
+
+@pytest.mark.parametrize(
+    "events", [VLLM_REASONING_ONLY, OLLAMA_REASONING_ONLY], ids=["vllm", "ollama"]
+)
+async def test_a_stream_that_only_reasons_shows_its_reasoning(upstream, events):
+    upstream.handler = lambda request: web.Response(
+        body=_sse(*events, "[DONE]"), content_type="text/event-stream"
+    )
+
+    result = await _probe(upstream)
+
+    assert result.preview == "Okay, the user says hello."
+    assert result.first_event_ttft_ms is not None
+    assert result.first_content_ttft_ms is not None
 
 
 @pytest.mark.parametrize(
@@ -150,7 +214,11 @@ async def test_reasoning_content_counts_as_an_answer(upstream):
     [
         (401, "Authentication failed. Check the API key."),
         (403, "Authentication failed. Check the API key."),
-        (404, "Endpoint not found. Check that Base URL excludes /chat/completions."),
+        (
+            404,
+            "The server does not serve this model, or has no chat endpoint at this Base URL "
+            "(usually ending in /v1).",
+        ),
         (500, "Provider probe failed with HTTP 500"),
     ],
 )
@@ -164,6 +232,48 @@ async def test_an_error_status_says_what_to_fix(upstream, status, says):
     assert refused.status_code == 400
     assert refused.detail.startswith(says)
     assert "upstream said no" in refused.detail
+
+
+@pytest.mark.parametrize(
+    ("body", "said"),
+    [
+        (
+            {
+                "error": {
+                    "message": "The model `probe-model` does not exist.",
+                    "type": "NotFoundError",
+                    "param": "model",
+                    "code": 404,
+                }
+            },
+            "The model `probe-model` does not exist.",
+        ),
+        (
+            {
+                "error": {
+                    "message": 'model "probe-model" not found, try pulling it first',
+                    "type": "not_found_error",
+                }
+            },
+            'model "probe-model" not found, try pulling it first',
+        ),
+    ],
+    ids=["vllm", "ollama"],
+)
+async def test_a_model_the_server_does_not_serve_is_named_as_the_likely_cause(upstream, body, said):
+    """vLLM and Ollama answer a model they do not serve with 404.
+
+    That is the likeliest 404 here: a Base URL that names the chat endpoint is
+    refused before any request is sent.
+    """
+    upstream.handler = lambda request: web.json_response(body, status=404)
+
+    refused = await _refused(upstream)
+
+    assert refused.detail == (
+        "The server does not serve this model, or has no chat endpoint at this Base URL "
+        f"(usually ending in /v1). Provider said: {said}"
+    )
 
 
 async def test_an_error_body_is_quoted_short(upstream):
@@ -311,6 +421,90 @@ async def test_a_base_url_that_already_names_the_endpoint_is_refused(upstream):
 
     assert refused.status_code == 422
     assert upstream.requests == []
+
+
+#: How a server Base URL holding ``?`` or ``#`` is refused, whatever follows it.
+_QUERY_OR_FRAGMENT = "base_url must not include a query or fragment"
+
+
+@pytest.mark.parametrize("suffix", ["?", "#", "/?", "?#", "?x=1", "#/chat/completions"])
+async def test_a_base_url_with_a_query_or_fragment_is_refused_before_any_request(upstream, suffix):
+    """``/v1?`` would post to ``/v1?/chat/completions``: ``/v1``, with the path as its query."""
+    refused = await _refused(upstream, default_base_url=upstream.base_url + suffix)
+
+    assert (refused.status_code, refused.detail) == (422, _QUERY_OR_FRAGMENT)
+    assert upstream.requests == []
+
+
+async def test_verify_refuses_a_base_url_with_a_query_or_fragment(admin_client):
+    client, _op_store, _route_executor, _fake_routewise, _verify_mock = admin_client
+
+    response = await client.post(
+        "/admin/provider-definitions/verify",
+        json={"default_base_url": "http://10.20.30.40:8000/v1#", "probe_model_id": "m"},
+        headers=AUTH,
+    )
+
+    assert response.status_code == 422
+    assert response.json() == {"detail": _QUERY_OR_FRAGMENT}
+
+
+async def test_adding_a_server_refuses_a_bare_question_mark_before_anything_else(
+    admin_client, monkeypatch
+):
+    """Refused like any other Base URL: before the confirmation is asked for or audited."""
+    client, op_store, _route_executor, _fake_routewise, _verify_mock = admin_client
+    op_store.get_provider_definition = AsyncMock(return_value=None)
+    op_store.upsert_provider_definition = AsyncMock()
+    probe = AsyncMock()
+    monkeypatch.setattr(provider_definitions, "_probe_openai_compat", probe)
+
+    response = await client.post(
+        "/admin/provider-definitions",
+        json={
+            "provider": "gpu-lab",
+            "display_name": "GPU lab",
+            "adapter_kind": "openai_compat",
+            "default_base_url": "http://10.20.30.40:8000/v1?",
+            "probe_model_id": "Qwen/Qwen3-8B",
+        },
+        headers=AUTH,
+    )
+
+    assert response.status_code == 422
+    assert response.json() == {"detail": _QUERY_OR_FRAGMENT}
+    probe.assert_not_awaited()
+    op_store.upsert_provider_definition.assert_not_awaited()
+    op_store.create_audit_log.assert_not_awaited()
+
+
+async def test_moving_a_server_refuses_a_bare_fragment_before_anything_else(
+    admin_client, monkeypatch
+):
+    client, op_store, _route_executor, _fake_routewise, _verify_mock = admin_client
+    op_store.get_provider_definition = AsyncMock(
+        return_value=SimpleNamespace(
+            provider="gpu-lab",
+            display_name="GPU lab",
+            adapter_kind="openai_compat",
+            default_base_url="http://10.20.30.40:8000/v1",
+            status="active",
+        )
+    )
+    op_store.upsert_provider_definition = AsyncMock()
+    probe = AsyncMock()
+    monkeypatch.setattr(provider_definitions, "_probe_openai_compat", probe)
+
+    response = await client.patch(
+        "/admin/provider-definitions/gpu-lab",
+        json={"default_base_url": "http://10.20.30.41:8000/v1#", "probe_model_id": "m"},
+        headers=AUTH,
+    )
+
+    assert response.status_code == 422
+    assert response.json() == {"detail": _QUERY_OR_FRAGMENT}
+    probe.assert_not_awaited()
+    op_store.upsert_provider_definition.assert_not_awaited()
 
 
 async def test_a_name_that_rebinds_to_cloud_metadata_after_validation_is_refused(monkeypatch):

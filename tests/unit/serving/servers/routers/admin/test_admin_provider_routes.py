@@ -19,6 +19,7 @@ from routing.routers import FixedRouter, adapter_supports_modalities
 from routing.routewise.envelope import EnvelopeNotCalibratedError
 from routing.routewise.router import RouteWiseRouter
 from serving.adapters import ModelConfig, OpenAICompatAdapter, dynamic_keys, provider_registry
+from serving.adapters.key_pool import KeyPoolExhausted
 from serving.adapters.provider_registry import RuntimeProviderDefinition
 from serving.admin.admin_activity_monitor import dangerous_description
 from serving.audit import AuditActor, AuditTarget
@@ -43,7 +44,7 @@ from serving.servers.routers.admin.provider_routes import (
     apply_persisted_provider_route_candidates,
     apply_persisted_provider_route_configs,
 )
-from serving.storage.base import ProviderKeyRow
+from serving.storage.base import ProviderDefinitionRow, ProviderKeyRow
 from serving.utils import password as password_utils
 from serving.utils.login_rate_limit import reset_login_rate_limit_state
 from tests.fixtures.admin_routes import (
@@ -5380,16 +5381,31 @@ async def test_a_custom_providers_stored_key_goes_to_its_url_unconfirmed(
 GPU_SERVER_URL = "http://10.20.30.40:8000/v1"
 
 
+def _gpu_box_definition(*, serves_without_key: bool) -> ProviderDefinitionRow:
+    return ProviderDefinitionRow(
+        provider="gpu-box",
+        display_name="GPU box",
+        adapter_kind="openai_compat",
+        default_base_url=GPU_SERVER_URL,
+        status="active",
+        created_at=NOW,
+        updated_at=NOW,
+        serves_without_key=serves_without_key,
+    )
+
+
 @pytest.fixture
 def keyless_gpu_server(admin_client):
-    """A custom provider ``gpu-box`` added without a key, as Connect GPU server adds one."""
-    provider_registry.register_provider_definition(
-        RuntimeProviderDefinition(
-            provider="gpu-box",
-            display_name="GPU box",
-            adapter_kind="openai_compat",
-            default_base_url=GPU_SERVER_URL,
-        )
+    """A custom provider ``gpu-box`` added without a key, as Connect GPU server adds one.
+
+    Its definition row records that; a test that gives it a key changes the
+    row as the store's trigger would.
+    """
+    _client, op_store, _route_executor, _fake_routewise, _verify_mock = admin_client
+    row = _gpu_box_definition(serves_without_key=True)
+    provider_registry.register_provider_definition(row)
+    op_store.get_provider_definition.side_effect = lambda provider: (
+        row if provider == "gpu-box" else None
     )
     try:
         yield admin_client
@@ -5432,16 +5448,33 @@ async def test_a_custom_provider_added_without_a_key_serves_without_one(keyless_
     op_store.upsert_provider_route_candidate.assert_awaited_once()
 
 
+#: A key an administrator adds for ``gpu-box`` on the Keys tab after the fact.
+LATER_KEY = "sk-gpu-box-later-1234567890"
+
+
+def _gpu_server_adapter(route_executor, kind: str):
+    """The live adapter a ``_gpu_server_route`` of *kind* installed."""
+    model_id = "qwen3-8b" if kind == "create-model" else "minimax-fast"
+    return route_executor.routes[model_id].raw_adapters[-1][0]
+
+
+def _holds_later_key(adapter) -> bool:
+    pool = adapter._key_pool
+    return pool is not None and pool.snapshot_keys() == [LATER_KEY]
+
+
 @pytest.mark.asyncio
-async def test_a_key_added_later_joins_a_keyless_route(keyless_gpu_server):
+@pytest.mark.parametrize("kind", ["create-model", "add-route"])
+async def test_a_key_added_later_joins_a_keyless_route(keyless_gpu_server, kind):
+    """Through _install_provider_route_model or _install_route_candidate."""
     client, _op_store, route_executor, _fake_routewise, _verify_mock = keyless_gpu_server
-    assert (await _gpu_server_route(client, "add-route")).status_code == 200
-    adapter = route_executor.routes["minimax-fast"].raw_adapters[-1][0]
+    assert (await _gpu_server_route(client, kind)).status_code == 200
+    adapter = _gpu_server_adapter(route_executor, kind)
+    assert adapter._key_pool is None
 
-    dynamic_keys.add_key_to_provider("gpu-box", "sk-gpu-box-later-1234567890")
+    assert dynamic_keys.add_key_to_provider("gpu-box", LATER_KEY) == 1
 
-    assert adapter._key_pool is not None
-    assert adapter._key_pool.snapshot_keys() == ["sk-gpu-box-later-1234567890"]
+    assert _holds_later_key(adapter)
 
 
 @pytest.mark.asyncio
@@ -5511,6 +5544,304 @@ async def test_a_built_in_provider_without_keys_still_cannot_serve(admin_client,
 
     assert response.status_code == 400, response.text
     assert response.json()["detail"] == "No API keys configured for provider 'minimax'"
+    verify_mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_later_key_with_a_minimum_role_joins_a_keyless_route_reserved(
+    keyless_gpu_server, caplog
+):
+    """The tiers a key is given reach a route that had none, as the Keys tab adds it."""
+    client, op_store, route_executor, _fake_routewise, _verify_mock = keyless_gpu_server
+    with caplog.at_level(logging.WARNING, logger="serving.adapters.dynamic_keys"):
+        assert (await _gpu_server_route(client, "add-route")).status_code == 200
+    # The route's install read the provider's reservations: there were none.
+    assert "tier reservations" not in caplog.text
+    adapter = _gpu_server_adapter(route_executor, "add-route")
+    op_store.list_provider_key_min_roles.return_value = {LATER_KEY: "admin"}
+
+    await dynamic_keys.load_min_role_declarations_for_provider(op_store, "gpu-box")
+    assert dynamic_keys.add_key_to_provider("gpu-box", LATER_KEY) == 1
+
+    assert adapter._key_pool.snapshot_min_roles() == {LATER_KEY: "admin"}
+    assert adapter._key_pool.can_serve_role("admin")
+    assert not adapter._key_pool.can_serve_role("free")
+
+
+@pytest.mark.asyncio
+async def test_a_keyless_model_that_cannot_be_saved_takes_no_key_added_later(
+    keyless_gpu_server,
+):
+    """_discard_provider_route_model_install unregisters the route it installed."""
+    client, op_store, route_executor, _fake_routewise, _verify_mock = keyless_gpu_server
+    op_store.upsert_provider_route_candidate.side_effect = RuntimeError("candidates down")
+
+    with pytest.raises(RuntimeError, match="candidates down"):
+        await _gpu_server_route(client, "create-model")
+
+    assert "qwen3-8b" not in route_executor.routes
+    assert dynamic_keys.get_registered_base_urls("gpu-box") == []
+    assert dynamic_keys.add_key_to_provider("gpu-box", LATER_KEY) == 0
+
+
+@pytest.mark.asyncio
+async def test_a_key_added_later_joins_an_edited_keyless_route(keyless_gpu_server):
+    """Through _install_route_candidate_edit."""
+    client, op_store, route_executor, _fake_routewise, _verify_mock = keyless_gpu_server
+    _CandidateTable(op_store)
+    saved = await _gpu_server_route(client, "add-route")
+    assert saved.status_code == 200, saved.text
+    route_id = saved.json()["route_id"]
+    _index, before, _weight, _endpoint_id = _live_entry(route_executor, route_id)
+
+    edited = await _patch_candidate(
+        client,
+        route_id,
+        {
+            "upstream_provider": "gpu-box",
+            "base_url": GPU_SERVER_URL,
+            "deployment_type": "self_hosted",
+            "provider_model_id": "Qwen/Qwen3-8B-AWQ",
+        },
+    )
+
+    assert edited.status_code == 200, edited.text
+    _index, adapter, _weight, _endpoint_id = _live_entry(route_executor, route_id)
+    assert adapter is not before and adapter.config.provider_model_id == "Qwen/Qwen3-8B-AWQ"
+    assert dynamic_keys.add_key_to_provider("gpu-box", LATER_KEY) == 1
+    assert _holds_later_key(adapter) and before._key_pool is None
+
+
+def _gpu_server_override() -> dict[str, Any]:
+    """minimax-fast's Chutes route, edited to send to ``gpu-box``'s server."""
+    return {
+        "model_id": "minimax-fast",
+        "route_id": CHUTES,
+        "provider": "gpu-box",
+        "openrouter_sort": None,
+        "base_url": GPU_SERVER_URL,
+        "api_key_id": None,
+        "provider_model_id": "Qwen/Qwen3-8B",
+        "quota_limit": 5000,
+        "concurrency_limit": None,
+        "deployment_type": "self_hosted",
+        "updated_at": NOW,
+        "updated_by": "seed-admin",
+    }
+
+
+async def _apply_gpu_server_override(client, op_store, route_executor):
+    override = _gpu_server_override()
+    op_store.list_provider_route_configs_for_model.return_value = [override]
+    op_store.list_all_provider_route_configs.return_value = [override]
+    await apply_persisted_provider_route_configs(client.app.state.services, op_store)
+    adapter = route_executor.routes["minimax-fast"].raw_adapters[0][0]
+    assert adapter.config.base_url == GPU_SERVER_URL and adapter._key_pool is None
+    return adapter
+
+
+@pytest.mark.asyncio
+async def test_a_key_added_later_joins_a_catalog_route_edited_to_a_keyless_server(
+    keyless_gpu_server,
+):
+    """Through _install_route_update, as a start restores the edit."""
+    client, op_store, route_executor, _fake_routewise, _verify_mock = keyless_gpu_server
+    adapter = await _apply_gpu_server_override(client, op_store, route_executor)
+
+    assert dynamic_keys.add_key_to_provider("gpu-box", LATER_KEY) == 1
+
+    assert _holds_later_key(adapter)
+
+
+@pytest.mark.asyncio
+async def test_a_key_added_later_joins_a_restored_keyless_catalog_route(keyless_gpu_server):
+    """Through restore_config_provider_route: the route comes back on its edit."""
+    client, op_store, route_executor, _fake_routewise, _verify_mock = keyless_gpu_server
+    _RouteStateTable(client, op_store, route_executor)
+    await _apply_gpu_server_override(client, op_store, route_executor)
+    assert (await _remove(client, CHUTES)).status_code == 200
+    assert dynamic_keys.get_registered_base_urls("gpu-box") == []
+
+    restored = await _restore(client, CHUTES)
+
+    assert restored.status_code == 200, restored.text
+    adapter = route_executor.routes["minimax-fast"].raw_adapters[0][0]
+    assert adapter.config.base_url == GPU_SERVER_URL
+    assert dynamic_keys.add_key_to_provider("gpu-box", LATER_KEY) == 1
+    assert _holds_later_key(adapter)
+
+
+@pytest.mark.asyncio
+async def test_a_key_added_later_joins_a_keyless_route_another_process_saved(
+    keyless_gpu_server,
+):
+    """Through _publish_reconciled_entries: a process that reads the route from the store."""
+    client, op_store, route_executor, _fake_routewise, _verify_mock = keyless_gpu_server
+    table = _CandidateTable(op_store)
+    saved = await _gpu_server_route(client, "add-route")
+    assert saved.status_code == 200, saved.text
+    route_id = saved.json()["route_id"]
+    _index, before, _weight, _endpoint_id = _live_entry(route_executor, route_id)
+    # Another process edited the route; this one reads the row it wrote.
+    row = {**table.rows[("minimax-fast", route_id)], "provider_model_id": "Qwen/Qwen3-8B-AWQ"}
+    services = client.app.state.services
+
+    async with provider_routes.model_router_transition_lock(services, "minimax-fast"):
+        await provider_routes.reconcile_model_from_store(
+            services, op_store, "minimax-fast", provider_routes.StoredModelRoutes([row], {}, [])
+        )
+
+    _index, adapter, _weight, _endpoint_id = _live_entry(route_executor, route_id)
+    assert adapter is not before and adapter.config.provider_model_id == "Qwen/Qwen3-8B-AWQ"
+    assert dynamic_keys.add_key_to_provider("gpu-box", LATER_KEY) == 1
+    assert _holds_later_key(adapter)
+
+
+@pytest.mark.asyncio
+async def test_a_keyless_route_lists_that_it_sends_no_key(keyless_gpu_server):
+    client, _op_store, _route_executor, _fake_routewise, _verify_mock = keyless_gpu_server
+    saved = await _gpu_server_route(client, "add-route")
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["api_key"] == {
+        "id": None,
+        "provider": "gpu-box",
+        "label": "No key",
+        "key_prefix": None,
+        "source": "none",
+    }
+
+    # Once a key joins it, it sends its provider's keys like any route.
+    dynamic_keys.add_key_to_provider("gpu-box", LATER_KEY)
+    listed = await client.get("/admin/routing/provider-routes/minimax-fast", headers=AUTH)
+
+    assert listed.status_code == 200, listed.text
+    rows = {row["route_id"]: row for row in listed.json()["routes"]}
+    assert rows[saved.json()["route_id"]]["api_key"]["source"] == "default"
+    assert rows[saved.json()["route_id"]]["api_key"]["label"] == "Provider default"
+    assert {row["api_key"]["source"] for row in rows.values()} == {"default"}
+
+
+@pytest.mark.asyncio
+async def test_a_check_of_a_keyless_route_elsewhere_is_refused_in_its_own_words(
+    keyless_gpu_server,
+):
+    """It sends no key, but a key added later would go where it points: save to confirm."""
+    client, _op_store, _route_executor, _fake_routewise, verify_mock = keyless_gpu_server
+
+    response = await client.post(
+        "/admin/routing/provider-route-verifications/minimax-fast/minimax-fast:chutes-api",
+        json={
+            "upstream_provider": "gpu-box",
+            "base_url": "http://10.99.0.1:8000/v1",
+            "deployment_type": "self_hosted",
+            "provider_model_id": "Qwen/Qwen3-8B",
+        },
+        headers=AUTH,
+    )
+
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"] == (
+        "No route of gpu-box goes to http://10.99.0.1:8000. This route sends no API key, but "
+        "a key added for gpu-box later would be sent there. Save the route instead: saving "
+        "asks you to confirm, checks it against the upstream the same way, and the audit log "
+        "records where it points."
+    )
+    verify_mock.assert_not_awaited()
+
+
+# --- a custom provider's key-less routes end with its first key ---------------------
+
+
+def _gpu_box_key_row(status: str = "active") -> ProviderKeyRow:
+    return ProviderKeyRow(
+        id="db-gpu-box",
+        provider="gpu-box",
+        key_prefix="sk-gpu-b...7890",
+        label="Later",
+        status=status,
+        created_at=NOW,
+    )
+
+
+async def _fails_before_any_io(adapter) -> bool:
+    try:
+        await adapter._post_with_pool("http://127.0.0.1:9/never", {})
+    except KeyPoolExhausted:
+        return True
+    return False
+
+
+@pytest.mark.asyncio
+async def test_deleting_the_key_a_keyless_provider_was_given_stops_its_routes(
+    keyless_gpu_server,
+):
+    """Given a key, it needs one: live, for a new route, and after a restart."""
+    client, op_store, route_executor, _fake_routewise, _verify_mock = keyless_gpu_server
+    assert (await _gpu_server_route(client, "add-route")).status_code == 200
+    adapter = _gpu_server_adapter(route_executor, "add-route")
+    # The Keys tab adds a key: its row, and the definition the trigger cleared.
+    cleared = _gpu_box_definition(serves_without_key=False)
+    op_store.get_provider_definition.side_effect = lambda provider: (
+        cleared if provider == "gpu-box" else None
+    )
+    op_store.list_provider_keys.return_value = [_gpu_box_key_row()]
+    assert dynamic_keys.add_key_to_provider("gpu-box", LATER_KEY) == 1
+
+    # ... and deletes it.
+    op_store.list_provider_keys.return_value = []
+    assert dynamic_keys.remove_key_from_provider("gpu-box", LATER_KEY) == 1
+
+    assert await _fails_before_any_io(adapter)
+    response = await _gpu_server_route(client, "create-model")
+    assert response.status_code == 400, response.text
+    assert response.json()["detail"] == "No API keys configured for provider 'gpu-box'"
+    # A restart rebuilds its stored routes the same way: refused, never key-less.
+    dynamic_keys.reset()
+    with pytest.raises(HTTPException) as caught:
+        await provider_routes._resolve_key_material(
+            op_store, key_provider="gpu-box", api_key_id=None, restoring=True
+        )
+    assert caught.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_a_provider_created_with_a_key_never_serves_without_one(keyless_gpu_server):
+    """Its last key deleted, its routes are refused, as before key-less providers."""
+    client, op_store, _route_executor, _fake_routewise, verify_mock = keyless_gpu_server
+    created_with_a_key = _gpu_box_definition(serves_without_key=False)
+    op_store.get_provider_definition.side_effect = lambda provider: (
+        created_with_a_key if provider == "gpu-box" else None
+    )
+
+    response = await _gpu_server_route(client, "add-route")
+
+    assert response.status_code == 400, response.text
+    assert response.json()["detail"] == "No API keys configured for provider 'gpu-box'"
+    verify_mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_disabled_catalog_key_keeps_a_keyless_provider_refused(keyless_gpu_server):
+    """A catalog route's own key pools under the provider; disabled, it is in no list."""
+    client, op_store, _route_executor, _fake_routewise, verify_mock = keyless_gpu_server
+    # The fixture's catalog adapters carry their own key, as a catalog route can.
+    catalog = _compat_adapter(
+        provider="gpu-box",
+        endpoint_id="qwen3-8b:catalog-api",
+        base_url=GPU_SERVER_URL,
+        provider_model_id="Qwen/Qwen3-8B",
+    )
+    [catalog_key] = catalog.config.api_keys
+    dynamic_keys.register_adapter_for_provider("gpu-box", catalog)
+    key_hash = dynamic_keys.env_key_hash(catalog_key)
+    dynamic_keys.disable_env_key_for_provider("gpu-box", catalog_key, key_hash)
+    op_store.list_disabled_provider_env_key_hashes.return_value = {key_hash}
+    assert dynamic_keys.env_key_candidates("gpu-box") == []
+
+    response = await _gpu_server_route(client, "add-route")
+
+    assert response.status_code == 400, response.text
+    assert response.json()["detail"] == "No API keys configured for provider 'gpu-box'"
     verify_mock.assert_not_awaited()
 
 

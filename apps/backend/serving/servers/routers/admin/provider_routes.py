@@ -2071,36 +2071,55 @@ async def _withhold_disabled_keys(
 
 
 async def _serves_without_keys(op_store, key_provider: str) -> bool:
-    """Whether *key_provider* is a custom provider that was given no API key at all.
+    """Whether *key_provider* is a custom provider recorded as taking no API key.
 
     Such a provider is a server that takes none -- a vLLM or SGLang engine
-    started without ``--api-key``, Ollama -- which an administrator added
+    started without ``--api-key``, Ollama -- which an administrator created
     without a key (``POST /admin/provider-definitions``), so its routes send
     no ``Authorization`` header. A key added later on the Keys tab joins every
     such route's adapter, which promotes it to a key pool
     (``dynamic_keys.add_key_to_provider``).
 
-    Only a custom provider qualifies: a built-in one is an API that needs its
-    key. Nor does one with any key row, disabled ones included: disabling a
-    provider's last key stops its routes, and must not leave them sending
-    requests without one. Nor does one the environment gives a key, which
-    pools under its name whether or not it is disabled.
+    It is a recorded choice, never inferred from a provider having no key now,
+    which is also what a provider whose last key was deleted, or a backup
+    restored without its secrets, looks like. So all of these must hold:
+
+    - it is a custom provider registered here: a built-in one is an API that
+      needs its key;
+    - its definition row, read now rather than from this process's registry,
+      which another process may have left stale, is active and has
+      ``serves_without_key``. Adding a key row clears that for good
+      (the ``provider_key_added`` trigger);
+    - it has no key row, disabled ones included: disabling a provider's last
+      key stops its routes;
+    - no environment or catalog key pools under its name, and none has been
+      disabled or removed: once disabled, such a key is in no pool and no
+      adapter's candidates, only in ``disabled_provider_env_keys``.
 
     Raises:
-        HTTPException: 503 when the provider's key rows cannot be read.
+        HTTPException: 503 when the provider's definition or keys cannot be read.
     """
     if provider_registry.get_provider_definition(key_provider) is None:
         return False
     if dynamic_keys.env_key_candidates(key_provider):
         return False
     try:
-        rows = await op_store.list_provider_keys(key_provider)
+        definition = await op_store.get_provider_definition(key_provider)
+        if (
+            definition is None
+            or definition.status != "active"
+            or getattr(definition, "serves_without_key", None) is not True
+        ):
+            return False
+        if await op_store.list_provider_keys(key_provider):
+            return False
+        disabled_env_keys = await op_store.list_disabled_provider_env_key_hashes(key_provider)
     except Exception as exc:
         raise HTTPException(
             status_code=503,
             detail=f"Failed to load provider keys for {key_provider}: {exc}",
         ) from exc
-    return not rows
+    return not disabled_env_keys
 
 
 async def _resolve_key_material(
@@ -2170,8 +2189,24 @@ async def _api_key_ref(
     *,
     key_provider: str,
     api_key_id: str | None,
+    sends_no_key: bool = False,
 ) -> ProviderRouteApiKeyRef:
+    """The key a route lists: the one it is bound to, or its provider's.
+
+    *sends_no_key* says the route's live adapter holds no key at all
+    (:func:`_sends_no_key`), as a route to a custom provider serving without
+    one does; a route bound to no key then lists ``No key``, which is what it
+    sends, rather than its provider's keys.
+    """
     if api_key_id is None:
+        if sends_no_key:
+            return ProviderRouteApiKeyRef(
+                id=None,
+                provider=key_provider,
+                label="No key",
+                key_prefix=None,
+                source="none",
+            )
         return ProviderRouteApiKeyRef(
             id=None,
             provider=key_provider,
@@ -3546,6 +3581,15 @@ def _replace_route_entries(
         raise
 
 
+def _sends_no_key(adapter: Any) -> bool:
+    """Whether a route's *adapter* holds no key at all: no key pool and no configured key.
+
+    An adapter with a pool sends one of the pool's keys, or refuses while the
+    pool is empty; one with a configured key sends that.
+    """
+    return getattr(adapter, "_key_pool", None) is None and not _route_secrets(adapter)
+
+
 def _joins_provider_keys(adapter: Any) -> bool:
     """Whether a runtime route's *adapter* registers for its provider's keys.
 
@@ -3557,7 +3601,7 @@ def _joins_provider_keys(adapter: Any) -> bool:
     """
     if getattr(adapter, "_key_pool", None) is not None:
         return True
-    return callable(getattr(adapter, "add_runtime_key", None)) and not _route_secrets(adapter)
+    return callable(getattr(adapter, "add_runtime_key", None)) and _sends_no_key(adapter)
 
 
 def _unregister_dynamic_adapter(adapter: Any) -> None:
@@ -4439,12 +4483,24 @@ async def _verify_dry_run(
             error="the provider's keys do not go to this scheme, host and port",
         )
         origin = _url_origin(prepared.base_url)
+        where = _origin_text(origin) if origin else prepared.base_url
+        save_instead = (
+            "Save the route instead: saving asks you to confirm, checks it against the "
+            "upstream the same way, and the audit log records where it points."
+        )
+        if not _route_secrets(prepared.adapter):
+            # A route that holds no key sends none now, but a key added for its
+            # provider later joins it, so the rule is the same; the words differ.
+            raise HTTPException(
+                status_code=422,
+                detail=f"No route of {prepared.key_provider} goes to {where}. This route "
+                f"sends no API key, but a key added for {prepared.key_provider} later would be "
+                f"sent there. {save_instead}",
+            )
         raise HTTPException(
             status_code=422,
-            detail=f"Verify would send {prepared.key_provider}'s stored API keys to "
-            f"{_origin_text(origin) if origin else prepared.base_url}, where no route of that "
-            "provider sends them. Save the route instead: saving asks you to confirm, checks it "
-            "against the upstream the same way, and the audit log records where it points.",
+            detail=f"Verify would send {prepared.key_provider}'s stored API keys to {where}, "
+            f"where no route of that provider sends them. {save_instead}",
         )
     await _audited_check(op_store, actor, model_id=model_id, route_id=route_id, prepared=prepared)
 
@@ -5055,6 +5111,7 @@ async def _route_row(
         op_store,
         key_provider=target.key_provider,
         api_key_id=api_key_id,
+        sends_no_key=_sends_no_key(adapter),
     )
     base_url = (
         str(effective_override["base_url"]) if effective_override else str(adapter.config.base_url)

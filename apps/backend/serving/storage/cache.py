@@ -2612,6 +2612,7 @@ class CachedOperationalStore(OperationalStore):
         default_base_url: str,
         created_by: str | None,
         status: str = "active",
+        serves_without_key: bool | None = None,
     ) -> ProviderDefinitionRow:
         """Delegate to wrapped store."""
         return await self._store.upsert_provider_definition(
@@ -2621,6 +2622,7 @@ class CachedOperationalStore(OperationalStore):
             default_base_url=default_base_url,
             created_by=created_by,
             status=status,
+            serves_without_key=serves_without_key,
         )
 
     async def delete_provider_definition(self, provider: str) -> bool:

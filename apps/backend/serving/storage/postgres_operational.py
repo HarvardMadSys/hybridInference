@@ -6486,7 +6486,11 @@ class PostgresOperationalStore(
         key_id: str | None = None,
         min_role: str = "free",
     ) -> str:
-        """Insert a new provider API key row. Returns the row uuid."""
+        """Insert a new provider API key row. Returns the row uuid.
+
+        The ``provider_key_added`` trigger clears the provider definition's
+        ``serves_without_key`` in the same transaction.
+        """
         import uuid
 
         if key_id is None:
@@ -6511,45 +6515,24 @@ class PostgresOperationalStore(
         """Return provider definitions, overrides, and disabled markers."""
         async with self._pool.acquire() as conn:
             rows = await conn.fetch(
-                "SELECT provider, display_name, adapter_kind, default_base_url, "
-                "status, created_at, updated_at "
+                f"SELECT {_PROVIDER_DEFINITION_COLUMNS} "
                 "FROM provider_definitions "
                 "ORDER BY display_name ASC, provider ASC"
             )
-        return [
-            ProviderDefinitionRow(
-                provider=r["provider"],
-                display_name=r["display_name"],
-                adapter_kind=r["adapter_kind"],
-                default_base_url=r["default_base_url"],
-                status=r["status"],
-                created_at=r["created_at"],
-                updated_at=r["updated_at"],
-            )
-            for r in rows
-        ]
+        return [_provider_definition_row(r) for r in rows]
 
     async def get_provider_definition(self, provider: str) -> ProviderDefinitionRow | None:
         """Return one provider definition or override."""
         async with self._pool.acquire() as conn:
             row = await conn.fetchrow(
-                "SELECT provider, display_name, adapter_kind, default_base_url, "
-                "status, created_at, updated_at "
+                f"SELECT {_PROVIDER_DEFINITION_COLUMNS} "
                 "FROM provider_definitions "
                 "WHERE provider = $1",
                 provider,
             )
         if row is None:
             return None
-        return ProviderDefinitionRow(
-            provider=row["provider"],
-            display_name=row["display_name"],
-            adapter_kind=row["adapter_kind"],
-            default_base_url=row["default_base_url"],
-            status=row["status"],
-            created_at=row["created_at"],
-            updated_at=row["updated_at"],
-        )
+        return _provider_definition_row(row)
 
     async def upsert_provider_definition(
         self,
@@ -6560,39 +6543,43 @@ class PostgresOperationalStore(
         default_base_url: str,
         created_by: str | None,
         status: str = "active",
+        serves_without_key: bool | None = None,
     ) -> ProviderDefinitionRow:
-        """Create or update a provider definition or override."""
+        """Create or update a provider definition or override.
+
+        ``serves_without_key`` True is recorded only while the provider has no
+        key row, judged in the same statement, so a provider that was given a
+        key is never marked as one that takes none. False clears the mark; None
+        keeps an existing row's (a new row gets False).
+        """
         async with self._pool.acquire() as conn:
             row = await conn.fetchrow(
                 "INSERT INTO provider_definitions "
                 "(provider, display_name, adapter_kind, default_base_url, status, "
-                "created_by, updated_by) "
-                "VALUES ($1, $2, $3, $4, $6, $5, $5) "
+                "created_by, updated_by, serves_without_key) "
+                "VALUES ($1, $2, $3, $4, $6, $5, $5, "
+                "COALESCE($7::boolean, FALSE) AND NOT EXISTS "
+                "(SELECT 1 FROM provider_api_keys WHERE provider = $1)) "
                 "ON CONFLICT (provider) DO UPDATE SET "
                 "display_name = EXCLUDED.display_name, "
                 "adapter_kind = EXCLUDED.adapter_kind, "
                 "default_base_url = EXCLUDED.default_base_url, "
                 "status = $6, "
                 "updated_by = EXCLUDED.updated_by, "
-                "updated_at = NOW() "
-                "RETURNING provider, display_name, adapter_kind, default_base_url, "
-                "status, created_at, updated_at",
+                "updated_at = NOW(), "
+                "serves_without_key = CASE WHEN $7::boolean IS NULL "
+                "THEN provider_definitions.serves_without_key "
+                "ELSE EXCLUDED.serves_without_key END "
+                f"RETURNING {_PROVIDER_DEFINITION_COLUMNS}",
                 provider,
                 display_name,
                 adapter_kind,
                 default_base_url,
                 created_by,
                 status,
+                serves_without_key,
             )
-        return ProviderDefinitionRow(
-            provider=row["provider"],
-            display_name=row["display_name"],
-            adapter_kind=row["adapter_kind"],
-            default_base_url=row["default_base_url"],
-            status=row["status"],
-            created_at=row["created_at"],
-            updated_at=row["updated_at"],
-        )
+        return _provider_definition_row(row)
 
     async def delete_provider_definition(self, provider: str) -> bool:
         """Delete a custom provider definition."""
@@ -6935,6 +6922,27 @@ class PostgresOperationalStore(
                 "ORDER BY provider ASC, key_hash ASC"
             )
         return [(r["provider"], r["key_hash"], r["key_prefix"], r["min_role"]) for r in rows]
+
+
+#: The ``provider_definitions`` columns :func:`_provider_definition_row` reads.
+_PROVIDER_DEFINITION_COLUMNS = (
+    "provider, display_name, adapter_kind, default_base_url, status, "
+    "created_at, updated_at, serves_without_key"
+)
+
+
+def _provider_definition_row(row: Any) -> ProviderDefinitionRow:
+    """A ``provider_definitions`` row read with :data:`_PROVIDER_DEFINITION_COLUMNS`."""
+    return ProviderDefinitionRow(
+        provider=row["provider"],
+        display_name=row["display_name"],
+        adapter_kind=row["adapter_kind"],
+        default_base_url=row["default_base_url"],
+        status=row["status"],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+        serves_without_key=bool(row["serves_without_key"]),
+    )
 
 
 def _mask_provider_key(api_key: str) -> str:

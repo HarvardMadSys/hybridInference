@@ -14,6 +14,7 @@ accepted; its failure detail is what the admin reads, so it is checked too.
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime
 from typing import Any
 
 import aiohttp
@@ -22,6 +23,7 @@ from fastapi import HTTPException
 
 from serving.adapters import dynamic_keys
 from serving.servers.routers.admin import provider_routes
+from serving.storage.base import ProviderDefinitionRow
 
 pytestmark = pytest.mark.asyncio
 
@@ -29,6 +31,7 @@ ENV_A = "sk-env-aaaaaaaaaaaaaaaa"
 ENV_B = "sk-env-bbbbbbbbbbbbbbbb"
 POOL_P = "sk-pool-pppppppppppppppp"
 DB_C = "sk-db-cccccccccccccccccc"
+NOW = datetime(2026, 12, 11, tzinfo=UTC)
 
 
 class Store:
@@ -170,13 +173,37 @@ async def test_an_unreadable_store_is_a_503_not_a_smaller_key_set(keys, fail, de
 # --- a custom provider given no key: a server that takes none ----------------------
 
 
-class KeyRowsStore(Store):
-    """A store whose Keys tab lists *listed* rows for the provider, enabled or not."""
+def _definition(*, serves_without_key: bool, status: str = "active") -> ProviderDefinitionRow:
+    return ProviderDefinitionRow(
+        provider="gpu-box",
+        display_name="GPU box",
+        adapter_kind="openai_compat",
+        default_base_url="http://10.20.30.40:8000/v1",
+        status=status,
+        created_at=NOW,
+        updated_at=NOW,
+        serves_without_key=serves_without_key,
+    )
 
-    def __init__(self, *, listed=(), **kwargs):
+
+class KeyRowsStore(Store):
+    """A store whose Keys tab lists *listed* rows for the provider, enabled or not.
+
+    Its definition row is *definition*: by default one created without a key.
+    """
+
+    def __init__(self, *, listed=(), definition=None, **kwargs):
         super().__init__(**kwargs)
         self.listed = list(listed)
+        self.definition = _definition(serves_without_key=True) if definition is None else definition
         self.listings: list[str] = []
+
+    async def get_provider_definition(self, provider):
+        if "definition" in self.fail:
+            raise RuntimeError("definitions down")
+        if self.definition is False or provider != "gpu-box":
+            return None
+        return self.definition
 
     async def list_provider_keys(self, provider):
         self.listings.append(provider)
@@ -201,32 +228,65 @@ async def _gpu_box_refusal(store) -> tuple[int, str]:
     return caught.value.status_code, caught.value.detail
 
 
-async def test_a_custom_provider_given_no_key_serves_without_one(keys, gpu_box):
+NO_KEYS = (400, "No API keys configured for provider 'gpu-box'")
+
+
+async def test_a_custom_provider_created_without_a_key_serves_without_one(keys, gpu_box):
     assert await _resolve(KeyRowsStore(), provider="gpu-box") == (None, None)
+
+
+async def test_a_custom_provider_created_with_a_key_needs_one_once_it_is_gone(keys, gpu_box):
+    """Its last key deleted, a provider created with one is refused, not served without one."""
+    store = KeyRowsStore(definition=_definition(serves_without_key=False))
+
+    assert await _gpu_box_refusal(store) == NO_KEYS
+    assert store.listings == []  # decided by its definition, before its keys
+
+
+@pytest.mark.parametrize(
+    "definition",
+    [False, _definition(serves_without_key=True, status="disabled")],
+    ids=["no-row", "disabled-row"],
+)
+async def test_a_definition_the_database_no_longer_has_active_is_refused(keys, gpu_box, definition):
+    """The registry here may be stale: the row read now decides."""
+    assert await _gpu_box_refusal(KeyRowsStore(definition=definition)) == NO_KEYS
 
 
 async def test_a_custom_provider_whose_keys_are_all_disabled_is_refused(keys, gpu_box):
     """Disabling the last key stops a provider's routes; it never sends requests without one."""
     store = KeyRowsStore(listed=["a disabled row"])
 
-    assert await _gpu_box_refusal(store) == (400, "No API keys configured for provider 'gpu-box'")
+    assert await _gpu_box_refusal(store) == NO_KEYS
 
 
 async def test_a_custom_provider_the_environment_gives_a_key_is_refused(keys, gpu_box):
     # A settings key by the provider's name pools under it, disabled or not.
     keys["settings"] = [ENV_A]
 
-    assert await _gpu_box_refusal(KeyRowsStore(disabled=[ENV_A])) == (
-        400,
-        "No API keys configured for provider 'gpu-box'",
-    )
+    assert await _gpu_box_refusal(KeyRowsStore(disabled=[ENV_A])) == NO_KEYS
 
 
-async def test_a_custom_providers_unreadable_key_rows_are_a_503(keys, gpu_box):
-    assert await _gpu_box_refusal(KeyRowsStore(fail={"listed"})) == (
-        503,
-        "Failed to load provider keys for gpu-box: key rows down",
-    )
+async def test_a_custom_provider_whose_catalog_key_was_disabled_is_refused(keys, gpu_box):
+    """A disabled catalog key is in no pool and no candidate list, only in its tombstone."""
+    # Once disabled, the catalog route's key left its adapter's pool, and the
+    # adapter's statics are no candidates once it has one: nothing lists it.
+    assert dynamic_keys.env_key_candidates("gpu-box") == []
+
+    assert await _gpu_box_refusal(KeyRowsStore(disabled=[ENV_A])) == NO_KEYS
+
+
+@pytest.mark.parametrize(
+    ("fail", "detail"),
+    [
+        ("definition", "Failed to load provider keys for gpu-box: definitions down"),
+        ("listed", "Failed to load provider keys for gpu-box: key rows down"),
+    ],
+)
+async def test_a_custom_providers_unreadable_definition_or_key_rows_are_a_503(
+    keys, gpu_box, fail, detail
+):
+    assert await _gpu_box_refusal(KeyRowsStore(fail={fail})) == (503, detail)
 
 
 async def test_a_built_in_provider_given_no_key_is_refused_unasked(keys, gpu_box):

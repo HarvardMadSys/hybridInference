@@ -211,6 +211,12 @@ async def admin_client(monkeypatch):
     )
     op_store.list_disabled_provider_env_key_hashes = AsyncMock(return_value=set())
     op_store.list_removed_provider_env_key_hashes = AsyncMock(return_value=set())
+    # Tier reservations: none, read as the store reads them, so a route install
+    # loads them rather than logging that it could not.
+    op_store.list_provider_env_key_min_roles = AsyncMock(return_value={})
+    op_store.list_provider_key_min_roles = AsyncMock(return_value={})
+    # No custom provider's definition row unless a test gives one.
+    op_store.get_provider_definition = AsyncMock(return_value=None)
     op_store.get_user_by_id = AsyncMock(return_value=None)
     op_store.create_audit_log = AsyncMock()
 

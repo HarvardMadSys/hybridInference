@@ -3,9 +3,9 @@
 **Connect GPU server** asks the server for its model list (``GET <Base URL>/models``)
 before anything is saved, so the administrator can pick the models to serve.
 The request is the probe's sibling and keeps its guards: a Base URL that passes
-``_validate_base_url``, the connect-time address guard, no redirect followed, a
-bounded read, and an answer quoted only as the message of an API's error
-envelope, with the key masked.
+``_validate_base_url`` and holds no ``?`` or ``#``, the connect-time address
+guard, no redirect followed, a bounded read, and an answer quoted only as the
+message of an API's error envelope, with the key masked.
 
 The base-URL validator is replaced here by one that accepts this test's local
 server only, except where a test is about the validator and the request together.
@@ -160,6 +160,100 @@ async def test_each_server_kind_reports_its_context_window_its_own_way(upstream)
     ]
 
 
+#: What llama-server answers for ``GET /v1/models``: the context only in ``meta``.
+LLAMA_SERVER_MODEL = {
+    "id": "Qwen3-8B-Q4_K_M.gguf",
+    "aliases": [],
+    "tags": [],
+    "object": "model",
+    "created": 1765400000,
+    "owned_by": "llamacpp",
+    "meta": {
+        "vocab_type": 2,
+        "n_vocab": 151936,
+        "n_ctx": 8192,
+        "n_ctx_train": 40960,
+        "n_embd": 4096,
+        "n_params": 8190735360,
+        "size": 5027783488,
+        "ftype": 15,
+    },
+}
+
+
+@pytest.mark.asyncio
+async def test_llama_server_reports_the_context_a_request_gets(upstream):
+    """``meta.n_ctx`` is one slot's context; ``n_ctx_train`` can be larger and is not read."""
+    upstream.handler = lambda request: web.json_response(
+        {
+            "data": [
+                LLAMA_SERVER_MODEL,
+                {"id": "trained-only", "meta": {"n_ctx_train": 40960}},
+                {"id": "flag", "meta": {"n_ctx": True}},
+                {"id": "nonsense", "meta": {"n_ctx": "8k"}},
+                {"id": "empty", "meta": {"n_ctx": 0}},
+                {"id": "unbounded", "meta": {"n_ctx": 10**12}},
+                {"id": "meta-not-an-object", "meta": [8192]},
+                # A field at the top wins, as for any other server.
+                {"id": "top-level-first", "context_length": 4096, "meta": {"n_ctx": 8192}},
+            ]
+        }
+    )
+
+    result = await _discover(upstream)
+
+    assert [(model.id, model.owned_by, model.context_length) for model in result.models] == [
+        ("Qwen3-8B-Q4_K_M.gguf", "llamacpp", 8192),
+        ("trained-only", None, None),
+        ("flag", None, None),
+        ("nonsense", None, None),
+        ("empty", None, None),
+        ("unbounded", None, None),
+        ("meta-not-an-object", None, None),
+        ("top-level-first", None, 4096),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_lora_adapter_runs_in_its_base_models_context(upstream):
+    """vLLM and SGLang list an adapter with ``max_model_len: null`` and its base as ``parent``."""
+    base = {**VLLM_MODEL, "id": "Qwen/Qwen3-8B"}
+    upstream.handler = lambda request: web.json_response(
+        {
+            "data": [
+                # Listed before its base model: the order does not matter.
+                {"id": "early-lora", "max_model_len": None, "parent": "Qwen/Qwen3-8B"},
+                base,
+                {
+                    "id": "sql-lora",
+                    "object": "model",
+                    "owned_by": "vllm",
+                    "root": "/loras/sql",
+                    "parent": "Qwen/Qwen3-8B",
+                    "max_model_len": None,
+                },
+                {"id": "own-window", "max_model_len": 4096, "parent": "Qwen/Qwen3-8B"},
+                {"id": "unlisted-parent", "max_model_len": None, "parent": "Qwen/Qwen3-32B"},
+                {"id": "parent-without-one", "parent": "unlisted-parent"},
+                {"id": "parent-not-a-name", "parent": {"id": "Qwen/Qwen3-8B"}},
+            ]
+        }
+    )
+
+    result = await _discover(upstream)
+
+    assert [(model.id, model.context_length) for model in result.models] == [
+        ("early-lora", 32768),
+        ("Qwen/Qwen3-8B", 32768),
+        ("sql-lora", 32768),
+        ("own-window", 4096),
+        ("unlisted-parent", None),
+        # Only a window the list reports for the parent itself is taken.
+        ("parent-without-one", None),
+        ("parent-not-a-name", None),
+    ]
+
+
 @pytest.mark.asyncio
 async def test_entries_without_a_usable_id_are_skipped_and_repeats_listed_once(upstream):
     upstream.handler = lambda request: web.json_response(
@@ -185,6 +279,63 @@ async def test_entries_without_a_usable_id_are_skipped_and_repeats_listed_once(u
         ("meta-llama/Llama-3.1-8B-Instruct", "sglang"),
         ("owner-is-not-text", None),
         ("long-owner", "o" * provider_definitions.MAX_OWNED_BY_CHARS),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_an_id_that_could_show_as_another_is_skipped_and_an_owner_loses_such_characters(
+    upstream,
+):
+    """Control and format characters (Unicode Cc and Cf) can make one id look like another.
+
+    ``gpt\\u202e-4o`` shows its tail reversed and ``gpt\\u200b-4o`` as ``gpt-4o``.
+    A lone surrogate (Cs) cannot be sent in a UTF-8 answer at all.
+    """
+    upstream.handler = lambda request: web.json_response(
+        {
+            "data": [
+                {"id": "gpt\u202e-4o"},  # right-to-left override
+                {"id": "gpt\u200b-4o"},  # zero-width space
+                {"id": "\ufeffgpt-4o"},  # byte order mark
+                {"id": "gpt\u2060-4o"},  # word joiner
+                {"id": "gpt\x1b[8m-4o"},  # escape
+                {"id": "gpt\x85-4o"},  # next line, a C1 control
+                {"id": "gpt\x9b-4o"},  # control sequence introducer, C1
+                {"id": "gpt\ud800-4o"},  # lone surrogate
+                {"id": "gpt-4o", "owned_by": "a\x01b\u200bc\u202ed\x7fe\udfff"},
+                {"id": "line-break", "owned_by": "team\nlab\t"},
+                {"id": "nothing-left", "owned_by": "\u200b\u202e\x01"},
+            ]
+        }
+    )
+
+    result = await _discover(upstream)
+
+    assert [(model.id, model.owned_by) for model in result.models] == [
+        ("gpt-4o", "abcde"),
+        # A line break or tab reads as a space, as in any one-line text.
+        ("line-break", "team lab"),
+        ("nothing-left", None),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_list_holding_a_lone_surrogate_still_answers_with_the_rest(admin_client, upstream):
+    """Through the endpoint: such an id, returned, would turn the whole answer into a 500."""
+    client, _op_store, _route_executor, _fake_routewise, _verify_mock = admin_client
+    upstream.handler = lambda request: web.json_response(
+        {"data": [{"id": "broken\ud800"}, {"id": "Qwen/Qwen3-8B", "owned_by": "lab\udfff"}]}
+    )
+
+    response = await client.post(
+        "/admin/provider-definitions/discover",
+        json={"default_base_url": upstream.base_url},
+        headers=AUTH,
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["models"] == [
+        {"id": "Qwen/Qwen3-8B", "owned_by": "lab", "context_length": None}
     ]
 
 
@@ -365,6 +516,42 @@ async def test_a_base_url_that_names_the_chat_endpoint_is_refused(upstream):
 
     assert refused.status_code == 422
     assert upstream.requests == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("suffix", ["?", "#", "/?", "?#", "?x=1", "#/models"])
+async def test_a_base_url_with_a_query_or_fragment_is_refused_before_any_request(upstream, suffix):
+    """``/v1?`` would ask for ``/v1?/models``: ``/v1``, with the path as its query."""
+    refused = await _refused(upstream, default_base_url=upstream.base_url + suffix)
+
+    assert (refused.status_code, refused.detail) == (
+        422,
+        "base_url must not include a query or fragment",
+    )
+    assert upstream.requests == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "http://10.20.30.40:8000/v1?",
+        "http://10.20.30.40:8000/v1#",
+        # Refused by the shared validator too, and told the same way here.
+        "http://10.20.30.40:8000/v1?key=x",
+    ],
+)
+async def test_the_endpoint_refuses_a_base_url_with_a_query_or_fragment(admin_client, base_url):
+    client, _op_store, _route_executor, _fake_routewise, _verify_mock = admin_client
+
+    response = await client.post(
+        "/admin/provider-definitions/discover",
+        json={"default_base_url": base_url},
+        headers=AUTH,
+    )
+
+    assert response.status_code == 422
+    assert response.json() == {"detail": "base_url must not include a query or fragment"}
 
 
 @pytest.mark.asyncio
