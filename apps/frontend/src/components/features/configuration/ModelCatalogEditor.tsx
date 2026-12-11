@@ -13,6 +13,7 @@ import {
 } from '@/components/features/admin/adminStyles';
 import { Select } from '@/components/ui/Select';
 import type { ConfigEntry } from '@/lib/api/config';
+import { STANDARD_EFFORT_LEVELS } from '@/lib/utils/reasoningEffort';
 
 import { currentInput, type ConfigDraft } from './configDrafts';
 import {
@@ -689,7 +690,7 @@ function ModelCard({
                 format={() => listAt(model, 'reasoning_efforts')}
                 parse={(text) => ({ value: parseList(text) })}
                 placeholder="low, medium, high"
-                hint="Levels clients may ask for, if any."
+                hint={`Levels clients may ask for, if any. Standard names: ${STANDARD_EFFORT_LEVELS.join(', ')}.`}
                 onValue={(value) => set('reasoning_efforts', value)}
                 onError={(error) => onFieldError('reasoning_efforts', error)}
               />

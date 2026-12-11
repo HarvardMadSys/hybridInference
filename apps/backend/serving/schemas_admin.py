@@ -2861,6 +2861,10 @@ class ProviderRouteItem(BaseModel):
     # The public levels this route delivers, as the model listings read it from
     # the live route: a list (maybe empty), or ``None`` when it is unknown.
     reasoning_efforts_published: list[str] | None = None
+    # The public levels the model listings publish for the whole model now
+    # (``model_effort_domain`` over its live routes): only the levels every
+    # route delivers, or ``None`` when any route's are unknown.
+    model_reasoning_efforts_published: list[str] | None = None
     reasoning_effort_source: Literal["preset", "override", "configured", "unknown"] = "unknown"
     reasoning_effort_preset_label: str | None = None
 
