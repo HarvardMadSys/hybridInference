@@ -1,10 +1,19 @@
 'use client';
 
 import Link from 'next/link';
-import { FormEvent, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  FormEvent,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+  type RefObject,
+} from 'react';
 import type {
   DiscoveredProviderModel,
   DiscoverProviderModelsResponse,
+  ProviderDefinitionItem,
   RuntimeModelCapabilities,
 } from '@/lib/api/admin';
 import {
@@ -13,42 +22,57 @@ import {
   createProviderRouteModel,
   discoverProviderModels,
   listProviderRoutes,
+  probeProviderDefinition,
 } from '@/lib/api/admin';
 import { useAccountToast } from '@/lib/hooks/useAccountToast';
 import { useMoney } from '@/lib/hooks/useMoney';
 import { APIError, conflictMessage, getErrorMessage } from '@/lib/utils/errors';
+import { ReauthPassword, useConfirmMode } from '@/components/features/admin/confirm/ReauthPassword';
 import {
-  ReauthPassword,
-  useConfirmsWithoutPassword,
-} from '@/components/features/admin/confirm/ReauthPassword';
-import { useSpendAdminSso } from '@/components/features/admin/confirm/adminSsoReauth';
+  useAdminSsoReauth,
+  useSpendAdminSso,
+} from '@/components/features/admin/confirm/adminSsoReauth';
 import { useConfirmAction } from '@/components/features/admin/confirm/useConfirmAction';
 import { withoutSecret } from '@/components/features/admin/confirm/withoutSecret';
 import {
   BUTTON_PRIMARY,
   BUTTON_SECONDARY,
   CHECKBOX,
+  FIELD_INVALID,
 } from '@/components/features/admin/adminStyles';
 import { ADMIN_MODELS_PATH, ADMIN_ROUTING_PATH } from '@/components/features/configuration/paths';
+import { canonicalBaseUrl, PROVIDER_SLUG_PATTERN, slugify, typedSlug } from './providerFields';
 
 /** The largest context window or output a route may declare (`RUNTIME_MODEL_MAX_TOKENS`). */
 const MAX_TOKENS = 10_000_000;
 /** A new model's output cap unless the administrator sets another. */
 const DEFAULT_MAX_OUTPUT = 8192;
+/** The longest gateway model ID (`model_id` in `CreateProviderRouteModelRequest`). */
+const MAX_MODEL_ID_LENGTH = 255;
+/** The longest name a provider can have (`PROVIDER_DISPLAY_NAME_MAX_LENGTH`). */
+const MAX_SERVER_NAME_LENGTH = 120;
+/** The console's playground. It reads no model from its address, so the link names none. */
+const PLAYGROUND_PATH = '/dashboard/playground';
 
 const INPUT =
   'mt-1 w-full rounded-lg border border-gray-200 bg-white px-3 py-2 text-[13px] focus:border-gray-400 focus:outline-none disabled:cursor-not-allowed disabled:opacity-60';
 const LABEL = 'block text-[12px] font-medium text-gray-500';
 const HELP = 'mt-1 text-[11px] leading-5 text-gray-500';
+const PROBLEM = 'mt-1 text-[11px] leading-5 text-red-600 [overflow-wrap:anywhere]';
+const NOTICE =
+  'rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[12px] text-amber-900';
 
-/** A provider slug from a display name, in the form the gateway accepts. */
-export function slugify(value: string): string {
-  return value
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9_-]+/g, '_')
-    .replace(/^_+|_+$/g, '')
-    .slice(0, 64);
+/** Each step's heading names the dialog. */
+const TITLE_ID = 'gpu-server-dialog-title';
+const CONTEXT_HELP_ID = 'gpu-model-context-help';
+
+function inputClass(invalid: boolean, extra = ''): string {
+  return [INPUT, invalid ? FIELD_INVALID : '', extra].filter(Boolean).join(' ');
+}
+
+/** The ids an input is described by, leaving out those that do not apply. */
+function describedBy(...ids: (string | false | null | undefined)[]): string | undefined {
+  return ids.filter(Boolean).join(' ') || undefined;
 }
 
 /**
@@ -66,6 +90,11 @@ export function suggestedModelId(servedId: string): string {
   return id || 'model';
 }
 
+/** Whether the gateway keeps an ID for its auto models (`is_auto_model_id`): `auto` and `auto-…`. */
+function isAutoModelId(id: string): boolean {
+  return id === 'auto' || id.startsWith('auto-');
+}
+
 function wholeNumber(value: string): number | null {
   const trimmed = value.trim();
   if (!/^\d+$/.test(trimmed)) return null;
@@ -79,6 +108,74 @@ function priceValid(value: string): boolean {
   const parsed = Number(trimmed);
   return Number.isFinite(parsed) && parsed >= 0;
 }
+
+// ---------------------------------------------------------------------------
+// Step 1: the server
+// ---------------------------------------------------------------------------
+
+type ServerField = 'name' | 'slug' | 'baseUrl';
+
+/** What step 1 refuses, beside the field each refusal concerns. */
+type ServerProblems = Partial<Record<ServerField, string>>;
+
+const SERVER_FIELDS: readonly ServerField[] = ['name', 'slug', 'baseUrl'];
+const SERVER_FIELD_IDS: Record<ServerField, string> = {
+  name: 'gpu-server-name',
+  slug: 'gpu-server-slug',
+  baseUrl: 'gpu-server-base-url',
+};
+
+/** The listed provider whose Base URL names the same server, if one does. */
+function providerAt(
+  baseUrl: string,
+  providers: readonly ProviderDefinitionItem[],
+): ProviderDefinitionItem | undefined {
+  const server = canonicalBaseUrl(baseUrl);
+  if (server == null) return undefined;
+  return providers.find((item) => canonicalBaseUrl(item.default_base_url) === server);
+}
+
+/**
+ * Why a server one provider already connects is refused: a second provider
+ * for it would give its routes the IDs they have already.
+ */
+function alreadyConnected(owner: ProviderDefinitionItem): string {
+  return (
+    `${owner.display_name} (${owner.provider}) already connects to this Base URL. Add more of ` +
+    `that server's models under Routing → Routes, with the provider ${owner.provider}. ` +
+    'Connecting the same server again cannot work: its routes would get the same IDs.'
+  );
+}
+
+/** What step 1 refuses before the server is asked anything. */
+function serverProblems(
+  fields: { name: string; slug: string; baseUrl: string },
+  providers: readonly ProviderDefinitionItem[],
+): ServerProblems {
+  const problems: ServerProblems = {};
+  if (fields.name.trim().length > MAX_SERVER_NAME_LENGTH) {
+    problems.name = `A server name has at most ${MAX_SERVER_NAME_LENGTH} characters.`;
+  }
+  const slug = fields.slug.trim();
+  const named = providers.find((item) => item.provider === slug);
+  if (named) problems.slug = `${named.display_name} already uses the slug ${slug}. Choose another.`;
+  const url = fields.baseUrl.trim();
+  if (!/^https?:\/\//i.test(url)) {
+    problems.baseUrl =
+      'Start the Base URL with http:// or https://. An engine that serves plain HTTP needs ' +
+      'http://: the gateway otherwise assumes https, and the TLS handshake fails.';
+  } else if (/[?#]/.test(url)) {
+    problems.baseUrl = 'A Base URL cannot include a query or fragment (? or #).';
+  } else {
+    const owner = providerAt(url, providers);
+    if (owner) problems.baseUrl = alreadyConnected(owner);
+  }
+  return problems;
+}
+
+// ---------------------------------------------------------------------------
+// Step 2: the models
+// ---------------------------------------------------------------------------
 
 /** One model the server lists, and how the administrator would serve it. */
 interface ModelChoice {
@@ -105,19 +202,65 @@ function choiceFor(served: DiscoveredProviderModel, selected: boolean): ModelCho
   };
 }
 
-/** Why a chosen model cannot be connected as it stands, or null. */
-function choiceProblem(choice: ModelChoice, chosenIds: Map<string, number>): string | null {
+/**
+ * The choices for the models a server lists: a model listed before keeps the
+ * administrator's edits, matched by the name it is served under, and a new
+ * one gets a fresh choice. A model is chosen for the administrator only when
+ * it is the only one listed and its suggested ID names no existing model:
+ * adding a route to a model others use is always their own choice.
+ */
+function keepChoices(
+  previous: readonly ModelChoice[],
+  listed: readonly DiscoveredProviderModel[],
+  existing: ReadonlySet<string> | null,
+): ModelChoice[] {
+  const before = new Map(previous.map((choice) => [choice.served.id, choice]));
+  return listed.map((served) => {
+    const kept = before.get(served.id);
+    if (kept) return { ...kept, served };
+    const onlyNewOne =
+      listed.length === 1 && existing != null && !existing.has(suggestedModelId(served.id));
+    return choiceFor(served, onlyNewOne);
+  });
+}
+
+/** A new model, or a route added to the model that has the ID already. */
+type SaveKind = 'model' | 'route';
+
+type ChoiceField = 'modelId' | 'context' | 'output';
+
+/** Why a chosen model cannot be connected as it stands, and the field to fix. */
+interface ChoiceProblem {
+  field: ChoiceField;
+  message: string;
+}
+
+function choiceProblem(
+  choice: ModelChoice,
+  chosenIds: ReadonlyMap<string, number>,
+  kind: SaveKind,
+): ChoiceProblem | null {
   const id = choice.modelId.trim();
-  if (!id) return 'Enter a gateway model ID.';
-  if (/\s/.test(id)) return 'A gateway model ID has no spaces.';
-  if ((chosenIds.get(id) ?? 0) > 1) return 'Two models cannot share a gateway model ID.';
+  const ofId = (message: string): ChoiceProblem => ({ field: 'modelId', message });
+  if (!id) return ofId('Enter a gateway model ID.');
+  if (/\s/.test(id)) return ofId('A gateway model ID has no spaces.');
+  if (id.length > MAX_MODEL_ID_LENGTH) {
+    return ofId(`A gateway model ID has at most ${MAX_MODEL_ID_LENGTH} characters.`);
+  }
+  if ((chosenIds.get(id) ?? 0) > 1) return ofId('Two models cannot share a gateway model ID.');
+  if (kind === 'model' && isAutoModelId(id)) {
+    return ofId('auto and IDs that start with auto- are reserved for auto models.');
+  }
   const context = wholeNumber(choice.contextLength);
   if (context == null || context < 1 || context > MAX_TOKENS) {
-    return 'Enter the context length in tokens.';
+    return { field: 'context', message: 'Enter the context length in tokens.' };
   }
   const output = wholeNumber(choice.maxOutput);
-  if (output == null || output < 1 || output > context) {
-    return 'Enter the max output in tokens, no more than the context length.';
+  if (output == null || output < 1) {
+    return { field: 'output', message: 'Enter the max output in tokens.' };
+  }
+  if (output > context) {
+    return { field: 'output', message: 'Max output cannot be larger than the context length.' };
   }
   return null;
 }
@@ -131,13 +274,33 @@ function capabilitiesOf(choice: ModelChoice): RuntimeModelCapabilities {
   };
 }
 
-/** What became of one chosen model. */
-interface ConnectResult {
-  modelId: string;
+// ---------------------------------------------------------------------------
+// Connect, and what became of each model
+// ---------------------------------------------------------------------------
+
+/** The server as Connect added it: what each model's save, and Try again, send. */
+interface ConnectedServer {
+  provider: string;
+  baseUrl: string;
+  prices: { prompt: string; completion: string };
+}
+
+/** One chosen model, as Connect saves it. */
+interface PlannedSave {
   servedId: string;
-  /** A new model, or a route added to a model that already existed. */
-  kind: 'model' | 'route';
+  modelId: string;
+  kind: SaveKind;
+  capabilities: RuntimeModelCapabilities;
+}
+
+/** What became of one chosen model. */
+interface ConnectResult extends PlannedSave {
   error: string | null;
+  /**
+   * Its save asked for a confirmation, which the single sign-on that confirmed
+   * the provider cannot give twice: Try again cannot save it either.
+   */
+  needsSignIn: boolean;
 }
 
 // The gateway's own reason: the shared mapping puts the sign-in pages' words in
@@ -150,6 +313,319 @@ function asksForConfirmation(err: unknown): boolean {
   return err instanceof APIError && err.code === 'ADMIN_CONFIRMATION_REQUIRED';
 }
 
+/** Why a model whose save asks for a confirmation is not saved after a single sign-on. */
+function signInSpent(identityProvider: string): string {
+  return (
+    `it needs its own confirmation, and a sign-in at ${identityProvider} confirms one change. ` +
+    'Sign in there again, then add it under Routing → Routes.'
+  );
+}
+
+// ---------------------------------------------------------------------------
+// The dialog
+// ---------------------------------------------------------------------------
+
+const FOCUSABLE =
+  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+/**
+ * A modal dialog's keys, as ConfirmDialog keeps them: Escape closes it unless
+ * `locked`, Tab and Shift+Tab stay inside it, and focus goes back where it was
+ * when it opened once it closes. A dialog drawn over this one (the code the
+ * gateway may ask for while a request waits) keeps its own keys.
+ */
+function useModalKeys(
+  open: boolean,
+  locked: boolean,
+  onClose: () => void,
+): RefObject<HTMLDivElement> {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  // The handler is installed once per opening; these keep it reading the latest props.
+  const lockedRef = useRef(locked);
+  const onCloseRef = useRef(onClose);
+  useEffect(() => {
+    lockedRef.current = locked;
+    onCloseRef.current = onClose;
+  });
+
+  useEffect(() => {
+    if (!open) return undefined;
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const onKey = (event: globalThis.KeyboardEvent) => {
+      const dialog = dialogRef.current;
+      const active = document.activeElement;
+      const inside = active instanceof HTMLElement && dialog?.contains(active) === true;
+      if (!dialog || (!inside && active?.closest('[role="dialog"]'))) return;
+      if (event.key === 'Escape') {
+        if (!lockedRef.current) onCloseRef.current();
+        return;
+      }
+      if (event.key !== 'Tab') return;
+      const focusables = Array.from(dialog.querySelectorAll<HTMLElement>(FOCUSABLE));
+      if (focusables.length === 0) return;
+      // -1 is the step's heading, focused when the step opens, or a place outside.
+      const at = inside ? focusables.indexOf(active as HTMLElement) : -1;
+      const wraps = event.shiftKey ? at <= 0 : !inside || at === focusables.length - 1;
+      if (!wraps) return;
+      event.preventDefault();
+      focusables[event.shiftKey ? focusables.length - 1 : 0].focus();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      opener?.focus();
+    };
+  }, [open]);
+
+  return dialogRef;
+}
+
+/** A step's heading, which names the dialog and takes focus when the step opens. */
+function StepHeading({
+  headingRef,
+  title,
+  children,
+}: {
+  headingRef: RefObject<HTMLHeadingElement>;
+  title: string;
+  children: ReactNode;
+}) {
+  return (
+    <div className="border-b border-gray-100 px-5 py-4">
+      <h3
+        ref={headingRef}
+        id={TITLE_ID}
+        tabIndex={-1}
+        className="text-[16px] font-semibold text-gray-900 focus:outline-none"
+      >
+        {title}
+      </h3>
+      {children}
+    </div>
+  );
+}
+
+/**
+ * A step's buttons, with what went wrong beside them and, when `status` is
+ * given, a line read out as it changes.
+ */
+function StepFooter({
+  error = null,
+  status,
+  children,
+}: {
+  error?: string | null;
+  status?: string;
+  children: ReactNode;
+}) {
+  return (
+    <div className="space-y-2 border-t border-gray-100 px-5 py-4">
+      {error ? (
+        <p
+          className="rounded-lg bg-red-50 px-3 py-2 text-[12px] text-red-600 [overflow-wrap:anywhere]"
+          role="alert"
+        >
+          {error}
+        </p>
+      ) : null}
+      <div className="flex flex-wrap items-center justify-end gap-2">
+        {status === undefined ? null : (
+          <p
+            role="status"
+            aria-live="polite"
+            className="mr-auto min-w-0 text-[12px] text-gray-600 [overflow-wrap:anywhere]"
+          >
+            {status}
+          </p>
+        )}
+        {children}
+      </div>
+    </div>
+  );
+}
+
+/** One model the server lists: whether to serve it, and how. */
+function ModelChoiceRow({
+  choice,
+  index,
+  kind,
+  problem,
+  disabled,
+  onChange,
+}: {
+  choice: ModelChoice;
+  index: number;
+  kind: SaveKind;
+  problem: ChoiceProblem | null;
+  disabled: boolean;
+  onChange: (change: Partial<ModelChoice>) => void;
+}) {
+  const served = choice.served.id;
+  const id = choice.modelId.trim();
+  // By position: a served name may hold characters an id list cannot.
+  const field = `gpu-model-${index}`;
+  const problemId = `${field}-problem`;
+  const invalid = (name: ChoiceField) => problem?.field === name;
+  const problemOf = (name: ChoiceField) => invalid(name) && problemId;
+  return (
+    <li className="space-y-3 px-3 py-3">
+      <label className="flex items-start gap-2 text-[13px] text-gray-900">
+        <input
+          type="checkbox"
+          checked={choice.selected}
+          onChange={(event) => onChange({ selected: event.target.checked })}
+          disabled={disabled}
+          className={`${CHECKBOX} mt-0.5`}
+        />
+        <span className="min-w-0">
+          <span className="font-mono [overflow-wrap:anywhere]">{served}</span>
+          {choice.served.owned_by && (
+            <span className="ml-2 text-[11px] text-gray-500">{choice.served.owned_by}</span>
+          )}
+        </span>
+      </label>
+      {choice.selected && (
+        <div className="space-y-2 pl-6">
+          <div className="grid gap-3 sm:grid-cols-3">
+            <div>
+              <label className={LABEL} htmlFor={`${field}-id`}>
+                Gateway model ID
+              </label>
+              <input
+                id={`${field}-id`}
+                value={choice.modelId}
+                onChange={(event) => onChange({ modelId: event.target.value })}
+                disabled={disabled}
+                aria-label={`Gateway model ID for ${served}`}
+                aria-invalid={invalid('modelId') || undefined}
+                aria-describedby={describedBy(problemOf('modelId'))}
+                className={inputClass(invalid('modelId'), 'font-mono')}
+              />
+            </div>
+            <div>
+              <label className={LABEL} htmlFor={`${field}-context`}>
+                Context length
+              </label>
+              <input
+                id={`${field}-context`}
+                inputMode="numeric"
+                value={choice.contextLength}
+                onChange={(event) => onChange({ contextLength: event.target.value })}
+                disabled={disabled}
+                aria-label={`Context length for ${served}`}
+                aria-invalid={invalid('context') || undefined}
+                aria-describedby={describedBy(problemOf('context'), CONTEXT_HELP_ID)}
+                className={inputClass(invalid('context'))}
+              />
+            </div>
+            <div>
+              <label className={LABEL} htmlFor={`${field}-output`}>
+                Max output
+              </label>
+              <input
+                id={`${field}-output`}
+                inputMode="numeric"
+                value={choice.maxOutput}
+                onChange={(event) => onChange({ maxOutput: event.target.value })}
+                disabled={disabled}
+                aria-label={`Max output for ${served}`}
+                aria-invalid={invalid('output') || undefined}
+                aria-describedby={describedBy(problemOf('output'))}
+                className={inputClass(invalid('output'))}
+              />
+            </div>
+          </div>
+          <div className="flex flex-wrap gap-4 text-[12px] text-gray-700">
+            <label className="flex items-center gap-1.5">
+              <input
+                type="checkbox"
+                checked={choice.tools}
+                onChange={(event) => onChange({ tools: event.target.checked })}
+                disabled={disabled}
+                aria-label={`Tool calls for ${served}`}
+                className={CHECKBOX}
+              />
+              Tool calls
+            </label>
+            <label className="flex items-center gap-1.5">
+              <input
+                type="checkbox"
+                checked={choice.images}
+                onChange={(event) => onChange({ images: event.target.checked })}
+                disabled={disabled}
+                aria-label={`Image input for ${served}`}
+                className={CHECKBOX}
+              />
+              Image input
+            </label>
+          </div>
+          {problem ? (
+            <p id={problemId} className={PROBLEM}>
+              {problem.message}
+            </p>
+          ) : (
+            <p className="text-[11px] text-gray-500 [overflow-wrap:anywhere]">
+              {kind === 'route' ? (
+                <>
+                  Adds a route to the existing model <code className="text-[11px]">{id}</code>, so
+                  some of its requests go to this server.
+                </>
+              ) : (
+                <>
+                  Creates the model <code className="text-[11px]">{id}</code>, for administrators
+                  only until you open it to users.
+                </>
+              )}
+            </p>
+          )}
+        </div>
+      )}
+    </li>
+  );
+}
+
+/** What became of one chosen model, with Try again when it was not saved. */
+function ResultRow({
+  result,
+  index,
+  disabled,
+  onRetry,
+}: {
+  result: ConnectResult;
+  index: number;
+  disabled: boolean;
+  onRetry: () => void;
+}) {
+  if (result.error == null) {
+    return (
+      <li className="text-emerald-700 [overflow-wrap:anywhere]">
+        {result.kind === 'model' ? 'Created ' : 'Added a route to '}
+        <code className="text-[12px]">{result.modelId}</code>
+      </li>
+    );
+  }
+  const reasonId = `gpu-result-${index}`;
+  return (
+    <li className="flex flex-wrap items-start justify-between gap-x-3 gap-y-1">
+      <span id={reasonId} className="min-w-0 flex-1 text-red-600 [overflow-wrap:anywhere]">
+        <code className="text-[12px]">{result.modelId}</code> was not saved: {result.error}
+      </span>
+      {/* A model still loading on its server may need several tries. */}
+      {result.needsSignIn ? null : (
+        <button
+          type="button"
+          onClick={onRetry}
+          disabled={disabled}
+          aria-describedby={reasonId}
+          className={BUTTON_SECONDARY}
+        >
+          Try again
+        </button>
+      )}
+    </li>
+  );
+}
+
 type Step = 'server' | 'models' | 'done';
 
 interface ConnectGpuServerModalProps {
@@ -157,26 +633,44 @@ interface ConnectGpuServerModalProps {
   onClose: () => void;
   /** The server was added: the registry and the routing table are read again. */
   onConnected: () => Promise<void>;
+  /**
+   * The providers the registry lists. Step 1 refuses a slug or a server one of
+   * them has already, before the server is asked anything.
+   */
+  providers: ProviderDefinitionItem[];
 }
 
 /**
- * Connect a GPU server that runs an OpenAI-compatible engine (vLLM, SGLang,
- * Ollama, or a proxy in front of one) and serve the models it lists.
+ * Connect a GPU server the administrator runs, with an OpenAI-compatible
+ * engine (vLLM, SGLang, Ollama, or a proxy in front of one), and serve the
+ * models it lists. Its routes are saved as the administrator's own servers
+ * (`deployment_type: 'self_hosted'`).
  *
- * The gateway lists the server's models first, saving nothing
- * (`discoverProviderModels`). Connect then adds the server as a custom
- * provider, which the administrator confirms and the gateway probes with the
- * first chosen model, and saves each chosen model as a new admin-only model,
- * or as a route of the model that has its ID, each checked against the server
- * first. Without a key the server is asked, and served, without one.
+ * Step 1 refuses, before anything is sent, a Base URL without a scheme or with
+ * a query, and a slug or a server a listed provider has. The gateway then
+ * lists the server's models, saving nothing (`discoverProviderModels`).
+ * Connect checks the server with the first chosen model, still saving nothing
+ * (`probeProviderDefinition`), so a server that fails spends no confirmation.
+ * It then adds the server as a custom provider, which the administrator
+ * confirms, and saves each chosen model as a new admin-only model, or as a
+ * route of the model that has its ID, each checked against the server first.
+ * Without a key the server is asked, and served, without one.
  */
-export function ConnectGpuServerModal({ open, onClose, onConnected }: ConnectGpuServerModalProps) {
+export function ConnectGpuServerModal({
+  open,
+  onClose,
+  onConnected,
+  providers,
+}: ConnectGpuServerModalProps) {
   const toast = useAccountToast();
   const money = useMoney();
   const writes = useConfirmAction();
-  // The server's Base URL receives requests and its key: the administrator confirms it.
+  // The server's Base URL receives requests, and the key stored for it: the
+  // administrator confirms adding it. Kept until the dialog closes, for a Try
+  // again the gateway asks to confirm; Back forgets it, as its field does.
   const password = useRef('');
-  const withoutPassword = useConfirmsWithoutPassword();
+  const confirmMode = useConfirmMode();
+  const sso = useAdminSsoReauth();
   const spendSso = useSpendAdminSso();
   const [step, setStep] = useState<Step>('server');
   const [displayName, setDisplayName] = useState('');
@@ -184,15 +678,28 @@ export function ConnectGpuServerModal({ open, onClose, onConnected }: ConnectGpu
   const [providerTouched, setProviderTouched] = useState(false);
   const [baseUrl, setBaseUrl] = useState('');
   const [apiKey, setApiKey] = useState('');
+  const [problems, setProblems] = useState<ServerProblems>({});
   const [finding, setFinding] = useState(false);
   const [found, setFound] = useState<DiscoverProviderModelsResponse | null>(null);
   const [choices, setChoices] = useState<ModelChoice[]>([]);
-  const [existing, setExisting] = useState<ReadonlySet<string>>(new Set());
+  // The gateway's model IDs, or null when its routes could not be read.
+  const [existing, setExisting] = useState<ReadonlySet<string> | null>(null);
   const [promptPrice, setPromptPrice] = useState('0');
   const [completionPrice, setCompletionPrice] = useState('0');
   const [error, setError] = useState<string | null>(null);
+  // What Connect, or Try again, is doing, read out as it changes.
+  const [progress, setProgress] = useState('');
+  const [server, setServer] = useState<ConnectedServer | null>(null);
   const [results, setResults] = useState<ConnectResult[]>([]);
+  const [refreshError, setRefreshError] = useState<string | null>(null);
   const busy = writes.busy;
+  const dialogRef = useModalKeys(open, finding || busy, onClose);
+  const nameRef = useRef<HTMLInputElement>(null);
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  // The step focus was last moved to; null while the dialog is closed.
+  const focusedStep = useRef<Step | null>(null);
+  // Set when step 1 refuses what was typed, until the first field refused has focus.
+  const focusProblem = useRef(false);
 
   useEffect(() => {
     if (open) return;
@@ -202,15 +709,40 @@ export function ConnectGpuServerModal({ open, onClose, onConnected }: ConnectGpu
     setProviderTouched(false);
     setBaseUrl('');
     setApiKey('');
+    setProblems({});
     setFound(null);
     setChoices([]);
-    setExisting(new Set());
+    setExisting(null);
     setPromptPrice('0');
     setCompletionPrice('0');
     setError(null);
+    setProgress('');
+    setServer(null);
     setResults([]);
+    setRefreshError(null);
     password.current = '';
   }, [open]);
+
+  // Focus starts on the first field, then moves to the heading of each step
+  // the dialog moves to, where keyboard and screen reader users start reading.
+  useEffect(() => {
+    if (!open) {
+      focusedStep.current = null;
+      return;
+    }
+    if (focusedStep.current === step) return;
+    (focusedStep.current === null ? nameRef.current : headingRef.current)?.focus();
+    focusedStep.current = step;
+  }, [open, step]);
+
+  // A field is disabled while the server is asked, so a refusal that follows
+  // the answer is focused once the field is enabled again.
+  useEffect(() => {
+    if (!focusProblem.current || finding) return;
+    focusProblem.current = false;
+    const first = SERVER_FIELDS.find((field) => problems[field]);
+    if (first) document.getElementById(SERVER_FIELD_IDS[first])?.focus();
+  }, [problems, finding]);
 
   const chosen = useMemo(() => choices.filter((choice) => choice.selected), [choices]);
   const chosenIds = useMemo(() => {
@@ -224,13 +756,17 @@ export function ConnectGpuServerModal({ open, onClose, onConnected }: ConnectGpu
 
   if (!open) return null;
 
-  const createsModels = chosen.some((choice) => !existing.has(choice.modelId.trim()));
+  const key = apiKey.trim();
+  const kindOf = (modelId: string): SaveKind => (existing?.has(modelId.trim()) ? 'route' : 'model');
+  const problemOf = (choice: ModelChoice) =>
+    choiceProblem(choice, chosenIds, kindOf(choice.modelId));
+  const createsModels = chosen.some((choice) => kindOf(choice.modelId) === 'model');
   const pricesValid = priceValid(promptPrice) && priceValid(completionPrice);
   const canFind = Boolean(displayName.trim() && provider.trim() && baseUrl.trim()) && !finding;
   const canConnect =
     found != null &&
     chosen.length > 0 &&
-    chosen.every((choice) => choiceProblem(choice, chosenIds) == null) &&
+    chosen.every((choice) => problemOf(choice) == null) &&
     (!createsModels || pricesValid) &&
     !busy;
 
@@ -240,24 +776,43 @@ export function ConnectGpuServerModal({ open, onClose, onConnected }: ConnectGpu
     );
   };
 
+  const clearProblem = (field: ServerField) =>
+    setProblems((current) => (current[field] ? { ...current, [field]: undefined } : current));
+
+  // Shows what step 1 refuses beside its fields, the first one focused.
+  const refuse = (refused: ServerProblems): boolean => {
+    setProblems(refused);
+    focusProblem.current = SERVER_FIELDS.some((field) => refused[field]);
+    return focusProblem.current;
+  };
+
   // Lists the server's models, and the gateway's, so a chosen ID that exists
-  // adds a route to that model. Saves nothing.
+  // adds a route to that model. Saves nothing, and asks nothing of a server
+  // step 1 refuses.
   const onFind = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!canFind) return;
-    const key = apiKey.trim();
-    setFinding(true);
     setError(null);
+    if (refuse(serverProblems({ name: displayName, slug: provider, baseUrl }, providers))) return;
+    setFinding(true);
     try {
       const [listing, routes] = await Promise.all([
         discoverProviderModels({ default_base_url: baseUrl.trim(), api_key: key || null }),
-        // Without it every chosen ID is offered as a new model; the gateway
-        // refuses one that exists, and the results say so.
+        // Without them no ID is known to exist, and step 2 says so.
         listProviderRoutes().catch(() => null),
       ]);
-      setExisting(new Set((routes?.routes ?? []).map((route) => route.model_id)));
+      // The Base URL as the gateway read it, which a listed provider may use too.
+      const owner = providerAt(listing.base_url, providers);
+      if (owner) {
+        refuse({ baseUrl: alreadyConnected(owner) });
+        return;
+      }
+      const known = routes
+        ? new Set(routes.routes.filter((route) => !route.removed).map((route) => route.model_id))
+        : null;
+      setExisting(known);
       setFound(listing);
-      setChoices(listing.models.map((model) => choiceFor(model, listing.models.length === 1)));
+      setChoices((previous) => keepChoices(previous, listing.models, known));
       setStep('models');
     } catch (err) {
       setError(withoutSecret(gatewayReason(err), key));
@@ -266,181 +821,289 @@ export function ConnectGpuServerModal({ open, onClose, onConnected }: ConnectGpu
     }
   };
 
+  // The page behind reads the registry and routing again. Its failure is shown
+  // here: the server and its models are saved all the same.
+  const refresh = async () => {
+    setRefreshError(null);
+    try {
+      await onConnected();
+    } catch (err) {
+      setRefreshError(getErrorMessage(err));
+    }
+  };
+
+  // Saves one chosen model on the provider Connect added. Asked to confirm (an
+  // application has its ID reserved, say), it is sent again with the password,
+  // or with '' when a code confirms. A single sign-on confirms one change, and
+  // adding the provider spent it: such a model is listed as not saved instead
+  // of sent with '', which the gateway always refuses.
+  const saveModel = async (target: ConnectedServer, save: PlannedSave): Promise<ConnectResult> => {
+    const route = {
+      route_type: 'on_demand' as const,
+      upstream_provider: target.provider,
+      base_url: target.baseUrl,
+      // A server the administrator runs, which is what this dialog connects.
+      deployment_type: 'self_hosted' as const,
+      provider_model_id: save.servedId,
+      weight: 1,
+      capabilities: save.capabilities,
+    };
+    const send = (confirmed: { password?: string }) =>
+      save.kind === 'route'
+        ? createProviderRouteCandidate(save.modelId, { ...route, ...confirmed })
+        : createProviderRouteModel({
+            ...route,
+            model_id: save.modelId,
+            strategy: 'fixed',
+            // Open to users later, under Routing → Models.
+            required_role: 'admin',
+            prices: target.prices,
+            currency: money.currency,
+            ...confirmed,
+          });
+    const outcome = (reason: string | null, needsSignIn = false): ConnectResult => ({
+      ...save,
+      error: reason == null ? null : withoutSecret(reason, key),
+      needsSignIn,
+    });
+    try {
+      await send({});
+      return outcome(null);
+    } catch (err) {
+      if (!asksForConfirmation(err)) return outcome(gatewayReason(err));
+      if (confirmMode === 'sso') {
+        return outcome(signInSpent(sso?.provider.name ?? 'your identity provider'), true);
+      }
+    }
+    try {
+      const confirmation = confirmMode === 'password' ? password.current : '';
+      await spendSso(() => send({ password: confirmation }));
+      return outcome(null);
+    } catch (err) {
+      return outcome(gatewayReason(err));
+    }
+  };
+
   const onConnect = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!canConnect || !found) return;
     const given = password.current;
-    if (!given && !withoutPassword) {
+    if (confirmMode === 'password' && !given) {
       setError('Enter your password to connect this server.');
       return;
     }
-    const key = apiKey.trim();
-    const slug = provider.trim();
-    // '' when a code or a fresh single sign-on confirms instead of the password.
-    const confirmation = withoutPassword ? '' : given;
-    const prices = { prompt: promptPrice.trim(), completion: completionPrice.trim() };
-    const serverUrl = found.base_url;
-    const plan = chosen.map((choice) => ({
-      choice,
-      modelId: choice.modelId.trim(),
-      kind: existing.has(choice.modelId.trim()) ? ('route' as const) : ('model' as const),
-    }));
+    const target: ConnectedServer = {
+      provider: provider.trim(),
+      baseUrl: found.base_url,
+      prices: { prompt: promptPrice.trim(), completion: completionPrice.trim() },
+    };
+    const plan = chosen.map((choice): PlannedSave => {
+      const modelId = choice.modelId.trim();
+      return {
+        servedId: choice.served.id,
+        modelId,
+        kind: kindOf(modelId),
+        capabilities: capabilitiesOf(choice),
+      };
+    });
+    const probeModel = plan[0].servedId;
     setError(null);
     const failure = await writes.perform({
       run: async () => {
-        // The provider first: confirmed, and probed with the first chosen model.
+        // Checked first, saving nothing: a server that fails spends no password
+        // attempt and no single sign-on, which confirms only one change.
+        setProgress('Checking the server…');
+        await probeProviderDefinition({
+          default_base_url: target.baseUrl,
+          api_key: key || null,
+          probe_model_id: probeModel,
+        }).catch((err: unknown) => {
+          throw new Error(
+            withoutSecret(
+              `Checking the server with ${probeModel} failed, so nothing was saved. ${gatewayReason(err)}`,
+              key,
+            ),
+          );
+        });
+        // Then the provider: confirmed, and probed by the gateway once more.
+        setProgress('Adding the provider…');
         await spendSso(() =>
           createProviderDefinition({
-            provider: slug,
+            provider: target.provider,
             display_name: displayName.trim(),
             adapter_kind: 'openai_compat',
-            default_base_url: serverUrl,
+            default_base_url: target.baseUrl,
             api_key: key || null,
-            probe_model_id: plan[0].choice.served.id,
-            password: confirmation,
+            probe_model_id: probeModel,
+            // '' when a code or a fresh single sign-on confirms instead of the password.
+            password: confirmMode === 'password' ? given : '',
           }),
         ).catch((err: unknown) => {
           // A refused name says why in the gateway's own words.
           throw new Error(withoutSecret(conflictMessage(err) ?? gatewayReason(err), key));
         });
+        setServer(target);
         // Then each model, on its own: one the gateway refuses leaves the others.
         const outcome: ConnectResult[] = [];
-        for (const { choice, modelId, kind } of plan) {
-          const route = {
-            route_type: 'on_demand' as const,
-            upstream_provider: slug,
-            base_url: serverUrl,
-            deployment_type: 'self_hosted' as const,
-            provider_model_id: choice.served.id,
-            weight: 1,
-            capabilities: capabilitiesOf(choice),
-          };
-          const save = (confirmed: { password?: string }) =>
-            kind === 'route'
-              ? createProviderRouteCandidate(modelId, { ...route, ...confirmed })
-              : createProviderRouteModel({
-                  ...route,
-                  model_id: modelId,
-                  strategy: 'fixed',
-                  // Open to users later, under Routing → Models.
-                  required_role: 'admin',
-                  prices,
-                  currency: money.currency,
-                  ...confirmed,
-                });
-          let reason: string | null = null;
-          try {
-            await save({});
-          } catch (err) {
-            reason = gatewayReason(err);
-            // Asked when an application has the model's ID reserved, say.
-            if (asksForConfirmation(err)) {
-              try {
-                await spendSso(() => save({ password: confirmation }));
-                reason = null;
-              } catch (retry) {
-                reason = gatewayReason(retry);
-              }
-            }
-          }
-          outcome.push({
-            modelId,
-            servedId: choice.served.id,
-            kind,
-            error: reason == null ? null : withoutSecret(reason, key),
-          });
+        for (let index = 0; index < plan.length; index += 1) {
+          setProgress(`Saving model ${index + 1} of ${plan.length}: ${plan[index].modelId}…`);
+          outcome.push(await saveModel(target, plan[index]));
         }
-        password.current = '';
+        setProgress('');
         setResults(outcome);
         setStep('done');
         const failed = outcome.filter((result) => result.error != null).length;
         if (failed === 0) toast.success('GPU server connected');
         else toast.error(`GPU server added; ${failed} of ${outcome.length} models were not saved`);
-        await onConnected();
+        await refresh();
       },
     });
+    if (failure == null) return;
+    setProgress('');
     setError(failure);
+    toast.error(failure);
   };
 
-  const errorAlert = error ? (
-    <p
-      className="rounded-lg bg-red-50 px-3 py-2 text-[12px] text-red-600 [overflow-wrap:anywhere]"
-      role="alert"
-    >
-      {error}
-    </p>
-  ) : null;
+  // Try again: that model's save alone, as Connect made it.
+  const onRetry = async (servedId: string) => {
+    const previous = results.find((result) => result.servedId === servedId);
+    if (!server || !previous) return;
+    await writes.perform({
+      key: servedId,
+      run: async () => {
+        setProgress(`Saving ${previous.modelId}…`);
+        const next = await saveModel(server, previous);
+        setResults((current) =>
+          current.map((result) => (result.servedId === servedId ? next : result)),
+        );
+        setProgress(
+          next.error == null ? `Saved ${next.modelId}.` : `Saving ${next.modelId} failed again.`,
+        );
+        if (next.error == null) await refresh();
+      },
+    });
+  };
+
+  const onBack = () => {
+    setError(null);
+    // Its field is drawn empty again: nothing typed before may be sent unseen.
+    password.current = '';
+    setStep('server');
+  };
+
+  const allSaved = results.every((result) => result.error == null);
 
   return (
     <div className="fixed inset-0 !m-0 z-50 flex items-center justify-center bg-black/30 px-4">
-      <div className="flex max-h-[90vh] w-full max-w-3xl flex-col rounded-lg bg-white shadow-xl">
+      <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={TITLE_ID}
+        className="flex max-h-[90vh] w-full max-w-3xl flex-col rounded-lg bg-white shadow-xl"
+      >
         {step === 'server' && (
           <form
             onSubmit={(event) => void onFind(event)}
             aria-label="Connect GPU server"
             className="flex min-h-0 flex-col"
           >
-            <div className="border-b border-gray-100 px-5 py-4">
-              <h3 className="text-[16px] font-semibold text-gray-900">Connect GPU server</h3>
+            <StepHeading headingRef={headingRef} title="Connect GPU server">
               <p className="mt-1 text-[12px] text-gray-500">
-                Serve the models of a vLLM, SGLang or Ollama server, or of any OpenAI-compatible
-                server the gateway can reach.
+                Serve the models of an inference server you run, such as vLLM, SGLang or Ollama. Its
+                routes are saved as Self-hosted engine routes; for a provider&apos;s hosted API, use
+                Add provider.
               </p>
-            </div>
+            </StepHeading>
             <div className="space-y-4 overflow-y-auto px-5 py-4">
               <div className="grid gap-3 sm:grid-cols-2">
                 <div>
-                  <label className={LABEL} htmlFor="gpu-server-name">
+                  <label className={LABEL} htmlFor={SERVER_FIELD_IDS.name}>
                     Server name
                   </label>
                   <input
-                    id="gpu-server-name"
+                    ref={nameRef}
+                    id={SERVER_FIELD_IDS.name}
                     value={displayName}
                     onChange={(event) => {
                       setDisplayName(event.target.value);
-                      if (!providerTouched) setProvider(slugify(event.target.value));
+                      clearProblem('name');
+                      if (providerTouched) return;
+                      setProvider(slugify(event.target.value));
+                      clearProblem('slug');
                     }}
                     disabled={finding}
                     placeholder="Lab GPU 1"
-                    className={INPUT}
+                    aria-invalid={problems.name ? true : undefined}
+                    aria-describedby={describedBy(problems.name && 'gpu-server-name-problem')}
+                    className={inputClass(Boolean(problems.name))}
                     required
                   />
+                  {problems.name && (
+                    <p id="gpu-server-name-problem" className={PROBLEM}>
+                      {problems.name}
+                    </p>
+                  )}
                 </div>
                 <div>
-                  <label className={LABEL} htmlFor="gpu-server-slug">
+                  <label className={LABEL} htmlFor={SERVER_FIELD_IDS.slug}>
                     Slug
                   </label>
                   <input
-                    id="gpu-server-slug"
+                    id={SERVER_FIELD_IDS.slug}
                     value={provider}
                     onChange={(event) => {
                       setProviderTouched(true);
-                      setProvider(slugify(event.target.value));
+                      setProvider(typedSlug(event.target.value));
+                      clearProblem('slug');
                     }}
                     disabled={finding}
-                    pattern="[a-z0-9][a-z0-9_-]{0,63}"
-                    className={`${INPUT} font-mono`}
+                    pattern={PROVIDER_SLUG_PATTERN}
+                    aria-invalid={problems.slug ? true : undefined}
+                    aria-describedby={describedBy(problems.slug && 'gpu-server-slug-problem')}
+                    className={inputClass(Boolean(problems.slug), 'font-mono')}
                     required
                   />
+                  {problems.slug && (
+                    <p id="gpu-server-slug-problem" className={PROBLEM}>
+                      {problems.slug}
+                    </p>
+                  )}
                 </div>
               </div>
               <div>
-                <label className={LABEL} htmlFor="gpu-server-base-url">
+                <label className={LABEL} htmlFor={SERVER_FIELD_IDS.baseUrl}>
                   Base URL
                 </label>
                 <input
-                  id="gpu-server-base-url"
+                  id={SERVER_FIELD_IDS.baseUrl}
                   value={baseUrl}
-                  onChange={(event) => setBaseUrl(event.target.value)}
+                  onChange={(event) => {
+                    setBaseUrl(event.target.value);
+                    clearProblem('baseUrl');
+                    // What the server answered concerns the address it was asked at.
+                    setError(null);
+                  }}
                   disabled={finding}
                   placeholder="http://10.0.0.5:8000/v1"
-                  aria-describedby="gpu-server-base-url-help"
-                  className={`${INPUT} font-mono`}
+                  aria-invalid={problems.baseUrl ? true : undefined}
+                  aria-describedby={describedBy(
+                    problems.baseUrl && 'gpu-server-base-url-problem',
+                    'gpu-server-base-url-help',
+                  )}
+                  className={inputClass(Boolean(problems.baseUrl), 'font-mono')}
                   required
                 />
+                {problems.baseUrl && (
+                  <p id="gpu-server-base-url-problem" className={PROBLEM}>
+                    {problems.baseUrl}
+                  </p>
+                )}
                 <p id="gpu-server-base-url-help" className={HELP}>
                   The server&apos;s OpenAI-compatible API, ending in /v1. vLLM listens on port 8000,
-                  SGLang on 30000 and Ollama on 11434 unless started otherwise.
+                  SGLang on 30000 and Ollama on 11434 unless started otherwise. SGLang and Ollama
+                  listen only on 127.0.0.1 unless started with --host 0.0.0.0 or
+                  OLLAMA_HOST=0.0.0.0.
                 </p>
               </div>
               <div>
@@ -451,7 +1114,10 @@ export function ConnectGpuServerModal({ open, onClose, onConnected }: ConnectGpu
                   id="gpu-server-api-key"
                   type="password"
                   value={apiKey}
-                  onChange={(event) => setApiKey(event.target.value)}
+                  onChange={(event) => {
+                    setApiKey(event.target.value);
+                    setError(null);
+                  }}
                   disabled={finding}
                   autoComplete="off"
                   spellCheck={false}
@@ -459,19 +1125,19 @@ export function ConnectGpuServerModal({ open, onClose, onConnected }: ConnectGpu
                   className={`${INPUT} font-mono`}
                 />
                 <p id="gpu-server-api-key-help" className={HELP}>
-                  Optional: the key the server was started with (--api-key). Leave it blank for a
-                  server that takes none.
+                  Optional: the key the server was started with, --api-key for vLLM, SGLang and
+                  llama-server. Leave it blank for a server that takes none, such as Ollama.
                 </p>
               </div>
-              {!apiKey.trim() && (
-                <p className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[12px] text-amber-900">
+              {!key && (
+                <p className={NOTICE}>
                   Without a key, anyone who can reach this server can use it, not only the gateway.
-                  Start the engine with an API key unless only the gateway can reach it.
+                  Unless only the gateway can reach it, start the engine with --api-key; Ollama
+                  takes none, so put a proxy that checks a key in front of it.
                 </p>
               )}
-              {errorAlert}
             </div>
-            <div className="flex justify-end gap-2 border-t border-gray-100 px-5 py-4">
+            <StepFooter error={error}>
               <button
                 type="button"
                 onClick={onClose}
@@ -488,7 +1154,7 @@ export function ConnectGpuServerModal({ open, onClose, onConnected }: ConnectGpu
               >
                 {finding ? 'Finding models…' : 'Find models'}
               </button>
-            </div>
+            </StepFooter>
           </form>
         )}
 
@@ -498,155 +1164,45 @@ export function ConnectGpuServerModal({ open, onClose, onConnected }: ConnectGpu
             aria-label="Choose models to serve"
             className="flex min-h-0 flex-col"
           >
-            <div className="border-b border-gray-100 px-5 py-4">
-              <h3 className="text-[16px] font-semibold text-gray-900">Choose models to serve</h3>
+            <StepHeading headingRef={headingRef} title="Choose models to serve">
               <p className="mt-1 text-[12px] text-gray-500 [overflow-wrap:anywhere]">
                 {found.models.length === 1
                   ? 'One model'
                   : `${found.models.length.toLocaleString()} models`}{' '}
                 at <code className="text-[12px]">{found.base_url}</code>
               </p>
-            </div>
+            </StepHeading>
             <div className="space-y-4 overflow-y-auto px-5 py-4">
+              {existing == null && (
+                <p className={NOTICE}>
+                  Existing models could not be checked: the gateway&apos;s routes did not load. Each
+                  chosen model is saved as a new model, and an ID that exists already is refused.
+                </p>
+              )}
               {found.models.length === 0 ? (
                 <p className="text-[13px] text-gray-700">
                   The server lists no models. Check that its engine has loaded one.
                 </p>
               ) : (
-                <ul className="divide-y divide-gray-100 rounded-lg border border-gray-200">
-                  {choices.map((choice, index) => {
-                    const served = choice.served.id;
-                    const id = choice.modelId.trim();
-                    const problem = choice.selected ? choiceProblem(choice, chosenIds) : null;
-                    // By position: a served name may hold characters an id list cannot.
-                    const field = `gpu-model-${index}`;
-                    const problemId = `${field}-problem`;
-                    return (
-                      <li key={served} className="space-y-3 px-3 py-3">
-                        <label className="flex items-start gap-2 text-[13px] text-gray-900">
-                          <input
-                            type="checkbox"
-                            checked={choice.selected}
-                            onChange={(event) =>
-                              updateChoice(served, { selected: event.target.checked })
-                            }
-                            disabled={busy}
-                            className={`${CHECKBOX} mt-0.5`}
-                          />
-                          <span className="min-w-0">
-                            <span className="font-mono [overflow-wrap:anywhere]">{served}</span>
-                            {choice.served.owned_by && (
-                              <span className="ml-2 text-[11px] text-gray-500">
-                                {choice.served.owned_by}
-                              </span>
-                            )}
-                          </span>
-                        </label>
-                        {choice.selected && (
-                          <div className="space-y-2 pl-6">
-                            <div className="grid gap-3 sm:grid-cols-3">
-                              <div>
-                                <label className={LABEL} htmlFor={`${field}-id`}>
-                                  Gateway model ID
-                                </label>
-                                <input
-                                  id={`${field}-id`}
-                                  value={choice.modelId}
-                                  onChange={(event) =>
-                                    updateChoice(served, { modelId: event.target.value })
-                                  }
-                                  disabled={busy}
-                                  aria-label={`Gateway model ID for ${served}`}
-                                  aria-describedby={problem ? problemId : undefined}
-                                  className={`${INPUT} font-mono`}
-                                />
-                              </div>
-                              <div>
-                                <label className={LABEL} htmlFor={`${field}-context`}>
-                                  Context length
-                                </label>
-                                <input
-                                  id={`${field}-context`}
-                                  inputMode="numeric"
-                                  value={choice.contextLength}
-                                  onChange={(event) =>
-                                    updateChoice(served, { contextLength: event.target.value })
-                                  }
-                                  disabled={busy}
-                                  aria-label={`Context length for ${served}`}
-                                  className={INPUT}
-                                />
-                              </div>
-                              <div>
-                                <label className={LABEL} htmlFor={`${field}-output`}>
-                                  Max output
-                                </label>
-                                <input
-                                  id={`${field}-output`}
-                                  inputMode="numeric"
-                                  value={choice.maxOutput}
-                                  onChange={(event) =>
-                                    updateChoice(served, { maxOutput: event.target.value })
-                                  }
-                                  disabled={busy}
-                                  aria-label={`Max output for ${served}`}
-                                  className={INPUT}
-                                />
-                              </div>
-                            </div>
-                            <div className="flex flex-wrap gap-4 text-[12px] text-gray-700">
-                              <label className="flex items-center gap-1.5">
-                                <input
-                                  type="checkbox"
-                                  checked={choice.tools}
-                                  onChange={(event) =>
-                                    updateChoice(served, { tools: event.target.checked })
-                                  }
-                                  disabled={busy}
-                                  aria-label={`Tool calls for ${served}`}
-                                  className={CHECKBOX}
-                                />
-                                Tool calls
-                              </label>
-                              <label className="flex items-center gap-1.5">
-                                <input
-                                  type="checkbox"
-                                  checked={choice.images}
-                                  onChange={(event) =>
-                                    updateChoice(served, { images: event.target.checked })
-                                  }
-                                  disabled={busy}
-                                  aria-label={`Image input for ${served}`}
-                                  className={CHECKBOX}
-                                />
-                                Image input
-                              </label>
-                            </div>
-                            {problem ? (
-                              <p id={problemId} className="text-[11px] text-red-600">
-                                {problem}
-                              </p>
-                            ) : (
-                              <p className="text-[11px] text-gray-500 [overflow-wrap:anywhere]">
-                                {existing.has(id) ? (
-                                  <>
-                                    Adds a route to the existing model{' '}
-                                    <code className="text-[11px]">{id}</code>.
-                                  </>
-                                ) : (
-                                  <>
-                                    Creates the model <code className="text-[11px]">{id}</code>, for
-                                    administrators only until you open it to users.
-                                  </>
-                                )}
-                              </p>
-                            )}
-                          </div>
-                        )}
-                      </li>
-                    );
-                  })}
-                </ul>
+                <div className="space-y-2">
+                  <p id={CONTEXT_HELP_ID} className={HELP}>
+                    Context length is the window the server runs the model with. For Ollama, enter
+                    the CONTEXT column of <code>ollama ps</code>, not the model&apos;s maximum.
+                  </p>
+                  <ul className="divide-y divide-gray-100 rounded-lg border border-gray-200">
+                    {choices.map((choice, index) => (
+                      <ModelChoiceRow
+                        key={choice.served.id}
+                        choice={choice}
+                        index={index}
+                        kind={kindOf(choice.modelId)}
+                        problem={choice.selected ? problemOf(choice) : null}
+                        disabled={busy}
+                        onChange={(change) => updateChoice(choice.served.id, change)}
+                      />
+                    ))}
+                  </ul>
+                </div>
               )}
               {found.truncated && (
                 <p className="text-[12px] text-gray-500">
@@ -697,29 +1253,28 @@ export function ConnectGpuServerModal({ open, onClose, onConnected }: ConnectGpu
               )}
 
               <p className="text-[12px] text-gray-600">
-                Connecting checks the server with the first chosen model, then each model with one
-                short request, before it is saved.
+                Connect first checks the server with the first chosen model, and saves nothing if
+                that fails. It then checks each model with one short request as it saves it.
+                {key
+                  ? null
+                  : ' Finding models without a key does not show that the server takes none: some, such as TGI, list their models to anyone. The check at Connect does.'}
               </p>
               <div className="space-y-1">
                 <p className="text-[12px] text-gray-700">
-                  Requests routed to this server, and the API key stored for it, go to its Base URL.
-                  {withoutPassword ? null : ' Confirm connecting it with your password.'}
+                  {key
+                    ? 'Requests routed to this server, and the API key stored for it, go to its Base URL.'
+                    : 'Requests routed to this server go to its Base URL.'}
+                  {confirmMode === 'password' ? ' Confirm connecting it with your password.' : null}
                 </p>
                 <ReauthPassword valueRef={password} label="Your password" />
               </div>
-              {errorAlert}
             </div>
-            <div className="flex justify-end gap-2 border-t border-gray-100 px-5 py-4">
-              <button
-                type="button"
-                onClick={() => {
-                  setError(null);
-                  setStep('server');
-                }}
-                disabled={busy}
-                className={BUTTON_SECONDARY}
-              >
+            <StepFooter error={error} status={progress}>
+              <button type="button" onClick={onBack} disabled={busy} className={BUTTON_SECONDARY}>
                 Back
+              </button>
+              <button type="button" onClick={onClose} disabled={busy} className={BUTTON_SECONDARY}>
+                Cancel
               </button>
               <button
                 type="submit"
@@ -729,45 +1284,44 @@ export function ConnectGpuServerModal({ open, onClose, onConnected }: ConnectGpu
               >
                 {busy ? 'Connecting…' : 'Connect'}
               </button>
-            </div>
+            </StepFooter>
           </form>
         )}
 
         {step === 'done' && (
           <section aria-label="Connection results" className="flex min-h-0 flex-col">
-            <div className="border-b border-gray-100 px-5 py-4">
-              <h3 className="text-[16px] font-semibold text-gray-900">
-                {results.every((result) => result.error == null)
-                  ? 'GPU server connected'
-                  : 'GPU server added'}
-              </h3>
+            <StepHeading
+              headingRef={headingRef}
+              title={allSaved ? 'GPU server connected' : 'GPU server added'}
+            >
               <p className="mt-1 text-[12px] text-gray-500">
-                <span className="font-mono">{provider}</span> is a provider now: its keys are
-                managed under Manage keys, and it can be switched off under Routing.
+                <span className="font-mono">{server?.provider}</span> is a provider now: its keys
+                are managed under Manage keys, and it can be switched off under Routing.
               </p>
-            </div>
+            </StepHeading>
             <div className="space-y-3 overflow-y-auto px-5 py-4">
               <ul className="space-y-1.5 text-[13px]">
-                {results.map((result) => (
-                  <li key={result.servedId} className="[overflow-wrap:anywhere]">
-                    {result.error == null ? (
-                      <span className="text-emerald-700">
-                        {result.kind === 'model' ? 'Created ' : 'Added a route to '}
-                        <code className="text-[12px]">{result.modelId}</code>
-                      </span>
-                    ) : (
-                      <span className="text-red-600">
-                        <code className="text-[12px]">{result.modelId}</code> was not saved:{' '}
-                        {result.error}
-                      </span>
-                    )}
-                  </li>
+                {results.map((result, index) => (
+                  <ResultRow
+                    key={result.servedId}
+                    result={result}
+                    index={index}
+                    disabled={busy}
+                    onRetry={() => void onRetry(result.servedId)}
+                  />
                 ))}
               </ul>
               {results.some((result) => result.error == null && result.kind === 'model') && (
                 <p className="text-[12px] text-gray-700">
-                  New models are for administrators only. Try them in the playground, then open them
-                  to users under{' '}
+                  New models are for administrators only.{' '}
+                  <Link
+                    href={PLAYGROUND_PATH}
+                    prefetch={false}
+                    className="font-medium underline hover:text-gray-900"
+                  >
+                    Try them in the playground
+                  </Link>
+                  , then open them to users under{' '}
                   <Link
                     href={ADMIN_MODELS_PATH}
                     prefetch={false}
@@ -778,7 +1332,7 @@ export function ConnectGpuServerModal({ open, onClose, onConnected }: ConnectGpu
                   .
                 </p>
               )}
-              {results.some((result) => result.error != null) && (
+              {!allSaved && (
                 <p className="text-[12px] text-gray-700">
                   Add the models that were not saved under{' '}
                   <Link
@@ -788,15 +1342,24 @@ export function ConnectGpuServerModal({ open, onClose, onConnected }: ConnectGpu
                   >
                     Routing → Routes
                   </Link>
-                  , with the provider <span className="font-mono">{provider}</span>.
+                  , with the provider <span className="font-mono">{server?.provider}</span>.
+                </p>
+              )}
+              {refreshError && (
+                <p
+                  className="rounded-lg bg-red-50 px-3 py-2 text-[12px] text-red-600 [overflow-wrap:anywhere]"
+                  role="alert"
+                >
+                  The server is saved, but this page could not read it again: {refreshError} Reload
+                  the page to see it.
                 </p>
               )}
             </div>
-            <div className="flex justify-end gap-2 border-t border-gray-100 px-5 py-4">
-              <button type="button" onClick={onClose} className={BUTTON_PRIMARY}>
+            <StepFooter status={progress}>
+              <button type="button" onClick={onClose} disabled={busy} className={BUTTON_PRIMARY}>
                 Close
               </button>
-            </div>
+            </StepFooter>
           </section>
         )}
       </div>

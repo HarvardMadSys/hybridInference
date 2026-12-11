@@ -30,7 +30,8 @@ import { ProviderToggle } from '@/components/features/admin/ProviderToggle';
 import { useNarrow } from '@/components/features/admin/useNarrow';
 import { BUTTON_PRIMARY, BUTTON_SECONDARY } from '@/components/features/admin/adminStyles';
 import { ADMIN_ROUTING_PATH } from '@/components/features/configuration/paths';
-import { ConnectGpuServerModal, slugify } from './ConnectGpuServerModal';
+import { ConnectGpuServerModal } from './ConnectGpuServerModal';
+import { PROVIDER_SLUG_PATTERN, slugify, typedSlug } from './providerFields';
 
 function formatBaseUrl(value: string): string {
   if (!value) return '—';
@@ -52,11 +53,28 @@ function formatCount(value: number, singular: string): string {
   return `${value.toLocaleString()} ${value === 1 ? singular : `${singular}s`}`;
 }
 
-function ProviderUsageCell({ keys, models }: { keys: number; models: number }) {
+const KEYLESS_TITLE =
+  'Connected without a key: requests go without an Authorization header until a key is added.';
+
+function ProviderUsageCell({
+  keys,
+  models,
+  keyless = false,
+}: {
+  keys: number;
+  models: number;
+  /** Connected without a key and serving without one: not a provider missing its keys. */
+  keyless?: boolean;
+}) {
   return (
     <div className="flex justify-end gap-2">
-      <div className="min-w-[58px] rounded-md border border-gray-100 bg-gray-50 px-2 py-1 text-right">
-        <div className="text-[13px] font-semibold tabular-nums text-gray-900">{keys}</div>
+      <div
+        className="min-w-[58px] rounded-md border border-gray-100 bg-gray-50 px-2 py-1 text-right"
+        title={keyless ? KEYLESS_TITLE : undefined}
+      >
+        <div className="whitespace-nowrap text-[13px] font-semibold tabular-nums text-gray-900">
+          {keyless ? 'No key' : keys}
+        </div>
         <div className="text-[10px] font-medium uppercase tracking-wide text-gray-500">Keys</div>
       </div>
       <div className="min-w-[58px] rounded-md border border-gray-100 bg-gray-50 px-2 py-1 text-right">
@@ -279,10 +297,11 @@ function AddProviderModal({ open, onClose, onCreated }: AddProviderModalProps) {
                   value={provider}
                   onChange={(event) => {
                     setProviderTouched(true);
-                    setProvider(slugify(event.target.value));
+                    // Kept as typed, so a `_` or `-` the next keystroke continues stays.
+                    setProvider(typedSlug(event.target.value));
                   }}
                   disabled={saving}
-                  pattern="[a-z0-9][a-z0-9_-]{0,63}"
+                  pattern={PROVIDER_SLUG_PATTERN}
                   className="mt-1 w-full rounded-lg border border-gray-200 bg-white px-3 py-2 font-mono text-[13px] focus:border-gray-400 focus:outline-none"
                   required
                 />
@@ -789,7 +808,10 @@ interface ProviderOverviewTabProps {
   routing?: ProviderRouting;
   /** A change reads the registry again: keys added or deleted below it change its counts. */
   refreshKey?: number;
-  /** A provider was added, edited or deleted: the keys below list providers too. */
+  /**
+   * A provider was added, edited or deleted: the keys below list providers and
+   * the routing table their routes, so the page reads both again.
+   */
   onRegistryChange?: () => void;
 }
 
@@ -1020,7 +1042,11 @@ export function ProviderOverviewTab({
                       : provider.adapter_kind}
                   </p>
                 </div>
-                <ProviderUsageCell keys={provider.keys_count} models={provider.models_count} />
+                <ProviderUsageCell
+                  keys={provider.keys_count}
+                  models={provider.models_count}
+                  keyless={provider.serves_without_key}
+                />
                 <div className="flex flex-wrap justify-end gap-2 border-t border-gray-100 pt-2">
                   <button
                     type="button"
@@ -1106,6 +1132,7 @@ export function ProviderOverviewTab({
                         <ProviderUsageCell
                           keys={provider.keys_count}
                           models={provider.models_count}
+                          keyless={provider.serves_without_key}
                         />
                       </td>
                       {routing && (
@@ -1202,12 +1229,12 @@ export function ProviderOverviewTab({
       />
       <ConnectGpuServerModal
         open={connectOpen}
+        // So it can refuse a slug or Base URL that a listed provider already has.
+        providers={providers}
         onClose={() => setConnectOpen(false)}
-        onConnected={async () => {
-          // The server's models are routes now, and its provider is in the registry.
-          routing?.reload();
-          await registryChanged();
-        }}
+        // The server's provider is in the registry and its models are routes:
+        // the page reads routing again with the registry, as for Add provider.
+        onConnected={registryChanged}
       />
       <EditProviderModal
         provider={editTarget}

@@ -852,6 +852,71 @@ describe('ProviderRoutesTab', () => {
     expect(screen.queryByText('Effective')).not.toBeInTheDocument();
   });
 
+  it('says No key for a route that sends none, and offers no default key for its provider', async () => {
+    // A GPU server connected without a key: its routes send none.
+    const keylessRoute = {
+      ...route,
+      model_id: 'qwen3-8b',
+      strategy: 'fixed',
+      route_id: 'qwen3-8b:lab_gpu-api',
+      route_type: 'on_demand',
+      provider: 'lab_gpu',
+      upstream_provider: 'lab_gpu',
+      key_provider: 'lab_gpu',
+      base_url: 'http://10.0.0.5:8000/v1',
+      deployment_type: 'self_hosted' as const,
+      api_key: {
+        id: null,
+        provider: 'lab_gpu',
+        label: 'No key',
+        key_prefix: null,
+        source: 'none' as const,
+      },
+      provider_model_id: 'Qwen/Qwen3-8B',
+      concurrency_limit: null,
+      endpoint_id: 'qwen3-8b:lab_gpu-api',
+    };
+    vi.mocked(listProviderRoutes).mockResolvedValue({
+      provider_options: [
+        ...providerOptions,
+        {
+          provider: 'lab_gpu',
+          label: 'Lab GPU',
+          kind: 'openai_compat',
+          key_provider: 'lab_gpu',
+          default_base_url: 'http://10.0.0.5:8000/v1',
+        },
+      ],
+      openrouter_provider_options: openRouterProviderOptions,
+      routes: [route, keylessRoute],
+    });
+    vi.mocked(listProviderKeys).mockImplementation(async (provider?: string) =>
+      providerKeysResponse(provider),
+    );
+
+    render(<ProviderRoutesTab />);
+
+    // Another model's new route to the same server sends none either.
+    fireEvent.click(await screen.findByRole('button', { name: 'Add provider' }));
+    const create = screen.getByRole('dialog', { name: 'Add provider route' });
+    chooseValue(within(create).getByLabelText('Provider'), 'lab_gpu');
+    await waitFor(() => expect(listProviderKeys).toHaveBeenCalledWith('lab_gpu'));
+    expect(within(create).getByLabelText('API key')).toHaveTextContent('No key');
+    chooseValue(within(create).getByLabelText('Provider'), 'openrouter');
+    expect(within(create).getByLabelText('API key')).toHaveTextContent(
+      'Configured default openrouter key',
+    );
+    fireEvent.click(within(create).getByRole('button', { name: 'Cancel' }));
+
+    chooseValue(screen.getByLabelText('Selected model'), 'qwen3-8b');
+    expect(await screen.findByText('No key')).toBeInTheDocument();
+    expect(screen.queryByText('Configured default lab_gpu key')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    const key = within(screen.getByRole('dialog')).getByLabelText('API key');
+    expect(key).toHaveAttribute('data-value', '');
+    expect(key).toHaveTextContent('No key');
+  });
+
   it('shows current daily quota remaining in the RouteWise summary and routes table', async () => {
     vi.mocked(listProviderRoutes).mockResolvedValue({
       provider_options: providerOptions,

@@ -7,11 +7,8 @@ import { ProviderOverviewTab, type ProviderRouting } from './ProviderOverviewTab
 
 vi.mock('@/lib/api/admin', () => ({
   createProviderDefinition: vi.fn(),
-  createProviderRouteModel: vi.fn(),
   deleteProviderDefinition: vi.fn(),
-  discoverProviderModels: vi.fn(),
   listProviderDefinitions: vi.fn(),
-  listProviderRoutes: vi.fn(),
   probeProviderDefinition: vi.fn(),
   updateProviderDefinition: vi.fn(),
 }));
@@ -23,18 +20,46 @@ vi.mock('react-hot-toast', () => ({
   },
 }));
 
+// Connect GPU server has tests of its own. A stand-in lists the providers the
+// registry gives it and reports a server connected, as the dialog does.
+vi.mock('./ConnectGpuServerModal', () => ({
+  ConnectGpuServerModal: ({
+    open,
+    providers,
+    onClose,
+    onConnected,
+  }: {
+    open: boolean;
+    providers: ProviderDefinitionItem[];
+    onClose: () => void;
+    onConnected: () => Promise<void>;
+  }) =>
+    open ? (
+      <div role="dialog" aria-label="Connect GPU server">
+        <ul aria-label="Listed providers">
+          {providers.map((provider) => (
+            <li key={provider.provider}>{provider.provider}</li>
+          ))}
+        </ul>
+        <button type="button" onClick={() => void onConnected()}>
+          Server connected
+        </button>
+        <button type="button" onClick={onClose}>
+          Close
+        </button>
+      </div>
+    ) : null,
+}));
+
 import toast from 'react-hot-toast';
 import {
   createProviderDefinition,
-  createProviderRouteModel,
   deleteProviderDefinition,
-  discoverProviderModels,
   listProviderDefinitions,
-  listProviderRoutes,
   probeProviderDefinition,
   updateProviderDefinition,
 } from '@/lib/api/admin';
-import type { ProviderDefinitionItem, ProviderRoute } from '@/lib/api/admin';
+import type { ProviderDefinitionItem } from '@/lib/api/admin';
 import { APIError } from '@/lib/utils/errors';
 
 const SECRET = 'typed-provider-key-value';
@@ -51,6 +76,20 @@ const ACME: ProviderDefinitionItem = {
   created_at: null,
   updated_at: null,
 };
+
+// A GPU server connected without a key: it serves without one.
+const LAB_GPU: ProviderDefinitionItem = {
+  ...ACME,
+  provider: 'lab_gpu',
+  display_name: 'Lab GPU',
+  default_base_url: 'http://10.0.0.5:8000/v1',
+  keys_count: 0,
+  models_count: 2,
+  serves_without_key: true,
+};
+
+const KEYLESS_TITLE =
+  'Connected without a key: requests go without an Authorization header until a key is added.';
 
 const PROBE_OK = {
   ok: true,
@@ -104,6 +143,7 @@ describe('ProviderOverviewTab', () => {
   afterEach(() => {
     cleanup();
     vi.clearAllMocks();
+    vi.unstubAllGlobals();
   });
 
   it('renders the registry table with usage summary and no source labels', async () => {
@@ -227,6 +267,39 @@ describe('ProviderOverviewTab', () => {
     await screen.findByText('OpenRouter');
     expect(screen.queryByRole('columnheader', { name: 'Routing' })).toBeNull();
     expect(screen.queryByRole('switch')).toBeNull();
+  });
+
+  it('says No key for a provider connected without one, not that it has none', async () => {
+    vi.mocked(listProviderDefinitions).mockResolvedValue({
+      adapter_kinds: ['openai_compat'],
+      providers: [LAB_GPU, { ...ACME, keys_count: 0 }],
+    });
+    render(<ProviderOverviewTab onManageKeys={vi.fn()} />);
+
+    const lab = (await screen.findByText('Lab GPU')).closest('tr')!;
+    expect(within(lab).getByText('No key').parentElement).toHaveAttribute('title', KEYLESS_TITLE);
+    expect(within(lab).queryByText('0')).toBeNull();
+    // One that needs a key still counts the keys it lacks.
+    const acme = screen.getByText('Acme').closest('tr')!;
+    expect(within(acme).queryByText('No key')).toBeNull();
+    expect(within(acme).getByText('0')).toBeInTheDocument();
+  });
+
+  it('says No key on the cards of a narrow window too', async () => {
+    vi.stubGlobal('matchMedia', (query: string) => ({
+      matches: true,
+      media: query,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }));
+    vi.mocked(listProviderDefinitions).mockResolvedValue({
+      adapter_kinds: ['openai_compat'],
+      providers: [LAB_GPU],
+    });
+    render(<ProviderOverviewTab onManageKeys={vi.fn()} />);
+
+    const card = (await screen.findByText('Lab GPU')).closest('li')!;
+    expect(within(card).getByText('No key').parentElement).toHaveAttribute('title', KEYLESS_TITLE);
   });
 
   it('does not open deletion confirmation for a provider with linked models', async () => {
@@ -470,6 +543,35 @@ describe('ProviderOverviewTab', () => {
       });
     });
 
+    it('keeps a slug typed by hand as typed, so its underscores survive', async () => {
+      vi.mocked(probeProviderDefinition).mockResolvedValue(PROBE_OK);
+      vi.mocked(createProviderDefinition).mockResolvedValue({ ...ACME, provider: 'lab_gpu-2' });
+      await fillAddForm();
+      const slug = screen.getByLabelText('Slug');
+      // Made from the name, a slug has no separator at either end.
+      expect(slug).toHaveValue('new_co');
+
+      // Typed, each keystroke keeps the separator the next one continues.
+      fireEvent.change(slug, { target: { value: 'Lab_' } });
+      expect(slug).toHaveValue('lab_');
+      fireEvent.change(slug, { target: { value: 'lab_gpu-' } });
+      expect(slug).toHaveValue('lab_gpu-');
+      fireEvent.change(slug, { target: { value: 'lab_gpu-2' } });
+      // The name no longer changes a slug typed by hand.
+      fireEvent.change(screen.getByLabelText('Display name'), { target: { value: 'Lab GPU' } });
+      expect(slug).toHaveValue('lab_gpu-2');
+
+      fireEvent.click(screen.getByRole('button', { name: 'Probe' }));
+      await screen.findByText('Probe successful');
+      confirmWithPassword();
+      fireEvent.click(screen.getByRole('button', { name: 'Add' }));
+      await waitFor(() => expect(createProviderDefinition).toHaveBeenCalledTimes(1));
+      expect(vi.mocked(createProviderDefinition).mock.calls[0][0]).toMatchObject({
+        provider: 'lab_gpu-2',
+        display_name: 'Lab GPU',
+      });
+    });
+
     it('holds the form while the provider is being added, and adds it once', async () => {
       let finish!: (value: ProviderDefinitionItem) => void;
       vi.mocked(probeProviderDefinition).mockResolvedValue(PROBE_OK);
@@ -544,17 +646,30 @@ describe('ProviderOverviewTab', () => {
   });
 
   describe('connecting a GPU server', () => {
-    it('reads the registry and routing again once a server is connected', async () => {
-      vi.mocked(discoverProviderModels).mockResolvedValue({
-        base_url: 'http://10.0.0.5:8000/v1',
-        models: [{ id: 'Qwen/Qwen3-8B', owned_by: 'vllm', context_length: 32768 }],
-        truncated: false,
-      });
-      vi.mocked(listProviderRoutes).mockResolvedValue({ provider_options: [], routes: [] });
-      vi.mocked(createProviderDefinition).mockResolvedValue({ ...ACME, provider: 'lab_gpu' });
-      vi.mocked(createProviderRouteModel).mockResolvedValue({} as ProviderRoute);
+    /** The providers the open dialog was given, to check a new one against. */
+    function listedInDialog(): string[] {
+      const dialog = screen.getByRole('dialog', { name: 'Connect GPU server' });
+      return within(within(dialog).getByRole('list', { name: 'Listed providers' }))
+        .getAllByRole('listitem')
+        .map((item) => item.textContent ?? '');
+    }
+
+    it('gives the dialog the providers the registry lists', async () => {
+      render(<ProviderOverviewTab onManageKeys={vi.fn()} />);
+      await screen.findByText('Acme');
+
+      fireEvent.click(screen.getByRole('button', { name: 'Connect GPU server' }));
+      expect(listedInDialog()).toEqual(['openrouter', 'acme']);
+
+      fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+      expect(screen.queryByRole('dialog')).toBeNull();
+    });
+
+    it('reads the registry again once a server is connected, and routing once, through the page', async () => {
+      const registry = await vi.mocked(listProviderDefinitions)();
       const reload = vi.fn();
-      const onRegistryChange = vi.fn();
+      // As on the Providers page, where a registry change reads routing again.
+      const onRegistryChange = vi.fn(reload);
       render(
         <ProviderOverviewTab
           onManageKeys={vi.fn()}
@@ -563,26 +678,20 @@ describe('ProviderOverviewTab', () => {
         />,
       );
       await screen.findByText('Acme');
-
       fireEvent.click(screen.getByRole('button', { name: 'Connect GPU server' }));
-      fireEvent.change(screen.getByLabelText('Server name'), { target: { value: 'Lab GPU' } });
-      fireEvent.change(screen.getByLabelText('Base URL'), {
-        target: { value: 'http://10.0.0.5:8000/v1' },
-      });
-      fireEvent.click(screen.getByRole('button', { name: 'Find models' }));
-      await screen.findByRole('heading', { name: 'Choose models to serve' });
-      fireEvent.change(screen.getByLabelText('Your password'), {
-        target: { value: 'admin-password' },
-      });
-      fireEvent.click(screen.getByRole('button', { name: 'Connect' }));
 
-      expect(await screen.findByRole('heading', { name: 'GPU server connected' })).toBeVisible();
-      expect(reload).toHaveBeenCalledTimes(1);
-      await waitFor(() => expect(listProviderDefinitions).toHaveBeenCalledTimes(2));
+      vi.mocked(listProviderDefinitions).mockResolvedValue({
+        ...registry,
+        providers: [...registry.providers, LAB_GPU],
+      });
+      fireEvent.click(screen.getByRole('button', { name: 'Server connected' }));
+
+      // The dialog, still open on its results, checks against the new one too.
+      await waitFor(() => expect(listedInDialog()).toEqual(['openrouter', 'acme', 'lab_gpu']));
+      expect(screen.getByText('Lab GPU')).toBeInTheDocument();
       expect(onRegistryChange).toHaveBeenCalledTimes(1);
-
-      fireEvent.click(screen.getByRole('button', { name: 'Close' }));
-      expect(screen.queryByRole('heading', { name: 'GPU server connected' })).toBeNull();
+      // Once, by the page: the registry does not read routing a second time itself.
+      expect(reload).toHaveBeenCalledTimes(1);
     });
   });
 

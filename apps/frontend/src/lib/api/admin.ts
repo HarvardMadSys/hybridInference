@@ -4134,7 +4134,11 @@ export async function getRoutewiseDecisions(
 // Provider Routes (admin-managed runtime route targets)
 // ========================================
 
-type ProviderRouteKeySource = 'default' | 'db' | 'env' | 'missing';
+/**
+ * Which key a route sends. `'none'`: no key at all, for a route of a custom
+ * provider connected without one.
+ */
+type ProviderRouteKeySource = 'default' | 'db' | 'env' | 'missing' | 'none';
 export type ProviderRouteSource = 'yaml' | 'override' | 'runtime';
 export type RouteDeploymentType = 'self_hosted' | 'provider_api';
 
@@ -4715,6 +4719,12 @@ export interface ProviderDefinitionItem {
   status: string;
   keys_count: number;
   models_count: number;
+  /**
+   * A custom provider connected without a key, never given one since: its
+   * routes send no `Authorization` header. Adding a key ends it for good, and
+   * the provider then needs a key like any other.
+   */
+  serves_without_key?: boolean;
   created_at: string | null;
   updated_at: string | null;
 }

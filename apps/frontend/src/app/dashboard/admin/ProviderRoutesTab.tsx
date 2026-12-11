@@ -279,13 +279,20 @@ function parseWeightDraft(value: string) {
 }
 
 function keyLabel(route: ProviderRoute) {
+  // A custom provider connected without a key: there is no default key to name.
+  if (route.api_key.source === 'none') return 'No key';
   if (route.api_key.source === 'default') return `Configured default ${route.api_key.provider} key`;
   const label = route.api_key.label ? `${route.api_key.label} · ` : '';
   return `${label}${route.api_key.key_prefix ?? route.api_key.source}`;
 }
 
-function defaultKeyOptionLabel(provider: string) {
-  return provider ? `Configured default ${provider} key` : 'No provider selected';
+/**
+ * The key picker's first choice, which picks no key of its own: the provider's
+ * default key, or no key at all for a provider whose routes send none.
+ */
+function defaultKeyOptionLabel(provider: string, sendsNoKey: boolean) {
+  if (!provider) return 'No provider selected';
+  return sendsNoKey ? 'No key' : `Configured default ${provider} key`;
 }
 
 function noProviderOptionLabel(routeType: ProviderRouteType) {
@@ -1431,6 +1438,19 @@ export function ProviderRoutesTab() {
     const provider = optionFor(providerSelectBaseOptions, createForm.upstreamProvider);
     return provider?.key_provider ?? createForm.upstreamProvider;
   }, [createForm.upstreamProvider, providerSelectBaseOptions]);
+
+  // Key providers whose listed routes send no key: custom providers connected
+  // without one, where a route that picks no key sends none. One with no route
+  // yet is not known here, so its picker still names a default key.
+  const keylessKeyProviders = useMemo(
+    () =>
+      new Set(
+        routes
+          .filter((route) => route.api_key.source === 'none')
+          .map((route) => route.key_provider),
+      ),
+    [routes],
+  );
 
   const createOpenRouterProviderOptions = useMemo(
     () =>
@@ -3630,7 +3650,13 @@ export function ProviderRoutesTab() {
                     }
                     disabled={createKeysLoading || confirmation.busy}
                     options={[
-                      { value: '', label: defaultKeyOptionLabel(createKeyProvider) },
+                      {
+                        value: '',
+                        label: defaultKeyOptionLabel(
+                          createKeyProvider,
+                          keylessKeyProviders.has(createKeyProvider),
+                        ),
+                      },
                       ...createKeyOptions.map((key) => ({
                         value: key.id ?? '',
                         label: `${key.label ? `${key.label} · ` : ''}${key.key_prefix} (${key.source})`,
@@ -3964,7 +3990,13 @@ export function ProviderRoutesTab() {
                     onValueChange={(apiKeyId) => setForm((current) => ({ ...current, apiKeyId }))}
                     disabled={keysLoading || confirmation.busy}
                     options={[
-                      { value: '', label: defaultKeyOptionLabel(keyProvider) },
+                      {
+                        value: '',
+                        label: defaultKeyOptionLabel(
+                          keyProvider,
+                          keylessKeyProviders.has(keyProvider),
+                        ),
+                      },
                       ...keyOptions.map((key) => ({
                         value: key.id ?? '',
                         label: `${key.label ? `${key.label} · ` : ''}${key.key_prefix} (${key.source})`,
