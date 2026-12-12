@@ -25,6 +25,7 @@ from serving.config.routing_sync import RoutingSynchronizer
 from serving.servers.deps import AppServices
 from serving.servers.routers.admin import provider_definitions, provider_routes
 from serving.servers.routewise_compat import EnvelopeNotCalibratedError
+from serving.storage.base import ProviderDefinitionRow
 
 PROVIDERS = "@providers"
 
@@ -212,6 +213,7 @@ class Database:
         self.settings: dict[str, str] = {}
         # key id -> (provider, raw key, status)
         self.keys: dict[str, tuple[str, str, str]] = {}
+        self.definitions: dict[str, ProviderDefinitionRow] = {}
         self.revisions: dict[str, int] = {}
         self.revision = 0
         # Counters committed after a refresh's snapshot was taken.
@@ -335,8 +337,16 @@ class Store:
     async def list_provider_key_min_roles(self, provider, *, exclude_ids=None):
         return {}
 
+    async def list_provider_keys(self, provider):
+        return [
+            key_id for key_id, (owner, _raw, _status) in self.db.keys.items() if owner == provider
+        ]
+
     async def list_provider_definitions(self):
-        return []
+        return list(self.db.definitions.values())
+
+    async def get_provider_definition(self, provider):
+        return self.db.definitions.get(provider)
 
 
 class Connection:
@@ -399,11 +409,19 @@ async def world(monkeypatch):
     for managed in list(services.managed_routers):
         await managed.stop()
     dynamic_keys.reset()
+    for row in provider_registry.list_provider_definitions():
+        provider_registry.unregister_provider_definition(row.provider)
 
 
 async def _restore(world) -> None:
     """Restore the stored state as bootstrap does."""
     services, store = world.services, world.services.operational_store
+    specs = provider_definitions._configured_provider_specs()
+    await provider_registry.apply_provider_definitions_at_boot(
+        store,
+        reserved_providers=provider_definitions._config_managed_provider_names(specs),
+        config_label_providers=provider_definitions.config_route_provider_labels(specs),
+    )
     await provider_routes.apply_persisted_model_router_strategy_overrides(services, store)
     await provider_routes.apply_persisted_provider_route_candidates(services, store)
     await provider_routes.apply_persisted_provider_route_configs(services, store)
@@ -697,3 +715,156 @@ async def test_deletions_and_resets_made_elsewhere_are_applied(world):
     assert world.registry.get_router_name("rw-config") == "fixed"
     assert world.registry.get_router("rw-config") is world.router
     assert not override_router._lifecycle_started
+
+
+# --- Custom providers another process deletes -----------------------------------------
+
+GPU_BOX = "gpu-box"
+
+
+def _definition(provider: str = GPU_BOX, *, serves_without_key: bool = False):
+    return ProviderDefinitionRow(
+        provider=provider,
+        display_name="GPU box",
+        adapter_kind="openai_compat",
+        default_base_url="http://127.0.0.1:9001/v1",
+        status="active",
+        created_at=_UPDATED,
+        updated_at=_UPDATED,
+        serves_without_key=serves_without_key,
+    )
+
+
+@pytest.mark.parametrize("keyed", [True, False], ids=["with-key", "without-key"])
+async def test_a_provider_deleted_with_its_last_route_is_forgotten_by_one_refresh(world, keyed):
+    """Another process deletes a custom provider's last route, then the provider.
+
+    This process sees both in one snapshot. The definition is applied first,
+    while the route still holds the provider; once the route has gone, the
+    provider is no longer known either, as after a restart.
+    """
+    db = world.db
+    db.definitions[GPU_BOX] = _definition(serves_without_key=not keyed)
+    if keyed:
+        db.keys["k-gpu"] = (GPU_BOX, "gpu-box-db-key-1234567890", "active")
+    db.bump(PROVIDERS)
+    db.put_runtime_model("gpu-model", "fixed")
+    db.put_candidate("gpu-model", 9001, provider=GPU_BOX)
+    sync = await _boot(world)
+    assert _urls(world, "gpu-model") == ["http://127.0.0.1:9001/v1"]
+    assert GPU_BOX in dynamic_keys.get_known_providers()
+
+    del db.candidates[("gpu-model", "gpu-model:local-9001")]
+    del db.settings["model_router_strategy:gpu-model"]
+    del db.settings["model_required_role:gpu-model"]
+    db.bump("gpu-model")
+    del db.definitions[GPU_BOX]
+    db.keys.pop("k-gpu", None)
+    db.bump(PROVIDERS)
+    await sync.refresh()
+
+    assert sync.state == "applied"
+    assert "gpu-model" not in world.router.routes
+    # Not known: the Keys tab no longer lists it, and it can be added again
+    # under its name. A built-in provider stays.
+    assert GPU_BOX not in dynamic_keys.get_known_providers()
+    assert "chutes" in dynamic_keys.get_known_providers()
+    # Added again on another process, it is loaded here for a route saved to
+    # it before the next refresh, rather than read as a provider of no kind.
+    db.definitions[GPU_BOX] = _definition(serves_without_key=True)
+    await provider_routes._load_unsynced_provider(world.services.operational_store, GPU_BOX)
+    assert provider_routes._target_for_provider(GPU_BOX).kind == "openai_compat"
+
+
+async def test_a_provider_a_catalog_route_still_names_stays_known_without_its_definition(
+    world, monkeypatch, caplog
+):
+    """A model catalog route labelled with its name keeps serving, on its own key."""
+    label = provider_definitions.ConfigProviderSpec(
+        provider="lab-a",
+        adapter_kind="vllm",
+        default_base_url="http://127.0.0.1:7301/v1",
+        model_ids=frozenset(["lab-model"]),
+        from_route_label=True,
+    )
+    monkeypatch.setattr(
+        provider_definitions, "_configured_provider_specs", lambda: {"lab-a": label}
+    )
+    catalog = OpenAICompatAdapter(
+        ModelConfig(
+            id="lab-model",
+            name="lab-model",
+            provider="lab-a",
+            base_url="http://127.0.0.1:7301/v1",
+            api_keys=["lab-a-catalog-key-1234567890"],
+            provider_model_id="upstream/model",
+            endpoint_id="lab-model:local-7301",
+        )
+    )
+    world.router.register_route("lab-model", [(catalog, 1.0)])
+    # As the catalog registers a labelled route: its key pools under the label.
+    dynamic_keys.register_known_provider("lab-a")
+    dynamic_keys.register_adapter_for_provider("lab-a", catalog)
+    world.db.definitions["lab-a"] = _definition("lab-a")
+    world.db.bump(PROVIDERS)
+    sync = await _boot(world)
+    assert provider_registry.get_provider_definition("lab-a") is not None
+
+    del world.db.definitions["lab-a"]
+    world.db.bump(PROVIDERS)
+    with caplog.at_level("INFO", logger="serving.config.routing_sync"):
+        await sync.refresh()
+
+    assert sync.state == "applied"
+    assert provider_registry.get_provider_definition("lab-a") is None
+    assert "lab-a" in dynamic_keys.get_known_providers()
+    assert _keys(catalog) == ["lab-a-catalog-key-1234567890"]
+    assert "Provider lab-a was removed, but a route" in caplog.text
+
+
+@pytest.mark.parametrize("meanwhile", ["nothing", "added again"])
+async def test_a_provider_a_model_still_uses_is_forgotten_once_that_model_applies(
+    world, monkeypatch, meanwhile
+):
+    """The provider and its model's last route go in one snapshot, but the model cannot apply.
+
+    It still serves the route, so the provider stays known; the refresh that
+    applies the model forgets it, unless it has been added again meanwhile.
+    """
+    db = world.db
+    db.definitions[GPU_BOX] = _definition(serves_without_key=True)
+    db.bump(PROVIDERS)
+    db.put_runtime_model("gpu-model", "fixed")
+    db.put_candidate("gpu-model", 9001, provider=GPU_BOX)
+    sync = await _boot(world)
+    del db.candidates[("gpu-model", "gpu-model:local-9001")]
+    del db.settings["model_router_strategy:gpu-model"]
+    del db.settings["model_required_role:gpu-model"]
+    db.bump("gpu-model")
+    del db.definitions[GPU_BOX]
+    db.bump(PROVIDERS)
+    reconcile = provider_routes.reconcile_model_from_store
+
+    async def unavailable(*_args):
+        raise RuntimeError("router did not stop")
+
+    monkeypatch.setattr(provider_routes, "reconcile_model_from_store", unavailable)
+    await sync.refresh()
+    assert sync.failed == {"gpu-model"}
+    assert _urls(world, "gpu-model") == ["http://127.0.0.1:9001/v1"]
+    assert GPU_BOX in dynamic_keys.get_known_providers()
+
+    if meanwhile == "added again":
+        db.definitions[GPU_BOX] = _definition(serves_without_key=True)
+        db.bump(PROVIDERS)
+    monkeypatch.setattr(provider_routes, "reconcile_model_from_store", reconcile)
+    await sync.refresh()
+
+    assert sync.state == "applied"
+    assert "gpu-model" not in world.router.routes
+    if meanwhile == "added again":
+        assert provider_registry.get_provider_definition(GPU_BOX) is not None
+        assert GPU_BOX in dynamic_keys.get_known_providers()
+    else:
+        assert GPU_BOX not in dynamic_keys.get_known_providers()
+    assert sync.undefined_providers == set()
