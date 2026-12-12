@@ -86,14 +86,24 @@ gateway must be able to reach the server; for one on another network, see
 A gateway model ID that already exists adds a route to that model instead of a
 new model, and that model's users are then served by this server alongside its
 other routes. So a model whose suggested ID already exists is never chosen for
-you. Going **Back** and choosing **Find models** again keeps your choices.
+you. Going **Back** and choosing **Find models** again keeps your choices if the
+Base URL still names the same server; another server's models start afresh.
 
-The last step lists each model saved, and each one not saved with the reason
-and **Try again**; the server and the other models stay. A model the server is
-still loading may need **Try again**. If you confirm with single sign-on, one
-sign-in confirms one change, adding the provider: a model whose save asks for
-its own confirmation is listed as not saved, so sign in again and add it in
-**Routing → Routes**.
+The last step lists each model saved, and each one not saved with the reason;
+the server and the other models stay. **Try again** repeats a model's save,
+which a model the server is still loading may need. It is not offered for a
+model whose ID is taken by an alias or by a model created meanwhile, nor for one
+whose save asks for its own confirmation.
+
+If you confirm with single sign-on, the dialog first asks you to sign in, and
+**Connect** stays unavailable until that sign-in is confirmed. One sign-in
+confirms one change, adding the provider, within five minutes. A code or your
+password confirms only that change too: the dialog does not reuse it for a
+model. So however you confirm, a model whose save asks for its own
+confirmation, such as one whose ID is reserved for an application or whose
+route would send the provider's keys to a new address, is listed as not saved,
+with the gateway's reason. Add it in **Routing → Routes**, which asks for that
+confirmation.
 
 Each route is a self-hosted engine (`deployment_type: self_hosted`) with weight
 1 and no concurrency limit; edit it in **Routing → Routes** like any other. A
@@ -110,8 +120,12 @@ A provider added without a key serves without one only until it is given a key;
 the gateway records that choice when it adds the provider. A key added later
 under **Keys** is sent from then on, and the provider then needs one like any
 other: deleting or disabling its keys stops its routes, at once and after a
-restart. While it serves without a key, **Routing → Routes** shows **No key**
-for its routes, and the provider list shows **No key** for the provider.
+restart. A key from a catalog route under the provider's name also counts as
+the provider's key, but only while that route is in the catalog: disabling the
+key stops the provider's routes, and removing the route can let a provider
+added without a key serve without one again. While it serves without a key,
+**Routing → Routes** shows **No key** for its routes, and the provider list
+shows **No key** for the provider.
 
 A few engines need more care:
 
