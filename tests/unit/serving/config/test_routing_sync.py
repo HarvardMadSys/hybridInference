@@ -272,8 +272,12 @@ class Store:
     async def delete_runtime_model_state(self, *_args, **_kwargs):
         return True
 
-    async def delete_provider_route_config(self, *_args):
-        return True
+    async def delete_provider_route_config(self, model_id, route_id):
+        # The row goes from every process: the trigger moves the model's counter.
+        deleted = self.db.configs.pop((model_id, route_id), None) is not None
+        if deleted:
+            self.db.bump(model_id)
+        return deleted
 
     async def get_provider_key_full(self, key_id):
         self._read()
@@ -574,6 +578,75 @@ async def test_a_failure_that_can_pass_keeps_the_model_serving_and_is_retried(wo
     assert sync.state == "applied" and sync.failed == set()
     assert _urls(world, "rt-model") == ["http://upstream.example:8001/v1"]
     assert world.registry.get_router("rt-model") is runtime_router
+
+
+async def test_an_override_start_cannot_build_keeps_its_row_and_is_applied_once_it_builds(
+    world, monkeypatch
+):
+    """Even under a ``route-`` id, for which start used to delete the row."""
+    db = world.db
+    route_id = "route-cfg"
+    _adapters(world, "cfg-model")[0].config.route_metadata["route_id"] = route_id
+    db.put_config("cfg-model", route_id, 7002, base_url="http://gpu-box.lab.example:7002/v1")
+    baseline = _adapters(world, "cfg-model")
+
+    def unresolved(*_args, **_kwargs):
+        raise socket.gaierror("temporary failure in name resolution")
+
+    monkeypatch.setattr(provider_routes.socket, "getaddrinfo", unresolved)
+    sync = await _boot(world)
+
+    # Start and the refresh it runs leave the override out and keep its row:
+    # the route serves its models.yaml target, and the model is retried.
+    assert ("cfg-model", route_id) in db.configs
+    assert _adapters(world, "cfg-model") == baseline
+    assert sync.state == "failed" and sync.failed == {"cfg-model"}
+
+    monkeypatch.setattr(
+        provider_routes.socket,
+        "getaddrinfo",
+        lambda _host, port, **_kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))
+        ],
+    )
+    await sync.refresh()
+
+    assert sync.state == "applied" and sync.failed == set()
+    assert _urls(world, "cfg-model") == ["http://gpu-box.lab.example:7002/v1"]
+
+
+async def test_routes_saved_before_private_networks_went_off_survive_edits_made_elsewhere(
+    world, monkeypatch
+):
+    """``ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS`` governs what Admin accepts, not stored routes.
+
+    With the switch off, Admin still takes a runtime route edit that keeps the
+    route's target, such as a new limit or deployment type, and checks nothing
+    against the upstream. Every other process rebuilds the route from its row,
+    and checks every model again when a key is added.
+    """
+    db = world.db
+    db.put_runtime_model("rt-model")
+    db.put_candidate("rt-model", 8001)
+    db.put_candidate("rt-model", 8002, route_type="concurrency", concurrency_limit=4)
+    db.put_candidate("z-model", 8201)
+    db.put_config("cfg-model", "cfg-model:local-7001", 7002)
+    sync = await _boot(world)
+    assert _urls(world, "rt-model") == ["http://127.0.0.1:8001/v1", "http://127.0.0.1:8002/v1"]
+    monkeypatch.setenv("ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS", "0")
+
+    db.put_candidate("rt-model", 8002, route_type="concurrency", concurrency_limit=8)
+    db.put_candidate("z-model", 8201, deployment_type="provider_api")
+    db.keys["k1"] = ("chutes", "chutes-db-key-1234567890", "active")
+    db.bump(PROVIDERS)
+    await sync.refresh()
+
+    assert sync.state == "applied"
+    assert _urls(world, "rt-model") == ["http://127.0.0.1:8001/v1", "http://127.0.0.1:8002/v1"]
+    assert provider_routes._concurrency_limit_for_adapter(_adapters(world, "rt-model")[1]) == 8
+    assert _urls(world, "z-model")[-1] == "http://127.0.0.1:8201/v1"
+    assert _adapters(world, "z-model")[-1].config.deployment_type == "provider_api"
+    assert _urls(world, "cfg-model") == ["http://127.0.0.1:7002/v1"]
 
 
 async def test_an_override_change_never_publishes_the_upstream_it_replaced(world):

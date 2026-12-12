@@ -391,9 +391,11 @@ gateway container, `localhost` is the container, not the model server.
 In **Admin → Routing** you can set the deployment type when you create or
 repoint a route, or change it later. **Self-hosted engine** does not skip the
 base URL checks. Changing the base URL or provider resets it to **Auto** unless
-you choose again. If a saved override cannot be applied at startup (its target
-no longer passes the base URL checks, say), the route shows
-**Override not applied** until you edit it or reset its config.
+you choose again. If a saved override cannot be applied when a process starts,
+the route serves its catalog target and shows **Override not applied**, and the
+override stays saved. One whose host does not resolve yet is applied once it
+does; for any other cause, such as a target that no longer passes the base URL
+checks, edit the route or reset its config.
 
 You can also forward the port to the gateway host with an SSH reverse tunnel,
 run on the model host:

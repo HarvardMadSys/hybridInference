@@ -2180,7 +2180,8 @@ async def test_verify_config_route_retains_registered_adapter_for_current_target
     if destination == "same":
         validate_url.assert_not_awaited()
     else:
-        validate_url.assert_awaited_once_with(requested_url)
+        # Checked as a new target, which ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS governs.
+        validate_url.assert_awaited_once_with(requested_url, stored=False)
 
     if destination == "unregistered":
         assert response.status_code == 422, response.text
@@ -7836,9 +7837,10 @@ async def test_apply_persisted_provider_route_candidates_skips_orphan_without_ma
 
 
 @pytest.mark.asyncio
-async def test_apply_persisted_provider_route_config_skips_stale_positional_route_id(
+async def test_apply_persisted_provider_route_config_skips_and_keeps_an_unknown_route_id(
     admin_client,
 ):
+    """An edit naming no route is left out, but its row stays: the route may come back."""
     _client, op_store, route_executor, fake_routewise, _verify_mock = admin_client
     op_store.get_provider_key_full.return_value = ("openrouter", "openrouter-db-key-1234567890")
     op_store.list_all_provider_route_configs.return_value = [
@@ -7868,7 +7870,7 @@ async def test_apply_persisted_provider_route_config_skips_stale_positional_rout
     current_adapter = route_executor.routes["minimax-fast"].raw_adapters[0][0]
     assert current_adapter.config.provider == "chutes"
     fake_routewise.refresh_route_table.assert_not_called()
-    op_store.delete_provider_route_config.assert_awaited_once_with("minimax-fast", "route-0")
+    op_store.delete_provider_route_config.assert_not_awaited()
 
 
 @pytest.mark.asyncio

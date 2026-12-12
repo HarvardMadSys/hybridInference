@@ -180,7 +180,10 @@ list. Catalog changes marked **Restart required**
 still need a backend restart.
 
 A process that cannot apply one model's change keeps serving that model's old
-routes, lists it as not applied and retries. A route edit keeps the model's
+routes, lists it as not applied and retries. A process that starts while a
+saved route edit cannot be built, because its host does not resolve yet, say,
+serves the route's catalog target meanwhile and keeps the edit saved; it applies
+the edit once it builds. A route edit keeps the model's
 RouteWise router, and what it has learned, unless the edit changes the
 strategy. A disabled key is out of service in every process, and Admin refuses
 it for a new or edited route. Repoint the routes that pin a key before deleting
@@ -292,8 +295,12 @@ URLs saved or probed in Admin, and the model queue status address, must then
 resolve to public addresses, at validation and at every connection. So must a
 single sign-on provider, at every connection: see
 [Where the gateway connects](sso.md#where-the-gateway-connects). Routes saved
-earlier keep serving, so restrict the gateway's egress at the network layer as
-well.
+earlier keep serving: every backend process builds them from their saved rows,
+at start and when it applies a change, whatever the switch says. A
+configuration restore brings routes back the same way, and asks for your
+password when it changes where a route points. A cloud metadata address is
+refused for every route, saved or new. So restrict the gateway's egress at the
+network layer as well.
 
 ### Experiments tab
 
