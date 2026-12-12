@@ -26,6 +26,8 @@ from serving.servers.deps import AppServices
 from serving.servers.routers.admin import provider_definitions, provider_routes
 from serving.servers.routewise_compat import EnvelopeNotCalibratedError
 from serving.storage.base import ProviderDefinitionRow
+from tests.fixtures.application_documents import seed_models
+from tests.fixtures.model_catalog import register_models_file
 
 PROVIDERS = "@providers"
 
@@ -721,6 +723,24 @@ async def test_deletions_and_resets_made_elsewhere_are_applied(world):
 
 GPU_BOX = "gpu-box"
 
+# The model catalog's providers as bootstrap and the refresh read them; the
+# world fixture replaces this reading with an empty catalog.
+_catalog_provider_specs = provider_definitions._configured_provider_specs
+
+# A model catalog route that draws on gpu-box's key pool. The registry pools a
+# catalog route's keys under the provider its route_metadata.key_provider names;
+# a route only labelled with a provider's name (provider:) pools under its kind.
+_BOX_CATALOG = """
+models:
+  - id: box-model
+    route:
+      - kind: openai_compat
+        base_url: http://127.0.0.1:9001/v1
+        api_key: ${GPU_BOX_CATALOG_KEY}
+        route_metadata:
+          key_provider: gpu-box
+"""
+
 
 def _definition(provider: str = GPU_BOX, *, serves_without_key: bool = False):
     return ProviderDefinitionRow(
@@ -776,50 +796,46 @@ async def test_a_provider_deleted_with_its_last_route_is_forgotten_by_one_refres
     assert provider_routes._target_for_provider(GPU_BOX).kind == "openai_compat"
 
 
-async def test_a_provider_a_catalog_route_still_names_stays_known_without_its_definition(
-    world, monkeypatch, caplog
+async def test_a_provider_a_catalog_route_pools_keys_under_stays_known_without_its_definition(
+    world, monkeypatch, tmp_path, caplog
 ):
-    """A model catalog route labelled with its name keeps serving, on its own key."""
-    label = provider_definitions.ConfigProviderSpec(
-        provider="lab-a",
-        adapter_kind="vllm",
-        default_base_url="http://127.0.0.1:7301/v1",
-        model_ids=frozenset(["lab-model"]),
-        from_route_label=True,
-    )
-    monkeypatch.setattr(
-        provider_definitions, "_configured_provider_specs", lambda: {"lab-a": label}
-    )
-    catalog = OpenAICompatAdapter(
-        ModelConfig(
-            id="lab-model",
-            name="lab-model",
-            provider="lab-a",
-            base_url="http://127.0.0.1:7301/v1",
-            api_keys=["lab-a-catalog-key-1234567890"],
-            provider_model_id="upstream/model",
-            endpoint_id="lab-model:local-7301",
-        )
-    )
-    world.router.register_route("lab-model", [(catalog, 1.0)])
-    # As the catalog registers a labelled route: its key pools under the label.
-    dynamic_keys.register_known_provider("lab-a")
-    dynamic_keys.register_adapter_for_provider("lab-a", catalog)
-    world.db.definitions["lab-a"] = _definition("lab-a")
-    world.db.bump(PROVIDERS)
-    sync = await _boot(world)
-    assert provider_registry.get_provider_definition("lab-a") is not None
+    """A catalog route whose ``route_metadata.key_provider`` names a custom provider.
 
-    del world.db.definitions["lab-a"]
-    world.db.bump(PROVIDERS)
+    The registry pools that route's keys under the provider, which keeps the
+    provider known; it does so for a catalog route only when the route's
+    ``route_metadata`` names the provider, not for a route merely labelled
+    with its name. Once another process deletes the provider and its key, the
+    route keeps serving on its own key and the provider stays known, as the
+    catalog registers it after a restart. The deleted key leaves the route.
+    """
+    catalog_file = tmp_path / "models.yaml"
+    catalog_file.write_text(_BOX_CATALOG)
+    monkeypatch.setenv("GPU_BOX_CATALOG_KEY", "gpu-box-catalog-key-1234567890")
+    seed_models(monkeypatch, catalog_file)
+    # A name only a route's route_metadata names is not reserved: gpu-box loads.
+    monkeypatch.setattr(provider_definitions, "_configured_provider_specs", _catalog_provider_specs)
+    register_models_file(world.router, catalog_file)
+    catalog = _adapters(world, "box-model")[0]
+    db = world.db
+    db.definitions[GPU_BOX] = _definition()
+    db.keys["k-gpu"] = (GPU_BOX, "gpu-box-db-key-1234567890", "active")
+    db.bump(PROVIDERS)
+    sync = await _boot(world)
+    assert provider_registry.get_provider_definition(GPU_BOX) is not None
+    assert _keys(catalog) == ["gpu-box-catalog-key-1234567890", "gpu-box-db-key-1234567890"]
+
+    del db.definitions[GPU_BOX]
+    del db.keys["k-gpu"]
+    db.bump(PROVIDERS)
     with caplog.at_level("INFO", logger="serving.config.routing_sync"):
         await sync.refresh()
 
     assert sync.state == "applied"
-    assert provider_registry.get_provider_definition("lab-a") is None
-    assert "lab-a" in dynamic_keys.get_known_providers()
-    assert _keys(catalog) == ["lab-a-catalog-key-1234567890"]
-    assert "Provider lab-a was removed, but a route" in caplog.text
+    assert provider_registry.get_provider_definition(GPU_BOX) is None
+    assert GPU_BOX in dynamic_keys.get_known_providers()
+    assert _urls(world, "box-model") == ["http://127.0.0.1:9001/v1"]
+    assert _keys(catalog) == ["gpu-box-catalog-key-1234567890"]
+    assert f"Provider {GPU_BOX} was removed, but a route" in caplog.text
 
 
 @pytest.mark.parametrize("meanwhile", ["nothing", "added again"])
@@ -867,4 +883,63 @@ async def test_a_provider_a_model_still_uses_is_forgotten_once_that_model_applie
         assert GPU_BOX in dynamic_keys.get_known_providers()
     else:
         assert GPU_BOX not in dynamic_keys.get_known_providers()
+    assert sync.undefined_providers == set()
+
+
+async def test_a_provider_that_cannot_be_unregistered_holds_back_no_revocation(
+    world, monkeypatch, caplog
+):
+    """Unregistering a removed provider raises: the credentials still apply, then it is retried.
+
+    The credentials go last whatever failed before them, so a key revoked in
+    the same snapshot still leaves every pool. The refresh reports the
+    providers not applied, and the next one unregisters the provider.
+    """
+    db = world.db
+    db.definitions[GPU_BOX] = _definition(serves_without_key=True)
+    db.keys["k1"] = ("chutes", "chutes-db-key-1234567890", "active")
+    db.bump(PROVIDERS)
+    db.put_runtime_model("gpu-model", "fixed")
+    db.put_candidate("gpu-model", 9001, provider=GPU_BOX)
+    sync = await _boot(world)
+    chutes = _adapters(world, "z-model")[0]
+    assert "chutes-db-key-1234567890" in _keys(chutes)
+
+    del db.candidates[("gpu-model", "gpu-model:local-9001")]
+    del db.settings["model_router_strategy:gpu-model"]
+    del db.settings["model_required_role:gpu-model"]
+    db.bump("gpu-model")
+    del db.definitions[GPU_BOX]
+    del db.keys["k1"]
+    db.bump(PROVIDERS)
+    # From the end of the definitions step on, unregistering a provider raises.
+    apply_definitions = provider_registry.apply_provider_definitions_at_boot
+    unregister = dynamic_keys.unregister_known_provider
+
+    def unavailable(_provider):
+        raise RuntimeError("key registry unavailable")
+
+    async def then_unregistering_raises(*args, **kwargs):
+        await apply_definitions(*args, **kwargs)
+        monkeypatch.setattr(dynamic_keys, "unregister_known_provider", unavailable)
+
+    monkeypatch.setattr(
+        provider_registry, "apply_provider_definitions_at_boot", then_unregistering_raises
+    )
+    with caplog.at_level("WARNING", logger="serving.config.routing_sync"):
+        await sync.refresh()
+
+    assert "chutes-db-key-1234567890" not in _keys(chutes)
+    assert "gpu-model" not in world.router.routes
+    assert GPU_BOX in dynamic_keys.get_known_providers()
+    assert sync.state == "failed"
+    assert sync.failed == {PROVIDERS}
+    assert "Removed providers could not be unregistered" in caplog.text
+
+    monkeypatch.setattr(provider_registry, "apply_provider_definitions_at_boot", apply_definitions)
+    monkeypatch.setattr(dynamic_keys, "unregister_known_provider", unregister)
+    await sync.refresh()
+
+    assert sync.state == "applied"
+    assert GPU_BOX not in dynamic_keys.get_known_providers()
     assert sync.undefined_providers == set()

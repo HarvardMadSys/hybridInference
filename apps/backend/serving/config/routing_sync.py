@@ -42,7 +42,8 @@ class RoutingSynchronizer:
     # Models (and PROVIDERS) the last refresh could not apply: retried by the next.
     failed: set[str] = field(default_factory=set)
     # Providers whose definitions a refresh removed while a route here still
-    # used them: each refresh unregisters those no route uses any more.
+    # used them: each refresh that applies a change unregisters those no route
+    # uses any more.
     undefined_providers: set[str] = field(default_factory=set)
     _task: asyncio.Task | None = None
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -228,7 +229,11 @@ class RoutingSynchronizer:
                     model_id,
                     exc_info=True,
                 )
-        self._forget_undefined_providers(undefined)
+        try:
+            self._forget_undefined_providers(undefined)
+        except Exception:
+            failed.add(PROVIDERS)
+            logger.warning("Removed providers could not be unregistered; retrying", exc_info=True)
         # Credential state last, and whatever failed above: a route rebuilt from
         # this snapshot cannot outlive a revocation in it, and no model that
         # cannot be applied holds a revocation back.
@@ -242,17 +247,18 @@ class RoutingSynchronizer:
     def _forget_undefined_providers(self, undefined: set[str]) -> None:
         """Unregister the providers whose definitions went, once no route here uses them.
 
-        Removing a definition unregisters its provider unless a route still
-        holds the provider's keys (``dynamic_keys.unregister_known_provider``).
-        When another process deletes a provider's last route and then the
-        provider, this process sees both in one snapshot, and the route goes
-        only with the models reconciled after the definitions. A provider left
-        known would keep its name from a new provider here, and its place on
-        the Keys tab, until a restart. So each is tried again by the same rule
-        once the models are reconciled, and by every later refresh while a
-        route still uses it: a model that could not be applied now may be
-        later. One defined again meanwhile is known for that definition, and
-        stays.
+        Removing a definition unregisters its provider unless an adapter still
+        pools keys under it (``dynamic_keys.unregister_known_provider``): a
+        route to the provider, or a catalog route whose
+        ``route_metadata.key_provider`` names it. When another process deletes
+        a provider's last route and then the provider, this process sees both
+        in one snapshot, and the route goes only with the models reconciled
+        after the definitions. A provider left known would keep its name from a
+        new provider here, and its place on the Keys tab, until a restart. So
+        each is tried again by the same rule once the models are reconciled,
+        and by each later refresh that applies a change while a route still
+        uses it: a model that could not be applied now may be later. One
+        defined again meanwhile is known for that definition, and stays.
 
         *undefined* names the providers whose definitions this refresh removed;
         one a route still uses is logged.
