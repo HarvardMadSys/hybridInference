@@ -9,7 +9,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: HybridInference \n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-08 15:36+0000\n"
+"POT-Creation-Date: 2026-12-12 04:11+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: zh_CN\n"
@@ -1320,17 +1320,40 @@ msgstr ""
 
 #: ../developer/experiments.md:429
 msgid ""
-"An answer is compared by its text: a chat reply's content, else its "
-"reasoning, else `[tool_call]` for a reply that only calls a tool. A "
-"Messages answer is read alike, from its text blocks, else its thinking, "
-"else `[tool_call]`, and its finish reason is the message's `stop_reason`,"
-" such as `end_turn`."
-msgstr ""
-"回答按其文本比较：chat 回复取其内容，没有内容则取推理内容，只调用工具的回复记为 `[tool_call]`。Messages "
-"的回答按同样方式读取：取其文本块，没有则取 thinking，否则记为 `[tool_call]`；它的结束原因是消息的 "
-"`stop_reason`，例如 `end_turn`。"
+"An answer is compared by its text, which is also what a sample's "
+"**Details** show when the text is kept:"
+msgstr "回答按其文本比较；保存了文本时，样本的 **Details** 显示的也是这段文本："
 
-#: ../developer/experiments.md:434
+#: ../developer/experiments.md:432
+#, python-brace-format
+msgid ""
+"A chat reply's content, then each tool call it makes on a line of its "
+"own, such as `[tool_call] get_weather({\"city\": \"Paris\"})`. A reply "
+"with neither is read by its reasoning."
+msgstr ""
+"chat 回复取其内容，其后每个工具调用各占一行，例如 "
+"`[tool_call] get_weather({\"city\": \"Paris\"})`。两者都没有的回复取其推理内容。"
+
+#: ../developer/experiments.md:435
+msgid ""
+"A Messages answer is read alike, from its text and `tool_use` blocks in "
+"their order, else its thinking. Its finish reason is the message's "
+"`stop_reason`, such as `end_turn`."
+msgstr ""
+"Messages 的回答按同样方式读取：按顺序取其文本块和 `tool_use` 块，没有则取 "
+"thinking。它的结束原因是消息的 `stop_reason`，例如 `end_turn`。"
+
+#: ../developer/experiments.md:438
+msgid ""
+"A tool call's arguments are written again as JSON, so two calls with the "
+"same name and arguments are the same answer whatever their ids and "
+"however an engine spaced them. Arguments that are not JSON are kept as "
+"sent."
+msgstr ""
+"工具调用的参数会重新写成 JSON，因此名称和参数都相同的两个调用就是相同的回答，无论它们的 id "
+"是什么、引擎如何排布空白。不是 JSON 的参数按发送时的原样保留。"
+
+#: ../developer/experiments.md:442
 msgid ""
 "The shadow's arm is written as soon as the shadow ends, and the user's "
 "completes the row when it comes. A sample waits for its user's arm until "
@@ -1348,7 +1371,7 @@ msgstr ""
 "之和；若批处理条目可能占用的一小时更长，则为一小时；取消流式上限时为六小时。之后样本按当时的状态写入，此后才到达的一侧结果会丢失。记录行从一个容量为"
 " 2,048 的队列中逐行写入；数据库跟不上时丢弃最旧的一行，但绝不会丢弃请求本身的日志行。"
 
-#: ../developer/experiments.md:444
+#: ../developer/experiments.md:452
 msgid ""
 "The prompt and both answers are kept only when the experiment sets "
 "`store_text` and the deployment stores full content "
@@ -1366,21 +1389,21 @@ msgstr ""
 " `experiments_retention_days` "
 "天后删除；删除实验会删除其结果，每小时运行的任务会在一小时后清除遗留的结果。永久删除账户会删除提及该账户的行。"
 
-#: ../developer/experiments.md:454
+#: ../developer/experiments.md:462
 msgid ""
 "The summary compares the arms over the last 1, 6, 24, 168 or 720 hours, "
 "from the experiment's creation at the earliest, for every version or for "
 "one:"
 msgstr "汇总会在最近 1、6、24、168 或 720 小时内比较两侧，最早从实验创建时算起，可以针对所有版本，也可以只针对一个版本："
 
-#: ../developer/experiments.md:457
+#: ../developer/experiments.md:465
 #, python-format
 msgid ""
 "a 2×2 table of outcomes and each arm's success rate, with the paired "
 "difference and its 95% confidence interval;"
 msgstr "结果的 2×2 表格和每一侧的成功率，以及配对差值和它的 95% 置信区间；"
 
-#: ../developer/experiments.md:459
+#: ../developer/experiments.md:467
 #, python-format
 msgid ""
 "for latency, time to first token, completion tokens, answer length and "
@@ -1391,34 +1414,34 @@ msgstr ""
 "延迟、首 token 时间、补全 token 数、回答长度和费用：基于两侧都作答的样本，给出每一侧的均值、中位数、第 90 和第 99 "
 "百分位数，以及配对差值和它的 95% 置信区间；"
 
-#: ../developer/experiments.md:462
+#: ../developer/experiments.md:470
 msgid ""
 "how many answers were identical, the shadows' cost, the declines by "
 "reason, the shadows' statuses, breakdowns by API, stream mode and "
 "endpoint, and a time series;"
 msgstr "有多少回答完全相同、影子请求的费用、按原因统计的拒绝、影子请求的状态、按 API、流式模式和端点的细分，以及时间序列；"
 
-#: ../developer/experiments.md:465
+#: ../developer/experiments.md:473
 msgid ""
 "the versions that have results in the window, with their counts, "
 "whichever version is chosen."
 msgstr "窗口内有结果的版本及其数量，无论选择了哪个版本。"
 
-#: ../developer/experiments.md:468
+#: ../developer/experiments.md:476
 msgid ""
 "A summary is reused for 20 seconds, one is computed at a time per "
 "process, and one whose query runs past 15 seconds answers `503`."
 msgstr "汇总会复用 20 秒，每个进程同一时间只计算一个，查询超过 15 秒的汇总返回 `503`。"
 
-#: ../developer/experiments.md:471
+#: ../developer/experiments.md:479
 msgid "The Experiments tab"
 msgstr "Experiments 标签页"
 
-#: ../developer/experiments.md:473
+#: ../developer/experiments.md:481
 msgid "**Admin → Experiments** has two sections, **Experiments** and **Results**."
 msgstr "**Admin → Experiments** 分为两个部分：**Experiments** 和 **Results**。"
 
-#: ../developer/experiments.md:475
+#: ../developer/experiments.md:483
 msgid ""
 "**Experiments** shows the kill switch and the two limits, and warns when "
 "the process that answered has not reloaded the experiments for a minute. "
@@ -1439,7 +1462,7 @@ msgstr ""
 "**Delete**。如果某个实验的影子请求尝试过被隔离防护拦下的写入，它会被标记为 **Isolation "
 "breach**，表格上方的提示会列出这些写入，每一项都是需要报告的故障。网关无法读取的已保存实验列在实验上方，以便删除。"
 
-#: ../developer/experiments.md:486
+#: ../developer/experiments.md:494
 msgid ""
 "The editor groups the fields: the experiment; what is copied and what its"
 " shadow changes (the source model, the kind, where shadows go and the "
@@ -1478,7 +1501,7 @@ msgstr ""
 "**Load the stored experiment** "
 "从已保存的实验重新开始。编辑期间被删除的实验会根据你的修改重新创建。启动已过期的实验会打开编辑器，先设置新的到期时间。"
 
-#: ../developer/experiments.md:509
+#: ../developer/experiments.md:517
 msgid ""
 "**Results** shows one experiment at a time. Its picker lists every stored"
 " experiment, stopped and expired ones included: running ones first, then "
@@ -1499,46 +1522,46 @@ msgstr ""
 "完整显示两侧；实验保存了文本时，还会显示提示词和两边的回答。选中的版本不是当前版本时会注明，因为实验运行的内容可能已经改变。地址会保留实验、时间窗口和版本（`?experiment=<experiment_id>&window=7d&version=3`），因此链接会打开同样的视图；每个实验的"
 " **Results** 会打开它自己的结果。"
 
-#: ../developer/experiments.md:521
+#: ../developer/experiments.md:529
 msgid "Known limits"
 msgstr "已知限制"
 
-#: ../developer/experiments.md:523
+#: ../developer/experiments.md:531
 msgid ""
 "A request naming an auto model is not copied, so an experiment does not "
 "see the requests auto mode sends to its source model."
 msgstr "指名自动模型的请求不会被复制，因此实验看不到自动模式发往其源模型的请求。"
 
-#: ../developer/experiments.md:525
+#: ../developer/experiments.md:533
 msgid ""
 "A shadow is handled in the gateway's own process and adds about as much "
 "load as the request it copies, so the rate decides what an experiment "
 "costs users in latency."
 msgstr "影子请求在网关自己的进程中处理，带来的负载与它所复制的请求大致相当，因此抽样比例决定了实验让用户在延迟上付出多少。"
 
-#: ../developer/experiments.md:528
+#: ../developer/experiments.md:536
 msgid ""
 "In-flight caps count per process, and the daily caps learn of the other "
 "processes' shadows up to a minute late."
 msgstr "并发上限按进程计算；每日上限得知其他进程的影子请求最多会晚一分钟。"
 
-#: ../developer/experiments.md:530
+#: ../developer/experiments.md:538
 msgid ""
 "With `allow_shared_capacity`, shadows share the key's slots, shared limit"
 " and mutes, or the engine's load, with users' requests."
 msgstr "设置 `allow_shared_capacity` 时，影子请求与用户请求共享 key 的名额、共享上限和静默状态，或共享引擎的负载。"
 
-#: ../developer/experiments.md:532
+#: ../developer/experiments.md:540
 msgid ""
 "A router target's routing state and circuit alerts change with its "
 "shadows, which is why it must be a model only administrators use."
 msgstr "router 目标的路由状态和熔断告警会随它的影子请求而变化，因此它必须是只有管理员使用的模型。"
 
-#: ../developer/experiments.md:534
+#: ../developer/experiments.md:542
 msgid "A shadow fetches again any remote media its request links to."
 msgstr "影子请求会再次获取其请求链接的所有远程媒体。"
 
-#: ../developer/experiments.md:535
+#: ../developer/experiments.md:543
 msgid ""
 "Not copied: embeddings, the playground, `/v1/messages/count_tokens` and "
 "Messages batch items. A `/v1/messages` request the small-call reroute "
@@ -1549,21 +1572,21 @@ msgstr ""
 "批处理条目。小请求改道可能接手的 `/v1/messages` 请求会以 `rerouted` 拒绝，router 目标也不接收 Messages"
 " 请求。"
 
-#: ../developer/experiments.md:539
+#: ../developer/experiments.md:547
 msgid "A staging target keeps what it is sent, under its own account."
 msgstr "staging 目标会以它自己的账户保存发给它的内容。"
 
-#: ../developer/experiments.md:540
+#: ../developer/experiments.md:548
 msgid ""
 "A prompt variant only adds text, to the system prompt or the last user "
 "message; nothing replaces or removes part of a prompt."
 msgstr "提示词变体只能加入文字，加到系统提示词或最后一条用户消息中；不能替换或删除提示词的任何部分。"
 
-#: ../developer/experiments.md:543
+#: ../developer/experiments.md:551
 msgid "Admin API"
 msgstr "管理 API"
 
-#: ../developer/experiments.md:545
+#: ../developer/experiments.md:553
 msgid "All behind admin authentication, under `/admin/experiments`:"
 msgstr "都需要管理员认证，位于 `/admin/experiments` 下："
 
@@ -1661,7 +1684,7 @@ msgstr ""
 msgid "One sample, by its shadow's request id, with its text if any was kept"
 msgstr "按影子请求的请求 ID 读取一个样本，如果保存了文本则一并返回"
 
-#: ../developer/experiments.md:558
+#: ../developer/experiments.md:566
 msgid ""
 "An `inactive_reason` is `stopped`, `expired`, `experiments_disabled`, "
 "`variant_unavailable` or `snapshot_stale` (this process has not reloaded "
@@ -1748,3 +1771,18 @@ msgstr ""
 #~ "written. Each API keeps those parts "
 #~ "in its own place:"
 #~ msgstr ""
+
+#~ msgid ""
+#~ "An answer is compared by its text:"
+#~ " a chat reply's content, else its "
+#~ "reasoning, else `[tool_call]` for a "
+#~ "reply that only calls a tool. A"
+#~ " Messages answer is read alike, from"
+#~ " its text blocks, else its thinking,"
+#~ " else `[tool_call]`, and its finish "
+#~ "reason is the message's `stop_reason`, "
+#~ "such as `end_turn`."
+#~ msgstr ""
+#~ "回答按其文本比较：chat 回复取其内容，没有内容则取推理内容，只调用工具的回复记为 "
+#~ "`[tool_call]`。Messages 的回答按同样方式读取：取其文本块，没有则取 thinking，否则记为"
+#~ " `[tool_call]`；它的结束原因是消息的 `stop_reason`，例如 `end_turn`。"

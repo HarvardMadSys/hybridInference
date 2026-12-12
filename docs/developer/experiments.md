@@ -426,10 +426,18 @@ recorded with the status it was answered with, such as a `503` when no route
 could take it; a batch item cut short, which its batch settles, with a `504`
 at the item's deadline or a `499` otherwise.
 
-An answer is compared by its text: a chat reply's content, else its reasoning,
-else `[tool_call]` for a reply that only calls a tool. A Messages answer is
-read alike, from its text blocks, else its thinking, else `[tool_call]`, and
-its finish reason is the message's `stop_reason`, such as `end_turn`.
+An answer is compared by its text, which is also what a sample's **Details**
+show when the text is kept:
+
+- A chat reply's content, then each tool call it makes on a line of its own,
+  such as `[tool_call] get_weather({"city": "Paris"})`. A reply with neither
+  is read by its reasoning.
+- A Messages answer is read alike, from its text and `tool_use` blocks in
+  their order, else its thinking. Its finish reason is the message's
+  `stop_reason`, such as `end_turn`.
+- A tool call's arguments are written again as JSON, so two calls with the
+  same name and arguments are the same answer whatever their ids and however
+  an engine spaced them. Arguments that are not JSON are kept as sent.
 
 The shadow's arm is written as soon as the shadow ends, and the user's
 completes the row when it comes. A sample waits for its user's arm until 30
