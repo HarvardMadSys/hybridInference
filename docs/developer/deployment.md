@@ -674,7 +674,8 @@ report** card (`daily_alert_report`) instead:
   (`upstream_auth`), a provider circuit that opened because the key was invalid,
   expired or revoked or the account ran out of balance ("Insufficient balance",
   "Please recharge", `insufficient_quota`), and key-pool exhaustion bursts
-  (`key_pool_exhaustion_burst`).
+  (`key_pool_exhaustion_burst`), whether the keys are muted or a route has no
+  key left.
 - **Client error**: a burst of client errors relayed from upstreams
   (`client_error_burst`). They bypass the breaker and are mostly a caller
   sending malformed requests, so the day's summary is enough.

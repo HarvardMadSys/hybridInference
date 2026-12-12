@@ -274,6 +274,15 @@ instance metadata addresses are always refused, in every spelling. A failed
 probe shows the upstream's error message only when it is in the OpenAI error
 format.
 
+Admin refuses a Base URL that holds a `?` or `#`, even with nothing after it,
+since the path the gateway appends would land in the query or fragment. It
+does so when you add, edit or verify a provider (**Connect GPU server**
+included), and when you create a model or add, edit or verify a route. The
+model catalog is not checked for either: a route it declares with a `?` or `#`
+keeps loading, and so does a route saved before this rule, though the requests
+of either miss the API path. Remove the `?` or `#` from such a route's Base URL
+on **Routes**.
+
 A custom provider's API key is optional, for a server that takes none. Added
 without a key, the provider sends no `Authorization` header, and Admin shows
 **No key** for it and its routes. That lasts only until it is given a key under

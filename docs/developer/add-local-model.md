@@ -80,14 +80,15 @@ In **Admin → Routing → Providers**, choose **Connect GPU server**:
    a new single sign-on, and saves each model after one short check.
 
 The Base URL is the server's OpenAI-compatible API, ending in `/v1`. It starts
-with `http://` or `https://` (a plain-HTTP engine needs `http://`) and has no
-`?` or `#`. A slug or Base URL that a provider already uses is refused: connect
-a server once, and add more of its models later in **Routing → Routes**.
+with `http://` or `https://` (a plain-HTTP engine needs `http://`). A slug or
+Base URL that a provider already uses is refused: connect a server once, and
+add more of its models later in **Routing → Routes**.
 
-The Base URL also passes the same checks as any route's: a cloud metadata
-address is refused, and so is a private or loopback one (`host.docker.internal`
-too) when the deployment sets `ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS=0`. The
-gateway must be able to reach the server; for one on another network, see
+The Base URL also passes the same checks as any route's. It may not hold a `?`
+or `#`, even with nothing after it. A cloud metadata address is refused, and so
+is a private or loopback one (`host.docker.internal` too) when the deployment
+sets `ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS=0`. The gateway must be able to
+reach the server; for one on another network, see
 [A server on another machine](#a-server-on-another-machine).
 
 A gateway model ID that already exists adds a route to that model instead of a

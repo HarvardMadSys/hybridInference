@@ -41,6 +41,10 @@ class RoutingSynchronizer:
     checked: revisions.SourceVersion | None = None
     # Models (and PROVIDERS) the last refresh could not apply: retried by the next.
     failed: set[str] = field(default_factory=set)
+    # Providers whose definitions a refresh removed while a route here still
+    # used them: each refresh that applies a change unregisters those no route
+    # uses any more.
+    undefined_providers: set[str] = field(default_factory=set)
     _task: asyncio.Task | None = None
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
@@ -101,8 +105,14 @@ class RoutingSynchronizer:
 
     async def refresh(self) -> None:
         """Apply a coherent database snapshot, one model at a time."""
+        from serving.adapters import dynamic_keys
+
         async with self._lock:
             try:
+                # Taken before the snapshot's first read: a key-less route
+                # registered after it may be of a provider the snapshot does not
+                # show yet, and is judged by the next refresh instead.
+                keyless_mark = dynamic_keys.keyless_registration_mark()
                 async with (
                     self.pool.acquire() as conn,
                     conn.transaction(isolation="repeatable_read"),
@@ -122,7 +132,9 @@ class RoutingSynchronizer:
                         return
                     self._report("applying")
                     store = self.services.operational_store.on_connection(conn)
-                    failed, deferred = await self._apply(store, observed, scope)
+                    failed, deferred = await self._apply(
+                        store, observed, scope, keyless_registered_by=keyless_mark
+                    )
             except Exception:
                 self._report("failed", error="routing_apply_failed")
                 logger.warning("Routing configuration refresh failed; retrying", exc_info=True)
@@ -140,9 +152,20 @@ class RoutingSynchronizer:
                 self._report("applying" if deferred else "applied")
 
     async def _apply(
-        self, store: Any, observed: dict[str, int], scope: set[str]
+        self,
+        store: Any,
+        observed: dict[str, int],
+        scope: set[str],
+        *,
+        keyless_registered_by: int | None = None,
     ) -> tuple[set[str], set[str]]:
         """Apply provider definitions, each model in *scope* on its own, then credentials.
+
+        Providers whose definitions went are unregistered once the models are
+        reconciled, before the credentials (:meth:`_forget_undefined_providers`).
+
+        *keyless_registered_by* is the key-less registration mark taken before
+        this snapshot (``dynamic_keys.keyless_registration_mark``).
 
         Returns the keys that failed, to retry, and the models left to the next
         refresh because they changed after this snapshot was taken.
@@ -161,7 +184,9 @@ class RoutingSynchronizer:
         failed: set[str] = set()
         deferred: set[str] = set()
         models = sorted(scope - {PROVIDERS})
+        undefined: set[str] = set()
         if PROVIDERS in scope:
+            defined = {row.provider for row in provider_registry.list_provider_definitions()}
             try:
                 specs = _configured_provider_specs()
                 await provider_registry.apply_provider_definitions_at_boot(
@@ -173,6 +198,10 @@ class RoutingSynchronizer:
             except Exception:
                 failed.add(PROVIDERS)
                 logger.warning("Provider definitions refresh failed; retrying", exc_info=True)
+            undefined = defined - {
+                row.provider for row in provider_registry.list_provider_definitions()
+            }
+            self.undefined_providers |= undefined
         stored = None
         if models and PROVIDERS not in failed:
             try:
@@ -200,15 +229,55 @@ class RoutingSynchronizer:
                     model_id,
                     exc_info=True,
                 )
+        try:
+            self._forget_undefined_providers(undefined)
+        except Exception:
+            failed.add(PROVIDERS)
+            logger.warning("Removed providers could not be unregistered; retrying", exc_info=True)
         # Credential state last, and whatever failed above: a route rebuilt from
         # this snapshot cannot outlive a revocation in it, and no model that
         # cannot be applied holds a revocation back.
         try:
-            await dynamic_keys.reconcile_db_keys(store)
+            await dynamic_keys.reconcile_db_keys(store, keyless_registered_by=keyless_registered_by)
         except Exception:
             failed.add(PROVIDERS)
             logger.warning("Provider key refresh failed; retrying", exc_info=True)
         return failed, deferred
+
+    def _forget_undefined_providers(self, undefined: set[str]) -> None:
+        """Unregister the providers whose definitions went, once no route here uses them.
+
+        Removing a definition unregisters its provider unless an adapter still
+        pools keys under it (``dynamic_keys.unregister_known_provider``): a
+        route to the provider, or a catalog route whose
+        ``route_metadata.key_provider`` names it. When another process deletes
+        a provider's last route and then the provider, this process sees both
+        in one snapshot, and the route goes only with the models reconciled
+        after the definitions. A provider left known would keep its name from a
+        new provider here, and its place on the Keys tab, until a restart. So
+        each is tried again by the same rule once the models are reconciled,
+        and by each later refresh that applies a change while a route still
+        uses it: a model that could not be applied now may be later. One
+        defined again meanwhile is known for that definition, and stays.
+
+        *undefined* names the providers whose definitions this refresh removed;
+        one a route still uses is logged.
+        """
+        from serving.adapters import dynamic_keys, provider_registry
+
+        for provider in sorted(self.undefined_providers):
+            if (
+                provider_registry.get_provider_definition(provider) is not None
+                or provider not in dynamic_keys.get_known_providers()
+                or dynamic_keys.unregister_known_provider(provider)
+            ):
+                self.undefined_providers.discard(provider)
+            elif provider in undefined:
+                logger.info(
+                    "Provider %s was removed, but a route this process serves still uses "
+                    "it; it stays known until no route does",
+                    provider,
+                )
 
     async def _changed_since(self, model_id: str, observed: dict[str, int]) -> bool:
         """Whether *model_id* changed after this refresh's snapshot was taken.

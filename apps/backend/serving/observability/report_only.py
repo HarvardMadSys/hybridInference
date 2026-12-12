@@ -18,7 +18,8 @@ from the upstream error it carries:
 
 * ``credential``: every ``upstream_auth`` page (the upstream challenged the
   gateway's credential); every ``key_pool_exhaustion_burst`` page (a pool's
-  keys are muted only by 402/403 refusals and 429 backoff); and a
+  keys are muted only by 402/403 refusals and 429 backoff, or the route has no
+  key left); and a
   ``circuit_open`` page whose upstream error says the key was rejected or the
   account ran out of balance.
 * ``concurrency``: a ``circuit_open`` page whose upstream error says the

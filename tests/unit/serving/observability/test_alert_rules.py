@@ -1939,10 +1939,12 @@ _NO_ENDPOINT = object()
 
 def _make_key_pool_exhaustion_record(
     endpoint_id: object = _KEY_POOL_ENDPOINT_A,
+    event: str = "key_pool_exhausted_skip_breaker",
 ) -> logging.LogRecord:
     """Build a record shaped like endpoint_health's exhaustion skip event.
 
-    Pass ``_NO_ENDPOINT`` to leave the attribute off entirely.
+    Pass ``_NO_ENDPOINT`` to leave the attribute off entirely, and
+    ``key_pool_empty_skip_breaker`` for a pool that holds no key at all.
     """
     rec = logging.LogRecord(
         # The registry logs on the router's logger, not its own module's.
@@ -1950,11 +1952,11 @@ def _make_key_pool_exhaustion_record(
         level=logging.INFO,
         pathname="",
         lineno=0,
-        msg="key_pool_exhausted_skip_breaker",
+        msg=event,
         args=None,
         exc_info=None,
     )
-    rec.event = "key_pool_exhausted_skip_breaker"
+    rec.event = event
     if endpoint_id is not _NO_ENDPOINT:
         rec.endpoint_id = endpoint_id
     return rec
@@ -2196,6 +2198,37 @@ async def test_key_pool_exhaustion_burst_pages_each_endpoint_independently(
     # spend it, and A's repeat is dropped as one.
     await _feed_key_pool(rule, _KEY_POOL_ENDPOINT_A, 1)
     assert len(posted) == 2, posted
+
+
+async def test_key_pool_exhaustion_burst_counts_routes_left_with_no_key(
+    key_pool_delivery,
+) -> None:
+    """Refusals for want of any key count toward the endpoint's burst too.
+
+    A route left with no key opens no circuit, and while another route of its
+    model takes its requests this rule may be the only alert it raises. Its
+    refusals share the endpoint's window with those of muted keys, and the
+    card says what the new event means and where the fix is, for a route
+    pinned to one key too: a key added for the provider never reaches it.
+    """
+    posted, _clock = key_pool_delivery
+    rule = _key_pool_rule()
+
+    for _ in range(7):
+        await rule.on_record(
+            _make_key_pool_exhaustion_record(
+                _KEY_POOL_ENDPOINT_A, event="key_pool_empty_skip_breaker"
+            )
+        )
+    await _feed_key_pool(rule, _KEY_POOL_ENDPOINT_A, 6)
+
+    assert [key for key, _ in posted] == [f"key_pool_exhaustion_burst:{_KEY_POOL_ENDPOINT_A}"]
+    message = posted[0][1]
+    assert "• *Count:* 13" in message
+    assert "key_pool_empty_skip_breaker" in message
+    assert "Admin → Routing → Providers" in message
+    assert "for a route pinned to one key, re-enable that key" in message
+    assert "Admin → Routing → Routes" in message
 
 
 async def test_key_pool_exhaustion_burst_does_not_add_endpoints_together(
