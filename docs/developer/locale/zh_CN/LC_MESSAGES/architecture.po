@@ -1135,11 +1135,13 @@ msgstr "网关没有 Prometheus exporter，而是通过以下途径报告状态�
 #: ../developer/architecture.md:364
 msgid ""
 "**Structured logs**, one record per request, formatted by "
-"`apps/backend/serving/utils/logging.py`. Health-probe noise is hidden "
-"unless `LOG_LEVEL=DEBUG`."
+"`apps/backend/serving/utils/logging.py`. Health probes and the snapshots "
+"OpenInfra's reporters post every second are hidden unless "
+"`LOG_LEVEL=DEBUG`; a refused snapshot is still logged."
 msgstr ""
 "**结构化日志**，每个请求一条，由 `apps/backend/serving/utils/logging.py` 格式化。除非 "
-"`LOG_LEVEL=DEBUG`，健康探测产生的噪音会被隐藏。"
+"`LOG_LEVEL=DEBUG`，健康探测和 OpenInfra 的 reporter 每秒提交的快照都会被隐藏；"
+"被拒绝的快照仍会记录。"
 
 #: ../developer/architecture.md:367
 msgid ""
@@ -1424,4 +1426,3 @@ msgid ""
 "Next: [Deployment Guide](deployment.md), [Installation](installation.md),"
 " [Contributing](contributing.md)."
 msgstr "接下来：[部署指南](deployment.md)、[安装](installation.md)、[贡献指南](contributing.md)。"
-

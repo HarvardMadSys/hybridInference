@@ -513,8 +513,9 @@ of the [Quickstart](router-tutorial.md) runs this way.
 There is no Prometheus exporter. The gateway reports through:
 
 - **Structured logs**, one record per request, formatted by
-  `apps/backend/serving/utils/logging.py`. Health-probe noise is hidden unless
-  `LOG_LEVEL=DEBUG`.
+  `apps/backend/serving/utils/logging.py`. Health probes and the snapshots
+  OpenInfra's reporters post every second are hidden unless `LOG_LEVEL=DEBUG`;
+  a refused snapshot is still logged.
 - **The request log** (`api_logs`), the source for admin dashboards and usage.
 - **Health endpoints.** `/health` returns 200 (`status: "degraded"` when a
   store is down) and 503 only when every store is unreachable. `/health/ready`
