@@ -4,6 +4,7 @@ The isolation tests send each covered surface's requests, streaming and not,
 through a test gateway whose experiment sends every shadow to a target that
 answers, hangs or fails, and check that the user's request is answered and
 recorded as with no experiment, and that the shadow wrote nothing of the user's.
+The same requests check that each arm's answer is recorded in full.
 """
 
 from __future__ import annotations
@@ -32,6 +33,7 @@ from tests.fixtures.experiments import (
     CANDIDATE,
     MODEL,
     FakeResponseStore,
+    FakeResultStore,
     Upstream,
     engine_variant,
     gateway,
@@ -248,6 +250,76 @@ async def test_the_user_is_answered_and_recorded_as_ever_whatever_the_shadow_doe
     if behaviour == "fails":
         assert paired.shadow.error_class == "connection"
     assert paired.shadow.endpoint_id == CANDIDATE or behaviour != "answers"
+
+
+class _ChecksWeather(Upstream):
+    """An upstream that says it will check, then calls ``get_weather`` for *city*."""
+
+    def __init__(self, location: str, city: str) -> None:
+        super().__init__(model_config(location), text="Let me check.")
+        self.arguments = json.dumps({"city": city})
+
+    async def chat_completion(self, messages: list[dict], **params) -> dict:
+        await self._wait(messages, params)
+        call = {
+            "id": f"call_{self.config.endpoint_id}",
+            "type": "function",
+            "function": {"name": "get_weather", "arguments": self.arguments},
+        }
+        return self.format_response(
+            content=self.text, model=self.config.id, tool_calls=[call], finish_reason="tool_calls"
+        )
+
+    async def stream_chat_completion(self, messages: list[dict], **params):
+        await self._wait(messages, params)
+        yield self.format_stream_chunk(self.text, self.config.id)
+        # The arguments arrive in two pieces, as an engine streams them.
+        half = len(self.arguments) // 2
+        opening = {
+            "index": 0,
+            "id": f"call_{self.config.endpoint_id}",
+            "type": "function",
+            "function": {"name": "get_weather", "arguments": self.arguments[:half]},
+        }
+        rest = {"index": 0, "function": {"arguments": self.arguments[half:]}}
+        yield self.format_tool_chunk([opening], self.config.id)
+        yield self.format_tool_chunk([rest], self.config.id)
+        yield self.format_stream_chunk("", self.config.id, finish_reason="tool_calls")
+        yield "data: [DONE]\n\n"
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
+@pytest.mark.parametrize("surface", sorted(_SURFACES))
+async def test_each_arms_answer_is_kept_with_its_tool_calls(surface, stream):
+    path, body = _SURFACES[surface]
+    experiment = with_timeout(
+        running_experiment(variant=engine_variant(route_id=CANDIDATE), store_text=True), 5.0
+    )
+    gw = await gateway(
+        _ChecksWeather("candidate", "Lyon"),
+        experiments=(experiment,),
+        prod=_ChecksWeather("prod", "Paris"),
+        response_store=FakeResponseStore(),
+        user_ctx=CALLER,
+        store=FakeResultStore(persist_text=True),
+    )
+    try:
+        response = await gw.post(path, json_body={"model": MODEL, "stream": stream, **body})
+        await gw.logged()
+        await gw.shadows_end()
+    finally:
+        await gw.close()
+    assert response.status_code == 200, response.text
+    [paired] = gw.store.merged().values()
+    # The user's answer read from the row their request logged, the shadow's
+    # from the row its replay built: each with its call, and told apart.
+    assert paired.primary.response_text == (
+        'Let me check.\n[tool_call] get_weather({"city": "Paris"})'
+    )
+    assert paired.shadow.response_text == (
+        'Let me check.\n[tool_call] get_weather({"city": "Lyon"})'
+    )
+    assert paired.primary.response_hash != paired.shadow.response_hash
 
 
 def _said(messages: list[dict]) -> list[tuple[str, str]]:

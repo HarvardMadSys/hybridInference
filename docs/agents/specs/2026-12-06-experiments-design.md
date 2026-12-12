@@ -558,9 +558,10 @@ API, and the samples, noting when the chosen version is not the current one.
    router targets are refused on Messages at save. A Messages request answered
    with an error, not raised, logs no row, so the handler notes the answer for
    the copy point (`note_error_answer`), which pairs it at once. An Anthropic
-   answer is compared by its text blocks, else its thinking, else the tool-call
-   marker chat answers use, and its finish reason is its `stop_reason`. The
-   console offers the surface, leaves it off a router target and names the
+   answer is read as a chat answer is: its text, with each `tool_use` block a
+   `[tool_call] name(arguments)` line where it stands, else its thinking; its
+   finish reason is its `stop_reason`.
+   The console offers the surface, leaves it off a router target and names the
    `rerouted` decline. Its tests add Messages to the isolation matrix (a
    target that answers, hangs or fails, streamed and not), and cover the
    dispatch and its registry, Anthropic names, the reroute decline, a stream
