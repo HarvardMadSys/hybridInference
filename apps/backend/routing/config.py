@@ -160,6 +160,27 @@ class RoutingConfig(BaseModel):  # type: ignore[no-any-unimported]
         return v
 
 
+#: Orphaned deployment entries already warned about, by section and models. The
+#: routing policy is parsed again on every read of it, an Admin configuration
+#: read included (the live view polls every few seconds), so each entry is
+#: warned about the first time and logged at DEBUG after; an edit that orphans
+#: another entry warns again.
+_WARNED_ORPHANS: set[tuple[str, str]] = set()
+#: Bound on :data:`_WARNED_ORPHANS`. Past it the set starts over.
+_MAX_WARNED_ORPHANS = 256
+
+
+def _first_sighting(section: str, models: Any) -> bool:
+    """True the first time an orphaned entry of *section* with *models* is seen."""
+    key = (section, repr(models))
+    if key in _WARNED_ORPHANS:
+        return False
+    if len(_WARNED_ORPHANS) >= _MAX_WARNED_ORPHANS:
+        _WARNED_ORPHANS.clear()
+    _WARNED_ORPHANS.add(key)
+    return True
+
+
 def _drop_unset_deployments(expanded: dict[str, Any]) -> dict[str, Any]:
     """Drop deployment entries whose endpoint expanded to an empty string.
 
@@ -168,7 +189,8 @@ def _drop_unset_deployments(expanded: dict[str, Any]) -> dict[str, Any]:
     ``Deployment.endpoint`` validator and invalidate the *entire*
     ``RoutingConfig``, degrading routing for every other (healthy) endpoint.
     Instead, prune those entries with a warning so the remaining deployments
-    keep loading.
+    keep loading. The warning comes once per entry (:func:`_first_sighting`);
+    later reads log it at DEBUG.
 
     Args:
         expanded: Raw config dict after environment-variable expansion.
@@ -188,7 +210,8 @@ def _drop_unset_deployments(expanded: dict[str, Any]) -> dict[str, Any]:
                 kept.append(entry)
                 continue
             models = entry.get("models") if isinstance(entry, dict) else None
-            _logger.warning(
+            log = _logger.warning if _first_sighting(section, models) else _logger.debug
+            log(
                 "routing.yaml %s entry has unset/blank endpoint; dropping it. "
                 "Check the env var for this endpoint. Orphaned models: %s",
                 section,

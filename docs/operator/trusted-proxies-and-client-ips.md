@@ -202,9 +202,13 @@ A few more rules guard against odd headers:
 - Repeated `X-Forwarded-For` lines are joined in order; a repeated `X-Real-IP`
   or `CF-Connecting-*` header is rejected.
 - At most 32 hops are inspected, and a chain that needs more fails closed.
-- An unresolved request logs the `client_ip_resolution_unresolved` event.
+- An unresolved request logs the `client_ip_resolution_unresolved` warning.
   Watch for it: it's the signal of malformed headers or missing trust
-  settings.
+  settings. One case logs it at `DEBUG` instead: a request with no forwarding
+  header at all, from loopback or from a peer trusted to forward. That's the
+  host's or the proxy's own call, such as the container's health check or the
+  console fetching its site configuration, so there's no client address to
+  find.
 
 ### What counts as routable
 

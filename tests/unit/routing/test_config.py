@@ -6,7 +6,14 @@ import logging
 
 import pytest
 
-from routing.config import RoutingConfig, load_routing_config
+from routing import config as routing_config
+from routing.config import RoutingConfig, load_routing_config, routing_config_from_data
+
+
+@pytest.fixture(autouse=True)
+def _fresh_orphan_warnings(monkeypatch):
+    """Each test sees its orphaned entries for the first time, as a new process would."""
+    monkeypatch.setattr(routing_config, "_WARNED_ORPHANS", set())
 
 
 @pytest.mark.unit
@@ -62,6 +69,23 @@ def test_unset_endpoint_is_dropped_not_fatal(tmp_path, monkeypatch, caplog):
     assert [d.endpoint for d in cfg.remote_deployment] == ["https://zai.example"]
     msgs = [r.getMessage() for r in caplog.records]
     assert any("orphan-model" in m for m in msgs)
+
+
+@pytest.mark.unit
+def test_an_orphaned_entry_is_warned_about_once(caplog):
+    """The policy is parsed on every read of it; Admin's live view reads it every few seconds."""
+    orphaned = {"local_deployment": [{"endpoint": "", "models": ["orphan-model"]}]}
+    another = {"local_deployment": [{"endpoint": " ", "models": ["other-model"]}]}
+    with caplog.at_level(logging.DEBUG, logger="routing.config"):
+        for document in (orphaned, orphaned, orphaned, another):
+            assert routing_config_from_data(document).local_deployment == []
+
+    lines = [
+        (r.levelname, "other-model" in r.getMessage())
+        for r in caplog.records
+        if "unset/blank endpoint" in r.getMessage()
+    ]
+    assert lines == [("WARNING", False), ("DEBUG", False), ("DEBUG", False), ("WARNING", True)]
 
 
 @pytest.mark.unit

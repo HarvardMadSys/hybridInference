@@ -580,10 +580,17 @@ msgstr "最多检查 32 跳，需要更多跳的链条失败即关闭。"
 
 #: ../operator/trusted-proxies-and-client-ips.md:205
 msgid ""
-"An unresolved request logs the `client_ip_resolution_unresolved` event. "
-"Watch for it: it's the signal of malformed headers or missing trust "
-"settings."
-msgstr "未解析的请求会记录 `client_ip_resolution_unresolved` 事件。请留意它：它是请求头格式错误或缺少信任设置的信号。"
+"An unresolved request logs the `client_ip_resolution_unresolved` warning."
+" Watch for it: it's the signal of malformed headers or missing trust "
+"settings. One case logs it at `DEBUG` instead: a request with no "
+"forwarding header at all, from loopback or from a peer trusted to "
+"forward. That's the host's or the proxy's own call, such as the "
+"container's health check or the console fetching its site configuration, "
+"so there's no client address to find."
+msgstr ""
+"未解析的请求会记录 `client_ip_resolution_unresolved` "
+"警告。请留意它：它是请求头格式错误或缺少信任设置的信号。有一种情况改为以 `DEBUG` "
+"级别记录：完全不带转发请求头、来自回环地址或来自受信任转发的对端的请求。这是该主机或该代理自己发出的调用，例如容器的健康检查，或控制台获取自己的站点配置，所以本就没有客户端地址可找。"
 
 #: ../operator/trusted-proxies-and-client-ips.md:209
 msgid "What counts as routable"
@@ -896,4 +903,3 @@ msgid ""
 "read `ip_source` in its log line. It tells you which rule the gateway "
 "believed."
 msgstr "在运行中的网关上，发送一个带荒唐转发请求头的请求，再查看对应日志行中的 `ip_source`。它会告诉你网关采信了哪条规则。"
-

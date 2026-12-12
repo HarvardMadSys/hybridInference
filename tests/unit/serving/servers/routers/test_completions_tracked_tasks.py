@@ -28,7 +28,7 @@ async def test_schedule_db_log_emits_tracked_task_completed(
 
     cl = CompletionsLogger(log_store=log_store)
 
-    with caplog.at_level(logging.INFO, logger="serving.observability.tracked_tasks"):
+    with caplog.at_level(logging.DEBUG, logger="serving.observability.tracked_tasks"):
         cl.schedule_log("req-1", {"foo": "bar"})
         # Drain the queued row through the worker.
         await cl.stop()
@@ -72,7 +72,7 @@ async def test_schedule_cost_increment_emits_tracked_task_completed(
     op_store.increment_user_cost = AsyncMock(return_value=None, side_effect=side_effect)
     tracker = _make_cost_tracker(op_store)
 
-    with caplog.at_level(logging.INFO, logger="serving.observability.tracked_tasks"):
+    with caplog.at_level(logging.DEBUG, logger="serving.observability.tracked_tasks"):
         await tracker.schedule_increment(
             user_id="user-1",
             routing=_routing_for_cost(),

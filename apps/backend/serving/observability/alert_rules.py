@@ -1223,7 +1223,9 @@ class TrackedTaskFailureRateRule:
     ``serving.observability.tracked_tasks.tracked_task`` helper and
     keeps a per-``task_name`` sliding window. Fires once the failure
     rate over the window exceeds ``threshold_pct`` and at least
-    ``min_samples`` completions are observed.
+    ``min_samples`` completions are observed. A success is a DEBUG record that
+    the helper hands to the alert handler even when the log level would drop it,
+    so the window holds every completion, not only the failures.
 
     Several of those tasks run once per request (``key_last_used``,
     ``cost_increment``), so the failures are a running count kept in step with

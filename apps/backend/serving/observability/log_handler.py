@@ -92,3 +92,17 @@ def install_alert_log_handler(handler: AlertingLogHandler) -> None:
 def uninstall_alert_log_handler(handler: AlertingLogHandler) -> None:
     """Detach ``handler`` from where :func:`install_alert_log_handler` put it."""
     logging.getLogger().removeHandler(handler)
+
+
+def hand_to_alert_handlers(record: logging.LogRecord) -> None:
+    """Give *record* to the installed alert handlers alone, whatever the log level.
+
+    For a record an alert rule counts but no log needs. A tracked task's success
+    is DEBUG (:mod:`serving.observability.tracked_tasks`), below the usual
+    level, where ``logger.debug`` would not make a record at all; yet
+    ``TrackedTaskFailureRateRule`` divides the failures by every completion. The
+    console and ``LOG_FILE`` handlers never see a record handed over here.
+    """
+    for handler in logging.getLogger().handlers:
+        if isinstance(handler, AlertingLogHandler) and record.levelno >= handler.level:
+            handler.handle(record)
