@@ -393,7 +393,7 @@ def test_unresolved_resolution_warns_once_per_request(caplog):
     )
 
 
-_PEER = "172.19.0.2"
+_PEER = "192.0.2.2"
 
 
 def _unresolved_records(caplog) -> list:
@@ -436,19 +436,22 @@ def test_an_internal_callers_own_request_is_unresolved_at_debug(caplog, peer, tr
     [
         # An address nobody configured: the console moved, or a host process.
         pytest.param(_PEER, {}, {}, id="untrusted-peer"),
-        pytest.param("::ffff:10.1.2.3", {}, {}, id="mapped-private-peer"),
+        pytest.param("::ffff:192.0.2.3", {}, {}, id="mapped-non-routable-peer"),
         # Loopback relaying someone else's request without being trusted to.
         pytest.param(
-            "127.0.0.1", {"x-forwarded-for": "8.8.8.8"}, {}, id="untrusted-loopback-relay"
+            "127.0.0.1", {"x-forwarded-for": "198.51.100.7"}, {}, id="untrusted-loopback-relay"
         ),
         # A trusted proxy whose chain names no routable client.
         pytest.param(
-            _PEER, {"x-forwarded-for": "10.0.0.9"}, {"proxy_nets": (f"{_PEER}/32",)}, id="bad-chain"
+            _PEER,
+            {"x-forwarded-for": "198.51.100.9"},
+            {"proxy_nets": (f"{_PEER}/32",)},
+            id="bad-chain",
         ),
         # The console relaying a request that reached it without CF-Connecting-IP.
         pytest.param(
             _PEER,
-            {"x-forwarded-for": "8.8.8.8"},
+            {"x-forwarded-for": "198.51.100.7"},
             {"cf_headers": True, "cf_nets": (f"{_PEER}/32",)},
             id="cloudflare-peer-without-its-header",
         ),
