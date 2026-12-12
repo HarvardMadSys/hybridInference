@@ -720,6 +720,7 @@ Admin endpoints for routing, all behind admin authentication:
 | `PUT` / `DELETE /admin/routing/weights/{model_id}/{endpoint_id}` | Set or clear a weight override. |
 | `PATCH /admin/routing/provider-route-strategies/{model_id}` | Switch a model's router. |
 | `GET /admin/routing/offload-routes` | Every model's offload route and whether routing applies it; `PUT` / `DELETE .../{model_id}` sets or clears one — see [Queue-wait offload](#queue-wait-offload). |
+| `/admin/provider-definitions` | The provider registry: `GET` lists every provider, `POST` adds a custom one, its API key optional, and `PATCH` / `DELETE .../{provider}` edit or delete one. `POST .../verify` probes a server and `POST .../discover` lists its models; neither saves anything. |
 | `/admin/experiments` | Experiments, which run a sampled share of a model's requests again in shadow on another route, model or router and compare the outcomes — see [Experiments](experiments.md). |
 | `/admin/routewise/model-settings` | Per-model RouteWise tuning — see [RouteWise](#routewise). |
 

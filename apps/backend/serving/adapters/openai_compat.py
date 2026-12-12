@@ -611,8 +611,9 @@ def extract_reasoning_text(message_or_delta: Mapping[str, Any]) -> str | None:
     """Return the first non-empty reasoning string from a message or delta dict.
 
     OpenAI-compatible upstreams disagree on the field name for chain-of-thought
-    output: DeepSeek and vLLM emit ``reasoning_content``, OpenRouter emits
-    ``reasoning``, and several providers emit ``thinking``. Non-string values
+    output: DeepSeek, SGLang and llama-server emit ``reasoning_content``;
+    OpenRouter, Ollama and current vLLM releases emit ``reasoning``; and several
+    providers emit ``thinking``. Non-string values
     (such as structured reasoning arrays/objects) are ignored so callers always
     receive ``str | None``.
     """

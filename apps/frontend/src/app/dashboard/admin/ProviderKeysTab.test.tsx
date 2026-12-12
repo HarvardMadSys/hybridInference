@@ -41,7 +41,7 @@ import {
   setProviderKeyStatus,
   verifyProviderKey,
 } from '@/lib/api/admin';
-import type { SetProviderApiKeyMinRoleResponse } from '@/lib/api/admin';
+import type { ProviderApiKeyItem, SetProviderApiKeyMinRoleResponse } from '@/lib/api/admin';
 import { chooseValue, openOptions } from '@/test-utils/select';
 
 const dbKey = {
@@ -67,6 +67,10 @@ const envKey = {
 };
 
 const NEW_SECRET = 'sk-zai-new-key-0123456789';
+
+const KEYLESS_NOTE =
+  'It was connected without one, so its requests go without an Authorization header. A key ' +
+  'added here is sent from then on, and the provider then needs a key like any other.';
 
 function keyRow(prefix: string): HTMLElement {
   const cell = screen.getByText(prefix);
@@ -274,6 +278,72 @@ describe('ProviderKeysTab tier reservation', () => {
     fireEvent.click(await screen.findByRole('button', { name: `Delete key ${dbKey.key_prefix}` }));
     clickInDialog('Delete');
     await waitFor(() => expect(onKeysChange).toHaveBeenCalledTimes(2));
+  });
+
+  it('says a provider connected without a key sends none until one is added', async () => {
+    // A GPU server connected without a key serves without one.
+    vi.mocked(listProviderKeyProviders).mockResolvedValue({
+      providers: ['acme', 'lab_gpu'],
+      serves_without_key: ['lab_gpu'],
+    });
+    vi.mocked(listProviderKeys).mockImplementation(async (provider?: string) => ({
+      provider: provider ?? null,
+      keys: [],
+    }));
+    render(<ProviderKeysTab initialProvider="lab_gpu" />);
+
+    expect(await screen.findByText(KEYLESS_NOTE)).toBeInTheDocument();
+    expect(screen.getByText('No keys configured for this provider.')).toBeInTheDocument();
+
+    // One that needs a key it lacks is only said to have none.
+    chooseValue(screen.getByLabelText('Selected provider'), 'acme');
+    await waitFor(() => expect(listProviderKeys).toHaveBeenCalledWith('acme'));
+    expect(screen.getByText('No keys configured for this provider.')).toBeInTheDocument();
+    expect(screen.queryByText(KEYLESS_NOTE)).toBeNull();
+  });
+
+  it('no longer says so once a key was added, even after that key is deleted', async () => {
+    const added = {
+      ...dbKey,
+      id: 'key-9',
+      provider: 'lab_gpu',
+      key_prefix: 'sk-lab...6789',
+      label: null,
+    };
+    let labKeys: ProviderApiKeyItem[] = [];
+    vi.mocked(listProviderKeyProviders).mockResolvedValue({
+      providers: ['lab_gpu'],
+      serves_without_key: ['lab_gpu'],
+    });
+    vi.mocked(listProviderKeys).mockImplementation(async () => ({
+      provider: 'lab_gpu',
+      keys: labKeys,
+    }));
+    vi.mocked(addProviderKey).mockImplementation(async () => {
+      labKeys = [added];
+      // The first key ends serving without one, for good.
+      vi.mocked(listProviderKeyProviders).mockResolvedValue({
+        providers: ['lab_gpu'],
+        serves_without_key: [],
+      });
+      return { key: added, pools_updated: 2 };
+    });
+    vi.mocked(deleteProviderKey).mockImplementation(async () => {
+      labKeys = [];
+      return { id: 'key-9', provider: 'lab_gpu', pools_updated: 2 };
+    });
+    render(<ProviderKeysTab initialProvider="lab_gpu" />);
+    expect(await screen.findByText(KEYLESS_NOTE)).toBeInTheDocument();
+
+    const form = await openAddForm();
+    fireEvent.change(screen.getByLabelText('API key'), { target: { value: NEW_SECRET } });
+    fireEvent.click(within(form).getByRole('button', { name: 'Add key' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete key sk-lab...6789' }));
+    clickInDialog('Delete');
+
+    // It needs a key now like any other provider: nothing says it serves without one.
+    expect(await screen.findByText('No keys configured for this provider.')).toBeInTheDocument();
+    expect(screen.queryByText(KEYLESS_NOTE)).toBeNull();
   });
 
   it('holds a "Manage keys" request while tier changes are unsaved, and says why', async () => {

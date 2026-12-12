@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import signal
@@ -24,6 +25,7 @@ from serving.config.experiments import (
     setting_key,
 )
 from serving.config.settings import get_settings, settings
+from serving.schemas_config import ConfigBackupPayload
 from serving.servers import restart
 from serving.servers.deps import AppServices, verify_admin_access
 from serving.servers.routers import admin as admin_router
@@ -641,6 +643,7 @@ async def test_backup_names_secrets_without_their_values_and_excludes_setup_mark
             "adapter_kind": "openai_compat",
             "default_base_url": "https://api.acme.test/v1",
             "status": "active",
+            "serves_without_key": False,
         }
     ]
     assert body["provider_keys"] == [
@@ -812,6 +815,139 @@ async def test_restoring_a_bundle_without_secret_values_keeps_this_deployments_s
     details = audit.await_args.kwargs["details"]
     assert details["secrets_included"] is False
     assert details["secrets_not_restored"] == body["secrets_not_restored"]
+
+
+def _keyless_gpu_box() -> ProviderDefinitionRow:
+    """A custom provider created without a key, as Connect GPU server creates one."""
+    return ProviderDefinitionRow(
+        provider="gpu-box",
+        display_name="GPU box",
+        adapter_kind="openai_compat",
+        default_base_url="http://10.20.30.40:8000/v1",
+        status="active",
+        created_at=None,  # type: ignore[arg-type]
+        updated_at=None,  # type: ignore[arg-type]
+        serves_without_key=True,
+    )
+
+
+def _marked_without_key(op_store) -> dict[str, list[bool | None]]:
+    """What each restored definition was written with, in order, by provider."""
+    marks: dict[str, list[bool | None]] = {}
+    for call in op_store.upsert_provider_definition.await_args_list:
+        marks.setdefault(call.kwargs["provider"], []).append(call.kwargs["serves_without_key"])
+    return marks
+
+
+@pytest.mark.asyncio
+async def test_a_keyless_provider_is_backed_up_and_restored_keyless(config_client) -> None:
+    client, _store, _audit = config_client
+    op_store = client._transport.app.state.services.operational_store
+    _stock_backup_sources(op_store)
+    stock = op_store.list_provider_definitions.return_value
+    op_store.list_provider_definitions = AsyncMock(return_value=[*stock, _keyless_gpu_box()])
+    op_store.upsert_provider_definition = AsyncMock()
+    op_store.delete_provider_key = AsyncMock()
+    op_store.add_provider_key = AsyncMock()
+    bundle = await _exported(client)
+    assert {d["provider"]: d["serves_without_key"] for d in bundle["provider_definitions"]} == {
+        "acme": False,
+        "gpu-box": True,
+    }
+
+    response = await client.post("/admin/config/restore", headers=AUTH, json=bundle)
+
+    assert response.status_code == 200, response.text
+    # Each needs a key until the keys are restored; then gpu-box, which has none, is marked.
+    assert _marked_without_key(op_store) == {"acme": [False], "gpu-box": [False, True]}
+    [*_, last] = op_store.upsert_provider_definition.await_args_list
+    assert last.kwargs["provider"] == "gpu-box"
+    assert op_store.add_provider_key.await_count == 1  # acme's, after gpu-box's first write
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bundle_change", ["a-backup-before-the-field", "its-key-withheld"])
+async def test_a_restore_never_leaves_a_provider_with_keys_keyless(
+    config_client, bundle_change
+) -> None:
+    """A provider given a key comes back needing one, even when the key cannot come back."""
+    client, _store, _audit = config_client
+    op_store = client._transport.app.state.services.operational_store
+    _stock_backup_sources(op_store)
+    stock = op_store.list_provider_definitions.return_value
+    op_store.list_provider_definitions = AsyncMock(return_value=[*stock, _keyless_gpu_box()])
+    op_store.upsert_provider_definition = AsyncMock()
+    op_store.delete_provider_key = AsyncMock()
+    op_store.add_provider_key = AsyncMock()
+    bundle = await _exported(client)
+    [gpu_box] = [d for d in bundle["provider_definitions"] if d["provider"] == "gpu-box"]
+    if bundle_change == "a-backup-before-the-field":
+        del gpu_box["serves_without_key"]
+    else:
+        bundle["provider_keys"].append(
+            {
+                "id": "key-gpu-box",
+                "provider": "gpu-box",
+                "api_key": None,
+                "label": "later",
+                "min_role": "free",
+            }
+        )
+
+    response = await client.post("/admin/config/restore", headers=AUTH, json=bundle)
+
+    assert response.status_code == 200, response.text
+    assert _marked_without_key(op_store)["gpu-box"] == [False]
+
+
+@pytest.mark.parametrize(
+    "api_key", [None, "sk-gpu-box-1234567890"], ids=["its-key-withheld", "its-key-included"]
+)
+def test_only_a_provider_backed_up_with_no_key_is_restored_keyless(api_key) -> None:
+    keyless_definition = {
+        "provider": "gpu-box",
+        "display_name": "GPU box",
+        "default_base_url": "http://10.20.30.40:8000/v1",
+        "serves_without_key": True,
+    }
+    other = {**keyless_definition, "provider": "lab-box"}
+    payload = ConfigBackupPayload.model_validate(
+        {
+            "schema_version": 1,
+            "provider_definitions": [keyless_definition, other],
+            "provider_keys": [{"id": "k", "provider": "gpu-box", "api_key": api_key}],
+        }
+    )
+
+    assert config_backup_routes._restored_without_key(payload) == {"lab-box"}
+
+
+@pytest.mark.asyncio
+async def test_restoring_a_provider_keyless_is_a_change_to_confirm(config_client) -> None:
+    """Its routes would send requests without a key where they now refuse for want of one."""
+    client, _store, _audit = config_client
+    op_store = client._transport.app.state.services.operational_store
+    _stock_backup_sources(op_store)
+    stock = op_store.list_provider_definitions.return_value
+    op_store.list_provider_definitions = AsyncMock(return_value=[*stock, _keyless_gpu_box()])
+    bundle = await _exported(client)
+
+    async def preview() -> list[str]:
+        response = await client.post("/admin/config/restore/preview", headers=AUTH, json=bundle)
+        assert response.status_code == 200, response.text
+        return response.json()["security_changes"]
+
+    assert await preview() == []
+    # This deployment has since given gpu-box a key, which cleared its mark.
+    op_store.list_provider_definitions = AsyncMock(
+        return_value=[*stock, dataclasses.replace(_keyless_gpu_box(), serves_without_key=False)]
+    )
+    assert await preview() == ["provider_definitions:gpu-box"]
+    # The other way, a provider comes back needing a key: nothing to confirm.
+    op_store.list_provider_definitions = AsyncMock(return_value=[*stock, _keyless_gpu_box()])
+    [gpu_box] = [d for d in bundle["provider_definitions"] if d["provider"] == "gpu-box"]
+    gpu_box["serves_without_key"] = False
+    assert await preview() == []
 
 
 @pytest.mark.asyncio

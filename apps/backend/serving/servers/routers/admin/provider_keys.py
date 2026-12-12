@@ -44,6 +44,7 @@ from serving.servers.deps import (
     get_services,
     verify_admin_access,
 )
+from serving.servers.routers.admin.provider_routes import _providers_serving_without_keys
 from serving.servers.routers.admin.reauthentication import confirm_administrator
 from serving.utils.logging import get_logger
 
@@ -305,9 +306,19 @@ async def list_provider_keys(
 @router.get("/provider-keys/providers", response_model=ListProviderApiKeyProvidersResponse)
 async def list_provider_key_providers(
     _admin_id: str = Depends(verify_admin_access),
+    op_store=Depends(get_operational_store),
 ) -> ListProviderApiKeyProvidersResponse:
-    """List providers that support runtime-managed API keys."""
-    return ListProviderApiKeyProvidersResponse(providers=sorted(_known_key_providers()))
+    """List providers that support runtime-managed API keys.
+
+    ``serves_without_key`` names those that serve without a key now: custom
+    providers recorded as taking none, which have no key yet.
+    """
+    providers = sorted(_known_key_providers())
+    serving_without_key = await _providers_serving_without_keys(op_store, providers)
+    return ListProviderApiKeyProvidersResponse(
+        providers=providers,
+        serves_without_key=[provider for provider in providers if provider in serving_without_key],
+    )
 
 
 @router.post("/provider-keys/verify", response_model=VerifyProviderApiKeyResponse)

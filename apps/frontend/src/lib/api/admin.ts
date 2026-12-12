@@ -4134,7 +4134,11 @@ export async function getRoutewiseDecisions(
 // Provider Routes (admin-managed runtime route targets)
 // ========================================
 
-type ProviderRouteKeySource = 'default' | 'db' | 'env' | 'missing';
+/**
+ * Which key a route sends. `'none'`: no key at all, for a route of a custom
+ * provider connected without one.
+ */
+type ProviderRouteKeySource = 'default' | 'db' | 'env' | 'missing' | 'none';
 export type ProviderRouteSource = 'yaml' | 'override' | 'runtime';
 export type RouteDeploymentType = 'self_hosted' | 'provider_api';
 
@@ -4157,6 +4161,11 @@ export interface ProviderRouteOption {
    * order (the gateway's PROVIDER_ROUTE_TYPES policy). Absent means unrestricted.
    */
   route_types?: ProviderRouteType[];
+  /**
+   * A custom provider that serves without a key now: a route that picks no
+   * key of its own sends none.
+   */
+  serves_without_key?: boolean;
 }
 
 export interface OpenRouterProviderOption {
@@ -4720,6 +4729,12 @@ export interface ProviderDefinitionItem {
   status: string;
   keys_count: number;
   models_count: number;
+  /**
+   * A custom provider connected without a key, never given one since: its
+   * routes send no `Authorization` header. Adding a key ends it for good, and
+   * the provider then needs a key like any other.
+   */
+  serves_without_key?: boolean;
   created_at: string | null;
   updated_at: string | null;
 }
@@ -4731,7 +4746,12 @@ interface ListProviderDefinitionsResponse {
 
 interface ProbeProviderDefinitionPayload {
   default_base_url: string;
-  api_key: string;
+  /**
+   * The key the server takes. Leave it out (or `null`) for a server started
+   * without one, such as vLLM or SGLang without `--api-key`, or Ollama: it is
+   * then asked without an `Authorization` header, and so are its routes.
+   */
+  api_key?: string | null;
   probe_model_id: string;
 }
 
@@ -4741,6 +4761,28 @@ export interface ProbeProviderDefinitionResponse {
   first_event_ttft_ms: number | null;
   first_content_ttft_ms: number | null;
   preview: string | null;
+}
+
+interface DiscoverProviderModelsPayload {
+  default_base_url: string;
+  /** As for a probe: only the key typed here is sent, never a stored one. */
+  api_key?: string | null;
+}
+
+/** One model a server lists: the name it serves it under, its route's provider model ID. */
+export interface DiscoveredProviderModel {
+  id: string;
+  owned_by: string | null;
+  /** The context window the server reports (vLLM's `max_model_len`), when it does. */
+  context_length: number | null;
+}
+
+export interface DiscoverProviderModelsResponse {
+  /** The Base URL as the gateway read it: `https://` added when it had no scheme. */
+  base_url: string;
+  models: DiscoveredProviderModel[];
+  /** The server listed more models than the gateway returns. */
+  truncated: boolean;
 }
 
 interface CreateProviderDefinitionPayload extends ProbeProviderDefinitionPayload {
@@ -4791,6 +4833,22 @@ export async function probeProviderDefinition(
     body: JSON.stringify(payload),
   });
   return jsonOrThrow<ProbeProviderDefinitionResponse>(resp);
+}
+
+/**
+ * The models an OpenAI-compatible server serves (`GET <Base URL>/models`),
+ * for **Connect GPU server** to offer before anything is saved. Sends only the
+ * key given here, and saves and audits nothing.
+ */
+export async function discoverProviderModels(
+  payload: DiscoverProviderModelsPayload,
+): Promise<DiscoverProviderModelsResponse> {
+  const resp = await fetchWithAuth(API_BASE, '/admin/provider-definitions/discover', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return jsonOrThrow<DiscoverProviderModelsResponse>(resp);
 }
 
 export async function createProviderDefinition(
@@ -4880,6 +4938,11 @@ export interface ListProviderApiKeysResponse {
 
 interface ListProviderApiKeyProvidersResponse {
   providers: string[];
+  /**
+   * The listed providers that serve without a key now: custom providers
+   * connected without one and never given one since.
+   */
+  serves_without_key?: string[];
 }
 
 interface AddProviderApiKeyResponse {

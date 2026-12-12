@@ -8,7 +8,7 @@ providers, see [Adding a New Model](adding-models.md).
 
 ## Step 1: Start the local model server
 
-This guide registers the server as `kind: sglang`:
+The catalog example in this guide registers the server as `kind: sglang`:
 
 ```bash
 python -m sglang.launch_server \
@@ -22,6 +22,8 @@ For vLLM, run
 `vllm serve <hf-org>/<hf-model> --port 8007 --served-model-name my-local-model`.
 All local kinds use `OpenAICompatAdapter`; the `kind` sets the dashboard label
 and provider profile, so pick the one that matches the runtime you started.
+**Connect GPU server** instead registers the server as a custom provider, under
+the slug you give it.
 
 These commands start the server with its defaults. Before you serve users,
 start it with the model's full context window if the KV cache can hold it, and
@@ -50,9 +52,112 @@ server on another machine, see
 
 ## Step 2: Register the model
 
+Both ways below apply at once, with no restart. **Connect GPU server** adds the
+server and the models you choose from it in one step. **Create model** adds one
+model with a route to it, and the model catalog holds what the dashboard does
+not set.
+
+### Connect a GPU server
+
+In **Admin → Routing → Providers**, choose **Connect GPU server**:
+
+1. Enter a **Server name**, the server's **Base URL** and the **API key** it
+   was started with, if any. The **Slug**, made from the name unless you edit
+   it, is the server's provider name in every provider view. **Find models**
+   asks the server for its model list and saves nothing.
+2. Choose the models to serve. Each one gets a **Gateway model ID**, the name
+   clients send as `model`: the last part of the name the server serves it
+   under, in lower case, unless you change it (`Qwen/Qwen3-8B` becomes
+   `qwen3-8b`, and `llama3.1:8b` becomes `llama3.1-8b`). Set its
+   **Context length** (vLLM, SGLang and llama-server report it) and
+   **Max output**, and tick **Tool calls** and **Image input** if it supports
+   them. Every new model gets the **Prompt** and **Completion** prices you set,
+   per million tokens (0 unless you change them).
+3. Choose **Connect**. The gateway first checks the first chosen model with the
+   server, saving nothing and asking for no confirmation, so a server that is
+   down or refuses the key fails before anything is saved. It then adds the
+   server as a custom provider, which you confirm with a code, your password or
+   a new single sign-on, and saves each model after one short check.
+
+The Base URL is the server's OpenAI-compatible API, ending in `/v1`. It starts
+with `http://` or `https://` (a plain-HTTP engine needs `http://`) and has no
+`?` or `#`. A slug or Base URL that a provider already uses is refused: connect
+a server once, and add more of its models later in **Routing → Routes**.
+
+The Base URL also passes the same checks as any route's: a cloud metadata
+address is refused, and so is a private or loopback one (`host.docker.internal`
+too) when the deployment sets `ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS=0`. The
+gateway must be able to reach the server; for one on another network, see
+[A server on another machine](#a-server-on-another-machine).
+
+A gateway model ID that already exists adds a route to that model instead of a
+new model, and that model's users are then served by this server alongside its
+other routes. So a model whose suggested ID already exists is never chosen for
+you. Going **Back** and choosing **Find models** again keeps your choices if the
+Base URL still names the same server; another server's models start afresh.
+
+The last step lists each model saved, and each one not saved with the reason;
+the server and the other models stay. **Try again** repeats a model's save,
+which a model the server is still loading may need. It is not offered for a
+model whose ID is taken by an alias or by a model created meanwhile, nor for one
+whose save asks for its own confirmation.
+
+If you confirm with single sign-on, the dialog first asks you to sign in, and
+**Connect** stays unavailable until that sign-in is confirmed. One sign-in
+confirms one change, adding the provider, within five minutes. A code or your
+password confirms only that change too: the dialog does not reuse it for a
+model. So however you confirm, a model whose save asks for its own
+confirmation, such as one whose ID is reserved for an application or whose
+route would send the provider's keys to a new address, is listed as not saved,
+with the gateway's reason. Add it in **Routing → Routes**, which asks for that
+confirmation.
+
+Each route is a self-hosted engine (`deployment_type: self_hosted`) with weight
+1 and no concurrency limit; edit it in **Routing → Routes** like any other. A
+new model is open to administrators only: try it, then open it to users in
+**Routing → Models**.
+
+Without an API key, the gateway sends the server no `Authorization` header, and
+anyone who can reach the server can use it. Start the engine with a key unless
+only the gateway can reach it: `--api-key` for vLLM, SGLang, llama-server and
+TGI (vLLM also reads `VLLM_API_KEY`), or an API token made in LM Studio. Ollama
+takes no key, so put a proxy that checks one in front of it.
+
+A provider added without a key serves without one only until it is given a key;
+the gateway records that choice when it adds the provider. A key added later
+under **Keys** is sent from then on, and the provider then needs one like any
+other: deleting or disabling its keys stops its routes, at once and after a
+restart. A key from a catalog route under the provider's name also counts as
+the provider's key, but only while that route is in the catalog: disabling the
+key stops the provider's routes, and removing the route can let a provider
+added without a key serve without one again. While it serves without a key,
+**Routing → Routes** shows **No key** for its routes, and the provider list
+shows **No key** for the provider.
+
+A few engines need more care:
+
+- SGLang and Ollama listen only on `127.0.0.1` unless started with
+  `--host 0.0.0.0` or `OLLAMA_HOST=0.0.0.0`. Until then, a gateway in a
+  container or on another machine cannot reach them.
+- Ollama reports no context length. Enter the one it runs the model with, the
+  CONTEXT column of `ollama ps`, not the model's maximum: past it, Ollama
+  silently drops older messages.
+- Ollama and LM Studio load a model on its first request, so a large one can
+  fail its check. Send it one request first, or use **Try again**.
+- Ollama lists every model it has pulled, embedding models too. An embedding
+  model fails its check: **Connect GPU server** serves chat models.
+- TGI lists its models without a key even when started with one, so
+  **Find models** works without the key. The check at **Connect** then fails.
+
+### Create a model
+
 Create the model in **Admin → Routing → Create model** with a route to the
-server; it applies at once. For aliases or other metadata, add an entry to the
-`models` list of the model catalog (see
+server; it applies at once. Route it to a custom provider for the server: add
+one in **Routing → Providers** with **Add provider**, its API key optional, or
+use the one **Connect GPU server** added.
+
+For aliases or other metadata, add an entry to the `models` list of the model
+catalog (see
 [Where your model registry lives](adding-models.md#where-your-model-registry-lives))
 and run `make restart s=backend` when Admin marks it **Restart required**:
 
@@ -448,8 +553,8 @@ curl -s http://127.0.0.1:8001/v1/models
 ### 5. Register the route
 
 Register the model as in [Step 2](#step-2-register-the-model), with
-`http://127.0.0.1:8001/v1` as `base_url` and your `--served-model-name` as
-`provider_model_id`.
+`http://127.0.0.1:8001/v1` as the Base URL and your `--served-model-name` as
+the model to serve (`provider_model_id` in the catalog).
 
 ### 6. Release everything when you are done
 

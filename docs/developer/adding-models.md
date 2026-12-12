@@ -11,7 +11,9 @@ across all backend processes without a restart.
 
 A provider with its own protocol needs an adapter first; see
 [Writing a Provider Adapter](provider-adapters.md). Local inference servers use
-the OpenAI-compatible adapter; see [Adding a New Local Model](add-local-model.md).
+the OpenAI-compatible adapter; **Connect GPU server**, in
+**Admin → Routing → Providers**, adds one and the models you choose from it in
+one step. See [Adding a New Local Model](add-local-model.md).
 
 Before you open a new model or route to users, go through the
 [Checklist for a new model](#checklist-for-a-new-model). The gateway's own
@@ -56,7 +58,8 @@ route as the only route of a separate admin-only model.
 
 - **Work on a test deployment first** if you have one.
 - **Keep the model admin-only.** Set `required_role: admin` until every item
-  passes. **Create model** starts a model as admin-only, but a catalog entry
+  passes. **Create model** and **Connect GPU server** start a model as
+  admin-only, but a catalog entry
   without `required_role` is open to `pro` accounts at once, or to `free`
   accounts when it has no price and only local engine routes.
 - **Test under an id that no application reserves.** An id listed in
@@ -76,7 +79,8 @@ route as the only route of a separate admin-only model.
   weight `0` or disabled cannot be pinned. In the playground, an admin can
   choose the route and see which one answered.
 - **Keep a new route away from users until it passes.** A route added in
-  **Admin → Routing → Routes** to a model users already call joins the weighted draw as
+  **Admin → Routing → Routes**, or by **Connect GPU server** under a model ID
+  that already exists, to a model users already call joins the weighted draw as
   soon as it is saved, and a route added in the catalog joins at the next
   restart. Test its upstream first on a separate admin-only model. A route that
   serves the same checkpoint on the same engine as a validated route needs only
@@ -103,7 +107,10 @@ route as the only route of a separate admin-only model.
 - **Match the kind.** Set the route's `kind` to the engine you started,
   `vllm`, `sglang` or `ollama`, and keep `openai_compat` for a server that is
   none of these. On `vllm` and `sglang` the kind asks for stream usage, and on
-  `vllm` it also turns on vLLM's structured outputs.
+  `vllm` it also turns on vLLM's structured outputs. A provider added in the
+  dashboard, by **Connect GPU server** or **Add provider**, is always
+  `openai_compat`, so its routes get neither. To have them, declare the route
+  in the model catalog with the engine's kind.
 - **Guard remote code.** A model that needs `--trust-remote-code` runs code from
   its checkpoint. Keep its weights where only administrators can write, at a
   pinned revision.
@@ -274,8 +281,9 @@ and [Mapping reasoning-effort levels on a route](#mapping-reasoning-effort-level
   reasoning tokens go unmeasured. `include_usage_in_stream` is on by default
   for `deepseek`, `zai`, `kimi`, `minimax`, `vllm` and `sglang`, and OpenRouter
   always asks. On another kind, stream one request straight to the upstream
-  with `stream_options: {"include_usage": true}`, and set
-  `include_usage_in_stream: true` on the route if its last chunk carries usage.
+  with `stream_options: {"include_usage": true}`, and if its last chunk carries
+  usage, set `include_usage_in_stream: true` on the route in the model catalog.
+  The route editor cannot set it.
   The `api_logs` row cannot show this, because it marks an estimate only for a
   request cut off before its end.
 - **Set `quantization`** to the real format. Left out, the listing shows

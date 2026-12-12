@@ -1,3 +1,4 @@
+import dataclasses
 import json
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -60,6 +61,7 @@ class FakeProviderDefinitionStore:
         default_base_url: str,
         created_by: str | None,
         status: str = "active",
+        serves_without_key: bool | None = None,
     ) -> ProviderDefinitionRow:
         self.upserts.append(
             {
@@ -69,8 +71,16 @@ class FakeProviderDefinitionStore:
                 "default_base_url": default_base_url,
                 "created_by": created_by,
                 "status": status,
+                "serves_without_key": serves_without_key,
             }
         )
+        # As the store: marked only while the provider has no key row, and kept
+        # when the call does not say.
+        current = self.rows.get(provider)
+        if serves_without_key is None:
+            keyless = bool(current and current.serves_without_key)
+        else:
+            keyless = serves_without_key and not self.key_rows(provider)
         row = ProviderDefinitionRow(
             provider=provider,
             display_name=display_name,
@@ -79,12 +89,17 @@ class FakeProviderDefinitionStore:
             status=status,
             created_at=None,  # type: ignore[arg-type]
             updated_at=None,  # type: ignore[arg-type]
+            serves_without_key=keyless,
         )
         self.rows[provider] = row
         return row
 
-    async def list_provider_keys(self, provider: str):
+    def key_rows(self, provider: str) -> list:
+        """The provider's key rows: none in this store."""
         return []
+
+    async def list_provider_keys(self, provider: str):
+        return self.key_rows(provider)
 
     async def list_provider_keys_full(self, provider: str):
         return []
@@ -910,6 +925,96 @@ class _NoKeysStore:
         return set()
 
 
+class _KeylessItemStore(_NoKeysStore):
+    """A custom provider ``gpu-box``'s definition row, and what keys it has."""
+
+    def __init__(self, row: ProviderDefinitionRow, *, key_rows=(), disabled_env=()):
+        self.row = row
+        self.key_rows = list(key_rows)
+        self.disabled_env = set(disabled_env)
+        self.definition_reads = 0
+
+    async def get_provider_definition(self, provider: str):
+        self.definition_reads += 1
+        return self.row if provider == self.row.provider else None
+
+    async def list_provider_keys(self, provider: str):
+        return list(self.key_rows)
+
+    async def list_disabled_provider_env_key_hashes(self, provider: str):
+        return set(self.disabled_env)
+
+
+def _gpu_box_row(*, serves_without_key: bool) -> ProviderDefinitionRow:
+    return ProviderDefinitionRow(
+        provider="gpu-box",
+        display_name="GPU box",
+        adapter_kind="openai_compat",
+        default_base_url="http://10.20.30.40:8000/v1",
+        status="active",
+        created_at=datetime(2026, 12, 11, tzinfo=UTC),
+        updated_at=datetime(2026, 12, 11, tzinfo=UTC),
+        serves_without_key=serves_without_key,
+    )
+
+
+@pytest.mark.parametrize(
+    ("serves_without_key", "key_rows", "disabled_env", "shown"),
+    [
+        pytest.param(True, [], [], True, id="created-without-a-key"),
+        pytest.param(False, [], [], False, id="created-with-a-key-now-gone"),
+        pytest.param(
+            True,
+            [SimpleNamespace(id="k", provider="gpu-box", status="disabled")],
+            [],
+            False,
+            id="a-disabled-key-row",
+        ),
+        pytest.param(True, [], ["a" * 64], False, id="a-disabled-catalog-key"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_the_overview_says_which_custom_provider_serves_without_a_key(
+    monkeypatch, serves_without_key, key_rows, disabled_env, shown
+):
+    monkeypatch.setattr(
+        provider_registry,
+        "get_provider_definition",
+        lambda provider: object() if provider == "gpu-box" else None,
+    )
+    row = _gpu_box_row(serves_without_key=serves_without_key)
+    store = _KeylessItemStore(row, key_rows=key_rows, disabled_env=disabled_env)
+
+    item = await provider_definitions._build_provider_item(
+        provider="gpu-box",
+        custom_row=row,
+        config_spec=None,
+        source="custom",
+        op_store=store,
+        models_by_provider={},
+    )
+
+    assert item.serves_without_key is shown
+    assert item.model_dump()["serves_without_key"] is shown
+
+
+@pytest.mark.asyncio
+async def test_a_built_in_provider_never_serves_without_a_key_unasked():
+    store = _KeylessItemStore(_gpu_box_row(serves_without_key=True))
+
+    item = await provider_definitions._build_provider_item(
+        provider="chutes",
+        custom_row=None,
+        config_spec=None,
+        source="built_in",
+        op_store=store,
+        models_by_provider={},
+    )
+
+    assert item.serves_without_key is False
+    assert store.definition_reads == 0
+
+
 def test_configured_provider_specs_pick_up_route_labels_and_display_names(tmp_path, monkeypatch):
     """Route-level `provider:` becomes its own registry slug, and its
     `provider_display_name:` is the name the tab shows."""
@@ -1453,10 +1558,20 @@ class _KeyStore(FakeProviderDefinitionStore):
         self.keys: list[dict[str, object]] = []
         self.key_error = key_error
 
+    def key_rows(self, provider: str) -> list:
+        return [
+            SimpleNamespace(id=f"key-{index}", provider=provider, status="active")
+            for index, key in enumerate(self.keys, start=1)
+            if key["provider"] == provider
+        ]
+
     async def add_provider_key(self, *, provider, api_key, label, created_by):
         if self.key_error is not None:
             raise self.key_error
         self.keys.append({"provider": provider, "api_key": api_key, "label": label})
+        # The provider_key_added trigger: a provider given a key needs one from now on.
+        if (row := self.rows.get(provider)) is not None:
+            self.rows[provider] = dataclasses.replace(row, serves_without_key=False)
         return "key-1"
 
 
@@ -1549,6 +1664,11 @@ async def test_create_probes_then_stores_registers_and_pools_the_key(wiring, con
     # The audit names the key by its row id, never by its value.
     assert details["provider_key_id"] == "key-1"
     assert _KEY not in repr(details)
+    # Created with a key, it needs one from now on, whatever becomes of this one.
+    assert store.upserts[0]["serves_without_key"] is False
+    assert store.rows["acme"].serves_without_key is False
+    assert details["serves_without_key"] is False
+    assert item.serves_without_key is False
 
 
 @pytest.mark.asyncio
@@ -1567,6 +1687,80 @@ async def test_a_key_that_cannot_be_stored_leaves_no_keyless_provider(wiring, co
 
     assert "acme" not in store.rows
     assert wiring["registered"] == [] and wiring["pooled"] == [] and wiring["audits"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("api_key", [None, "", "   "])
+async def test_a_server_that_takes_no_key_is_added_without_one(
+    wiring, confirmations, api_key, monkeypatch
+):
+    """A vLLM or SGLang engine started without ``--api-key``: probed and stored key-less."""
+    # Registered, as the handler registers it (the wiring only records that).
+    monkeypatch.setattr(
+        provider_registry,
+        "get_provider_definition",
+        lambda provider: object() if provider == "acme" else None,
+    )
+    store = _KeyStore()
+
+    item = await provider_definitions.create_provider_definition(
+        _console_request(),
+        _create_request(api_key=api_key),
+        admin_id="admin",
+        actor=ADMIN_ACTOR,
+        op_store=store,
+        services=_empty_services(),
+    )
+
+    assert item.provider == "acme" and item.source == "custom"
+    # Its Base URL is a new destination for requests all the same.
+    assert confirmations == [(_CREATE, "admin-password")]
+    [probe] = wiring["probes"]
+    assert probe["api_key"] == ""
+    assert store.keys == [] and wiring["pooled"] == []
+    assert [row.provider for row in wiring["registered"]] == ["acme"]
+    [(action, details)] = wiring["audits"]
+    assert action == "provider_definition.create"
+    assert details["provider_key_id"] is None
+    # The choice is recorded, and is what its routes and the overview go by.
+    assert store.rows["acme"].serves_without_key is True
+    assert details["serves_without_key"] is True
+    assert item.serves_without_key is True and item.keys_count == 0
+
+
+@pytest.mark.asyncio
+async def test_a_key_added_later_ends_a_keyless_provider_for_good(
+    wiring, confirmations, monkeypatch
+):
+    """Given a key, a provider created without one needs one, even once the key is gone."""
+    monkeypatch.setattr(
+        provider_registry,
+        "get_provider_definition",
+        lambda provider: object() if provider == "acme" else None,
+    )
+    store = _KeyStore()
+    await provider_definitions.create_provider_definition(
+        _console_request(),
+        _create_request(api_key=None),
+        admin_id="admin",
+        actor=ADMIN_ACTOR,
+        op_store=store,
+        services=_empty_services(),
+    )
+
+    await store.add_provider_key(provider="acme", api_key=_KEY, label="Later", created_by="a")
+    store.keys.clear()  # deleted on the Keys tab
+    item = await provider_definitions._build_provider_item(
+        provider="acme",
+        custom_row=store.rows["acme"],
+        config_spec=None,
+        source="custom",
+        op_store=store,
+        models_by_provider={},
+    )
+
+    assert store.rows["acme"].serves_without_key is False
+    assert item.serves_without_key is False
 
 
 @pytest.mark.asyncio
@@ -1783,14 +1977,16 @@ def test_a_custom_provider_under_a_reserved_name_is_named_at_start(monkeypatch, 
 
 
 @pytest.mark.asyncio
-async def test_a_base_url_change_needs_a_key_and_model_to_probe(wiring):
+async def test_a_base_url_change_needs_a_model_to_probe(wiring):
     store = _KeyStore({"acme": _acme_row()})
 
     with pytest.raises(HTTPException) as caught:
         await provider_definitions.update_provider_definition(
             _console_request(),
             "acme",
-            UpdateProviderDefinitionRequest(default_base_url="https://new.acme.test/v1"),
+            UpdateProviderDefinitionRequest(
+                default_base_url="https://new.acme.test/v1", api_key=_KEY
+            ),
             admin_id="admin",
             actor=ADMIN_ACTOR,
             op_store=store,
@@ -1798,7 +1994,39 @@ async def test_a_base_url_change_needs_a_key_and_model_to_probe(wiring):
         )
 
     assert caught.value.status_code == 422
+    assert caught.value.detail == "probe_model_id is required when changing Base URL"
     assert wiring["probes"] == [] and store.upserts == []
+
+
+@pytest.mark.asyncio
+async def test_a_server_that_takes_no_key_moves_without_one(wiring, monkeypatch):
+    store = _KeyStore({"acme": _acme_row("http://10.20.30.40:8000/v1")})
+    confirmed: list[str] = []
+
+    async def confirm(_request, _store, _password, *, action):
+        confirmed.append(action)
+
+    monkeypatch.setattr(provider_definitions, "ask_then_confirm_administrator", confirm)
+
+    item = await provider_definitions.update_provider_definition(
+        _console_request(),
+        "acme",
+        UpdateProviderDefinitionRequest(
+            default_base_url="http://10.20.30.41:8000/v1",
+            probe_model_id="Qwen/Qwen3-8B",
+            password="admin-password",
+        ),
+        admin_id="admin",
+        actor=ADMIN_ACTOR,
+        op_store=store,
+        services=_empty_services(),
+    )
+
+    assert confirmed == ["Changing where Acme and its stored API keys are sent"]
+    [probe] = wiring["probes"]
+    assert probe["default_base_url"] == "http://10.20.30.41:8000/v1"
+    assert probe["api_key"] is None
+    assert item.default_base_url == "http://10.20.30.41:8000/v1"
 
 
 @pytest.mark.asyncio
