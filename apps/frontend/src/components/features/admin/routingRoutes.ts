@@ -6,3 +6,11 @@ export const ROUTING_MODELS_PATH = `${ROUTING_PATH}/models`;
 export const ROUTING_PROVIDERS_PATH = `${ROUTING_PATH}/providers`;
 /** How each model's providers perform: latency, errors, cache hits and throughput. */
 export const ROUTING_PERFORMANCE_PATH = `${ROUTING_PATH}/performance`;
+
+/** The query parameter that names the model Routes opens on. */
+export const ROUTING_MODEL_PARAM = 'model';
+
+/** Routes, opened on one model: where its routes, and what each accepts, are edited. */
+export function routingModelPath(modelId: string) {
+  return `${ROUTING_PATH}?${new URLSearchParams({ [ROUTING_MODEL_PARAM]: modelId })}`;
+}

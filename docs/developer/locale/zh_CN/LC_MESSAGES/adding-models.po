@@ -63,6 +63,16 @@ msgstr ""
 "Models** 中编辑。别名以及 **Create model** "
 "不提供的其他元数据都在这里编辑。网关不读取任何模型文件，全新的网关没有任何模型。"
 
+#: ../developer/adding-models.md:23
+msgid ""
+"What each route accepts, its context length, max output, image input and "
+"tool calling, is edited on the route in **Admin → Routing → Routes** and "
+"applies without a restart; the catalog holds only the defaults (see "
+"[Routing tab](configuration.md#routing-tab))."
+msgstr ""
+"每条路由接受什么，即它的上下文长度、最大输出、图像输入和工具调用，在 **Admin → Routing → Routes** "
+"中针对该路由编辑，无需重启即可生效；模型目录只保存默认值（见 [Routing 标签页](configuration.md#routing-tab)）。"
+
 #: ../developer/adding-models.md:19
 #, python-brace-format
 msgid ""

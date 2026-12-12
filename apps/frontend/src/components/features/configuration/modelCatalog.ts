@@ -75,17 +75,27 @@ export const FORM_MODEL_KEYS = [
   'provider_model_id',
   'aliases',
   'model_type',
-  'context_length',
-  'max_output_length',
-  'supports_tools',
   'supports_structured_output',
-  'input_modalities',
   'reasoning_efforts',
   'on_demand',
   'router',
   'base_url',
   'api_key',
   'route',
+] as const;
+
+/**
+ * Model keys for what a route accepts, which Admin → Routing → Routes edits
+ * on each route without a restart. The catalog's values are only the
+ * defaults its routes start from and return to with Restore defaults, so the
+ * form leaves them to the model's advanced JSON rather than offer a second
+ * editor.
+ */
+export const ROUTE_CAPABILITY_KEYS = [
+  'context_length',
+  'max_output_length',
+  'input_modalities',
+  'supports_tools',
 ] as const;
 
 /** Route keys the route rows edit. Any other key is kept, and shown as kept. */
@@ -391,7 +401,10 @@ export function withRouter(model: JsonObject, router: string, defaultRouter = 'f
   return next;
 }
 
-/** A new model: an id not yet taken, explicit fixed router, and one route to fill in. */
+/**
+ * A new model: an id not yet taken, explicit fixed router, and one route to
+ * fill in. What its routes accept is set on Routes once it is served.
+ */
 export function newModel(taken: readonly string[]): JsonObject {
   let id = 'new-model';
   for (let n = 2; taken.includes(id); n += 1) id = `new-model-${n}`;
@@ -399,7 +412,6 @@ export function newModel(taken: readonly string[]): JsonObject {
     id,
     name: '',
     provider: '',
-    context_length: 8192,
     router: 'fixed',
     route: [newRoute()],
   };
@@ -522,16 +534,6 @@ export function modelProblems(
     }
   });
   return problems;
-}
-
-/** A short count: 8192 → "8K", 1048576 → "1M". */
-export function shortTokens(value: JsonValue | undefined): string | null {
-  if (typeof value !== 'number' || !Number.isFinite(value)) return null;
-  if (value >= 1_000_000 && value % 1024 !== 0) return `${+(value / 1_000_000).toFixed(1)}M`;
-  if (value >= 1_048_576) return `${+(value / 1_048_576).toFixed(1)}M`;
-  if (value >= 1000 && value % 1024 === 0) return `${value / 1024}K`;
-  if (value >= 1000) return `${+(value / 1000).toFixed(1)}K`;
-  return String(value);
 }
 
 /** Whether a refusal from the gateway names this model: its messages say `(model 'id'…)`. */

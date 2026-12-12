@@ -474,6 +474,23 @@ msgstr ""
 "编辑模型目录以及叠加在其上的覆盖项：每个模型要求的角色，以及它是否计入每用户并发限制。**Providers** 设置路由所发往的 "
 "provider，**Performance** 显示它们的表现；二者在下文介绍。"
 
+#: ../developer/configuration.md:200
+msgid ""
+"What a route accepts, its context length, max output, image input and "
+"tool calling, is edited only on **Routes**, route by route, and applies "
+"without a restart. A model's card on **Models** links to the model's "
+"routes instead of offering these fields. The catalog's `context_length`, "
+"`max_output_length`, `input_modalities` and `supports_tools` remain the "
+"defaults a catalog route starts from and returns to on **Restore "
+"defaults**; edit them in the card's **Advanced** JSON, which applies "
+"after a restart."
+msgstr ""
+"路由接受什么，即它的上下文长度、最大输出、图像输入和工具调用，只在 **Routes** "
+"中逐条路由编辑，无需重启即可生效。**Models** 上的模型卡片不提供这些字段，而是链接到该模型的路由。模型目录中的 "
+"`context_length`、`max_output_length`、`input_modalities` 和 `supports_tools` "
+"仍是目录路由的默认值：路由从这些值开始，**Restore defaults** 也让它回到这些值；在卡片的 **Advanced** "
+"JSON 中编辑它们，重启后生效。"
+
 #: ../developer/configuration.md:181
 msgid ""
 "Saving a route whose base URL would send the provider's stored keys to a "

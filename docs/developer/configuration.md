@@ -197,6 +197,14 @@ toward the per-user concurrency limit. **Providers** sets up the providers the
 routes send to, and **Performance** shows how they perform; both are described
 below.
 
+What a route accepts, its context length, max output, image input and tool
+calling, is edited only on **Routes**, route by route, and applies without a
+restart. A model's card on **Models** links to the model's routes instead of
+offering these fields. The catalog's `context_length`, `max_output_length`,
+`input_modalities` and `supports_tools` remain the defaults a catalog route
+starts from and returns to on **Restore defaults**; edit them in the card's
+**Advanced** JSON, which applies after a restart.
+
 Saving a route whose base URL would send the provider's stored keys to a host,
 port or scheme none of its routes uses asks you to confirm first, with a code,
 your password or a new single sign-on, as for the other guarded changes. So do
