@@ -223,7 +223,12 @@ describe('Admin → Routing → Models', () => {
     const catalog = within(screen.getByRole('group', { name: 'MODEL_CATALOG' }));
     expect(catalog.getByRole('textbox', { name: /Model id/ })).toHaveValue('gpt-4o-mini');
     expect(catalog.getByRole('textbox', { name: 'Display name' })).toHaveValue('GPT-4o mini');
-    expect(catalog.getByRole('textbox', { name: 'Context length' })).toHaveValue('128000');
+    // What its routes accept is edited on Routes, which each card links to.
+    expect(catalog.queryByRole('textbox', { name: 'Context length' })).not.toBeInTheDocument();
+    expect(catalog.getByRole('link', { name: 'Open gpt-4o-mini on Routes' })).toHaveAttribute(
+      'href',
+      '/dashboard/admin/routing?model=gpt-4o-mini',
+    );
     // Settings' categories, and its list of missing settings, stay on Settings.
     expect(screen.queryByLabelText('SITE_BRANDING')).not.toBeInTheDocument();
     expect(screen.queryByLabelText('SMTP_HOST')).not.toBeInTheDocument();
@@ -258,9 +263,9 @@ describe('Admin → Routing → Models', () => {
         models: [
           {
             id: 'gpt-4o-mini',
-            name: 'GPT-4o mini',
+            name: 'GPT-4o mini (fast)',
             provider: 'openai_compat',
-            context_length: 64000,
+            context_length: 128000,
           },
         ],
       },
@@ -268,8 +273,8 @@ describe('Admin → Routing → Models', () => {
       2,
     );
 
-    fireEvent.change(within(catalog).getByRole('textbox', { name: 'Context length' }), {
-      target: { value: '64000' },
+    fireEvent.change(within(catalog).getByRole('textbox', { name: 'Display name' }), {
+      target: { value: 'GPT-4o mini (fast)' },
     });
     fireEvent.click(within(catalog).getByRole('button', { name: 'Save changes to Model catalog' }));
     const dialog = await screen.findByRole('dialog', {
@@ -377,8 +382,8 @@ describe('Admin → Routing → Models', () => {
     fireEvent.click(routing);
     expect(confirm).not.toHaveBeenCalled();
 
-    fireEvent.change(screen.getByRole('textbox', { name: 'Context length' }), {
-      target: { value: '64000' },
+    fireEvent.change(screen.getByRole('textbox', { name: 'Display name' }), {
+      target: { value: 'GPT-4o mini (fast)' },
     });
     expect(fireEvent.click(routing)).toBe(false);
     expect(confirm).toHaveBeenCalledWith(LEAVE_MESSAGE);
@@ -389,8 +394,8 @@ describe('Admin → Routing → Models', () => {
     keys.remove();
 
     // Back to the saved value, then an override left unsaved.
-    fireEvent.change(screen.getByRole('textbox', { name: 'Context length' }), {
-      target: { value: '128000' },
+    fireEvent.change(screen.getByRole('textbox', { name: 'Display name' }), {
+      target: { value: 'GPT-4o mini' },
     });
     confirm.mockClear();
     fireEvent.click(routing);

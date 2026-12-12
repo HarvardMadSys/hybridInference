@@ -1352,6 +1352,8 @@ export function ConfigCategorySection({
         markSecretPending={Boolean(pendingSecrets[entry.key])}
         disabled={busy}
         defaultRouter={entry.key === 'MODEL_CATALOG' ? defaultRouter : undefined}
+        // In the console: each catalog model links to its routes.
+        linkToRoutes={entry.key === 'MODEL_CATALOG'}
       />
     );
   };

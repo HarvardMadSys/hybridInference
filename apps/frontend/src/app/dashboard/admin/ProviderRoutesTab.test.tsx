@@ -1008,6 +1008,47 @@ describe('ProviderRoutesTab', () => {
     expect(listRoutewiseSettings).not.toHaveBeenCalled();
   });
 
+  describe('opened on the model a link names', () => {
+    // Listed first: the tab opens on it when no link names another.
+    const firstRoute = {
+      ...route,
+      model_id: 'alpha-model',
+      route_id: 'alpha-model:featherless-api',
+      endpoint_id: 'alpha-model:featherless-api',
+    };
+
+    beforeEach(() => {
+      vi.mocked(listProviderRoutes).mockResolvedValue({
+        provider_options: providerOptions,
+        openrouter_provider_options: openRouterProviderOptions,
+        routes: [route, firstRoute],
+      });
+    });
+
+    it('opens on that model rather than the first', async () => {
+      render(<ProviderRoutesTab initialModel="minimax-fast" />);
+
+      const selector = await screen.findByLabelText('Selected model');
+      await waitFor(() => expect(selector).toHaveAttribute('data-value', 'minimax-fast'));
+      expect(screen.queryByText(/^No routes are listed for/)).not.toBeInTheDocument();
+    });
+
+    it('says when the gateway lists no such model, until another is chosen', async () => {
+      render(<ProviderRoutesTab initialModel="new-model" />);
+
+      expect(
+        await screen.findByText(
+          'No routes are listed for new-model. A model added to the model catalog is listed here once the gateway has restarted.',
+        ),
+      ).toBeInTheDocument();
+      const selector = screen.getByLabelText('Selected model');
+      expect(selector).toHaveAttribute('data-value', 'alpha-model');
+      chooseValue(selector, 'minimax-fast');
+      expect(selector).toHaveAttribute('data-value', 'minimax-fast');
+      expect(screen.queryByText(/^No routes are listed for/)).not.toBeInTheDocument();
+    });
+  });
+
   describe('routing policy and the panels it shows', () => {
     const HELD = 'Save or discard the unsaved changes first';
     const BLOCKED = 'Save or discard the other unsaved changes first';

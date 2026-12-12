@@ -3,7 +3,9 @@ import { describe, expect, it } from 'vitest';
 import type { JsonObject } from './documentFields';
 import {
   ADMISSIONS,
+  FORM_MODEL_KEYS,
   ROUTERS,
+  ROUTE_CAPABILITY_KEYS,
   advancedKeys,
   duplicateModel,
   effectiveRouter,
@@ -15,7 +17,6 @@ import {
   otherRouteKeys,
   parseCatalog,
   parseNumberField,
-  shortTokens,
   withAdvancedKeys,
   withExplicitRoutes,
   withKey,
@@ -58,6 +59,29 @@ describe('modelCatalog', () => {
     });
   });
 
+  it('leaves what a route accepts to the advanced JSON, since Routes edits it', () => {
+    const model = {
+      id: 'a',
+      context_length: 131072,
+      max_output_length: 8192,
+      input_modalities: ['text', 'image'],
+      supports_tools: true,
+      supports_structured_output: true,
+      reasoning_efforts: ['low', 'high'],
+    };
+    expect(advancedKeys(model)).toEqual({
+      context_length: 131072,
+      max_output_length: 8192,
+      input_modalities: ['text', 'image'],
+      supports_tools: true,
+    });
+    expect(
+      ROUTE_CAPABILITY_KEYS.filter((key) => (FORM_MODEL_KEYS as readonly string[]).includes(key)),
+    ).toEqual([]);
+    // A new model starts with the gateway's defaults, not a copy of them.
+    expect(newModel([])).not.toHaveProperty('context_length');
+  });
+
   it('turns a shorthand model into one with routes', () => {
     expect(withExplicitRoutes({ id: 'a', provider: 'vllm', base_url: 'u', api_key: 'k' })).toEqual({
       id: 'a',
@@ -88,12 +112,7 @@ describe('modelCatalog', () => {
     expect(problems[3]).toEqual(['The alias "x" is already a\'s.']);
   });
 
-  it('shortens token counts and spots a refusal naming a model', () => {
-    expect(shortTokens(8192)).toBe('8K');
-    expect(shortTokens(131072)).toBe('128K');
-    expect(shortTokens(1048576)).toBe('1M');
-    expect(shortTokens(1000000)).toBe('1M');
-    expect(shortTokens(200000)).toBe('200K');
+  it('spots a refusal naming a model', () => {
     expect(namedInRefusal("bad (model 'a', route 1)", 'a')).toBe(true);
     expect(namedInRefusal("bad (model 'ab')", 'a')).toBe(false);
   });

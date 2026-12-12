@@ -1,6 +1,7 @@
 'use client';
 
 import { useId, useMemo, useState, type ReactNode } from 'react';
+import Link from 'next/link';
 
 import {
   BUTTON_DANGER,
@@ -11,6 +12,7 @@ import {
   FIELD_INVALID,
   TEXT_FIELD,
 } from '@/components/features/admin/adminStyles';
+import { routingModelPath } from '@/components/features/admin/routingRoutes';
 import { Select } from '@/components/ui/Select';
 import type { ConfigEntry } from '@/lib/api/config';
 import { STANDARD_EFFORT_LEVELS } from '@/lib/utils/reasoningEffort';
@@ -29,6 +31,7 @@ import {
   DEPLOYMENT_TYPES,
   MODEL_TYPES,
   ROUTERS,
+  ROUTE_CAPABILITY_KEYS,
   adapterLabel,
   advancedKeys,
   catalogText,
@@ -47,7 +50,6 @@ import {
   parseList,
   parseNumberField,
   routesOf,
-  shortTokens,
   stringAt,
   withAdvancedKeys,
   withExplicitRoutes,
@@ -68,6 +70,7 @@ const LABEL = 'mb-1 block text-[12px] font-medium text-gray-700';
 const HINT = 'mt-1 text-[11px] text-gray-500';
 const SECTION_TITLE = 'mb-2 text-[11px] font-semibold uppercase tracking-wide text-gray-500';
 const CHIP = 'rounded bg-gray-100 px-1.5 py-0.5 text-[11px] font-medium text-gray-600';
+const LINK = 'font-medium text-gray-700 underline hover:text-gray-900';
 
 /** What the editor has made of the catalog, and the draft it last reported. */
 interface Session {
@@ -103,6 +106,7 @@ export function ModelCatalogEditor({
   serverError,
   disabled = false,
   defaultRouter = POLICY_DEFAULTS.default_router,
+  linkToRoutes = false,
 }: {
   entry: ConfigEntry;
   draft: ConfigDraft | undefined;
@@ -115,6 +119,11 @@ export function ModelCatalogEditor({
   disabled?: boolean;
   /** Resolved gateway `default_router` from `ROUTING_POLICY`, used for models that omit `router`. */
   defaultRouter?: string;
+  /**
+   * Link each model to its routes on Routing → Routes, where what a route
+   * accepts is edited. Off in the setup wizard, which the link would leave.
+   */
+  linkToRoutes?: boolean;
 }) {
   const text = String(currentInput(entry, draft));
   const catalog = useMemo(() => parseCatalog(text), [text]);
@@ -167,6 +176,7 @@ export function ModelCatalogEditor({
           serverError={serverError}
           disabled={disabled}
           defaultRouter={defaultRouter}
+          linkToRoutes={linkToRoutes}
         />
       ) : (
         json
@@ -184,6 +194,7 @@ function CatalogForm({
   serverError,
   disabled,
   defaultRouter,
+  linkToRoutes,
 }: {
   entry: ConfigEntry;
   draft: ConfigDraft | undefined;
@@ -193,6 +204,7 @@ function CatalogForm({
   serverError?: string;
   disabled: boolean;
   defaultRouter: string;
+  linkToRoutes: boolean;
 }) {
   const listId = useId();
   const savedText = String(currentInput(entry, undefined));
@@ -426,6 +438,7 @@ function CatalogForm({
               refused={namedInRefusal(serverError, id)}
               kindsListId={`${listId}-kinds`}
               defaultRouter={defaultRouter}
+              linkToRoutes={linkToRoutes}
               confirmingRemove={confirmRemove === uid}
               onToggle={() => toggle(uid)}
               onChange={(next, dropErrorPrefixes) => setModel(index, next, dropErrorPrefixes)}
@@ -464,6 +477,7 @@ function ModelCard({
   refused,
   kindsListId,
   defaultRouter,
+  linkToRoutes,
   confirmingRemove,
   onToggle,
   onChange,
@@ -485,6 +499,7 @@ function ModelCard({
   refused: boolean;
   kindsListId: string;
   defaultRouter: string;
+  linkToRoutes: boolean;
   confirmingRemove: boolean;
   onToggle: () => void;
   onChange: (model: JsonObject, dropErrorPrefixes?: readonly string[]) => void;
@@ -500,7 +515,8 @@ function ModelCard({
   const name = stringAt(model, 'name');
   const provider = stringAt(model, 'provider');
   const routes = routesOf(model);
-  const context = shortTokens(model.context_length);
+  // The catalog's own values for what its routes accept: only their defaults.
+  const capabilityDefaults = ROUTE_CAPABILITY_KEYS.some((key) => key in model);
   const explicitRouter = stringAt(model, 'router');
   const router = effectiveRouter(model, defaultRouter);
   const cloudTtft = nimbusCloudTtft(model);
@@ -549,8 +565,6 @@ function ModelCard({
           <span className={CHIP}>
             {routes ? `${routes.length} ${routes.length === 1 ? 'route' : 'routes'}` : '1 endpoint'}
           </span>
-          {context ? <span className={CHIP}>{context} ctx</span> : null}
-          {model.supports_tools === true ? <span className={CHIP}>tools</span> : null}
           {router ? <span className={CHIP}>{router}</span> : null}
           {stringAt(model, 'model_type') === 'embedding' ? (
             <span className={CHIP}>embedding</span>
@@ -636,51 +650,23 @@ function ModelCard({
           </section>
 
           <section>
-            <h4 className={SECTION_TITLE}>Limits & capabilities</h4>
+            <h4 className={SECTION_TITLE}>Capabilities</h4>
+            <p className="mb-3 max-w-3xl text-[12px] leading-5 text-gray-600">
+              Context length, max output, image input and tool calling are set on each of the
+              model&apos;s routes in Routing → Routes, where a change applies without a restart.
+              {capabilityDefaults
+                ? ' Values for them under Advanced are the defaults its routes start from, and return to with Restore defaults.'
+                : null}
+              {linkToRoutes && id.trim() ? (
+                <>
+                  {' '}
+                  <Link href={routingModelPath(id.trim())} prefetch={false} className={LINK}>
+                    Open {id.trim()} on Routes
+                  </Link>
+                </>
+              ) : null}
+            </p>
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-              <BufferedInput
-                key={bufferKey('context_length')}
-                id={fid('context_length')}
-                label="Context length"
-                numeric
-                value={model.context_length}
-                format={(value) => (value === undefined || value === null ? '' : String(value))}
-                parse={(text) => parseNumberField(text, { integer: true, min: 1 })}
-                placeholder="8192"
-                hint="Tokens. Blank uses 8192."
-                onValue={(value) => set('context_length', value)}
-                onError={(error) =>
-                  onFieldError('context_length', error && `Context length: ${error}`)
-                }
-              />
-              <BufferedInput
-                key={bufferKey('max_output_length')}
-                id={fid('max_output_length')}
-                label="Max output tokens"
-                numeric
-                value={model.max_output_length}
-                format={(value) => (value === undefined || value === null ? '' : String(value))}
-                parse={(text) => parseNumberField(text, { integer: true, min: 0 })}
-                placeholder="4096"
-                hint="0 for an embedding model. Blank uses 4096."
-                onValue={(value) => set('max_output_length', value)}
-                onError={(error) =>
-                  onFieldError('max_output_length', error && `Max output tokens: ${error}`)
-                }
-              />
-              <BufferedInput
-                key={bufferKey('input_modalities')}
-                id={fid('input_modalities')}
-                label="Input modalities"
-                mono
-                value={model.input_modalities}
-                format={() => listAt(model, 'input_modalities')}
-                parse={(text) => ({ value: parseList(text) })}
-                placeholder="text"
-                hint="e.g. text, image. Blank is text only."
-                onValue={(value) => set('input_modalities', value)}
-                onError={(error) => onFieldError('input_modalities', error)}
-              />
               <BufferedInput
                 key={bufferKey('reasoning_efforts')}
                 id={fid('reasoning_efforts')}
@@ -694,13 +680,7 @@ function ModelCard({
                 onValue={(value) => set('reasoning_efforts', value)}
                 onError={(error) => onFieldError('reasoning_efforts', error)}
               />
-              <div className="flex flex-col gap-2 sm:col-span-2 lg:col-span-2 lg:pt-5">
-                <Checkbox
-                  id={fid('supports_tools')}
-                  label="Supports tool calls"
-                  checked={model.supports_tools === true}
-                  onChange={(on) => set('supports_tools', on ? true : undefined)}
-                />
+              <div className="flex flex-col gap-2 sm:col-span-1 sm:pt-5 lg:col-span-2">
                 <Checkbox
                   id={fid('supports_structured_output')}
                   label="Supports structured output (JSON schema)"

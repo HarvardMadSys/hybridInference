@@ -3,6 +3,7 @@ import '@testing-library/jest-dom/vitest';
 import { cleanup, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { ProviderRoutesTab } from './ProviderRoutesTab';
 import { RoutingTab } from './RoutingTab';
 
 vi.mock('./ProviderRoutesTab', () => ({
@@ -12,6 +13,7 @@ vi.mock('./ProviderRoutesTab', () => ({
 describe('RoutingTab', () => {
   afterEach(() => {
     cleanup();
+    vi.clearAllMocks();
   });
 
   it('renders the top-level routing control page', () => {
@@ -22,5 +24,11 @@ describe('RoutingTab', () => {
     expect(
       screen.getByText(/RouteWise parameters are under Settings → Routing → Advanced settings/),
     ).toBeInTheDocument();
+  });
+
+  it('opens Routes on the model it is given', () => {
+    render(<RoutingTab initialModel="chat-a" />);
+
+    expect(vi.mocked(ProviderRoutesTab).mock.calls[0][0]).toEqual({ initialModel: 'chat-a' });
   });
 });

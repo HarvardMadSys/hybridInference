@@ -70,10 +70,12 @@ function Harness({
   entry,
   serverError,
   defaultRouter,
+  linkToRoutes,
 }: {
   entry: ConfigEntry;
   serverError?: string;
   defaultRouter?: string;
+  linkToRoutes?: boolean;
 }) {
   const [draft, setDraft] = useState<ConfigDraft | undefined>();
   latest = draft;
@@ -85,6 +87,7 @@ function Harness({
         onChange={(_key, next) => setDraft(next)}
         serverError={serverError}
         defaultRouter={defaultRouter}
+        linkToRoutes={linkToRoutes}
       />
       <button type="button" onClick={() => setDraft(undefined)}>
         Discard
@@ -93,9 +96,21 @@ function Harness({
   );
 }
 
-function renderCatalog(entry = catalogEntry(), serverError?: string, defaultRouter?: string) {
+function renderCatalog(
+  entry = catalogEntry(),
+  serverError?: string,
+  defaultRouter?: string,
+  linkToRoutes?: boolean,
+) {
   latest = undefined;
-  return render(<Harness entry={entry} serverError={serverError} defaultRouter={defaultRouter} />);
+  return render(
+    <Harness
+      entry={entry}
+      serverError={serverError}
+      defaultRouter={defaultRouter}
+      linkToRoutes={linkToRoutes}
+    />,
+  );
 }
 
 const card = (id: string) => {
@@ -106,6 +121,8 @@ const card = (id: string) => {
 const draftDocument = () => JSON.parse(String(latest && latest.kind === 'value' && latest.value));
 const type = (scope: ReturnType<typeof card>, label: string, value: string) =>
   fireEvent.change(scope.getByLabelText(label), { target: { value } });
+/** The first route's weight: a number field every route row has. */
+const firstWeight = (scope: ReturnType<typeof card>) => scope.getAllByLabelText('Weight')[0];
 
 afterEach(() => cleanup());
 
@@ -116,8 +133,6 @@ describe('the model catalog editor', () => {
     expect(screen.getByRole('button', { name: 'Models' })).toHaveAttribute('aria-pressed', 'true');
     const a = card('chat-a');
     expect(a.getByText('2 routes')).toBeInTheDocument();
-    expect(a.getByText('32K ctx')).toBeInTheDocument();
-    expect(a.getByText('tools')).toBeInTheDocument();
     expect(a.getByLabelText(/Model id/)).toHaveValue('chat-a');
     expect(a.getByText('75% of traffic')).toBeInTheDocument();
     // A route key the rows do not edit is kept, and said to be.
@@ -132,14 +147,16 @@ describe('the model catalog editor', () => {
     renderCatalog();
     const a = card('chat-a');
 
-    type(a, 'Context length', '65536');
+    type(a, 'Reasoning efforts', 'low, high');
     fireEvent.click(a.getByLabelText('Supports structured output (JSON schema)'));
     type(a, 'Aliases', 'a, alpha');
     const doc = draftDocument();
     expect(doc.models[0]).toMatchObject({
-      context_length: 65536,
+      reasoning_efforts: ['low', 'high'],
       supports_structured_output: true,
       aliases: ['a', 'alpha'],
+      context_length: 32768,
+      supports_tools: true,
       pricing: { input: '0.5' },
     });
     expect(doc.models[0].route[0].null_cache_details_means_miss).toBe(true);
@@ -160,13 +177,13 @@ describe('the model catalog editor', () => {
     renderCatalog();
     const a = card('chat-a');
 
-    type(a, 'Context length', '32k');
-    expect(a.getByText('Enter a whole number.')).toBeInTheDocument();
+    fireEvent.change(firstWeight(a), { target: { value: '3x' } });
+    expect(a.getByText('Enter a number.')).toBeInTheDocument();
     expect(latest).toMatchObject({
       kind: 'value',
-      error: expect.stringContaining('Context length'),
+      error: expect.stringContaining('Route 1 weight'),
     });
-    type(a, 'Context length', '32768');
+    fireEvent.change(firstWeight(a), { target: { value: '3' } });
     // Back where it started: no edit at all.
     expect(latest).toBeUndefined();
   });
@@ -219,34 +236,76 @@ describe('the model catalog editor', () => {
 
     fireEvent.click(a.getByRole('button', { name: /Advanced/ }));
     const advanced = a.getByLabelText('Other model settings as JSON');
-    expect(advanced).toHaveValue(JSON.stringify({ pricing: { input: '0.5' } }, null, 2));
+    // What a route accepts is among them: Routes edits it, route by route.
+    expect(advanced).toHaveValue(
+      JSON.stringify(
+        { context_length: 32768, supports_tools: true, pricing: { input: '0.5' } },
+        null,
+        2,
+      ),
+    );
     fireEvent.change(advanced, { target: { value: '{"pricing": ' } });
     expect(latest).toMatchObject({ error: expect.stringContaining('Advanced JSON') });
-    fireEvent.change(advanced, { target: { value: '{"processor": "default"}' } });
+    fireEvent.change(advanced, {
+      target: { value: '{"context_length": 65536, "processor": "default"}' },
+    });
     const model = draftDocument().models[0];
     expect(model.pricing).toBeUndefined();
+    expect(model.supports_tools).toBeUndefined();
+    expect(model.context_length).toBe(65536);
     expect(model.processor).toBe('default');
     expect(model.id).toBe('chat-a');
   });
 
   it('counts the saved catalog put back as no edit, even one with a problem already', () => {
-    renderCatalog(catalogEntry({ models: [{ id: 'bare', context_length: 4096 }] }));
+    renderCatalog(catalogEntry({ models: [{ id: 'bare', name: 'Bare' }] }));
     const bare = card('bare');
 
-    type(bare, 'Context length', '8192');
+    type(bare, 'Display name', 'Other');
     expect(latest).toMatchObject({ error: expect.stringContaining('Name a provider') });
-    type(bare, 'Context length', '4096');
+    type(bare, 'Display name', 'Bare');
     expect(latest).toBeUndefined();
   });
 
   it('starts again from the saved catalog on Discard', () => {
     renderCatalog();
-    type(card('chat-a'), 'Context length', 'oops');
+    fireEvent.change(firstWeight(card('chat-a')), { target: { value: 'oops' } });
     fireEvent.click(screen.getByRole('button', { name: 'Discard' }));
 
     expect(latest).toBeUndefined();
-    expect(card('chat-a').getByLabelText('Context length')).toHaveValue('32768');
-    expect(card('chat-a').queryByText('Enter a whole number.')).not.toBeInTheDocument();
+    expect(firstWeight(card('chat-a'))).toHaveValue('3');
+    expect(card('chat-a').queryByText('Enter a number.')).not.toBeInTheDocument();
+  });
+
+  it('leaves what each route accepts to Routes, and links each model there', () => {
+    renderCatalog(catalogEntry(), undefined, undefined, true);
+    const a = card('chat-a');
+
+    // No second editor for what Routes edits on each route.
+    for (const label of ['Context length', 'Max output tokens', 'Input modalities']) {
+      expect(a.queryByLabelText(label)).not.toBeInTheDocument();
+    }
+    expect(a.queryByRole('checkbox', { name: 'Supports tool calls' })).not.toBeInTheDocument();
+    expect(
+      a.getByText(
+        /^Context length, max output, image input and tool calling are set on each of the model's routes in Routing → Routes/,
+      ),
+    ).toHaveTextContent(
+      'Values for them under Advanced are the defaults its routes start from, and return to with Restore defaults.',
+    );
+    expect(a.getByRole('link', { name: 'Open chat-a on Routes' })).toHaveAttribute(
+      'href',
+      '/dashboard/admin/routing?model=chat-a',
+    );
+    // A model whose catalog sets none of them has no defaults to point at.
+    expect(card('embed-b').getByText(/^Context length, max output/)).not.toHaveTextContent(
+      'Values for them under Advanced',
+    );
+    // The setup wizard's catalog, which a link would leave, names Routes without one.
+    cleanup();
+    renderCatalog();
+    expect(card('chat-a').getByText(/^Context length, max output/)).toBeInTheDocument();
+    expect(card('chat-a').queryByRole('link')).not.toBeInTheDocument();
   });
 
   it('opens the model a refused save names', () => {

@@ -20,6 +20,11 @@ The model registry is the `MODEL_CATALOG` JSON setting in PostgreSQL, edited in
 **Create model** does not offer. No model file is read, and a fresh gateway has
 no models.
 
+What each route accepts, its context length, max output, image input and tool
+calling, is edited on the route in **Admin → Routing → Routes** and applies
+without a restart; the catalog holds only the defaults (see
+[Routing tab](configuration.md#routing-tab)).
+
 Store credentials, browser session cookies included, as secret settings and
 reference them as `${NAME}`; the catalog refuses inline credentials, which it
 recognizes by the key they sit under. A catalog change is marked

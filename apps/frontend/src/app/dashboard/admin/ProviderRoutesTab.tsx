@@ -763,7 +763,14 @@ function catalogRouterNote(router: string, modelId: string) {
   return `The ${router} router, set in the model catalog, decides how ${modelId}'s requests are split, not these weights alone.`;
 }
 
-export function ProviderRoutesTab() {
+/**
+ * Routing → Routes: each model's routes, and everything about one route --
+ * its target, its weight and what it accepts. `initialModel` (the page's
+ * `?model=`, as a model's card on Models links it) names the model it opens
+ * on; without one, or when the gateway lists no such model, it opens on the
+ * first.
+ */
+export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string } = {}) {
   const router = useRouter();
   const money = useMoney();
   const toast = useAccountToast();
@@ -781,6 +788,10 @@ export function ProviderRoutesTab() {
   >([]);
   const [openRouterProvidersLoading, setOpenRouterProvidersLoading] = useState(false);
   const [selectedModel, setSelectedModel] = useState('');
+  // The model a link asked for, chosen by the first load that succeeds.
+  const requestedModel = useRef(initialModel.trim());
+  // One the link asked for that the gateway does not list, said until another is chosen.
+  const [unlistedModel, setUnlistedModel] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [editingRoute, setEditingRoute] = useState<ProviderRoute | null>(null);
   // The edited route's capability fields as typed, saved with its other fields.
@@ -884,7 +895,11 @@ export function ProviderRoutesTab() {
       setProviderOptions(resp.provider_options);
       setOpenRouterProviderOptions(resp.openrouter_provider_options ?? []);
       const models = Array.from(new Set(resp.routes.map((route) => route.model_id))).sort();
-      setSelectedModel((current) => current || models[0] || '');
+      const requested = requestedModel.current;
+      requestedModel.current = '';
+      const listed = Boolean(requested) && models.includes(requested);
+      if (requested && !listed) setUnlistedModel(requested);
+      setSelectedModel((current) => current || (listed ? requested : models[0]) || '');
     } catch (err) {
       toast.error(`Failed to load provider routes: ${routeErrorMessage(err)}`);
     } finally {
@@ -2075,6 +2090,7 @@ export function ProviderRoutesTab() {
       if (model) {
         router.refresh();
         setSelectedModel(created.model_id);
+        setUnlistedModel(null);
         resetInlineDrafts();
       }
       setAddingRoute(false);
@@ -3000,6 +3016,7 @@ export function ProviderRoutesTab() {
             value={selectedModel}
             onValueChange={(next) => {
               setSelectedModel(next);
+              setUnlistedModel(null);
               resetInlineDrafts();
               setEditingRoute(null);
               setAddingRoute(false);
@@ -3093,6 +3110,16 @@ export function ProviderRoutesTab() {
           </button>
         </div>
       </div>
+
+      {unlistedModel ? (
+        <p
+          role="status"
+          className="rounded-lg bg-amber-50 px-3 py-2 text-[12px] text-amber-800 [overflow-wrap:anywhere]"
+        >
+          No routes are listed for {unlistedModel}. A model added to the model catalog is listed
+          here once the gateway has restarted.
+        </p>
+      ) : null}
 
       {selectedModel ? (
         <EditBar

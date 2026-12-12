@@ -117,6 +117,7 @@ export function ConfigEntryField({
   markSecretPending = false,
   disabled = false,
   defaultRouter,
+  linkToRoutes = false,
 }: {
   entry: ConfigEntry;
   label?: string;
@@ -148,6 +149,11 @@ export function ConfigEntryField({
   disabled?: boolean;
   /** Resolved gateway `default_router` from `ROUTING_POLICY` (used by `ModelCatalogEditor`). */
   defaultRouter?: string;
+  /**
+   * Link each catalog model to its routes on Routing → Routes (used by
+   * `ModelCatalogEditor`). Omitted in the setup wizard, which a link would leave.
+   */
+  linkToRoutes?: boolean;
 }) {
   const baseId = useId();
   const controlId = `${baseId}-control`;
@@ -292,6 +298,7 @@ export function ConfigEntryField({
           serverError={serverError}
           disabled={disabled}
           defaultRouter={defaultRouter}
+          linkToRoutes={linkToRoutes}
         />
       ) : (
         <Editor
