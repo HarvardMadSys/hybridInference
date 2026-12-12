@@ -300,8 +300,8 @@ Every skill follows these rules:
 | Debug a bug or test failure | [.agents/skills/debug/SKILL.md](.agents/skills/debug/SKILL.md) |
 | Address PR review / fix CI | [.agents/skills/check-pr/SKILL.md](.agents/skills/check-pr/SKILL.md) |
 | Follow one PR to readiness | [.agents/skills/babysit-pr/SKILL.md](.agents/skills/babysit-pr/SKILL.md) |
-| Add a new model | [docs/developer/adding-models.md](docs/developer/adding-models.md) |
-| Add a local model (vLLM/SGLang/Ollama) | [docs/developer/add-local-model.md](docs/developer/add-local-model.md) |
+| Add a new model or route | [docs/developer/adding-models.md](docs/developer/adding-models.md), and the items of its [checklist](docs/developer/adding-models.md#checklist-for-a-new-model) that apply, before the model or route serves users |
+| Add a local model (vLLM/SGLang/Ollama) | [docs/developer/add-local-model.md](docs/developer/add-local-model.md), then the same [checklist](docs/developer/adding-models.md#checklist-for-a-new-model) |
 | Run or operate the cloud agent | `docs/developer/operations.md` in [cloud-agent](https://github.com/HarvardMadSys/cloud-agent) |
 
 ## 8. Local subsystem guidance

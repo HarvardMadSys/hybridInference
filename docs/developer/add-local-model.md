@@ -25,6 +25,13 @@ and provider profile, so pick the one that matches the runtime you started.
 **Connect GPU server** instead registers the server as a custom provider, under
 the slug you give it.
 
+These commands start the server with its defaults. Before you serve users,
+start it with the model's full context window if the KV cache can hold it, and
+with the reasoning parser and the tool-call parser the model card names. Then
+test its output, as the
+[Checklist for a new model](adding-models.md#checklist-for-a-new-model)
+describes.
+
 Check the server before registering it. Local servers usually need no API key:
 
 ```bash
@@ -216,6 +223,8 @@ For a local server, check these fields:
 - `supported_params`, `supports_tools`, `supports_structured_output`: only what
   the runtime supports.
 - `aliases`: must not collide with another model's `id` or aliases.
+- `required_role`: `admin` while you test. The entry above has none, so with
+  no price and a local engine it is open to `free` accounts at once.
 
 Every field is in the
 [Configuration Reference](adding-models.md#configuration-reference).
@@ -309,6 +318,13 @@ server. A route with weight `0` is never used, not even as a fallback.
 built this way.
 
 ## Step 4: Verify through the gateway
+
+These requests show that the route answers. The
+[Checklist for a new model](adding-models.md#checklist-for-a-new-model) covers
+whether its answers are right and whether the declared limits and capabilities
+hold. While the model is admin-only, send every request below with an
+administrator's gateway API key, the `/v1/models` request included. Other
+callers get `404` for the model, and their `/v1/models` leaves it out.
 
 `GET /v1/models` answers without a key:
 
