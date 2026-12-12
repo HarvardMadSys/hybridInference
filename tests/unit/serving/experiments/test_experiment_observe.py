@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from decimal import Decimal
+from typing import Any
 
 import aiohttp
 import multidict
@@ -13,8 +14,8 @@ from fastapi import HTTPException
 
 from routing.engine_wait import EngineWaitExpired
 from routing.nimbus import NimbusRoutingError
-from routing.response_text import response_text
 from routing.routers import AllCircuitsOpenError, TargetUnavailableError
+from serving.adapters.anthropic_translator import openai_response_to_anthropic
 from serving.adapters.key_pool import KeyPoolExhausted, KeyPoolRoleRestricted
 from serving.adapters.remote_media import RemoteMediaRefused
 from serving.adapters.upstream_limiter import (
@@ -25,7 +26,9 @@ from serving.adapters.upstream_limiter import (
 from serving.exceptions import UpstreamModelQueued, UpstreamRequestTimedOut, UpstreamStreamIdleError
 from serving.experiments import observe
 from serving.experiments.observe import (
+    NO_ANSWER,
     Failure,
+    answer_of,
     cancelled_arm,
     classify_failure,
     counts_against_target,
@@ -86,12 +89,89 @@ def test_the_served_model_wins_over_the_requested_one():
     assert outcome.served_model_id == "chat-b"
 
 
-def test_the_answer_falls_back_to_reasoning_then_to_a_tool_call():
+def _chat(**message) -> dict:
+    """A chat reply, as a chat row logs its response."""
+    return {
+        "choices": [
+            {"message": {"role": "assistant", **message}, "finish_reason": "tool_calls"},
+        ]
+    }
+
+
+def _call(name: str, arguments: Any, *, call_id: str = "call_1") -> dict:
+    """One tool call of a chat reply, with *arguments* as given: the API sends a JSON string."""
+    return {"id": call_id, "type": "function", "function": {"name": name, "arguments": arguments}}
+
+
+def test_the_answer_falls_back_to_reasoning_without_content_or_a_tool_call():
     reasoning = {"choices": [{"message": {"content": None, "reasoning_content": "thinking"}}]}
     assert row_outcome(_row(response=reasoning))[1].text == "thinking"
-    tool = {"choices": [{"message": {"content": None, "tool_calls": [{"function": {}}]}}]}
-    assert row_outcome(_row(response=tool))[1].text == "[tool_call]"
     assert row_outcome(_row(response=None))[1].text is None
+    assert answer_of("not a reply") == NO_ANSWER
+
+
+def test_a_tool_call_is_kept_with_its_name_and_arguments():
+    weather = _chat(content=None, tool_calls=[_call("get_weather", '{"city":"Paris"}')])
+    outcome, answer = row_outcome(_row(response=weather))
+    assert answer.text == '[tool_call] get_weather({"city": "Paris"})'
+    assert answer.chars == len(answer.text)
+    assert outcome.finish_reason == "tool_calls"
+
+
+def test_the_content_comes_first_then_each_tool_call_on_a_line_of_its_own():
+    both = _chat(
+        content="Checking both.",
+        reasoning_content="a plan",
+        tool_calls=[_call("a", "{}"), _call("b", '{"x":[1,2]}', call_id="call_2")],
+    )
+    assert answer_of(both).text == (
+        'Checking both.\n[tool_call] a({})\n[tool_call] b({"x": [1, 2]})'
+    )
+
+
+def test_the_reasoning_is_not_the_answer_of_a_reply_that_calls_a_tool():
+    thought = _chat(content=None, reasoning_content="I should look", tool_calls=[_call("f", "{}")])
+    assert answer_of(thought).text == "[tool_call] f({})"
+
+
+def test_two_tool_calls_are_the_same_answer_only_with_the_same_name_and_arguments():
+    paris = answer_of(_chat(tool_calls=[_call("get_weather", '{"city":"Paris"}')]))
+    # Spaced otherwise by another engine, under another id, or sent as an
+    # object rather than a string, as some engines send it: the same call.
+    respaced = _call("get_weather", '{ "city" : "Paris" }', call_id="call_9")
+    assert answer_of(_chat(tool_calls=[respaced])) == paris
+    as_object = _call("get_weather", {"city": "Paris"})
+    assert answer_of(_chat(tool_calls=[as_object])) == paris
+    for other in (_call("get_weather", '{"city":"Lyon"}'), _call("get_time", '{"city":"Paris"}')):
+        assert answer_of(_chat(tool_calls=[other])).text != paris.text
+
+
+def test_arguments_that_are_not_json_are_kept_as_sent_and_missing_ones_read_as_empty():
+    cut = '{"path": "a.txt", "content": "unfinished'
+    assert answer_of(_chat(tool_calls=[_call("write", cut)])).text == f"[tool_call] write({cut})"
+    for missing in ("", "  ", None):
+        assert answer_of(_chat(tool_calls=[_call("now", missing)])).text == "[tool_call] now({})"
+    # A call with no function at all is still a call.
+    assert answer_of(_chat(tool_calls=[{"id": "call_1"}])).text == "[tool_call] ({})"
+
+
+def test_arguments_nested_too_deep_are_kept_as_sent_or_marked():
+    deep = "[" * 100_000 + "]" * 100_000
+    assert answer_of(_chat(tool_calls=[_call("f", deep)])).text == f"[tool_call] f({deep})"
+    # An object nested as deep cannot be written again; its call is still kept.
+    nested: list = []
+    for _ in range(100_000):
+        nested = [nested]
+    assert answer_of(_message({"type": "tool_use", "name": "f", "input": nested})).text == (
+        f"[tool_call] f({observe.UNWRITABLE_ARGUMENTS})"
+    )
+
+
+def test_arguments_in_any_script_are_kept_as_written():
+    greeting = _call("translate", '{"text": "\\u4f60\\u597d"}')
+    assert answer_of(_chat(tool_calls=[greeting])).text == (
+        '[tool_call] translate({"text": "你好"})'
+    )
 
 
 def _message(*content: dict, stop_reason: str | None = "end_turn") -> dict:
@@ -118,23 +198,40 @@ def test_an_anthropic_message_is_read_as_a_chat_reply_is():
     assert row_outcome(_row(response=_message(stop_reason=None)))[0].finish_reason is None
 
 
-def test_an_anthropic_answer_falls_back_to_thinking_then_to_a_tool_call():
+def test_an_anthropic_answer_falls_back_to_thinking():
     thinking = _message({"type": "thinking", "thinking": "thinking"}, stop_reason="max_tokens")
     assert row_outcome(_row(response=thinking))[1].text == "thinking"
-    tool = _message(
-        {"type": "tool_use", "id": "t1", "name": "f", "input": {}}, stop_reason="tool_use"
-    )
-    outcome, answer = row_outcome(_row(response=tool))
-    assert (answer.text, outcome.finish_reason) == ("[tool_call]", "tool_use")
     assert row_outcome(_row(response=_message()))[1].text is None
 
 
-def test_a_tool_call_is_compared_by_the_same_marker_on_every_surface():
-    # Two arms on different APIs read their tool calls alike, so they hash alike.
-    chat = {"choices": [{"message": {"content": None, "tool_calls": [{"function": {}}]}}]}
-    assert response_text(chat) == observe.TOOL_CALL_MARKER
-    anthropic = _message({"type": "tool_use", "id": "t1", "name": "f", "input": {}})
-    assert observe.answer_of(anthropic) == observe.answer_of(chat)
+def test_an_anthropic_tool_call_is_kept_where_its_block_stands():
+    message = _message(
+        {"type": "thinking", "thinking": "a plan"},
+        {"type": "text", "text": "First "},
+        {"type": "text", "text": "this."},
+        {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}},
+        {"type": "text", "text": "Then that."},
+        {"type": "tool_use", "id": "toolu_2", "name": "now", "input": {}},
+        stop_reason="tool_use",
+    )
+    outcome, answer = row_outcome(_row(response=message))
+    assert answer.text == (
+        'First this.\n[tool_call] get_weather({"city": "Paris"})\nThen that.\n[tool_call] now({})'
+    )
+    assert outcome.finish_reason == "tool_use"
+    # A stream whose arguments never parsed logs them as they came.
+    unparsed = _message({"type": "tool_use", "id": "toolu_1", "name": "f", "input": '{"x": 1'})
+    assert answer_of(unparsed).text == '[tool_call] f({"x": 1)'
+
+
+@pytest.mark.parametrize("arguments", ['{"city":"Paris"}', ""])
+def test_a_reply_reads_alike_on_every_surface(arguments):
+    # A Messages request an OpenAI-compatible engine serves logs the engine's
+    # reply as the translation gives it: the same answer, so it hashes alike.
+    chat = _chat(content="Let me check.", tool_calls=[_call("get_weather", arguments)])
+    anthropic = openai_response_to_anthropic(chat, model="chat-a")
+    assert any(block["type"] == "tool_use" for block in anthropic["content"])
+    assert answer_of(anthropic) == answer_of(chat)
 
 
 def test_a_failed_row_reads_as_a_failure():
