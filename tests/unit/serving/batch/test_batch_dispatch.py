@@ -336,6 +336,73 @@ async def test_no_available_route_is_reported_as_such_and_retried(monkeypatch):
     assert upstream.calls == []
 
 
+async def test_media_no_enabled_route_accepts_fails_the_item_without_a_retry(monkeypatch):
+    """No enabled route takes the item's media: a 400, which a retry cannot change.
+
+    Routing raises it only over a model's whole route; a batch range keeps the
+    503 above. Wherever it reaches the item, the item fails at once, and the
+    owner is told the model and the media, never an endpoint.
+    """
+    from unittest.mock import AsyncMock
+
+    from routing.routers import UnsupportedInputModalityError
+
+    upstream = _Upstream()
+    app, services = _setup(upstream)
+    monkeypatch.setattr(
+        services.router,
+        "chat_completion",
+        AsyncMock(
+            side_effect=UnsupportedInputModalityError(
+                f"No route for model {MODEL} accepts input modalities ['image']: "
+                f"filtered out {MODEL}:local-1",
+                model_id=MODEL,
+                modalities={"image"},
+            )
+        ),
+    )
+
+    result = await _dispatch(app, services)
+
+    assert result.error is not None
+    assert (result.status_code, result.error["code"], result.retryable) == (
+        400,
+        "invalid_request",
+        False,
+    )
+    assert result.error["message"].startswith(
+        f"Model '{MODEL}' has no enabled route that accepts image input"
+    )
+    assert "local-1" not in result.error["message"]
+    assert upstream.calls == []
+
+
+async def test_a_model_whose_route_has_no_key_left_is_reported_as_unavailable():
+    """Its only route lost its key: no route could take the item, as for open circuits.
+
+    The chat surface answers a route holding no key at all with 503 and the
+    generic "Internal server error", which in a result reads as a fault of the
+    gateway; the item says what it says when every circuit is open, and nothing
+    of the provider the operator's text names.
+    """
+    from serving.adapters.key_pool import KeyPoolEmpty
+
+    upstream = _Upstream(error=KeyPoolEmpty.for_provider("zai"))
+    app, services = _setup(upstream)
+
+    result = await _dispatch(app, services)
+
+    assert result.error is not None
+    assert (result.status_code, result.error["code"], result.retryable) == (
+        503,
+        "service_unavailable",
+        True,
+    )
+    assert result.error["message"] == f"No provider is currently available for model '{MODEL}'"
+    assert "zai" not in result.error["message"]
+    assert result.timed_out is False
+
+
 async def test_a_connection_that_timed_out_opening_is_retried_not_timed_out():
     """Opening the connection timed out: nothing was sent, as with a refused connection.
 

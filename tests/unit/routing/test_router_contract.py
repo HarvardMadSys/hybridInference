@@ -11,7 +11,7 @@ import pytest
 from routing.backends import LocalBackend, RouteWiseCloudBackend
 from routing.protocols import RouterProtocol, RouteTableRefreshable, RoutingRequestOptions
 from routing.route_table import RouteTableView
-from routing.routers import AllCircuitsOpenError, FixedRouter
+from routing.routers import AllCircuitsOpenError, FixedRouter, UnsupportedInputModalityError
 from routing.routewise.config import RouteWiseConfig
 from routing.routewise.router import RouteWiseRouter
 from serving.adapters.base import BaseAdapter, ModelConfig
@@ -266,8 +266,17 @@ async def test_required_modalities_raise_when_no_route_supports_them(
     router_factory: _RouterFactory,
 ) -> None:
     router = router_factory.build([_adapter("text-only")])
+    # A router that sees the model's whole route says the media are the
+    # request's problem; the cloud backend selects inside its declared range, so
+    # it keeps the refusal a composition falls through on. The local backend
+    # declares none here, which leaves its router the whole route.
+    expected = (
+        AllCircuitsOpenError
+        if router_factory.name == "cloud-backend"
+        else UnsupportedInputModalityError
+    )
 
-    with pytest.raises(AllCircuitsOpenError, match="accepts input modalities"):
+    with pytest.raises(expected, match="accepts input modalities"):
         await router.chat_completion(
             _MODEL_ID,
             _MESSAGES,

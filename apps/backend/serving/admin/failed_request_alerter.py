@@ -90,7 +90,9 @@ ALERT_KEY = "failed_request_rate_db"
 # upstream key is in cooldown) no longer counts here. That is deliberate — it was
 # already invisible to the metrics detector for the same reason, and provider
 # exhaustion surfaces through the fivexx_rate rule and the circuit_open state
-# change instead.
+# change instead. A route left with no key at all (``KeyPoolEmpty``) answers 503
+# instead, which counts here: no wait ends it, and with no other route its
+# model fails every caller until an administrator gives the route a key.
 #
 # Client disconnects (status 499, error "Client disconnected before the stream
 # completed") are excluded for the same reason. When a caller drops a streaming

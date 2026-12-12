@@ -86,7 +86,7 @@ from serving.schemas_admin import (
     UsersSummaryResponse,
     UserTurnAverages,
 )
-from serving.schemas_auth import normalize_login_name
+from serving.schemas_auth import ActiveHoursResponse, normalize_login_name
 from serving.schemas_organization import AccountOrganization
 from serving.servers.auth import generate_api_key, hash_api_key, log_admin_action
 from serving.servers.deps import (
@@ -109,7 +109,7 @@ from serving.servers.routers.admin.reauthentication import (
     confirm_administrator,
 )
 from serving.servers.routers.admin.user_tags import tag_memberships_payload
-from serving.storage import phone_auth as phone_store, sso as sso_store
+from serving.storage import phone_auth as phone_store, sso as sso_store, user_active_hours
 from serving.utils import password as password_utils
 from serving.utils.jwt import generate_ulid
 
@@ -1297,6 +1297,31 @@ async def admin_get_user_automation_score(
             detail={},
         )
     return _automation_score_item(rec)
+
+
+@router.get("/users/{user_id}/active-hours", response_model=ActiveHoursResponse)
+async def admin_get_user_active_hours(
+    user_id: str,
+    days: int = 30,
+    tz: str = user_active_hours.DEFAULT_TIMEZONE,
+    admin_id: str = Depends(verify_admin_access),
+    log_store=Depends(get_log_store),
+) -> ActiveHoursResponse:
+    """When a user is active: their requests by weekday and hour of the day (1..90 days).
+
+    The figure the user's own dashboard shows (``/user/usage/active-hours``),
+    over the last *days* local dates, today included, in time zone *tz* (an
+    IANA name, normally the administrator's browser's); ``timezone`` says the
+    zone the hours were counted in, UTC for a *tz* it could not use. Only the requests'
+    times are read. A user with no requests in the window gets zeros and no
+    cells; the figures are null when they could not be read in time.
+    """
+    if not log_store:
+        raise HTTPException(500, "Log store not configured")
+    if days < 1 or days > 90:
+        raise HTTPException(422, "days must be between 1 and 90")
+    hours = await log_store.get_user_active_hours(user_id, days, tz)
+    return ActiveHoursResponse.model_validate(hours)
 
 
 @router.get("/users/{user_id}/detail", response_model=UserDetailResponse)

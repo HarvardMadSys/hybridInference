@@ -1,5 +1,6 @@
 'use client';
 
+import { ActiveHours } from '@/components/features/dashboard/ActiveHours';
 import { UsageActivity } from '@/components/features/dashboard/UsageActivity';
 import { UsageStats } from '@/components/features/dashboard/UsageStats';
 import { UpdatesBanner } from '@/components/ui/UpdatesBanner';
@@ -114,6 +115,8 @@ export function DashboardView() {
       <UsageStats />
 
       <UsageActivity />
+
+      <ActiveHours />
     </div>
   );
 }

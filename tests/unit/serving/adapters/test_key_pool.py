@@ -26,6 +26,7 @@ import pytest
 
 from serving.adapters.key_pool import (
     KeyPool,
+    KeyPoolEmpty,
     KeyPoolExhausted,
     KeyPoolRoleRestricted,
     ReleaseOutcome,
@@ -494,6 +495,76 @@ def test_exclusion_exhaustion_is_not_excused_as_a_tier_restriction():
     pool._keys[0].cooldown_until = float("inf")
     with pytest.raises(KeyPoolRoleRestricted):
         pool.acquire("user-B", role="free")
+
+
+@pytest.mark.parametrize(
+    ("role", "exclude"),
+    [(None, ()), ("free", ()), ("pro", ()), ("free", {0, 1})],
+    ids=["unrestricted", "free", "pro", "free-after-trying-both"],
+)
+def test_a_pool_whose_keys_were_all_removed_is_empty_for_everyone(role, exclude):
+    """No key left at all is ``KeyPoolEmpty``, whatever the caller's role or exclusions.
+
+    What an administrator deleting or disabling the provider's last key leaves
+    behind. No cooldown ends it and no tier change helps, so it must not read as
+    the muted or reserved pool the surfaces answer 429 for. Still a
+    ``KeyPoolExhausted``, so fallback and the parent's handlers keep working.
+    """
+    pool = KeyPool(
+        keys=["shared", "reserved"], provider_label="test", min_roles={"reserved": "pro"}
+    )
+    pool.remove_key("shared")
+    pool.remove_key("reserved")
+
+    with pytest.raises(KeyPoolEmpty) as excinfo:
+        pool.acquire("user-A", role=role, exclude=exclude)
+    assert isinstance(excinfo.value, KeyPoolExhausted)
+    assert not isinstance(excinfo.value, KeyPoolRoleRestricted)
+    assert str(excinfo.value) == (
+        "No API key is left for this route (provider 'test'): add or re-enable one in "
+        "Admin → Routing → Providers. A route pinned to one key takes only that key: "
+        "re-enable it, or set another key on the route in Admin → Routing → Routes"
+    )
+
+    # A key added afterwards serves at once: nothing about the refusals lingers.
+    pool.add_key("added")
+    assert pool.acquire("user-A", role=role)[0] == "added"
+
+
+def test_only_a_pool_with_no_key_left_is_empty():
+    """Keys the pool still holds keep their own refusals, in their own order.
+
+    Tried by this request, reserved above the caller, muted: each is answered
+    as before even beside a removed slot, because each is about keys that come
+    back (a muted pool stays a 429, issue #1440). Only removing the last key
+    makes the pool empty, and then for everyone.
+    """
+    pool = KeyPool(
+        keys=["removed", "shared", "reserved"],
+        provider_label="test",
+        min_roles={"reserved": "pro"},
+    )
+    pool.remove_key("removed")
+
+    with pytest.raises(KeyPoolExhausted) as tried:
+        pool.acquire("user-A", role="free", exclude={1})
+    assert type(tried.value) is KeyPoolExhausted
+    assert "already tried by this request" in str(tried.value)
+
+    pool._keys[1].cooldown_until = float("inf")
+    with pytest.raises(KeyPoolRoleRestricted):
+        pool.acquire("user-B", role="free")
+
+    pool._keys[2].cooldown_until = float("inf")
+    with pytest.raises(KeyPoolExhausted) as muted:
+        pool.acquire("user-C", role="free")
+    assert type(muted.value) is KeyPoolExhausted
+    assert "muted or reserved for a higher tier" in str(muted.value)
+
+    pool.remove_key("shared")
+    pool.remove_key("reserved")
+    with pytest.raises(KeyPoolEmpty):
+        pool.acquire("user-D", role="free")
 
 
 def test_rotation_repoints_affinity_onto_the_key_that_served(monkeypatch):

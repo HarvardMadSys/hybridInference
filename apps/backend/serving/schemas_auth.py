@@ -947,6 +947,51 @@ class UsageActivityResponse(BaseModel):
     )
 
 
+class ActiveHoursCell(BaseModel):
+    """One hour of the week: the requests made at that weekday and hour of the day."""
+
+    weekday: int = Field(ge=0, le=6, description="0 for Monday to 6 for Sunday")
+    hour: int = Field(ge=0, le=23, description="The hour of the day, 0 to 23")
+    requests: int
+    active_hours: int = Field(
+        description="How many of the window's clock hours at this time of the week had requests"
+    )
+
+
+class ActiveHoursResponse(BaseModel):
+    """An account's requests by weekday and hour of the day, in one time zone."""
+
+    days: int = Field(description="How many local dates the window covers, today the last")
+    timezone: str = Field(
+        description=(
+            "The IANA time zone the hours were counted in: the one asked for, or UTC "
+            "when none was asked for or the gateway could not use it"
+        )
+    )
+    start: datetime = Field(description="The local midnight that starts the window")
+    end: datetime = Field(description="When the window ends: the time of the read")
+    window_hours: int = Field(
+        description="The clock hours the window touches: the most active hours it can have"
+    )
+    requests: int | None = Field(
+        default=None, description="The window's requests; null when they could not be read in time"
+    )
+    active_hours: int | None = Field(
+        default=None,
+        description="The window's clock hours with at least one request; null when not read",
+    )
+    active_days: int | None = Field(
+        default=None, description="The window's local dates with at least one request"
+    )
+    cells: list[ActiveHoursCell] | None = Field(
+        default=None,
+        description=(
+            "The hours of the week that had requests, by weekday then hour; "
+            "null when they could not be read in time"
+        ),
+    )
+
+
 # Password reset schemas (optional, for future)
 class ForgotPasswordRequest(BaseModel):
     """Forgot password request."""

@@ -8130,5 +8130,105 @@
   "dashboard.requests.scroll_hint": {
     "source": "Swipe to see cost and time →",
     "text": "左右滑动查看费用和时间 →"
+  },
+  "console.active_hours.cell_when": {
+    "source": "{weekday} {from}–{to}",
+    "text": "{weekday} {from}–{to}"
+  },
+  "console.active_hours.cell_none": {
+    "source": "{when}: no requests",
+    "text": "{when}：无请求"
+  },
+  "console.active_hours.cell_some": {
+    "source": "{when}: {requests} requests, in {hours} active hours",
+    "text": "{when}：{requests} 个请求，分布在 {hours} 个活跃小时"
+  },
+  "console.active_hours.unavailable": {
+    "source": "The active hours could not be read just now. They will be read again shortly.",
+    "text": "暂时读取不到活跃时段，稍后会再试一次。"
+  },
+  "console.active_hours.empty": {
+    "source": "No requests in this period.",
+    "text": "这段时间没有请求。"
+  },
+  "console.active_hours.table": {
+    "source": "Requests by weekday and hour of the day",
+    "text": "按星期和小时统计的请求"
+  },
+  "console.active_hours.active_hours": {
+    "source": "Active hours",
+    "text": "活跃小时"
+  },
+  "console.active_hours.of_hours": {
+    "source": "of {count} hours",
+    "text": "共 {count} 小时"
+  },
+  "console.active_hours.active_days": {
+    "source": "Active days",
+    "text": "活跃天数"
+  },
+  "console.active_hours.of_days": {
+    "source": "of {count} days",
+    "text": "共 {count} 天"
+  },
+  "console.active_hours.busiest": {
+    "source": "Busiest hour",
+    "text": "最繁忙时段"
+  },
+  "console.active_hours.busiest_value": {
+    "source": "{weekday} {hour}",
+    "text": "{weekday} {hour}"
+  },
+  "console.active_hours.requests_count": {
+    "source": "{count} requests",
+    "text": "{count} 个请求"
+  },
+  "console.active_hours.requests": {
+    "source": "Requests",
+    "text": "请求数"
+  },
+  "console.active_hours.weekday": {
+    "source": "Weekday",
+    "text": "星期"
+  },
+  "console.active_hours.timezone": {
+    "source": "Times in {timezone}.",
+    "text": "时间按 {timezone} 显示。"
+  },
+  "console.active_hours.fewer": {
+    "source": "Fewer",
+    "text": "少"
+  },
+  "console.active_hours.more": {
+    "source": "More",
+    "text": "多"
+  },
+  "dashboard.active_hours.period_7d": {
+    "source": "Last 7 days",
+    "text": "最近 7 天"
+  },
+  "dashboard.active_hours.period_30d": {
+    "source": "Last 30 days",
+    "text": "最近 30 天"
+  },
+  "dashboard.active_hours.period_90d": {
+    "source": "Last 90 days",
+    "text": "最近 90 天"
+  },
+  "dashboard.active_hours.title": {
+    "source": "Active hours",
+    "text": "活跃时段"
+  },
+  "dashboard.active_hours.subtitle": {
+    "source": "When you send requests, by weekday and hour, on your own clock.",
+    "text": "你在一周中各个时段发送请求的情况，按你所在的时区显示。"
+  },
+  "dashboard.active_hours.period": {
+    "source": "Active hours period",
+    "text": "活跃时段的统计范围"
+  },
+  "dashboard.active_hours.load_failed": {
+    "source": "Failed to load your active hours. Please try again later.",
+    "text": "无法加载活跃时段，请稍后再试。"
   }
 }

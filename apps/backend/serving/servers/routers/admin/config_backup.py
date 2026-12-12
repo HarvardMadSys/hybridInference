@@ -120,8 +120,13 @@ from serving.servers.routers.admin.provider_routes import (
     MODEL_REQUIRED_ROLE_SETTING_PREFIX,
     MODEL_ROUTER_STRATEGIES,
     MODEL_ROUTER_STRATEGY_SETTING_PREFIX,
+    _BaseUrlNotResolved,
+    _catalog_route_destination,
     _normalize_runtime_model_capabilities,
     _normalize_runtime_model_pricing,
+    _PrivateUpstreamRefused,
+    _same_route_destination,
+    _validate_base_url,
     reconcile_live_routes_from_store,
 )
 from serving.servers.routers.admin.reauthentication import confirm_administrator
@@ -130,6 +135,7 @@ from serving.servers.routers.admin.usage_insights import (
     _SETTING_MODEL as USAGE_INSIGHTS_MODEL,
 )
 from serving.setup_state import SETUP_CODE_KEY, SETUP_MARKER_KEY
+from serving.utils.admin_upstreams import ALLOW_PRIVATE_KEY, private_upstreams_allowed
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -998,6 +1004,188 @@ def _route_target_changed(current: Any, target: Any, *, allow_none_deployment_ty
     )
 
 
+async def _changed_route_targets(
+    payload: ConfigBackupPayload, op_store: Any
+) -> list[tuple[str, Any]]:
+    """The routes of *payload* whose target differs from the stored row, each with its table.
+
+    A route the deployment does not have counts as changed
+    (:func:`_route_target_changed`).
+    """
+    changed: list[tuple[str, Any]] = []
+    for domain, method, routes, allow_none_deployment_type in (
+        (
+            "provider_route_candidates",
+            "list_all_provider_route_candidates",
+            payload.provider_route_candidates,
+            False,
+        ),
+        (
+            # A route override without a deployment type keeps the route's own.
+            "provider_route_configs",
+            "list_all_provider_route_configs",
+            payload.provider_route_configs,
+            True,
+        ),
+    ):
+        current_routes = {
+            (str(row["model_id"]), str(row["route_id"])): row
+            for row in await _call_store(op_store, method, default=[])
+        }
+        changed += [
+            (domain, route)
+            for route in routes
+            if _route_target_changed(
+                current_routes.get((route.model_id, route.route_id)),
+                route,
+                allow_none_deployment_type=allow_none_deployment_type,
+            )
+        ]
+    return changed
+
+
+async def _moved_routes(
+    payload: ConfigBackupPayload, op_store: Any, services: Any
+) -> list[tuple[str, Any]]:
+    """The routes *payload* would send somewhere they do not go now, each with its table.
+
+    Admin checks an edit's Base URL only when the route moves to another
+    provider or Base URL (``provider_routes._prepare_route_update``). A route
+    stays put when the bundle gives it the provider and Base URL of its stored
+    row, or those of its catalog route. A deleted route that the restore brings
+    back goes nowhere now, so for it only its catalog route counts.
+    """
+    deleted = {
+        (str(row["model_id"]), str(row["route_id"]))
+        for row in await _call_store(op_store, "list_all_provider_route_states", default=[])
+        if row.get("removed")
+    }
+    brought_back = deleted - {
+        (s.model_id, s.route_id) for s in payload.provider_route_states if s.removed
+    }
+    moved: list[tuple[str, Any]] = []
+    for domain, method, routes in (
+        (
+            "provider_route_candidates",
+            "list_all_provider_route_candidates",
+            payload.provider_route_candidates,
+        ),
+        (
+            "provider_route_configs",
+            "list_all_provider_route_configs",
+            payload.provider_route_configs,
+        ),
+    ):
+        stored = {
+            (str(row["model_id"]), str(row["route_id"])): row
+            for row in await _call_store(op_store, method, default=[])
+        }
+        for route in routes:
+            key = (route.model_id, route.route_id)
+            row = stored.get(key)
+            if (
+                row is not None
+                and key not in brought_back
+                and _same_route_destination(
+                    route.provider,
+                    route.base_url,
+                    str(row.get("provider") or ""),
+                    str(row.get("base_url") or ""),
+                )
+            ):
+                continue
+            catalog = (
+                _catalog_route_destination(services, route.model_id, route.route_id)
+                if domain == "provider_route_configs"
+                else None
+            )
+            if catalog is not None and _same_route_destination(
+                route.provider, route.base_url, *catalog
+            ):
+                continue
+            moved.append((domain, route))
+    return moved
+
+
+def _route_label(domain: str, route: Any) -> str:
+    return f"{domain}:{route.model_id}/{route.route_id}"
+
+
+#: A bundle's route by table, model id and route id. Its label is not enough
+#: to tell two routes apart: a model or route id may hold a "/".
+_RouteKey = tuple[str, str, str]
+
+
+def _route_key(domain: str, route: Any) -> _RouteKey:
+    return (domain, route.model_id, route.route_id)
+
+
+async def _refuse_private_route_targets(
+    payload: ConfigBackupPayload, op_store: Any, services: Any
+) -> frozenset[_RouteKey] | None:
+    """Refuse a restore that points a route at a private address while the switch is off.
+
+    With ``ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS`` off, Admin refuses a route
+    on a private, loopback or link-local address, and a host that does not
+    resolve, since nothing then shows it is not one. A restore is held to the
+    same rule for each route it would send somewhere new (:func:`_moved_routes`):
+    a route it adds, moves, or brings back from deletion. A route that keeps
+    its destination comes back as it is, the way every process keeps serving
+    routes saved before the switch was turned off. Every backend process builds
+    a restored row without this check, so it is made here, before anything is
+    written.
+
+    Returns:
+        The routes checked (:func:`_route_key`), for the restore transaction
+        to compare with what it would then move; None when the switch allows
+        private addresses and nothing was checked.
+
+    Raises:
+        HTTPException: 422 naming the route; nothing is restored.
+    """
+    if private_upstreams_allowed():
+        return None
+    moved = await _moved_routes(payload, op_store, services)
+    for domain, route in moved:
+        try:
+            await _validate_base_url(route.base_url)
+        except (_PrivateUpstreamRefused, _BaseUrlNotResolved) as exc:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"Nothing was restored: while {ALLOW_PRIVATE_KEY}=0, a restore may not add, "
+                    f"bring back or move the route {_route_label(domain, route)} onto this "
+                    f"Base URL: {exc.detail}"
+                ),
+            ) from None
+        except HTTPException:
+            # Refused whatever the switch says: no process builds it, the
+            # same as with the switch on.
+            continue
+    return frozenset(_route_key(domain, route) for domain, route in moved)
+
+
+async def _unchecked_moved_routes(
+    payload: ConfigBackupPayload,
+    op_store: Any,
+    services: Any,
+    checked: frozenset[_RouteKey] | None,
+) -> list[str]:
+    """The routes *payload* would now move whose Base URL was not checked, as sorted labels.
+
+    Run in the restore transaction, so it looks nothing up: a route deleted,
+    or moved elsewhere, since :func:`_refuse_private_route_targets` checked the
+    bundle is named for the restore to be previewed again.
+    """
+    if private_upstreams_allowed():
+        return []
+    return sorted(
+        _route_label(domain, route)
+        for domain, route in await _moved_routes(payload, op_store, services)
+        if checked is None or _route_key(domain, route) not in checked
+    )
+
+
 async def _restore_plan(
     payload: ConfigBackupPayload, op_store: Any
 ) -> tuple[list[str], list[str], app_config.RestoreSummary]:
@@ -1133,32 +1321,8 @@ async def _restore_labels(
         if full is None or full[1] != k.api_key:
             changes.add(label)
 
-    for domain, method, routes, allow_none_deployment_type in (
-        (
-            "provider_route_candidates",
-            "list_all_provider_route_candidates",
-            payload.provider_route_candidates,
-            False,
-        ),
-        (
-            # A route override without a deployment type keeps the route's own.
-            "provider_route_configs",
-            "list_all_provider_route_configs",
-            payload.provider_route_configs,
-            True,
-        ),
-    ):
-        current_routes = {
-            (str(row["model_id"]), str(row["route_id"])): row
-            for row in await _call_store(op_store, method, default=[])
-        }
-        for route in routes:
-            if _route_target_changed(
-                current_routes.get((route.model_id, route.route_id)),
-                route,
-                allow_none_deployment_type=allow_none_deployment_type,
-            ):
-                changes.add(f"{domain}:{route.model_id}/{route.route_id}")
+    for domain, route in await _changed_route_targets(payload, op_store):
+        changes.add(f"{domain}:{route.model_id}/{route.route_id}")
 
     current_domains = {
         (str(row["domain"]), bool(row.get("is_wildcard", False)))
@@ -1213,6 +1377,8 @@ async def _check_confirmed_plan(
     op_store: Any,
     batch_store: Any,
     confirmed: list[str],
+    services: Any,
+    checked_routes: frozenset[_RouteKey] | None,
 ) -> None:
     """Refuse a restore whose security-relevant changes are no longer *confirmed*.
 
@@ -1220,7 +1386,9 @@ async def _check_confirmed_plan(
     restore transaction; another administrator's change since -- a setting the
     bundle would now overwrite -- must not be reverted unconfirmed. So the plan
     is made again under the transaction's write lock (*summary*), the other
-    tables read on its connection, before anything is written.
+    tables read on its connection, before anything is written. So is the set
+    of routes the bundle would send somewhere new, which must hold no route
+    whose Base URL was not checked (*checked_routes*).
 
     Raises:
         app_config.ConfigUpdateError: 409 when the changes differ; nothing is
@@ -1228,6 +1396,7 @@ async def _check_confirmed_plan(
     """
     async with _stores_in(transaction, op_store, batch_store) as (tx_op_store, _tx_batch):
         now, _not_restored = await _restore_labels(payload, tx_op_store, summary)
+        unchecked = await _unchecked_moved_routes(payload, tx_op_store, services, checked_routes)
     if now != confirmed:
         moved = sorted(set(now) ^ set(confirmed))
         raise app_config.ConfigUpdateError(
@@ -1235,6 +1404,13 @@ async def _check_confirmed_plan(
             "The configuration changed while this backup was being restored, so it would no "
             f"longer change exactly what was confirmed ({', '.join(moved)}). Nothing was "
             "restored: preview the restore again.",
+        )
+    if unchecked:
+        raise app_config.ConfigUpdateError(
+            409,
+            "The configuration changed while this backup was being restored, so it would now "
+            f"send routes to a Base URL that was not checked ({', '.join(unchecked)}). Nothing "
+            "was restored: preview the restore again.",
         )
 
 
@@ -1772,13 +1948,16 @@ async def _refresh_live_caches(services: Any, op_store: Any) -> None:
 
 
 async def _plan_or_refuse(
-    payload: ConfigBackupPayload, op_store: Any
-) -> tuple[list[str], list[str], app_config.RestoreSummary]:
+    payload: ConfigBackupPayload, op_store: Any, services: Any
+) -> tuple[list[str], list[str], app_config.RestoreSummary, frozenset[_RouteKey] | None]:
+    """Plan restoring *payload*, or refuse it; also the routes whose Base URL was checked."""
     _validate_backup_payload(payload)
+    checked_routes = await _refuse_private_route_targets(payload, op_store, services)
     try:
-        return await _restore_plan(payload, op_store)
+        changes, not_restored, summary = await _restore_plan(payload, op_store)
     except app_config.ConfigUpdateError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from None
+    return changes, not_restored, summary, checked_routes
 
 
 # A bundle can be large, so the two restore routes keep the general body limit
@@ -1798,6 +1977,7 @@ async def preview_config_restore(
     response: Response,
     payload: ConfigBackupPayload = Depends(_bundle_body),
     admin_id: str = Depends(verify_admin_access),
+    services=Depends(get_services),
     op_store=Depends(get_operational_store),
 ) -> ConfigRestorePreview:
     """Say what restoring *payload* would change, writing nothing.
@@ -1808,7 +1988,9 @@ async def preview_config_restore(
     deployment has no value for.
     """
     response.headers["Cache-Control"] = "no-store"
-    security_changes, not_restored, _summary = await _plan_or_refuse(payload, op_store)
+    security_changes, not_restored, _summary, _checked = await _plan_or_refuse(
+        payload, op_store, services
+    )
     return ConfigRestorePreview(
         security_changes=security_changes, secrets_not_restored=not_restored
     )
@@ -1835,7 +2017,11 @@ async def restore_config_backup(
     ``confirm_security_changes`` set to exactly that list, and the signed-in
     administrator's ``password``. The list is checked again here, so a
     configuration that changed since the preview is refused with 409 rather
-    than changed past what was confirmed.
+    than changed past what was confirmed. While
+    ``ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS`` is off, a bundle that adds,
+    brings back or moves a route off its saved row onto a private address is
+    refused (:func:`_refuse_private_route_targets`), and one that would send a
+    route somewhere unchecked by the time it is written is refused with 409.
 
     Every table is written in the ``app_config`` transaction, on its
     connection, so a failure anywhere rolls all of it back: nothing is
@@ -1849,7 +2035,9 @@ async def restore_config_backup(
     """
     response.headers["Cache-Control"] = "no-store"
 
-    security_changes, not_restored, _summary = await _plan_or_refuse(payload, op_store)
+    security_changes, not_restored, _summary, checked_routes = await _plan_or_refuse(
+        payload, op_store, services
+    )
     if security_changes:
         confirmed = payload.confirm_security_changes
         if confirmed is None or sorted(set(confirmed)) != security_changes:
@@ -1878,6 +2066,8 @@ async def restore_config_backup(
             op_store=op_store,
             batch_store=batch_store,
             confirmed=security_changes,
+            services=services,
+            checked_routes=checked_routes,
         )
 
     async def apply_in_transaction(transaction: Any) -> None:

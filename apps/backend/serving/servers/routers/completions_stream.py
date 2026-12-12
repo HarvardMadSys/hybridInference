@@ -32,7 +32,11 @@ from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
 from routing.endpoint_health import http_status_of
-from routing.routers import AllCircuitsOpenError, TargetUnavailableError
+from routing.routers import (
+    AllCircuitsOpenError,
+    TargetUnavailableError,
+    UnsupportedInputModalityError,
+)
 from routing.telemetry import is_uncharged_failure
 from serving.adapters.dispatch_watch import (
     NO_FLOOR,
@@ -40,7 +44,7 @@ from serving.adapters.dispatch_watch import (
     OutputFloor,
     hidden_reasoning_rate,
 )
-from serving.adapters.key_pool import KeyPoolExhausted
+from serving.adapters.key_pool import KeyPoolEmpty, KeyPoolExhausted
 from serving.adapters.upstream_limiter import EngineDeclined
 from serving.exceptions import UpstreamModelQueued, scrub_error_for_user
 from serving.protocols.openai_chat_serializer import resolve_mode, sanitize_chunk
@@ -50,6 +54,7 @@ from serving.servers.routers.routing_info import (
     _provider_for_error,
     merge_adapter_routing,
 )
+from serving.servers.routers.routing_refusal import RoutingRefusal, routing_refusal
 from serving.servers.usage_billing import spent_now, with_billing
 from serving.storage.utils import json_safe
 from serving.stream import (
@@ -94,9 +99,21 @@ _SENTINEL: Any = object()
 
 def _extract_exception_status_code(exc: BaseException, default: int = 500) -> int:
     """Return the HTTP status carried by common upstream exception shapes."""
+    # No enabled route takes the request's media: the request's to change, and
+    # never a 503 a client retries. A ValueError, so it is read before anything
+    # that would answer a status-less exception 500.
+    if isinstance(exc, UnsupportedInputModalityError):
+        return 400
+
     # A decline by an engine's admission process that nothing carried to the
     # cloud: the request reached no engine, and the decline has no status.
     if isinstance(exc, (AllCircuitsOpenError, TargetUnavailableError, EngineDeclined)):
+        return 503
+
+    # A route whose key pool holds no key at all: it has nothing to send, and
+    # no wait fixes that, so the route is unavailable until it holds a key
+    # again, not rate-limited. Asked before the 429 below, which it subclasses.
+    if isinstance(exc, KeyPoolEmpty):
         return 503
 
     # Key-pool exhaustion raised before anything was sent: a local
@@ -467,6 +484,9 @@ class StreamSession:
         # Whether that failure was an upstream "model queued" answer (see
         # ``model_queued``); crosses to the caller the same way.
         self._model_queued = False
+        # How the caller answers a failure routing refused before sending
+        # anything (see ``refusal``); crosses to it the same way.
+        self._refusal: RoutingRefusal | None = None
 
     # -- public surface ------------------------------------------------------
 
@@ -502,6 +522,18 @@ class StreamSession:
         failed-request alert leaves the 503 out.
         """
         return self._model_queued
+
+    @property
+    def refusal(self) -> RoutingRefusal | None:
+        """How to answer this stream's failure, when routing refused the request.
+
+        Set when no route could be dispatched to (``routing_refusal``): its media
+        no enabled route accepts, or none can take it right now. Read by the
+        callers that turn a failure before the commit into the response's
+        status, so the client gets the refusal's own body and ``Retry-After``
+        rather than the generic envelope an error frame becomes. None otherwise.
+        """
+        return self._refusal
 
     @property
     def served_route(self) -> dict[str, Any]:
@@ -825,15 +857,23 @@ class StreamSession:
                 },
             )
             await self._finalize_failure(exc)
-            exc_status_code = _extract_exception_status_code(exc)
-            user_msg = scrub_error_for_user(exc, self._request_id, exc_status_code)
-            error_chunk = {
-                "error": {
-                    "message": user_msg,
-                    "type": "server_error",
-                    "code": exc_status_code,
+            self._refusal = routing_refusal(
+                exc, model=self._response_model or self._model, request_id=self._request_id
+            )
+            if self._refusal is not None:
+                # Nothing was sent: say why in the client's terms, naming no
+                # endpoint, rather than as an internal error.
+                error_chunk = self._refusal.stream_frame()
+            else:
+                exc_status_code = _extract_exception_status_code(exc)
+                user_msg = scrub_error_for_user(exc, self._request_id, exc_status_code)
+                error_chunk = {
+                    "error": {
+                        "message": user_msg,
+                        "type": "server_error",
+                        "code": exc_status_code,
+                    }
                 }
-            }
             error_msg = f"data: {json.dumps(error_chunk)}\n\n"
             # Before the commit this is the stream's first item, and no role chunk
             # precedes it: the SSE handler turns it into the HTTP status in

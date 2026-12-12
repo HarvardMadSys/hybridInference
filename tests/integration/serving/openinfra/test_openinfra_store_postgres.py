@@ -46,6 +46,12 @@ async def fetch(pool, sql: str, *args):
         return [dict(row) for row in await conn.fetch(sql, *args)]
 
 
+async def delete_samples(conn) -> None:
+    """Delete every sample, so a history that still has points read them from the rollups."""
+    for table in ("openinfra_gpu_samples", "openinfra_engine_samples", "openinfra_cpu_samples"):
+        await conn.execute(f"DELETE FROM {table}")
+
+
 async def test_a_snapshot_lands_in_the_live_rows_and_one_sample_per_bucket(pool):
     payload = body(
         hostname="host-a",
@@ -501,6 +507,111 @@ async def test_an_hour_with_a_rollup_from_before_the_count_weighs_by_samples(poo
         store.GRAIN_1H,
     )
     assert hour == [{"ttft_avg_s": pytest.approx(4.16), "ttft_n": None}]
+
+
+async def test_a_long_window_at_a_fine_grain_is_drawn_from_the_twenty_minute_rollups(pool):
+    # Three samples in one 20-minute bucket, one in the next.
+    for offset, running in ((0, 1), (6_000, 2), (19 * MINUTE, 3), (20 * MINUTE, 9)):
+        await ingest(
+            pool,
+            body(
+                gpus=[{"index": 0, "utilization_pct": running}],
+                engines=[engine(num_running_reqs=running)],
+                cpu={"cpu_util_pct": running},
+            ),
+            T0 + offset,
+        )
+    now = T0 + 21 * MINUTE
+    async with pool.acquire() as conn:
+        await store.refresh_rollups(conn, now)
+        await delete_samples(conn)
+        history = await store.load_history(conn, 168, grain=300_000, now=now)
+    assert history["grain_ms"] == store.GRAIN_20M
+    points = [(T0, 2.0), (T0 + 20 * MINUTE, 9.0)]
+    assert [(r["ts"], r["utilization_pct"]) for r in history["gpu"]] == points
+    assert [(r["ts"], r["running"]) for r in history["sglang"]] == points
+    assert [(r["ts"], r["cpu_util_pct"]) for r in history["cpu"]] == points
+
+
+async def test_a_multiple_of_a_rollup_grain_weighs_its_rollups_as_an_hour_does(pool):
+    # 20-minute buckets of three samples at T0, one 20 minutes later and one an
+    # hour later; three requests began answering in the first, one in each other.
+    for offset, running, ttft, n in (
+        (0, 1, 0.2, 3),
+        (6_000, 2, None, None),
+        (19 * MINUTE, 3, None, None),
+        (20 * MINUTE + 1_000, 5, 2.0, 1),
+        (60 * MINUTE, 9, 20.0, 1),
+    ):
+        await ingest(
+            pool,
+            body(
+                gpus=[{"index": 0, "utilization_pct": running}],
+                engines=[engine(num_running_reqs=running, ttft_avg_s=ttft, ttft_n=n)],
+                cpu={"cpu_util_pct": running},
+            ),
+            T0 + offset,
+        )
+    now = T0 + 61 * MINUTE
+    async with pool.acquire() as conn:
+        await store.refresh_rollups(conn, now)
+        await delete_samples(conn)
+        # Two hours from the hourly rollups, 40 minutes from the 20-minute ones.
+        hours = await store.load_history(conn, 168, grain=2 * store.GRAIN_1H, now=now)
+        forty = await store.load_history(conn, 168, grain=40 * MINUTE, now=now)
+    # Each point weighs its rollups by their samples, and the time to first
+    # token by the requests: (3 * 2 + 5 + 9) / 5 and (3 * 0.2 + 2 + 20) / 5.
+    assert hours["grain_ms"] == 2 * store.GRAIN_1H
+    assert [(r["ts"], r["running"], r["ttft_avg_s"], r["ttft_n"]) for r in hours["sglang"]] == [
+        (T0, pytest.approx(4.0), pytest.approx(4.52), 5)
+    ]
+    assert [(r["ts"], r["utilization_pct"]) for r in hours["gpu"]] == [(T0, pytest.approx(4.0))]
+    assert [(r["ts"], r["cpu_util_pct"]) for r in hours["cpu"]] == [(T0, pytest.approx(4.0))]
+    assert hours["gpu"][0]["gpu_id"] == "node-a:0"
+    assert hours["sglang"][0]["server_id"] == "chat-a"
+    assert forty["grain_ms"] == 40 * MINUTE
+    assert [(r["ts"], r["running"], r["ttft_avg_s"], r["ttft_n"]) for r in forty["sglang"]] == [
+        (T0, pytest.approx(2.75), pytest.approx(0.65), 4),
+        (T0 + 40 * MINUTE, 9.0, 20.0, 1),
+    ]
+
+
+async def test_a_long_window_without_rollups_reads_only_its_last_day_of_samples(pool):
+    now = T0
+    for at, value in ((now - 30 * 60 * MINUTE, 10), (now - 60 * MINUTE, 30)):
+        await ingest(
+            pool,
+            body(
+                gpus=[{"index": 0, "utilization_pct": value}],
+                engines=[engine(num_running_reqs=value)],
+            ),
+            at,
+        )
+    async with pool.acquire() as conn:
+        fine = await store.load_history(conn, 168, grain=300_000, now=now)
+        own = await store.load_history(conn, 168, now=now)
+        # An administrator's export reads the samples of every day it covers.
+        export = await dashboard.build_export(conn, 2, grain=store.GRAIN_1M, now=now)
+    assert fine["grain_ms"] == 300_000
+    assert [(r["ts"], r["utilization_pct"]) for r in fine["gpu"]] == [(now - 60 * MINUTE, 30.0)]
+    assert own["grain_ms"] == store.GRAIN_1M
+    assert [(r["ts"], r["running"]) for r in own["sglang"]] == [(now - 60 * MINUTE, 30.0)]
+    assert [(r["ts"], r["utilization_pct"]) for r in export["history"]["gpu"]] == [
+        (now - 30 * 60 * MINUTE, 10.0),
+        (now - 60 * MINUTE, 30.0),
+    ]
+
+
+async def test_a_history_from_the_samples_groups_them_with_more_memory_for_its_read(pool):
+    await ingest(pool, body(), T0)
+    async with pool.acquire() as conn:
+        before = await conn.fetchval("SHOW work_mem")
+        # As the routes read it: one read-only transaction.
+        async with conn.transaction(isolation="repeatable_read", readonly=True):
+            history = await store.load_history(conn, 2, now=T0 + MINUTE)
+            assert await conn.fetchval("SHOW work_mem") == store.HISTORY_WORK_MEM
+        assert await conn.fetchval("SHOW work_mem") == before
+    assert [r["ts"] for r in history["gpu"]] == [T0]
 
 
 async def test_a_late_flush_is_counted_by_the_next_refresh(pool):

@@ -19,6 +19,7 @@ import pytest
 from pydantic import ValidationError
 
 from routing.dependencies import RouterBuildDependencies
+from routing.endpoint_health import _CircuitState
 from routing.nimbus import (
     OFFLOAD_UNSUPPORTED_LOCAL,
     NimbusRouter,
@@ -29,7 +30,12 @@ from routing.nimbus import (
 from routing.offload import OFFLOAD_LAST_RESORT
 from routing.prefill_load import estimate_prefill_tokens
 from routing.protocols import RoutingRequestOptions
-from routing.routers import AllCircuitsOpenError, FixedRouter, RoutingObservation
+from routing.routers import (
+    AllCircuitsOpenError,
+    FixedRouter,
+    RoutingObservation,
+    UnsupportedInputModalityError,
+)
 from routing.strategies import build_router, validate_router_config
 from serving.adapters.base import BaseAdapter, ModelConfig
 from serving.adapters.engine_admission import AdmissionTerms
@@ -508,6 +514,54 @@ async def test_routewise_offload_keeps_caller_scope_modalities_and_key_access(mo
             0,
             0,
         ]
+    finally:
+        await router.stop()
+
+
+@pytest.mark.parametrize("mode", ["stream", "chat"])
+async def test_media_no_enabled_route_accepts_is_the_requests_problem_not_an_outage(mode):
+    """An image request whose only image route is at weight 0, as ``router: fixed`` answers it.
+
+    The local step refuses the media in its own range and the cloud step finds no
+    enabled route to ask, so the pools alone would say "no admissible route", a
+    503 a client retries (issue #2061).
+    """
+    process = _Process()
+    text = _Cloud(endpoint_id="text")
+    image = _Cloud(input_modalities=["text", "image"])
+    fixed = FixedRouter()
+    fixed.register_route(MODEL, [(process, 1.0), (text, 1.0), (image, 0.0)])
+    router = build_router(
+        "nimbus", {"cloud_ttft": CLOUD_TTFT, "routewise": {"budget_alpha": 0, "random_seed": 0}}
+    )
+    assert isinstance(router, NimbusRouter)
+    router.attach_route_table(fixed, model_scope={MODEL})
+    await router.start()
+    image_only = RoutingRequestOptions(required_modalities=frozenset({"image"}))
+    try:
+        with pytest.raises(UnsupportedInputModalityError) as raised:
+            if mode == "stream":
+                await _stream(router, routing_options=image_only)
+            else:
+                await router.chat_completion(MODEL, MESSAGES, routing_options=image_only)
+        assert (raised.value.model_id, raised.value.modalities) == (MODEL, frozenset({"image"}))
+        assert (process.calls, text.calls, image.calls) == (0, 0, 0)
+
+        # A caller that imposed a range is told what the pools refused it with.
+        scoped = replace(image_only, endpoint_scope=frozenset({PROCESS_ID, "text"}))
+        with pytest.raises(AllCircuitsOpenError):
+            await router.chat_completion(MODEL, MESSAGES, routing_options=scoped)
+
+        # Enabled but with its circuit open, the image route may come back: 503.
+        fixed.register_route(MODEL, [(process, 1.0), (text, 1.0), (image, 1.0)])
+        router.refresh_route_table()
+        registry = fixed.endpoint_health_registry
+        registry.ensure(CLOUD_ID)
+        registry._circuits[CLOUD_ID].state = _CircuitState.OPEN
+        registry._circuits[CLOUD_ID].last_opened = time.perf_counter()
+        with pytest.raises(AllCircuitsOpenError):
+            await router.chat_completion(MODEL, MESSAGES, routing_options=image_only)
+        assert image.calls == 0
     finally:
         await router.stop()
 

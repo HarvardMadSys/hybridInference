@@ -43,6 +43,7 @@ from routing.protocols import RoutingRequestOptions
 from routing.routers import (
     AllCircuitsOpenError,
     TargetUnavailableError,
+    UnsupportedInputModalityError,
     adapter_supports_modalities,
 )
 from routing.telemetry import http_status_of, is_uncharged_failure
@@ -68,7 +69,7 @@ from serving.adapters.dispatch_watch import (
     hidden_reasoning_rate,
 )
 from serving.adapters.engine_admission import admission_context
-from serving.adapters.key_pool import KeyPool, KeyPoolExhausted
+from serving.adapters.key_pool import KeyPool, KeyPoolEmpty, KeyPoolExhausted
 from serving.adapters.reasoning_effort import (
     ReasoningEffortRefused,
     effort_contract,
@@ -137,6 +138,12 @@ from serving.servers.deps import (
 from serving.servers.model_availability import model_not_found_detail
 from serving.servers.request_body import decode_json_body, take_json_body
 from serving.servers.routers.routing_info import RoutingInfo, merge_adapter_routing
+from serving.servers.routers.routing_refusal import (
+    NO_ROUTE_RETRY_AFTER_SECONDS,
+    no_route_refusal,
+    unsupported_modality_message,
+    unsupported_modality_refusal,
+)
 from serving.servers.routewise_compat import RouteWiseRouter
 from serving.servers.surface_http import client_origin, timeout_probe
 from serving.spend_ledger import ledger_for
@@ -1169,8 +1176,8 @@ def _pick_adapter_for_role(adapters, user_role: str):
 
     Falls back to the first candidate when none can serve the role, so the
     resulting error is the same one the caller would have seen before: the
-    request is genuinely unservable, and the adapter raises the 429 the handler
-    already maps.
+    request is genuinely unservable, and the adapter raises the key-pool error
+    the handler already maps (429, or 503 when the pool holds no key at all).
     """
     for entry in adapters:
         candidate = entry[0]
@@ -3268,6 +3275,12 @@ async def execute_messages(
                     f"Prompt is too long for every route of model '{model_id}'",
                     "prompt_too_long",
                 )
+            if not router_exec.accepts_input_modalities(canonical, modalities):
+                # No enabled route takes the media, as the nimbus router itself
+                # answers it: the request's to change, not a 503 to retry.
+                return _unroutable(
+                    400, unsupported_modality_message(model_id, modalities), "unsupported_modality"
+                )
             return _unroutable(
                 503,
                 f"No provider is currently available for model '{model_id}'",
@@ -3339,6 +3352,16 @@ async def execute_messages(
                         return _unroutable(
                             400,
                             f"Model '{model_id}' does not support {unsupported[0]} input",
+                            "unsupported_modality",
+                        )
+                    if not router_exec.accepts_input_modalities(canonical, modalities):
+                        # Only routes at weight 0 take the media (admin-disabled,
+                        # say): what RouteWise raises for it, answered before
+                        # dispatch. An open circuit on an enabled one stays the
+                        # 503 below, which a client may wait out.
+                        return _unroutable(
+                            400,
+                            unsupported_modality_message(model_id, modalities),
                             "unsupported_modality",
                         )
                 eligible_for_rw = [
@@ -3641,6 +3664,12 @@ async def execute_messages(
         params_for_log["tools"] = request_payload_for_log["tools"]
         params_for_log["tool_count"] = len(body["tools"])
 
+    # The model a routing refusal names: the one the caller asked for, so an
+    # auto request's auto model rather than the model serving it. Named outright
+    # because the stream builds its error events later, where the request scope
+    # that conceals the served model may be gone.
+    asked_model = auto_selection.requested if auto_selection is not None else model_id
+
     is_streaming = bool(body.get("stream"))
     if is_streaming:
         sse_headers = {
@@ -3929,15 +3958,22 @@ async def execute_messages(
                 }
                 yield f"event: error\ndata: {json.dumps(err)}\n\n".encode()
             except KeyPoolExhausted as exc:
+                # A route with no key at all is unavailable until it holds one
+                # again, not rate-limited: 503 overloaded_error, as for an open
+                # circuit.
+                no_key = isinstance(exc, KeyPoolEmpty)
                 stream_failed = True
                 stream_exception = exc
-                stream_status_code = 429
-                stream_error_message = scrub_error_for_user(None, request_id, 429)
+                stream_status_code = 503 if no_key else 429
+                stream_error_message = scrub_error_for_user(None, request_id, stream_status_code)
                 stream_error_operator = operator_safe_error(exc)
-                logger.warning(f"[{request_id}] Streaming dispatch failed: key pool exhausted")
+                logger.warning(
+                    f"[{request_id}] Streaming dispatch failed: "
+                    + ("no API key configured" if no_key else "key pool exhausted")
+                )
                 # The registry filters this pre-dispatch refusal out of the
-                # breaker and emits key_pool_exhausted_skip_breaker; nothing was
-                # sent upstream.
+                # breaker and emits key_pool_exhausted_skip_breaker (or
+                # key_pool_empty_skip_breaker); nothing was sent upstream.
                 _record_dispatch_failure(
                     dispatch_endpoint_id,
                     reason="messages_stream_exception",
@@ -3947,7 +3983,7 @@ async def execute_messages(
                 err = {
                     "type": "error",
                     "error": {
-                        "type": "rate_limit_error",
+                        "type": _ERROR_TYPE_BY_STATUS[stream_status_code],
                         "message": stream_error_message,
                     },
                 }
@@ -3977,11 +4013,33 @@ async def execute_messages(
                     },
                 }
                 yield f"event: error\ndata: {json.dumps(err)}\n\n".encode()
+            except UnsupportedInputModalityError as exc:
+                # RouteWise found no enabled route that takes the request's
+                # media. Nothing was sent, so no endpoint is charged with it,
+                # and it is the request's to change: never a retryable 503.
+                stream_failed = True
+                stream_exception = exc
+                stream_status_code = 400
+                stream_error_message = unsupported_modality_refusal(
+                    asked_model, exc.modalities, request_id
+                ).message
+                stream_error_operator = operator_safe_error(exc)
+                logger.warning(
+                    f"[{request_id}] Streaming dispatch refused: {stream_error_operator}"
+                )
+                err = {
+                    "type": "error",
+                    "error": {
+                        "type": "invalid_request_error",
+                        "message": stream_error_message,
+                    },
+                }
+                yield f"event: error\ndata: {json.dumps(err)}\n\n".encode()
             except (AllCircuitsOpenError, TargetUnavailableError) as exc:
                 stream_failed = True
                 stream_exception = exc
                 stream_status_code = 503
-                stream_error_message = scrub_error_for_user(None, request_id, 503)
+                stream_error_message = no_route_refusal(asked_model, request_id).message
                 stream_error_operator = operator_safe_error(exc)
                 logger.warning(
                     f"[{request_id}] Streaming dispatch unavailable: {stream_error_operator}"
@@ -4153,7 +4211,12 @@ async def execute_messages(
                         and not is_synthetic_probe
                         and ctx.shadow is None
                         and not isinstance(
-                            stream_exception, (AllCircuitsOpenError, TargetUnavailableError)
+                            stream_exception,
+                            (
+                                AllCircuitsOpenError,
+                                TargetUnavailableError,
+                                UnsupportedInputModalityError,
+                            ),
                         )
                     ):
                         _record_messages_routewise_observation(
@@ -4313,8 +4376,16 @@ async def execute_messages(
             upstream_status=exc.status,
         )
     except KeyPoolExhausted as exc:
-        error_message = scrub_error_for_user(None, request_id, 429)
-        logger.warning(f"[{request_id}] Adapter messages() failed: key pool exhausted")
+        # A route with no key at all is unavailable until it holds one again,
+        # not rate-limited: 503, and no Retry-After, since no wait brings a key
+        # back the way the mute window brings back a muted one.
+        no_key = isinstance(exc, KeyPoolEmpty)
+        key_pool_status = 503 if no_key else 429
+        error_message = scrub_error_for_user(None, request_id, key_pool_status)
+        logger.warning(
+            f"[{request_id}] Adapter messages() failed: "
+            + ("no API key configured" if no_key else "key pool exhausted")
+        )
         _record_dispatch_failure(
             dispatch_endpoint_id,
             reason="messages_exception",
@@ -4323,13 +4394,12 @@ async def execute_messages(
         )
         _log_and_observe_ns_failure(
             exc,
-            status_code=429,
+            status_code=key_pool_status,
             error_message=error_message,
             operator_error=operator_safe_error(exc),
         )
-        return _messages_error(
-            429, error_message, headers={"retry-after": str(int(KeyPool.MUTE_SECONDS))}
-        )
+        retry_after = None if no_key else {"retry-after": str(int(KeyPool.MUTE_SECONDS))}
+        return _messages_error(key_pool_status, error_message, headers=retry_after)
     except UpstreamSaturated as exc:
         saturated_status = 503 if isinstance(exc, EngineDeclined) else 429
         error_message = scrub_error_for_user(None, request_id, saturated_status)
@@ -4347,8 +4417,24 @@ async def execute_messages(
             operator_error=operator_safe_error(exc),
         )
         return _messages_error(saturated_status, error_message, headers={"retry-after": "1"})
+    except UnsupportedInputModalityError as exc:
+        # As the stream answers it: nothing was sent, and it is not a 502 or a
+        # failure of any endpoint. A ValueError, so it must come before the
+        # generic handler below.
+        error_message = unsupported_modality_refusal(
+            asked_model, exc.modalities, request_id
+        ).message
+        logger.warning(f"[{request_id}] RouteWise messages() refused: {operator_safe_error(exc)}")
+        _log_and_observe_ns_failure(
+            exc,
+            status_code=400,
+            error_message=error_message,
+            operator_error=operator_safe_error(exc),
+            observe=False,
+        )
+        return _messages_error(400, error_message, error_type="invalid_request_error")
     except (AllCircuitsOpenError, TargetUnavailableError) as exc:
-        error_message = scrub_error_for_user(None, request_id, 503)
+        error_message = no_route_refusal(asked_model, request_id).message
         logger.warning(
             f"[{request_id}] RouteWise messages() unavailable: {operator_safe_error(exc)}"
         )
@@ -4359,7 +4445,12 @@ async def execute_messages(
             operator_error=operator_safe_error(exc),
             observe=False,
         )
-        return _messages_error(503, error_message, error_type="overloaded_error")
+        return _messages_error(
+            503,
+            error_message,
+            error_type="overloaded_error",
+            headers={"retry-after": str(NO_ROUTE_RETRY_AFTER_SECONDS)},
+        )
     except TimeoutError as exc:
         error_message = scrub_error_for_user(None, request_id, 504)
         logger.warning(f"[{request_id}] Adapter messages() timed out")

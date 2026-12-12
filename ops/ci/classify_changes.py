@@ -73,8 +73,8 @@ BACKEND_EXAMPLE_PREFIX = "distributions/example/"
 # sentinel and published port, and tests assert all three. Classifying it as
 # plain docs would let the page most likely to be read rot on a docs-only
 # change. Named file rather than a prefix: only this page makes claims CI can
-# check, and it still gates the Sphinx build as ordinary docs/developer/ source.
-BACKEND_TUTORIAL_FILES = frozenset({"docs/developer/router-tutorial.md"})
+# check, and it still gates the Sphinx build as ordinary docs-site source.
+BACKEND_TUTORIAL_FILES = frozenset({"docs/operator/router-tutorial.md"})
 # The full runnable tutorial exercises the example's orchestration plus the
 # complete backend and frontend applications. Their internal imports are not a
 # stable public boundary: a shared UI primitive, analytics helper, or logging
@@ -90,7 +90,7 @@ TUTORIAL_E2E_FILES = frozenset(
         "deploy/docker/Dockerfile.backend.dockerignore",
         "deploy/docker/Dockerfile.frontend",
         "deploy/docker/Dockerfile.frontend.dockerignore",
-        "docs/developer/router-tutorial.md",
+        "docs/operator/router-tutorial.md",
     }
 )
 # The frontend image COPYs the built-in marker from here: the context an image
@@ -128,11 +128,19 @@ DOCKER_IMAGE_FILES = {
 # repo-root README counts as docs regardless of directory.
 DOCS_FILES = frozenset({"LICENSE"})
 DOCS_PREFIXES = ("docs/",)
-# Sphinx source tree for the developer doc site (doc.hybridinference.org).
-# Only this subtree feeds `sphinx-build docs/developer`, so it -- not docs in
-# general -- gates the docs build. The toctree is self-contained and no page
-# uses autodoc, so nothing outside this prefix can break that build.
-SPHINX_SOURCE_PREFIX = "docs/developer/"
+# Sphinx source tree for the doc site (doc.hybridinference.org). `sphinx-build
+# docs` reads everything under docs/ except the subtrees conf.py excludes, so
+# those -- not docs in general -- gate the docs build. The toctree is
+# self-contained and no page uses autodoc, so nothing outside docs/ can break
+# that build.
+SPHINX_SOURCE_PREFIX = "docs/"
+# Under docs/ but not pages of the site: conf.py's exclude_patterns.
+SPHINX_EXCLUDED_PREFIXES = ("docs/agents/", "docs/build/", "docs/gettext/", "docs/collaboration/")
+
+
+def _is_sphinx_source(path: str) -> bool:
+    """Whether a path feeds the Sphinx build of the doc site."""
+    return path.startswith(SPHINX_SOURCE_PREFIX) and not path.startswith(SPHINX_EXCLUDED_PREFIXES)
 
 
 @dataclass
@@ -259,7 +267,7 @@ def classify(files: Sequence[str] | None) -> Classification:
             result.backend = True
             result.python_tests = True
             result.docker_images.add("backend")
-            if path.startswith(SPHINX_SOURCE_PREFIX):
+            if _is_sphinx_source(path):
                 result.docs = True
             hit("backend", path)
             if path.startswith(BACKEND_EXAMPLE_PREFIX):
@@ -271,7 +279,7 @@ def classify(files: Sequence[str] | None) -> Classification:
         # 2. Documentation never triggers application checks, but the Sphinx
         #    source tree gates the docs build.
         if _is_docs(path):
-            if path.startswith(SPHINX_SOURCE_PREFIX):
+            if _is_sphinx_source(path):
                 result.docs = True
                 hit("docs", path)
             else:

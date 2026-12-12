@@ -39,9 +39,13 @@ from starlette.exceptions import HTTPException
 from routing.endpoint_health import http_status_of
 from routing.engine_wait import EngineWaitExpired
 from routing.nimbus import NimbusRoutingError
-from routing.routers import AllCircuitsOpenError, TargetUnavailableError
+from routing.routers import (
+    AllCircuitsOpenError,
+    TargetUnavailableError,
+    UnsupportedInputModalityError,
+)
 from serving.accounting import get_accounting_policy
-from serving.adapters.key_pool import KeyPoolExhausted, KeyPoolRoleRestricted
+from serving.adapters.key_pool import KeyPoolEmpty, KeyPoolExhausted, KeyPoolRoleRestricted
 from serving.adapters.remote_media import RemoteMediaRefused
 from serving.adapters.upstream_limiter import (
     EngineDeclined,
@@ -339,9 +343,9 @@ def classify_failure(exc: BaseException) -> Failure:
     that one, which says more about the target. ``no_capacity``: nothing
     reached the target because it had no room, which backs it off.
     ``not_sent``: the gateway would not send this request, for a reason of the
-    request's own (its media, keys reserved above its caller's role, or a
-    prompt with no place for a prompt variant's change), which says nothing
-    about the target. :func:`counts_against_target` has the whole
+    request's own (its media, which a remote fetch refused or no enabled route
+    accepts, keys reserved above its caller's role, or a prompt with no place
+    for a prompt variant's change), which says nothing about the target. :func:`counts_against_target` has the whole
     rule.
     """
     if isinstance(exc, HTTPException):
@@ -362,6 +366,8 @@ def classify_failure(exc: BaseException) -> Failure:
         return Failure(STATUS_TIMEOUT, "timeout")
     if isinstance(exc, RemoteMediaRefused):
         return Failure(STATUS_NOT_SENT, "remote_media_refused", code)
+    if isinstance(exc, UnsupportedInputModalityError):
+        return Failure(STATUS_NOT_SENT, "unsupported_input_modality")
     if isinstance(exc, PromptNotEditable):
         # The copy point declines such a request; a replay that still finds no
         # place for the change sent nothing.
@@ -370,6 +376,10 @@ def classify_failure(exc: BaseException) -> Failure:
         # The pool's keys are reserved above this caller's role, and it serves
         # the roles that own them: no evidence about the target (key_pool.py).
         return Failure(STATUS_NOT_SENT, "key_pool_role_restricted")
+    if isinstance(exc, KeyPoolEmpty):
+        # The target's route has no key left: it refuses every request until it
+        # holds one again, so it is backed off like a target with no room.
+        return Failure(STATUS_NO_CAPACITY, "key_pool_empty")
     if isinstance(exc, KeyPoolExhausted):
         return Failure(STATUS_NO_CAPACITY, "key_pool_exhausted")
     if isinstance(exc, EngineDeclined):

@@ -1,0 +1,906 @@
+# SOME DESCRIPTIVE TITLE.
+# Copyright (C) 2026, The HybridInference contributors
+# This file is distributed under the same license as the HybridInference
+# package.
+# FIRST AUTHOR <EMAIL@ADDRESS>, 2026.
+#
+#, fuzzy
+msgid ""
+msgstr ""
+"Project-Id-Version:  HybridInference\n"
+"Report-Msgid-Bugs-To: \n"
+"POT-Creation-Date: 2026-12-12 16:37+0000\n"
+"PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
+"Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
+"Language: zh_CN\n"
+"Language-Team: zh_CN <LL@li.org>\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Generated-By: Babel 2.18.0\n"
+
+#: ../developer/contributing.md:1
+msgid "Contributing"
+msgstr "参与贡献"
+
+#: ../developer/contributing.md:3
+msgid ""
+"Whether you want to report a bug, suggest a feature or change the code "
+"yourself, this page shows you how. It covers the issue tracker, then how "
+"maintainers, invited contributors and anyone working on their own fork "
+"set up a checkout, run the tests and send a change. HybridInference is "
+"MIT-licensed (see `LICENSE`), and bug reports, feature requests and "
+"design proposals are welcome in the [issue "
+"tracker](https://github.com/HarvardMadSys/hybridInference/issues)."
+msgstr ""
+"无论你是想报告 bug、提出功能建议，还是亲自修改代码，本页都会告诉你怎么做。它先介绍 issue "
+"tracker，再介绍维护者、受邀贡献者以及在自己 fork 上开发的人如何准备检出目录、运行测试并提交改动。HybridInference 以 "
+"MIT 许可证发布（见 `LICENSE`），欢迎在 [issue "
+"tracker](https://github.com/HarvardMadSys/hybridInference/issues) 中提交 bug"
+" 报告、功能需求和设计提案。"
+
+#: ../developer/contributing.md:10
+msgid ""
+"For security reasons, the maintainers and invited contributors write and "
+"review the code in this repository. **Unsolicited pull requests are "
+"closed without review**, so please open an issue instead."
+msgstr ""
+"出于安全考量，本仓库的代码由维护者和受邀贡献者编写与审阅。**未经邀请的 pull request 会直接关闭、不做审阅**，所以请改为提交 "
+"issue。"
+
+#: ../developer/contributing.md:14
+msgid ""
+"Invitations go only to people who have already contributed to other open-"
+"source projects. [Development process](development-process.md) shows how "
+"a pull request is reviewed and merged, and the reviews that run every "
+"week and month."
+msgstr ""
+"邀请只发给已为其他开源项目做过贡献的人。[开发流程](development-process.md)说明 pull request "
+"如何审阅与合并，以及每周和每月进行的审阅。"
+
+#: ../developer/contributing.md:19
+msgid "Reporting bugs and proposing features"
+msgstr "报告 bug 与提出功能建议"
+
+#: ../developer/contributing.md:21
+msgid ""
+"**Bug reports**: open a [Bug "
+"report](https://github.com/HarvardMadSys/hybridInference/issues/new?template=bug_report.yml)"
+" with the commit SHA or image digest, your configuration with secrets "
+"removed, the logs, and steps a maintainer can replay without having to "
+"ask you anything. If you've already found the root cause or a failing "
+"test, include it."
+msgstr ""
+"**Bug 报告**：提交 [Bug "
+"报告](https://github.com/HarvardMadSys/hybridInference/issues/new?template=bug_report.yml)，附上提交"
+" SHA 或镜像摘要、去掉密钥后的配置、日志，以及维护者不必再问你就能重放的复现步骤。如果你已经找到根因或写好了失败的测试，也请一并附上。"
+
+#: ../developer/contributing.md:27
+msgid ""
+"**Feature requests**: open a [Feature "
+"request](https://github.com/HarvardMadSys/hybridInference/issues/new?template=feature_request.yml)"
+" that describes the problem, the behavior you want and any alternatives "
+"you tried. You're welcome to add a suggested design, the modules it "
+"affects, or a detailed specification or prompt for a coding agent."
+msgstr ""
+"**功能需求**：提交[功能需求](https://github.com/HarvardMadSys/hybridInference/issues/new?template=feature_request.yml)，说明遇到的问题、你期望的行为以及尝试过的替代方案。欢迎附上设计思路、涉及的模块，或给"
+" coding agent 的详细说明与 prompt。"
+
+#: ../developer/contributing.md:32
+msgid ""
+"**Design proposals**: if a change affects routing semantics, the database"
+" schema or a public HTTP surface, open an "
+"[RFC](https://github.com/HarvardMadSys/hybridInference/issues/new?template=rfc.yml)"
+" so everyone can agree on the design first."
+msgstr ""
+"**设计提案**：如果改动会影响路由语义、数据库结构或公开 HTTP 接口，请提交 "
+"[RFC](https://github.com/HarvardMadSys/hybridInference/issues/new?template=rfc.yml)，让大家先就设计达成一致。"
+
+#: ../developer/contributing.md:36
+msgid ""
+"**Questions and security**: ask usage questions in "
+"[Discussions](https://github.com/HarvardMadSys/hybridInference/discussions)."
+" Report a security vulnerability privately through [GitHub Security "
+"Advisories](https://github.com/HarvardMadSys/hybridInference/security/advisories/new),"
+" not in a public issue."
+msgstr ""
+"**使用问题与安全漏洞**：使用问题请在 "
+"[Discussions](https://github.com/HarvardMadSys/hybridInference/discussions)"
+" 中提问。安全漏洞请通过 [GitHub Security "
+"Advisories](https://github.com/HarvardMadSys/hybridInference/security/advisories/new)"
+" 私下报告，不要提交公开 issue。"
+
+#: ../developer/contributing.md:42
+msgid "Getting set up"
+msgstr "环境准备"
+
+#: ../developer/contributing.md:44
+msgid ""
+"The rest of this page is for maintainers, invited contributors and anyone"
+" changing their own fork: local development, tests and the checks a pull "
+"request has to pass."
+msgstr "本页其余部分面向维护者、受邀贡献者以及修改自己 fork 的人：本地开发、测试，以及 pull request 需要通过的检查。"
+
+#: ../developer/contributing.md:57
+msgid ""
+"Replace `yourname` with your GitHub username. To keep your main checkout "
+"free, you can create the branch in a [worktree](https://git-scm.com/docs"
+"/git-worktree) instead: `git worktree add -b <branch> "
+"../hybridinference-<feature> upstream/dev`. If you cloned upstream rather"
+" than a fork, start from `origin/dev` and push to your fork remote."
+msgstr ""
+"把 `yourname` 换成你的 GitHub 用户名。为了不占用主检出目录，也可以改在 [worktree](https://git-"
+"scm.com/docs/git-worktree) 中创建分支：`git worktree add -b <branch> "
+"../hybridinference-<feature> upstream/dev`。如果你克隆的是上游仓库而不是 fork，请从 "
+"`origin/dev` 开始，并推送到你的 fork 远端。"
+
+#: ../developer/contributing.md:63
+msgid ""
+"`make setup-dev` creates `.venv` on Python 3.12, installs the project in "
+"editable mode with the `dev` dependency group, and installs the pre-"
+"commit hooks. [Installation](../operator/installation.md) lists the full "
+"prerequisites. Every `make` target that runs Python goes through `uv "
+"run`; you can override it, for example `make lint UV_RUN=\"uv run "
+"--active\"`."
+msgstr ""
+"`make setup-dev` 用 Python 3.12 创建 `.venv`，以可编辑方式安装本项目及 `dev` 依赖组，并安装 pre-"
+"commit 钩子。完整的前置条件见[安装](../operator/installation.md)。所有运行 Python 的 `make` "
+"目标都经由 `uv run`；你可以覆盖它，例如 `make lint UV_RUN=\"uv run --active\"`。"
+
+#: ../developer/contributing.md:69
+msgid "Your first contribution"
+msgstr "完成第一次贡献"
+
+#: ../developer/contributing.md:71
+msgid ""
+"This walkthrough is an onboarding exercise for new lab members and "
+"invited contributors, such as candidates working on an assigned task."
+msgstr "本节练习面向新加入实验室的成员和受邀贡献者，例如正在完成指定任务的候选人。"
+
+#: ../developer/contributing.md:74
+msgid ""
+"First run the [Quickstart](../operator/router-tutorial.md) or the [source"
+" development setup](../operator/installation.md#development-checkout-no-"
+"docker), so you can tell a failure your change causes from a setup "
+"problem. A local example deployment is enough. Then pick something small:"
+" a bug you can reproduce, a configuration case no test covers, or a "
+"confusing instruction. Search the issues and tests before you start. For "
+"a larger feature, open a feature request first so the behavior is agreed "
+"on before you write it."
+msgstr ""
+"先运行[快速上手](../operator/router-"
+"tutorial.md)或[源码开发环境](../operator/installation.md#development-checkout-"
+"no-docker)，这样你才能分清失败是改动造成的，还是环境问题。一个本地示例部署就够了。然后挑一件小事：一个能复现的 "
+"bug、一个没有测试覆盖的配置场景，或一段令人困惑的说明。动手之前先搜索 issue "
+"和已有测试。较大的功能请先提交功能需求，在写代码之前就行为达成一致。"
+
+#: ../developer/contributing.md:82
+#, python-brace-format
+msgid ""
+"A good first exercise is to test a routing-policy endpoint that uses an "
+"environment-variable default, such as "
+"`${TEST_ROUTING_ENDPOINT:-https://default.example}`. Read "
+"`_expand_env_value` and `load_routing_config` in "
+"`apps/backend/routing/config.py`, and the tests in "
+"`tests/unit/routing/test_config.py`. The gateway keeps its routing policy"
+" in the database as JSON, but `load_routing_config` parses the same "
+"structure from a file, which keeps the test self-contained. When the "
+"variable is unset you should get the default URL, and when it's set it "
+"should win:"
+msgstr ""
+"一个不错的入门练习，是测试一个使用环境变量默认值的路由策略端点，例如 "
+"`${TEST_ROUTING_ENDPOINT:-https://default.example}`。阅读 "
+"`apps/backend/routing/config.py` 中的 `_expand_env_value` 和 "
+"`load_routing_config`，以及 `tests/unit/routing/test_config.py` "
+"中的测试。网关把路由策略以 JSON 形式保存在数据库中，但 `load_routing_config` "
+"从文件解析同样的结构，这让测试可以自成一体。未设置变量时应得到默认 URL，设置后则以它为准："
+
+#: ../developer/contributing.md:110
+msgid ""
+"Add the test only if the case isn't covered yet. For a bug fix, first "
+"make the regression test fail on the original code, then change the "
+"smallest function responsible until it passes. While you edit, run the "
+"focused tests:"
+msgstr ""
+"只有在该场景尚未被覆盖时才添加这个测试。修复 bug "
+"时，先让回归测试在原始代码上失败，再修改最小的相关函数，直到测试通过。编辑过程中运行针对性的测试："
+
+#: ../developer/contributing.md:118
+msgid ""
+"For a runtime change, repeat the affected request against your local "
+"gateway. With the Quickstart's example running, `make build s=backend "
+"DISTRIBUTION=example` rebuilds the backend, and `make smoke "
+"DISTRIBUTION=example` checks health, the model list and a routed "
+"completion. A passing smoke test doesn't show that your bug is fixed, so "
+"try the changed behavior too."
+msgstr ""
+"对于运行时改动，请在本地网关上重放受影响的请求。快速上手的示例运行时，`make build s=backend "
+"DISTRIBUTION=example` 会重新构建后端，`make smoke DISTRIBUTION=example` "
+"会检查健康状态、模型列表和一次经路由的补全。冒烟测试通过并不说明你的 bug 已修复，所以也要实际试一试改动后的行为。"
+
+#: ../developer/contributing.md:124
+msgid ""
+"Before you open the pull request, run `make format`, `make lint` and "
+"`make test`, plus the [frontend](#frontend) or "
+"[documentation](#documentation) checks if they apply, and read through "
+"`git diff`. Push to your fork and open a pull request against upstream "
+"`dev`, with a title such as `test(routing): cover endpoint environment "
+"defaults`. In the template, list the behavior you covered and the checks "
+"you ran. For a bug fix, add the reproduction and the result before and "
+"after."
+msgstr ""
+"提交 pull request 之前，运行 `make format`、`make lint` 和 `make "
+"test`，适用时再运行[前端](#frontend)或[文档](#documentation)检查，并通读一遍 `git diff`。推送到你的"
+" fork，向上游 `dev` 提交 pull request，标题例如 `test(routing): cover endpoint "
+"environment defaults`。在模板中列出你覆盖的行为和运行过的检查。修复 bug 时，再附上复现步骤和修复前后的结果。"
+
+#: ../developer/contributing.md:132
+msgid "Repository layout"
+msgstr "仓库结构"
+
+#: ../developer/contributing.md:164
+msgid ""
+"The backend packages, `serving` and `routing`, are rooted at "
+"`apps/backend`. `make setup-dev` installs them into `.venv`; outside it, "
+"set `PYTHONPATH=apps/backend`."
+msgstr ""
+"后端包 `serving` 和 `routing` 的根目录是 `apps/backend`。`make setup-dev` 会把它们安装进 "
+"`.venv`；在该环境之外，请设置 `PYTHONPATH=apps/backend`。"
+
+#: ../developer/contributing.md:168
+msgid "Quality gates"
+msgstr "质量门禁"
+
+#: ../developer/contributing.md
+msgid "Command"
+msgstr "命令"
+
+#: ../developer/contributing.md
+msgid "What it runs"
+msgstr "执行什么"
+
+#: ../developer/contributing.md
+msgid "`make format`"
+msgstr "`make format`"
+
+#: ../developer/contributing.md
+msgid "`ruff format .`, then `ruff check --fix --unsafe-fixes .`"
+msgstr "`ruff format .`，然后 `ruff check --fix --unsafe-fixes .`"
+
+#: ../developer/contributing.md
+msgid "`make lint`"
+msgstr "`make lint`"
+
+#: ../developer/contributing.md
+msgid "`ruff format --check .`, `ruff check --no-fix .`, `pydocstyle`"
+msgstr "`ruff format --check .`、`ruff check --no-fix .`、`pydocstyle`"
+
+#: ../developer/contributing.md
+msgid "`make test`"
+msgstr "`make test`"
+
+#: ../developer/contributing.md
+msgid "`pytest -m \"not external and not dbtest\" -n auto --dist loadfile`"
+msgstr "`pytest -m \"not external and not dbtest\" -n auto --dist loadfile`"
+
+#: ../developer/contributing.md
+msgid "`make check`"
+msgstr "`make check`"
+
+#: ../developer/contributing.md
+msgid "`lint` + `test`"
+msgstr "`lint` + `test`"
+
+#: ../developer/contributing.md
+msgid "`make all`"
+msgstr "`make all`"
+
+#: ../developer/contributing.md
+msgid "`format` + `check`"
+msgstr "`format` + `check`"
+
+#: ../developer/contributing.md:178
+msgid ""
+"Nothing type-checks the backend. Style is enforced by tooling: ruff (line"
+" length 100, target `py311`, rules `E`, `W`, `F`, `I`, `UP`, `B`, `C4`, "
+"`SIM`, `TCH` and `RUF`) and pydocstyle (Google convention). pydocstyle "
+"skips `tests`, `.venv`, `node_modules`, `apps/frontend`, `ops` and "
+"`docs`, so in practice it enforces docstrings in `apps/backend`."
+msgstr ""
+"后端没有任何类型检查。代码风格由工具强制：ruff（行宽 100，目标 `py311`，规则 "
+"`E`、`W`、`F`、`I`、`UP`、`B`、`C4`、`SIM`、`TCH` 和 `RUF`）和 pydocstyle（Google "
+"风格）。pydocstyle 跳过 `tests`、`.venv`、`node_modules`、`apps/frontend`、`ops` 和 "
+"`docs`，所以实际上它强制的是 `apps/backend` 中的 docstring。"
+
+#: ../developer/contributing.md:184
+msgid ""
+"The pre-commit hooks cover ruff at the version CI uses, pydocstyle, "
+"`gitleaks` secret scanning, the standard whitespace, YAML, JSON and TOML "
+"checks, and eslint and prettier for `apps/frontend`. `pre-commit run "
+"--all-files` runs them on the whole tree."
+msgstr ""
+"pre-commit 钩子包括与 CI 相同版本的 ruff、pydocstyle、`gitleaks` 秘密扫描、标准的空白符以及 "
+"YAML、JSON、TOML 检查，还有针对 `apps/frontend` 的 eslint 和 prettier。`pre-commit "
+"run --all-files` 会在整个仓库上运行它们。"
+
+#: ../developer/contributing.md:189
+msgid ""
+"Before you open a pull request, run `make format` and make sure `make "
+"test` passes."
+msgstr "开 PR 之前，先跑 `make format`，并确认 `make test` 通过。"
+
+#: ../developer/contributing.md:192
+msgid "Tests"
+msgstr "测试"
+
+#: ../developer/contributing.md:194
+msgid ""
+"A test's marker decides its tier; the directories are only a convention. "
+"The markers declared in `pyproject.toml` are `unit`, `integration`, "
+"`external` and `dbtest`, and `--strict-markers` turns any other marker "
+"into an error."
+msgstr ""
+"测试属于哪一层由它的 marker 决定；目录只是约定。`pyproject.toml` 中声明的 marker 有 "
+"`unit`、`integration`、`external` 和 `dbtest`，而 `--strict-markers` 会让其他任何 "
+"marker 报错。"
+
+#: ../developer/contributing.md
+msgid "Tier"
+msgstr "层级"
+
+#: ../developer/contributing.md
+msgid "Lives in"
+msgstr "位置"
+
+#: ../developer/contributing.md
+msgid "Marker"
+msgstr "marker"
+
+#: ../developer/contributing.md
+msgid "In `make test`?"
+msgstr "在 `make test` 里跑吗？"
+
+#: ../developer/contributing.md
+msgid "Unit, including the HTTP surface"
+msgstr "单元测试，包括 HTTP 接口"
+
+#: ../developer/contributing.md
+msgid "`tests/unit/`"
+msgstr "`tests/unit/`"
+
+#: ../developer/contributing.md
+msgid "—"
+msgstr "—"
+
+#: ../developer/contributing.md
+msgid "yes"
+msgstr "是"
+
+#: ../developer/contributing.md
+msgid "Needs a live Postgres"
+msgstr "需要能连上的 Postgres"
+
+#: ../developer/contributing.md
+msgid "mostly `tests/integration/`"
+msgstr "主要在 `tests/integration/`"
+
+#: ../developer/contributing.md
+msgid "`dbtest`"
+msgstr "`dbtest`"
+
+#: ../developer/contributing.md
+msgid "no"
+msgstr "否"
+
+#: ../developer/contributing.md
+msgid "Hits live external servers"
+msgstr "会打到真实的外部服务器"
+
+#: ../developer/contributing.md
+msgid "`tests/external/`"
+msgstr "`tests/external/`"
+
+#: ../developer/contributing.md
+msgid "`external`"
+msgstr "`external`"
+
+#: ../developer/contributing.md:204
+msgid ""
+"Inside `tests/unit/` and `tests/integration/`, the directories mirror "
+"`apps/backend`: put a test in the directory of the package whose code it "
+"exercises. For example, the tests of `serving/storage/` are in "
+"`tests/unit/serving/storage/`, and a test that sends a request through an"
+" HTTP route belongs with the router that serves it, under "
+"`tests/unit/serving/servers/routers/`. Three more directories cover the "
+"rest of the repository: `deploy/`, `ops/`, and `repo/` for the "
+"documentation, repository-wide scans and the suite's own helpers. A test "
+"that needs PostgreSQL takes the same path under `tests/integration/`. "
+"Shared fixtures live in `tests/fixtures/`, and "
+"`tests/fixtures/server_app.py` holds the app and client fixtures that the"
+" `serving/servers/` tests use in both tiers."
+msgstr ""
+"在 `tests/unit/` 和 `tests/integration/` 下，目录与 `apps/backend` "
+"一一对应：测试放在它所测代码所属包对应的目录里。例如，`serving/storage/` 的测试在 "
+"`tests/unit/serving/storage/`；通过 HTTP 路由发送请求的测试归提供该路由的 router 所有，放在 "
+"`tests/unit/serving/servers/routers/` 下。仓库的其余部分另有三个目录：`deploy/`、`ops/`，以及"
+" `repo/`，后者放文档、全仓库扫描和测试套件自身辅助代码的测试。需要 PostgreSQL 的测试放在 "
+"`tests/integration/` 下的相同路径。共享 fixture 在 "
+"`tests/fixtures/`，`tests/fixtures/server_app.py` 提供 `serving/servers/` "
+"测试在两层中都会用到的应用和客户端 fixture。"
+
+#: ../developer/contributing.md:216
+msgid ""
+"A test module never imports another one. Imported by its dotted path, a "
+"module loads a second time next to the copy pytest already collected. Put"
+" helpers and fixtures that several modules share in `tests/fixtures/`; "
+"`tests/unit/repo/test_tests_mirror_backend.py` fails on a module-to-"
+"module import. To use a shared fixture, bind it under its name, as in "
+"`store = grant_auth.store`. If you import it by name instead, ruff "
+"reports every test parameter with that name as a redefinition (F811)."
+msgstr ""
+"测试模块从不导入另一个测试模块。按点分路径导入时，模块会在 pytest 已收集的那份之外再加载一次。多个模块共用的辅助代码和 fixture "
+"放在 "
+"`tests/fixtures/`；出现模块之间的导入时，`tests/unit/repo/test_tests_mirror_backend.py`"
+" 会失败。要使用共享 fixture，请按其名字绑定它，例如 `store = grant_auth.store`。如果改为按名字导入，ruff "
+"会把每个同名的测试参数报告为重定义（F811）。"
+
+#: ../developer/contributing.md:224
+msgid ""
+"`testpaths` is `[\"tests\", \"distributions\"]`, so the tests an overlay "
+"ships run in the default suite too."
+msgstr ""
+"`testpaths` 为 `[\"tests\", \"distributions\"]`，因此 overlay "
+"自带的测试也会在默认测试集中运行。"
+
+#: ../developer/contributing.md:240
+msgid ""
+"The `dbtest` tier needs PostgreSQL. If you have Docker, `make test-db-"
+"local` needs no setup. It starts one container for the whole machine "
+"(`hybridinference-test-postgres` on `127.0.0.1:54329`, data in memory), "
+"gives each checkout its own database, prepares it, and runs the tier with"
+" one worker per CPU, up to eight. The container and databases are kept, "
+"so a re-run takes about 15 seconds."
+msgstr ""
+"`dbtest` 层需要 PostgreSQL。有 Docker 的话，`make test-db-local` "
+"无需任何准备。它为整台机器启动一个容器（`hybridinference-test-postgres`，监听 "
+"`127.0.0.1:54329`，数据保存在内存中），为每个检出目录创建独立的数据库并完成准备，再以每个 CPU 一个 "
+"worker（最多八个）运行这一层。容器和数据库会保留，因此再次运行大约只需 15 秒。"
+
+#: ../developer/contributing.md:256
+msgid ""
+"Without that container, every test finds the database through "
+"`tests/fixtures/postgres.py`, from `TEST_DB_HOST`, `TEST_DB_PORT`, "
+"`TEST_DB_USER`, `TEST_DB_PASSWORD` and `TEST_DB_NAME` (defaults "
+"`localhost:5432`, `postgres`/`postgres`, `hybridinference_test_db`). "
+"Starting the database container is enough:"
+msgstr ""
+"没有这个容器时，每个测试都通过 `tests/fixtures/postgres.py` 找到数据库，读取 "
+"`TEST_DB_HOST`、`TEST_DB_PORT`、`TEST_DB_USER`、`TEST_DB_PASSWORD` 和 "
+"`TEST_DB_NAME`（默认分别为 `localhost:5432`、`postgres`/`postgres` 和 "
+"`hybridinference_test_db`）。只启动数据库容器就够了："
+
+#: ../developer/contributing.md:266
+msgid ""
+"Each test process creates and migrates its own database the first time it"
+" needs one. Before a run with `-n N`, you can do it up front with `uv run"
+" python -m tests.fixtures.postgres prepare --workers N`. `make test-db` "
+"sets `TEST_DB_REQUIRED=1`, as CI does. A database test that can't connect"
+" then fails instead of skipping, and `TEST_DB_HOST` and `TEST_DB_PORT` "
+"must be set."
+msgstr ""
+"每个测试进程在第一次需要数据库时创建并迁移自己的数据库。在用 `-n N` 运行之前，你可以用 `uv run python -m "
+"tests.fixtures.postgres prepare --workers N` 提前完成这一步。`make test-db` 与 CI "
+"一样设置 `TEST_DB_REQUIRED=1`。这时连不上数据库的测试会失败而不是跳过，并且必须设置 `TEST_DB_HOST` 和 "
+"`TEST_DB_PORT`。"
+
+#: ../developer/contributing.md:272
+msgid ""
+"`make test` runs files in parallel. To debug a single failure, run it "
+"serially, but check a suspected environment leak under `-n auto` as well:"
+" a leak between files only shows up in the parallel run."
+msgstr ""
+"`make test` 会并行运行测试文件。调试单个失败时请串行运行，但怀疑有环境泄漏时，也要在 `-n auto` "
+"下检查：文件之间的泄漏只在并行运行时出现。"
+
+#: ../developer/contributing.md:276
+msgid "Frontend"
+msgstr "前端"
+
+#: ../developer/contributing.md:278
+msgid "The console has its own gates, separate from the Python ones:"
+msgstr "控制台有自己的门禁，与 Python 那套是分开的："
+
+#: ../developer/contributing.md:290
+msgid ""
+"CI also runs `npm run format:check` (prettier) and `npm audit --omit=dev "
+"--audit-level=high` in `apps/frontend`."
+msgstr ""
+"CI 还会在 `apps/frontend` 中运行 `npm run format:check`（prettier）和 `npm audit "
+"--omit=dev --audit-level=high`。"
+
+#: ../developer/contributing.md:293
+msgid "Documentation"
+msgstr "文档"
+
+#: ../developer/contributing.md:295
+msgid ""
+"The docs are MyST Markdown, built by Sphinx from `docs/`. "
+"`docs/index.rst` is the root: its toctrees list every page, grouped into "
+"three guides. Each guide has its own directory and its own reader:"
+msgstr ""
+"文档是 MyST Markdown，由 Sphinx 从 `docs/` 构建。`docs/index.rst` 是根页面：它的 toctree "
+"列出所有页面，分成三份指南。每份指南有自己的目录和自己的读者："
+
+#: ../developer/contributing.md
+msgid "Directory"
+msgstr "目录"
+
+#: ../developer/contributing.md
+msgid "Write for"
+msgstr "写给谁"
+
+#: ../developer/contributing.md
+msgid "For example"
+msgstr "例如"
+
+#: ../developer/contributing.md
+msgid "`docs/user/`"
+msgstr ""
+
+#: ../developer/contributing.md
+msgid ""
+"people with an account on a gateway who call its API, build applications "
+"on it or manage an organization in the console"
+msgstr "在网关上有账号、调用其 API、在其上构建应用或在控制台中管理组织的人"
+
+#: ../developer/contributing.md
+msgid "sending requests, running batches, connecting Claude Code"
+msgstr "发送请求、运行批处理、接入 Claude Code"
+
+#: ../developer/contributing.md
+msgid "`docs/operator/`"
+msgstr ""
+
+#: ../developer/contributing.md
+msgid "people who install, configure and run a gateway"
+msgstr "安装、配置和运行网关的人"
+
+#: ../developer/contributing.md
+msgid "adding models, routing, single sign-on, deployment, backups"
+msgstr "添加模型、路由、单点登录、部署、备份"
+
+#: ../developer/contributing.md
+msgid "`docs/developer/`"
+msgstr ""
+
+#: ../developer/contributing.md
+msgid "people who change the gateway's code"
+msgstr "修改网关代码的人"
+
+#: ../developer/contributing.md
+msgid "architecture, adapters, routing internals, contributing"
+msgstr "架构、adapter、路由内部机制、参与贡献"
+
+#: ../developer/contributing.md:305
+msgid ""
+"To decide where a new page goes, ask who will open it and what they'll do"
+" next. If they'll call the API, it's a user page. If they'll change a "
+"setting, the database or a deployment, it's an operator page. If they'll "
+"edit the source, it's a developer page. When a topic spans two readers, "
+"split it: put what a caller needs in the user guide, what the person "
+"running the gateway needs in the operator guide, and link the two. Terms "
+"that every guide uses belong in the shared `docs/glossary.md`."
+msgstr ""
+"要决定新页面放在哪里，就问问谁会打开它、读完之后要做什么。如果读者要调用 "
+"API，它就是用户页面；如果要修改设置项、数据库或部署，它就是运维页面；如果要编辑源码，它就是开发者页面。一个主题涉及两类读者时，就把它拆开：调用方需要的内容放进用户指南，运行网关的人需要的内容放进运维指南，再把两者互相链接。所有指南都用到的术语放在共享的"
+" `docs/glossary.md` 中。"
+
+#: ../developer/contributing.md:313
+msgid ""
+"Add a new page to a toctree in `docs/index.rst`, under its guide's "
+"caption. A page that no toctree lists is an orphan, which Sphinx reports "
+"as a warning, and warnings fail the build. Design records in "
+"`docs/agents/` are excluded from the site, so they need no toctree entry "
+"and no translation."
+msgstr ""
+"把新页面加入 `docs/index.rst` 中对应指南标题下的 toctree。没有被任何 toctree 列出的页面是孤立页面，Sphinx"
+" 会对它发出警告，而警告会使构建失败。`docs/agents/` 中的设计记录不属于站点，所以不需要 toctree 条目，也不需要翻译。"
+
+#: ../developer/contributing.md:318
+msgid "Before you push, run the same checks CI runs:"
+msgstr "推送之前，运行与 CI 相同的检查："
+
+#: ../developer/contributing.md:324
+msgid ""
+"It builds the English and Chinese sites with warnings as errors, checks "
+"local links, and checks that no translation has fallen back to English. "
+"`make docs` builds the site alone, into `docs/build/html`."
+msgstr ""
+"它以警告即错误的方式构建英文和中文站点，检查本地链接，并检查没有译文悄悄退回英文。`make docs` 只构建站点，输出到 "
+"`docs/build/html`。"
+
+#: ../developer/contributing.md:328
+msgid ""
+"The build also publishes an [llms.txt](https://llmstxt.org) index for "
+"language models at the site root, `llms-full.txt` with every page's "
+"Markdown in one file, and each page as Markdown next to its HTML "
+"(`routing.md` beside `routing.html`). The [sphinx-"
+"llm](https://pypi.org/project/sphinx-llm/) extension writes them during "
+"`make docs`, so a new page needs nothing more."
+msgstr ""
+"构建还会在站点根目录发布供语言模型读取的 [llms.txt](https://llmstxt.org) 索引、把每个页面的 Markdown "
+"合并成一个文件的 `llms-full.txt`，并把每个页面的 Markdown 版本放在其 HTML 旁边（`routing.md` 与 "
+"`routing.html` 并列）。这些文件由 [sphinx-llm](https://pypi.org/project/sphinx-"
+"llm/) 扩展在 `make docs` 时生成，因此新页面无需额外操作。"
+
+#: ../developer/contributing.md:334
+msgid "Writing a page"
+msgstr "撰写页面"
+
+#: ../developer/contributing.md:336
+msgid ""
+"Most readers arrive from a search or the sidebar with one task in mind. "
+"Write for that reader:"
+msgstr "大多数读者从搜索或侧边栏进来，心里只有一个任务。请为这样的读者写作："
+
+#: ../developer/contributing.md:339
+msgid ""
+"**Sound like a helpful colleague.** Be friendly and plain, and talk to "
+"the reader as \"you\". Use active voice, everyday words and short "
+"sentences; contractions are fine. Skip marketing, exclamation marks and "
+"filler, and words like \"simply\" or \"just\" that make a hard step sound"
+" easy."
+msgstr ""
+"**像一位乐于帮忙的同事那样说话。** "
+"语气友好、直白，用“你”称呼读者。多用主动语态、日常用词和短句。不要写营销腔、感叹号和空话，也不要用“只需”“简单地”这类把难事说得很轻松的词。"
+
+#: ../developer/contributing.md:343
+msgid ""
+"**Open by saying who the page is for and what they can do with it**, in "
+"the first paragraph, in your own words rather than a set formula."
+msgstr "**开头说明页面写给谁、读者能用它做什么**，放在第一段，用你自己的话说，而不是套用固定格式。"
+
+#: ../developer/contributing.md:345
+msgid ""
+"**Lead with the action or the answer.** Put exceptions and edge cases "
+"after it, and don't open a section with what the software lacks. When a "
+"rule would otherwise look arbitrary, give the short reason for it."
+msgstr "**先给出操作或答案。** 例外和边界情况放在后面，也不要用软件缺少什么来开头。如果某条规则看起来没有道理，就简短说明原因。"
+
+#: ../developer/contributing.md:348
+msgid ""
+"**Write for the guide's reader.** A user page doesn't explain internals, "
+"and an operator page names a source file only when the operator will open"
+" or edit it. Developer pages can name code freely."
+msgstr "**为所在指南的读者写作。** 用户页面不讲内部实现；运维页面只在运维人员会打开或编辑某个源文件时才写出它。开发者页面可以随意提及代码。"
+
+#: ../developer/contributing.md:351
+msgid ""
+"**Name a file only when the reader will open or edit it.** Don't cite "
+"functions or line numbers to prove a statement; tests and review do that."
+msgstr "**只有读者会打开或编辑某个文件时，才写出它的文件名**。不要为了证明某个说法去引用函数或行号；那是测试和评审的事。"
+
+#: ../developer/contributing.md:353
+msgid ""
+"**Describe the software as it is now.** What changed and how you checked "
+"it belong in the pull request or the release notes."
+msgstr "**描述软件现在的样子。** 改了什么、你如何验证的，应写在 pull request 或发布说明中。"
+
+#: ../developer/contributing.md:355
+msgid ""
+"**Leave out the details of any one installation.** Its hosts, model ids, "
+"accounts and measurements belong in that distribution's own "
+"documentation."
+msgstr "**不要写入任何一个具体部署的细节。** 它的主机、模型 id、账号和测量数据属于该发行版自己的文档。"
+
+#: ../developer/contributing.md:357
+msgid ""
+"**Use the words in the [Glossary](../glossary.md)**, and add a new term "
+"there first."
+msgstr "**使用[术语表](../glossary.md)中的用词**，新术语先加到术语表里。"
+
+#: ../developer/contributing.md:359
+msgid ""
+"**Keep a paragraph to one idea.** When it piles up conditions, turn it "
+"into a list or a table."
+msgstr "**一个段落只讲一件事。** 条件一多，就改成列表或表格。"
+
+#: ../developer/contributing.md:361
+msgid ""
+"**When a setting doesn't do what its name suggests, say so in one "
+"sentence**, add it to [Settings that currently have no "
+"effect](../operator/configuration.md#settings-that-currently-have-no-"
+"effect), and open an issue."
+msgstr ""
+"**如果某个设置项的实际作用与名字不符，用一句话说明**，把它加到[目前不起作用的设置项](../operator/configuration.md"
+"#settings-that-currently-have-no-effect)中，并提交一个 issue。"
+
+#: ../developer/contributing.md:366
+msgid "Translations"
+msgstr "翻译"
+
+#: ../developer/contributing.md:368
+msgid ""
+"The site is published in English and Chinese, and each translation is "
+"attached to one English paragraph. When you change the English, update "
+"the Chinese in the same pull request. Every page has its own catalog, "
+"`docs/locale/zh_CN/LC_MESSAGES/<guide>/<page>.po`, and [Translating the "
+"Docs and the Console](translations.md) walks you through it."
+msgstr ""
+"站点以英文和中文发布，每条译文都挂在一个英文段落上。修改英文时，请在同一个 pull request 中更新中文。每个页面有自己的目录文件 "
+"`docs/locale/zh_CN/LC_MESSAGES/<guide>/<page>.po`，具体做法见[翻译文档与控制台](translations.md)。"
+
+#: ../developer/contributing.md:374
+msgid "Proposing a change"
+msgstr "提出改动"
+
+#: ../developer/contributing.md:376
+msgid ""
+"**Pull requests are for maintainers and invited contributors.** "
+"Unsolicited pull requests are closed without review. If a maintainer "
+"invited you to open one from a fork, link the issue or name the "
+"maintainer who invited you in the description."
+msgstr ""
+"**Pull request 仅面向维护者与受邀贡献者**。未经邀请的 pull request 会直接关闭、不做审阅。如果维护者邀请你从 "
+"fork 提交 PR，请在描述中注明关联的 issue 或邀请你的维护者。"
+
+#: ../developer/contributing.md:380
+msgid ""
+"**Branch off `dev`, not `main`.** Pull requests target `dev`; CI runs on "
+"pull requests against `main` and `dev`."
+msgstr "**从 `dev` 开分支，而不是 `main`**。PR 提向 `dev`；针对 `main` 和 `dev` 的 PR 都会跑 CI。"
+
+#: ../developer/contributing.md:382
+msgid ""
+"**Name branches `<user>/<scope>/<feature-name>`**, e.g. `jane/routing"
+"/weighted-fallback`."
+msgstr ""
+"**分支命名为 `<user>/<scope>/<feature-name>`**，例如 `jane/routing/weighted-"
+"fallback`。"
+
+#: ../developer/contributing.md:384
+msgid ""
+"**Write commit and pull-request titles as conventional commits**: "
+"`type(scope): summary`, e.g. `fix(routing): keep the fallback route on "
+"429`. Each pull request is squashed into one commit on `dev`, so its "
+"title becomes the commit subject."
+msgstr ""
+"**提交和 pull request 的标题使用 conventional commits 格式**：`type(scope): "
+"summary`，例如 `fix(routing): keep the fallback route on 429`。每个 pull "
+"request 在 `dev` 上会被压缩成一个提交，因此它的标题就是提交的标题。"
+
+#: ../developer/contributing.md:388
+msgid ""
+"Keep a pull request to one feature or fix, update the docs in the same "
+"change, and add tests for new behavior."
+msgstr "一个 pull request 只做一个功能或一个修复，在同一个改动中更新文档，并为新行为添加测试。"
+
+#: ../developer/contributing.md:390
+msgid ""
+"Call out changes to API behavior, configuration, defaults or the database"
+" schema, with migration steps and any limits on rolling back. See "
+"[Releases and upgrades](../operator/releases.md#compatibility-and-"
+"breaking-changes)."
+msgstr ""
+"对 API 行为、配置、默认值或数据库结构的改动，要在 PR "
+"中明确指出，并写明迁移步骤和回滚上的限制。见[发布与升级](../operator/releases.md#compatibility-and-"
+"breaking-changes)。"
+
+#: ../developer/contributing.md:393
+msgid "Don't commit to `main` or `dev` directly."
+msgstr "不要直接向 `main` 或 `dev` 提交。"
+
+#: ../developer/contributing.md:395
+msgid "What CI will run"
+msgstr "CI 会跑什么"
+
+#: ../developer/contributing.md:397
+msgid ""
+"The `CI` workflow (`.github/workflows/ci.yml`) runs the jobs that matter "
+"for the paths a pull request touches:"
+msgstr "`CI` 工作流（`.github/workflows/ci.yml`）按 pull request 改动的路径，运行相关的任务："
+
+#: ../developer/contributing.md
+msgid "Job"
+msgstr "作业"
+
+#: ../developer/contributing.md
+msgid "What it does"
+msgstr "作用"
+
+#: ../developer/contributing.md
+msgid "Backend Quality"
+msgstr "Backend Quality"
+
+#: ../developer/contributing.md
+msgid "`ruff format --check`, `ruff check --no-fix`, `pydocstyle`"
+msgstr "`ruff format --check`、`ruff check --no-fix`、`pydocstyle`"
+
+#: ../developer/contributing.md
+msgid "Frontend Quality"
+msgstr "Frontend Quality"
+
+#: ../developer/contributing.md
+msgid "prettier, eslint, `tsc --noEmit`, vitest, `npm audit`"
+msgstr "prettier、eslint、`tsc --noEmit`、vitest、`npm audit`"
+
+#: ../developer/contributing.md
+msgid "Site UI Containers"
+msgstr "Site UI Containers"
+
+#: ../developer/contributing.md
+msgid ""
+"builds the frontend image with no module and with the example's Site UI "
+"module, requires a module build that lacks its context to fail, and "
+"checks how the running example serves its assets"
+msgstr "分别构建不带模块和带示例 Site UI 模块的前端镜像，确认缺少上下文的模块构建会失败，并检查运行中的示例如何提供它的静态资源"
+
+#: ../developer/contributing.md
+msgid "Docs Build"
+msgstr "Docs Build"
+
+#: ../developer/contributing.md
+msgid "`make docs-verify`"
+msgstr "`make docs-verify`"
+
+#: ../developer/contributing.md
+msgid "`test`"
+msgstr "`test`"
+
+#: ../developer/contributing.md
+msgid ""
+"pytest in four shards for the default selection, plus a `db` shard that "
+"runs the `dbtest` tier against PostgreSQL"
+msgstr "pytest 分四个分片运行默认测试集，另有一个 `db` 分片针对 PostgreSQL 运行 `dbtest` 层"
+
+#: ../developer/contributing.md
+msgid "Security Scan"
+msgstr "Security Scan"
+
+#: ../developer/contributing.md
+msgid ""
+"`gitleaks detect` over the tree, then `pip-audit` against the exported "
+"production requirements"
+msgstr "对整棵代码树跑 `gitleaks detect`，再对导出的生产依赖清单跑 `pip-audit`"
+
+#: ../developer/contributing.md
+msgid "`docker-build`"
+msgstr "`docker-build`"
+
+#: ../developer/contributing.md
+msgid "builds the affected images, then starts the runnable example and smokes it"
+msgstr "构建受影响的镜像，再启动可运行的示例并做冒烟测试"
+
+#: ../developer/contributing.md
+msgid "Tutorial E2E"
+msgstr "Tutorial E2E"
+
+#: ../developer/contributing.md
+msgid ""
+"runs the Quickstart's `make up` → `make smoke` → `make demo` → `make "
+"demo-smoke` sequence"
+msgstr "运行快速开始里的 `make up` → `make smoke` → `make demo` → `make demo-smoke` 这一整串命令"
+
+#: ../developer/contributing.md
+msgid "CI Gate"
+msgstr "CI Gate"
+
+#: ../developer/contributing.md
+msgid "aggregates the results of the jobs above into one check"
+msgstr "把上面各个 job 的结果汇总成一个检查项"
+
+#: ../developer/contributing.md:412
+msgid ""
+"Because CI runs `dbtest`, a change can pass `make test` and still fail in"
+" CI. If you touch storage (`apps/backend/serving/storage/`), SQL, the "
+"schema, auth or a database test, run `make test-db-local`, or `make test-"
+"db` against your own PostgreSQL, before you push. If a pull request shows"
+" no CI run at all, check it for a merge conflict: a conflicted pull "
+"request doesn't trigger the `pull_request` workflow."
+msgstr ""
+"由于 CI 会运行 `dbtest`，一个改动可能通过 `make test` 却仍在 CI "
+"中失败。修改存储（`apps/backend/serving/storage/`）、SQL、数据库结构、认证或数据库测试时，请在推送之前运行 "
+"`make test-db-local`，或针对你自己的 PostgreSQL 运行 `make test-db`。如果 pull request"
+" 完全没有 CI 运行记录，先检查是否有合并冲突：有冲突的 pull request 不会触发 `pull_request` 工作流。"
+

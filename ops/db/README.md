@@ -8,7 +8,7 @@ work only next to this repository's `apps/backend`:
 
 | Tool | Purpose |
 |---|---|
-| `analysis/user_automation_score.py` | Scores how automated a user's traffic looks; see `docs/developer/automation-score.md` |
+| `analysis/user_automation_score.py` | Scores how automated a user's traffic looks; see `docs/operator/automation-score.md` |
 | `analysis/user_prompt_sample.py` | Samples prompts through `serving.utils.prompt_sampling` |
 | `analysis/geo_hourly_export.py`, `analysis/geo_globe.html` | Hourly geographic-demand export and its standalone globe viewer |
 | `backfill_num_user_turns.py` | Backfills `api_logs.num_user_turns` with `serving.storage.utils.conversation_shape` |

@@ -1,0 +1,237 @@
+# SOME DESCRIPTIVE TITLE.
+# Copyright (C) 2026, The HybridInference contributors
+# This file is distributed under the same license as the HybridInference
+# package.
+# FIRST AUTHOR <EMAIL@ADDRESS>, 2026.
+#
+#, fuzzy
+msgid ""
+msgstr ""
+"Project-Id-Version: HybridInference \n"
+"Report-Msgid-Bugs-To: \n"
+"POT-Creation-Date: 2026-12-12 16:37+0000\n"
+"PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
+"Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
+"Language: zh_CN\n"
+"Language-Team: zh_CN <LL@li.org>\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Generated-By: Babel 2.18.0\n"
+
+#: ../operator/usage-insights.md:1
+msgid "Usage Insights"
+msgstr "使用洞察（Usage Insights）"
+
+#: ../operator/usage-insights.md:3
+msgid ""
+"Usage Insights asks a language model what your users do with the gateway."
+" If you're an administrator, this page shows you how to choose the model "
+"or agent that runs those analyses and how to connect an agent on the "
+"host. Three features use it, all for administrators only:"
+msgstr ""
+"Usage Insights "
+"让语言模型来分析你的用户用网关做了什么。如果你是管理员，这一页介绍如何选择运行这些分析的模型或代理，以及如何连接主机上的代理。有三个功能使用它，都只对管理员开放："
+
+#: ../operator/usage-insights.md:5
+msgid ""
+"**Analyze usage**, in an account's detail panel: a report on a random "
+"sample of stored requests, site-wide or for one account."
+msgstr "**Analyze usage**，位于账号的详情面板：基于随机抽取的已存储请求生成的报告，可以针对全站，也可以针对单个账号。"
+
+#: ../operator/usage-insights.md:6
+msgid ""
+"**User portraits**: the daily portrait of each account that spends enough"
+" in a day; see [User portraits](user-portraits.md)."
+msgstr "**用户画像**：为每个当天花费足够多的账号每天写一份画像；参见[用户画像](user-portraits.md)。"
+
+#: ../operator/usage-insights.md:7
+msgid "**Month summaries** of an account's portraits, in the same panel."
+msgstr "账号画像的**月度总结**，同样位于该面板。"
+
+#: ../operator/usage-insights.md:10
+msgid ""
+"Each of them sends sampled user prompts, or text written from them, to "
+"the engine you choose below. Only administrators can start them or read "
+"the results."
+msgstr "它们都会把抽样的用户提示词（或根据它们写出的文本）发送给你在下面选择的引擎。只有管理员可以发起它们或查看结果。"
+
+#: ../operator/usage-insights.md:13
+msgid "What runs the analyses"
+msgstr "由什么来运行分析"
+
+#: ../operator/usage-insights.md:15
+msgid ""
+"You choose one engine for all three in **Admin → Settings → Usage "
+"Insights**:"
+msgstr "在 **Admin → Settings → Usage Insights** 中为这三个功能选择同一个引擎："
+
+#: ../operator/usage-insights.md:9
+msgid "Engine"
+msgstr "引擎"
+
+#: ../operator/usage-insights.md:9
+msgid "What it calls"
+msgstr "调用的对象"
+
+#: ../operator/usage-insights.md:9
+msgid "This gateway's API (the default)"
+msgstr "本网关的 API（默认）"
+
+#: ../operator/usage-insights.md:9
+msgid ""
+"A model this gateway serves, through its own API, with an API key of its "
+"own that the section stores. The call is marked as a synthetic probe, so "
+"it is neither logged nor sampled again."
+msgstr "本网关提供的模型，通过网关自己的 API 调用，使用该设置区保存的网关自有 API 密钥。调用被标记为合成探测，因此既不会被记录，也不会被再次抽样。"
+
+#: ../operator/usage-insights.md:9
+msgid "External agent on this host"
+msgstr "本主机上的外部代理"
+
+#: ../operator/usage-insights.md:9
+msgid ""
+"An agent CLI signed in on the deployment's host, such as Claude Code "
+"(`claude-p`), Antigravity (`agy`) or Grok, with a model it offers. The "
+"prompts go to that agent's provider, under the account the CLI is signed "
+"in with."
+msgstr ""
+"部署主机上已登录的代理 CLI，例如 Claude Code（`claude-p`）、Antigravity（`agy`）或 "
+"Grok，并使用它提供的某个模型。提示词会以该 CLI 所登录的账号发送给这个代理的提供方。"
+
+#: ../operator/usage-insights.md:22
+msgid ""
+"The portraits page can set its own model, but that applies only to the "
+"gateway engine. Each result records the engine it ran on: the model, or "
+"`agent:model` for an agent."
+msgstr "画像页面可以设置自己的模型，但它只对网关引擎生效。每个结果都会记录它所用的引擎：模型名，或代理的 `agent:model`。"
+
+#: ../operator/usage-insights.md:24
+msgid "External agents"
+msgstr "外部代理"
+
+#: ../operator/usage-insights.md:26
+msgid ""
+"The backend can't run the host's CLIs itself, so an agent bridge on the "
+"host does it; freeInference's `ops/agent_bridge` is one. The bridge runs "
+"each agent headless, in a fresh private directory, with every tool "
+"disabled, and returns only the answer. That way a sampled prompt can't "
+"make an agent run commands or read files."
+msgstr ""
+"后端无法自己运行主机上的 CLI，因此由主机上的代理桥（agent bridge）来运行；freeInference 的 "
+"`ops/agent_bridge` "
+"就是一个。代理桥以无界面方式运行每个代理，每次都在全新的私有目录中并禁用所有工具，只返回回答。这样，抽样的提示词就无法让代理执行命令或读取文件。"
+
+#: ../operator/usage-insights.md:28
+msgid ""
+"You don't need to configure the bridge in the gateway. The bridge leaves "
+"its address and token in the deployment's data directory, as the files "
+"`url` and `token` in `var/data/agent-bridge/` (`/app/var/data/agent-"
+"bridge/` in the container). The backend reads them on every call, so it "
+"finds a bridge by itself."
+msgstr ""
+"你不需要在网关中配置代理桥。代理桥会把自己的地址和令牌留在部署的数据目录中，即 `var/data/agent-bridge/` 下的 `url`"
+" 和 `token` 两个文件（容器内为 `/app/var/data/agent-"
+"bridge/`）。后端每次调用都会读取它们，因此能自己找到代理桥。"
+
+#: ../operator/usage-insights.md:30
+msgid ""
+"A deployment without that directory can set `USAGE_INSIGHTS_AGENTS_URL` "
+"and `USAGE_INSIGHTS_AGENTS_TOKEN` instead. Neither ever comes from a "
+"request."
+msgstr ""
+"没有该目录的部署可以改为设置 `USAGE_INSIGHTS_AGENTS_URL` 和 "
+"`USAGE_INSIGHTS_AGENTS_TOKEN`。这两者都从不来自请求。"
+
+#: ../operator/usage-insights.md:32
+msgid ""
+"Each request to the bridge opens a connection of its own and closes it "
+"after the answer. The token and the prompts go only to whatever listens "
+"on the bridge's address at the time, never down a connection kept open "
+"from before."
+msgstr "发往代理桥的每个请求都打开自己的连接，并在收到回答后关闭。令牌和提示词只发给当时在代理桥地址上监听的程序，从不经由之前保持打开的连接发送。"
+
+#: ../operator/usage-insights.md:34
+msgid ""
+"Until it finds a bridge, the settings section offers only the gateway. "
+"Once it finds one, it lists the agents the bridge detects on the host, "
+"with each one's version and whether it's signed in:"
+msgstr "在找到代理桥之前，该设置区只提供网关这一种引擎。找到之后，它会列出代理桥在主机上检测到的代理，以及每个代理的版本和是否已登录："
+
+#: ../operator/usage-insights.md:36
+msgid "**Re-detect** asks the bridge to look again."
+msgstr "**Re-detect** 让代理桥重新检测。"
+
+#: ../operator/usage-insights.md:37
+msgid ""
+"**Test all agents** sends every detected agent a one-word prompt with no "
+"user data, using its default model (or the configured model, for the "
+"agent in use), and shows each answer and how long it took. An agent that "
+"isn't installed or signed in is reported without a call."
+msgstr ""
+"**Test all agents** "
+"向每个检测到的代理发送一个只要求回答一个词、不含任何用户数据的提示，使用其默认模型（正在使用的代理则使用配置的模型），并显示每个回答及耗时。未安装或未登录的代理会直接报告，不发起调用。"
+
+#: ../operator/usage-insights.md:39
+msgid ""
+"An agent is slower than an API call, so it gets more time. An analysis an"
+" administrator waits for (Analyze usage, a month summary) gives an agent "
+"100 seconds, against 55 for the gateway. The daily portrait sweep gives "
+"it 10 minutes."
+msgstr ""
+"代理比 API 调用慢，所以给它更多时间。管理员需要等待的分析（Analyze usage、月度总结）给代理 100 秒，而网关为 55 "
+"秒。每日画像扫描给代理 10 分钟。"
+
+#: ../operator/usage-insights.md:41
+msgid "Reference"
+msgstr "参考"
+
+#: ../operator/usage-insights.md:9
+msgid "What"
+msgstr "内容"
+
+#: ../operator/usage-insights.md:9
+msgid "Where"
+msgstr "位置"
+
+#: ../operator/usage-insights.md:9
+msgid "The engine"
+msgstr "引擎"
+
+#: ../operator/usage-insights.md:9
+msgid "`apps/backend/serving/admin/usage_insights_engine.py`"
+msgstr ""
+
+#: ../operator/usage-insights.md:9
+msgid "Admin endpoints"
+msgstr "Admin 端点"
+
+#: ../operator/usage-insights.md:9
+msgid ""
+"`GET/PUT /admin/usage-insights/settings`, `POST /admin/usage-"
+"insights/analyze`, `POST /admin/usage-insights/samples`, `GET /admin"
+"/usage-insights/agents`, `POST /admin/usage-insights/agents/test`"
+msgstr ""
+
+#: ../operator/usage-insights.md:9
+msgid "Settings"
+msgstr "设置"
+
+#: ../operator/usage-insights.md:9
+msgid ""
+"`usage_insights_api_key`, `usage_insights_model`, "
+"`usage_insights_engine`, `usage_insights_agent`, "
+"`usage_insights_agent_model` in `site_settings`"
+msgstr ""
+"`site_settings` 中的 "
+"`usage_insights_api_key`、`usage_insights_model`、`usage_insights_engine`、`usage_insights_agent`、`usage_insights_agent_model`"
+
+#: ../operator/usage-insights.md:9
+msgid "Dashboard"
+msgstr "仪表盘"
+
+#: ../operator/usage-insights.md:9
+msgid "`apps/frontend/src/app/dashboard/admin/UsageInsightsSettingsSection.tsx`"
+msgstr ""
+
