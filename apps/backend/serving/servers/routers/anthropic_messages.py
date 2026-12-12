@@ -43,6 +43,7 @@ from routing.protocols import RoutingRequestOptions
 from routing.routers import (
     AllCircuitsOpenError,
     TargetUnavailableError,
+    UnsupportedInputModalityError,
     adapter_supports_modalities,
 )
 from routing.telemetry import http_status_of, is_uncharged_failure
@@ -137,6 +138,12 @@ from serving.servers.deps import (
 from serving.servers.model_availability import model_not_found_detail
 from serving.servers.request_body import decode_json_body, take_json_body
 from serving.servers.routers.routing_info import RoutingInfo, merge_adapter_routing
+from serving.servers.routers.routing_refusal import (
+    NO_ROUTE_RETRY_AFTER_SECONDS,
+    no_route_refusal,
+    unsupported_modality_message,
+    unsupported_modality_refusal,
+)
 from serving.servers.routewise_compat import RouteWiseRouter
 from serving.servers.surface_http import client_origin, timeout_probe
 from serving.spend_ledger import ledger_for
@@ -3268,6 +3275,12 @@ async def execute_messages(
                     f"Prompt is too long for every route of model '{model_id}'",
                     "prompt_too_long",
                 )
+            if not router_exec.accepts_input_modalities(canonical, modalities):
+                # No enabled route takes the media, as the nimbus router itself
+                # answers it: the request's to change, not a 503 to retry.
+                return _unroutable(
+                    400, unsupported_modality_message(model_id, modalities), "unsupported_modality"
+                )
             return _unroutable(
                 503,
                 f"No provider is currently available for model '{model_id}'",
@@ -3339,6 +3352,16 @@ async def execute_messages(
                         return _unroutable(
                             400,
                             f"Model '{model_id}' does not support {unsupported[0]} input",
+                            "unsupported_modality",
+                        )
+                    if not router_exec.accepts_input_modalities(canonical, modalities):
+                        # Only routes at weight 0 take the media (admin-disabled,
+                        # say): what RouteWise raises for it, answered before
+                        # dispatch. An open circuit on an enabled one stays the
+                        # 503 below, which a client may wait out.
+                        return _unroutable(
+                            400,
+                            unsupported_modality_message(model_id, modalities),
                             "unsupported_modality",
                         )
                 eligible_for_rw = [
@@ -3640,6 +3663,12 @@ async def execute_messages(
     if body.get("tools"):
         params_for_log["tools"] = request_payload_for_log["tools"]
         params_for_log["tool_count"] = len(body["tools"])
+
+    # The model a routing refusal names: the one the caller asked for, so an
+    # auto request's auto model rather than the model serving it. Named outright
+    # because the stream builds its error events later, where the request scope
+    # that conceals the served model may be gone.
+    asked_model = auto_selection.requested if auto_selection is not None else model_id
 
     is_streaming = bool(body.get("stream"))
     if is_streaming:
@@ -3977,11 +4006,33 @@ async def execute_messages(
                     },
                 }
                 yield f"event: error\ndata: {json.dumps(err)}\n\n".encode()
+            except UnsupportedInputModalityError as exc:
+                # RouteWise found no enabled route that takes the request's
+                # media. Nothing was sent, so no endpoint is charged with it,
+                # and it is the request's to change: never a retryable 503.
+                stream_failed = True
+                stream_exception = exc
+                stream_status_code = 400
+                stream_error_message = unsupported_modality_refusal(
+                    asked_model, exc.modalities, request_id
+                ).message
+                stream_error_operator = operator_safe_error(exc)
+                logger.warning(
+                    f"[{request_id}] Streaming dispatch refused: {stream_error_operator}"
+                )
+                err = {
+                    "type": "error",
+                    "error": {
+                        "type": "invalid_request_error",
+                        "message": stream_error_message,
+                    },
+                }
+                yield f"event: error\ndata: {json.dumps(err)}\n\n".encode()
             except (AllCircuitsOpenError, TargetUnavailableError) as exc:
                 stream_failed = True
                 stream_exception = exc
                 stream_status_code = 503
-                stream_error_message = scrub_error_for_user(None, request_id, 503)
+                stream_error_message = no_route_refusal(asked_model, request_id).message
                 stream_error_operator = operator_safe_error(exc)
                 logger.warning(
                     f"[{request_id}] Streaming dispatch unavailable: {stream_error_operator}"
@@ -4153,7 +4204,12 @@ async def execute_messages(
                         and not is_synthetic_probe
                         and ctx.shadow is None
                         and not isinstance(
-                            stream_exception, (AllCircuitsOpenError, TargetUnavailableError)
+                            stream_exception,
+                            (
+                                AllCircuitsOpenError,
+                                TargetUnavailableError,
+                                UnsupportedInputModalityError,
+                            ),
                         )
                     ):
                         _record_messages_routewise_observation(
@@ -4347,8 +4403,24 @@ async def execute_messages(
             operator_error=operator_safe_error(exc),
         )
         return _messages_error(saturated_status, error_message, headers={"retry-after": "1"})
+    except UnsupportedInputModalityError as exc:
+        # As the stream answers it: nothing was sent, and it is not a 502 or a
+        # failure of any endpoint. A ValueError, so it must come before the
+        # generic handler below.
+        error_message = unsupported_modality_refusal(
+            asked_model, exc.modalities, request_id
+        ).message
+        logger.warning(f"[{request_id}] RouteWise messages() refused: {operator_safe_error(exc)}")
+        _log_and_observe_ns_failure(
+            exc,
+            status_code=400,
+            error_message=error_message,
+            operator_error=operator_safe_error(exc),
+            observe=False,
+        )
+        return _messages_error(400, error_message, error_type="invalid_request_error")
     except (AllCircuitsOpenError, TargetUnavailableError) as exc:
-        error_message = scrub_error_for_user(None, request_id, 503)
+        error_message = no_route_refusal(asked_model, request_id).message
         logger.warning(
             f"[{request_id}] RouteWise messages() unavailable: {operator_safe_error(exc)}"
         )
@@ -4359,7 +4431,12 @@ async def execute_messages(
             operator_error=operator_safe_error(exc),
             observe=False,
         )
-        return _messages_error(503, error_message, error_type="overloaded_error")
+        return _messages_error(
+            503,
+            error_message,
+            error_type="overloaded_error",
+            headers={"retry-after": str(NO_ROUTE_RETRY_AFTER_SECONDS)},
+        )
     except TimeoutError as exc:
         error_message = scrub_error_for_user(None, request_id, 504)
         logger.warning(f"[{request_id}] Adapter messages() timed out")

@@ -17,7 +17,7 @@ from typing import Any
 import pytest
 from fastapi import FastAPI
 
-from routing.routers import AllCircuitsOpenError
+from routing.routers import AllCircuitsOpenError, UnsupportedInputModalityError
 from serving.adapters.key_pool import KeyPoolExhausted, KeyPoolRoleRestricted
 from serving.servers.routers.completions_stream import _extract_exception_status_code
 from serving.servers.routers.routing_info import _status_code_from_exception
@@ -31,6 +31,10 @@ from serving.servers.routers.routing_info import _status_code_from_exception
         # rate-limit-shaped answer for the caller it shuts out.
         pytest.param(KeyPoolRoleRestricted("reserved for pro"), 429, id="role-restricted"),
         pytest.param(AllCircuitsOpenError("all open"), 503, id="all-circuits-open-still-503"),
+        # A ValueError with no status: the request's media, logged as the 400 it is answered.
+        pytest.param(
+            UnsupportedInputModalityError("no image route"), 400, id="unsupported-input-modality"
+        ),
     ],
 )
 def test_extract_exception_status_code(exc: Exception, status: int):

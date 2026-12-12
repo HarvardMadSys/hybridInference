@@ -14,7 +14,11 @@ from fastapi import HTTPException
 
 from routing.engine_wait import EngineWaitExpired
 from routing.nimbus import NimbusRoutingError
-from routing.routers import AllCircuitsOpenError, TargetUnavailableError
+from routing.routers import (
+    AllCircuitsOpenError,
+    TargetUnavailableError,
+    UnsupportedInputModalityError,
+)
 from serving.adapters.anthropic_translator import openai_response_to_anthropic
 from serving.adapters.key_pool import KeyPoolExhausted, KeyPoolRoleRestricted
 from serving.adapters.remote_media import RemoteMediaRefused
@@ -379,6 +383,12 @@ def test_the_runners_end_overrides_everything():
             "upstream_timeout",
         ),
         (RemoteMediaRefused("messages[0]"), "not_sent", "remote_media_refused"),
+        # No enabled route takes the shadow's media: nothing about its target.
+        (
+            UnsupportedInputModalityError("no image route", modalities={"image"}),
+            "not_sent",
+            "unsupported_input_modality",
+        ),
         (PromptNotEditable("no user message"), "not_sent", "prompt_not_editable"),
         (KeyPoolRoleRestricted("tier"), "not_sent", "key_pool_role_restricted"),
         (KeyPoolExhausted("muted"), "no_capacity", "key_pool_exhausted"),
@@ -422,6 +432,7 @@ def test_each_failure_is_classed(exc, status, error_class):
         ("cancelled", None, "draining", None),
         ("not_sent", None, "key_pool_role_restricted", None),
         ("not_sent", 400, "remote_media_refused", None),
+        ("not_sent", None, "unsupported_input_modality", None),
         ("not_sent", None, "prompt_not_editable", None),
     ],
 )

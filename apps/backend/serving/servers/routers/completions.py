@@ -18,7 +18,12 @@ from routing.endpoint_health import http_status_of
 from routing.endpoints import endpoint_id_for_adapter, is_lab_route
 from routing.prefill_load import conversation_fingerprint
 from routing.protocols import RoutingRequestOptions
-from routing.routers import AllCircuitsOpenError, ProviderPinError, TargetUnavailableError
+from routing.routers import (
+    AllCircuitsOpenError,
+    ProviderPinError,
+    TargetUnavailableError,
+    UnsupportedInputModalityError,
+)
 from routing.telemetry import is_uncharged_failure
 from serving.adapters.dispatch_watch import DispatchRecord
 from serving.adapters.upstream_limiter import EngineDeclined
@@ -76,6 +81,7 @@ from serving.servers.routers.routing_info import (
     build_initial_routing_info,
     merge_adapter_routing,
 )
+from serving.servers.routers.routing_refusal import no_route_refusal, unsupported_modality_refusal
 from serving.servers.streaming_response import ClosingStreamingResponse, close_body
 from serving.servers.streaming_state import STREAMING_RESPONSE_SCOPE_STATE_KEY
 from serving.servers.surface_http import (
@@ -815,6 +821,12 @@ class ChatStream:
             req_ctx.publish_upstream_provider(self.session.error_provider)
             if self.session.model_queued:
                 req_ctx.mark_model_queued()
+            refusal = self.session.refusal
+            if refusal is not None:
+                # Routing refused it: the frame carries the status and message,
+                # and the refusal what a frame cannot -- its error body and
+                # ``Retry-After``.
+                raise refusal.http_exception()
             status_code, message = pre_commit_error
             raise HTTPException(
                 status_code=status_code,
@@ -938,6 +950,11 @@ async def _render_chat_stream(
             req_ctx.publish_upstream_provider(stream.session.error_provider)
             if stream.session.model_queued:
                 req_ctx.mark_model_queued()
+            refusal = stream.session.refusal
+            if refusal is not None:
+                # As the SSE path answers it (ChatStream.prime): the refusal's
+                # body and ``Retry-After``, which the re-raised frame lacks.
+                raise refusal.http_exception() from None
             raise
         if stream.provider_header:
             http_response.headers["X-Provider"] = stream.provider_header
@@ -1874,6 +1891,14 @@ async def execute_chat(
             detail=scrub_error_for_user(exc, request_id, 400),
         ) from exc
 
+    except UnsupportedInputModalityError as exc:
+        # No enabled route takes the request's media: a 400 the client must not
+        # retry. Caught here because it is a ValueError, which the generic
+        # handler below would answer 500.
+        raise unsupported_modality_refusal(
+            response_model or model, exc.modalities, request_id
+        ).http_exception() from exc
+
     except (AllCircuitsOpenError, TargetUnavailableError, EngineDeclined) as exc:
         # An engine's admission process declined a request nothing else could
         # take -- one pinned to its route, say, which no router carries to the
@@ -1882,11 +1907,8 @@ async def execute_chat(
         # Full provider outage: every circuit breaker for this model is open.
         # Surface this as 503 Service Unavailable so clients can distinguish
         # "we're temporarily overloaded / all upstreams down" from a generic
-        # 500 server error.
-        raise HTTPException(
-            status_code=503,
-            detail=scrub_error_for_user(exc, request_id, 503),
-        ) from exc
+        # 500 server error, with a message that says so and ``Retry-After``.
+        raise no_route_refusal(response_model or model, request_id).http_exception() from exc
 
     except Exception as exc:
         # ``exc._routing`` is still a raw dict from the routing layer;

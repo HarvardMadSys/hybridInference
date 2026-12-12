@@ -13,6 +13,7 @@ from routing.routers import (
     FixedRouter,
     ProviderPinError,
     RouteConfig,
+    UnsupportedInputModalityError,
 )
 from serving.adapters.base import BaseAdapter, ModelConfig
 
@@ -1037,8 +1038,14 @@ def test_select_adapter_filters_routes_by_required_modality():
 def test_select_adapter_raises_when_no_route_supports_modality():
     exe = FixedRouter()
     exe.register_route("m", [(_EchoAdapter(_mcfg("A", ["text"])), 1.0)])
-    with pytest.raises(AllCircuitsOpenError):
+    with pytest.raises(UnsupportedInputModalityError) as raised:
         exe._select_adapter("m", required_modalities=frozenset({"image"}))
+    assert (raised.value.model_id, raised.value.modalities) == ("m", frozenset({"image"}))
+    # A scoped selection keeps the refusal its caller falls through on.
+    with pytest.raises(AllCircuitsOpenError):
+        exe._select_adapter(
+            "m", required_modalities=frozenset({"image"}), endpoint_scope=frozenset({"A"})
+        )
 
 
 @pytest.mark.unit

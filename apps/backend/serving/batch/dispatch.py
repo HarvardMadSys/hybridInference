@@ -703,9 +703,11 @@ _UPSTREAM_TIMED_OUT = _failure(504, "The upstream did not answer within its time
 
 #: What a surface raises when no route of the model could take the request:
 #: every circuit open or its half-open probe held, every route at weight 0, or
-#: an engine's admission declining what nothing else could carry. The chat
-#: surface answers it 503 with the generic "Internal server error", which reads
-#: in a result as a fault of the gateway rather than a model waiting to recover.
+#: an engine's admission declining what nothing else could carry. A batch item
+#: runs inside its batch range, so even a request whose media no enabled route
+#: accepts ends here rather than as ``UnsupportedInputModalityError`` (a 400,
+#: which fails the item without a retry): routes the range holds may come back.
+#: The result names no request id, and words it as the Messages surface does.
 _NO_ROUTE_CAUSES = (AllCircuitsOpenError, TargetUnavailableError, EngineDeclined)
 
 

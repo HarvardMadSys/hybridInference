@@ -17,7 +17,7 @@ from inspect import isawaitable
 from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Sequence
+    from collections.abc import AsyncIterator, Callable, Iterable, Sequence
 
     from routing.protocols import RoutingRequestOptions
     from serving.adapters.base import BaseAdapter
@@ -76,6 +76,38 @@ class ProviderPinError(ValueError):
 
 class AllCircuitsOpenError(RuntimeError):
     """Raised when all provider circuits are open (full outage)."""
+
+
+class UnsupportedInputModalityError(ValueError):
+    """Raised when no enabled route of a model accepts the media a request carries.
+
+    A property of the request against the model's routes as configured, not an
+    outage: nothing here recovers on its own, so the same request fails the
+    same way until an administrator enables a route that takes its media. The
+    serving layer answers it 400, where :class:`AllCircuitsOpenError` is a 503
+    that tells the client to retry.
+
+    Raised only by a selection over the model's whole route -- no dispatch
+    scope and no required target -- when the request's media leave no
+    candidate, or leave only routes at weight 0. A scoped selection (a pool of
+    a composition, a batch item's range, an exact dispatch) raises
+    ``AllCircuitsOpenError`` or ``TargetUnavailableError`` instead, because its
+    caller may still find the media's route elsewhere.
+
+    ``str()`` names the endpoints the selection passed over, for operators. A
+    client is told only what ``model_id`` and ``modalities`` say.
+    """
+
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        model_id: str = "",
+        modalities: Iterable[str] = (),
+    ) -> None:
+        super().__init__(message)
+        self.model_id = model_id
+        self.modalities = frozenset(modalities)
 
 
 # Why a selection passed over one endpoint on a model's route. A selection that
@@ -2111,6 +2143,34 @@ class FixedRouter:
             for alias in aliases or []:
                 self.embedding_routes[alias] = route_cfg  # shared reference, not a copy
 
+    def accepts_input_modalities(
+        self,
+        model_id: str,
+        required_modalities: frozenset[str] | None,
+        *,
+        batch: bool = False,
+    ) -> bool:
+        """Return whether an enabled route of ``model_id`` accepts every required modality.
+
+        Enabled means a runtime weight above 0, so an admin-disabled route, one
+        configured or overridden to 0, and a lab route outside batch work
+        (``batch``) do not count. Circuit state is not read: an open circuit
+        recovers, and the request it refuses is told to retry, while a request
+        this returns False for cannot be served as sent. That is the rule
+        ``_select_adapter`` raises :class:`UnsupportedInputModalityError` by,
+        exposed for a surface that checks before it dispatches, as
+        ``/v1/messages`` does.
+        """
+        if not required_modalities:
+            return True
+        route = self.routes.get(model_id)
+        if not route or not route.published or not route.adapters:
+            return False
+        return any(
+            weight > 0 and adapter_supports_modalities(adapter, required_modalities)
+            for adapter, weight in self._get_effective_adapters(model_id, route, batch=batch)
+        )
+
     def eligible_adapters(
         self,
         model_id: str,
@@ -2268,7 +2328,7 @@ class FixedRouter:
                 resolved = endpoint_id_for_adapter(selected)
                 if resolved == endpoint_id:
                     return resolved
-        except AllCircuitsOpenError:
+        except (AllCircuitsOpenError, UnsupportedInputModalityError):
             return None
         return None
 
@@ -2327,11 +2387,24 @@ class FixedRouter:
 
         Returns:
             Selected adapter or None if no route configured / no match.
+
+        Raises:
+            UnsupportedInputModalityError: A selection over the whole route (no
+                ``endpoint_scope``, no ``require_target``) found no route with a
+                weight above 0 that accepts ``required_modalities``. A scoped
+                selection raises ``AllCircuitsOpenError`` for the same case.
+            AllCircuitsOpenError: No candidate is admissible right now.
+            TargetUnavailableError: ``require_target`` and the target is not
+                admissible.
         """
         route = self.routes.get(model_id)
         if not route or not route.published or not route.adapters:
             return None
 
+        # A selection over the model's whole route says what the model can do
+        # with this request's media; a scoped one only what its range can, and
+        # its caller may still find the media's route outside that range.
+        whole_route = endpoint_scope is None and not require_target
         effective = self._get_effective_adapters(model_id, route, batch=batch)
         if endpoint_scope is not None:
             # A backend that owns one execution domain narrows the route here,
@@ -2353,10 +2426,15 @@ class FixedRouter:
                     modality_filtered.append(endpoint_id_for_adapter(adapter))
             effective = supported
             if not effective:
-                raise AllCircuitsOpenError(
+                message = (
                     f"No route for model {model_id} accepts input modalities "
                     f"{sorted(required_modalities)}: filtered out " + ", ".join(modality_filtered)
                 )
+                if whole_route:
+                    raise UnsupportedInputModalityError(
+                        message, model_id=model_id, modalities=required_modalities
+                    )
+                raise AllCircuitsOpenError(message)
         if endpoint_scope is not None and not effective:
             raise AllCircuitsOpenError(
                 f"No route for model {model_id} inside the dispatch scope: {sorted(endpoint_scope)}"
@@ -2397,14 +2475,27 @@ class FixedRouter:
                 allowed.append((adapter, weight))
 
         if not allowed:
-            raise AllCircuitsOpenError(
-                f"No admissible route for model {model_id}: "
-                + describe_route_refusals(
-                    refused,
-                    required_modalities=required_modalities,
-                    modality_filtered=modality_filtered,
-                )
+            detail = describe_route_refusals(
+                refused,
+                required_modalities=required_modalities,
+                modality_filtered=modality_filtered,
             )
+            # Every route that takes the media is muted: configuration, which
+            # recovers only when an administrator changes it, not an outage a
+            # retry can wait out. An open circuit or a held probe among them
+            # keeps the 503, since that route may come back on its own.
+            if (
+                whole_route
+                and required_modalities
+                and all(reason == ROUTE_REFUSAL_WEIGHT_0 for _endpoint_id, reason in refused)
+            ):
+                raise UnsupportedInputModalityError(
+                    f"No enabled route for model {model_id} accepts input modalities "
+                    f"{sorted(required_modalities)}: {detail}",
+                    model_id=model_id,
+                    modalities=required_modalities,
+                )
+            raise AllCircuitsOpenError(f"No admissible route for model {model_id}: {detail}")
 
         # The offload route is held back for requests another route could not
         # seat, so selection -- the draw, affinity and a preferred target alike --

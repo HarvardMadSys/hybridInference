@@ -6,8 +6,9 @@ attempt the same way, whatever order it plans them in:
 
 - the instruction is checked before the backend runs, so a mismatched one is a
   composition error and never counted as an attempt (``check_dispatch``);
-- an admission refusal (``TargetUnavailableError``, ``AllCircuitsOpenError``)
-  means nothing reached an upstream, so it is kept apart from failures;
+- an admission refusal (``TargetUnavailableError``, ``AllCircuitsOpenError``,
+  or ``UnsupportedInputModalityError`` from a pool whose router saw its whole
+  route) means nothing reached an upstream, so it is kept apart from failures;
 - a failure is recorded as an attempt, with the endpoint it actually ran;
 - an attempt that left a queue unsent -- the caller's predicate says which errors
   mean that -- is neither: nothing was sent, and the caller decides where the
@@ -39,6 +40,7 @@ from routing.hybrid_stream_frames import carries_routing, is_client_visible, tag
 from routing.routers import (
     AllCircuitsOpenError,
     TargetUnavailableError,
+    UnsupportedInputModalityError,
     counts_as_request_refusal,
     dispatch_walk,
     refusals_reach_limit,
@@ -223,9 +225,10 @@ async def chat_attempt(
             target=attempt.target,
             **params,
         )
-    except (TargetUnavailableError, AllCircuitsOpenError) as exc:
+    except (TargetUnavailableError, AllCircuitsOpenError, UnsupportedInputModalityError) as exc:
         # Whether an exact binding or a pool delegation, nothing reached an
-        # upstream: the endpoint was not admissible or had no capacity left.
+        # upstream: the endpoint was not admissible or had no capacity left, or
+        # no route in the pool's range takes the request's media.
         ledger.refusals.append(exc)
         return None
     except DispatchMismatchError:
@@ -347,7 +350,7 @@ async def stream_attempt(
             RuntimeError("stream produced no output"),
             ran=False,
         )
-    except (TargetUnavailableError, AllCircuitsOpenError) as exc:
+    except (TargetUnavailableError, AllCircuitsOpenError, UnsupportedInputModalityError) as exc:
         if committed:  # pragma: no cover - unavailability precedes any output
             raise
         ledger.refusals.append(exc)
