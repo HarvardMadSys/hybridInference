@@ -1,7 +1,7 @@
 # Database-only application configuration
 
 Status: implemented. For the settings reference, see
-[Configuration](../../developer/configuration.md).
+[Configuration](../../operator/configuration.md).
 
 ## Decision
 

@@ -11,8 +11,8 @@ Purpose: let an experiment, and a research experiment proposed through openEval
 in particular, change the shadow's prompt (add "Be concise." to the system
 prompt, say) and compare its answers with the user's. Today a variant can only
 send the shadow to another engine. For what exists, see
-[Experiments](../../developer/experiments.md) and
-[Research Platform](../../developer/research-platform.md).
+[Experiments](../../operator/experiments.md) and
+[Research Platform](../../operator/research-platform.md).
 
 ## 1. Decisions
 

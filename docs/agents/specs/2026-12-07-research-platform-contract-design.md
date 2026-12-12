@@ -6,7 +6,7 @@ the samples' cursor, and on 2026-12-08 by the change that makes a sample's id
 opaque and runs each minute's samples in the order of those ids (section 6)
 and by the change that lets a proposal add text to its shadows' prompts
 (issue #2027; sections 1, 4 to 7, 9 and 10). For what exists now, see
-[Research Platform](../../developer/research-platform.md). It builds on
+[Research Platform](../../operator/research-platform.md). It builds on
 [Experiments](2026-12-06-experiments-design.md), whose shadows and isolation
 it reuses unchanged. openEval's own design, its roles, data use agreement and
 pages, is in the openEval repository

@@ -1,6 +1,6 @@
 # 版本化数据库迁移
 
-状态：已实现。操作步骤见 [数据库](../../developer/database.md) 和 [部署](../../developer/deployment.md#applying-schema-migrations)，本文只讲设计和约束。
+状态：已实现。操作步骤见 [数据库](../../operator/database.md) 和 [部署](../../operator/deployment.md#applying-schema-migrations)，本文只讲设计和约束。
 
 ## 1. 问题与决定
 

@@ -1,7 +1,7 @@
 <!--
 Pull requests in this repository are authored by maintainers and invited
 contributors; unsolicited pull requests are closed without review (open an
-issue instead: https://doc.hybridinference.org/contributing.html). If a
+issue instead: https://doc.hybridinference.org/developer/contributing.html). If a
 maintainer invited you to submit this PR, note the linked issue or inviting
 maintainer below.
 
@@ -18,7 +18,7 @@ so the title becomes the commit subject.
 For changes to API contracts, authentication, configuration, defaults or schema:
 the old and new behavior, what operators must do, and the rollback limits.
 Write "None" if no migration or configuration update is needed.
-See https://doc.hybridinference.org/releases.html#compatibility-and-breaking-changes
+See https://doc.hybridinference.org/operator/releases.html#compatibility-and-breaking-changes
 -->
 
 ## How it was verified
@@ -33,4 +33,4 @@ gateway, not only the test suite, say which one.
 - [ ] `make format` and `make test` pass
 - [ ] Docs updated in the same change, if behavior or configuration changed
 
-<!-- Contribution guide: https://doc.hybridinference.org/contributing.html -->
+<!-- Contribution guide: https://doc.hybridinference.org/developer/contributing.html -->

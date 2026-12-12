@@ -1,7 +1,7 @@
 """The spend ledger on a non-USD ledger: native charges, native limits, exact writes.
 
 The ledger counts in the deployment's accounting currency
-(``docs/developer/accounting.md``): a CNY deployment records the native charge
+(``docs/operator/accounting.md``): a CNY deployment records the native charge
 its prices produce, reserves native estimates, compares native limits as exact
 decimals and writes the native counters. A USD deployment keeps exactly the
 upstream behaviour, which ``test_spend_ledger.py`` covers.

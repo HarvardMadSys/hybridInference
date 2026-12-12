@@ -1,0 +1,1691 @@
+# Chinese translations for HybridInference developer documentation.
+#, fuzzy
+msgid ""
+msgstr ""
+"Project-Id-Version:  HybridInference\n"
+"Report-Msgid-Bugs-To: EMAIL@ADDRESS\n"
+"POT-Creation-Date: 2026-12-12 16:37+0000\n"
+"PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
+"Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
+"Language: zh_CN\n"
+"Language-Team: zh_CN <LL@li.org>\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Generated-By: Babel 2.18.0\n"
+
+#: ../operator/configuration.md ../operator/configuration.md:1
+msgid "Configuration"
+msgstr "配置"
+
+#: ../operator/configuration.md:3
+msgid ""
+"This page is your map of the gateway's configuration: where each setting "
+"lives, how the gateway decides which value wins, and when a change takes "
+"effect."
+msgstr "本页是网关配置的地图：每个设置项在哪里、网关如何决定采用哪个值，以及修改何时生效。"
+
+#: ../operator/configuration.md:6
+msgid ""
+"You configure almost everything in Admin, under **Settings**, "
+"**Providers** and **Routing**. The gateway stores that configuration in "
+"PostgreSQL. It reads no model, routing, alert, distribution or branding "
+"YAML at runtime."
+msgstr ""
+"几乎所有配置都在 Admin 的 **Settings**、**Providers** 和 **Routing** 中完成。网关把这些配置保存在 "
+"PostgreSQL 中。它在运行时不读取任何模型、路由、告警、发行版或品牌的 YAML 文件。"
+
+#: ../operator/configuration.md:10
+msgid "Where configuration lives"
+msgstr "配置放在哪里"
+
+#: ../operator/configuration.md
+msgid "Where to change it"
+msgstr "在哪里修改"
+
+#: ../operator/configuration.md
+msgid "Model catalog (`MODEL_CATALOG`)"
+msgstr "模型目录（`MODEL_CATALOG`）"
+
+#: ../operator/configuration.md
+msgid "**Admin → Routing → Models**"
+msgstr "**Admin → Routing → Models**"
+
+#: ../operator/configuration.md
+msgid "Other application documents and settings (`app_config`)"
+msgstr "其他应用文档和设置项（`app_config`）"
+
+#: ../operator/configuration.md
+msgid "**Admin → Settings**"
+msgstr "**Admin → Settings**"
+
+#: ../operator/configuration.md
+msgid "Providers, credentials, live routes and overrides"
+msgstr "供应商、凭据、实时路由和覆盖项"
+
+#: ../operator/configuration.md
+msgid "**Admin → Routing** (operational store)"
+msgstr "**Admin → Routing**（运行数据存储）"
+
+#: ../operator/configuration.md
+msgid "[Experiments](experiments.md) and the three settings they share"
+msgstr "[实验](experiments.md)及其共用的三个设置项"
+
+#: ../operator/configuration.md
+msgid "**Admin → Experiments**"
+msgstr "**Admin → Experiments**"
+
+#: ../operator/configuration.md
+msgid "Database connection, host ports and container networking"
+msgstr "数据库连接、主机端口和容器网络"
+
+#: ../operator/configuration.md
+msgid "`.env` and Compose; `.env.example` lists them"
+msgstr "`.env` 和 Compose；`.env.example` 列出了这些项"
+
+#: ../operator/configuration.md
+msgid "Persistent lifecycle options"
+msgstr "持久化生命周期选项"
+
+#: ../operator/configuration.md
+msgid "`.ops.env`, copied from `.ops.env.example`"
+msgstr "`.ops.env`，从 `.ops.env.example` 复制"
+
+#: ../operator/configuration.md:21
+msgid ""
+"A fresh database has no provider or model. The console stays available "
+"for first-run setup and shows **Ask admin to configure** until the "
+"required configuration exists. Users never see secret values or private "
+"configuration paths. Adding a provider key doesn't install example models"
+" either; the local tutorial (`make up DISTRIBUTION=example`) is a "
+"separate fixture you opt into."
+msgstr ""
+"新数据库中没有任何 provider 或模型。控制台仍可用于首次运行设置，并在所需配置齐全之前显示 **Ask admin to "
+"configure**。用户永远看不到秘密值或私有的配置路径。添加 provider 的 key 也不会安装示例模型；本地教程（`make up "
+"DISTRIBUTION=example`）是一个独立的测试环境，需要你主动选用。"
+
+#: ../operator/configuration.md:27
+msgid "Application documents"
+msgstr "应用文档"
+
+#: ../operator/configuration.md:29
+msgid ""
+"Six settings hold JSON documents that the gateway validates. They get the"
+" same conditional saves, audit, security confirmation and backup as every"
+" other setting:"
+msgstr "有六个设置项保存由网关校验的 JSON 文档。它们与其他所有设置项一样，支持条件保存、审计、安全确认和备份："
+
+#: ../operator/configuration.md
+msgid "Setting"
+msgstr "设置项"
+
+#: ../operator/configuration.md
+msgid "Holds"
+msgstr "存放的内容"
+
+#: ../operator/configuration.md
+msgid "Applies"
+msgstr "何时生效"
+
+#: ../operator/configuration.md
+msgid "`MODEL_CATALOG`"
+msgstr "`MODEL_CATALOG`"
+
+#: ../operator/configuration.md
+msgid "Model metadata, aliases, router parameters and base routes"
+msgstr "模型元数据、别名、路由器参数和基础路由"
+
+#: ../operator/configuration.md
+msgid "After a backend restart"
+msgstr "重启后端之后"
+
+#: ../operator/configuration.md
+msgid "`ROUTING_POLICY`"
+msgstr "`ROUTING_POLICY`"
+
+#: ../operator/configuration.md
+msgid "Optional deployment routing policy"
+msgstr "可选的部署路由策略"
+
+#: ../operator/configuration.md
+msgid "`ALERT_RULES`"
+msgstr "`ALERT_RULES`"
+
+#: ../operator/configuration.md
+msgid "Optional alert thresholds and rule switches"
+msgstr "可选的告警阈值和规则开关"
+
+#: ../operator/configuration.md
+msgid "`SITE_CONFIGURATION`"
+msgstr "`SITE_CONFIGURATION`"
+
+#: ../operator/configuration.md
+msgid "Public site identity and feature restrictions"
+msgstr "公共站点标识和功能限制"
+
+#: ../operator/configuration.md
+msgid "On settings refresh"
+msgstr "设置刷新时"
+
+#: ../operator/configuration.md
+msgid "`SITE_BRANDING`"
+msgstr "`SITE_BRANDING`"
+
+#: ../operator/configuration.md
+msgid "Public branding"
+msgstr "公开品牌"
+
+#: ../operator/configuration.md
+msgid "`SSO_PROVIDERS`"
+msgstr "`SSO_PROVIDERS`"
+
+#: ../operator/configuration.md
+msgid "Identity providers for [single sign-on](sso.md)"
+msgstr "[单点登录](sso.md)的身份提供方"
+
+#: ../operator/configuration.md:42
+msgid ""
+"You edit `MODEL_CATALOG` in **Admin → Routing → Models**. Each of the "
+"rest is in **Admin → Settings**, under the **Advanced settings** of the "
+"tab it configures:"
+msgstr ""
+"`MODEL_CATALOG` 在 **Admin → Routing → Models** 中编辑。其余每一份都在 **Admin → "
+"Settings** 中，位于它所配置的标签页的 **Advanced settings** 下："
+
+#: ../operator/configuration.md
+msgid "Document"
+msgstr "文档"
+
+#: ../operator/configuration.md
+msgid "Tab"
+msgstr "标签页"
+
+#: ../operator/configuration.md
+msgid "**Routing**"
+msgstr "**Routing**"
+
+#: ../operator/configuration.md
+msgid "**Alerts**"
+msgstr "**Alerts**"
+
+#: ../operator/configuration.md
+msgid "**Sign-in & security**"
+msgstr "**Sign-in & security**"
+
+#: ../operator/configuration.md
+msgid "**General**"
+msgstr "**General**"
+
+#: ../operator/configuration.md:53
+msgid ""
+"`SITE_CONFIGURATION` sits at the top of **General**, as **Site & "
+"features**. It's a form with a switch for each feature, the site's "
+"identity and the ledger currency, and it keeps every key it doesn't show."
+" `ROUTING_POLICY` has a form of its own too."
+msgstr ""
+"`SITE_CONFIGURATION` 位于 **General** 顶部，名为 **Site & "
+"features**。它是一个表单，每项功能有一个开关，还包括站点身份和账本币种，并保留表单中未显示的所有键。`ROUTING_POLICY` "
+"也有自己的表单。"
+
+#: ../operator/configuration.md:58
+msgid ""
+"Admin shows any other document as one plain-string field per value, named"
+" by its path, such as `models[0].route[0].base_url`. Numbers and "
+"`true`/`false` keep their type, and a list of strings is one comma-"
+"separated field. To add or remove a key or a list item, switch to "
+"**JSON**."
+msgstr ""
+"其他文档在 Admin 中显示为每个值一个纯字符串字段，以其路径命名，例如 `models[0].route[0].base_url`。数字和 "
+"`true`/`false` 保持原有类型，字符串列表是一个逗号分隔的字段。要添加或删除某个键或列表项，请切换到 **JSON**。"
+
+#: ../operator/configuration.md:63
+msgid ""
+"An empty document gives you the built-in routing policy and alert "
+"thresholds, neutral branding, no catalog models and no single sign-on. "
+"Models you create in Admin Routing still work. For a site document that "
+"stops validating, see [Activating a manifest](distribution-"
+"customization.md#activating-a-manifest)."
+msgstr ""
+"文档为空时，你得到的是内置的路由策略和告警阈值、中性品牌、没有目录中的模型，也没有单点登录。在 Admin Routing "
+"中创建的模型照常可用。站点文档不再通过校验时会发生什么，见[启用 manifest](distribution-"
+"customization.md#activating-a-manifest)。"
+
+#: ../operator/configuration.md:68
+msgid "How a gateway finds its config"
+msgstr "网关如何找到自己的配置"
+
+#: ../operator/configuration.md:70
+msgid "For each setting, the gateway uses the first value it finds:"
+msgstr "对每个设置项，网关采用它找到的第一个值："
+
+#: ../operator/configuration.md:72
+msgid "the stored row in the database, even when it's empty;"
+msgstr "数据库中保存的行，即使它为空；"
+
+#: ../operator/configuration.md:73
+msgid "the environment variable;"
+msgstr "环境变量；"
+
+#: ../operator/configuration.md:74
+msgid "the registered default."
+msgstr "注册的默认值。"
+
+#: ../operator/configuration.md:76
+msgid ""
+"At first boot, registered settings found in the environment seed their "
+"missing rows. After that, editing the environment doesn't replace a "
+"stored row. To make a setting follow the environment or the default "
+"again, reset it."
+msgstr "首次启动时，在环境变量中找到的已注册设置项会填充数据库中缺失的行。此后修改环境变量不会替换已保存的行。要让某个设置项重新跟随环境变量或默认值，请重置它。"
+
+#: ../operator/configuration.md:80
+msgid ""
+"The database connection is the exception: it stays in the environment, "
+"because the gateway needs it before it can read any settings."
+msgstr "数据库连接是例外：它留在环境变量中，因为网关要先连上数据库才能读取任何设置项。"
+
+#: ../operator/configuration.md:83
+msgid ""
+"If an application document in the environment doesn't validate, the "
+"gateway doesn't import it. The log names the setting and the reason, and "
+"the backend refuses to start unless a valid stored value takes its place."
+msgstr "如果环境变量中的某份应用文档没有通过校验，网关不会导入它。日志会写明设置项和原因；除非有一个有效的已保存值替代它，否则后端拒绝启动。"
+
+#: ../operator/configuration.md:87
+msgid "Model and routing documents in the database"
+msgstr "数据库中的模型和路由文档"
+
+#: ../operator/configuration.md:89
+msgid "Read this section if you're upgrading from a release that read YAML files."
+msgstr "如果你要从读取 YAML 文件的版本升级，请阅读本节。"
+
+#: ../operator/configuration.md:91
+msgid ""
+"The upgrade migration copies `route_catalog` rows into `MODEL_CATALOG` "
+"and `ROUTING_POLICY`, unless an administrator has already saved those "
+"settings. It also moves embedded credentials into secret settings "
+"(`CATALOG_SECRET_*`). A catalog the previous release could run still "
+"registers. One it couldn't run registers no model, and Admin and the log "
+"give the reason."
+msgstr ""
+"升级迁移会把 `route_catalog` 中的行复制到 `MODEL_CATALOG` 和 "
+"`ROUTING_POLICY`，除非管理员已经保存过这两个设置项。它还会把内嵌的凭据移到秘密设置项中（`CATALOG_SECRET_*`）。上一个版本能运行的目录照常注册。它无法运行的目录不会注册任何模型，Admin"
+" 和日志会给出原因。"
+
+#: ../operator/configuration.md:97
+msgid ""
+"A later migration, `0042_drop_legacy_objects`, drops the legacy rows. "
+"After it runs, you can no longer roll back to a release that read them."
+msgstr "之后的迁移 `0042_drop_legacy_objects` 会删除这些旧行。它运行之后，你就无法再回滚到读取这些行的版本。"
+
+#: ../operator/configuration.md:100
+msgid ""
+"Site identity, branding and alert rules kept in files aren't imported, "
+"and the new release reads none of those files. Until you store those "
+"settings, it runs with a neutral site and built-in alert thresholds. That"
+" means public signup or RAG that the old manifest turned off is on, so "
+"store them before you open the new release to users. You can do that in "
+"**Admin → Settings**, or before the new release serves, with `python -m "
+"serving.config.manage document <kind> <file>` in a one-off container of "
+"its backend image. `document` validates a JSON document (`distribution`, "
+"`branding` or `alerts`) and stores it once."
+msgstr ""
+"保存在文件中的站点身份、品牌和告警规则不会被导入，新版本也不读取这些文件。在你保存这些设置之前，新版本以中性站点和内置告警阈值运行。这意味着旧 "
+"manifest 关闭的公开注册或 RAG 会处于开启状态，所以请在把新版本开放给用户之前保存它们。你可以在 **Admin → "
+"Settings** 中保存，也可以在新版本开始服务之前，用它的后端镜像启动一次性容器运行 `python -m "
+"serving.config.manage document <kind> <file>`。`document` 会校验一份 JSON "
+"文档（`distribution`、`branding` 或 `alerts`）并保存一次。"
+
+#: ../operator/configuration.md:109
+msgid "The model registry"
+msgstr "模型注册表"
+
+#: ../operator/configuration.md:111
+msgid ""
+"To add a model, use **Admin → Routing → Create model**. It sets pricing, "
+"limits, modalities, tool support, the router and a first verified route. "
+"A new model starts out restricted to administrators. For aliases and "
+"other catalog metadata, edit `MODEL_CATALOG`:"
+msgstr ""
+"要添加模型，请使用 **Admin → Routing → Create "
+"model**。它可以设置价格、限制、模态、工具支持、router，以及第一条经过验证的路由。新模型一开始只对管理员开放。别名和其他目录元数据请编辑"
+" `MODEL_CATALOG`："
+
+#: ../operator/configuration.md:131
+#, python-brace-format
+msgid ""
+"Add `TEAM_PROVIDER_KEY` as a secret setting first. Documents refuse "
+"embedded credentials and take `${NAME}` references instead, so an "
+"ordinary backup holds the catalog without the secrets. [Adding a model"
+"](adding-models.md) is the field reference."
+msgstr ""
+"先把 `TEAM_PROVIDER_KEY` 添加为秘密设置项。文档拒绝内嵌凭据，只接受 `${NAME}` "
+"引用，因此普通备份中的目录不含秘密。字段说明见[添加模型](adding-models.md)。"
+
+#: ../operator/configuration.md:136
+msgid ""
+"The gateway decides whether a value is a credential by the key it sits "
+"under. It's a credential if the key:"
+msgstr "网关根据值所在的键来判断它是不是凭据。满足以下条件的键，其值就是凭据："
+
+#: ../operator/configuration.md:139
+msgid ""
+"has `api_key`, `token`, `password`, `secret`, `authorization` or "
+"`headers` among its words, or"
+msgstr ""
+"键的单词中包含 `api_key`、`token`、`password`、`secret`、`authorization` 或 "
+"`headers`，或者"
+
+#: ../operator/configuration.md:141
+msgid ""
+"has `cookie` or `cookies` as its last word, such as `session_cookies` but"
+" not `session_cookie_url`."
+msgstr ""
+"键的最后一个单词是 `cookie` 或 `cookies`，例如 `session_cookies`，但不包括 "
+"`session_cookie_url`。"
+
+#: ../operator/configuration.md:144
+#, python-brace-format
+msgid ""
+"Only a whole `${NAME}` is a reference: `${NAME:-default}` counts as a "
+"value typed inline. `SITE_CONFIGURATION` takes no reference at all and "
+"refuses a value under such a key. The one exception is a key named like a"
+" cookie, which it accepts as it always has."
+msgstr ""
+"只有完整的 `${NAME}` 才是引用：`${NAME:-default}` 算作直接写入的值。`SITE_CONFIGURATION` "
+"完全不接受引用，并拒绝这类键下的值。唯一的例外是以 cookie 命名的键，它照旧接受。"
+
+#: ../operator/configuration.md:149
+msgid "Moving an inline cookie into a secret"
+msgstr "把内嵌的 cookie 移到秘密设置项中"
+
+#: ../operator/configuration.md:151
+msgid ""
+"A document saved before cookies counted as credentials may still hold one"
+" inline. It keeps working, and each start logs where each such cookie is,"
+" never its value. Meanwhile the gateway keeps it out of sight:"
+msgstr ""
+"在 cookie 被视为凭据之前保存的文档，可能仍内嵌着 cookie。它照常工作，每次启动时日志会写明每个这样的 cookie "
+"所在的位置，但绝不写出它的值。与此同时，网关会把它藏起来："
+
+#: ../operator/configuration.md:155
+msgid "Admin shows `(withheld: ...)` in its place;"
+msgstr "Admin 在它的位置显示 `(withheld: ...)`；"
+
+#: ../operator/configuration.md:156
+msgid "backups and the audit log withhold the document as they withhold a secret;"
+msgstr "备份和审计日志像隐藏秘密一样隐藏这份文档；"
+
+#: ../operator/configuration.md:157
+msgid "no save, restore or import from the environment stores it again."
+msgstr "任何保存、恢复或从环境变量导入都不会再次保存它。"
+
+#: ../operator/configuration.md:159
+msgid ""
+"Until the cookie moves, Admin also refuses (`409`) the changes that "
+"rewrite the catalog for you, such as removing a model or deleting a "
+"provider. To move it:"
+msgstr "在 cookie 移走之前，Admin 还会拒绝（`409`）那些替你改写目录的修改，例如移除模型或删除 provider。移走它的步骤："
+
+#: ../operator/configuration.md:162
+msgid ""
+"Sign that session out at the vendor and sign in again. Admin never shows "
+"the old cookie, but backups and audit entries made before the upgrade "
+"still hold it."
+msgstr "在供应商那里让该会话退出登录，然后重新登录。Admin 从不显示旧 cookie，但升级之前生成的备份和审计记录中仍有它。"
+
+#: ../operator/configuration.md:165
+msgid "Add the new cookie as a secret setting, such as `CHAT_SESSION_COOKIE`."
+msgstr "把新的 cookie 添加为秘密设置项，例如 `CHAT_SESSION_COOKIE`。"
+
+#: ../operator/configuration.md:166
+#, python-brace-format
+msgid "Write `${CHAT_SESSION_COOKIE}` in the old cookie's place."
+msgstr "在旧 cookie 的位置写上 `${CHAT_SESSION_COOKIE}`。"
+
+#: ../operator/configuration.md:168
+msgid ""
+"A setting whose name contains `COOKIE` is secret by its name, just as one"
+" containing `KEY` or `TOKEN` is."
+msgstr "名称中包含 `COOKIE` 的设置项，凭名称就被视为秘密，就像名称中包含 `KEY` 或 `TOKEN` 的设置项一样。"
+
+#: ../operator/configuration.md:171
+msgid "The routing file"
+msgstr "路由配置文件"
+
+#: ../operator/configuration.md:173
+msgid ""
+"There's no runtime routing file. For a deployment-wide policy, set the "
+"optional `ROUTING_POLICY` document. Each model's `router` and "
+"`router_params` stay in the catalog, and you make runtime strategy "
+"changes in Admin Routing."
+msgstr ""
+"没有运行时路由文件。需要部署范围的策略时，设置可选的 `ROUTING_POLICY` 文档。每个模型的 `router` 和 "
+"`router_params` 留在目录中，运行时的策略修改在 Admin Routing 中进行。"
+
+#: ../operator/configuration.md:177
+msgid ""
+"Admin shows `ROUTING_POLICY` as one card, each value under a readable "
+"name with its key beside it. Leave a field empty to leave its key out and"
+" use the default:"
+msgstr "Admin 把 `ROUTING_POLICY` 显示为一张卡片，每个值都有一个易读的名称，旁边标出它的键。字段留空表示省略该键，使用默认值："
+
+#: ../operator/configuration.md
+msgid "Field"
+msgstr "字段"
+
+#: ../operator/configuration.md
+msgid "Key"
+msgstr "键"
+
+#: ../operator/configuration.md
+msgid "What it sets"
+msgstr "设置什么"
+
+#: ../operator/configuration.md
+msgid "**Router**"
+msgstr "**Router**"
+
+#: ../operator/configuration.md
+msgid "`default_router`"
+msgstr "`default_router`"
+
+#: ../operator/configuration.md
+msgid "The router for models that name none; Fixed by default"
+msgstr "未指定 router 的模型所用的 router；默认为 Fixed"
+
+#: ../operator/configuration.md
+msgid "**Local share**"
+msgstr "**Local share**"
+
+#: ../operator/configuration.md
+msgid "`routing_parameter.local_fraction`"
+msgstr "`routing_parameter.local_fraction`"
+
+#: ../operator/configuration.md
+msgid "The split between **Local deployments** and **Remote deployments**"
+msgstr "**Local deployments** 与 **Remote deployments** 之间的分配比例"
+
+#: ../operator/configuration.md
+msgid "**Health checks**"
+msgstr "**Health checks**"
+
+#: ../operator/configuration.md
+msgid "`health_check`, `timeout`"
+msgstr "`health_check`, `timeout`"
+
+#: ../operator/configuration.md
+msgid "Health checks of the local deployments"
+msgstr "本地部署的健康检查"
+
+#: ../operator/configuration.md:187
+msgid ""
+"The card keeps any key it doesn't edit, and switches to JSON for a policy"
+" it can't show exactly. Every change applies after a backend restart."
+msgstr "卡片会保留它不编辑的任何键；对于它无法准确显示的策略，会切换到 JSON。每次修改都在重启后端之后生效。"
+
+#: ../operator/configuration.md:190
+msgid "Settings that currently have no effect"
+msgstr "目前不生效的设置"
+
+#: ../operator/configuration.md:192
+msgid "The backend warns at startup about each of these that is still set:"
+msgstr "以下设置项只要仍被设置，后端启动时就会发出警告："
+
+#: ../operator/configuration.md:194
+msgid ""
+"`DISTRIBUTION_CONFIG_PATH`, `DISTRIBUTION_CONFIG_MODE`, "
+"`MODELS_CONFIG_PATH`, `MODELS_CONFIG`, `ROUTING_CONFIG_PATH`, "
+"`ROUTING_CONFIG` and `ALERTS_CONFIG_PATH`, which named the configuration "
+"files of the releases that read YAML. Remove them, and the files."
+msgstr ""
+"`DISTRIBUTION_CONFIG_PATH`、`DISTRIBUTION_CONFIG_MODE`、`MODELS_CONFIG_PATH`、`MODELS_CONFIG`、`ROUTING_CONFIG_PATH`、`ROUTING_CONFIG`"
+" 和 `ALERTS_CONFIG_PATH`，它们曾指定读取 YAML 的版本所用的配置文件。请删除这些变量以及对应的文件。"
+
+#: ../operator/configuration.md:198
+msgid ""
+"`BATCH_EXPANSION_ENABLED`. Every batch kind is available whenever "
+"`BATCH_ENABLED` is on."
+msgstr "`BATCH_EXPANSION_ENABLED`。只要 `BATCH_ENABLED` 开启，所有类型的批处理都可用。"
+
+#: ../operator/configuration.md:201
+msgid ""
+"These do less than their names suggest, and the backend doesn't warn "
+"about them:"
+msgstr "以下设置项的实际作用比名字暗示的要小，而且后端不会对它们发出警告："
+
+#: ../operator/configuration.md:204
+msgid ""
+"`routing_parameter.local_fraction` in `ROUTING_POLICY`. The local/remote "
+"split applies once, at startup, and only on a gateway without a database;"
+" with one, route weights come from Admin Routing."
+msgstr ""
+"`ROUTING_POLICY` 中的 "
+"`routing_parameter.local_fraction`。本地/远程的流量分配只在启动时应用一次，并且只在没有数据库的网关上生效；有数据库时，路由权重来自"
+" Admin Routing。"
+
+#: ../operator/configuration.md:207
+msgid ""
+"`health_check` in `ROUTING_POLICY`. A health check is logged and shown on"
+" `GET /routing`, but never changes where a request goes."
+msgstr ""
+"`ROUTING_POLICY` 中的 `health_check`。健康检查的结果会记入日志并显示在 `GET /routing` "
+"中，但从不改变请求的去向。"
+
+#: ../operator/configuration.md:209
+msgid ""
+"`site.terms_document` and `site.privacy_document` in "
+"`SITE_CONFIGURATION`. The legal text comes from the console or a [Site UI"
+" module](../developer/site-ui-modules.md)."
+msgstr ""
+"`SITE_CONFIGURATION` 中的 `site.terms_document` 和 "
+"`site.privacy_document`。法律文本来自控制台或 [Site UI 模块](../developer/site-ui-"
+"modules.md)。"
+
+#: ../operator/configuration.md:211
+msgid ""
+"`AGENT_*` variables other than those in `.env.example`. The standalone "
+"cloud agent owns its settings."
+msgstr "`.env.example` 以外的 `AGENT_*` 变量。独立部署的 cloud agent 自己管理它的设置。"
+
+#: ../operator/configuration.md:214
+msgid "Runtime configuration from the admin console"
+msgstr "从管理控制台做运行时配置"
+
+#: ../operator/configuration.md:216
+msgid ""
+"Changes to providers, keys and ordinary routes go into the operational "
+"store, and every backend process applies them, normally within ten "
+"seconds. To check, look at **Applied in each backend process** in **Admin"
+" → Routing → Models**. A stale process never counts as updated, so "
+"compare the registered processes with your own list of them. Catalog "
+"changes marked **Restart required** still need a backend restart."
+msgstr ""
+"provider、key 和普通路由的修改保存在运行数据存储中，每个后端进程都会应用它们，通常在十秒以内。要确认这一点，请查看 **Admin →"
+" Routing → Models** 中的 **Applied in each backend "
+"process**。失联的进程从不算作已更新，因此请把已注册的进程与你自己的进程清单对照。标记为 **Restart required** "
+"的目录修改仍需要重启后端。"
+
+#: ../operator/configuration.md:223
+msgid ""
+"If a process can't apply one model's change, it keeps serving that "
+"model's old routes, lists it as not applied and retries."
+msgstr "如果某个进程无法应用某个模型的修改，它会继续使用该模型原来的路由，将其列为未应用并重试。"
+
+#: ../operator/configuration.md:226
+msgid ""
+"A route whose host doesn't resolve yet holds back only itself. The rest "
+"of the change applies, and that route keeps serving whatever it served "
+"before, if anything; in a process that has just started, a catalog route "
+"serves its catalog target. The process lists the model as not applied, "
+"tries the route again at most about once a minute, and keeps its saved "
+"row."
+msgstr "主机暂时还无法解析的路由只会让它自己暂缓应用。修改的其余部分照常应用，这条路由则继续使用它之前的目标（如果之前在服务的话）；在刚启动的进程中，目录中的路由使用目录中的目标。进程会把该模型列为未应用，最多大约每分钟重试一次这条路由，并保留它已保存的记录。"
+
+#: ../operator/configuration.md:232
+msgid ""
+"A route edit keeps the model's RouteWise router, and what it has learned,"
+" unless the edit changes the strategy."
+msgstr "编辑路由会保留模型的 RouteWise router 及其已学到的内容，除非这次编辑改变了策略。"
+
+#: ../operator/configuration.md:235
+msgid ""
+"A disabled key is out of service in every process, and Admin won't let "
+"you pick it for a new or edited route. Before you delete a key, repoint "
+"the routes that pin it: a restarted process drops a route whose key is "
+"gone."
+msgstr ""
+"被禁用的 key 在每个进程中都会停止使用，Admin 也不会让你在新建或编辑路由时选用它。删除某个 key "
+"之前，先把固定使用它的路由改指向别处：重启后的进程会丢弃 key 已不存在的路由。"
+
+#: ../operator/configuration.md:239
+msgid "Routing tab"
+msgstr "Routing 标签页"
+
+#: ../operator/configuration.md:241
+msgid "The Routing tab has four parts:"
+msgstr "Routing 标签页分为四部分："
+
+#: ../operator/configuration.md
+msgid "Part"
+msgstr "部分"
+
+#: ../operator/configuration.md
+msgid "What you do there"
+msgstr "在这里做什么"
+
+#: ../operator/configuration.md
+msgid "**Routes**"
+msgstr "**Routes**"
+
+#: ../operator/configuration.md
+msgid ""
+"Create models, verify routes, edit their targets and capabilities, adjust"
+" weights, and disable or remove routes"
+msgstr "创建模型、验证路由、编辑路由的目标和能力、调整权重，以及禁用或移除路由"
+
+#: ../operator/configuration.md
+msgid "**Models**"
+msgstr "**Models**"
+
+#: ../operator/configuration.md
+msgid ""
+"Edit the model catalog and the overrides on top of it: each model's "
+"required role, and whether it counts toward the per-user concurrency "
+"limit"
+msgstr "编辑模型目录及其上的覆盖项：每个模型所需的角色，以及它是否计入每用户并发上限"
+
+#: ../operator/configuration.md
+msgid "**Providers**"
+msgstr "**Providers**"
+
+#: ../operator/configuration.md
+msgid "Set up the providers the routes send to; described below"
+msgstr "设置路由发往的 provider；见下文"
+
+#: ../operator/configuration.md
+msgid "**Performance**"
+msgstr "**Performance**"
+
+#: ../operator/configuration.md
+msgid "See how the providers perform; described below"
+msgstr "查看各 provider 的表现；见下文"
+
+#: ../operator/configuration.md:250
+msgid ""
+"Resetting a route's override returns it to the catalog baseline, which "
+"the API labels source `yaml` (`yaml_weight`)."
+msgstr "重置路由的覆盖项会让它回到目录基线，API 把这种情况标为来源 `yaml`（`yaml_weight`）。"
+
+#: ../operator/configuration.md:253
+msgid ""
+"You edit what a route accepts (its context length, max output, image "
+"input and tool calling) only on **Routes**, route by route, and the "
+"change applies without a restart. A model's card on **Models** links to "
+"the model's routes instead of offering these fields. The catalog's "
+"`context_length`, `max_output_length`, `input_modalities` and "
+"`supports_tools` are still the defaults a catalog route starts from and "
+"goes back to on **Restore defaults**. Edit them in the card's "
+"**Advanced** JSON; that change applies after a restart."
+msgstr ""
+"路由接受什么（上下文长度、最大输出、图像输入和工具调用）只能在 **Routes** 中逐条路由编辑，修改无需重启即可生效。**Models** "
+"上的模型卡片不提供这些字段，而是链接到该模型的路由。模型目录中的 "
+"`context_length`、`max_output_length`、`input_modalities` 和 "
+"`supports_tools` 仍是目录路由的默认值：路由从这些值开始，**Restore defaults** 也让它回到这些值。请在卡片的 "
+"**Advanced** JSON 中编辑它们；这种修改在重启后生效。"
+
+#: ../operator/configuration.md:261
+msgid "Changes that ask you to confirm"
+msgstr "需要你确认的修改"
+
+#: ../operator/configuration.md:263
+msgid ""
+"Some changes could expose keys or open a model to more people, so Admin "
+"asks you to confirm first, with a code, your password or a new single "
+"sign-on, as for the other guarded changes:"
+msgstr "有些修改可能暴露 key，或让更多人能使用某个模型，所以 Admin 会先请你确认：用验证码、你的密码或一次新的单点登录，与其他受保护的修改相同："
+
+#: ../operator/configuration.md:267
+msgid ""
+"saving a route whose base URL would send the provider's stored keys to a "
+"host, port or scheme that none of its routes uses;"
+msgstr "保存一条路由，而它的 base URL 会把 provider 已保存的 key 发往该 provider 的任何路由都没有用过的主机、端口或协议；"
+
+#: ../operator/configuration.md:269
+msgid "creating a model whose visibility is wider than admins only;"
+msgstr "创建可见范围超出仅管理员的模型；"
+
+#: ../operator/configuration.md:270
+msgid ""
+"deleting a catalog model's last route, which takes the model out of the "
+"model catalog along with its required role."
+msgstr "删除目录模型的最后一条路由，这会把该模型连同其所需角色一起移出模型目录。"
+
+#: ../operator/configuration.md:273
+msgid ""
+"A model whose id `API_KEY_AUTHORIZATION_RESERVED_MODELS` reserves for an "
+"application counts as wider than admins only, whatever its role, because "
+"every user of the application reaches it (see [Reserve models for an "
+"application](api-key-authorization.md#reserve-models-for-an-"
+"application)). See also [Routing](routing.md#api-endpoints)."
+msgstr ""
+"如果某个模型的 id 被 `API_KEY_AUTHORIZATION_RESERVED_MODELS` "
+"保留给某个应用，那么无论它的角色是什么，都算作可见范围超出仅管理员，因为该应用的每个用户都能访问它（见[为应用保留模型](api-key-"
+"authorization.md#reserve-models-for-an-application)）。另见[路由](routing.md"
+"#api-endpoints)。"
+
+#: ../operator/configuration.md:279
+msgid "Required roles"
+msgstr "所需角色"
+
+#: ../operator/configuration.md:281
+msgid ""
+"A required role set on **Models** is kept by the model's id, so it can "
+"outlive the model. A model you create is open to exactly the role you "
+"give it. If an earlier model with the same id left a role behind, the "
+"gateway drops that role; while the model catalog still lists the id, it "
+"refuses the new model instead. A model removed from the catalog loses a "
+"role set there that opened it to more accounts than its catalog entry "
+"did, once the processes serving it drop it."
+msgstr ""
+"在 **Models** 中设置的所需角色按模型 id 保存，因此可能比模型本身留存得更久。你创建的模型恰好向你指定的角色开放。如果同一 id "
+"的早先模型留下了角色，网关会丢弃这个角色；但如果模型目录仍列出这个 "
+"id，网关会改为拒绝创建新模型。从模型目录中移除的模型，如果在那里设置的角色让比其目录条目更多的账户可以使用它，那么在提供该模型的各个进程不再提供它时，这个角色会被移除。"
+
+#: ../operator/configuration.md:288
+msgid "Reasoning effort"
+msgstr "推理强度"
+
+#: ../operator/configuration.md:290
+msgid ""
+"The **Reasoning effort levels** summary shows the route's client choices "
+"and where they come from. **Advanced mapping** changes what each public "
+"level sends upstream. **Use default effort settings** clears the effort "
+"override and keeps your other capability changes. In the API, leaving out"
+" `reasoning_effort_map` keeps the override and `null` clears it. See "
+"[Mapping reasoning-effort levels on a route](adding-models.md#mapping-"
+"reasoning-effort-levels-on-a-route)."
+msgstr ""
+"**Reasoning effort levels** 摘要显示该路由向客户端提供的选项及其来源。**Advanced mapping** "
+"修改每个公开等级发给上游的值。**Use default effort settings** 清除推理强度覆盖项，同时保留你的其他能力修改。在 "
+"API 中，省略 `reasoning_effort_map` 会保留覆盖项，传 `null` 则清除它。见[在路由上映射推理强度等级"
+"](adding-models.md#mapping-reasoning-effort-levels-on-a-route)。"
+
+#: ../operator/configuration.md:297
+msgid "Providers and Performance"
+msgstr "Providers 与 Performance"
+
+#: ../operator/configuration.md:299
+msgid ""
+"**Admin → Routing → Providers** lists the providers. There you add, "
+"verify, edit or delete one, or connect a GPU server and serve its models "
+"(see [Connect a GPU server](add-local-model.md#connect-a-gpu-server)). "
+"Below the list are three sections:"
+msgstr ""
+"**Admin → Routing → Providers** 列出所有 provider。你可以在这里添加、验证、编辑或删除 "
+"provider，也可以连接一台 GPU 服务器并提供它的模型（见[连接 GPU 服务器](add-local-"
+"model.md#connect-a-gpu-server)）。列表下方有三个区域："
+
+#: ../operator/configuration.md
+msgid "Section"
+msgstr "区域"
+
+#: ../operator/configuration.md
+msgid "What it does"
+msgstr "作用"
+
+#: ../operator/configuration.md
+msgid "**Keys**"
+msgstr "**Keys**"
+
+#: ../operator/configuration.md
+msgid ""
+"Adds, verifies, disables and removes keys, reserves one for a user tier, "
+"and lists the upstream concurrency of every key in use"
+msgstr "添加、验证、禁用和删除 key，为某个用户等级保留 key，并列出每个在用 key 的上游并发"
+
+#: ../operator/configuration.md
+msgid "**Quotas**"
+msgstr "**Quotas**"
+
+#: ../operator/configuration.md
+msgid ""
+"Shows each key's use of its plan's limits, where a quota extension "
+"reports them"
+msgstr "在额度扩展上报的情况下，显示每个 key 对其套餐限额的使用情况"
+
+#: ../operator/configuration.md
+msgid "**Availability**"
+msgstr "**Availability**"
+
+#: ../operator/configuration.md
+msgid "Takes a provider out of routing for every model, and puts it back"
+msgstr "让某个 provider 对所有模型退出路由，或重新加入"
+
+#: ../operator/configuration.md:310
+msgid ""
+"**Admin → Routing → Performance** shows each model's providers' latency, "
+"errors, cache hits and throughput."
+msgstr "**Admin → Routing → Performance** 显示每个模型的各 provider 的延迟、错误、缓存命中和吞吐量。"
+
+#: ../operator/configuration.md:313
+msgid "Credentials are write-only: once saved, they're never shown again."
+msgstr "凭据只能写入：保存之后就不会再显示。"
+
+#: ../operator/configuration.md:315
+msgid ""
+"Some provider names are reserved, so that a new custom provider can't be "
+"handed the gateway's own keys: built-in adapter kinds, catalog-owned "
+"provider names, and the names of providers whose keys come from the "
+"environment (`deepseek`, which `DEEPSEEK_API_KEY` serves, for example). "
+"Admin tells you when it refuses a name for this reason. A custom provider"
+" added under such a name before it was reserved keeps loading, and the "
+"gateway names it in a warning at start. Add it again under another name, "
+"move its routes and delete it."
+msgstr ""
+"有些 provider 名称是保留的，以免新的自定义 provider 拿到网关自己的 key：内置的 adapter kind、目录占用的 "
+"provider 名称，以及 key 来自环境变量的 provider 名称（例如由 `DEEPSEEK_API_KEY` 提供 key 的 "
+"`deepseek`）。Admin 因此拒绝某个名称时会告诉你。在这些名称被保留之前就以这类名称添加的自定义 provider "
+"仍会加载，网关启动时会在一条警告中点出它。请用另一个名称重新添加它，把它的路由移过去，然后删除它。"
+
+#: ../operator/configuration.md:323
+msgid ""
+"Two provider changes ask you to confirm first, with a code, your password"
+" or a new single sign-on:"
+msgstr "有两种 provider 修改需要你先确认，用验证码、你的密码或一次新的单点登录："
+
+#: ../operator/configuration.md:326
+msgid ""
+"adding a custom provider, because its Base URL then receives the requests"
+" routed to it and any key stored for it;"
+msgstr "添加自定义 provider，因为此后路由到它的请求和为它保存的任何 key 都会发往它的 Base URL；"
+
+#: ../operator/configuration.md:328
+msgid ""
+"deleting a built-in provider, because that takes its routes out of the "
+"model catalog."
+msgstr "删除内置 provider，因为这会把它的路由移出模型目录。"
+
+#: ../operator/configuration.md:331
+msgid "Renaming a provider and changing its Base URL"
+msgstr "给 provider 改名和修改其 Base URL"
+
+#: ../operator/configuration.md:333
+msgid ""
+"A built-in provider is one the catalog or the gateway declares, or one "
+"that only routes added in **Routing** use. Editing one renames it in "
+"every Admin view, and every backend process shows the new name at once, "
+"without a restart. The name is stored with the runtime settings, so a "
+"configuration backup carries it. Setting the original name again removes "
+"the stored one. Each of a built-in provider's routes keeps its own Base "
+"URL, which you change on that route in **Routing**."
+msgstr ""
+"内置 provider 是指目录或网关声明的 provider，或只被在 **Routing** 中添加的路由使用的 provider。编辑它会在"
+" Admin "
+"的每个视图中为它改名，每个后端进程都会立即显示新名称，无需重启。名称与运行时设置项保存在一起，因此配置备份会包含它。重新设为原来的名称会删除保存的名称。内置"
+" provider 的每条路由都保留各自的 Base URL，要修改它，请在 **Routing** 中修改对应的路由。"
+
+#: ../operator/configuration.md:341
+msgid ""
+"A custom provider's name and Base URL are edited together. Before saving "
+"a new Base URL, Admin probes it with a probe model and, if the server "
+"takes one, a key that isn't stored."
+msgstr ""
+"自定义 provider 的名称和 Base URL 一起编辑。保存新的 Base URL 之前，Admin "
+"会先探测它：用一个探测模型，如果服务器接受 key，再加上一个不会保存的 key。"
+
+#: ../operator/configuration.md:345
+msgid ""
+"A provider's Base URL may name any host, private and loopback addresses "
+"included, so you can add a self-hosted engine (vLLM, SGLang, Ollama). "
+"Cloud instance metadata addresses are always refused, however they're "
+"spelled. When a probe fails, Admin shows the upstream's error message "
+"only if it's in the OpenAI error format."
+msgstr ""
+"provider 的 Base URL 可以指向任何主机，包括私有地址和 loopback "
+"地址，因此你可以添加自托管的推理引擎（vLLM、SGLang、Ollama）。云实例元数据地址无论以何种写法出现，都一律拒绝。探测失败时，只有当上游的错误消息符合"
+" OpenAI 错误格式时，Admin 才会显示它。"
+
+#: ../operator/configuration.md:351
+msgid ""
+"A Base URL can't contain a `?` or `#`, even with nothing after it, "
+"because the path the gateway appends would end up in the query or "
+"fragment. Admin checks this when you add, edit or verify a provider "
+"(**Connect GPU server** included), and when you create a model or add, "
+"edit or verify a route. The model catalog isn't checked: a route it "
+"declares with a `?` or `#` keeps loading, and so does a route saved "
+"before this rule, but requests through either miss the API path. To fix "
+"such a route, remove the `?` or `#` from its Base URL on **Routes**."
+msgstr ""
+"Base URL 不能含有 `?` 或 `#`，即使其后没有任何内容也不行，因为网关追加的路径会落进查询字符串或片段中。添加、编辑或验证 "
+"provider（包括 **Connect GPU server**）时，以及创建模型或添加、编辑或验证路由时，Admin "
+"都会检查这一点。模型目录不做这项检查：模型目录中声明了 `?` 或 `#` "
+"的路由仍会加载，在这条规则之前保存的路由也一样，但通过这两种路由的请求都到不了 API 路径。要修复这样的路由，请在 **Routes** "
+"中从它的 Base URL 里删去 `?` 或 `#`。"
+
+#: ../operator/configuration.md:359
+msgid "Providers without a key"
+msgstr "没有 key 的 provider"
+
+#: ../operator/configuration.md:361
+msgid ""
+"A custom provider's API key is optional, for a server that takes none. A "
+"provider added without a key sends no `Authorization` header, and Admin "
+"shows **No key** for it and its routes. That lasts only until you give it"
+" a key under **Keys**. From then on it needs a key like any other, and "
+"deleting or disabling its keys stops its routes."
+msgstr ""
+"自定义 provider 的 API key 是可选的，用于不需要 key 的服务器。不带 key 添加的 provider 不发送 "
+"`Authorization` 请求头，Admin 会为它和它的路由显示 **No key**。这只持续到你在 **Keys** 中给它 key "
+"为止。此后它和其他 provider 一样需要 key，删除或禁用它的 key 会让它的路由停止服务。"
+
+#: ../operator/configuration.md:367
+msgid "Redirects and private networks"
+msgstr "重定向与私有网络"
+
+#: ../operator/configuration.md:369
+msgid ""
+"The gateway doesn't follow redirects from an upstream, since following "
+"one would send the request, and the provider key with it, wherever the "
+"upstream pointed. Verification reports a redirect. A request that an "
+"upstream answers with a redirect fails with `502`, as on any other "
+"upstream error. Set the Base URL to the address the redirect names."
+msgstr ""
+"网关不会跟随上游返回的重定向，因为跟随重定向会把请求连同 provider 的 key "
+"一起发往上游指向的任意地址。验证时会报告重定向。如果上游对某个请求返回重定向，该请求会像遇到其他上游错误一样失败，返回 `502`。请把 Base"
+" URL 设为重定向所指向的地址。"
+
+#: ../operator/configuration.md:375
+msgid ""
+"To keep Admin off the gateway's own network, set "
+"`ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS=0` (**Admin → Settings → "
+"Network**). Base URLs saved or probed in Admin, and the model queue "
+"status address, must then resolve to public addresses, both when they're "
+"saved and at every connection Admin opens to them (a probe or a queue "
+"status request). So must a single sign-on provider, at every connection: "
+"see [Where the gateway connects](sso.md#where-the-gateway-connects)."
+msgstr ""
+"要让 Admin 无法访问网关所在的内部网络，请设置 "
+"`ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS=0`（**Admin → Settings → "
+"Network**）。此后，在 Admin 中保存或探测的 Base URL 以及模型队列状态地址，都必须解析为公网地址：保存时会检查，Admin"
+" 每次向它们建立连接（探测或查询队列状态）时也会检查。单点登录的身份提供方也是如此，每次建立连接时都会检查：见[网关连接到哪里](sso.md"
+"#where-the-gateway-connects)。"
+
+#: ../operator/configuration.md:383
+msgid ""
+"The switch doesn't stop requests sent through routes. Those are refused "
+"only for a cloud metadata address, and routes saved earlier keep serving:"
+" every backend process builds them from their saved rows, at start and "
+"when it applies a change, whatever the switch says. With the switch off:"
+msgstr "这个开关不会拦截通过路由发送的请求。这些请求只会拒绝云元数据地址，之前保存的路由也会继续服务：无论这个开关如何设置，每个后端进程在启动时和应用修改时，都会根据保存的记录构建这些路由。开关关闭时："
+
+#: ../operator/configuration.md:388
+msgid ""
+"Restoring a deleted route is refused when the edit saved for it has a "
+"Base URL on a private address, or on a host that doesn't resolve, unless "
+"the edit keeps the route's catalog provider and Base URL."
+msgstr ""
+"如果已删除路由所保存编辑的 Base URL 位于私有地址，或者其主机无法解析，恢复这条路由会被拒绝，除非这次编辑保留了该路由在目录中的 "
+"provider 和 Base URL。"
+
+#: ../operator/configuration.md:391
+msgid ""
+"A configuration restore follows the same rule for each route it adds, "
+"brings back, or moves off the provider or Base URL of its saved row. A "
+"route that keeps its saved row's provider and Base URL, and that the "
+"restore doesn't bring back, isn't checked; nor is one given its catalog "
+"route's provider and Base URL, even on a private address, whatever else "
+"the restore changes in it. The restore lists each route whose target it "
+"changes, for you to confirm with a code, your password or a new single "
+"sign-on."
+msgstr ""
+"配置恢复同样遵循这条规则，适用于它新增的路由、让其重新生效的路由，以及让其改用所保存记录以外的 provider 或 Base URL "
+"的路由。如果路由保留所保存记录中的 provider 和 Base URL，并且这次恢复没有让它重新生效，就不会被检查；改用其目录路由的 "
+"provider 和 Base URL "
+"的路由也不检查，即使位于私有地址，也无论配置恢复还改动了它的哪些其他内容。配置恢复会列出它改变了目标的每条路由，需要你用验证码、你的密码或一次新的单点登录确认。"
+
+#: ../operator/configuration.md:398
+msgid ""
+"Re-enabling a disabled route builds nothing, so nothing is checked: the "
+"route serves its saved edit again, even on a private address, as other "
+"saved routes do after a restart."
+msgstr "重新启用被禁用的路由不会构建任何内容，因此不做任何检查：这条路由会重新使用它保存的编辑，即使位于私有地址，就像其他已保存的路由在重启后那样。"
+
+#: ../operator/configuration.md:402
+msgid ""
+"A cloud metadata address is refused for every route, saved or new. So "
+"restrict the gateway's egress at the network layer as well."
+msgstr "云元数据地址对每条路由都会被拒绝，无论是已保存的还是新建的。因此也请在网络层限制网关的出站流量。"
+
+#: ../operator/configuration.md:405
+msgid "Experiments tab"
+msgstr "Experiments 标签页"
+
+#: ../operator/configuration.md:407
+msgid ""
+"**Admin → Experiments** holds the experiments. An experiment runs a "
+"sampled share of a model's requests again in shadow, with one part of the"
+" gateway changed, so you can compare it with production. The "
+"**Experiments** view has the kill switch, the two limits every experiment"
+" shares, and the experiments themselves. **Results** compares each "
+"experiment's two arms and lists its samples. Starting an experiment, or "
+"running more, asks you to confirm with a code, your password or a new "
+"single sign-on, as for the other guarded changes. See "
+"[Experiments](experiments.md#the-experiments-tab)."
+msgstr ""
+"**Admin → Experiments** "
+"存放实验。实验把一个模型的一部分抽样请求以影子方式再运行一次，并改动网关的某一部分，让你可以与生产环境比较。**Experiments** "
+"视图包含总开关、所有实验共用的两个上限以及实验本身。**Results** "
+"比较每个实验的两侧并列出其样本。启动实验或让实验运行更多请求时，需要用验证码、你的密码或一次新的单点登录确认，与其他受保护的修改相同。见[实验](experiments.md"
+"#the-experiments-tab)。"
+
+#: ../operator/configuration.md:416
+msgid "Settings tab"
+msgstr "Settings 标签页"
+
+#: ../operator/configuration.md:418
+msgid ""
+"**Admin → Settings** opens on **Overview**, which shows how the site "
+"address, email, sign-up, API access and alerts stand, each with a link to"
+" the tab that changes it. After it comes one tab per topic, under four "
+"headings:"
+msgstr ""
+"**Admin → Settings** 打开时显示 **Overview**，它展示站点地址、邮件、注册、API "
+"访问和告警的状态，每项都附有修改它的标签页链接。之后是每个主题一个标签页，分在四个标题下："
+
+#: ../operator/configuration.md
+msgid "Heading"
+msgstr "标题"
+
+#: ../operator/configuration.md
+msgid "Tabs"
+msgstr "标签页"
+
+#: ../operator/configuration.md
+msgid "**Access**"
+msgstr "**Access**"
+
+#: ../operator/configuration.md
+msgid "Sign-up, Sign-in & security, Usage limits"
+msgstr "Sign-up、Sign-in & security、Usage limits"
+
+#: ../operator/configuration.md
+msgid "**Inference**"
+msgstr "**Inference**"
+
+#: ../operator/configuration.md
+msgid "Providers, Routing, Batches"
+msgstr "Providers、Routing、Batches"
+
+#: ../operator/configuration.md
+msgid "**Monitoring**"
+msgstr "**Monitoring**"
+
+#: ../operator/configuration.md
+msgid "Alerts, Logging & privacy, Analytics"
+msgstr "Alerts、Logging & privacy、Analytics"
+
+#: ../operator/configuration.md
+msgid "**Deployment**"
+msgstr "**Deployment**"
+
+#: ../operator/configuration.md
+msgid "General, Email, Network, Integrations, Backup & restore"
+msgstr "General、Email、Network、Integrations、Backup & restore"
+
+#: ../operator/configuration.md:429
+msgid ""
+"A tab with nothing to set on your gateway isn't listed. Each tab keeps "
+"its tuning settings under **Advanced settings**. A built-in setting is "
+"shown under a plain name with its variable beside it, and the search "
+"finds it by either. Each setting shows whether it's required and whether "
+"it needs a restart."
+msgstr ""
+"在你的网关上没有可设置内容的标签页不会列出。每个标签页把调优用的设置项放在 **Advanced settings** "
+"下。内置设置项以易读的名称显示，旁边标出它的变量名，搜索时用哪一个都能找到。每个设置项都会标明它是否必需、是否需要重启。"
+
+#: ../operator/configuration.md:434
+msgid "How the two layers combine"
+msgstr "两层如何叠加"
+
+#: ../operator/configuration.md:436
+msgid ""
+"Think of the model catalog as the baseline. Stored runtime models, "
+"routes, overrides, weights and availability apply on top of it, and "
+"changing them never edits the catalog."
+msgstr "可以把模型目录看作基线。已保存的运行时模型、路由、覆盖项、权重和可用性叠加在它之上，修改它们从不改动目录本身。"
+
+#: ../operator/configuration.md:440
+msgid "Settings stored in the database"
+msgstr "存储在数据库中的设置项"
+
+#: ../operator/configuration.md:442
+msgid "Confirming a security-relevant change"
+msgstr "确认涉及安全的修改"
+
+#: ../operator/configuration.md:444
+msgid ""
+"Some changes are security-relevant, so Admin asks you to confirm who you "
+"are before it saves them:"
+msgstr "有些修改涉及安全，所以 Admin 会在保存之前请你确认身份："
+
+#: ../operator/configuration.md:447
+msgid "a secret;"
+msgstr "秘密；"
+
+#: ../operator/configuration.md:448
+msgid "an application document;"
+msgstr "应用文档；"
+
+#: ../operator/configuration.md:449
+msgid "a sign-up setting or abuse limit;"
+msgstr "注册设置或防滥用限制；"
+
+#: ../operator/configuration.md:450
+msgid ""
+"a switch that decides who may sign in, whether inference needs a key, "
+"what is logged or what an account may spend."
+msgstr "决定谁能登录、推理是否需要 key、记录哪些内容或账号可以花费多少的开关。"
+
+#: ../operator/configuration.md:453
+msgid ""
+"You confirm with an authenticator code if your account has one, otherwise"
+" with your password. An account that signs in only through single sign-on"
+" signs in there again, which confirms one change within five minutes. "
+"`ADMIN_TOKEN` can't confirm. A save that would need two confirmations "
+"sends nothing, so save such changes one at a time."
+msgstr ""
+"如果你的账号有身份验证器，就用验证码确认，否则用密码。只通过单点登录登录的账号要到那里重新登录，每次登录可在五分钟内确认一项修改。`ADMIN_TOKEN`"
+" 无法用于确认。一次保存如果需要两次确认，就不会发送任何内容，所以请逐项保存这类修改。"
+
+#: ../operator/configuration.md:459
+msgid ""
+"Saves are conditional. If someone else saved after you started editing, "
+"yours is refused and the tab reloads the latest values, keeping your "
+"unsaved changes."
+msgstr "保存是有条件的。如果在你开始编辑之后有人保存过，你的保存会被拒绝，标签页会重新加载最新的值，同时保留你未保存的修改。"
+
+#: ../operator/configuration.md:462
+msgid "Backup and restore"
+msgstr "备份与恢复"
+
+#: ../operator/configuration.md:464
+msgid ""
+"**Backup** exports every application document, setting, provider, runtime"
+" route and override, without secret values. **Backup with secrets** "
+"includes them, after you confirm again."
+msgstr ""
+"**Backup** 导出所有应用文档、设置项、provider、运行时路由和覆盖项，但不含秘密值。**Backup with secrets**"
+" 在你再次确认身份后包含这些秘密值。"
+
+#: ../operator/configuration.md:468
+msgid ""
+"Restore previews the security-relevant changes and applies the bundle in "
+"one transaction. A secret the bundle leaves out keeps its value. A "
+"restore removes stored settings the bundle doesn't name, except the "
+"application documents and the `CATALOG_SECRET_*` credentials; reset those"
+" yourself."
+msgstr ""
+"恢复会先预览涉及安全的修改，再在一个事务中应用整个备份包。备份包中没有的秘密保留原值。恢复会删除备份包中没有提到的已保存设置项，但应用文档和 "
+"`CATALOG_SECRET_*` 凭据除外；这些需要你自己重置。"
+
+#: ../operator/configuration.md:473
+msgid ""
+"This bundle isn't a database backup. To back up accounts, sessions and "
+"request history too, run `make backup BACKUP=/private/path/gateway.dump` "
+"and check it with `make restore-check BACKUP=/private/path/gateway.dump`;"
+" see [Database](database.md#backup)."
+msgstr ""
+"这个备份包不是数据库备份。要同时备份账号、会话和请求历史，请运行 `make backup "
+"BACKUP=/private/path/gateway.dump`，并用 `make restore-check "
+"BACKUP=/private/path/gateway.dump` 检查；见[数据库](database.md#backup)。"
+
+#: ../operator/configuration.md:478
+msgid "When a change applies"
+msgstr "改动何时生效"
+
+#: ../operator/configuration.md:480
+msgid ""
+"Ordinary settings apply within about ten seconds. The model catalog, "
+"routing policy, alert rules and credentials used by catalog routes apply "
+"after a backend restart, and Admin marks them so. Plan restarts with "
+"care: a restart interrupts requests in flight, streams included."
+msgstr ""
+"普通设置项在大约十秒内生效。模型目录、路由策略、告警规则以及目录路由使用的凭据，在重启后端之后生效，Admin "
+"会标明这一点。请谨慎安排重启：重启会中断正在进行的请求，包括流式响应。"
+
+#: ../operator/configuration.md:485
+msgid "Settings that apply without a restart"
+msgstr "无需重启即可生效的设置项"
+
+#: ../operator/configuration.md:487
+msgid ""
+"A live group is a set of settings that every backend process applies "
+"together, without a restart, once an operator has activated it. There's "
+"one group so far, `alerts.runtime`, which holds the alert channel and the"
+" failed-request alert:"
+msgstr ""
+"实时组是一组设置项，由运维人员激活后，每个后端进程会一起应用它们，无需重启。目前只有一个组 "
+"`alerts.runtime`，它包含告警渠道和失败请求告警："
+
+#: ../operator/configuration.md
+msgid "Settings"
+msgstr "设置项"
+
+#: ../operator/configuration.md
+msgid "What they choose"
+msgstr "决定什么"
+
+#: ../operator/configuration.md
+msgid ""
+"`SLACK_ALERTS_WEBHOOK_URL`, `SLACK_WEBHOOK_URL`, "
+"`WECOM_ALERTS_WEBHOOK_URL`"
+msgstr "`SLACK_ALERTS_WEBHOOK_URL`、`SLACK_WEBHOOK_URL`、`WECOM_ALERTS_WEBHOOK_URL`"
+
+#: ../operator/configuration.md
+msgid "The one channel alerts go to"
+msgstr "告警发往的唯一渠道"
+
+#: ../operator/configuration.md
+msgid ""
+"`FAILED_REQUEST_ALERT_THRESHOLD`, `FAILED_REQUEST_ALERT_WINDOW_MINUTES`, "
+"`FAILED_REQUEST_ALERT_COOLDOWN_MINUTES`, `FAILED_REQUEST_ALERT_RATE`, "
+"`FAILED_REQUEST_ALERT_RATE_MIN_COUNT`"
+msgstr "`FAILED_REQUEST_ALERT_THRESHOLD`、`FAILED_REQUEST_ALERT_WINDOW_MINUTES`、`FAILED_REQUEST_ALERT_COOLDOWN_MINUTES`、`FAILED_REQUEST_ALERT_RATE`、`FAILED_REQUEST_ALERT_RATE_MIN_COUNT`"
+
+#: ../operator/configuration.md
+msgid "When the failed-request alert pages"
+msgstr "失败请求告警何时发出"
+
+#: ../operator/configuration.md:496
+msgid ""
+"Once the group is active, a save reaches every process within about ten "
+"seconds. If a process finds two conflicting channels or a value out of "
+"range, it keeps its current values and reports the group invalid. So to "
+"move from Slack to WeCom, clear the Slack webhooks and set the WeCom one "
+"in the same save. Clearing every webhook pauses alerting. The failed-"
+"request alert runs only while `SLACK_WEBHOOK_URL` or "
+"`WECOM_ALERTS_WEBHOOK_URL` is set."
+msgstr ""
+"组激活后，一次保存会在大约十秒内到达每个进程。如果某个进程发现两个渠道冲突或某个值超出范围，它会保留当前的值，并报告该组无效。所以要从 Slack"
+" 换到 WeCom，请在同一次保存中清空 Slack 的 webhook 并填入 WeCom 的。清空所有 webhook 会暂停告警。只有设置了"
+" `SLACK_WEBHOOK_URL` 或 `WECOM_ALERTS_WEBHOOK_URL` 时，失败请求告警才会运行。"
+
+#: ../operator/configuration.md:503
+msgid ""
+"The Alerts category shows, for each registered process, whether it has "
+"applied the saved revision. A process that has been silent for over a "
+"minute counts as unknown. **Applied** doesn't mean a message got through;"
+" use **Send test notification** to check that. `ALERTS_ENABLED` and "
+"`ALERT_RULES` still apply only after a restart."
+msgstr ""
+"Alerts 分类会显示每个已注册进程是否已应用保存的修订版本。超过一分钟没有消息的进程计为未知。**Applied** 并不表示消息已送达；请用"
+" **Send test notification** 检查这一点。`ALERTS_ENABLED` 和 `ALERT_RULES` "
+"仍然只在重启后生效。"
+
+#: ../operator/configuration.md:509
+msgid "Activating a live group"
+msgstr "激活实时配置组"
+
+#: ../operator/configuration.md:511
+msgid ""
+"A group stays inactive, with its settings marked **Restart required**, "
+"until an operator activates it. Activate it once every backend process "
+"runs a build that supports it:"
+msgstr "在运维人员激活之前，组保持未激活状态，其设置项标记为 **Restart required**。等每个后端进程都运行支持该组的版本后再激活："
+
+#: ../operator/configuration.md:515
+msgid ""
+"Deploy the build everywhere, and check that each process registered: "
+"`python -m serving.config.manage live status`."
+msgstr "把新版本部署到所有地方，并检查每个进程都已注册：`python -m serving.config.manage live status`。"
+
+#: ../operator/configuration.md:517
+msgid ""
+"Preview the activation: `python -m serving.config.manage live preview "
+"alerts.runtime`. Values saved while a restart was pending apply as soon "
+"as you activate."
+msgstr ""
+"预览激活的效果：`python -m serving.config.manage live preview "
+"alerts.runtime`。在等待重启期间保存的值，会在激活后立即生效。"
+
+#: ../operator/configuration.md:520
+msgid ""
+"Activate with the version the preview printed and your number of backend "
+"processes: `python -m serving.config.manage live activate alerts.runtime "
+"--expect <epoch>:<revision> --expect-instances <N>`. It refuses if the "
+"configuration changed since the preview, a process doesn't support the "
+"group, or the count differs."
+msgstr ""
+"用预览打印出的版本号和你的后端进程数量激活：`python -m serving.config.manage live activate "
+"alerts.runtime --expect <epoch>:<revision> --expect-instances "
+"<N>`。如果预览之后配置有变化、某个进程不支持该组，或者进程数量不符，它会拒绝执行。"
+
+#: ../operator/configuration.md:525
+msgid "Check `live status` until every process has applied the latest revision."
+msgstr "反复检查 `live status`，直到每个进程都应用了最新的修订版本。"
+
+#: ../operator/configuration.md:527
+msgid ""
+"To turn the group off, run `live deactivate alerts.runtime --expect "
+"<epoch>:<revision>`; running processes keep their last values until they "
+"restart. After you restore a whole database, run `python -m "
+"serving.config.manage live reset-epoch --expect <epoch>:<revision>` so "
+"that every process registers again."
+msgstr ""
+"要停用该组，运行 `live deactivate alerts.runtime --expect "
+"<epoch>:<revision>`；正在运行的进程在重启之前保留最后应用的值。恢复整个数据库之后，请运行 `python -m "
+"serving.config.manage live reset-epoch --expect "
+"<epoch>:<revision>`，让每个进程重新注册。"
+
+#: ../operator/configuration.md:534
+msgid "Without the console"
+msgstr "不通过控制台"
+
+#: ../operator/configuration.md:536
+msgid ""
+"If you can't reach the console, for example after a settings change locks"
+" you out, use the recovery CLI. It reads the same database and applies "
+"the same validation:"
+msgstr "如果你无法进入控制台，例如某次设置修改把你挡在了外面，请使用恢复 CLI。它读取同一个数据库，并执行相同的校验："
+
+#: ../operator/configuration.md:548
+msgid ""
+"A file passed to `document` is imported once, not read at runtime. The "
+"CLI never prints a secret value."
+msgstr "传给 `document` 的文件只导入一次，运行时不会读取它。CLI 从不打印秘密值。"
+
+#: ../operator/configuration.md:551
+msgid ""
+"Give `set` a secret on standard input with `--value-file -` (or in a file"
+" with `--value-file PATH`), never as an argument. An argument is visible "
+"in the process list, on the host as well as in the container, and stays "
+"in shell history. One trailing line ending (LF or CRLF) is dropped, and "
+"an empty or blank value is refused, so an unset variable or an empty pipe"
+" stores nothing. `read -rs` keeps the value off the screen, and `docker "
+"exec` needs `-i`, not `-it`, to pass the pipe through:"
+msgstr ""
+"用 `--value-file -` 从标准输入把秘密值交给 `set`（或用 `--value-file PATH` "
+"放在文件中），绝不要作为参数传入。参数在进程列表中可见（宿主机和容器中都可见），并且会留在 shell 历史里。末尾的一个行结束符（LF 或 "
+"CRLF）会被去掉；空值或只有空白的值会被拒绝，因此未设置的变量或空的管道不会保存任何内容。`read -rs` "
+"让值不显示在屏幕上；`docker exec` 需要用 `-i` 而不是 `-it`，管道才能传进去："
+
+#: ../operator/configuration.md:565
+msgid ""
+"Without a pipe, on a terminal (`docker exec -it ... set KEY --value-file "
+"-`), `set` asks for the value and hides it as you type. A secret given as"
+" an argument is still stored, but with a warning."
+msgstr ""
+"不用管道、在终端上运行时（`docker exec -it ... set KEY --value-file -`），`set` "
+"会提示输入值，并在你输入时隐藏它。以参数形式给出的秘密值仍会被保存，但会显示一条警告。"
+
+#: ../operator/configuration.md:569
+msgid "Missing settings"
+msgstr "缺失的设置项"
+
+#: ../operator/configuration.md:571
+msgid ""
+"When required configuration is missing, the console shows **Ask admin to "
+"configure**. From there, administrators can open Settings or Models, or "
+"create a model in Routing. The gateway never quietly picks a borrowed "
+"provider, model or key."
+msgstr ""
+"缺少必需的配置时，控制台会显示 **Ask admin to configure**。管理员可以从这里打开 Settings 或 "
+"Models，或者在 Routing 中创建模型。网关绝不会悄悄借用别处的 provider、模型或 key。"
+
+#: ../operator/configuration.md:576
+msgid ""
+"A provider key or URL the catalog references never counts as missing. "
+"Until it's set, the route that needs it is skipped (with its model, "
+"unless the route is `optional: true`), and the backend log names it."
+msgstr ""
+"目录引用的 provider key 或 URL 从不算作缺失。在它被设置之前，需要它的路由会被跳过（连同其模型一起，除非该路由是 "
+"`optional: true`），后端日志会写明这一点。"
+
+#: ../operator/configuration.md:580
+msgid "Running with your configuration"
+msgstr "用你自己的配置运行"
+
+#: ../operator/configuration.md:588
+msgid ""
+"`make doctor` diagnoses the services, readiness, schema and missing "
+"configuration; set `ADMIN_ACCESS_TOKEN` for it to also report the running"
+" processes' pending restarts. `make smoke MODEL=<id>` also sends an "
+"inference request to that model. Set `GATEWAY_API_KEY` when it needs "
+"authentication, and keep in mind that it's real inference and uses quota."
+msgstr ""
+"`make doctor` 诊断各服务、就绪状态、数据库 schema 和缺失的配置；设置 `ADMIN_ACCESS_TOKEN` "
+"后，它还会报告运行中进程待执行的重启。`make smoke MODEL=<id>` 还会向该模型发送一次推理请求。需要鉴权时请设置 "
+"`GATEWAY_API_KEY`，并注意这是真实的推理，会消耗额度。"
+
+#: ../operator/configuration.md:594
+msgid "Email and SMS delivery providers"
+msgstr "邮件与短信发送服务"
+
+#: ../operator/configuration.md:596
+msgid ""
+"`EMAIL_PROVIDER` defaults to `smtp` and `SMS_PROVIDER` to `none`. The "
+"built-in mail transports are `smtp` and `cloudflare` (Cloudflare Email "
+"Sending). Neither comes configured, and setup and Admin show only the "
+"selected one's settings. Other providers come from [extension modules"
+"](#extension-providers); a gateway that doesn't load one neither offers "
+"nor lists it. Selecting a provider that isn't available is a "
+"configuration error: delivery never falls back to another."
+msgstr ""
+"`EMAIL_PROVIDER` 默认为 `smtp`，`SMS_PROVIDER` 默认为 `none`。内置的邮件发送方式是 `smtp` 和"
+" `cloudflare`（Cloudflare Email Sending）。两者都不会预先配置，首次设置和 Admin "
+"都只显示所选方式的设置项。其他发送服务来自[扩展模块](#extension-"
+"providers)；没有加载某个服务的网关既不提供它，也不列出它。选择不可用的服务属于配置错误：发送永远不会退回到另一个服务。"
+
+#: ../operator/configuration.md:603
+msgid ""
+"To set up mail, open **Admin → Settings → Email**, choose the service, "
+"then fill in its settings. **Send test email** sends a fixed message "
+"through the saved settings, to an address you enter or to your own. When "
+"mail isn't sent, the console tells you why (settings still missing, an "
+"SMTP server that refused the login or TLS, or what a Cloudflare error "
+"code means), without ever including a credential. Broadcasts record the "
+"same reason for each recipient they didn't reach."
+msgstr ""
+"要设置邮件，打开 **Admin → Settings → Email**，选择服务，然后填写它的设置项。**Send test email** "
+"通过已保存的设置，向你输入的地址或你自己的地址发送一封固定内容的邮件。邮件未发出时，控制台会告诉你原因（仍缺少的设置项、拒绝登录或 TLS 的 "
+"SMTP 服务器，或某个 Cloudflare 错误码的含义），且绝不包含凭据。群发会为每个未送达的收件人记录同样的原因。"
+
+#: ../operator/configuration.md:611
+msgid ""
+"`SMS_AUTH_ENABLED` turns on sign-up, sign-in and binding with a mobile "
+"number, once an SMS provider is configured. A number bound in "
+"**Settings** signs the account in with a code alone. That's why binding "
+"one also asks for the account's password, or a new sign-in at its "
+"identity provider, and tells the account's verified email. The owner "
+"removes a number the same way, which signs out the account's other "
+"sessions; they can't remove it if it's the account's only way in. An "
+"administrator can remove one in **Admin → Users**."
+msgstr ""
+"配置好短信服务后，`SMS_AUTH_ENABLED` 会开启用手机号注册、登录和绑定。在 **Settings** "
+"中绑定的号码仅凭验证码即可登录该账户。所以绑定号码时还需要输入账户密码，或在其身份提供方重新登录一次，并会通知账户已验证的邮箱。账户所有者用同样的方式移除号码，移除时该账户的其他会话会退出登录；如果号码是账户唯一的登录方式，则不能移除。管理员可以在"
+" **Admin → Users** 中移除号码。"
+
+#: ../operator/configuration.md:619
+msgid "SMTP"
+msgstr "SMTP"
+
+#: ../operator/configuration.md:621
+msgid ""
+"The backend checks the server's certificate before it sends the password."
+" Port 465 uses TLS from the first byte; any other `SMTP_PORT` must offer "
+"STARTTLS. The certificate must be valid for `SMTP_HOST` and issued by an "
+"authority the backend trusts. If it isn't, the backend refuses it and the"
+" log says why. For a private authority, set `SSL_CERT_FILE` in the "
+"backend's environment to a bundle that includes it and the system's "
+"authorities."
+msgstr ""
+"后端在发送密码之前会先校验服务器的证书。465 端口从第一个字节起就使用 TLS；其他任何 `SMTP_PORT` 都必须支持 "
+"STARTTLS。证书必须对 `SMTP_HOST` "
+"有效，并由后端信任的证书颁发机构签发。否则后端会拒绝它，日志会写明原因。使用私有证书颁发机构时，请在后端环境中把 `SSL_CERT_FILE` "
+"设为一个同时包含该机构和系统信任机构的证书包。"
+
+#: ../operator/configuration.md:628
+msgid "Cloudflare Email Sending"
+msgstr "Cloudflare Email Sending"
+
+#: ../operator/configuration.md:630
+msgid ""
+"In the Cloudflare dashboard, onboard the sending domain under **Email "
+"Service > Email Sending**."
+msgstr "在 Cloudflare 控制台的 **Email Service > Email Sending** 中接入发件域名。"
+
+#: ../operator/configuration.md:632
+msgid ""
+"Create an API token with the **Email Sending: Edit** permission on that "
+"account."
+msgstr "创建一个对该账户具有 **Email Sending: Edit** 权限的 API 令牌。"
+
+#: ../operator/configuration.md:634
+msgid ""
+"Set `EMAIL_PROVIDER=cloudflare`, `CLOUDFLARE_ACCOUNT_ID` to the account's"
+" Account ID (32 hexadecimal digits) and `CLOUDFLARE_EMAIL_API_TOKEN` to "
+"the token."
+msgstr ""
+"设置 `EMAIL_PROVIDER=cloudflare`，把 `CLOUDFLARE_ACCOUNT_ID` 设为该账户的 Account "
+"ID（32 位十六进制数字），把 `CLOUDFLARE_EMAIL_API_TOKEN` 设为该令牌。"
+
+#: ../operator/configuration.md:637
+msgid ""
+"Set `SMTP_FROM_EMAIL` to an address on that domain. `SMTP_FROM_EMAIL` and"
+" `SMTP_FROM_NAME` are the sender for both built-in transports."
+msgstr ""
+"把 `SMTP_FROM_EMAIL` 设为该域名下的地址。`SMTP_FROM_EMAIL` 和 `SMTP_FROM_NAME` "
+"是两种内置发送方式共用的发件人。"
+
+#: ../operator/configuration.md:640
+msgid ""
+"The token can send mail from every domain on that account, so treat it as"
+" a secret; the configuration API redacts it. Both values are read on "
+"every send, so a rotated token applies at once."
+msgstr "该令牌可以用该账户下所有域名发送邮件，所以请把它当作秘密；配置 API 会隐藏它。两个值都在每次发送时读取，因此轮换后的令牌立即生效。"
+
+#: ../operator/configuration.md:644
+msgid ""
+"A message counts as sent once Cloudflare reports it delivered or queued. "
+"A refusal, bounce or suppressed recipient fails the send, and the log "
+"records Cloudflare's error code. Sends aren't retried, because a timeout "
+"can come after Cloudflare has already accepted the message. On the "
+"Workers Free plan, Cloudflare delivers only to verified addresses."
+msgstr ""
+"Cloudflare 报告邮件已投递或已排队后，即算发送成功。被拒绝、退信或收件人被屏蔽时，发送失败，日志会记录 Cloudflare "
+"的错误码。发送不会重试，因为超时可能发生在 Cloudflare 已经接受邮件之后。在 Workers Free 套餐下，Cloudflare "
+"只向已验证的地址投递。"
+
+#: ../operator/configuration.md:650
+msgid ""
+"The `smtp` transport can also send through Cloudflare, at "
+"`smtp.mx.cloudflare.net`, port 465, user `api_token`, with the token as "
+"the password."
+msgstr ""
+"`smtp` 发送方式也可以经由 Cloudflare 发送：服务器 `smtp.mx.cloudflare.net`，端口 465，用户名 "
+"`api_token`，密码为该令牌。"
+
+#: ../operator/configuration.md:654
+msgid "Extension providers"
+msgstr "扩展发送服务"
+
+#: ../operator/configuration.md:656
+msgid ""
+"A trusted module listed in `BACKEND_EXTENSIONS` can add an email or SMS "
+"provider with `register_email_provider` or `register_sms_provider` "
+"(`serving.utils.delivery`), and its settings with "
+"`register_config_entries` (`serving.config.app_config_registry`). Those "
+"settings get the usual precedence, validation and secret masking, and the"
+" module reads them with `config_value()`."
+msgstr ""
+"列在 `BACKEND_EXTENSIONS` 中的受信任模块，可以用 `register_email_provider` 或 "
+"`register_sms_provider`（`serving.utils.delivery`）添加邮件或短信服务，并用 "
+"`register_config_entries`（`serving.config.app_config_registry`）添加它的设置项。这些设置项同样遵循通常的优先级、校验和秘密隐藏，模块用"
+" `config_value()` 读取它们。"
+
+#: ../operator/configuration.md:663
+msgid "Tencent Cloud SES and SMS"
+msgstr "腾讯云 SES 与短信"
+
+#: ../operator/configuration.md:665
+msgid ""
+"List `serving.integrations.tencent_cloud` in `BACKEND_EXTENSIONS` to add "
+"`EMAIL_PROVIDER=tencent_ses` and `SMS_PROVIDER=tencent`. If your "
+"deployment used Tencent before the module became optional, add it to the "
+"list when you upgrade; the settings are unchanged."
+msgstr ""
+"把 `serving.integrations.tencent_cloud` 列入 `BACKEND_EXTENSIONS`，即可提供 "
+"`EMAIL_PROVIDER=tencent_ses` 和 "
+"`SMS_PROVIDER=tencent`。如果你的部署在该模块变为可选之前就使用腾讯云，升级时要把它加入列表；设置项保持不变。"
+
+#: ../operator/configuration.md
+msgid "For"
+msgstr "用途"
+
+#: ../operator/configuration.md
+msgid "Both"
+msgstr "两者共用"
+
+#: ../operator/configuration.md
+msgid ""
+"`TENCENT_CLOUD_SECRET_ID`, `TENCENT_CLOUD_SECRET_KEY`, and "
+"`TENCENT_CLOUD_TOKEN` for temporary credentials"
+msgstr ""
+"`TENCENT_CLOUD_SECRET_ID`、`TENCENT_CLOUD_SECRET_KEY`，使用临时凭据时还需要 "
+"`TENCENT_CLOUD_TOKEN`"
+
+#: ../operator/configuration.md
+msgid "Email"
+msgstr "邮件"
+
+#: ../operator/configuration.md
+msgid ""
+"`TENCENT_SES_REGION`, `TENCENT_SES_FROM_EMAIL` (approved in that region),"
+" optional `TENCENT_SES_FROM_NAME`"
+msgstr ""
+"`TENCENT_SES_REGION`、`TENCENT_SES_FROM_EMAIL`（需在该地域通过审核），可选的 "
+"`TENCENT_SES_FROM_NAME`"
+
+#: ../operator/configuration.md
+msgid "Email templates"
+msgstr "邮件模板"
+
+#: ../operator/configuration.md
+msgid ""
+"`TENCENT_SES_TEMPLATE_VERIFICATION` and "
+"`TENCENT_SES_TEMPLATE_PASSWORD_RESET` (required for account mail); "
+"`TENCENT_SES_TEMPLATE_APPROVAL`, `TENCENT_SES_TEMPLATE_REJECTION`, "
+"`TENCENT_SES_TEMPLATE_ADMIN_SIGNUP`, `TENCENT_SES_TEMPLATE_NOTICE` (unset"
+" disables)"
+msgstr ""
+"`TENCENT_SES_TEMPLATE_VERIFICATION` 和 "
+"`TENCENT_SES_TEMPLATE_PASSWORD_RESET`（账号邮件必需）；`TENCENT_SES_TEMPLATE_APPROVAL`、`TENCENT_SES_TEMPLATE_REJECTION`、`TENCENT_SES_TEMPLATE_ADMIN_SIGNUP`、`TENCENT_SES_TEMPLATE_NOTICE`（未设置即停用）"
+
+#: ../operator/configuration.md
+msgid "SMS"
+msgstr "短信"
+
+#: ../operator/configuration.md
+msgid "`SMS_REGION`, `SMS_SDK_APP_ID`, `SMS_SIGN_NAME`, `SMS_TEMPLATE_ID`"
+msgstr "`SMS_REGION`、`SMS_SDK_APP_ID`、`SMS_SIGN_NAME`、`SMS_TEMPLATE_ID`"
+
+#: ../operator/configuration.md:677
+msgid ""
+"Reference templates are in "
+"`apps/backend/serving/integrations/tencent_cloud/ses-templates/`. Before "
+"you submit them for approval, replace the example domain with your "
+"console's domain; the verification and reset links must match "
+"`FRONTEND_URL`. Template data is limited to 800 UTF-8 bytes, so an "
+"oversized or HTML-only notice fails; use SMTP for long or free-form HTML "
+"mail. A failed SES send never falls back to SMTP and isn't retried."
+msgstr ""
+"参考模板在 `apps/backend/serving/integrations/tencent_cloud/ses-templates/` "
+"中。提交审核之前，请把示例域名换成你的控制台域名；验证和重置邮件中的链接必须与 `FRONTEND_URL` 一致。模板数据限制为 800 个 "
+"UTF-8 字节，因此过长或只有 HTML 的通知会发送失败；需要长篇或自由格式的 HTML 邮件时请使用 SMTP。SES 发送失败时绝不会退回"
+" SMTP，也不会重试。"
+
+#: ../operator/configuration.md:685
+msgid ""
+"The verification template also carries the link that adds an address to "
+"an account that already exists (**Account Settings → Email Address**), "
+"under a subject that says so. Word it for both cases, as the reference "
+"template is: whoever receives that link didn't sign up, and a welcome "
+"would tell them they had."
+msgstr ""
+"验证模板也用来发送把地址添加到已有账号的链接（**Account Settings → Email "
+"Address**），这类邮件的主题会说明这一点。请让模板的措辞同时适用于两种情况，参考模板就是这样写的：收到这种链接的人并没有注册，欢迎语会让他们以为自己注册了。"
+
+#: ../operator/configuration.md:691
+msgid ""
+"The SMS template takes the code and its lifetime in minutes, in that "
+"order. It sends to mainland China numbers only: set "
+"`SMS_ALLOWED_PREFIXES=+86`, and set `SMS_DEFAULT_COUNTRY_CODE=86` to "
+"accept numbers without a country code. Keep credentials, signatures and "
+"template IDs in deployment configuration, outside source control."
+msgstr ""
+"短信模板依次接收验证码和以分钟计的有效期。它只能发送到中国大陆手机号：请设置 "
+"`SMS_ALLOWED_PREFIXES=+86`；若要接受不带国家代码的号码，再设置 "
+"`SMS_DEFAULT_COUNTRY_CODE=86`。凭据、签名和模板 ID 请放在部署配置中，不要放进源码管理。"
+

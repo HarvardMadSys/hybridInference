@@ -3,7 +3,7 @@
 - 日期：2026-11-23
 - 状态：已撤销（2026-11-29）。本文描述的 `greedy` 路由策略和按引擎登记的队列实现过（#1843、#1844、#1845），之后从代码中删除：对外只保留 `fixed` 和 `nimbus` 两种策略。`fixed` 的 queue-wait offload 保持原样；Cutoff 和 Spillover 两个基线需要引擎的精确 token 数和缓存状态，由引擎旁的 Nimbus 进程运行，不在网关里另做一份。本文只作为设计记录保留，文中的接口在代码里已不存在。
 - 前序设计：[可组合的 Hybrid Routing 设计](2026-09-14-composable-hybrid-routing-design.zh.md)。那份设计把 GreedyRouter 留作未来扩展，本文补上其中不做预测的那一种，见 3.3。
-- 将接替：`FixedRouter` 里的 [queue-wait offload](../../developer/routing.md#queue-wait-offload) 这一个功能。`FixedRouter` 本身保留；offload 在迁移完成后删除，见第 10 节。
+- 将接替：`FixedRouter` 里的 [queue-wait offload](../../operator/routing.md#queue-wait-offload) 这一个功能。`FixedRouter` 本身保留；offload 在迁移完成后删除，见第 10 节。
 - 对齐对象：Nimbus 项目里的 Cutoff 和 Spillover 两个基线，逐项对照见 5.6。
 - 代码参照：`dev` @ `94a693e4`
 
@@ -486,7 +486,7 @@ offload 最终要从 `FixedRouter` 里拿出来，但删除放在最后一步，
 - **路由层。** [offload.py](../../../apps/backend/routing/offload.py)、[engine_wait.py](../../../apps/backend/routing/engine_wait.py)；`FixedRouter` 里与 offload 有关的方法和分支；`eligible_adapters` 里把 offload 路由排到最后的逻辑；队列里按请求挂的旧路径。
 - **服务层。** `serving/config/offload_routes.py`、admin 的 `offload_routes.py` 和它的 schema；启动时创建的策略解析器和 10 秒刷新任务；`provider_routes.py` 里与 offload 有关的各处检查；配置备份里对 `model_offload_route:*` 的校验。
 - **控制台。** Queue offload 面板，以及路由页上与它相关的状态和徽标。
-- **文档。** [routing.md](../../developer/routing.md) 的 Queue-wait offload 一节改写为 `greedy` 和引擎队列；词汇表、添加本地模型、batch 文档里的相关段落；对应的中文翻译。
+- **文档。** [routing.md](../../operator/routing.md) 的 Queue-wait offload 一节改写为 `greedy` 和引擎队列；词汇表、添加本地模型、batch 文档里的相关段落；对应的中文翻译。
 - **测试。** 专门测 offload 策略、engine wait 和 offload admin 接口的后端测试约 8 个文件，前端是 Queue offload 面板的测试和路由页里的部分用例。它们的场景改写成 `greedy` 的测试。队列本身和 Offloaded requests 表的测试保留。
 
 保留不动：`dispatch_watch`、`UpstreamQueueWaitExpired`、请求日志 metadata 里的 `offload` 键、`/admin/recent-requests/offloads` 和它的表格。已存的 `model_offload_route:*` 设置行保留一个回滚窗口后再清理。

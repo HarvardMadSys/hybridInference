@@ -41,7 +41,7 @@ Five checks, each aimed at one way that happens:
 
 Run it against the tree ``make docs`` produces::
 
-    python ops/ci/check_docs_translations.py docs/build/html docs/developer/locale \\
+    python ops/ci/check_docs_translations.py docs/build/html docs/locale \\
         --gettext-dir docs/gettext
 
 Stdlib only: the docs CI job installs Sphinx and nothing else.
@@ -100,9 +100,28 @@ def _po_entries(text: str) -> list[tuple[str, str, str]]:
 # Built HTML that is not a translatable page, so it has no catalog and no
 # translated twin to compare against. Sphinx generates the first three; `404`
 # is the static Cloudflare Pages fallback copied verbatim from
-# `docs/developer/_extra/` by `html_extra_path`, which is why it carries its
+# `docs/_extra/` by `html_extra_path`, which is why it carries its
 # own bilingual text instead of a `.po`.
 NON_PAGE_STEMS = {"genindex", "search", "py-modindex", "404"}
+
+# Build output directories that hold no pages of their own.
+_NON_PAGE_DIRS = {"_static", "_sources", "_downloads", "_images", ".doctrees"}
+
+
+def _source_pages(build_dir: Path, languages: list[str]) -> list[Path]:
+    """Every built page of the root language, as paths relative to ``build_dir``.
+
+    Pages sit in subdirectories (``operator/routing.html``), and each other
+    language is a tree of its own beneath the root, so those trees are skipped.
+    """
+    skip = _NON_PAGE_DIRS | set(languages)
+    pages = []
+    for page in sorted(build_dir.rglob("*.html")):
+        rel = page.relative_to(build_dir)
+        if rel.parts[0] in skip or rel.stem in NON_PAGE_STEMS:
+            continue
+        pages.append(rel)
+    return pages
 
 
 def check_catalogs(locale_dir: Path) -> list[str]:
@@ -123,13 +142,13 @@ def check_catalogs(locale_dir: Path) -> list[str]:
 def check_coverage(build_dir: Path, locale_dir: Path, languages: list[str]) -> list[str]:
     """Report pages a language has no catalog for, which render fully in English."""
     problems = []
-    pages = {p.stem for p in build_dir.glob("*.html")} - NON_PAGE_STEMS
+    pages = {p.with_suffix("").as_posix() for p in _source_pages(build_dir, languages)}
     for lang in languages:
         messages = locale_dir / lang / "LC_MESSAGES"
         if not messages.is_dir():
             problems.append(f"{messages}: no catalogs for a language the site publishes")
             continue
-        have = {p.stem for p in messages.glob("*.po")}
+        have = {p.relative_to(messages).with_suffix("").as_posix() for p in messages.rglob("*.po")}
         for page in sorted(pages - have):
             problems.append(
                 f"{messages}/{page}.po: missing, so the whole page renders in English\n"
@@ -170,7 +189,7 @@ def check_staleness(gettext_dir: Path, locale_dir: Path, languages: list[str]) -
     for pot in sorted(gettext_dir.rglob("*.pot")):
         wanted = {msgid for _, msgid, _ in _po_entries(pot.read_text(encoding="utf-8")) if msgid}
         for lang in languages:
-            po = locale_dir / lang / "LC_MESSAGES" / f"{pot.stem}.po"
+            po = locale_dir / lang / "LC_MESSAGES" / pot.relative_to(gettext_dir).with_suffix(".po")
             if not po.exists():
                 continue  # reported by check_coverage
             have = {msgid for _, msgid, _ in _po_entries(po.read_text(encoding="utf-8")) if msgid}
@@ -202,10 +221,9 @@ def check_structure(build_dir: Path, languages: list[str]) -> list[str]:
         if not lang_dir.is_dir():
             problems.append(f"{lang_dir}: the build produced no such language directory")
             continue
-        for source_page in sorted(build_dir.glob("*.html")):
-            if source_page.stem in NON_PAGE_STEMS:
-                continue
-            translated = lang_dir / source_page.name
+        for rel in _source_pages(build_dir, languages):
+            source_page = build_dir / rel
+            translated = lang_dir / rel
             if not translated.exists():
                 problems.append(f"{translated}: missing from the {lang} build")
                 continue
@@ -234,7 +252,7 @@ def check_structure(build_dir: Path, languages: list[str]) -> list[str]:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("build_dir", type=Path, help="root of the built site (English at its top)")
-    parser.add_argument("locale_dir", type=Path, help="docs/developer/locale")
+    parser.add_argument("locale_dir", type=Path, help="docs/locale")
     parser.add_argument(
         "--gettext-dir",
         type=Path,
