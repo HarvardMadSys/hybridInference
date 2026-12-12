@@ -320,6 +320,28 @@ def _reset_auth_failure_block():
 
 
 @pytest.fixture(autouse=True)
+def _reset_unresolved_hosts():
+    """Let each test's route rebuilds look up every host afresh.
+
+    A rebuild that could not resolve a route's host refuses it again without a
+    lookup for a minute (``serving.servers.routers.admin.provider_routes``), in
+    a process-wide table: without this, a name one test's stand-in resolver
+    failed would stay unresolved for the next test in that worker. The table
+    is empty until the module is imported, so a test that never imports it
+    does not pay for the import here.
+    """
+
+    def forget() -> None:
+        module = sys.modules.get("serving.servers.routers.admin.provider_routes")
+        if module is not None:
+            module.reset_unresolved_host_state()
+
+    forget()
+    yield
+    forget()
+
+
+@pytest.fixture(autouse=True)
 def _unhurried_structured_output_checks(monkeypatch):
     """Let every reply check against a ``response_format`` schema finish.
 

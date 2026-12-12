@@ -6,8 +6,10 @@ import dataclasses
 import json
 import os
 import signal
+import socket
 import time
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -15,6 +17,7 @@ import pytest
 from fastapi import FastAPI, Request
 from httpx import ASGITransport, AsyncClient
 
+from routing.routers import FixedRouter
 from serving.audit import AuditActor, AuditTarget
 from serving.config import app_config
 from serving.config.experiments import (
@@ -37,6 +40,7 @@ from serving.servers.routers.admin import (
 from serving.storage.base import ProviderDefinitionRow, ProviderKeyRow
 from serving.utils import password as password_utils
 from serving.utils.login_rate_limit import reset_login_rate_limit_state
+from tests.fixtures.admin_routes import _compat_adapter
 from tests.fixtures.app_config_store import FakeAppConfigStore, row
 from tests.fixtures.application_documents import seed_models
 
@@ -1661,6 +1665,384 @@ async def test_a_restore_lists_what_silences_alerts_widens_access_or_unguards_a_
         "site_settings:slack_alert_mute:provider_down",
         "site_settings:slack_alerts_snooze_until",
     ]
+
+
+@pytest.mark.asyncio
+async def test_with_private_networks_off_a_restore_cannot_add_or_move_a_route_onto_one(
+    console_admin, monkeypatch
+) -> None:
+    """A restored route is held to the rule Admin applies to a new one.
+
+    A route the restore leaves as it is comes back as it is, the way routes
+    saved before ``ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS`` was turned off keep
+    serving.
+    """
+    client, _store, audit, _account = console_admin
+    op_store = client._transport.app.state.services.operational_store
+    _stock_backup_sources(op_store)
+    op_store.upsert_provider_route_candidate = AsyncMock()
+    op_store.upsert_provider_route_config = AsyncMock()
+    # Saved on the lab's network while private addresses were allowed.
+    op_store.list_all_provider_route_candidates = AsyncMock(return_value=[_route()])
+    bundle = await _exported(client)
+    bundle["provider_keys"][0]["api_key"] = "sk-acme-plaintext-1234"
+    audit.reset_mock()
+
+    def getaddrinfo(*_args, **_kwargs):
+        raise socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution")
+
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+    monkeypatch.setenv("ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS", "0")
+    edit = {
+        "model_id": "chat",
+        "route_id": "chat:api",
+        "provider": "acme",
+        "base_url": "http://10.0.0.7:8000/v1",
+        "provider_model_id": "acme-chat",
+        "deployment_type": "self_hosted",
+    }
+
+    for candidates, configs, refused in (
+        # A route added on the lab's network, the saved one moved within it,
+        # one whose host does not resolve, and an edit of a catalog route.
+        ([_route(), _route(route_id="r2")], [], "provider_route_candidates:chat/r2"),
+        ([_route(base_url="http://10.0.0.6:8000/v1")], [], "provider_route_candidates:chat/r1"),
+        (
+            [_route(), _route(route_id="r3", base_url="http://gpu-box.lab.example:8000/v1")],
+            [],
+            "provider_route_candidates:chat/r3",
+        ),
+        ([_route()], [edit], "provider_route_configs:chat/chat:api"),
+    ):
+        changed = {
+            **bundle,
+            "provider_route_candidates": candidates,
+            "provider_route_configs": configs,
+        }
+        for path, body in (
+            ("/admin/config/restore/preview", changed),
+            (
+                "/admin/config/restore",
+                {**changed, "confirm_security_changes": [refused], "password": ADMIN_PASSWORD},
+            ),
+        ):
+            response = await client.post(path, headers=AUTH, json=body)
+            assert response.status_code == 422, (path, response.text)
+            detail = response.json()["detail"]
+            assert detail.startswith(
+                "Nothing was restored: while ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS=0"
+            ), detail
+            assert refused in detail
+    op_store.upsert_provider_route_candidate.assert_not_awaited()
+    op_store.upsert_provider_route_config.assert_not_awaited()
+    audit.assert_not_awaited()
+
+    # The saved route as it is, and a route added on a public address, restore.
+    bundle["provider_route_candidates"] = [
+        _route(),
+        _route(route_id="r2", base_url="https://93.184.216.34/v1"),
+    ]
+    preview = await client.post("/admin/config/restore/preview", headers=AUTH, json=bundle)
+    assert preview.status_code == 200, preview.text
+    changes = preview.json()["security_changes"]
+    assert changes == ["provider_route_candidates:chat/r2"]
+    restored = await client.post(
+        "/admin/config/restore",
+        headers=AUTH,
+        json={**bundle, "confirm_security_changes": changes, "password": ADMIN_PASSWORD},
+    )
+    assert restored.status_code == 200, restored.text
+    assert [
+        (call.args[1], call.args[5])
+        for call in op_store.upsert_provider_route_candidate.await_args_list
+    ] == [("r1", "http://10.0.0.5:8000/v1"), ("r2", "https://93.184.216.34/v1")]
+
+
+@pytest.mark.asyncio
+async def test_with_private_networks_off_a_restore_cannot_bring_back_a_deleted_route_on_one(
+    console_admin, monkeypatch
+) -> None:
+    """A deleted route brought back on its saved edit is checked as Restore in Admin checks it.
+
+    Left deleted, the route and its edit restore as they are.
+    """
+    client, _store, audit, _account = console_admin
+    op_store = client._transport.app.state.services.operational_store
+    _stock_backup_sources(op_store)
+    op_store.upsert_provider_route_config = AsyncMock()
+    # Edited onto the lab's network while private addresses were allowed, then deleted.
+    edit = {
+        "model_id": "chat",
+        "route_id": "chat:api",
+        "provider": "acme",
+        "base_url": "http://10.0.0.7:8000/v1",
+        "provider_model_id": "acme-chat",
+        "deployment_type": "self_hosted",
+    }
+    deleted = {"model_id": "chat", "route_id": "chat:api", "disabled": False, "removed": True}
+    op_store.list_all_provider_route_configs = AsyncMock(return_value=[edit])
+    op_store.list_all_provider_route_states = AsyncMock(return_value=[deleted])
+    bundle = await _exported(client)
+    bundle["provider_keys"][0]["api_key"] = "sk-acme-plaintext-1234"
+    assert bundle["provider_route_states"] == [deleted]
+    audit.reset_mock()
+    monkeypatch.setenv("ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS", "0")
+
+    kept = await client.post("/admin/config/restore/preview", headers=AUTH, json=bundle)
+    assert kept.status_code == 200, kept.text
+    assert kept.json()["security_changes"] == []
+
+    back = {**bundle, "provider_route_states": []}
+    for path, body in (
+        ("/admin/config/restore/preview", back),
+        (
+            "/admin/config/restore",
+            {**back, "confirm_security_changes": [], "password": ADMIN_PASSWORD},
+        ),
+    ):
+        response = await client.post(path, headers=AUTH, json=body)
+        assert response.status_code == 422, (path, response.text)
+        detail = response.json()["detail"]
+        assert detail.startswith(
+            "Nothing was restored: while ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS=0"
+        ), detail
+        assert "provider_route_configs:chat/chat:api" in detail
+    op_store.upsert_provider_route_config.assert_not_awaited()
+    audit.assert_not_awaited()
+
+
+def _no_name_resolves(*_args, **_kwargs):
+    raise socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    [{"deployment_type": "provider_api"}, {"api_key_id": None}],
+    ids=["deployment_type", "key"],
+)
+async def test_with_private_networks_off_a_restore_may_change_a_private_route_it_leaves_in_place(
+    console_admin, monkeypatch, change
+) -> None:
+    """Admin checks a Base URL only for a route it moves, and so does a restore.
+
+    The change is still one to confirm; the route's Base URL is not checked.
+    """
+    client, _store, audit, _account = console_admin
+    op_store = client._transport.app.state.services.operational_store
+    _stock_backup_sources(op_store)
+    op_store.upsert_provider_route_candidate = AsyncMock()
+    # Saved on the lab's network while private addresses were allowed.
+    op_store.list_all_provider_route_candidates = AsyncMock(return_value=[_route()])
+    bundle = await _exported(client)
+    bundle["provider_keys"][0]["api_key"] = "sk-acme-plaintext-1234"
+    bundle["provider_route_candidates"] = [_route(**change)]
+    audit.reset_mock()
+    monkeypatch.setattr(socket, "getaddrinfo", _no_name_resolves)
+    monkeypatch.setenv("ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS", "0")
+
+    preview = await client.post("/admin/config/restore/preview", headers=AUTH, json=bundle)
+
+    assert preview.status_code == 200, preview.text
+    changes = preview.json()["security_changes"]
+    assert changes == ["provider_route_candidates:chat/r1"]
+    restored = await client.post(
+        "/admin/config/restore",
+        headers=AUTH,
+        json={**bundle, "confirm_security_changes": changes, "password": ADMIN_PASSWORD},
+    )
+    assert restored.status_code == 200, restored.text
+    [call] = op_store.upsert_provider_route_candidate.await_args_list
+    assert (call.args[1], call.args[5]) == ("r1", "http://10.0.0.5:8000/v1")
+    audit.assert_awaited()
+
+    # Moved within the lab's network, it is checked, and refused.
+    bundle["provider_route_candidates"] = [_route(base_url="http://10.0.0.6:8000/v1", **change)]
+    moved = await client.post("/admin/config/restore/preview", headers=AUTH, json=bundle)
+    assert moved.status_code == 422, moved.text
+    assert "provider_route_candidates:chat/r1" in moved.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_with_private_networks_off_a_restore_may_edit_a_route_on_its_catalog_target(
+    console_admin, monkeypatch
+) -> None:
+    """The catalog's targets are not the switch's to refuse, in Admin or in a restore.
+
+    An edit that keeps its catalog route's provider and Base URL restores
+    unchecked, whether or not it brings the deleted route back; one that moves
+    the route is checked.
+    """
+    client, _store, audit, _account = console_admin
+    services = client._transport.app.state.services
+    op_store = services.operational_store
+    _stock_backup_sources(op_store)
+    op_store.upsert_provider_route_config = AsyncMock()
+    # The catalog serves the route from the lab's network; it has no edit, and is deleted.
+    services.router = FixedRouter()
+    services.router.register_route(
+        "chat",
+        [
+            (
+                _compat_adapter(
+                    model_id="chat",
+                    provider="acme",
+                    endpoint_id="chat:api",
+                    base_url="http://10.0.0.7:8000/v1",
+                    provider_model_id="acme-chat",
+                ),
+                1.0,
+            )
+        ],
+    )
+    deleted = {"model_id": "chat", "route_id": "chat:api", "disabled": False, "removed": True}
+    op_store.list_all_provider_route_configs = AsyncMock(return_value=[])
+    op_store.list_all_provider_route_states = AsyncMock(return_value=[deleted])
+    bundle = await _exported(client)
+    bundle["provider_keys"][0]["api_key"] = "sk-acme-plaintext-1234"
+    audit.reset_mock()
+    monkeypatch.setattr(socket, "getaddrinfo", _no_name_resolves)
+    monkeypatch.setenv("ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS", "0")
+    edit = {
+        "model_id": "chat",
+        "route_id": "chat:api",
+        "provider": "acme",
+        "base_url": "http://10.0.0.7:8000/v1",
+        "provider_model_id": "acme-chat-tuned",
+        "deployment_type": "self_hosted",
+    }
+    label = "provider_route_configs:chat/chat:api"
+
+    # Kept deleted, and brought back.
+    for states in ([deleted], []):
+        changed = {**bundle, "provider_route_configs": [edit], "provider_route_states": states}
+        preview = await client.post("/admin/config/restore/preview", headers=AUTH, json=changed)
+        assert preview.status_code == 200, (states, preview.text)
+        assert preview.json()["security_changes"] == [label]
+
+    moved = {
+        **bundle,
+        "provider_route_configs": [{**edit, "base_url": "http://10.0.0.8:8000/v1"}],
+        "provider_route_states": [],
+    }
+    refused = await client.post("/admin/config/restore/preview", headers=AUTH, json=moved)
+    assert refused.status_code == 422, refused.text
+    assert label in refused.json()["detail"]
+
+    restored = await client.post(
+        "/admin/config/restore",
+        headers=AUTH,
+        json={
+            **bundle,
+            "provider_route_configs": [edit],
+            "provider_route_states": [],
+            "confirm_security_changes": [label],
+            "password": ADMIN_PASSWORD,
+        },
+    )
+    assert restored.status_code == 200, restored.text
+    [call] = op_store.upsert_provider_route_config.await_args_list
+    assert "http://10.0.0.7:8000/v1" in call.args
+    audit.assert_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_route_deleted_during_a_restore_is_not_brought_back_unchecked(
+    console_admin, monkeypatch
+) -> None:
+    """What a restore would move is worked out again in its transaction.
+
+    The plan left the edit unchecked, since the stored row holds it. Deleted
+    since, the route would come back on it, so the restore is refused, without
+    looking a host up inside the transaction.
+    """
+    client, _store, audit, _account = console_admin
+    op_store = client._transport.app.state.services.operational_store
+    _stock_backup_sources(op_store)
+    op_store.upsert_provider_route_config = AsyncMock()
+    # Edited onto the lab's network while private addresses were allowed.
+    edit = {
+        "model_id": "chat",
+        "route_id": "chat:api",
+        "provider": "acme",
+        "base_url": "http://gpu-box.lab.example:8000/v1",
+        "provider_model_id": "acme-chat",
+        "deployment_type": "self_hosted",
+    }
+    states: list[dict[str, Any]] = []
+    op_store.list_all_provider_route_configs = AsyncMock(return_value=[edit])
+    op_store.list_all_provider_route_states = AsyncMock(side_effect=lambda: list(states))
+    bundle = await _exported(client)
+    bundle["provider_keys"][0]["api_key"] = "sk-acme-plaintext-1234"
+    audit.reset_mock()
+    lookups: list[str] = []
+
+    def getaddrinfo(host, *_args, **_kwargs):
+        lookups.append(host)
+        raise socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution")
+
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+    monkeypatch.setenv("ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS", "0")
+    preview = await client.post("/admin/config/restore/preview", headers=AUTH, json=bundle)
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["security_changes"] == []
+
+    real_restore_rows = app_config.restore_rows
+
+    async def restore_rows_after_a_deletion_elsewhere(*args, **kwargs):
+        # Another administrator deletes the route after the plan, before the lock.
+        states.append({"model_id": "chat", "route_id": "chat:api", "removed": True})
+        return await real_restore_rows(*args, **kwargs)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(app_config, "restore_rows", restore_rows_after_a_deletion_elsewhere)
+        response = await client.post("/admin/config/restore", headers=AUTH, json=bundle)
+
+    assert response.status_code == 409, response.text
+    detail = response.json()["detail"]
+    assert "provider_route_configs:chat/chat:api" in detail
+    assert "Nothing was restored" in detail
+    op_store.upsert_provider_route_config.assert_not_awaited()
+    audit.assert_not_awaited()
+    assert lookups == []
+
+
+@pytest.mark.asyncio
+async def test_the_restore_recheck_tells_apart_routes_that_share_a_label(monkeypatch) -> None:
+    """Model and route ids may hold a "/", so two routes can share a label.
+
+    The plan checked the route of model ``lab/chat``. That of model ``lab``,
+    which the restore would move too, was not checked, so it is named.
+    """
+    monkeypatch.setenv("ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS", "0")
+    domain = "provider_route_candidates"
+    checked = SimpleNamespace(
+        model_id="lab/chat", route_id="gpu", provider="acme", base_url="http://10.0.0.7:8000/v1"
+    )
+    unchecked = SimpleNamespace(
+        model_id="lab", route_id="chat/gpu", provider="acme", base_url="http://10.0.0.8:8000/v1"
+    )
+    label = config_backup_routes._route_label(domain, checked)
+    assert label == config_backup_routes._route_label(domain, unchecked)
+    payload = SimpleNamespace(
+        provider_route_candidates=[checked, unchecked],
+        provider_route_configs=[],
+        provider_route_states=[],
+    )
+    op_store = SimpleNamespace(
+        list_all_provider_route_states=AsyncMock(return_value=[]),
+        list_all_provider_route_candidates=AsyncMock(return_value=[]),
+        list_all_provider_route_configs=AsyncMock(return_value=[]),
+    )
+
+    named = await config_backup_routes._unchecked_moved_routes(
+        payload,
+        op_store,
+        None,
+        frozenset({config_backup_routes._route_key(domain, checked)}),
+    )
+
+    assert named == [label]
 
 
 @pytest.mark.asyncio
