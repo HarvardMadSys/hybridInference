@@ -9,7 +9,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: HybridInference \n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-09 12:27+0000\n"
+"POT-Creation-Date: 2026-12-11 18:30-0500\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: zh_CN\n"
@@ -58,11 +58,20 @@ msgstr ""
 
 #: ../developer/add-local-model.md:26
 msgid ""
+"These commands start the server with its defaults. Before you serve "
+"users, start it with the model's full context window if the KV cache can "
+"hold it, and with the reasoning parser and the tool-call parser the model"
+" card names. Then test its output, as the [Checklist for a new model"
+"](adding-models.md#checklist-for-a-new-model) describes."
+msgstr "这些命令以默认设置启动服务器。在为用户提供服务之前，请加上模型卡要求的推理解析器和工具调用解析器来启动它；如果 KV cache 容纳得下，还要使用模型的完整上下文窗口。然后按[新模型检查清单](adding-models.md#checklist-for-a-new-model)测试它的输出。"
+
+#: ../developer/add-local-model.md:33
+msgid ""
 "Check the server before registering it. Local servers usually need no API"
 " key:"
 msgstr "注册之前先检查服务器。本地服务器通常不需要 API key："
 
-#: ../developer/add-local-model.md:39
+#: ../developer/add-local-model.md:46
 msgid ""
 "A gateway in Docker reaches the host at "
 "`http://host.docker.internal:<port>`; a gateway running directly on the "
@@ -74,11 +83,11 @@ msgstr ""
 "`http://localhost:<port>`。服务器在另一台机器上时，见[另一台机器上的服务器](#a-server-on-another-"
 "machine)。"
 
-#: ../developer/add-local-model.md:44
+#: ../developer/add-local-model.md:51
 msgid "Step 2: Register the model"
 msgstr "第 2 步：注册模型"
 
-#: ../developer/add-local-model.md:46
+#: ../developer/add-local-model.md:53
 msgid ""
 "Create the model in **Admin → Routing → Create model** with a route to "
 "the server; it applies at once. For aliases or other metadata, add an "
@@ -91,51 +100,57 @@ msgstr ""
 "列表中加入一个条目（见[模型注册表在哪里](adding-models.md#where-your-model-registry-"
 "lives)），并在 Admin 标记 **Restart required** 时运行 `make restart s=backend`："
 
-#: ../developer/add-local-model.md:103
+#: ../developer/add-local-model.md:110
 msgid "For a local server, check these fields:"
 msgstr "对于本地服务器，请检查这些字段："
 
-#: ../developer/add-local-model.md:105
+#: ../developer/add-local-model.md:112
 msgid "`id`: the name clients send as `model`. Keep it short and stable."
 msgstr "`id`：客户端作为 `model` 发送的名称。保持简短、稳定。"
 
-#: ../developer/add-local-model.md:106
+#: ../developer/add-local-model.md:113
 msgid "`route[].kind`: `vllm`, `sglang`, `ollama` or `openai_compat`."
 msgstr "`route[].kind`：`vllm`、`sglang`、`ollama` 或 `openai_compat`。"
 
-#: ../developer/add-local-model.md:107
+#: ../developer/add-local-model.md:114
 msgid ""
 "`base_url`: the server root, with or without `/v1`; the adapter appends "
 "`/chat/completions`."
 msgstr "`base_url`：服务器根地址，带不带 `/v1` 都可以；adapter 会追加 `/chat/completions`。"
 
-#: ../developer/add-local-model.md:109
+#: ../developer/add-local-model.md:116
 msgid ""
 "`provider_model_id`: the name the runtime serves (`--served-model-name`, "
 "the Ollama tag)."
 msgstr "`provider_model_id`：运行时对外提供的模型名称（`--served-model-name`、Ollama 标签）。"
 
-#: ../developer/add-local-model.md:111
+#: ../developer/add-local-model.md:118
 msgid ""
 "`supported_params`, `supports_tools`, `supports_structured_output`: only "
 "what the runtime supports."
 msgstr "`supported_params`、`supports_tools`、`supports_structured_output`：只写运行时真正支持的内容。"
 
-#: ../developer/add-local-model.md:113
+#: ../developer/add-local-model.md:120
 msgid "`aliases`: must not collide with another model's `id` or aliases."
 msgstr "`aliases`：不能与其他模型的 `id` 或别名冲突。"
 
-#: ../developer/add-local-model.md:115
+#: ../developer/add-local-model.md:121
+msgid ""
+"`required_role`: `admin` while you test. The entry above has none, so "
+"with no price and a local engine it is open to `free` accounts at once."
+msgstr "`required_role`：测试期间设为 `admin`。上面的条目没有设置它，又没有定价、使用的是本地引擎，所以会立即向 `free` 账户开放。"
+
+#: ../developer/add-local-model.md:124
 msgid ""
 "Every field is in the [Configuration Reference](adding-models.md"
 "#configuration-reference)."
 msgstr "全部字段见[配置参考](adding-models.md#configuration-reference)。"
 
-#: ../developer/add-local-model.md:118
+#: ../developer/add-local-model.md:127
 msgid "Naming a route in the dashboard"
 msgstr "在仪表盘中命名路由"
 
-#: ../developer/add-local-model.md:120
+#: ../developer/add-local-model.md:129
 msgid ""
 "A route's dashboard label defaults to its `kind`. Every provider-scoped "
 "admin view (Token Usage, Provider Performance, Provider Observability, "
@@ -149,7 +164,7 @@ msgstr ""
 "注册表）都按这个标签分组，`api_logs.provider` 记录的也是它。因此两台都以 `kind: vllm` "
 "提供服务的机器会共用一行。为每条路由设置各自的标签，还可以加上显示名称："
 
-#: ../developer/add-local-model.md:149
+#: ../developer/add-local-model.md:158
 msgid ""
 "The dashboard then shows `Local box A · local-a` and `Local box B · "
 "local-b` as separate providers, each with its own metrics and enable "
@@ -164,7 +179,7 @@ msgstr ""
 "#routes-and-providers)（连同它的熔断器、延迟历史和权重覆盖）都不变，API key 仍按 kind 汇入同一个池，所以一个 "
 "`LOCAL_API_KEY` 就能服务两台机器。"
 
-#: ../developer/add-local-model.md:156
+#: ../developer/add-local-model.md:165
 msgid ""
 "A label is lowercase letters, digits, `-` or `_`, at most 64 characters, "
 "and may not reuse a built-in provider's name (`vllm`, `zai`, "
@@ -172,31 +187,37 @@ msgid ""
 "reporting and disable switch. Admin refuses such a catalog. A stored one "
 "registers no catalog model, and the backend logs `The model catalog "
 "(MODEL_CATALOG in Admin > Routing > Models) was not registered: …`."
-msgstr "标签只能由小写字母、数字、`-` 或 `_` 组成，最多 64 个字符，并且不能使用内置 provider 的名称（`vllm`、`zai`、`openrouter` 等），否则它的流量会并入那个 provider 的统计和禁用开关。Admin 会拒绝这样的模型目录。如果已存储的目录中有这种标签，目录中的模型一个都不会注册，后端会记录 `The model catalog (MODEL_CATALOG in Admin > Routing > Models) was not registered: …`。"
+msgstr ""
+"标签只能由小写字母、数字、`-` 或 `_` 组成，最多 64 个字符，并且不能使用内置 provider "
+"的名称（`vllm`、`zai`、`openrouter` 等），否则它的流量会并入那个 provider 的统计和禁用开关。Admin "
+"会拒绝这样的模型目录。如果已存储的目录中有这种标签，目录中的模型一个都不会注册，后端会记录 `The model catalog "
+"(MODEL_CATALOG in Admin > Routing > Models) was not registered: …`。"
 
-#: ../developer/add-local-model.md:162
+#: ../developer/add-local-model.md:171
 msgid "`provider_display_name` alone renames a provider without splitting it."
 msgstr "单独设置 `provider_display_name` 可以给 provider 改名，而不拆分它。"
 
-#: ../developer/add-local-model.md:163
+#: ../developer/add-local-model.md:172
 msgid ""
 "If a custom provider created in Routing → Providers already uses the "
 "label, it keeps its keys and target and the backend logs the clash as an "
 "error at startup. Rename the label."
-msgstr "如果在 Routing → Providers 中创建的自定义 provider 已经用了这个标签，它保留自己的 key 和目标地址，后端会在启动时把冲突记为错误。请给路由换一个标签。"
+msgstr ""
+"如果在 Routing → Providers 中创建的自定义 provider 已经用了这个标签，它保留自己的 key "
+"和目标地址，后端会在启动时把冲突记为错误。请给路由换一个标签。"
 
-#: ../developer/add-local-model.md:166
+#: ../developer/add-local-model.md:175
 msgid ""
 "Rows already written keep their old label until they age out of "
 "`provider_hourly_stats` after 30 days, so charts show both labels for a "
 "while."
 msgstr "已经写入的记录保留旧标签，直到 30 天后从 `provider_hourly_stats` 中过期，所以图表会有一段时间同时显示两个标签。"
 
-#: ../developer/add-local-model.md:169
+#: ../developer/add-local-model.md:178
 msgid "Step 3: Add a remote fallback (optional)"
 msgstr "第 3 步：添加远程回退（可选）"
 
-#: ../developer/add-local-model.md:171
+#: ../developer/add-local-model.md:180
 msgid ""
 "Add a second route with a small weight. With `0.01`, the fallback takes "
 "about one request in a hundred first, plus every request that fails on "
@@ -206,21 +227,31 @@ msgstr ""
 "添加第二条权重很小的路由。权重为 `0.01` 时，回退路由大约会首先接收百分之一的请求，此外还会接收所有在本地服务器上失败的请求。权重为 `0`"
 " 的路由永远不会使用，连回退也不会用。"
 
-#: ../developer/add-local-model.md:203
+#: ../developer/add-local-model.md:212
 msgid ""
 "`config/examples/models.openrouter.json` has a working local-first entry "
 "built this way."
 msgstr "`config/examples/models.openrouter.json` 中有一个按这种方式构建、可以直接使用的本地优先条目。"
 
-#: ../developer/add-local-model.md:206
+#: ../developer/add-local-model.md:215
 msgid "Step 4: Verify through the gateway"
 msgstr "第 4 步：通过网关验证"
 
-#: ../developer/add-local-model.md:208
+#: ../developer/add-local-model.md:217
+msgid ""
+"These requests show that the route answers. The [Checklist for a new "
+"model](adding-models.md#checklist-for-a-new-model) covers whether its "
+"answers are right and whether the declared limits and capabilities hold. "
+"While the model is admin-only, send every request below with an "
+"administrator's gateway API key, the `/v1/models` request included. Other"
+" callers get `404` for the model, and their `/v1/models` leaves it out."
+msgstr "这些请求只能说明路由有响应。[新模型检查清单](adding-models.md#checklist-for-a-new-model)涵盖它的回答是否正确，以及声明的上限和能力是否成立。模型只对管理员开放期间，下面的每个请求都要用管理员的网关 API key 发送，`/v1/models` 请求也不例外。其他调用方请求这个模型会得到 `404`，他们的 `/v1/models` 中也没有它。"
+
+#: ../developer/add-local-model.md:224
 msgid "`GET /v1/models` answers without a key:"
 msgstr "`GET /v1/models` 不需要 key："
 
-#: ../developer/add-local-model.md:214
+#: ../developer/add-local-model.md:230
 msgid ""
 "`POST /v1/chat/completions` returns `401` without a gateway API key (the "
 "key your gateway issued, not the local server's), unless the backend runs"
@@ -229,21 +260,21 @@ msgstr ""
 "`POST /v1/chat/completions` 在没有网关 API key（网关签发的 key，不是本地服务器的）时返回 "
 "`401`，除非后端以 `USER_AUTH_ENABLED=false` 运行："
 
-#: ../developer/add-local-model.md:231
+#: ../developer/add-local-model.md:247
 msgid "Test streaming:"
 msgstr "流式测试："
 
-#: ../developer/add-local-model.md:245
+#: ../developer/add-local-model.md:261
 msgid "A server on another machine"
 msgstr "另一台机器上的服务器"
 
-#: ../developer/add-local-model.md:247
+#: ../developer/add-local-model.md:263
 msgid ""
 "Keep a model server on another machine off the public internet, and point"
 " the route at its private address:"
 msgstr "不要把另一台机器上的模型服务器暴露到公网，让路由指向它的私有地址："
 
-#: ../developer/add-local-model.md:264
+#: ../developer/add-local-model.md:280
 msgid ""
 "`deployment_type: self_hosted` marks the route as an engine you operate "
 "even though its address is remote. It skips the provider-key concurrency "
@@ -256,7 +287,7 @@ msgstr ""
 "并发限制，并让已配置的[引擎队列上限](routing.md#engine-queue-"
 "limit)作用于它的流式请求；它本身不会开启队列卸载。在网关容器内，`localhost` 指的是容器本身，而不是模型服务器。"
 
-#: ../developer/add-local-model.md:270
+#: ../developer/add-local-model.md:286
 msgid ""
 "In **Admin → Routing** you can set the deployment type when you create or"
 " repoint a route, or change it later. **Self-hosted engine** does not "
@@ -271,23 +302,23 @@ msgstr ""
 "**Auto**，除非你重新选择。如果已保存的覆盖在启动时无法应用（例如它的目标地址不再通过 base URL 检查），路由会显示 "
 "**Override not applied**，直到你编辑它或重置它的配置。"
 
-#: ../developer/add-local-model.md:277
+#: ../developer/add-local-model.md:293
 msgid ""
 "You can also forward the port to the gateway host with an SSH reverse "
 "tunnel, run on the model host:"
 msgstr "也可以在模型主机上运行 SSH 反向隧道，把端口转发到网关主机："
 
-#: ../developer/add-local-model.md:285
+#: ../developer/add-local-model.md:301
 msgid ""
 "The route then targets `http://127.0.0.1:8001/v1`. Check it from the "
 "gateway host first:"
 msgstr "这样路由的目标就是 `http://127.0.0.1:8001/v1`。先在网关主机上检查："
 
-#: ../developer/add-local-model.md:292
+#: ../developer/add-local-model.md:308
 msgid "Serving from an HPC cluster"
 msgstr "从 HPC 集群提供模型"
 
-#: ../developer/add-local-model.md:294
+#: ../developer/add-local-model.md:310
 msgid ""
 "On a cluster behind a batch scheduler (Slurm, PBS, LSF), each allocation "
 "gives you a different compute node for a few hours. The node is usually "
@@ -300,33 +331,33 @@ msgstr ""
 "在由批处理调度器（Slurm、PBS、LSF）管理的集群上，每次申请都会分到一个不同的计算节点，只能用几个小时。网关通常访问不到这个节点，节点往往也连不上容器镜像仓库，而且占用期间一直在花钱或消耗排队优先级。因此让服务器绑定节点的回环地址，用"
 " SSH 反向隧道把它接到网关主机上一个固定的回环端口，路由指向这个端口。换一次申请只需要重开隧道，永远不用改模型目录。"
 
-#: ../developer/add-local-model.md:312
+#: ../developer/add-local-model.md:328
 msgid ""
 "Every scheduler flag, path and port below is a placeholder. Partitions, "
 "GPU resource names, walltime limits and the container runtime differ per "
 "site."
 msgstr "下面的调度器参数、路径和端口都是占位符。分区、GPU 资源名称、运行时长上限和容器运行时因站点而异。"
 
-#: ../developer/add-local-model.md:315
+#: ../developer/add-local-model.md:331
 msgid "1. Allocate a node"
 msgstr "1\\. 申请节点"
 
-#: ../developer/add-local-model.md:317
+#: ../developer/add-local-model.md:333
 msgid "With Slurm:"
 msgstr "使用 Slurm 时："
 
-#: ../developer/add-local-model.md:328
+#: ../developer/add-local-model.md:344
 msgid ""
 "Note the job ID (to release the allocation) and the node name (to log "
 "in). The node name changes with every allocation, so never put it in the "
 "catalog."
 msgstr "记下作业 ID（用于释放申请）和节点名称（用于登录）。节点名称每次申请都会变，所以不要把它写进模型目录。"
 
-#: ../developer/add-local-model.md:336
+#: ../developer/add-local-model.md:352
 msgid "2. Make the container image available offline"
 msgstr "2\\. 让容器镜像可以离线使用"
 
-#: ../developer/add-local-model.md:338
+#: ../developer/add-local-model.md:354
 msgid ""
 "Compute nodes often have no outbound network. Pull the image where there "
 "is network, save it to shared storage and load it on the node. Pin an "
@@ -335,15 +366,15 @@ msgstr ""
 "计算节点通常没有出站网络。在有网络的地方拉取镜像，保存到共享存储，再在节点上加载。固定准确的标签或摘要，不要用 "
 "`:latest`，这样每次加载的都是同一个镜像："
 
-#: ../developer/add-local-model.md:353
+#: ../developer/add-local-model.md:369
 msgid "`docker save` and `docker load` take the same arguments."
 msgstr "`docker save` 和 `docker load` 接受相同的参数。"
 
-#: ../developer/add-local-model.md:355
+#: ../developer/add-local-model.md:371
 msgid "3. Start the model server"
 msgstr "3\\. 启动模型服务器"
 
-#: ../developer/add-local-model.md:373
+#: ../developer/add-local-model.md:389
 msgid ""
 "`--publish 127.0.0.1:8000:8000` keeps the server off the cluster network."
 " A bare `-p 8000:8000` exposes it, unauthenticated, to every machine on "
@@ -352,23 +383,23 @@ msgstr ""
 "`--publish 127.0.0.1:8000:8000` 让服务器不暴露到集群网络上。直接写 `-p 8000:8000` "
 "会把它在没有任何认证的情况下暴露给集群网络上的每一台机器。"
 
-#: ../developer/add-local-model.md:376
+#: ../developer/add-local-model.md:392
 msgid ""
 "`--host 0.0.0.0` is the container's interface. Binding `127.0.0.1` inside"
 " the container would leave the published port answering nothing."
 msgstr "`--host 0.0.0.0` 指的是容器的网络接口。如果在容器内绑定 `127.0.0.1`，发布出来的端口将不会有任何响应。"
 
-#: ../developer/add-local-model.md:378
+#: ../developer/add-local-model.md:394
 msgid "`--tensor-parallel-size` must equal the number of GPUs in the allocation."
 msgstr "`--tensor-parallel-size` 必须等于申请到的 GPU 数量。"
 
-#: ../developer/add-local-model.md:379
+#: ../developer/add-local-model.md:395
 msgid ""
 "`--ipc=host` gives vLLM's workers enough shared memory. Where your site "
 "forbids it, set a large `--shm-size`."
 msgstr "`--ipc=host` 让 vLLM 的 worker 有足够的共享内存。如果站点禁止这样做，就设置一个较大的 `--shm-size`。"
 
-#: ../developer/add-local-model.md:381
+#: ../developer/add-local-model.md:397
 msgid ""
 "`--device nvidia.com/gpu=all` is Podman's CDI syntax; Docker uses `--gpus"
 " all`. `:Z` relabels the volume for SELinux; drop it where SELinux is not"
@@ -377,25 +408,25 @@ msgstr ""
 "`--device nvidia.com/gpu=all` 是 Podman 的 CDI 写法；Docker 使用 `--gpus "
 "all`。`:Z` 为 SELinux 重新标记卷；没有启用 SELinux 时去掉它。"
 
-#: ../developer/add-local-model.md:384
+#: ../developer/add-local-model.md:400
 msgid ""
 "`--served-model-name` becomes your `provider_model_id`. Without it, the "
 "model is named by its `--model` path."
 msgstr "`--served-model-name` 就是你的 `provider_model_id`。不设置时，模型以 `--model` 的路径命名。"
 
-#: ../developer/add-local-model.md:387
+#: ../developer/add-local-model.md:403
 msgid "Check it on the node:"
 msgstr "在节点上检查："
 
-#: ../developer/add-local-model.md:393
+#: ../developer/add-local-model.md:409
 msgid "4. Tunnel it to the gateway host"
 msgstr "4\\. 用隧道接到网关主机"
 
-#: ../developer/add-local-model.md:395
+#: ../developer/add-local-model.md:411
 msgid "From the compute node, open the tunnel and record its PID:"
 msgstr "在计算节点上打开隧道并记下它的 PID："
 
-#: ../developer/add-local-model.md:411
+#: ../developer/add-local-model.md:427
 msgid ""
 "Bind the remote end to `127.0.0.1`. `-R 0.0.0.0:8001:...` would publish "
 "an unauthenticated model server on every network of the gateway host; it "
@@ -406,7 +437,7 @@ msgstr ""
 "会把一个没有认证的模型服务器发布到网关主机所在的每个网络上；它还需要该主机的 `sshd` 设置 `GatewayPorts "
 "yes`，而这个选项保持关闭更安全。"
 
-#: ../developer/add-local-model.md:414
+#: ../developer/add-local-model.md:430
 msgid ""
 "With `ExitOnForwardFailure=yes`, the tunnel fails if port 8001 is still "
 "held by a previous allocation's tunnel. That process runs on the gateway "
@@ -415,21 +446,21 @@ msgstr ""
 "设置 `ExitOnForwardFailure=yes` 后，如果 8001 "
 "端口仍被上一次申请的隧道占用，隧道会直接失败。占用它的进程运行在网关主机上，所以要在那里清理："
 
-#: ../developer/add-local-model.md:423
+#: ../developer/add-local-model.md:439
 msgid ""
 "The tunnel ends with the allocation. `autossh`, a systemd user unit or a "
 "retry loop rides out network blips, but nothing survives the job ending."
 msgstr "隧道会随申请一起结束。`autossh`、systemd 用户单元或重试循环可以扛过网络抖动，但作业结束后什么都留不下。"
 
-#: ../developer/add-local-model.md:426
+#: ../developer/add-local-model.md:442
 msgid "Check from the gateway host, where the gateway resolves it:"
 msgstr "在网关主机上检查，网关就是在这里解析这个地址的："
 
-#: ../developer/add-local-model.md:432
+#: ../developer/add-local-model.md:448
 msgid "5. Register the route"
 msgstr "5\\. 注册路由"
 
-#: ../developer/add-local-model.md:434
+#: ../developer/add-local-model.md:450
 msgid ""
 "Register the model as in [Step 2](#step-2-register-the-model), with "
 "`http://127.0.0.1:8001/v1` as `base_url` and your `--served-model-name` "
@@ -439,43 +470,43 @@ msgstr ""
 "`http://127.0.0.1:8001/v1`，`provider_model_id` 设为你的 `--served-model-"
 "name`。"
 
-#: ../developer/add-local-model.md:438
+#: ../developer/add-local-model.md:454
 msgid "6. Release everything when you are done"
 msgstr "6\\. 用完后释放所有资源"
 
-#: ../developer/add-local-model.md:440
+#: ../developer/add-local-model.md:456
 msgid ""
 "Otherwise the job keeps burning walltime, the route points at a closed "
 "port, and a stale listener on the gateway host breaks the next tunnel."
 msgstr "否则作业会继续消耗运行时长，路由会指向一个已关闭的端口，网关主机上残留的监听还会让下一次的隧道失败。"
 
-#: ../developer/add-local-model.md:443
+#: ../developer/add-local-model.md:459
 msgid ""
 "Disable the route in **Admin → Routing**, so traffic stops before the "
 "port closes."
 msgstr "在 **Admin → Routing** 中禁用路由，让流量在端口关闭之前停下。"
 
-#: ../developer/add-local-model.md:445
+#: ../developer/add-local-model.md:461
 msgid "On the compute node, close the tunnel and stop the server:"
 msgstr "在计算节点上关闭隧道并停止服务器："
 
-#: ../developer/add-local-model.md:452
+#: ../developer/add-local-model.md:468
 msgid ""
 "Release the allocation: exit the `salloc` shell, or from the login node "
 "run `scancel <job-id>`."
 msgstr "释放申请：退出 `salloc` shell，或者在登录节点上运行 `scancel <job-id>`。"
 
-#: ../developer/add-local-model.md:454
+#: ../developer/add-local-model.md:470
 msgid ""
 "From the gateway host, confirm the port is free. This should now fail to "
 "connect:"
 msgstr "在网关主机上确认端口已释放。现在这条命令应该连接失败："
 
-#: ../developer/add-local-model.md:461
+#: ../developer/add-local-model.md:477
 msgid "Showing the queue in the admin console"
 msgstr "在管理控制台中查看队列"
 
-#: ../developer/add-local-model.md:463
+#: ../developer/add-local-model.md:479
 msgid ""
 "A host that starts a model's job only when the model is requested answers"
 " `503` with error code `model_queued` while the job waits. Interactive "
@@ -489,7 +520,7 @@ msgstr ""
 "`503`。交互式调用方收到这个响应，批处理请求则等待；两者都不计入端点的熔断。运行时间超过代理单次等待时长的请求会得到带 "
 "`upstream_timeout` 的 `504`。调用方会看到它，但它同样不计入熔断，所以一个调用方的长时间生成不会让所有人都用不了这个模型。"
 
-#: ../developer/add-local-model.md:471
+#: ../developer/add-local-model.md:487
 msgid ""
 "To see the queue, have the proxy publish its status and give the gateway "
 "the address in **Admin → Settings → Providers → Advanced settings**:"
@@ -523,7 +554,7 @@ msgstr "`MODEL_QUEUE_STATUS_API_KEY`"
 msgid "Bearer key for that address; empty sends `LOCAL_API_KEY`"
 msgstr "访问该地址用的 bearer key；为空时发送 `LOCAL_API_KEY`"
 
-#: ../developer/add-local-model.md:479
+#: ../developer/add-local-model.md:495
 msgid ""
 "**Admin → Batches → Model queue** then lists each model the proxy serves,"
 " with its state and jobs, the gateway models routed to it and the batch "
@@ -536,7 +567,7 @@ msgstr ""
 "会列出代理提供的每个模型，包括它的状态和作业、路由到它的网关模型，以及正在等待这些模型的批处理请求。路由的 `base_url` 与状态地址的 "
 "scheme、主机和端口相同时，就算作该代理的路由。网关不会跟随该地址的重定向，出错时在页面上报告，而不会让请求失败。"
 
-#: ../developer/add-local-model.md:485
+#: ../developer/add-local-model.md:501
 msgid ""
 "The status is a JSON object with times in epoch seconds. Each model needs"
 " only `model` (the name the proxy serves it under) and `state` "
@@ -546,7 +577,7 @@ msgstr ""
 "状态是一个 JSON 对象，时间均为 Unix 秒。每个模型只需要 `model`（代理提供它时使用的名称）和 "
 "`state`（`serving`、`loading`、`queued` 或 `idle`）；其他字段可选，未知字段会被忽略："
 
-#: ../developer/add-local-model.md:519
+#: ../developer/add-local-model.md:535
 msgid ""
 "`refreshed_at` is when the proxy last read the scheduler's queue. A "
 "running job's `nodes`, `started_at` and `ends_at` describe it; "
@@ -555,15 +586,15 @@ msgstr ""
 "`refreshed_at` 是代理最近一次读取调度器队列的时间。运行中的作业用 `nodes`、`started_at` 和 `ends_at`"
 " 描述；`expected_start_at` 是调度器对排队作业开始时间的估计。"
 
-#: ../developer/add-local-model.md:523
+#: ../developer/add-local-model.md:539
 msgid "Server-specific settings"
 msgstr "与服务器相关的设置"
 
-#: ../developer/add-local-model.md:525
+#: ../developer/add-local-model.md:541
 msgid "Prioritizing decode on an sglang route"
 msgstr "在 sglang 路由上优先保障解码"
 
-#: ../developer/add-local-model.md:527
+#: ../developer/add-local-model.md:543
 msgid ""
 "If an sglang server was started with `--enable-priority-scheduling`, set "
 "`priority_scheduling: true` on its route. The gateway then gives each "
@@ -573,7 +604,7 @@ msgstr ""
 "如果 sglang 服务器以 `--enable-priority-scheduling` 启动，就在它的路由上设置 "
 "`priority_scheduling: true`。网关会为每个请求设置 `priority`，让超大的预填充排在交互式流量之后："
 
-#: ../developer/add-local-model.md:553
+#: ../developer/add-local-model.md:569
 msgid ""
 "The priority comes from the estimated *uncached* prefill: the prompt size"
 " minus the prefix this endpoint probably has cached. The tiers are "
@@ -589,11 +620,11 @@ msgstr ""
 "的模型保持上游的默认优先级，所以这个开关在那里不起作用。只对以该参数启动的服务器设置它：严格校验请求体的远程 provider "
 "可能会拒绝这个字段。"
 
-#: ../developer/add-local-model.md:561
+#: ../developer/add-local-model.md:577
 msgid "Recording a prefix-cache miss on an sglang route"
 msgstr "在 sglang 路由上记录前缀缓存未命中"
 
-#: ../developer/add-local-model.md:563
+#: ../developer/add-local-model.md:579
 #, python-brace-format
 msgid ""
 "sglang with `--enable-cache-report` answers a prefix-cache miss with "
@@ -608,7 +639,7 @@ msgstr ""
 "null 在 `api_logs.cache_read_tokens` 中存为 `NULL`，与无法报告缓存的 provider "
 "一样，于是实测的未命中会从命中率计算中消失。在路由上声明该服务器会报告缓存，这个 null 就会存为 `0`："
 
-#: ../developer/add-local-model.md:585
+#: ../developer/add-local-model.md:601
 msgid ""
 "**Verify before setting it.** sglang without `--enable-cache-report`, and"
 " vLLM without `--enable-prompt-tokens-details`, send the same null on "
@@ -621,7 +652,7 @@ msgstr ""
 "project/vllm#44377](https://github.com/vllm-"
 "project/vllm/issues/44377)）。在这些服务器上设置这个开关，会把每个请求都记为未命中。把同一个新生成的长提示词发送两次："
 
-#: ../developer/add-local-model.md:595
+#: ../developer/add-local-model.md:611
 #, python-brace-format
 msgid ""
 "The route qualifies only if the first call returns `null` and the second "
@@ -632,11 +663,11 @@ msgstr ""
 "只有第一次返回 `null`、第二次返回 `N > 0` 的 `{\"cached_tokens\": N}` "
 "时，这条路由才符合条件。这个开关只能写在路由上，而且必须是真正的布尔值：带引号的 `\"false\"` 属于配置错误。"
 
-#: ../developer/add-local-model.md:599
+#: ../developer/add-local-model.md:615
 msgid "Media URLs on a self-hosted route"
 msgstr "自托管路由上的媒体 URL"
 
-#: ../developer/add-local-model.md:601
+#: ../developer/add-local-model.md:617
 msgid ""
 "vLLM and SGLang download any image, video or audio URL in a request from "
 "the machine they run on. On a self-hosted route the gateway fetches those"
@@ -649,7 +680,7 @@ msgstr ""
 "`data:` URL 发给引擎，这样调用方就无法让你的服务器访问它所在网络中的地址。`/v1/messages` "
 "也是如此：在这样的路由上，来源为 URL 的 Anthropic 图像会以 base64 发送，来源为 URL 的文档则返回 `400`。"
 
-#: ../developer/add-local-model.md:608
+#: ../developer/add-local-model.md:624
 msgid ""
 "A route counts as self-hosted here when it says `deployment_type: "
 "self_hosted`. When `deployment_type` is omitted in the model catalog, it "
@@ -665,29 +696,30 @@ msgstr ""
 "`sglang`，或主机不是公网地址，即局域网或集群地址，或者解析到这类地址、无法解析的主机名。公网地址上的引擎如果用的是其他 provider "
 "标签，要声明 `self_hosted`；对转发到 provider 的代理，`provider_api` 会关闭这一行为。"
 
-#: ../developer/add-local-model.md:616
+#: ../developer/add-local-model.md:632
 msgid ""
-"The gateway fetches only `http` and `https` URLs on public addresses, up to "
-"20 MiB per file and 32 MiB per request within 30 seconds, from a server "
-"that accepts the connection within 10 seconds and sends something at least "
-"every 10 seconds; anything else gets a `400` that names the message and "
-"part. It needs outbound internet access and does not use an HTTP proxy. "
-"`data:` URLs pass through, and provider routes forward URLs unchanged. A "
-"fetch gets a `400` too when it would take the media that fetches hold past "
-"320 MiB for all requests together, or past 32 MiB for one caller's (160 MiB "
-"for all requests that carry no caller identity together); the client can "
-"send `data:` URLs or try again."
+"The gateway fetches only `http` and `https` URLs on public addresses, up "
+"to 20 MiB per file and 32 MiB per request within 30 seconds, from a "
+"server that accepts the connection within 10 seconds and sends something "
+"at least every 10 seconds; anything else gets a `400` that names the "
+"message and part. It needs outbound internet access and does not use an "
+"HTTP proxy. `data:` URLs pass through, and provider routes forward URLs "
+"unchanged. A fetch gets a `400` too when it would take the media that "
+"fetches hold past 320 MiB for all requests together, or past 32 MiB for "
+"one caller's (160 MiB for all requests that carry no caller identity "
+"together); the client can send `data:` URLs or try again."
 msgstr ""
-"网关只获取公网地址上的 `http` 和 `https` URL，每个文件最多 20 MiB，每个请求最多 32 MiB，限时 30 秒，且服务器要在 10 秒内接受连接、至少每 10 "
-"秒发来一些数据；其他情况返回 `400`，并指出是哪条消息的哪个部分。这需要出站互联网访问，且不经过 HTTP 代理。`data:` URL 原样通过，provider 路由则照常转发 "
-"URL。一次获取若会使各获取占用的媒体数据超过所有请求合计的 320 MiB，或超过同一调用方的 32 MiB（所有不带调用方身份的请求合计为 160 MiB），也会返回 `400`，客户端可以改用 "
-"`data:` URL 或稍后重试。"
+"网关只获取公网地址上的 `http` 和 `https` URL，每个文件最多 20 MiB，每个请求最多 32 MiB，限时 30 "
+"秒，且服务器要在 10 秒内接受连接、至少每 10 秒发来一些数据；其他情况返回 "
+"`400`，并指出是哪条消息的哪个部分。这需要出站互联网访问，且不经过 HTTP 代理。`data:` URL 原样通过，provider "
+"路由则照常转发 URL。一次获取若会使各获取占用的媒体数据超过所有请求合计的 320 MiB，或超过同一调用方的 32 "
+"MiB（所有不带调用方身份的请求合计为 160 MiB），也会返回 `400`，客户端可以改用 `data:` URL 或稍后重试。"
 
-#: ../developer/add-local-model.md:622
+#: ../developer/add-local-model.md:642
 msgid "Troubleshooting"
 msgstr "故障排查"
 
-#: ../developer/add-local-model.md:624
+#: ../developer/add-local-model.md:644
 msgid ""
 "**Model missing from `/v1/models`.** See [Troubleshooting](adding-"
 "models.md#troubleshooting) for the startup log lines to check."
@@ -695,38 +727,39 @@ msgstr ""
 "**模型没有出现在 `/v1/models` 中**。要检查的启动日志见[故障排查](adding-"
 "models.md#troubleshooting)。"
 
-#: ../developer/add-local-model.md:628
+#: ../developer/add-local-model.md:648
 msgid "**Gateway cannot reach the server.**"
 msgstr "**网关无法访问服务器**。"
 
-#: ../developer/add-local-model.md:630
+#: ../developer/add-local-model.md:650
 msgid "From Docker, use `host.docker.internal`, not `localhost`."
 msgstr "在 Docker 中使用 `host.docker.internal`，而不是 `localhost`。"
 
-#: ../developer/add-local-model.md:631
+#: ../developer/add-local-model.md:651
 msgid ""
 "A server reached from a container must listen on `0.0.0.0`, not only "
 "`127.0.0.1`."
 msgstr "需要从容器访问的服务器必须监听 `0.0.0.0`，不能只监听 `127.0.0.1`。"
 
-#: ../developer/add-local-model.md:633
+#: ../developer/add-local-model.md:653
 msgid "Run `curl <base_url>/v1/models` from the same environment as the backend."
 msgstr "在与后端相同的环境中运行 `curl <base_url>/v1/models`。"
 
-#: ../developer/add-local-model.md:635
+#: ../developer/add-local-model.md:655
 msgid "**Requests fail after registration.**"
 msgstr "**注册后请求失败**。"
 
-#: ../developer/add-local-model.md:637
+#: ../developer/add-local-model.md:657
 msgid "`provider_model_id` must match the name the runtime serves."
 msgstr "`provider_model_id` 必须与运行时提供的名称一致。"
 
-#: ../developer/add-local-model.md:638
+#: ../developer/add-local-model.md:658
 msgid "Drop parameters the runtime rejects from `supported_params`."
 msgstr "从 `supported_params` 中去掉运行时不接受的参数。"
 
-#: ../developer/add-local-model.md:639
+#: ../developer/add-local-model.md:659
 msgid ""
 "Set `supports_tools` and `supports_structured_output` only if the runtime"
 " supports them."
 msgstr "只有运行时支持时才设置 `supports_tools` 和 `supports_structured_output`。"
+
