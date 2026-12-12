@@ -6,7 +6,8 @@ import type {
   QuotaStateFilter,
   UsersSummary,
 } from '@/app/dashboard/admin/users/types';
-import type { ApiKeyListItem, Project } from './user';
+import type { ActiveHours, ApiKeyListItem, Project } from './user';
+import { browserTimeZone } from './user';
 import type { OrganizationRef } from './organization';
 
 const API_BASE = config.apiBase;
@@ -614,6 +615,23 @@ export async function getUserAutomationScore(
     `/admin/users/${encodeURIComponent(userId)}/automation-score?${params.toString()}`,
   );
   return jsonOrThrow<UserAutomationScore>(resp);
+}
+
+/**
+ * When a user is active: their requests of the last `days` days (1 to 90) by
+ * weekday and hour, in time zone `tz` (the administrator's own by default).
+ */
+export async function getUserActiveHours(
+  userId: string,
+  days = 30,
+  tz: string = browserTimeZone(),
+): Promise<ActiveHours> {
+  const params = new URLSearchParams({ days: String(days), tz });
+  const resp = await fetchWithAuth(
+    API_BASE,
+    `/admin/users/${encodeURIComponent(userId)}/active-hours?${params.toString()}`,
+  );
+  return jsonOrThrow<ActiveHours>(resp);
 }
 
 export async function getBulkAutomationScores(

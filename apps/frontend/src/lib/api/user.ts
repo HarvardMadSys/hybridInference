@@ -438,6 +438,60 @@ export async function getUsageActivity(period: UsageActivityPeriod = '7d'): Prom
   return jsonOrThrow<UsageActivity>(resp);
 }
 
+/** How far back the active hours reach: 7, 30 or 90 days up to now. */
+export type ActiveHoursPeriod = '7d' | '30d' | '90d';
+
+/** One hour of the week: the requests made at that weekday and hour of the day. */
+export interface ActiveHoursCell {
+  /** 0 for Monday to 6 for Sunday, in the answer's `timezone`. */
+  weekday: number;
+  /** The hour of the day, 0 to 23, in the answer's `timezone`. */
+  hour: number;
+  requests: number;
+  /** How many of the window's clock hours at this time of the week had requests. */
+  active_hours: number;
+}
+
+/** An account's requests by weekday and hour of the day, in one time zone. */
+export interface ActiveHours {
+  /** How many local dates the window covers, today the last. */
+  days: number;
+  /** The IANA zone the hours were counted in: the one asked for, or UTC. */
+  timezone: string;
+  /** The local midnight that starts the window. */
+  start: string;
+  end: string;
+  /** The clock hours the window touches: the most active hours it can have. */
+  window_hours: number;
+  /** The figures are null when the gateway could not read them in time. */
+  requests: number | null;
+  /** Clock hours of the window with at least one request. */
+  active_hours: number | null;
+  /** Local dates of the window with at least one request. */
+  active_days: number | null;
+  /** The hours of the week that had requests, by weekday then hour. */
+  cells: ActiveHoursCell[] | null;
+}
+
+/** The browser's own time zone, as an IANA name; UTC when it names none. */
+export function browserTimeZone(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+  } catch {
+    return 'UTC';
+  }
+}
+
+/** When the account is active: its requests by weekday and hour, in time zone `tz`. */
+export async function getActiveHours(
+  period: ActiveHoursPeriod = '30d',
+  tz: string = browserTimeZone(),
+): Promise<ActiveHours> {
+  const params = new URLSearchParams({ period, tz });
+  const resp = await fetchWithAuth(API_BASE, `/user/usage/active-hours?${params.toString()}`);
+  return jsonOrThrow<ActiveHours>(resp);
+}
+
 export async function updateProfile(data: {
   user_name?: string;
   avatar_url?: string | null;
