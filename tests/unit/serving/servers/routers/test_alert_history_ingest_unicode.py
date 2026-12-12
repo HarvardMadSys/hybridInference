@@ -4,7 +4,7 @@ A ``\ud83d`` escape without the other half of its pair decodes to a lone
 surrogate. In a field with a length or pattern constraint pydantic refused it
 with a 422, but ``model_id`` and ``endpoint_id`` have none: the event reached
 its digest, which encodes it, and the request answered 500. The contract
-(``docs/developer/alert-history.md``) says an invalid body is a 422
+(``docs/operator/alert-history.md``) says an invalid body is a 422
 ``invalid_request`` whose details name the index, field path and code, and a
 source drops only the events a 422 names. Every request here goes through
 ``create_app()``, behind the middlewares it has in a deployment, none of which

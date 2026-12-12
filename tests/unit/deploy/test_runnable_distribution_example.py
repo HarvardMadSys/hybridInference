@@ -27,7 +27,7 @@ EXAMPLE_COMPOSE = EXAMPLE / "deploy" / "docker-compose.yml"
 DEMO_COMPOSE = EXAMPLE / "deploy" / "docker-compose.demo.yml"
 FULL_SMOKE = EXAMPLE / "full_smoke.py"
 ACTIVE_CI = REPO / ".github" / "workflows" / "ci.yml"
-TUTORIAL = REPO / "docs" / "developer" / "router-tutorial.md"
+TUTORIAL = REPO / "docs" / "operator" / "router-tutorial.md"
 
 
 def _load_module(name: str, path: Path):

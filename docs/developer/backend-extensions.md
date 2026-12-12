@@ -1,51 +1,75 @@
 # Backend Extensions
 
+When your deployment needs behavior the gateway doesn't ship, a backend
+extension lets you add it without forking the code. This page shows you how to
+load one and what it can do: add an adapter kind, decide who may use the Cloud
+Agent, and report provider quotas. If configuration alone can make your change,
+see [Distribution customization](../operator/distribution-customization.md)
+instead.
+
 A backend extension is a trusted Python module that a deployment loads into the
-gateway at startup. It can add an adapter kind, decide who may use the Cloud
-Agent, or report provider quotas. For changes that need no code, see
-[Distribution customization](distribution-customization.md).
+gateway at startup.
 
 ## Loading an extension
 
 List the module names, comma-separated, in `BACKEND_EXTENSIONS` (empty by
 default). Each module defines a synchronous `register()` that takes no
-arguments. At startup, after loading `.env` and before building any routes, the
-gateway imports each module once and calls `register()`. If either fails, the
+arguments.
+
+At startup, after loading `.env` and before building any routes, the gateway
+imports each module once and calls its `register()`. If either step fails, the
 gateway refuses to start; it never falls back to another adapter.
 
-An extension is trusted server code, not configuration. Make it importable
-through the deployment, for example a read-only mount of its overlay, and never
-derive module names from a request or let an admin form choose them. Import all
-of its code at startup, and restart the backend after changing it.
+Treat an extension as trusted server code, not as configuration:
 
-To add an adapter kind, call
+- Make it importable through the deployment, for example a read-only mount of
+  its overlay.
+- Never derive module names from a request, and never let an admin form choose
+  them.
+- Import all of its code at startup, and restart the backend after you change
+  it.
+
+### Adding an adapter kind
+
+Call
 `serving.servers.registry.register_adapter_factory(kind, factory, *, override=False)`
 from `register()`. The factory receives the route's configuration dictionary,
-before built-in provider defaults are applied, and returns an adapter. A kind
-can be registered once, and becomes a reserved provider label; replacing a
-built-in kind needs `override=True`. `register()` may also add entries to the
-shared runtime-setting and provider metadata dictionaries, in place.
+before built-in provider defaults are applied, and returns an adapter.
+
+A kind can be registered only once, and it becomes a reserved provider label.
+To replace a built-in kind, pass `override=True`. `register()` may also add
+entries, in place, to the shared runtime-setting and provider metadata
+dictionaries.
 [Deployment-local adapters](provider-adapters.md#deployment-local-adapters) has
 a minimal factory example.
 
 ## Cloud Agent access
 
-The deployment decides who may use or administer its Cloud Agent. An extension
-registers one synchronous callback with
-`serving.agent_access.register_agent_access_policy(policy)`. The gateway first
-checks that the user exists and is `active`, then calls the callback with a
-read-only mapping holding only `user_id` and `role`. The callback returns a
-`list[str]` or `tuple[str, ...]` of permissions: `agent.use` to use the Agent,
-and `agent.admin`, valid only with `agent.use`, to administer it. Anything else
-makes the result invalid. Without a registered policy, every role is denied.
+Each deployment decides who may use or administer its Cloud Agent, and an
+extension is where you write that rule. Register one synchronous callback with
+`serving.agent_access.register_agent_access_policy(policy)`.
+
+The gateway first checks that the user exists and is `active`. Only then does
+it call your callback, with a read-only mapping that holds only `user_id` and
+`role`. The callback returns a `list[str]` or `tuple[str, ...]` of permissions:
+
+- `agent.use` lets the user use the Agent.
+- `agent.admin` lets the user administer it. It's valid only together with
+  `agent.use`.
+
+Anything else makes the result invalid. If no policy is registered, every role
+is denied.
 
 The standalone Agent reads the decision from
-`GET /internal/users/{user_id}/agent-access` with the
+`GET /internal/users/{user_id}/agent-access`, with the
 `GATEWAY_GRANT_DISPATCH_TOKEN` bearer token. The response holds only `user_id`,
 `allowed` (true when `agent.use` is granted) and `permissions`, in the order
-`agent.use`, `agent.admin`; a denial is HTTP 200 with `allowed: false`. The
-policy runs on every request, but the account it sees may be up to 60 seconds
-old when it was changed outside this gateway process.
+`agent.use`, `agent.admin`. A denial is still HTTP 200, with `allowed: false`.
+
+The policy runs on every request. The account it sees, though, may be up to 60
+seconds old if it was changed outside this gateway process.
+
+The endpoint can also answer with an error:
 
 | Response | When |
 |---|---|
@@ -56,33 +80,51 @@ old when it was changed outside this gateway process.
 
 ## Quota reporting
 
-The **Quotas** section of **Admin → Routing → Providers** and RouteWise's quota-aware
-routing read usage from quota sources. The gateway ships none: an extension registers one per
-provider, from the provider's usage API or your own metering. Call
-`serving.admin.provider_quotas.register_quota_fetcher(provider, display_name, fetch)`
-from `register()`; a second registration for a provider needs `override=True`.
+Two parts of the gateway read provider usage from quota sources: the **Quotas**
+section of **Admin → Routing → Providers**, and RouteWise's quota-aware
+routing. The gateway ships no quota source of its own. Instead, an extension
+registers one per provider, built on the provider's usage API or on your own
+metering.
 
-The gateway awaits `fetch(operational_store, services)`; RouteWise passes
-`(None, None)`, so the fetcher must work without them. It returns one
-`ProviderQuotaResult` per configured key, turning its own failures into
-results instead of raising, and only queries usage. Each result holds
-`ProviderQuotaUsage` rows with `label`, `used`, `limit`, `unit` and an optional
-timezone-aware `reset_at`.
+Call
+`serving.admin.provider_quotas.register_quota_fetcher(provider, display_name, fetch)`
+from `register()`. A second registration for the same provider needs
+`override=True`.
+
+The gateway awaits `fetch(operational_store, services)`. RouteWise passes
+`(None, None)`, so your fetcher must work without them. The fetcher:
+
+- returns one `ProviderQuotaResult` per configured key;
+- turns its own failures into results instead of raising;
+- only queries usage.
+
+Each result holds `ProviderQuotaUsage` rows with `label`, `used`, `limit`,
+`unit` and an optional timezone-aware `reset_at`.
 
 A route's `quota_source.provider`, `usage_label` and `unit` must match a
-returned result and row exactly; the provider name is the deployment's own.
-Report the account and window the quota pool shares, keep independent accounts
-in separate sources, and never report a failed query as zero usage. RouteWise
-spends one request at a time, so it needs a count-based source: a percentage
-is not a request allowance. A route's `quota.limit` only cross-checks the
-source's limit. A source with no successful snapshot stays unready, and a
-failed refresh keeps the last snapshot plus the requests counted since.
+returned result and row exactly. The provider name is your deployment's own
+choice.
+
+A few rules keep the numbers trustworthy:
+
+- Report the account and window that the quota pool shares, and keep
+  independent accounts in separate sources.
+- Never report a failed query as zero usage.
+- RouteWise spends one request at a time, so it needs a count-based source. A
+  percentage isn't a request allowance.
+
+A route's `quota.limit` only cross-checks the source's limit. A source with no
+successful snapshot stays unready, and a failed refresh keeps the last snapshot
+plus the requests counted since.
 
 ### Run a local quota source
 
-The [example extension](../../distributions/example/quota_extension.py) reads
+You can watch quota-aware routing work on your own machine with the
+[example extension](../../distributions/example/quota_extension.py). It reads
 `/usage` from the bundled fake provider. Its daily counter lives in memory and
-resets on restart or at UTC midnight; it is a demonstration, not accounting.
+resets on restart or at UTC midnight, so treat it as a demonstration, not as
+accounting.
+
 From the repository root, after the developer setup, start a simulated quota
 provider:
 
@@ -91,14 +133,14 @@ uv run python distributions/example/fixtures/fake-openai-provider/server.py \
   --port 18353 --response-text ROUTED_TO_QUOTA --quota-limit 100
 ```
 
-Then a slower, priced fallback (its prices are fictional):
+Next, start a slower, priced fallback (its prices are fictional):
 
 ```bash
 uv run python distributions/example/fixtures/fake-openai-provider/server.py \
   --port 18352 --response-text ROUTED_TO_FALLBACK --ttft-delay-ms 400
 ```
 
-Then the gateway, with the opt-in
+Then start the gateway with the opt-in
 [quota registry](../../config/examples/models.routewise.quota.json):
 
 ```bash
@@ -116,16 +158,18 @@ PYTHONPATH=.:apps/backend \
 ```
 
 These settings turn off `.env` loading and user authentication, and use a
-public admin token and JWT signing secret. Keep the listener on loopback and
-never use them in a real deployment. Read the result the console shows:
+public admin token and JWT signing secret. Keep the listener on loopback, and
+never use them in a real deployment.
+
+Read the result the console shows:
 
 ```bash
 curl http://127.0.0.1:18080/admin/provider-quotas \
   -H "Authorization: Bearer ${DEMO_ADMIN_TOKEN}"
 ```
 
-Send a few requests, and let the first five-second probe and snapshot cycle
-finish:
+Send a few requests, and give the first five-second probe and snapshot cycle
+time to finish:
 
 ```bash
 curl http://127.0.0.1:18080/v1/chat/completions \
@@ -133,18 +177,22 @@ curl http://127.0.0.1:18080/v1/chat/completions \
   -d '{"model":"quota-demo","messages":[{"role":"user","content":"hi"}]}'
 ```
 
-The response names the fixture that answered. Requests go to the fallback until
-the quota route has a usage snapshot and evidence for its cost envelope. Chat
-requests, probes included, use up the mock quota. To simulate exhaustion,
-restart the quota fixture with `--quota-limit 100 --quota-used 100`; after the
-next snapshot, requests go to the fallback.
+The response names the fixture that answered. At first, requests go to the
+fallback: the quota route needs a usage snapshot and evidence for its cost
+envelope before RouteWise picks it. Chat requests, probes included, use up the
+mock quota.
+
+To simulate exhaustion, restart the quota fixture with
+`--quota-limit 100 --quota-used 100`. After the next snapshot, requests go to
+the fallback again.
 
 To see the card in the console, configure the same extension and registry on a
-local full-stack demo backend (see the [Quickstart](router-tutorial.md)), open
-**Routing → Providers** and scroll to **Quotas**, below the keys. Inside Compose,
-`127.0.0.1` is the backend container, not the host. Without results, the Quotas
-section links back here; the rest of the Providers page needs no quota source.
+local full-stack demo backend (see the
+[Quickstart](../operator/router-tutorial.md)). Open **Routing → Providers** and
+scroll to **Quotas**, below the keys. Inside Compose, `127.0.0.1` is the
+backend container, not the host. When there are no results, the Quotas section
+links back to this page; the rest of the Providers page needs no quota source.
 
 For your own integration, copy the extension and replace its query with a data
-source you are authorized to use. Keep the result contract, give every request
-a timeout, and keep credentials out of responses and logs.
+source you're authorized to use. Keep the result contract, give every request a
+timeout, and keep credentials out of responses and logs.

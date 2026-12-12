@@ -1,0 +1,91 @@
+# Chinese (Simplified, China) translations for HybridInference.
+# Copyright (C) 2026 ORGANIZATION
+# This file is distributed under the same license as the HybridInference
+# project.
+# FIRST AUTHOR <EMAIL@ADDRESS>, 2026.
+#
+#, fuzzy
+msgid ""
+msgstr ""
+"Project-Id-Version: HybridInference VERSION\n"
+"Report-Msgid-Bugs-To: EMAIL@ADDRESS\n"
+"POT-Creation-Date: 2026-12-12 16:37+0000\n"
+"PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
+"Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
+"Language: zh_CN\n"
+"Language-Team: zh_CN <LL@li.org>\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Generated-By: Babel 2.18.0\n"
+
+#: ../user/index.md:1
+msgid "User Guide"
+msgstr "用户指南"
+
+#: ../user/index.md:3
+msgid ""
+"This guide is for you if someone has given you an account on a "
+"HybridInference gateway and you want to use it. You'll find out how to "
+"call its API, connect your tools, send batches of work, and build an "
+"application that creates API keys for its own users."
+msgstr ""
+"如果有人在某个 HybridInference 网关上为你开了账号，而你想用起来，这份指南就是为你准备的。你会了解如何调用它的 "
+"API、接入自己的工具、批量提交工作，以及如何构建一个能为它自己的用户创建 API key 的应用。"
+
+#: ../user/index.md:8
+msgid ""
+"Your gateway's operator decides which models you can use, what you can "
+"spend and how you sign in. When something here depends on those choices, "
+"the page says so."
+msgstr "你能用哪些模型、能花多少钱、怎样登录，都由网关的运营方决定。页面内容取决于这些选择时，会特别说明。"
+
+#: ../user/index.md
+msgid "If you want to"
+msgstr "如果你想"
+
+#: ../user/index.md
+msgid "Read"
+msgstr "请阅读"
+
+#: ../user/index.md
+msgid "Send your first request, and learn the endpoints, limits and errors"
+msgstr "发出第一个请求，并了解各个端点、限制和错误"
+
+#: ../user/index.md
+msgid "[Calling the API](api.md)"
+msgstr "[调用 API](api.md)"
+
+#: ../user/index.md
+msgid "Use the gateway from Claude Code"
+msgstr "在 Claude Code 中使用网关"
+
+#: ../user/index.md
+msgid "[Claude Code Setup](claude-code-setup.md)"
+msgstr "[Claude Code 配置](claude-code-setup.md)"
+
+#: ../user/index.md
+msgid "Send many requests at once and collect the results later"
+msgstr "一次提交大量请求，稍后再取回结果"
+
+#: ../user/index.md
+msgid "[Batch Inference](batches.md)"
+msgstr "[批量推理](batches.md)"
+
+#: ../user/index.md
+msgid "Let your application create an API key on a user's account"
+msgstr "让你的应用在用户账号上创建 API key"
+
+#: ../user/index.md
+msgid "[Getting API Keys for Your Application's Users](api-key-authorization.md)"
+msgstr "[为你的应用用户获取 API key](api-key-authorization.md)"
+
+#: ../user/index.md
+msgid "See and manage the members of your organization"
+msgstr "查看和管理你所在机构的成员"
+
+#: ../user/index.md
+msgid "[Managing Your Organization](organizations.md)"
+msgstr "[管理你的机构](organizations.md)"
+

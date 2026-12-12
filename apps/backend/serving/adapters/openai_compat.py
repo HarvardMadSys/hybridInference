@@ -33,7 +33,13 @@ from serving.utils.tokens import (
 from .base import BaseAdapter, UsageInfo
 from .dispatch_watch import report_first_token, report_hidden_reasoning, report_withheld_output
 from .engine_admission import admission_headers
-from .key_pool import KeyPool, KeyPoolExhausted, KeyPoolRoleRestricted, ReleaseOutcome
+from .key_pool import (
+    KeyPool,
+    KeyPoolEmpty,
+    KeyPoolExhausted,
+    KeyPoolRoleRestricted,
+    ReleaseOutcome,
+)
 from .processors import get_processor
 from .profiles import (
     ProviderProfile,
@@ -689,20 +695,23 @@ class OpenAICompatAdapter(BaseAdapter):
     def _no_usable_key_error(self, provider: str, role: str | None) -> KeyPoolExhausted:
         """Build the pre-flight "no key for this caller" error, typed by cause.
 
-        Must classify the same way ``KeyPool.acquire`` does — "could this pool serve
-        an unrestricted caller right now" — because the two errors are accounted for
-        differently: a role-restricted refusal is exempt from endpoint health, a
-        genuine exhaustion is not. ``acquire`` asks its cooldown-aware selector, so
-        asking the cooldown-blind ``size`` here would mislabel the case where every
-        key is muted (an endpoint problem) as a tier problem, and quietly excuse it
-        from the breaker.
+        Must classify the same way ``KeyPool.acquire`` does, because the surfaces
+        and the health logs tell the errors apart. A pool holding no key at all
+        (or no pool) is ``KeyPoolEmpty`` whatever the caller's role: nothing is
+        configured to send, and the surfaces answer 503 for it rather than 429.
+        Otherwise the question is "could this pool serve an unrestricted caller
+        right now": ``acquire`` asks its cooldown-aware selector, so asking the
+        cooldown-blind ``size`` here would mislabel the case where every key is
+        muted (an endpoint problem) as a tier problem.
         """
+        pool = self._key_pool
+        if pool is None or pool.size() <= 0:
+            return KeyPoolEmpty.for_provider(provider)
         message = (
             f"No active API keys for provider {provider!r} available to "
             f"role={role or 'unrestricted'}"
         )
-        pool = self._key_pool
-        if pool is not None and role is not None and pool.can_serve_role(None):
+        if role is not None and pool.can_serve_role(None):
             return KeyPoolRoleRestricted(message)
         return KeyPoolExhausted(message)
 
@@ -1238,10 +1247,11 @@ class OpenAICompatAdapter(BaseAdapter):
             )
             return response
 
-        # Loop exhausted: every key errored in this call, or the pool had no
-        # usable keys to begin with (size 0 — e.g. the only key was disabled).
-        # Raise the last error if we saw one, else a controlled KeyPoolExhausted
-        # so the router gets a clean upstream-failure signal (not an assertion).
+        # Loop exhausted: every key errored in this call. Raise the last error
+        # if we saw one, else a controlled KeyPoolExhausted, typed by cause as
+        # the pre-flight check above types it (a pool with no key at all never
+        # reaches the loop), so the router gets a clean upstream-failure signal
+        # rather than an assertion.
         logger.warning(
             "key_pool_exhausted",
             extra={
@@ -1252,7 +1262,7 @@ class OpenAICompatAdapter(BaseAdapter):
         )
         if last_error is not None:
             raise last_error
-        raise KeyPoolExhausted(f"No usable API keys for provider {provider!r}")
+        raise self._no_usable_key_error(provider, role)
 
     async def _open_stream_with_pool(
         self, url: str, payload: dict[str, Any], timeout: Any = None
@@ -1435,9 +1445,9 @@ class OpenAICompatAdapter(BaseAdapter):
             yield stream_iter, lease, first, slot
             return
 
-        # Loop exhausted — every key errored on open, or the pool had no usable
-        # keys (size 0). Raise the last error if any, else a controlled
-        # KeyPoolExhausted rather than an AssertionError.
+        # Loop exhausted — every key errored on open. Raise the last error if
+        # any, else a controlled KeyPoolExhausted typed by cause, as on the
+        # non-streaming path, rather than an AssertionError.
         logger.warning(
             "key_pool_exhausted",
             extra={
@@ -1448,7 +1458,7 @@ class OpenAICompatAdapter(BaseAdapter):
         )
         if last_error is not None:
             raise last_error
-        raise KeyPoolExhausted(f"No usable API keys for provider {provider!r}")
+        raise self._no_usable_key_error(provider, role)
 
     def _build_url(self) -> str:
         """Build full endpoint URL (standard OpenAI path)."""

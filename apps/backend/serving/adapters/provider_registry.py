@@ -52,6 +52,12 @@ def unregister_provider_definition(provider: str) -> None:
     dynamic_keys.unregister_known_provider(provider)
 
 
+def reset() -> None:
+    """Clear the registry. Test helper — not used in production paths."""
+    with _lock:
+        _definitions.clear()
+
+
 def get_provider_definition(provider: str) -> RuntimeProviderDefinition | None:
     """Return one custom provider definition, if registered."""
     with _lock:

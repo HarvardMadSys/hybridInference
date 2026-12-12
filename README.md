@@ -38,7 +38,7 @@ was sent and won.
 A fresh gateway starts with no models and shows **Ask admin to configure**. It
 reads no model, routing, alert, distribution or branding files; a deployment
 upgrading from old YAML files stores their settings in Admin, as
-[the upgrade notes](docs/developer/configuration.md#model-and-routing-documents-in-the-database)
+[the upgrade notes](docs/operator/configuration.md#model-and-routing-documents-in-the-database)
 describe.
 
 ## Quickstart
@@ -81,15 +81,15 @@ make demo-down DISTRIBUTION=example
 ```
 
 To connect real models, add a provider, credentials and routes in the
-[admin console](docs/developer/configuration.md#runtime-configuration-from-the-admin-console),
-or follow the [local server setup](docs/developer/router-tutorial.md#stage-3-replace-the-fake-provider-with-local-inference).
-The full [Quickstart](docs/developer/router-tutorial.md) also covers API calls,
+[admin console](docs/operator/configuration.md#runtime-configuration-from-the-admin-console),
+or follow the [local server setup](docs/operator/router-tutorial.md#stage-3-replace-the-fake-provider-with-local-inference).
+The full [Quickstart](docs/operator/router-tutorial.md) also covers API calls,
 request history, and resuming or resetting the example.
 
 ### Backend with an OpenRouter Key
 
 For a backend-only setup against real models, install
-[Python and uv](docs/developer/installation.md#development-checkout-no-docker)
+[Python and uv](docs/operator/installation.md#development-checkout-no-docker)
 and run this from the repository root. The reference catalog has two models
 served through OpenRouter, and `llama-3.1-8b-hybrid`, which prefers a local
 server at `localhost:11434` and falls back to OpenRouter.
@@ -117,18 +117,20 @@ curl localhost:8080/v1/chat/completions \
 
 ## Start Here
 
-The developer documentation is at
+The documentation is at
 **[doc.hybridinference.org](https://doc.hybridinference.org/)**
 (also in [Simplified Chinese](https://doc.hybridinference.org/zh_CN/)). Edit
-its sources in [`docs/developer/`](docs/developer/), not a copy.
+its sources in [`docs/`](docs/), not a copy. It has three guides:
+[users](docs/user/index.md) of a gateway, [operators](docs/operator/index.md)
+who run one and [developers](docs/developer/index.md) who change its code.
 
 | If you want to | Start here |
 |---|---|
-| Follow the tutorial through to a local vLLM, SGLang, or Ollama server | [Quickstart](docs/developer/router-tutorial.md) |
-| Run your own gateway against real providers | [Installation](docs/developer/installation.md) |
+| Follow the tutorial through to a local vLLM, SGLang, or Ollama server | [Quickstart](docs/operator/router-tutorial.md) |
+| Run your own gateway against real providers | [Installation](docs/operator/installation.md) |
 | Understand how a request becomes a routing decision | [Architecture](docs/developer/architecture.md) |
-| Add a model, a local server, or a new provider | [Adding a New Model](docs/developer/adding-models.md) |
-| Operate one in production | [Deployment Guide](docs/developer/deployment.md) |
+| Add a model, a local server, or a new provider | [Adding a New Model](docs/operator/adding-models.md) |
+| Operate one in production | [Deployment Guide](docs/operator/deployment.md) |
 | Follow changing Kubernetes proxy Pod addresses | [Proxy discovery deployment guide](deploy/kubernetes/proxy-discovery/README.md) |
 | Report a bug, request a feature, or work on the codebase | [Contributing](docs/developer/contributing.md) |
 
@@ -197,7 +199,7 @@ pkill -f fake-openai-provider/server.py
 
 [`config/examples/routewise-options.md`](config/examples/routewise-options.md)
 lists every option with its default; the
-[routing guide](docs/developer/routing.md#routewise) explains the configuration.
+[routing guide](docs/operator/routing.md#routewise) explains the configuration.
 
 ### Citation
 

@@ -1,7 +1,7 @@
 """The published site's redirect table has to keep pointing at real pages.
 
 Cloudflare Pages answers an unmatched path with the site index and HTTP 200,
-not a 404. That is why `docs/developer/_extra/_redirects` exists: a page that
+not a 404. That is why `docs/_extra/_redirects` exists: a page that
 gets renamed keeps its old address working instead of quietly resolving to the
 home page. But it is also why a mistake in that file is invisible — a rule
 whose target no longer exists redirects a reader from one silent 200 to
@@ -26,7 +26,7 @@ from pathlib import Path
 
 import pytest
 
-DOCS = Path(__file__).resolve().parents[3] / "docs" / "developer"
+DOCS = Path(__file__).resolve().parents[3] / "docs"
 EXTRA = DOCS / "_extra"
 REDIRECTS = EXTRA / "_redirects"
 NOT_FOUND = EXTRA / "404.html"
@@ -37,9 +37,27 @@ NOT_FOUND = EXTRA / "404.html"
 LANG_PREFIXES = ("/zh_CN/",)
 
 
+# Directories under docs/ that hold no pages: conf.py's exclude_patterns, plus
+# the build's own inputs.
+NOT_PAGES = {
+    "agents",
+    "build",
+    "gettext",
+    "collaboration",
+    "locale",
+    "_extra",
+    "_static",
+    "_templates",
+}
+
+
 def _pages() -> set[str]:
-    """Every page slug the docs build produces, from its source files."""
-    return {p.stem for p in DOCS.iterdir() if p.suffix in {".md", ".rst"}}
+    """Every page the docs build produces, as a site path such as ``operator/routing``."""
+    return {
+        p.relative_to(DOCS).with_suffix("").as_posix()
+        for p in DOCS.rglob("*")
+        if p.suffix in {".md", ".rst"} and p.relative_to(DOCS).parts[0] not in NOT_PAGES
+    }
 
 
 def _rules() -> list[tuple[str, str, str]]:
@@ -56,7 +74,7 @@ def _rules() -> list[tuple[str, str, str]]:
 
 
 def _slug(path: str) -> str | None:
-    """The page slug a site path names, or None when it names no single page."""
+    """The page a site path names (``operator/routing``), or None when it names no single page."""
     for prefix in LANG_PREFIXES:
         if path.startswith(prefix):
             path = "/" + path[len(prefix) :]
@@ -83,7 +101,7 @@ def test_every_target_is_a_page_we_build(source: str, target: str, status: str) 
     if slug is None:
         return
     assert slug in _pages(), (
-        f"{source} redirects to {target}, but no docs/developer/{slug}.md|.rst "
+        f"{source} redirects to {target}, but no docs/{slug}.md|.rst "
         "exists — the reader lands on the site index with a 200"
     )
 
@@ -94,7 +112,7 @@ def test_no_source_shadows_a_live_page(source: str, target: str, status: str) ->
     if slug is None:
         return
     assert slug not in _pages(), (
-        f"{source} is redirected away, but docs/developer/{slug} is a page this "
+        f"{source} is redirected away, but docs/{slug} is a page this "
         "repository still builds — the redirect makes it unreachable"
     )
 

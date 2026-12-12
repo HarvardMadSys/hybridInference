@@ -37,7 +37,7 @@ function sameLanguage(a: string, b: string): boolean {
  * Copy ships with the image that renders it — the module's in the module, the
  * console's in `src/lib/i18n/messages/` — never through `/site-config`, so the
  * version lock can tell a running image is stale (see
- * `docs/developer/distribution-customization.md`).
+ * `docs/operator/distribution-customization.md`).
  *
  * `SITE_UI_CLIENT.authMessages` holds only the keys the contract declares —
  * `module.tsx` drops the rest — so a module can supply wording only for those.

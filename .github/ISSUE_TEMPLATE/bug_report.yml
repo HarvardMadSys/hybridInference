@@ -19,7 +19,7 @@ body:
       description: >-
         Release tag or full source commit SHA. For containers, include the image
         digest and report backend/console versions separately if they differ.
-        See [how to identify your build](https://doc.hybridinference.org/releases.html#include-the-version-in-a-bug-report).
+        See [how to identify your build](https://doc.hybridinference.org/operator/releases.html#include-the-version-in-a-bug-report).
       placeholder: e.g. YYYYMMDD, a full commit SHA, or image@sha256:...
     validations:
       required: true

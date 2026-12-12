@@ -44,7 +44,7 @@ This router owns admission and the HTTP shapes:
   retired Message Batches API (``/v1/messages/batches``) stored, which are
   read, cancelled, deleted and downloaded here like any other.
 
-User documentation: ``docs/developer/batches.md``.
+User documentation: ``docs/user/batches.md``.
 """
 
 from __future__ import annotations

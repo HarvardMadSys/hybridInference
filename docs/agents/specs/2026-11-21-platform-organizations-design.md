@@ -12,7 +12,7 @@
   `5bd0145d`). The first text of this record was on `bf946e25` and `5c35136c`, and the second on
   `38cac901`; §18 has what changed here each time
 - Related records: [organization admin console](2026-11-18-organization-admin-console-design.md) (the
-  record of #1829; "the organization record" below), [single sign-on](../../developer/sso.md) (its design
+  record of #1829; "the organization record" below), [single sign-on](../../operator/sso.md) (its design
   record `2026-11-13-enterprise-sso-oidc-design.md` was removed in #1857), the admin second factor
   (`2026-11-15-admin-two-factor-design.md`, removed in #1857),
   [versioned schema migrations](2026-11-02-versioned-schema-migrations-design.zh.md), audit attribution

@@ -11,7 +11,7 @@ from routing.endpoint_health import EndpointHealthRegistry, _CircuitState
 from routing.routers import FixedRouter, RoutingObservation
 from routing.routewise.config import RouteWiseConfig
 from routing.routewise.router import RouteWiseRouter
-from serving.adapters.key_pool import KeyPoolExhausted, KeyPoolRoleRestricted
+from serving.adapters.key_pool import KeyPoolEmpty, KeyPoolExhausted, KeyPoolRoleRestricted
 from serving.exceptions import UpstreamRequestTimedOut
 
 
@@ -194,6 +194,37 @@ async def test_key_pool_exhaustion_does_not_trip_the_breaker(monkeypatch, caplog
     assert snapshot["availability"] == 1.0
     assert registry.allow_request(endpoint_id) is True
     assert [r for r in caplog.records if r.getMessage() == "key_pool_exhausted_skip_breaker"]
+
+
+async def test_a_pool_with_no_key_left_keeps_the_circuit_closed_under_its_own_label(
+    monkeypatch, caplog
+):
+    # A route whose provider has no key left refuses before anything is sent:
+    # no evidence about the endpoint. Charged, it would open the circuit and
+    # hold the route out for a cooldown after a key is added. Its own label
+    # (with the operator text in ``detail``) tells a missing key from muted ones.
+    monkeypatch.setenv("CIRCUIT_FAILURE_THRESHOLD", "2")
+    monkeypatch.setenv("CIRCUIT_COOLDOWN_SECONDS", "30")
+    monkeypatch.setenv("CIRCUIT_MIN_AVAILABILITY", "0.0")
+    endpoint_id = "glm-4.6:zai-api"
+    registry = EndpointHealthRegistry()
+    registry.ensure(endpoint_id)
+
+    with caplog.at_level(logging.INFO, logger="routing.routers"):
+        for _ in range(3):
+            registry.record_failure(
+                endpoint_id, reason="chat_exception", exc=KeyPoolEmpty.for_provider("zai")
+            )
+
+    snapshot = registry.snapshot()[endpoint_id]
+    assert snapshot["circuit_state"] == _CircuitState.CLOSED
+    assert snapshot["availability"] == 1.0
+    assert registry.allow_request(endpoint_id) is True
+    labelled = [r for r in caplog.records if r.getMessage() == "key_pool_empty_skip_breaker"]
+    assert len(labelled) == 3
+    assert labelled[0].endpoint_id == endpoint_id
+    assert "No API key is left for this route (provider 'zai')" in labelled[0].detail
+    assert not [r for r in caplog.records if r.getMessage() == "key_pool_exhausted_skip_breaker"]
 
 
 async def test_key_pool_exhaustion_does_not_mask_a_real_outage(monkeypatch):

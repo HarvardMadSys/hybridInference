@@ -209,7 +209,7 @@ services:
       # This enables the dashboard link without enabling the /agents proxy.
       AGENT_PUBLIC_URL: ${AGENT_PUBLIC_URL-}
       # Optional: another deployment's OpenInfra page. When set, the header and
-      # footer link there and /openinfra redirects there (docs/developer/openinfra.md).
+      # footer link there and /openinfra redirects there (docs/operator/openinfra.md).
       OPENINFRA_PUBLIC_URL: ${OPENINFRA_PUBLIC_URL-}
       # Absolute path inside this container to a dedicated, read-only branding
       # image directory. Deployment overlays that use it also bind-mount that
@@ -313,7 +313,7 @@ services:
   # profiles not in use included. pgAdmin keeps the login it first started
   # with in its volume and ignores these afterwards: a volume first started
   # with no password has admin@local.dev / admin, and one first started with
-  # SERVER_MODE False has no login at all (docs/developer/database.md).
+  # SERVER_MODE False has no login at all (docs/operator/database.md).
   #
   # The `admin` profile means nothing starts this unless a profile is named:
   # `make up COMPOSE_PROFILES=admin`, or an env file the deploy reads (a

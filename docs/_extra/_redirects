@@ -1,0 +1,233 @@
+# Cloudflare Pages redirect table for the published docs site.
+#
+# Read at the site root only, so this file has to carry the rules for every
+# language tree. Without it a retired URL does not 404 -- Pages falls back to
+# the site index and answers 200, which makes a dead link look alive to both
+# readers and search engines.
+#
+# Two kinds of rule live here:
+#
+#   1. Renames. A page that moved keeps its old address working. Add a line
+#      here in the same PR that renames the file, and add the /zh_CN/ twin.
+#   2. Language-code guesses. The published Chinese tree is /zh_CN/ (the
+#      gettext locale name); /zh and /zh-cn are what a reader actually types.
+#
+# Pages matches these before serving a file, and only the first match wins, so
+# specific rules go above wildcards. The .html twins are here because Pages
+# only rewrites .html to its clean URL after this table has had its say.
+
+# --- Renames -----------------------------------------------------------
+# "Edge and Console Routing" -> "The Public Path Table" (#1339)
+/edge-and-console-routing              /developer/public-path-table      301
+/edge-and-console-routing.html         /developer/public-path-table      301
+/zh_CN/edge-and-console-routing        /zh_CN/developer/public-path-table 301
+/zh_CN/edge-and-console-routing.html   /zh_CN/developer/public-path-table 301
+
+# The operator's production-edge page, split and neutralised (#1330)
+/freeinference                         /developer/public-path-table      301
+/freeinference.html                    /developer/public-path-table      301
+/zh_CN/freeinference                   /zh_CN/developer/public-path-table 301
+/zh_CN/freeinference.html              /zh_CN/developer/public-path-table 301
+
+# Client IP resolution, folded into the trusted-proxies page (#1332)
+/client-ip                             /operator/trusted-proxies-and-client-ips 301
+/client-ip.html                        /operator/trusted-proxies-and-client-ips 301
+/zh_CN/client-ip                       /zh_CN/operator/trusted-proxies-and-client-ips 301
+/zh_CN/client-ip.html                  /zh_CN/operator/trusted-proxies-and-client-ips 301
+
+# Harvard-cluster runbook, generalised to any HPC host (#1330), now a
+# section of the local-model guide
+/fasrc                                 /operator/add-local-model         301
+/fasrc.html                            /operator/add-local-model         301
+/zh_CN/fasrc                           /zh_CN/operator/add-local-model   301
+/zh_CN/fasrc.html                      /zh_CN/operator/add-local-model   301
+
+# Pages folded into others in the documentation cleanup
+/hpc-model-host                        /operator/add-local-model         301
+/hpc-model-host.html                   /operator/add-local-model         301
+/zh_CN/hpc-model-host                  /zh_CN/operator/add-local-model   301
+/zh_CN/hpc-model-host.html             /zh_CN/operator/add-local-model   301
+/openrouter                            /operator/adding-models           301
+/openrouter.html                       /operator/adding-models           301
+/zh_CN/openrouter                      /zh_CN/operator/adding-models     301
+/zh_CN/openrouter.html                 /zh_CN/operator/adding-models     301
+/routing-internals                     /developer/routing-internals      301
+/routing-internals.html                /developer/routing-internals      301
+/zh_CN/routing-internals               /zh_CN/developer/routing-internals      301
+/zh_CN/routing-internals.html          /zh_CN/developer/routing-internals      301
+/about                                 /                                 301
+/about.html                            /                                 301
+/zh_CN/about                           /zh_CN/                           301
+/zh_CN/about.html                      /zh_CN/                           301
+/console-translations                  /developer/translations           301
+/console-translations.html             /developer/translations           301
+/zh_CN/console-translations            /zh_CN/developer/translations     301
+/zh_CN/console-translations.html       /zh_CN/developer/translations     301
+
+# Distribution UI guides consolidated (#1465), now the Site UI Modules page
+/site-ui                               /developer/site-ui-modules        301
+/site-ui.html                          /developer/site-ui-modules        301
+/zh_CN/site-ui                         /zh_CN/developer/site-ui-modules  301
+/zh_CN/site-ui.html                    /zh_CN/developer/site-ui-modules  301
+/site-ui-api                           /developer/site-ui-modules        301
+/site-ui-api.html                      /developer/site-ui-modules        301
+/zh_CN/site-ui-api                     /zh_CN/developer/site-ui-modules  301
+/zh_CN/site-ui-api.html                /zh_CN/developer/site-ui-modules  301
+
+# Non-production instance page folded into the deployment guide
+/staging                               /operator/deployment              301
+/staging.html                          /operator/deployment              301
+/zh_CN/staging                         /zh_CN/operator/deployment        301
+/zh_CN/staging.html                    /zh_CN/operator/deployment        301
+
+# The docs split into a user, an operator and a developer guide. Every page
+# moved into one of the three; a page that was split keeps its old address
+# on the part most readers came for.
+/batches                               /user/batches                     301
+/batches.html                          /user/batches                     301
+/zh_CN/batches                         /zh_CN/user/batches               301
+/zh_CN/batches.html                    /zh_CN/user/batches               301
+/claude-code-setup                     /user/claude-code-setup           301
+/claude-code-setup.html                /user/claude-code-setup           301
+/zh_CN/claude-code-setup               /zh_CN/user/claude-code-setup     301
+/zh_CN/claude-code-setup.html          /zh_CN/user/claude-code-setup     301
+/router-tutorial                       /operator/router-tutorial         301
+/router-tutorial.html                  /operator/router-tutorial         301
+/zh_CN/router-tutorial                 /zh_CN/operator/router-tutorial   301
+/zh_CN/router-tutorial.html            /zh_CN/operator/router-tutorial   301
+/installation                          /operator/installation            301
+/installation.html                     /operator/installation            301
+/zh_CN/installation                    /zh_CN/operator/installation      301
+/zh_CN/installation.html               /zh_CN/operator/installation      301
+/configuration                         /operator/configuration           301
+/configuration.html                    /operator/configuration           301
+/zh_CN/configuration                   /zh_CN/operator/configuration     301
+/zh_CN/configuration.html              /zh_CN/operator/configuration     301
+/adding-models                         /operator/adding-models           301
+/adding-models.html                    /operator/adding-models           301
+/zh_CN/adding-models                   /zh_CN/operator/adding-models     301
+/zh_CN/adding-models.html              /zh_CN/operator/adding-models     301
+/add-local-model                       /operator/add-local-model         301
+/add-local-model.html                  /operator/add-local-model         301
+/zh_CN/add-local-model                 /zh_CN/operator/add-local-model   301
+/zh_CN/add-local-model.html            /zh_CN/operator/add-local-model   301
+/routing                               /operator/routing                 301
+/routing.html                          /operator/routing                 301
+/zh_CN/routing                         /zh_CN/operator/routing           301
+/zh_CN/routing.html                    /zh_CN/operator/routing           301
+/distribution-customization            /operator/distribution-customization 301
+/distribution-customization.html       /operator/distribution-customization 301
+/zh_CN/distribution-customization      /zh_CN/operator/distribution-customization 301
+/zh_CN/distribution-customization.html /zh_CN/operator/distribution-customization 301
+/deployment                            /operator/deployment              301
+/deployment.html                       /operator/deployment              301
+/zh_CN/deployment                      /zh_CN/operator/deployment        301
+/zh_CN/deployment.html                 /zh_CN/operator/deployment        301
+/releases                              /operator/releases                301
+/releases.html                         /operator/releases                301
+/zh_CN/releases                        /zh_CN/operator/releases          301
+/zh_CN/releases.html                   /zh_CN/operator/releases          301
+/database                              /operator/database                301
+/database.html                         /operator/database                301
+/zh_CN/database                        /zh_CN/operator/database          301
+/zh_CN/database.html                   /zh_CN/operator/database          301
+/trusted-proxies-and-client-ips        /operator/trusted-proxies-and-client-ips 301
+/trusted-proxies-and-client-ips.html   /operator/trusted-proxies-and-client-ips 301
+/zh_CN/trusted-proxies-and-client-ips  /zh_CN/operator/trusted-proxies-and-client-ips 301
+/zh_CN/trusted-proxies-and-client-ips.html /zh_CN/operator/trusted-proxies-and-client-ips 301
+/sso                                   /operator/sso                     301
+/sso.html                              /operator/sso                     301
+/zh_CN/sso                             /zh_CN/operator/sso               301
+/zh_CN/sso.html                        /zh_CN/operator/sso               301
+/organizations                         /operator/organizations           301
+/organizations.html                    /operator/organizations           301
+/zh_CN/organizations                   /zh_CN/operator/organizations     301
+/zh_CN/organizations.html              /zh_CN/operator/organizations     301
+/api-key-authorization                 /operator/api-key-authorization   301
+/api-key-authorization.html            /operator/api-key-authorization   301
+/zh_CN/api-key-authorization           /zh_CN/operator/api-key-authorization 301
+/zh_CN/api-key-authorization.html      /zh_CN/operator/api-key-authorization 301
+/experiments                           /operator/experiments             301
+/experiments.html                      /operator/experiments             301
+/zh_CN/experiments                     /zh_CN/operator/experiments       301
+/zh_CN/experiments.html                /zh_CN/operator/experiments       301
+/research-platform                     /operator/research-platform       301
+/research-platform.html                /operator/research-platform       301
+/zh_CN/research-platform               /zh_CN/operator/research-platform 301
+/zh_CN/research-platform.html          /zh_CN/operator/research-platform 301
+/rag-chat                              /operator/rag-chat                301
+/rag-chat.html                         /operator/rag-chat                301
+/zh_CN/rag-chat                        /zh_CN/operator/rag-chat          301
+/zh_CN/rag-chat.html                   /zh_CN/operator/rag-chat          301
+/alert-history                         /operator/alert-history           301
+/alert-history.html                    /operator/alert-history           301
+/zh_CN/alert-history                   /zh_CN/operator/alert-history     301
+/zh_CN/alert-history.html              /zh_CN/operator/alert-history     301
+/openinfra                             /operator/openinfra               301
+/openinfra.html                        /operator/openinfra               301
+/zh_CN/openinfra                       /zh_CN/operator/openinfra         301
+/zh_CN/openinfra.html                  /zh_CN/operator/openinfra         301
+/accounting                            /operator/accounting              301
+/accounting.html                       /operator/accounting              301
+/zh_CN/accounting                      /zh_CN/operator/accounting        301
+/zh_CN/accounting.html                 /zh_CN/operator/accounting        301
+/automation-score                      /operator/automation-score        301
+/automation-score.html                 /operator/automation-score        301
+/zh_CN/automation-score                /zh_CN/operator/automation-score  301
+/zh_CN/automation-score.html           /zh_CN/operator/automation-score  301
+/usage-insights                        /operator/usage-insights          301
+/usage-insights.html                   /operator/usage-insights          301
+/zh_CN/usage-insights                  /zh_CN/operator/usage-insights    301
+/zh_CN/usage-insights.html             /zh_CN/operator/usage-insights    301
+/user-portraits                        /operator/user-portraits          301
+/user-portraits.html                   /operator/user-portraits          301
+/zh_CN/user-portraits                  /zh_CN/operator/user-portraits    301
+/zh_CN/user-portraits.html             /zh_CN/operator/user-portraits    301
+/user-tags                             /operator/user-tags               301
+/user-tags.html                        /operator/user-tags               301
+/zh_CN/user-tags                       /zh_CN/operator/user-tags         301
+/zh_CN/user-tags.html                  /zh_CN/operator/user-tags         301
+/duplicate-accounts                    /operator/duplicate-accounts      301
+/duplicate-accounts.html               /operator/duplicate-accounts      301
+/zh_CN/duplicate-accounts              /zh_CN/operator/duplicate-accounts 301
+/zh_CN/duplicate-accounts.html         /zh_CN/operator/duplicate-accounts 301
+/architecture                          /developer/architecture           301
+/architecture.html                     /developer/architecture           301
+/zh_CN/architecture                    /zh_CN/developer/architecture     301
+/zh_CN/architecture.html               /zh_CN/developer/architecture     301
+/provider-adapters                     /developer/provider-adapters      301
+/provider-adapters.html                /developer/provider-adapters      301
+/zh_CN/provider-adapters               /zh_CN/developer/provider-adapters 301
+/zh_CN/provider-adapters.html          /zh_CN/developer/provider-adapters 301
+/backend-extensions                    /developer/backend-extensions     301
+/backend-extensions.html               /developer/backend-extensions     301
+/zh_CN/backend-extensions              /zh_CN/developer/backend-extensions 301
+/zh_CN/backend-extensions.html         /zh_CN/developer/backend-extensions 301
+/site-ui-modules                       /developer/site-ui-modules        301
+/site-ui-modules.html                  /developer/site-ui-modules        301
+/zh_CN/site-ui-modules                 /zh_CN/developer/site-ui-modules  301
+/zh_CN/site-ui-modules.html            /zh_CN/developer/site-ui-modules  301
+/public-path-table                     /developer/public-path-table      301
+/public-path-table.html                /developer/public-path-table      301
+/zh_CN/public-path-table               /zh_CN/developer/public-path-table 301
+/zh_CN/public-path-table.html          /zh_CN/developer/public-path-table 301
+/contributing                          /developer/contributing           301
+/contributing.html                     /developer/contributing           301
+/zh_CN/contributing                    /zh_CN/developer/contributing     301
+/zh_CN/contributing.html               /zh_CN/developer/contributing     301
+/translations                          /developer/translations           301
+/translations.html                     /developer/translations           301
+/zh_CN/translations                    /zh_CN/developer/translations     301
+/zh_CN/translations.html               /zh_CN/developer/translations     301
+/development-process                   /developer/development-process    301
+/development-process.html              /developer/development-process    301
+/zh_CN/development-process             /zh_CN/developer/development-process 301
+/zh_CN/development-process.html        /zh_CN/developer/development-process 301
+
+# --- Language-code guesses ---------------------------------------------
+/zh                                    /zh_CN/                           301
+/zh/*                                  /zh_CN/:splat                     301
+/zh-cn                                 /zh_CN/                           301
+/zh-cn/*                               /zh_CN/:splat                     301
+/zh-CN                                 /zh_CN/                           301
+/zh-CN/*                               /zh_CN/:splat                     301
