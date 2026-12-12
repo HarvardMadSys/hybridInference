@@ -41,8 +41,8 @@ def _results(**overrides: str) -> str:
     "files",
     [
         ["docs/developer/architecture.md"],
-        ["docs/user/models.md"],
-        ["docs/developer/routing.md", "apps/frontend/src/app/page.tsx"],
+        ["docs/user/batches.md"],
+        ["docs/operator/routing.md", "apps/frontend/src/app/page.tsx"],
         ["tests/unit/test_router.py"],
         ["apps/frontend/src/app/page.tsx"],
         ["apps/backend/routing/routers.py"],

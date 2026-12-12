@@ -60,7 +60,7 @@
  * `X-Forwarded-For` (it fills that header in only when it is missing). So the
  * console cannot tell its edge's requests from anyone else's, and a gateway
  * that trusts the console trusts whatever can reach it: see "Behind the
- * console" in docs/developer/trusted-proxies-and-client-ips.md.
+ * console" in docs/operator/trusted-proxies-and-client-ips.md.
  */
 import http from 'node:http';
 import https from 'node:https';

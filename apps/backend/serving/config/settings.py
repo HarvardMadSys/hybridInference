@@ -177,7 +177,7 @@ class Settings(BaseSettings):
     # behind HTTPS without COOKIE_DOMAIN, which no other host of the site can
     # set, __Secure- with COOKIE_DOMAIN, none over plain http. Host-only
     # cookies are still shared by every port on the same hostname, so a second
-    # local deployment chooses a stem of its own (docs/developer/deployment.md).
+    # local deployment chooses a stem of its own (docs/operator/deployment.md).
     refresh_token_cookie_name: str = "refresh_token"
 
     # Signup

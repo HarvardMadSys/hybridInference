@@ -3,7 +3,7 @@
 Status: implemented through P2b (several keys per account, per-key attribution,
 per-key limits, projects). P3 (teams and project policies) is a draft and is
 the open part of this record. For how spend is charged and shown, see
-[Accounting](../../developer/accounting.md).
+[Accounting](../../operator/accounting.md).
 
 ## 1. Model
 
