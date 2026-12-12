@@ -26,7 +26,7 @@ from fastapi.responses import JSONResponse
 from serving.batch.config import batch_config
 from serving.servers.deps import get_batch_store
 
-MIGRATION_DOC = "https://doc.hybridinference.org/batches.html#moving-from-message-batches"
+MIGRATION_DOC = "https://doc.hybridinference.org/user/batches.html#moving-from-message-batches"
 
 RETIRED_MESSAGE = (
     "The Message Batches API has been removed from this gateway. Create Messages "

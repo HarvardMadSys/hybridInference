@@ -56,6 +56,7 @@ from fastapi import HTTPException
 from pydantic import ValidationError
 
 from routing.routers import AllCircuitsOpenError, TargetUnavailableError
+from serving.adapters.key_pool import KeyPoolEmpty
 from serving.adapters.upstream_limiter import EngineDeclined
 from serving.batch.admission import has_invalid_unicode
 from serving.batch.attempts import observing
@@ -702,13 +703,15 @@ _TIMED_OUT = _failure(504, "The request did not complete in time.")
 _UPSTREAM_TIMED_OUT = _failure(504, "The upstream did not answer within its timeout.")
 
 #: What a surface raises when no route of the model could take the request:
-#: every circuit open or its half-open probe held, every route at weight 0, or
-#: an engine's admission declining what nothing else could carry. A batch item
-#: runs inside its batch range, so even a request whose media no enabled route
-#: accepts ends here rather than as ``UnsupportedInputModalityError`` (a 400,
-#: which fails the item without a retry): routes the range holds may come back.
-#: The result names no request id, and words it as the Messages surface does.
-_NO_ROUTE_CAUSES = (AllCircuitsOpenError, TargetUnavailableError, EngineDeclined)
+#: every circuit open or its half-open probe held, every route at weight 0, an
+#: engine's admission declining what nothing else could carry, or a route
+#: holding no key at all (its key deleted or disabled) while no other route
+#: served the request. A batch item runs inside its batch range, so even a
+#: request whose media no enabled route accepts ends here rather than as
+#: ``UnsupportedInputModalityError`` (a 400, which fails the item without a
+#: retry): routes the range holds may come back. The result names no request
+#: id, and words it as the Messages surface does.
+_NO_ROUTE_CAUSES = (AllCircuitsOpenError, TargetUnavailableError, EngineDeclined, KeyPoolEmpty)
 
 
 def _no_route(exc: HTTPException) -> bool:

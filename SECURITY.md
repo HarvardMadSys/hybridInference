@@ -69,7 +69,7 @@ API keys and sign administrator tokens, so protect database access and backups.
   without its address).
   Depending on the account, the administrator confirms with an authenticator
   code, the password, or a new single sign-on login (see
-  [Configuration](docs/developer/configuration.md#confirming-a-security-relevant-change)).
+  [Configuration](docs/operator/configuration.md#confirming-a-security-relevant-change)).
   `ADMIN_TOKEN` cannot confirm, so it can do none of these: suspending or
   demoting a compromised administrator takes another administrator who
   confirms, or access to the host. It can still suspend, demote or delete any
@@ -110,7 +110,7 @@ API keys and sign administrator tokens, so protect database access and backups.
   them. Disabling inference authentication alone does not disable
   database-backed login or API-key management.
 - Keep existing secrets across upgrades;
-  [Installation](docs/developer/installation.md) covers setup and what rotation
+  [Installation](docs/operator/installation.md) covers setup and what rotation
   affects. A blank `ADMIN_TOKEN` disables only the optional legacy admin-token
   path.
 - `RAG_API_KEY`, the docs assistant's key, belongs to an account: use one kept
@@ -119,7 +119,7 @@ API keys and sign administrator tokens, so protect database access and backups.
   `X-On-Behalf-Of` only on the assistant's two routes, with the assertion the
   gateway signs for each call from `API_KEY_SECRET`, and never with a role
   above that account's or as an administrator (see
-  [Docs RAG Assistant](docs/developer/rag-chat.md#how-it-works)).
+  [Docs RAG Assistant](docs/operator/rag-chat.md#how-it-works)).
 - `ADMIN_TOKEN`, `GATEWAY_GRANT_DISPATCH_TOKEN` and `OPENINFRA_INGEST_TOKEN`
   are shared tokens with no account behind them. A set one must be at least 32
   printable characters without spaces: Admin refuses a shorter one, a shorter
@@ -145,19 +145,19 @@ The supplied Compose stack publishes the frontend, backend and database on
 loopback by default; `FRONTEND_HOST` and `BACKEND_HOST` expose the application
 ports on another interface. The console forwards API routes, so exposing it
 exposes them too. Configure TLS and network access, and follow
-[Trusted Proxies and Client IPs](docs/developer/trusted-proxies-and-client-ips.md)
+[Trusted Proxies and Client IPs](docs/operator/trusted-proxies-and-client-ips.md)
 before trusting forwarded client addresses for rate limiting and abuse blocking.
 Every other host of the site can set cookies the console's browsers then send.
 Behind HTTPS without `COOKIE_DOMAIN` the gateway names the session cookie
 `__Host-refresh_token`, which no other host can set. With `COOKIE_DOMAIN`, or
 over plain HTTP, another host can still sign a browser out, and sign a browser
 that holds no session in to an account of its choosing, as
-[Cookies another host can set](docs/developer/deployment.md#cookies-another-host-can-set)
+[Cookies another host can set](docs/operator/deployment.md#cookies-another-host-can-set)
 describes. Either way, have the proxy send HSTS with `includeSubDomains`, as
-[What your proxy still has to do](docs/developer/deployment.md#what-your-proxy-still-has-to-do)
+[What your proxy still has to do](docs/operator/deployment.md#what-your-proxy-still-has-to-do)
 lists. The gateway refuses a sign-in request that can change something when a
 page of another origin sent it, as
-[Sign-in requests from other pages](docs/developer/deployment.md#sign-in-requests-from-other-pages)
+[Sign-in requests from other pages](docs/operator/deployment.md#sign-in-requests-from-other-pages)
 describes. The pages of the apps the console relays on its own origin
 (`/agents`, `/pgadmin`) pass that check, and rely on their own protection
 against requests from other pages.
@@ -167,11 +167,11 @@ a page on one of them can read what a signed-in browser is sent, so list only
 origins you control. The gateway refuses `*` and `null`, which would admit
 every site, whether the list comes from the environment, the database or
 Admin; see
-[Deployment](docs/developer/deployment.md#putting-it-on-the-public-internet).
+[Deployment](docs/operator/deployment.md#putting-it-on-the-public-internet).
 
 The runnable example ships conspicuous local-only credentials for its demo;
 replace them in a deployment of your own. Release support and upgrade
-expectations are in [Releases and upgrades](docs/developer/releases.md).
+expectations are in [Releases and upgrades](docs/operator/releases.md).
 
 ### The shared Qdrant
 

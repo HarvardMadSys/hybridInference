@@ -46,6 +46,11 @@ async def stores(monkeypatch, tmp_path):
             )
             await conn.execute("DELETE FROM signup_allowed_domains WHERE domain LIKE 'itest-%'")
             await conn.execute("DELETE FROM batch_model_limits WHERE model_id = 'itest-model'")
+            await conn.execute("DELETE FROM provider_route_configs WHERE model_id = 'itest-model'")
+            await conn.execute("DELETE FROM provider_route_states WHERE model_id = 'itest-model'")
+            await conn.execute(
+                "DELETE FROM routing_config_revisions WHERE model_id = 'itest-model'"
+            )
 
     await wipe()
     config_store = AppConfigStore(pool)
@@ -204,6 +209,8 @@ async def test_a_restore_refuses_a_security_change_made_after_its_plan(stores) -
             op_store=op_store,
             batch_store=batch_store,
             confirmed=confirmed,
+            services=None,
+            checked_routes=None,
         )
 
     async def apply_in_transaction(transaction) -> None:
@@ -228,3 +235,80 @@ async def test_a_restore_refuses_a_security_change_made_after_its_plan(stores) -
             await conn.fetchval("SELECT value FROM site_settings WHERE key = 'signup_enabled'")
             == "true"
         )
+
+
+async def test_a_restore_refuses_a_route_deleted_after_its_plan(stores, monkeypatch) -> None:
+    """What a restore would move is worked out again on its transaction's connection.
+
+    With private networks off, the plan checked no route: the bundle keeps the
+    stored edit, on a private address. Deleted elsewhere since, the route would
+    come back on that edit unchecked.
+    """
+    pool, op_store, batch_store = stores
+    monkeypatch.setenv("ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS", "0")
+    edit = {
+        "model_id": "itest-model",
+        "route_id": "itest-model:api",
+        "provider": "itest-restore",
+        "base_url": "http://10.0.0.7:8000/v1",
+        "provider_model_id": "itest-chat",
+        "deployment_type": "self_hosted",
+    }
+    await op_store.upsert_provider_route_config(
+        edit["model_id"],
+        edit["route_id"],
+        edit["provider"],
+        None,
+        edit["base_url"],
+        None,
+        edit["provider_model_id"],
+        None,
+        None,
+        "itest",
+        deployment_type=edit["deployment_type"],
+    )
+    payload = _payload(provider_route_configs=[edit])
+    checked = await config_backup._refuse_private_route_targets(payload, op_store, None)
+    assert checked == frozenset()
+    confirmed, _not_restored, _summary = await config_backup._restore_plan(payload, op_store)
+    # Deleted elsewhere while the administrator typed the password.
+    await op_store.set_provider_route_state(
+        edit["model_id"], edit["route_id"], disabled=False, removed=True, updated_by="itest-other"
+    )
+    before = await _state(pool)
+
+    async def check_plan(transaction, summary) -> None:
+        await config_backup._check_confirmed_plan(
+            transaction,
+            summary,
+            payload=payload,
+            op_store=op_store,
+            batch_store=batch_store,
+            confirmed=confirmed,
+            services=None,
+            checked_routes=checked,
+        )
+
+    async def apply_in_transaction(transaction) -> None:
+        async with config_backup._stores_in(transaction, op_store, batch_store) as (tx, tb):
+            await config_backup._apply_operational_and_batch_stores(
+                tx, tb, payload, "itest-admin", None
+            )
+
+    with pytest.raises(app_config.ConfigUpdateError) as refused:
+        await app_config.restore_rows(
+            [row.model_dump() for row in payload.app_config],
+            updated_by="itest-admin",
+            check_plan=check_plan,
+            before_commit=apply_in_transaction,
+        )
+
+    assert refused.value.status_code == 409
+    assert "provider_route_configs:itest-model/itest-model:api" in refused.value.detail
+    assert await _state(pool) == before
+    [state] = [
+        row
+        for row in await op_store.list_all_provider_route_states()
+        if row["model_id"] == edit["model_id"]
+    ]
+    assert state["removed"] is True

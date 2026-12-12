@@ -312,7 +312,7 @@ async def signup(
 
     An address another account holds is refused with 409, and so is an
     ``ADMIN_EMAILS`` address, with the same answer: an administrator's account
-    is made another way (``docs/developer/deployment.md``), never with a
+    is made another way (``docs/operator/deployment.md``), never with a
     password whoever reached this endpoint first chose.
 
     Per-IP signup rate limits are configurable via

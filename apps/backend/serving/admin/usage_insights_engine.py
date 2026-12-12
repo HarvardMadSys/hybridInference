@@ -68,7 +68,8 @@ NO_BRIDGE = (
 )
 STALE_TOKEN = (
     f"the agent bridge refused this gateway's token: the copy in {DEFAULT_AGENTS_DIR}/ "
-    "is out of date (the bridge refreshes it within five minutes)"
+    "is out of date (the bridge refreshes it within five minutes), or the bridge process "
+    "predates this release: restart it"
 )
 
 #: An administrator waits for an interactive analysis, and the edge cuts a

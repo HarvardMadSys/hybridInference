@@ -178,8 +178,8 @@ GPU_SERVER_URL = "http://10.20.30.40:8000/v1"
 LATER_KEY = "sk-gpu-box-later-1234567890"
 
 
-def definition(*, serves_without_key=True, status="active"):
-    return SimpleNamespace(provider=GPU_BOX, status=status, serves_without_key=serves_without_key)
+def definition(*, serves_without_key=True, status="active", provider=GPU_BOX):
+    return SimpleNamespace(provider=provider, status=status, serves_without_key=serves_without_key)
 
 
 class KeylessStore(Store):
@@ -209,14 +209,14 @@ class KeylessStore(Store):
         return self.definitions
 
 
-def keyless_route(*, serves_without_key=True):
-    """A route to ``gpu-box``'s server holding no key, registered as a route install does."""
+def keyless_route(*, serves_without_key=True, provider=GPU_BOX):
+    """A route to *provider*'s server holding no key, registered as a route install does."""
     instance = OpenAICompatAdapter(
-        ModelConfig(id="qwen3-8b", name="Qwen3 8B", provider=GPU_BOX, base_url=GPU_SERVER_URL)
+        ModelConfig(id="qwen3-8b", name="Qwen3 8B", provider=provider, base_url=GPU_SERVER_URL)
     )
     assert instance._key_pool is None
     dynamic_keys.register_adapter_for_provider(
-        GPU_BOX, instance, serves_without_key=serves_without_key
+        provider, instance, serves_without_key=serves_without_key
     )
     return instance
 
@@ -370,3 +370,111 @@ async def test_an_unregistered_keyless_route_is_no_longer_judged():
 
     assert route._key_pool is None
     assert store.definition_reads == 0
+
+
+async def test_a_keyless_route_registered_after_the_snapshot_is_judged_by_the_next_refresh():
+    """Connect GPU server creates a provider and saves its models while a refresh runs.
+
+    The refresh's snapshot predates the provider. Judged against it, the new
+    route would refuse every request until the next refresh.
+    """
+    store = KeylessStore()
+    older = keyless_route()
+    mark = dynamic_keys.keyless_registration_mark()
+    # The snapshot, read after the mark: gpu-box no longer recorded as taking no
+    # key (a key added and deleted elsewhere), and gpu-two not created yet ...
+    store.definitions = [definition(serves_without_key=False)]
+    # ... whose first route is saved here meanwhile.
+    fresh = keyless_route(provider="gpu-two")
+
+    await dynamic_keys.reconcile_db_keys(store, keyless_registered_by=mark)
+
+    assert await refuses_before_any_io(older)
+    assert sends_no_key(fresh)
+    store.definitions = [definition(serves_without_key=False), definition(provider="gpu-two")]
+    await dynamic_keys.reconcile_db_keys(
+        store, keyless_registered_by=dynamic_keys.keyless_registration_mark()
+    )
+    assert sends_no_key(fresh)
+    store.definitions = [definition(serves_without_key=False)]
+    await dynamic_keys.reconcile_db_keys(
+        store, keyless_registered_by=dynamic_keys.keyless_registration_mark()
+    )
+    assert await refuses_before_any_io(fresh)
+
+
+async def test_a_route_registered_again_after_it_was_unregistered_counts_from_then():
+    """An adapter id can be reused once its adapter is gone: the number is the registration's."""
+    store = KeylessStore()
+    route = keyless_route()
+    mark = dynamic_keys.keyless_registration_mark()
+    dynamic_keys.unregister_adapter_for_provider(GPU_BOX, route)
+    # Registered after the mark, under the id it had before.
+    dynamic_keys.register_adapter_for_provider(GPU_BOX, route, serves_without_key=True)
+    store.definitions = []
+
+    await dynamic_keys.reconcile_db_keys(store, keyless_registered_by=mark)
+
+    assert sends_no_key(route)
+    assert store.definition_reads == 0
+
+
+async def test_a_keyless_route_keeps_its_number_when_registered_again():
+    store = KeylessStore()
+    route = keyless_route()
+    mark = dynamic_keys.keyless_registration_mark()
+    dynamic_keys.register_adapter_for_provider(GPU_BOX, route, serves_without_key=True)
+    store.definitions = [definition(serves_without_key=False)]
+
+    await dynamic_keys.reconcile_db_keys(store, keyless_registered_by=mark)
+
+    assert await refuses_before_any_io(route)
+
+
+async def test_a_key_added_here_during_a_refresh_leaves_the_route_refusing_until_the_next():
+    """Never sending no key: the refresh's older snapshot takes the key out of its pool."""
+    store = KeylessStore()
+    route = keyless_route()
+    await dynamic_keys.reconcile_db_keys(store)
+    assert sends_no_key(route)
+    # The next refresh has read its snapshot when an administrator adds a key here.
+    assert dynamic_keys.add_key_to_provider(GPU_BOX, LATER_KEY) == 1
+
+    await dynamic_keys.reconcile_db_keys(store)
+
+    assert route._key_pool is not None and route._key_pool.snapshot_keys() == []
+    assert await refuses_before_any_io(route)
+    # The refresh after it reads the key, and the record its row cleared.
+    store.keys["k1"] = (LATER_KEY, True)
+    store.definitions = [definition(serves_without_key=False)]
+    await dynamic_keys.reconcile_db_keys(store)
+    assert route._key_pool.snapshot_keys() == [LATER_KEY]
+
+
+class PoolLessRoute:
+    """A route that holds no key and has no way to a key pool."""
+
+    def __init__(self):
+        self._key_pool = None
+        self.config = SimpleNamespace(api_key=None, api_keys=None)
+
+
+async def test_a_keyless_route_that_cannot_be_stopped_fails_the_refresh_after_the_rest_applies():
+    """Its provider comes first; every other provider's revocations are applied all the same."""
+    store = KeylessStore()
+    stuck = PoolLessRoute()
+    dynamic_keys.register_adapter_for_provider(GPU_BOX, stuck, serves_without_key=True)
+    other = adapter("own-env")
+    store.keys["other-row"] = ("other-db-secret", True)
+    store.owners["other-row"] = "sync"
+    await dynamic_keys.reconcile_db_keys(store)
+    assert "other-db-secret" in other._key_pool.snapshot_keys()
+    del store.keys["other-row"]
+    store.definitions = [definition(serves_without_key=False)]
+    assert sorted(dynamic_keys.get_known_providers()) == [GPU_BOX, "sync"]
+
+    with pytest.raises(RuntimeError, match="cannot stop sending requests without a key: gpu-box"):
+        await dynamic_keys.reconcile_db_keys(store)
+
+    assert stuck._key_pool is None
+    assert other._key_pool.snapshot_keys() == ["own-env"]

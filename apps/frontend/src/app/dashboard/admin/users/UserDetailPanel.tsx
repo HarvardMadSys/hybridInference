@@ -32,6 +32,7 @@ import { UserProjects } from './UserProjects';
 import { UserRecentRequests } from './UserRecentRequests';
 import { UserPortraitsPanel } from './UserPortraitsPanel';
 import { UserUsageInsights } from './UserUsageInsights';
+import { UserActiveHours } from './UserActiveHours';
 import { UserTagsSection } from './UserTagsSection';
 import { TIER_LABELS } from './filters/TierFilter';
 import {
@@ -1361,6 +1362,8 @@ export function UserDetailPanel(props: UserDetailPanelProps) {
           computed state) when the admin switches to a different user. */}
       {/* The account's projects and the keys in each, read-only. */}
       <UserProjects key={`projects-${u.id}`} userId={u.id} />
+      {/* When the account sends requests, by weekday and hour. */}
+      <UserActiveHours key={`active-hours-${u.id}`} userId={u.id} />
       {/* On-demand automation score. */}
       <UserAutomationPanel key={`automation-${u.id}`} userId={u.id} />
       {/* The daily scan's portraits of this account. */}

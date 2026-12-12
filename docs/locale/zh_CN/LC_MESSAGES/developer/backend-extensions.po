@@ -1,0 +1,402 @@
+# SOME DESCRIPTIVE TITLE.
+# Copyright (C) 2026, The HybridInference contributors
+# This file is distributed under the same license as the HybridInference
+# package.
+# FIRST AUTHOR <EMAIL@ADDRESS>, 2026.
+#
+#, fuzzy
+msgid ""
+msgstr ""
+"Project-Id-Version: HybridInference \n"
+"Report-Msgid-Bugs-To: \n"
+"POT-Creation-Date: 2026-12-12 16:37+0000\n"
+"PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
+"Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
+"Language: zh_CN\n"
+"Language-Team: zh_CN <LL@li.org>\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Generated-By: Babel 2.18.0\n"
+
+#: ../developer/backend-extensions.md:1
+msgid "Backend Extensions"
+msgstr "后端扩展"
+
+#: ../developer/backend-extensions.md:3
+msgid ""
+"When your deployment needs behavior the gateway doesn't ship, a backend "
+"extension lets you add it without forking the code. This page shows you "
+"how to load one and what it can do: add an adapter kind, decide who may "
+"use the Cloud Agent, and report provider quotas. If configuration alone "
+"can make your change, see [Distribution customization](../operator"
+"/distribution-customization.md) instead."
+msgstr ""
+"如果你的部署需要网关本身没有提供的行为，可以用后端扩展加上去，而不必 fork 代码。本页介绍如何加载扩展，以及扩展能做什么：新增一种 "
+"adapter kind、决定谁可以使用 Cloud Agent、上报 provider "
+"的额度。如果只靠配置就能完成你的改动，请改看[发行版定制](../operator/distribution-customization.md)。"
+
+#: ../developer/backend-extensions.md:10
+msgid ""
+"A backend extension is a trusted Python module that a deployment loads "
+"into the gateway at startup."
+msgstr "后端扩展是部署在启动时加载进网关的受信任 Python 模块。"
+
+#: ../developer/backend-extensions.md:13
+msgid "Loading an extension"
+msgstr "加载扩展"
+
+#: ../developer/backend-extensions.md:15
+msgid ""
+"List the module names, comma-separated, in `BACKEND_EXTENSIONS` (empty by"
+" default). Each module defines a synchronous `register()` that takes no "
+"arguments."
+msgstr "在 `BACKEND_EXTENSIONS` 中列出模块名，用逗号分隔（默认为空）。每个模块定义一个不带参数的同步 `register()`。"
+
+#: ../developer/backend-extensions.md:19
+msgid ""
+"At startup, after loading `.env` and before building any routes, the "
+"gateway imports each module once and calls its `register()`. If either "
+"step fails, the gateway refuses to start; it never falls back to another "
+"adapter."
+msgstr ""
+"启动时，网关在加载 `.env` 之后、构建任何路由之前，逐个导入模块一次并调用它的 "
+"`register()`。任何一步失败，网关都会拒绝启动，绝不会退而使用另一个 adapter。"
+
+#: ../developer/backend-extensions.md:23
+msgid "Treat an extension as trusted server code, not as configuration:"
+msgstr "请把扩展当作受信任的服务端代码，而不是配置："
+
+#: ../developer/backend-extensions.md:25
+msgid ""
+"Make it importable through the deployment, for example a read-only mount "
+"of its overlay."
+msgstr "通过部署让它可以被导入，例如以只读方式挂载它所在的 overlay。"
+
+#: ../developer/backend-extensions.md:27
+msgid ""
+"Never derive module names from a request, and never let an admin form "
+"choose them."
+msgstr "绝不要根据请求推导模块名，也绝不要让管理表单来选择模块。"
+
+#: ../developer/backend-extensions.md:29
+msgid ""
+"Import all of its code at startup, and restart the backend after you "
+"change it."
+msgstr "在启动时导入它的全部代码，修改之后重启后端。"
+
+#: ../developer/backend-extensions.md:32
+msgid "Adding an adapter kind"
+msgstr "新增一种 adapter kind"
+
+#: ../developer/backend-extensions.md:34
+msgid ""
+"Call `serving.servers.registry.register_adapter_factory(kind, factory, *,"
+" override=False)` from `register()`. The factory receives the route's "
+"configuration dictionary, before built-in provider defaults are applied, "
+"and returns an adapter."
+msgstr ""
+"在 `register()` 中调用 "
+"`serving.servers.registry.register_adapter_factory(kind, factory, *, "
+"override=False)`。factory 在内置 provider 默认值生效之前收到该路由的配置字典，并返回一个 adapter。"
+
+#: ../developer/backend-extensions.md:39
+msgid ""
+"A kind can be registered only once, and it becomes a reserved provider "
+"label. To replace a built-in kind, pass `override=True`. `register()` may"
+" also add entries, in place, to the shared runtime-setting and provider "
+"metadata dictionaries. [Deployment-local adapters](provider-adapters.md"
+"#deployment-local-adapters) has a minimal factory example."
+msgstr ""
+"每种 kind 只能注册一次，注册后成为保留的 provider 标签。要替换内置 kind，请传入 "
+"`override=True`。`register()` 还可以原地向共享的运行时设置项和 provider 元数据字典中添加条目。[部署本地的 "
+"adapter](provider-adapters.md#deployment-local-adapters) 中有一个最小的 factory "
+"示例。"
+
+#: ../developer/backend-extensions.md:46
+msgid "Cloud Agent access"
+msgstr "云端 Agent 访问权限"
+
+#: ../developer/backend-extensions.md:48
+msgid ""
+"Each deployment decides who may use or administer its Cloud Agent, and an"
+" extension is where you write that rule. Register one synchronous "
+"callback with "
+"`serving.agent_access.register_agent_access_policy(policy)`."
+msgstr ""
+"谁可以使用或管理 Cloud Agent 由各个部署自己决定，而这条规则就写在扩展里。用 "
+"`serving.agent_access.register_agent_access_policy(policy)` 注册一个同步回调。"
+
+#: ../developer/backend-extensions.md:52
+msgid ""
+"The gateway first checks that the user exists and is `active`. Only then "
+"does it call your callback, with a read-only mapping that holds only "
+"`user_id` and `role`. The callback returns a `list[str]` or `tuple[str, "
+"...]` of permissions:"
+msgstr ""
+"网关先确认用户存在且状态为 `active`，然后才调用你的回调，传入一个只读映射，其中只有 `user_id` 和 "
+"`role`。回调返回一个由权限组成的 `list[str]` 或 `tuple[str, ...]`："
+
+#: ../developer/backend-extensions.md:56
+msgid "`agent.use` lets the user use the Agent."
+msgstr "`agent.use` 表示用户可以使用 Agent。"
+
+#: ../developer/backend-extensions.md:57
+msgid ""
+"`agent.admin` lets the user administer it. It's valid only together with "
+"`agent.use`."
+msgstr "`agent.admin` 表示用户可以管理 Agent，且只有与 `agent.use` 同时出现才有效。"
+
+#: ../developer/backend-extensions.md:60
+msgid ""
+"Anything else makes the result invalid. If no policy is registered, every"
+" role is denied."
+msgstr "其他任何内容都会使结果无效。没有注册策略时，所有角色都被拒绝。"
+
+#: ../developer/backend-extensions.md:63
+#, python-brace-format
+msgid ""
+"The standalone Agent reads the decision from `GET "
+"/internal/users/{user_id}/agent-access`, with the "
+"`GATEWAY_GRANT_DISPATCH_TOKEN` bearer token. The response holds only "
+"`user_id`, `allowed` (true when `agent.use` is granted) and "
+"`permissions`, in the order `agent.use`, `agent.admin`. A denial is still"
+" HTTP 200, with `allowed: false`."
+msgstr ""
+"独立部署的 Agent 用 `GATEWAY_GRANT_DISPATCH_TOKEN` 作为 bearer token，从 `GET "
+"/internal/users/{user_id}/agent-access` 读取判定结果。响应只包含 "
+"`user_id`、`allowed`（授予了 `agent.use` 时为 true）和 `permissions`，后者按 "
+"`agent.use`、`agent.admin` 的顺序排列。拒绝时仍然返回 HTTP 200，同时 `allowed: false`。"
+
+#: ../developer/backend-extensions.md:69
+msgid ""
+"The policy runs on every request. The account it sees, though, may be up "
+"to 60 seconds old if it was changed outside this gateway process."
+msgstr "策略在每个请求上都会执行。不过，如果账户是在本网关进程之外修改的，策略看到的账户信息最多可能滞后 60 秒。"
+
+#: ../developer/backend-extensions.md:72
+msgid "The endpoint can also answer with an error:"
+msgstr "该端点也可能返回错误："
+
+#: ../developer/backend-extensions.md
+msgid "Response"
+msgstr "响应"
+
+#: ../developer/backend-extensions.md
+msgid "When"
+msgstr "何时出现"
+
+#: ../developer/backend-extensions.md
+msgid "403 `subject_unavailable`"
+msgstr "403 `subject_unavailable`"
+
+#: ../developer/backend-extensions.md
+msgid "The account is unknown or inactive; the callback does not run"
+msgstr "账户不存在或未激活；回调不会执行"
+
+#: ../developer/backend-extensions.md
+msgid "503 `agent_access_unavailable`"
+msgstr "503 `agent_access_unavailable`"
+
+#: ../developer/backend-extensions.md
+msgid "The callback raised or returned an invalid result"
+msgstr "回调抛出异常或返回了无效结果"
+
+#: ../developer/backend-extensions.md
+msgid "401"
+msgstr "401"
+
+#: ../developer/backend-extensions.md
+msgid "The dispatch token is missing or wrong"
+msgstr "dispatch token 缺失或错误"
+
+#: ../developer/backend-extensions.md
+msgid "404"
+msgstr "404"
+
+#: ../developer/backend-extensions.md
+msgid ""
+"The gateway has no dispatch token configured, so it offers no internal "
+"endpoints"
+msgstr "网关没有配置 dispatch token，因此不提供任何内部端点"
+
+#: ../developer/backend-extensions.md:81
+msgid "Quota reporting"
+msgstr "配额上报"
+
+#: ../developer/backend-extensions.md:83
+msgid ""
+"Two parts of the gateway read provider usage from quota sources: the "
+"**Quotas** section of **Admin → Routing → Providers**, and RouteWise's "
+"quota-aware routing. The gateway ships no quota source of its own. "
+"Instead, an extension registers one per provider, built on the provider's"
+" usage API or on your own metering."
+msgstr ""
+"网关有两处会从额度来源读取 provider 用量：**Admin → Routing → Providers** 中的 **Quotas** "
+"区域，以及 RouteWise 的额度感知路由。网关自己不带任何额度来源，而是由扩展为每个 provider 注册一个，数据来自 provider"
+" 的用量 API 或你自己的计量服务。"
+
+#: ../developer/backend-extensions.md:89
+msgid ""
+"Call `serving.admin.provider_quotas.register_quota_fetcher(provider, "
+"display_name, fetch)` from `register()`. A second registration for the "
+"same provider needs `override=True`."
+msgstr ""
+"在 `register()` 中调用 "
+"`serving.admin.provider_quotas.register_quota_fetcher(provider, "
+"display_name, fetch)`。同一个 provider 第二次注册需要 `override=True`。"
+
+#: ../developer/backend-extensions.md:94
+msgid ""
+"The gateway awaits `fetch(operational_store, services)`. RouteWise passes"
+" `(None, None)`, so your fetcher must work without them. The fetcher:"
+msgstr ""
+"网关会 await `fetch(operational_store, services)`。RouteWise 传入的是 `(None, "
+"None)`，所以你的 fetcher 必须在没有这两个参数时也能工作。fetcher 需要："
+
+#: ../developer/backend-extensions.md:97
+msgid "returns one `ProviderQuotaResult` per configured key;"
+msgstr "为每个已配置的 key 返回一个 `ProviderQuotaResult`；"
+
+#: ../developer/backend-extensions.md:98
+msgid "turns its own failures into results instead of raising;"
+msgstr "把自身的失败转换成结果，而不是抛出异常；"
+
+#: ../developer/backend-extensions.md:99
+msgid "only queries usage."
+msgstr "只查询用量。"
+
+#: ../developer/backend-extensions.md:101
+msgid ""
+"Each result holds `ProviderQuotaUsage` rows with `label`, `used`, "
+"`limit`, `unit` and an optional timezone-aware `reset_at`."
+msgstr ""
+"每个结果包含若干 `ProviderQuotaUsage` 行，字段为 "
+"`label`、`used`、`limit`、`unit`，以及可选的、带时区的 `reset_at`。"
+
+#: ../developer/backend-extensions.md:104
+msgid ""
+"A route's `quota_source.provider`, `usage_label` and `unit` must match a "
+"returned result and row exactly. The provider name is your deployment's "
+"own choice."
+msgstr ""
+"路由的 `quota_source.provider`、`usage_label` 和 `unit` "
+"必须与返回的某个结果及其用量行完全一致。provider 名称由你的部署自己决定。"
+
+#: ../developer/backend-extensions.md:108
+msgid "A few rules keep the numbers trustworthy:"
+msgstr "以下几条规则保证这些数字可信："
+
+#: ../developer/backend-extensions.md:110
+msgid ""
+"Report the account and window that the quota pool shares, and keep "
+"independent accounts in separate sources."
+msgstr "上报该额度池共享的账户和时间窗口，把相互独立的账户放在不同的来源中。"
+
+#: ../developer/backend-extensions.md:112
+msgid "Never report a failed query as zero usage."
+msgstr "绝不要把查询失败报成零用量。"
+
+#: ../developer/backend-extensions.md:113
+msgid ""
+"RouteWise spends one request at a time, so it needs a count-based source."
+" A percentage isn't a request allowance."
+msgstr "RouteWise 每次消耗一个请求，因此需要按次数计量的来源。百分比不等于请求配额。"
+
+#: ../developer/backend-extensions.md:116
+msgid ""
+"A route's `quota.limit` only cross-checks the source's limit. A source "
+"with no successful snapshot stays unready, and a failed refresh keeps the"
+" last snapshot plus the requests counted since."
+msgstr "路由的 `quota.limit` 只用来核对来源上报的上限。没有成功快照的来源始终处于未就绪状态；刷新失败时，保留上一次的快照加上此后计数的请求。"
+
+#: ../developer/backend-extensions.md:120
+msgid "Run a local quota source"
+msgstr "运行本地配额来源"
+
+#: ../developer/backend-extensions.md:122
+msgid ""
+"You can watch quota-aware routing work on your own machine with the "
+"[example extension](../../distributions/example/quota_extension.py). It "
+"reads `/usage` from the bundled fake provider. Its daily counter lives in"
+" memory and resets on restart or at UTC midnight, so treat it as a "
+"demonstration, not as accounting."
+msgstr ""
+"借助[示例扩展](../../distributions/example/quota_extension.py)，你可以在自己的机器上看到额度感知路由的实际效果。它从内置的模拟"
+" provider 读取 `/usage`。它的每日计数保存在内存中，进程重启或到 UTC 午夜时清零，所以只能当作演示，不能当作计费。"
+
+#: ../developer/backend-extensions.md:128
+msgid ""
+"From the repository root, after the developer setup, start a simulated "
+"quota provider:"
+msgstr "完成开发环境设置后，在仓库根目录启动一个模拟的额度 provider："
+
+#: ../developer/backend-extensions.md:136
+msgid "Next, start a slower, priced fallback (its prices are fictional):"
+msgstr "接着启动一个更慢、带价格的回退（示例中的价格是虚构的）："
+
+#: ../developer/backend-extensions.md:143
+msgid ""
+"Then start the gateway with the opt-in [quota "
+"registry](../../config/examples/models.routewise.quota.json):"
+msgstr "然后用可选的[额度注册表](../../config/examples/models.routewise.quota.json)启动网关："
+
+#: ../developer/backend-extensions.md:160
+msgid ""
+"These settings turn off `.env` loading and user authentication, and use a"
+" public admin token and JWT signing secret. Keep the listener on "
+"loopback, and never use them in a real deployment."
+msgstr ""
+"这些设置关闭了 `.env` 加载和用户认证，并使用公开的管理员令牌和 JWT 签名密钥。请让监听地址保持在 loopback "
+"上，绝不要在真实部署中使用它们。"
+
+#: ../developer/backend-extensions.md:164
+msgid "Read the result the console shows:"
+msgstr "读取控制台显示的结果："
+
+#: ../developer/backend-extensions.md:171
+msgid ""
+"Send a few requests, and give the first five-second probe and snapshot "
+"cycle time to finish:"
+msgstr "发送几个请求，并给第一个五秒的探测与快照周期留出完成的时间："
+
+#: ../developer/backend-extensions.md:180
+msgid ""
+"The response names the fixture that answered. At first, requests go to "
+"the fallback: the quota route needs a usage snapshot and evidence for its"
+" cost envelope before RouteWise picks it. Chat requests, probes included,"
+" use up the mock quota."
+msgstr ""
+"响应会写明是哪个模拟服务应答的。一开始请求都会走回退：额度路由需要先有用量快照和成本包络的依据，RouteWise "
+"才会选它。聊天请求（包括主动探测）会消耗模拟额度。"
+
+#: ../developer/backend-extensions.md:185
+msgid ""
+"To simulate exhaustion, restart the quota fixture with `--quota-limit 100"
+" --quota-used 100`. After the next snapshot, requests go to the fallback "
+"again."
+msgstr "要模拟额度耗尽，用 `--quota-limit 100 --quota-used 100` 重启额度模拟服务。下一次快照之后，请求会再次转到回退。"
+
+#: ../developer/backend-extensions.md:189
+msgid ""
+"To see the card in the console, configure the same extension and registry"
+" on a local full-stack demo backend (see the [Quickstart](../operator"
+"/router-tutorial.md)). Open **Routing → Providers** and scroll to "
+"**Quotas**, below the keys. Inside Compose, `127.0.0.1` is the backend "
+"container, not the host. When there are no results, the Quotas section "
+"links back to this page; the rest of the Providers page needs no quota "
+"source."
+msgstr ""
+"要在控制台中看到额度卡片，请在本地完整演示栈的后端上配置同一个扩展和注册表（见[快速上手](../operator/router-"
+"tutorial.md)）。打开 **Routing → Providers** 并向下滚动到密钥下方的 **Quotas**。在 Compose"
+" 中，`127.0.0.1` 指的是后端容器，而不是宿主机。没有结果时，Quotas 区域会链接回本页；Providers "
+"页面的其余部分不需要额度来源。"
+
+#: ../developer/backend-extensions.md:196
+msgid ""
+"For your own integration, copy the extension and replace its query with a"
+" data source you're authorized to use. Keep the result contract, give "
+"every request a timeout, and keep credentials out of responses and logs."
+msgstr "要做你自己的集成，请复制这个扩展，把其中的查询换成你有权使用的数据源。保持结果约定不变，为每个请求设置超时，并且不要让凭据出现在响应和日志中。"
+
