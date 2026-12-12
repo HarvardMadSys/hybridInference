@@ -26,195 +26,154 @@ msgstr "路由"
 
 #: ../operator/routing.md:3
 msgid ""
-"A client asks for one public model id, and the gateway decides which "
-"upstream endpoint serves each request. It retries on another endpoint "
-"when one fails, stops sending traffic to endpoints that are down, and "
-"keeps a conversation on the endpoint whose prefix cache is warm."
+"A client asks for one public model id, and the gateway picks the upstream"
+" endpoint for each request. It retries elsewhere when an endpoint fails, "
+"takes dead endpoints out of rotation, and keeps a conversation where its "
+"prefix cache is warm."
 msgstr ""
-"客户端请求一个对外的模型 "
-"id，由网关决定每个请求由哪个上游端点处理。某个端点失败时，网关会换一个端点重试；它不再向宕机的端点发送流量，并让一段对话留在前缀缓存已经预热的端点上。"
+"客户端只请求一个对外的模型 "
+"id，由网关为每个请求挑选上游端点。端点失败时它换一个端点重试，把宕机的端点移出轮换，并让一段对话留在前缀缓存已预热的端点上。"
 
 #: ../operator/routing.md:8
 msgid ""
-"If you run a gateway, this page helps you choose a router for each model "
-"and tune it: how the default router picks and falls back, how failing "
-"endpoints leave rotation, how queued work is limited and offloaded, how "
-"to set up RouteWise and Nimbus, how to reserve provider keys for a tier, "
-"and how auto models pick a model for the client. "
-"[Configuration](configuration.md) explains where configuration lives, and"
-" [Adding a New Model](adding-models.md) explains a model entry and its "
-"`route:` list. If you want to change the routing code or add a strategy "
-"of your own, read [Routing Internals](../developer/routing-internals.md)."
+"See also [Configuration](configuration.md), [Adding a New Model](adding-"
+"models.md) and [Routing Internals](../developer/routing-internals.md)."
 msgstr ""
-"如果你在运营一个网关，本页帮你为每个模型选择 router 并加以调整：默认 router "
-"如何挑选和回退，失败的端点如何退出轮换，排队的工作如何限流和卸载，如何配置 RouteWise 和 Nimbus，如何为某个层级预留 "
-"provider key，以及 auto 模型如何替客户端挑选模型。[配置](configuration.md)说明配置放在哪里，[添加新模型"
-"](adding-models.md)说明模型条目及其 `route:` "
-"列表。如果你想修改路由代码或添加自己的策略，请看[路由内部实现](../developer/routing-internals.md)。"
+"另见[配置](configuration.md)、[添加新模型](adding-models.md)和[路由内部机制](../developer"
+"/routing-internals.md)。"
 
-#: ../operator/routing.md:18
+#: ../operator/routing.md:11
 msgid "Choosing a router per model"
 msgstr "为每个模型选择 router"
 
-#: ../operator/routing.md:20
+#: ../operator/routing.md:13
 msgid ""
-"Each model can name its router in `router:`. A model that doesn't name "
-"one uses the routing file's `default_router:`."
-msgstr "每个模型都可以在 `router:` 中指定自己的 router。没有指定的模型使用路由文件中的 `default_router:`。"
+"Set a model's router in `router:`; otherwise it uses `default_router` "
+"from `ROUTING_POLICY`."
+msgstr "在 `router:` 中设置模型的 router；不设置时使用 `ROUTING_POLICY` 中的 `default_router`。"
 
-#: ../operator/routing.md:50
-msgid "You can choose from three strategies:"
-msgstr "可以从三种策略中选择："
+#: ../operator/routing.md
+msgid "Router"
+msgstr "Router"
 
-#: ../operator/routing.md:52
+#: ../operator/routing.md
+msgid "Behaviour"
+msgstr "行为"
+
+#: ../operator/routing.md
+msgid "`fixed` (default)"
+msgstr "`fixed`（默认）"
+
+#: ../operator/routing.md
 msgid ""
-"**`fixed`** (the default): weighted random selection with fallback. Its "
-"only setting that has an effect is `router_params.hybrid_composition` "
-"(default `false`), which turns on the experimental [hybrid "
-"composition](../developer/routing-internals.md#hybrid-composition)."
+"Weighted random choice with fallback. Its only effective setting is "
+"`router_params.hybrid_composition` (default `false`), the experimental "
+"[hybrid composition](../developer/routing-internals.md#hybrid-"
+"composition)"
 msgstr ""
-"**`fixed`**（默认）：按权重随机选择，并自动回退。它唯一有实际作用的设置项是 "
-"`router_params.hybrid_composition`（默认 "
-"`false`），用于开启实验性的[混合组合](../developer/routing-internals.md#hybrid-"
-"composition)。"
+"按权重随机选择，并自动回退。它唯一有实际作用的设置项是 `router_params.hybrid_composition`（默认 "
+"`false`），即实验性的[混合组合](../developer/routing-internals.md#hybrid-"
+"composition)"
 
-#: ../operator/routing.md:56
-msgid ""
-"**`routewise`**: cost- and latency-aware selection; see "
-"[RouteWise](#routewise)."
-msgstr "**`routewise`**：兼顾成本和延迟的选路方式；见 [RouteWise](#routewise)。"
-
-#: ../operator/routing.md:57
-msgid ""
-"**`nimbus`**: an admission process beside the engine decides whether the "
-"engine takes each request, and the cloud routes take the rest; see "
-"[Nimbus admission](#nimbus-admission)."
+#: ../operator/routing.md
+msgid "`routewise`"
 msgstr ""
-"**`nimbus`**：由引擎旁的准入进程决定引擎是否接下每个请求，其余请求交给云端路由；见 [Nimbus 准入](#nimbus-"
-"admission)。"
 
-#: ../operator/routing.md:61
-msgid ""
-"Put the chosen strategy's settings in `router_params:`. Mistakes there "
-"are caught before any traffic flows:"
-msgstr "把所选策略的设置写在 `router_params:` 中。这里的错误会在任何流量到来之前被发现："
+#: ../operator/routing.md
+msgid "Cost- and latency-aware choice; see [RouteWise](#routewise)"
+msgstr "兼顾成本和延迟的选路方式；见 [RouteWise](#routewise)"
 
-#: ../operator/routing.md:64
-msgid ""
-"Admin refuses a catalog whose `router:` names no registered strategy, or "
-"whose `router_params:` holds a key the strategy doesn't accept, and names"
-" the model and the problem."
+#: ../operator/routing.md
+msgid "`nimbus`"
 msgstr ""
-"如果目录中的 `router:` 指向未注册的策略，或 `router_params:` 中有该策略不接受的键，Admin "
-"会拒绝这个目录，并指明是哪个模型、什么问题。"
 
-#: ../operator/routing.md:67
+#: ../operator/routing.md
 msgid ""
-"A stored catalog with either problem registers none of its models at "
-"startup, and logs the same message."
-msgstr "已保存的目录如果有上述任一问题，启动时不会注册其中任何模型，并记录同样的消息。"
+"An admission process beside the engine accepts or declines each request, "
+"and cloud routes take the rest; see [Nimbus admission](#nimbus-admission)"
+msgstr "引擎旁的准入进程决定接下或拒绝每个请求，其余请求交给云端路由；见 [Nimbus 准入](#nimbus-admission)"
 
-#: ../operator/routing.md:69
+#: ../operator/routing.md:49
 msgid ""
-"A `default_router` that names no strategy is refused, with the known "
-"strategies listed."
-msgstr "指向不存在策略的 `default_router` 会被拒绝，并列出已知的策略。"
-
-#: ../operator/routing.md:72
-msgid ""
-"`ENABLE_ROUTEWISE=true` makes `routewise` the default when the routing "
-"file leaves `default_router` at `fixed`."
+"Strategy settings go in `router_params:`. Admin refuses a catalog with an"
+" unknown `router:` or `router_params:` key; a stored one registers no "
+"models. An unknown `default_router` is refused too. "
+"`ENABLE_ROUTEWISE=true` makes `routewise` the default when "
+"`default_router` is `fixed`. Aliases share their model's router."
 msgstr ""
-"路由文件中的 `default_router` 保持为 `fixed` 时，`ENABLE_ROUTEWISE=true` 会让 "
-"`routewise` 成为默认值。"
+"策略设置放在 `router_params:` 中。Admin 拒绝带有未知 `router:` 或 `router_params:` "
+"键的目录；已保存的这类目录不注册任何模型。未知的 `default_router` 同样会被拒绝。`default_router` 为 "
+"`fixed` 时，`ENABLE_ROUTEWISE=true` 会把默认值改为 `routewise`。别名与其模型共用 router。"
 
-#: ../operator/routing.md:75
-msgid ""
-"An alias shares its model's router, so a learning router sees the traffic"
-" of the model and its aliases together."
-msgstr "别名与其模型共用同一个 router，所以会学习的 router 会把模型及其别名的流量放在一起看。"
-
-#: ../operator/routing.md:78
+#: ../operator/routing.md:54
 msgid "How `FixedRouter` picks an endpoint"
 msgstr "`FixedRouter` 如何挑选端点"
 
-#: ../operator/routing.md:80
-msgid ""
-"For each request, the `fixed` router narrows the model's routes in this "
-"order:"
-msgstr "每来一个请求，`fixed` router 都按下面的顺序逐步筛选模型的路由："
+#: ../operator/routing.md:56
+msgid "The `fixed` router narrows a model's routes in this order:"
+msgstr "`fixed` router 按下面的顺序筛选模型的路由："
 
-#: ../operator/routing.md:82
-msgid ""
-"**Published route.** A model without a published, non-empty route gets a "
-"404."
-msgstr "**已发布的路由**。没有已发布且非空路由的模型返回 404。"
+#: ../operator/routing.md:58
+msgid "A model with no published, non-empty route gets a 404."
+msgstr "没有已发布且非空路由的模型返回 404。"
 
-#: ../operator/routing.md:84
+#: ../operator/routing.md:59
 msgid ""
-"**Modalities.** A request with non-text input keeps only the routes whose"
-" `input_modalities` cover it. If none do, the router raises "
-"`AllCircuitsOpenError` naming the modalities."
+"Non-text input keeps only routes whose `input_modalities` cover it; if "
+"none do, `AllCircuitsOpenError`."
+msgstr "非文本输入只保留 `input_modalities` 覆盖它的路由；一条都没有时抛出 `AllCircuitsOpenError`。"
+
+#: ../operator/routing.md:61
+msgid ""
+"An administrator's `X-Route-Pin: <provider-or-endpoint-id>` on "
+"`/v1/chat/completions` selects that route with no fallback; a pin that "
+"matches nothing raises `ProviderPinError`."
 msgstr ""
-"**输入模态**。带有非文本输入的请求只保留 `input_modalities` 覆盖该输入的路由。如果一条都没有，router 抛出 "
-"`AllCircuitsOpenError` 并指明所需的模态。"
+"管理员在 `/v1/chat/completions` 上发送的 `X-Route-Pin: <provider-or-endpoint-id>`"
+" 会选中该路由且不回退；匹配不到任何路由的 pin 会抛出 `ProviderPinError`。"
 
-#: ../operator/routing.md:87
+#: ../operator/routing.md:64
 msgid ""
-"**Pin.** `X-Route-Pin: <provider-or-endpoint-id>` on "
-"`/v1/chat/completions` selects that route and turns fallback off. The "
-"gateway honours the header only on an administrator's request. A pin that"
-" matches nothing raises `ProviderPinError`."
+"Routes with weight `0`, an open circuit or a half-open probe in flight "
+"drop out (`AllCircuitsOpenError` if none remain). The offload route is "
+"held back unless it's the only one left (see [Queue-wait offload](#queue-"
+"wait-offload))."
 msgstr ""
-"**固定路由**。`/v1/chat/completions` 上的 `X-Route-Pin: <provider-or-endpoint-"
-"id>` 会直接选中该路由并关闭回退。网关只对管理员的请求采纳这个请求头。匹配不到任何路由的 pin 会抛出 "
-"`ProviderPinError`。"
+"权重为 `0`、熔断器打开或已有半开试探请求在途的路由被排除（一条都不剩时抛出 "
+"`AllCircuitsOpenError`）。卸载路由会被留出，除非它是唯一剩下的路由（见[排队等待卸载](#queue-wait-"
+"offload)）。"
 
-#: ../operator/routing.md:91
+#: ../operator/routing.md:67
 msgid ""
-"**Admission.** Routes with weight `0`, an open circuit or a half-open "
-"test request in flight drop out. If none is left, `AllCircuitsOpenError` "
-"names the endpoints it considered. The model's offload route is held back"
-" unless it's the only one left (see [Queue-wait offload](#queue-wait-"
-"offload))."
-msgstr ""
-"**准入**。权重为 `0`、熔断器打开或已有半开试探请求在途的路由会被排除。如果一条都不剩，`AllCircuitsOpenError` "
-"会列出考虑过的端点。模型的卸载路由也会被暂时留出，除非它是唯一剩下的路由（见[排队等待卸载](#queue-wait-offload)）。"
+"A live [affinity pin](#session-affinity) wins unless its endpoint is "
+"backlogged."
+msgstr "仍然有效的[亲和 pin](#session-affinity) 优先，除非它的端点积压过多。"
 
-#: ../operator/routing.md:95
+#: ../operator/routing.md:69
 msgid ""
-"**Affinity.** A live pin for this caller and model wins, unless its "
-"endpoint is backlogged (see [Session affinity](#session-affinity))."
-msgstr "**会话亲和**。该调用方和模型有有效的亲和绑定时优先使用，除非对应端点积压过多（见[会话亲和](#session-affinity)）。"
+"A weighted draw picks the rest, steered away from endpoints busy with "
+"[prefill](#prefill-aware-selection)."
+msgstr "其余情况按权重抽取，并避开正忙于 [prefill](#prefill-aware-selection) 的端点。"
 
-#: ../operator/routing.md:97
-msgid ""
-"**Weighted draw**, biased away from endpoints busy with prefill (see "
-"[Prefill-aware selection](#prefill-aware-selection))."
-msgstr "**按权重抽取**，并避开正忙于 prefill 的端点（见[prefill 感知的选路](#prefill-aware-selection)）。"
-
-#: ../operator/routing.md:100
+#: ../operator/routing.md:72
 msgid "Fallback"
 msgstr "回退"
 
-#: ../operator/routing.md:102
+#: ../operator/routing.md:74
 msgid ""
-"When the chosen adapter raises an error, `FixedRouter` records the "
-"failure, drops the caller's affinity pin and tries the remaining routes "
-"in the order you declared them. It skips weight-`0` routes, routes that "
-"can't take the request's modalities, and routes the circuit breaker "
-"refuses. The first success answers. If every route fails, the router "
-"raises the primary error with the list of attempts attached. An offload "
-"route comes next after a timed-out wait, and last otherwise."
+"On an error, `FixedRouter` records the failure, drops the caller's "
+"affinity pin and tries the remaining routes in declared order, skipping "
+"weight-`0` routes, routes that can't take the request's modalities and "
+"routes the circuit breaker refuses. If all fail, the primary error is "
+"raised with every attempt attached. An offload route comes next after a "
+"timed-out wait, and last otherwise."
 msgstr ""
-"所选 adapter 抛出错误时，`FixedRouter` 记录这次失败，丢弃调用方的亲和 "
-"pin，然后按你声明的顺序尝试其余路由。它会跳过权重为 `0` "
-"的路由、无法接受该请求模态的路由，以及熔断器拒绝的路由。第一个成功的路由给出回答。如果所有路由都失败，router "
-"抛出主路由的错误，并附上全部尝试记录。卸载路由在一次等待超时后紧接着尝试，其他情况下排在最后。"
+"出错时，`FixedRouter` 记录这次失败，丢弃调用方的亲和 pin，然后按声明顺序尝试其余路由，跳过权重为 `0` "
+"的路由、无法接受该请求模态的路由，以及熔断器拒绝的路由。如果全部失败，抛出主路由的错误并附上全部尝试记录。卸载路由在一次等待超时后紧接着尝试，其他情况下排在最后。"
 
-#: ../operator/routing.md:110
-msgid "Fallback stops early in four cases:"
-msgstr "以下四种情况会提前停止回退："
+#: ../operator/routing.md:80
+msgid "Fallback stops early when:"
+msgstr "以下情况会提前停止回退："
 
 #: ../operator/routing.md
 msgid "Case"
@@ -229,35 +188,30 @@ msgid "Log event"
 msgstr "日志事件"
 
 #: ../operator/routing.md
-msgid "A pinned request never falls back."
-msgstr "固定到某条路由的请求从不回退。"
+msgid "The request is pinned."
+msgstr "请求设置了固定路由。"
 
 #: ../operator/routing.md
 msgid "The caller asked for one endpoint."
 msgstr "调用方要的就是这一个端点。"
 
 #: ../operator/routing.md
-msgid "A stream never falls back once bytes have reached the client."
-msgstr "流式响应一旦已有字节到达客户端，就不再回退。"
+msgid "A stream has sent bytes to the client."
+msgstr "流式响应已向客户端发送了字节。"
+
+#: ../operator/routing.md
+msgid "A second provider can't be spliced into a committed SSE stream."
+msgstr "已提交的 SSE 流无法拼接第二个 provider 的输出。"
 
 #: ../operator/routing.md
 msgid ""
-"A second provider can't be spliced into an SSE stream that's already "
-"committed."
-msgstr "已经开始的 SSE 流无法拼接第二个 provider 的输出。"
+"Two routes refuse the request as malformed (400 or 422; not a context-"
+"window refusal, 404 or 413)."
+msgstr "两条路由都以请求格式错误（400 或 422；不包括上下文窗口拒绝、404 或 413）拒绝了它。"
 
 #: ../operator/routing.md
-msgid "Two routes refuse the request as malformed (400 or 422)."
-msgstr "两条路由都以请求格式错误（400 或 422）拒绝了它。"
-
-#: ../operator/routing.md
-msgid ""
-"Otherwise every bad request would reach every route, canaries included. A"
-" context-window refusal doesn't count, and neither does a 404 or 413, "
-"which usually describes the route that answered."
-msgstr ""
-"否则每个坏请求都会打到每条路由上，包括金丝雀路由。超出上下文窗口的拒绝不算在内，404 和 413 "
-"也不算，它们通常说明的是作答的那条路由本身的问题。"
+msgid "Otherwise every bad request would reach every route, canaries included."
+msgstr "否则每个有问题的请求都会打到每条路由上，包括金丝雀路由。"
 
 #: ../operator/routing.md
 msgid "`request_refusal_fallback_stopped`"
@@ -266,124 +220,86 @@ msgstr ""
 #: ../operator/routing.md
 msgid ""
 "An endpoint fails on the request (a 5xx, or a dropped connection after "
-"the request left the gateway): at most two more routes are tried, and "
-"only the first failure is charged to a breaker."
-msgstr "某个端点在处理请求时失败（请求离开网关之后出现 5xx 或连接中断）：最多再尝试两条路由，并且只有第一次失败计入熔断器。"
+"sending): at most two more routes are tried, and only the first failure "
+"counts against a breaker."
+msgstr "某个端点在处理请求时失败（5xx，或发送后连接中断）：最多再尝试两条路由，并且只有第一次失败计入熔断器。"
 
 #: ../operator/routing.md
-msgid ""
-"A request that crashes one engine usually crashes the next. If every "
-"route were charged, three such requests could open every circuit of a "
-"model."
-msgstr "让一个引擎崩溃的请求通常也会让下一个崩溃。如果每条路由都计入，三个这样的请求就能打开一个模型的所有熔断器。"
+msgid "A request that crashes one engine usually crashes the next."
+msgstr "让一个引擎崩溃的请求通常也会让下一个引擎崩溃。"
 
 #: ../operator/routing.md
 msgid "`endpoint_fault_fallback_stopped`, `repeat_fault_skip_breaker`"
 msgstr ""
 
-#: ../operator/routing.md:119
+#: ../operator/routing.md:89
 msgid ""
-"Every successful response carries a `_routing` block (`provider`, "
-"`base_url`, `endpoint_id`, plus `fallback` and `failed_attempts` after a "
-"fallback) so the gateway can attribute the request. A stream carries it "
-"in a synthetic chunk that the completions endpoint strips. Clients see "
-"neither."
+"The request log keeps `failed_attempts`, each error cut to 500 characters"
+" without URLs or secrets. Users' own history (`GET /user/recent-"
+"requests`) omits endpoint ids and errors."
 msgstr ""
-"每个成功的响应都带有一个 `_routing` 块（`provider`、`base_url`、`endpoint_id`，回退之后还有 "
-"`fallback` 和 `failed_attempts`），让网关能把请求归到真正处理它的端点。流式响应把它放在一个合成的 chunk 中，由"
-" completions 端点去掉。客户端两者都看不到。"
+"请求日志保留 `failed_attempts`，每条错误截断到 500 个字符，并去掉 URL 和密钥。用户自己的历史记录（`GET /user"
+"/recent-requests`）不包含端点 id 和错误。"
 
-#: ../operator/routing.md:124
-msgid ""
-"The request log keeps `failed_attempts` for operators. Each attempt's "
-"`error` is stored the way operators are shown it: at most 500 characters,"
-" without URLs or secrets. A user's own request history, `GET /user"
-"/recent-requests`, shows less. Of a RouteWise decision it shows only the "
-"kind of provider chosen and whether a hedge's backup won, because an "
-"endpoint id says where the endpoint is, and an attempt's error can quote "
-"an internal address."
-msgstr ""
-"请求日志为运营者保留 `failed_attempts`。每次尝试的 `error` 按运营者看到的样子保存：最多 500 个字符，不含 URL "
-"和机密信息。用户自己的请求历史 `GET /user/recent-requests` 显示得更少。对于 RouteWise 的决策，它只显示所选"
-" provider 的类型，以及对冲的备用路由是否胜出，因为端点 id 表明端点在哪里，而尝试的错误可能引用内部地址。"
-
-#: ../operator/routing.md:131
+#: ../operator/routing.md:93
 msgid "Endpoint health and circuit breaking"
 msgstr "端点健康与熔断"
 
-#: ../operator/routing.md:133
+#: ../operator/routing.md:95
 msgid ""
-"Every endpoint has a circuit breaker and a running average of its success"
-" rate, shared by all routers in a process:"
-msgstr "每个端点都有一个熔断器和一个成功率的滑动平均值，由同一进程中的所有 router 共享："
+"Each endpoint has a circuit breaker and a success-rate average, per "
+"process and shared by all routers in it:"
+msgstr "每个端点都有一个熔断器和一个成功率的滑动平均值，按进程保存，由该进程中的所有 router 共享："
 
-#: ../operator/routing.md:136
+#: ../operator/routing.md:98
 msgid ""
 "The breaker opens after `CIRCUIT_FAILURE_THRESHOLD` consecutive failures,"
-" or on a failure that leaves the success rate below "
+" or when a failure drops the success rate below "
 "`CIRCUIT_MIN_AVAILABILITY`."
 msgstr ""
 "连续失败 `CIRCUIT_FAILURE_THRESHOLD` 次，或者某次失败让成功率低于 "
 "`CIRCUIT_MIN_AVAILABILITY` 时，熔断器打开。"
 
-#: ../operator/routing.md:138
+#: ../operator/routing.md:100
 msgid ""
-"After `CIRCUIT_COOLDOWN_SECONDS`, it lets one test request through. A "
-"success closes it; a failure opens it again."
-msgstr "经过 `CIRCUIT_COOLDOWN_SECONDS` 后，它放行一个试探请求。成功则关闭熔断器；失败则再次打开。"
-
-#: ../operator/routing.md:140
-msgid ""
-"While that test request is in flight, a request with no other route gets "
+"After `CIRCUIT_COOLDOWN_SECONDS` it lets one probe request through, which"
+" closes or reopens it. Meanwhile a request with no other route gets "
 "**503**."
-msgstr "在这个试探请求在途期间，没有其他路由可走的请求会得到 **503**。"
-
-#: ../operator/routing.md:143
-msgid ""
-"**One caller can't open a circuit alone.** A single client whose requests"
-" keep failing shouldn't take an endpoint away from everyone else. The "
-"breaker tells callers apart by their affinity key (API key, inference "
-"grant or anonymous address) and protects the endpoint in two situations:"
 msgstr ""
-"**单个调用方无法独自打开熔断器**。一个请求总是失败的客户端，不应该让所有人都用不了这个端点。熔断器按亲和键（API "
-"key、推理授权或匿名地址）区分调用方，并在两种情况下保护端点："
+"经过 `CIRCUIT_COOLDOWN_SECONDS` 后，它放行一个试探请求，根据结果关闭或再次打开。在此期间，没有其他路由可用的请求会得到"
+" **503**。"
 
-#: ../operator/routing.md:148
+#: ../operator/routing.md:103
 msgid ""
-"**The endpoint keeps serving others.** After a caller's counted failure, "
-"its repeat failures there are skipped (`caller_repeat_skip_breaker`) as "
-"long as the endpoint has served someone else since. This lasts until the "
-"endpoint serves that caller again or `CIRCUIT_CALLER_WINDOW_SECONDS` "
-"pass."
-msgstr ""
-"**端点仍在为其他人服务**。某个调用方的一次失败被计入之后，只要端点此后为别人服务过，它在该端点上的重复失败都会被跳过（`caller_repeat_skip_breaker`）。这种状态一直持续到端点再次为它服务，或者过了"
-" `CIRCUIT_CALLER_WINDOW_SECONDS`。"
+"One failing client can't open a circuit for everyone. Callers are told "
+"apart by affinity key (API key, inference grant or anonymous address):"
+msgstr "一个出错的客户端无法为所有人打开熔断器。调用方按亲和键（API key、推理授权或匿名地址）区分："
 
-#: ../operator/routing.md:152
+#: ../operator/routing.md:106
 msgid ""
-"**Nobody else is calling**, as on a local model with one active user. "
-"Take a caller's failure that its request could have caused, with no other"
-" caller failing there since the endpoint's last success or within "
-"`CIRCUIT_CALLER_WINDOW_SECONDS`. It extends the run of consecutive "
-"failures, but can't open the circuit or lower the success rate "
-"(`lone_caller_hold_breaker`). The next failure from anyone else opens it "
-"at once."
-msgstr ""
-"**没有其他人在调用**，比如只有一个活跃用户的本地模型。假设某个调用方的失败可能由它自己的请求引起，并且自端点上次成功以来、或在 "
-"`CIRCUIT_CALLER_WINDOW_SECONDS` "
-"之内没有其他调用方在该端点上失败过。这次失败会延长连续失败的计数，但不能打开熔断器，也不会降低成功率（`lone_caller_hold_breaker`）。之后任何其他人的一次失败会立即打开它。"
+"while the endpoint serves others, a caller's repeat failures after its "
+"first counted one are ignored (`caller_repeat_skip_breaker`);"
+msgstr "端点仍在为其他调用方服务时，某个调用方在第一次计入之后的重复失败会被忽略（`caller_repeat_skip_breaker`）；"
 
-#: ../operator/routing.md:160
+#: ../operator/routing.md:108
 msgid ""
-"Neither protection hides a real outage. An outage serves nobody, so every"
-" failure in it counts, and failures with no caller and credential "
-"rejections (401, 407) always count. A refused or timed-out connection, a "
-"429 on the gateway's account, a credential rejection or a failure with no"
-" caller can always open the circuit, so an engine that's down still "
-"leaves rotation."
+"when no one else has failed there recently (a local model with one user, "
+"say), a caller's failures extend the failure run but can't open the "
+"circuit or lower the success rate (`lone_caller_hold_breaker`), until "
+"anyone else fails."
+msgstr "最近没有其他调用方在该端点失败时（例如只有一个用户的本地模型），某个调用方的失败会延长连续失败计数，但无法打开熔断器，也不会降低成功率（`lone_caller_hold_breaker`），直到有其他调用方失败。"
+
+#: ../operator/routing.md:113
+msgid ""
+"Each lasts `CIRCUIT_CALLER_WINDOW_SECONDS`, the first also ending when "
+"the endpoint serves that caller again. They never hide a real outage: "
+"failures with no caller and credential rejections (401, 407) always "
+"count, and those, refused or timed-out connections and a 429 on the "
+"gateway's account can always open the circuit."
 msgstr ""
-"这两种保护都不会掩盖真正的宕机。宕机期间没有人得到服务，所以其间的每次失败都会计入；没有调用方的失败和凭据被拒（401、407）也始终计入。连接被拒绝或超时、网关账号收到"
-" 429、凭据被拒，以及没有调用方的失败，始终可以打开熔断器，所以宕机的引擎仍会被移出轮换。"
+"两者各持续 "
+"`CIRCUIT_CALLER_WINDOW_SECONDS`；第一种在端点再次为该调用方服务时也会结束。它们不会掩盖真正的故障：没有调用方的失败和凭据被拒（401、407）始终计入，而这些失败、被拒绝或超时的连接，以及网关账号上的"
+" 429，始终可以打开熔断器。"
 
 #: ../operator/routing.md
 msgid "Variable"
@@ -430,10 +346,8 @@ msgid "`0.7`"
 msgstr ""
 
 #: ../operator/routing.md
-msgid ""
-"Success-rate floor: a failure that leaves the endpoint's average below it"
-" opens the circuit."
-msgstr "成功率下限：某次失败让端点的平均成功率跌到它以下时，熔断器打开。"
+msgid "Success-rate floor below which a failure opens the circuit."
+msgstr "成功率下限：某次失败让成功率跌到它以下时，熔断器打开。"
 
 #: ../operator/routing.md
 msgid "`ROUTER_HEALTH_EWMA_ALPHA`"
@@ -456,51 +370,34 @@ msgid "`60`"
 msgstr ""
 
 #: ../operator/routing.md
-msgid ""
-"How long after one caller's counted failure its repeat failures stay off "
-"the circuit, if another caller has been served since. Also how recent "
-"another caller's failure must be, unless it's part of the current run of "
-"failures, before one caller's failures can open the circuit. `0` stops "
-"telling callers apart: every failure counts, and any failure can open the"
-" circuit."
-msgstr ""
-"单个调用方的失败计入后，如果此后服务过其他调用方，它的重复失败在这么多秒内不计入熔断器。它也决定另一个调用方的失败要有多近（属于当前这串连续失败的不受此限），单个调用方的失败才能让熔断器打开。`0`"
-" 表示不再区分调用方：每次失败都计入，任何失败都能让熔断器打开。"
+msgid "Window for both per-caller protections. `0` stops telling callers apart."
+msgstr "两种按调用方保护共用的时间窗口。`0` 表示不再区分调用方。"
 
-#: ../operator/routing.md:174
+#: ../operator/routing.md:127
 msgid ""
-"`GET /health/deep` shows each endpoint's availability and circuit state. "
-"It marks an endpoint degraded as soon as a provider rejects the gateway's"
-" own credential. Health state is per process: each worker keeps its own "
-"breakers. The routing file's `health_check:` probe only reports; it never"
-" changes routing."
+"`GET /health/deep` shows each endpoint's availability and circuit state, "
+"and marks an endpoint degraded as soon as a provider rejects the "
+"gateway's own credential. The `health_check:` probe in `ROUTING_POLICY` "
+"only reports."
 msgstr ""
-"`GET /health/deep` 显示每个端点的可用率和熔断状态。一旦 provider "
-"拒绝网关自己的凭据，它就立即把该端点标记为降级。健康状态按进程保存：每个 worker 有自己的熔断器。路由文件的 `health_check:`"
-" 探测只做报告，从不改变路由。"
+"`GET /health/deep` 显示每个端点的可用率和熔断状态；一旦 provider "
+"拒绝网关自己的凭据，它就立即把该端点标记为降级。`ROUTING_POLICY` 中的 `health_check:` 探测只做报告。"
 
-#: ../operator/routing.md:180
-msgid ""
-"If you're writing a router, [Endpoint health and routing "
-"metadata](../developer/routing-internals.md#endpoint-health-and-routing-"
-"metadata) explains how a router claims an endpoint and releases it."
-msgstr ""
-"如果你在编写 router，[端点健康与路由元数据](../developer/routing-internals.md#endpoint-"
-"health-and-routing-metadata)说明了 router 如何占用并释放一个端点。"
-
-#: ../operator/routing.md:183
+#: ../operator/routing.md:131
 msgid "Routes excluded from selection"
 msgstr "被排除在选路之外的路由"
 
-#: ../operator/routing.md:185
+#: ../operator/routing.md:133
 msgid ""
-"A route whose effective weight is zero is skipped by selection and by "
-"every fallback. `GET /health/deep` lists these routes under "
-"`route_exclusions`, one entry per (model, endpoint), with the configured "
-"weight, the effective weight and the `reasons`:"
+"Routes with zero effective weight are never selected. `GET /health/deep` "
+"lists them under `route_exclusions` (also merged into the `providers` map"
+" as `excluded_from_models` and `exclusion_reasons`), per (model, "
+"endpoint), with configured weight, effective weight and `reasons`. "
+"Exclusions don't make the health verdict degraded."
 msgstr ""
-"有效权重为零的路由会被选路和所有回退跳过。`GET /health/deep` 在 `route_exclusions` "
-"下列出这些路由，每个（模型，端点）一条，带有配置的权重、有效权重和 `reasons`："
+"有效权重为零的路由永远不会被选中。`GET /health/deep` 在 `route_exclusions` 下列出它们（也以 "
+"`excluded_from_models` 和 `exclusion_reasons` 合并进 `providers` "
+"映射），每个（模型，端点）一条，带有配置的权重、有效权重和 `reasons`。排除不会让健康结论变为降级。"
 
 #: ../operator/routing.md
 msgid "Reason"
@@ -555,8 +452,10 @@ msgid "`routing_yaml`"
 msgstr "`routing_yaml`"
 
 #: ../operator/routing.md
-msgid "the local/remote split `RoutingManager` applies once at boot"
-msgstr "`RoutingManager` 在启动时应用一次的本地/远端拆分"
+msgid ""
+"the local/remote split `RoutingManager` applies once at boot, only "
+"without a database"
+msgstr "`RoutingManager` 在启动时应用一次的本地/远端拆分，仅在没有数据库时生效"
 
 #: ../operator/routing.md
 msgid "the overlay's `ROUTING_POLICY`"
@@ -574,71 +473,31 @@ msgstr "模型注册表里的 `weight: 0`"
 msgid "the overlay's `MODEL_CATALOG`"
 msgstr "overlay 的 `MODEL_CATALOG`"
 
-#: ../operator/routing.md:198
+#: ../operator/routing.md:146
 msgid ""
-"`routing_yaml` appears only on a gateway without a database; with one, "
-"the routing file's split never reaches the weights."
-msgstr "`routing_yaml` 只会出现在没有数据库的网关上；有数据库时，路由文件的划分不会影响权重。"
-
-#: ../operator/routing.md:201
-msgid ""
-"Exclusions are also merged into the `providers` map "
-"(`excluded_from_models`, `exclusion_reasons`), and they don't degrade the"
-" health verdict. A route zeroed at runtime is logged as "
-"`route_weight_zeroed` (`WARNING`), and a re-weighted one as "
-"`route_weight_overridden` (`INFO`), at boot and after every override "
-"reload."
+"At boot and after each override reload, zeroed routes log "
+"`route_weight_zeroed` (`WARNING`) and re-weighted ones "
+"`route_weight_overridden` (`INFO`)."
 msgstr ""
-"这些排除项也会合并到 `providers` "
-"映射中（`excluded_from_models`、`exclusion_reasons`），并且不会让健康结论变为降级。启动时以及每次重新加载覆盖值之后，运行时被置零的路由记录为"
-" `route_weight_zeroed`（`WARNING`），被改权重的路由记录为 "
+"启动时和每次重新加载覆盖项后，被置零的路由记录 `route_weight_zeroed`（`WARNING`），被改权重的路由记录 "
 "`route_weight_overridden`（`INFO`）。"
 
-#: ../operator/routing.md:207
+#: ../operator/routing.md:149
 msgid "Prefill-aware selection"
 msgstr "prefill 感知的选路"
 
-#: ../operator/routing.md:209
+#: ../operator/routing.md:151
 msgid ""
-"Weights balance the number of requests, but one large cache-miss prompt "
-"can occupy a replica for minutes. So the router also tracks how many un-"
-"cached prompt tokens each endpoint is prefilling, and uses that to steer "
-"the draw:"
+"One large cache-miss prompt can tie up a replica for minutes, so the "
+"router tracks each endpoint's un-cached prefill tokens. Once the busier "
+"endpoint has `ROUTING_PREFILL_INTERVENE_TOKENS` queued, selection draws "
+"twice and keeps the less loaded one. Very large prompts (\"elephants\") "
+"avoid endpoints at the elephant limit, unless every endpoint is at it; "
+"selection never refuses."
 msgstr ""
-"权重平衡的是请求数量，但一个未命中缓存的大提示词就可能占用一个副本好几分钟。所以 router 还会跟踪每个端点正在 prefill "
-"的未缓存提示词 token 数，并据此引导抽取："
-
-#: ../operator/routing.md:213
-msgid ""
-"Once the heavier endpoint has `ROUTING_PREFILL_INTERVENE_TOKENS` queued, "
-"selection makes two weighted draws and keeps the endpoint with less "
-"prefill. Below that, weights decide alone."
-msgstr ""
-"一旦较重的端点已排队 `ROUTING_PREFILL_INTERVENE_TOKENS` 个 token，选路就做两次按权重的抽取，保留 "
-"prefill 较少的端点。低于这个值时，只由权重决定。"
-
-#: ../operator/routing.md:216
-msgid ""
-"Very large prompts (\"elephants\") skip endpoints that are at the "
-"elephant limit, so they don't stack on one replica. If every endpoint is "
-"at the limit, the restriction is dropped: selection never refuses."
-msgstr "非常大的提示词（“大象”）会跳过已达到大象上限的端点，避免它们堆在同一个副本上。如果所有端点都达到上限，就取消这个限制：选路从不拒绝请求。"
-
-#: ../operator/routing.md:219
-msgid ""
-"The un-cached size is estimated from the caller's last prompt on that "
-"endpoint, so a warm continuation isn't mistaken for a cold one. The hint "
-"is forgotten when the endpoint fails with a 5xx or no answer."
-msgstr ""
-"未缓存部分的大小根据该调用方在这个端点上的上一个提示词估算，所以热的续写不会被误当成冷启动。端点以 5xx "
-"失败或没有任何响应时，这个估算提示会被丢弃。"
-
-#: ../operator/routing.md:222
-msgid ""
-"A lease is taken when selection commits and released at the first token. "
-"It counts toward the affinity ceiling only after the request leaves the "
-"gateway, and never for more than the route's context window."
-msgstr "选路确定时获取租约，收到第一个 token 时释放。只有在请求离开网关之后，它才计入亲和上限，并且计入的量不超过该路由的上下文窗口。"
+"一个未命中缓存的大型提示词可能让一个副本忙上几分钟，所以 router 会跟踪每个端点未缓存的 prefill token 数。较忙的端点排队达到"
+" `ROUTING_PREFILL_INTERVENE_TOKENS` "
+"后，选路会抽取两次并保留负载较轻的那个。超大提示词（“大象”）会避开达到大象上限的端点，除非所有端点都已达到；选路从不拒绝请求。"
 
 #: ../operator/routing.md
 msgid "`ROUTING_PREFILL_AWARE_ENABLED`"
@@ -708,120 +567,78 @@ msgstr ""
 msgid "Lifetime of the per-(caller, endpoint) prompt-size memory."
 msgstr "按（调用方，端点）记住的 prompt 大小保留多久。"
 
-#: ../operator/routing.md:235
+#: ../operator/routing.md:166
 msgid "Session affinity"
 msgstr "会话亲和"
 
-#: ../operator/routing.md:237
+#: ../operator/routing.md:168
 msgid ""
-"`FixedRouter` pins each (caller, model) pair to the endpoint it last "
-"selected, so a conversation keeps a warm prompt cache. A pin lasts five "
-"minutes on a sliding TTL."
-msgstr "`FixedRouter` 把每个（调用方，模型）组合绑定到它上次选中的端点，让一段对话保持已预热的提示词缓存。绑定按滑动 TTL 持续五分钟。"
-
-#: ../operator/routing.md:241
-msgid "The caller is the first of these that applies:"
-msgstr "调用方按以下顺序取第一个适用的标识："
-
-#: ../operator/routing.md:243
-msgid "the API key's hash;"
-msgstr "API key 的哈希；"
-
-#: ../operator/routing.md:244
-msgid "`grant:<grant_id>` for an inference grant;"
-msgstr "推理授权使用 `grant:<grant_id>`；"
-
-#: ../operator/routing.md:245
-msgid "`ip:<bucket>` for an anonymous client, with IPv6 folded to its `/64`."
-msgstr "匿名客户端使用 `ip:<bucket>`，IPv6 地址折叠到它的 `/64`。"
-
-#: ../operator/routing.md:247
-msgid ""
-"An anonymous request whose client address can't be resolved gets no pin. "
-"Chat completions, Messages and embeddings publish the same key, so the "
-"endpoint pin and the key pool's key binding agree."
+"`FixedRouter` pins each (caller, model) to the endpoint it last used, for"
+" five minutes on a sliding TTL, so a conversation keeps a warm cache. The"
+" caller is the API key, the inference grant, or an anonymous client's IP "
+"address (IPv6 by `/64`); with no resolvable address there's no pin."
 msgstr ""
-"无法解析客户端地址的匿名请求不会得到绑定。对话补全、Messages 和 embeddings 发布的是同一个键，所以端点绑定和 key 池的 "
-"key 绑定是一致的。"
+"`FixedRouter` 把每个（调用方，模型）绑定到它上次使用的端点，滑动 TTL 为五分钟，让对话保持缓存预热。调用方是 API "
+"key、推理授权，或匿名客户端的 IP 地址（IPv6 按 `/64`）；解析不出地址时不绑定。"
 
-#: ../operator/routing.md:251
+#: ../operator/routing.md:173
 msgid ""
-"Any error from the pinned endpoint drops the pin, and so does the "
-"endpoint becoming inadmissible."
-msgstr "绑定的端点出任何错误都会丢弃绑定；端点变得不可准入时也一样。"
+"Any error from the endpoint, or the endpoint becoming inadmissible, drops"
+" the pin."
+msgstr "端点出任何错误，或端点变得不可准入，都会丢弃绑定。"
 
-#: ../operator/routing.md:253
+#: ../operator/routing.md:175
 msgid ""
-"Above `ROUTING_PREFILL_AFFINITY_CEILING` of backlog, the request skips "
-"the pin but keeps it, and returns to it once the queue drains."
-msgstr "积压超过 `ROUTING_PREFILL_AFFINITY_CEILING` 时，本次请求跳过绑定但保留它，等队列消化后再回到它。"
+"Above `ROUTING_PREFILL_AFFINITY_CEILING` of backlog, requests skip the "
+"pin without dropping it."
+msgstr "积压超过 `ROUTING_PREFILL_AFFINITY_CEILING` 时，请求跳过绑定但不丢弃它。"
 
-#: ../operator/routing.md:255
+#: ../operator/routing.md:177
 msgid ""
-"A pin lasts at most `ROUTING_AFFINITY_MAX_AGE_SEC` (default `86400`; `0` "
-"turns the cap off) from when it was made, so weight changes reach busy "
-"callers too."
+"Pins expire after `ROUTING_AFFINITY_MAX_AGE_SEC` (default `86400`; `0` "
+"for no cap), so weight changes reach busy callers."
 msgstr ""
-"一个绑定从建立起最多维持 `ROUTING_AFFINITY_MAX_AGE_SEC`（默认 `86400`；`0` "
+"绑定在 `ROUTING_AFFINITY_MAX_AGE_SEC` 后过期（默认 `86400`；`0` "
 "表示不设上限），这样权重变化也能作用到繁忙的调用方。"
 
-#: ../operator/routing.md:258
+#: ../operator/routing.md:179
 msgid ""
-"State is per worker and doesn't survive a restart. `X-Route-Pin` bypasses"
-" affinity, and `ROUTING_AFFINITY_ENABLED=0` turns it off."
+"Pins are per worker and lost on restart. `X-Route-Pin` bypasses them, and"
+" `ROUTING_AFFINITY_ENABLED=0` turns them off."
 msgstr ""
-"这些状态按 worker 保存，重启后不保留。`X-Route-Pin` 会绕过会话亲和，`ROUTING_AFFINITY_ENABLED=0`"
-" 可以关闭它。"
+"绑定按 worker 保存，重启后丢失。`X-Route-Pin` 会绕过它们，`ROUTING_AFFINITY_ENABLED=0` "
+"可以关闭它们。"
 
-#: ../operator/routing.md:261
+#: ../operator/routing.md:182
 msgid "Outbound concurrency"
 msgstr "出站并发"
 
-#: ../operator/routing.md:263
+#: ../operator/routing.md:184
 msgid ""
-"The gateway limits how many requests it keeps open against each provider "
-"label and API key, and queues the rest. A route with several keys uses "
-"another key that has room before it queues."
+"The gateway caps open requests per provider label and API key and queues "
+"the rest, trying another key with room first. The cap starts at "
+"`UPSTREAM_CONCURRENCY_INITIAL_LIMIT`, drops by one per `429`, and rises "
+"by one every `UPSTREAM_CONCURRENCY_PROBE_SUCCESS_INTERVAL` successes or "
+"on the first success a minute after it last changed. That minute doubles,"
+" up to 32, each time a rise draws a `429`. A request queued past "
+"`UPSTREAM_CONCURRENCY_ACQUIRE_TIMEOUT_SEC` fails over without counting "
+"against the breaker."
 msgstr ""
-"网关会限制它对每个 provider 标签和 API key 同时保持的请求数，其余请求排队。有多个 key 的路由会先改用另一个还有余量的 "
-"key，然后才排队。"
+"网关按 provider 标签和 API key 限制在途请求数，其余请求排队，并优先尝试还有余量的其他 key。上限从 "
+"`UPSTREAM_CONCURRENCY_INITIAL_LIMIT` 开始，每遇到一次 `429` 减一；每 "
+"`UPSTREAM_CONCURRENCY_PROBE_SUCCESS_INTERVAL` "
+"次成功，或在上次变化一分钟后的第一次成功时加一。每当一次上调引来 `429`，这一分钟就翻倍，最多到 32。排队超过 "
+"`UPSTREAM_CONCURRENCY_ACQUIRE_TIMEOUT_SEC` 的请求会转移到其他路由，不计入熔断器。"
 
-#: ../operator/routing.md:267
-msgid "The limit adapts to what the provider accepts:"
-msgstr "这个上限会根据 provider 能接受的量自动调整："
-
-#: ../operator/routing.md:269
-msgid "It starts at `UPSTREAM_CONCURRENCY_INITIAL_LIMIT`."
-msgstr "初始值为 `UPSTREAM_CONCURRENCY_INITIAL_LIMIT`。"
-
-#: ../operator/routing.md:270
-msgid "It drops by one on each `429`."
-msgstr "每收到一个 `429` 就减一。"
-
-#: ../operator/routing.md:271
+#: ../operator/routing.md:193
 msgid ""
-"It rises by one after every `UPSTREAM_CONCURRENCY_PROBE_SUCCESS_INTERVAL`"
-" successes, or on the first success a minute after it last changed. That "
-"minute doubles, up to 32 minutes, each time a rise draws a `429`."
+"Self-hosted engines schedule their own work and bypass the cap. Mark each"
+" route with `deployment_type` in `route:` or the Admin Routing tab. It "
+"affects only outbound admission and the hybrid composition's local/cloud "
+"split:"
 msgstr ""
-"每成功 `UPSTREAM_CONCURRENCY_PROBE_SUCCESS_INTERVAL` "
-"次加一，或者在上次变化一分钟后的第一次成功时加一。每当一次上调招来 `429`，这一分钟就翻倍，最长 32 分钟。"
-
-#: ../operator/routing.md:275
-msgid ""
-"A request that waits longer than "
-"`UPSTREAM_CONCURRENCY_ACQUIRE_TIMEOUT_SEC` fails over to the next route "
-"without being charged to the breaker."
-msgstr "等待超过 `UPSTREAM_CONCURRENCY_ACQUIRE_TIMEOUT_SEC` 的请求会转到下一条路由，并且不计入熔断器。"
-
-#: ../operator/routing.md:278
-msgid ""
-"Self-hosted engines schedule their own work, so they bypass this limit. "
-"Tell the gateway which kind each route is with `deployment_type` inside "
-"`route:` (the Admin Routing tab offers it too):"
-msgstr ""
-"自部署的引擎自己调度工作，所以不受这个上限约束。在 `route:` 中用 `deployment_type` "
-"告诉网关每条路由属于哪一类（Admin 的 Routing 标签页也提供这个选项）："
+"自部署的引擎自己调度工作，不受这个上限约束。在 `route:` 或 Admin 的 Routing 标签页中用 "
+"`deployment_type` 标记每条路由。它只影响出站准入和混合组合的本地/云端拆分："
 
 #: ../operator/routing.md
 msgid "`deployment_type`"
@@ -858,15 +675,6 @@ msgid ""
 msgstr ""
 "启动时对 `localhost`、`127.0.0.1`、`0.0.0.0` 和 `host.docker.internal` 解析为 "
 "`self_hosted`，其余解析为 `provider_api`"
-
-#: ../operator/routing.md:288
-msgid ""
-"`deployment_type` changes outbound admission and the hybrid composition's"
-" local/cloud split. It doesn't change the URL, adapter, provider label, "
-"endpoint ID, credentials or RouteWise resource type."
-msgstr ""
-"`deployment_type` 会影响出站准入和混合组合的本地/云端划分。它不改变 URL、adapter、provider 标签、端点 "
-"ID、凭据或 RouteWise 资源类型。"
 
 #: ../operator/routing.md
 msgid "`UPSTREAM_CONCURRENCY_ENABLED`"
@@ -926,490 +734,393 @@ msgstr ""
 msgid "Longest a request waits for a slot before failing over"
 msgstr "请求等待槽位的最长时间，超时后转去下一条路由"
 
-#: ../operator/routing.md:300
+#: ../operator/routing.md:211
 msgid "Queue-wait offload"
 msgstr "排队等待卸载"
 
-#: ../operator/routing.md:302
+#: ../operator/routing.md:213
 #, python-brace-format
 msgid ""
 "A `fixed` model can reserve one route as its **offload route**, for "
-"requests its other routes can't start in time. Set it in the admin "
-"console (**Routing → Queue offload**) or with `PUT /admin/routing"
-"/offload-routes/{model_id}`. You give a route id, a wait in seconds, and "
-"optionally an [engine queue limit](#engine-queue-limit) and a [max "
-"offload input](#max-offload-input). The policy is stored in "
-"`site_settings` under `model_offload_route:<model_id>`."
+"requests its other routes can't start in time. Set it in **Routing → "
+"Queue offload** or with `PUT /admin/routing/offload-routes/{model_id}`: a"
+" route id, a wait in seconds, and optionally an [engine queue limit"
+"](#engine-queue-limit) and a [max offload input](#max-offload-input). "
+"It's stored in `site_settings` as `model_offload_route:<model_id>`."
 msgstr ""
-"`fixed` 模型可以预留一条路由作为它的**卸载路由**，用于其他路由无法及时开始处理的请求。可以在管理控制台中设置（**Routing → "
-"Queue offload**），也可以用 `PUT /admin/routing/offload-"
-"routes/{model_id}`。你需要指定路由 id、等待秒数，以及可选的[引擎队列上限](#engine-queue-"
-"limit)和[最大卸载输入](#max-offload-input)。这项策略保存在 `site_settings` 的 "
-"`model_offload_route:<model_id>` 下。"
+"`fixed` 模型可以预留一条路由作为它的**卸载路由**，用于其他路由无法及时开始处理的请求。在 **Routing → Queue "
+"offload** 中或用 `PUT /admin/routing/offload-routes/{model_id}` 设置：路由 "
+"id、等待秒数，以及可选的[引擎队列上限](#engine-queue-limit)和[最大卸载输入](#max-offload-"
+"input)。它保存在 `site_settings` 的 `model_offload_route:<model_id>` 下。"
 
-#: ../operator/routing.md:310
-msgid "Here's how the offload route behaves:"
-msgstr "卸载路由的行为如下："
-
-#: ../operator/routing.md:312
+#: ../operator/routing.md:220
 msgid ""
-"It takes no ordinary traffic: the draw, affinity and preferred targets "
-"skip it while another route is admissible."
-msgstr "它不接普通流量：只要还有其他可准入的路由，抽取、会话亲和和首选目标都会跳过它。"
+"The offload route gets no ordinary traffic while another route is "
+"admissible. It is also the last fallback."
+msgstr "只要还有其他可准入的路由，卸载路由就不接收普通流量。它也是最后的回退。"
 
-#: ../operator/routing.md:314
+#: ../operator/routing.md:222
 msgid ""
-"Every other attempt may wait at most the configured seconds for an "
-"outbound slot. Then it leaves the queue, and the offload route is tried "
-"next. Leaving the queue is safe because nothing was sent upstream."
-msgstr "其他每次尝试最多为一个出站名额等待所配置的秒数。超时后它离开队列，接着尝试卸载路由。离开队列是安全的，因为还没有任何内容发往上游。"
+"Other attempts wait at most the configured seconds for an outbound slot, "
+"then leave the queue (nothing was sent yet) and go to the offload route. "
+"A request is offloaded at most once."
+msgstr "其他尝试为一个出站名额最多等待所配置的秒数，然后离开队列（此时还没有发送任何内容），转去卸载路由。一个请求最多卸载一次。"
 
-#: ../operator/routing.md:317
+#: ../operator/routing.md:225
 msgid ""
-"The offload route is also the last fallback, and the primary when nothing"
-" else is admissible. A request is offloaded at most once."
-msgstr "卸载路由也是最后的回退，并且在没有其他可准入路由时充当主路由。一个请求最多被卸载一次。"
+"If the offload route fails, the interrupted attempt is retried last with "
+"the full acquire timeout, so offloading never fails a request."
+msgstr "如果卸载路由失败，被中断的尝试会在最后以完整的获取超时重试，所以卸载永远不会让请求失败。"
 
-#: ../operator/routing.md:319
+#: ../operator/routing.md:227
 msgid ""
-"If the offload route fails, the attempt that was cut short for it is "
-"retried once, last, with the full acquire timeout. An offload never fails"
-" a request its own route would have served."
-msgstr "如果卸载路由也失败，为它而中断的那次尝试会在最后重试一次，并使用完整的获取超时。卸载永远不会让一个本来能由自己的路由处理的请求失败。"
+"The wait must be positive. If it exceeds the acquire timeout, it bounds "
+"only the first token (see [Engine waits](#engine-waits))."
+msgstr "等待时间必须为正数。如果它超过获取超时，就只限制第一个 token（见[引擎等待](#engine-waits)）。"
 
-#: ../operator/routing.md:323
+#: ../operator/routing.md:229
 msgid ""
-"The wait must be positive. It may exceed the acquire timeout, in which "
-"case it bounds only the first token (see [Engine waits](#engine-waits)). "
-"The offload route needs an effective weight above `0`: a weight override "
-"of `0`, a disabled provider or a disabled route turns the offload off, "
-"and `GET /admin/routing/offload-routes` reports `active: false` with an "
-"`inactive_reason`. Deleting a runtime route that is an offload route is "
-"refused until you clear the offload route."
+"A weight of `0`, a disabled provider or a disabled route deactivates the "
+"offload; `GET /admin/routing/offload-routes` then shows `active: false` "
+"and an `inactive_reason`. Clear the offload before deleting its route."
 msgstr ""
-"等待时间必须为正数。它可以超过获取超时，这时它只约束第一个 token（见[引擎等待](#engine-waits)）。卸载路由的有效权重必须大于"
-" `0`：权重覆盖为 `0`、provider 被禁用或路由被禁用都会让卸载失效，`GET /admin/routing/offload-"
-"routes` 会报告 `active: false` 和 "
-"`inactive_reason`。如果要删除的运行时路由是卸载路由，删除会被拒绝，直到你清除该卸载路由为止。"
+"权重为 `0`、provider 被停用或路由被停用时，卸载失效；此时 `GET /admin/routing/offload-routes` "
+"显示 `active: false` 和 `inactive_reason`。删除卸载路由之前，请先清除卸载设置。"
 
-#: ../operator/routing.md:331
+#: ../operator/routing.md:233
 msgid ""
-"A response served by the offload route carries `_routing.offload`: "
-"`queue_wait`, `engine_wait` or `last_resort`. The request log keeps it, "
-"and each dispatch logs `route_offload`. If the offload route fails, the "
-"marker stays and `offload_endpoint_id` names it. The admin **Recent "
-"Requests** tab shows an **Offloaded requests** table for the last 24 "
-"hours, served by `GET /admin/recent-requests/offloads` (`days` defaults "
-"to `1`)."
+"The request log records `queue_wait`, `engine_wait` or `last_resort` and "
+"`offload_endpoint_id`, and each dispatch logs `route_offload`. **Recent "
+"Requests → Offloaded requests** shows the last 24 hours (`GET /admin"
+"/recent-requests/offloads`, `days` defaults to `1`)."
 msgstr ""
-"由卸载路由处理的响应带有 `_routing.offload`：`queue_wait`、`engine_wait` 或 "
-"`last_resort`。请求日志会保留它，每次分派都会记录 `route_offload`。如果卸载路由失败，这个标记仍然保留，并由 "
-"`offload_endpoint_id` 指明卸载路由。管理控制台的 **Recent Requests** 标签页有一个 "
-"**Offloaded requests** 表，显示最近 24 小时的数据，由 `GET /admin/recent-"
-"requests/offloads` 提供（`days` 默认为 `1`）。"
+"请求日志记录 `queue_wait`、`engine_wait` 或 `last_resort` 以及 "
+"`offload_endpoint_id`，每次分派都记录 `route_offload`。**Recent Requests → "
+"Offloaded requests** 显示最近 24 小时的数据（`GET /admin/recent-"
+"requests/offloads`，`days` 默认为 `1`）。"
 
-#: ../operator/routing.md:338
+#: ../operator/routing.md:238
 msgid "Nothing is offloaded for:"
 msgstr "以下情况不会卸载："
 
-#: ../operator/routing.md:340
+#: ../operator/routing.md:240
 msgid ""
-"a non-streaming request to an endpoint the gateway doesn't queue for: a "
-"self-hosted engine, or any provider while "
+"a non-streaming request to an endpoint without a gateway queue: a self-"
+"hosted engine, or any provider while "
 "`UPSTREAM_CONCURRENCY_ENABLED=false`;"
 msgstr ""
-"发往网关不为其排队的端点的非流式请求：自部署的引擎，或者在 `UPSTREAM_CONCURRENCY_ENABLED=false` 时的任何 "
+"发往网关不为其排队的端点的非流式请求：自部署的引擎，或者 `UPSTREAM_CONCURRENCY_ENABLED=false` 时的任何 "
 "provider；"
 
-#: ../operator/routing.md:342
+#: ../operator/routing.md:242
 msgid ""
 "a pinned request, or an attempt whose caller owns the candidate order "
 "(`allow_fallback` off, as in the hybrid composition);"
 msgstr "固定到某条路由的请求，或者由调用方决定候选顺序的尝试（`allow_fallback` 关闭，混合组合就是这样）；"
 
-#: ../operator/routing.md:344
+#: ../operator/routing.md:244
 msgid ""
-"a prompt the offload route's `context_length` can't fit, or one over the "
-"max offload input;"
-msgstr "卸载路由的 `context_length` 装不下的提示词，或者超过最大卸载输入的提示词；"
+"a prompt that doesn't fit the offload route's `context_length` or the max"
+" offload input;"
+msgstr "卸载路由的 `context_length` 或最大卸载输入装不下的提示词；"
 
-#: ../operator/routing.md:346
+#: ../operator/routing.md:246
 msgid ""
-"`/v1/messages`, which keeps the offload route out of its single pick "
-"unless nothing else is eligible, but never offloads on a wait;"
-msgstr "`/v1/messages`：它在唯一一次挑选中排除卸载路由，除非没有其他合格的路由，但从不因等待而卸载；"
+"`/v1/messages`, which uses the offload route only when nothing else is "
+"eligible;"
+msgstr "`/v1/messages`：只有在没有其他合格路由时才使用卸载路由；"
 
-#: ../operator/routing.md:348
+#: ../operator/routing.md:248
 msgid ""
-"`routewise` models and `fixed` models with `hybrid_composition: true`. "
-"The admin API refuses an offload route on either, and refuses to switch a"
-" model that has one to `routewise`; a policy stored earlier is listed as "
-"inactive."
+"`routewise` models and models with `hybrid_composition: true`. The admin "
+"API refuses an offload route on either, or switching a model that has one"
+" to `routewise`; older stored policies show as inactive."
 msgstr ""
-"`routewise` 模型，以及设置了 `hybrid_composition: true` 的 `fixed` 模型。管理 API "
-"拒绝为它们设置卸载路由，也拒绝把已有卸载路由的模型切换到 `routewise`；之前保存的策略会被列为未生效。"
+"`routewise` 模型，以及设置了 `hybrid_composition: true` 的模型。管理 API "
+"拒绝为它们设置卸载路由，也拒绝把已有卸载路由的模型切换到 `routewise`；之前保存的策略显示为未生效。"
 
-#: ../operator/routing.md:352
+#: ../operator/routing.md:252
 msgid "Engine waits"
 msgstr "引擎等待"
 
-#: ../operator/routing.md:354
+#: ../operator/routing.md:254
 msgid ""
-"The gateway can't see an engine's own queue. So for a model with an "
-"offload route, each streaming attempt on its other routes also waits at "
-"most the same number of seconds for the first token. An attempt with no "
-"token in time is cancelled at the engine and offloaded."
+"The gateway can't see an engine's queue, so for a model with an offload "
+"route, each streaming attempt on its other routes also gets the same "
+"number of seconds to produce a first token. If it doesn't, it's cancelled"
+" and offloaded; nothing is recorded against the engine."
 msgstr ""
-"网关看不到引擎自己的队列。所以对于有卸载路由的模型，它的其他路由上的每次流式尝试，等待第一个 token 的时间也不超过同样的秒数。没能及时产生 "
-"token 的尝试会在引擎处被取消，并转去卸载。"
+"网关看不到引擎的队列，所以对于有卸载路由的模型，它的其他路由上的每次流式尝试，等待第一个 token "
+"的时间也不超过同样的秒数。超时的尝试会被取消并转去卸载；这不会记到该引擎头上。"
 
-#: ../operator/routing.md:359
+#: ../operator/routing.md:259
 msgid ""
-"Output before the first token is held back, so the client never sees the "
-"abandoned attempt. The hold takes up to 1 MB; past that the stream is "
-"committed and `first_token_hold_cap_reached` is logged."
-msgstr ""
-"第一个 token 之前的输出会被暂扣，所以客户端永远看不到被放弃的尝试。暂扣最多 1 MB；超过后流就算已提交，并记录 "
-"`first_token_hold_cap_reached`。"
+"Output before the first token is held back (up to 1 MB, then the stream "
+"commits and logs `first_token_hold_cap_reached`)."
+msgstr "第一个 token 之前的输出会被暂扣（最多 1 MB，超过后流就算已提交，并记录 `first_token_hold_cap_reached`）。"
 
-#: ../operator/routing.md:362
+#: ../operator/routing.md:261
+msgid "The wait includes prefill, so models with very long prompts need longer."
+msgstr "等待时间包含 prefill，所以提示词很长的模型需要更长的等待时间。"
+
+#: ../operator/routing.md:262
 msgid ""
-"The wait counts from when the request leaves the gateway and includes "
-"prefill, so a model with very long prompts needs a longer wait."
-msgstr "等待从请求离开网关时开始计算，并包含 prefill，所以提示词很长的模型需要更长的等待时间。"
+"Once the adapter reports it's buffering held-back output (an XML tool "
+"call, a `<think>` block, tool-call JSON), the wait no longer applies."
+msgstr "一旦 adapter 报告它正在缓冲暂扣的输出（XML 工具调用、`<think>` 块、工具调用 JSON），这个等待就不再适用。"
 
-#: ../operator/routing.md:364
-msgid "Nothing is recorded against the engine."
-msgstr "不会给引擎记任何失败。"
-
-#: ../operator/routing.md:365
-msgid ""
-"Once an adapter reports that it's reading output it holds back (an XML "
-"tool call, a `<think>` block, tool-call JSON), the request waits as long "
-"as the engine needs."
-msgstr "一旦 adapter 报告它正在读取会暂扣的输出（XML 工具调用、`<think>` 块、工具调用 JSON），请求就会一直等到引擎完成为止。"
-
-#: ../operator/routing.md:368
+#: ../operator/routing.md:264
 msgid "Non-streaming requests aren't watched."
 msgstr "非流式请求不受监视。"
 
-#: ../operator/routing.md:370
+#: ../operator/routing.md:266
 msgid "Engine queue limit"
 msgstr "引擎队列上限"
 
-#: ../operator/routing.md:372
+#: ../operator/routing.md:268
 msgid ""
-"With an **engine queue limit** of N (`engine_queue_limit` in the API), "
-"each self-hosted engine of the model is sent at most N streaming requests"
-" that haven't returned a first token yet. The rest wait in the gateway, "
-"in arrival order. A place frees at the first token, so the limit caps how"
-" many requests wait or prefill at the engine, not how many it runs."
+"An **engine queue limit** of N (`engine_queue_limit`) lets each self-"
+"hosted engine of the model hold at most N streaming requests without a "
+"first token; the rest wait in the gateway in arrival order. It limits "
+"queueing and prefill at the engine, not how many requests run. The count "
+"is per gateway process."
 msgstr ""
-"设置**引擎队列上限**为 N（API 中为 `engine_queue_limit`）后，模型的每个自部署引擎最多同时收到 N 个尚未返回第一个"
-" token 的流式请求。其余请求按到达顺序在网关中等待。收到第一个 token 时就会空出一个位置，所以这个上限限制的是在引擎处等待或 "
-"prefill 的请求数，而不是它同时运行的请求数。"
+"**引擎队列上限**为 N（`engine_queue_limit`）时，模型的每个自部署引擎最多持有 N 个尚未返回第一个 token "
+"的流式请求；其余请求按到达顺序在网关中等待。它限制的是引擎处的排队和 prefill，而不是同时运行的请求数。计数按网关进程进行。"
 
-#: ../operator/routing.md:378
+#: ../operator/routing.md:273
 msgid ""
-"A held request that can be offloaded leaves at the wait, before the "
-"engine sees it."
-msgstr "可以卸载的暂存请求会在等待时间到时离开，此时引擎还没见过它。"
-
-#: ../operator/routing.md:380
-msgid ""
-"One that can't keeps its place for up to "
-"`UPSTREAM_CONCURRENCY_ACQUIRE_TIMEOUT_SEC` and is then sent anyway: the "
-"hold never fails a request."
+"Requests that can be offloaded leave at the wait, before the engine sees "
+"them. Others are sent anyway after "
+"`UPSTREAM_CONCURRENCY_ACQUIRE_TIMEOUT_SEC`."
 msgstr ""
-"不能卸载的请求会保留位置最多 "
-"`UPSTREAM_CONCURRENCY_ACQUIRE_TIMEOUT_SEC`，然后照样发出：暂存从不让请求失败。"
+"可以卸载的请求在等待时间到时离开，此时引擎还没见过它们。其他请求在 "
+"`UPSTREAM_CONCURRENCY_ACQUIRE_TIMEOUT_SEC` 后照常发送。"
 
-#: ../operator/routing.md:383
+#: ../operator/routing.md:275
 msgid "Non-streaming requests and provider routes aren't held."
 msgstr "非流式请求和 provider 路由不会被暂存。"
 
-#: ../operator/routing.md:385
-msgid ""
-"A limit of `1` sends a request only once the previous one has started "
-"answering; higher limits let the engine prefill several prompts at once. "
-"The count is per gateway process, not a shared limit on the engine."
-msgstr ""
-"上限为 `1` 时，只有前一个请求开始回答后才发送下一个；更高的上限让引擎可以同时 prefill "
-"多个提示词。计数按网关进程进行，不是对引擎的共享上限。"
+#: ../operator/routing.md:276
+msgid "`1` sends a request only after the previous one starts answering."
+msgstr "`1` 表示上一个请求开始回答后才发送下一个。"
 
-#: ../operator/routing.md:389
+#: ../operator/routing.md:278
 msgid ""
-"Use `deployment_type: self_hosted` for an engine on another machine. That"
-" alone neither sets a limit nor reserves an offload route. Keep in mind "
-"that reserving a route takes it out of ordinary traffic; to share traffic"
-" between two routes, use weights."
-msgstr ""
-"位于另一台机器上的引擎，请使用 `deployment_type: "
-"self_hosted`。这项声明本身既不设置上限，也不预留卸载路由。请记住，预留一条路由会让它退出普通流量；如果想让两条路由分担流量，请使用权重。"
+"`deployment_type: self_hosted` alone sets no limit and reserves no "
+"offload route. To share traffic between routes, use weights."
+msgstr "只设置 `deployment_type: self_hosted` 既不设置上限，也不预留卸载路由。要让多条路由分担流量，请使用权重。"
 
-#: ../operator/routing.md:394
+#: ../operator/routing.md:281
 msgid "Max offload input"
 msgstr "最大卸载输入"
 
-#: ../operator/routing.md:396
+#: ../operator/routing.md:283
 msgid ""
-"With a **max offload input** of N tokens (`max_input_tokens` in the API),"
-" a prompt estimated at more than N tokens is never sent to the offload "
-"route. It waits as long as its own routes need, has no last resort, and "
-"gets `503` when no other route is admissible. A pinned request goes where"
-" it's pinned, whatever its size."
+"With a **max offload input** of N tokens (`max_input_tokens`), larger "
+"prompts never go to the offload route: they wait for their own routes and"
+" get `503` if none is admissible. Pinned requests ignore it. The estimate"
+" is 4 bytes of UTF-8 per token over everything sent, plus 85 tokens per "
+"image and 200 per audio input, with no tokenizer, so leave headroom if it"
+" stands in for a context window."
 msgstr ""
-"设置**最大卸载输入**为 N 个 token（API 中为 `max_input_tokens`）后，估算超过 N 个 token "
-"的提示词永远不会发往卸载路由。它会等待自己的路由所需的全部时间，没有最后的退路，并且在没有其他可准入路由时得到 "
-"`503`。固定到某条路由的请求不论大小，都发往固定的路由。"
+"**最大卸载输入**为 N 个 "
+"token（`max_input_tokens`）时，更大的提示词永远不会发往卸载路由：它们等待自己的路由，没有可准入的路由时得到 "
+"`503`。固定路由的请求不受它限制。估算方式是对发送的全部内容按每 4 字节 UTF-8 算一个 token，每张图片加 85 个 "
+"token，每段音频输入加 200 个，不使用 tokenizer；如果用它代替上下文窗口，请留出余量。"
 
-#: ../operator/routing.md:402
-msgid ""
-"The estimate is the router's own: 4 bytes of UTF-8 a token over "
-"everything sent upstream, plus 85 tokens per image and 200 per audio "
-"input. No tokenizer runs, so leave headroom when the limit stands in for "
-"the offload route's context window."
-msgstr ""
-"估算来自 router 自己：对发往上游的全部内容按每 4 字节 UTF-8 文本计一个 token，每张图片另计 85 个 "
-"token，每段音频输入另计 200 个。这里不运行分词器，所以当这个上限代替卸载路由的上下文窗口时，要留些余量。"
-
-#: ../operator/routing.md:407
+#: ../operator/routing.md:290
 msgid "RouteWise"
 msgstr "RouteWise"
 
-#: ../operator/routing.md:409
+#: ../operator/routing.md:292
 msgid ""
-"`routewise` keeps the average time to first token as low as it can within"
-" a cost budget. It prices every usable route, measures how fast each "
-"starts answering, and picks the fastest mix for the money. Each model "
-"with `router: routewise` gets its own `RouteWiseRouter`."
+"`routewise` minimises average time to first token within a cost budget, "
+"using each route's price and measured latency. Each `router: routewise` "
+"model gets its own `RouteWiseRouter`."
 msgstr ""
-"`routewise` 在成本预算内尽量降低平均首 token "
-"时间。它为每条可用路由计价，测量每条路由开始回答的速度，并挑出性价比最高的组合。每个设置了 `router: routewise` "
-"的模型都有自己的 `RouteWiseRouter`。"
+"`routewise` 根据每条路由的价格和测得的延迟，在成本预算内尽量降低平均首 token 时间。每个设置了 `router: "
+"routewise` 的模型都有自己的 `RouteWiseRouter`。"
 
-#: ../operator/routing.md:414
+#: ../operator/routing.md:296
+#, python-brace-format
 msgid ""
 "The algorithm is the MIT-licensed [`llm-"
-"routewise`](https://github.com/HarvardMadSys/RouteWise) package, a "
-"required dependency that does no network I/O and reads no credentials. "
-"The design is described in *RouteWise: Latency--Cost Optimization for "
-"Multi-Provider LLM Routing* (EuroSys '27). If the package is missing, the"
-" backend still starts unless a model selects `routewise` or `nimbus`."
+"routewise`](https://github.com/HarvardMadSys/RouteWise) package, which "
+"does no network I/O and reads no credentials (paper: *RouteWise: Latency"
+"--Cost Optimization for Multi-Provider LLM Routing*, EuroSys '27). "
+"Without it the backend still starts unless a model uses `routewise` or "
+"`nimbus`. Start from "
+"[`config/examples/models.routewise.json`](../../config/examples/models.routewise.json),"
+" which runs unedited against two loopback providers; "
+"{download}`config/examples/routewise-options.md <../../config/examples"
+"/routewise-options.md>` lists every option."
 msgstr ""
 "算法来自采用 MIT 许可的 [`llm-"
-"routewise`](https://github.com/HarvardMadSys/RouteWise) 包，它是必需的依赖，不做任何网络 "
-"I/O，也不读取凭据。设计见 *RouteWise: Latency--Cost Optimization for Multi-Provider "
-"LLM Routing*（EuroSys '27）。缺少这个包时，后端照常启动，除非有模型选择了 `routewise` 或 `nimbus`。"
-
-#: ../operator/routing.md:421
-#, python-brace-format
-msgid ""
-"To try it, start from "
-"[`config/examples/models.routewise.json`](../../config/examples/models.routewise.json),"
-" a registry you can run unedited against two loopback providers. "
-"{download}`config/examples/routewise-options.md <../../config/examples"
-"/routewise-options.md>` describes every option."
-msgstr ""
-"想试用的话，可以从 "
+"routewise`](https://github.com/HarvardMadSys/RouteWise) 包，它不做任何网络 "
+"I/O，也不读取凭据（论文：*RouteWise: Latency--Cost Optimization for Multi-Provider "
+"LLM Routing*，EuroSys '27）。缺少这个包时后端照常启动，除非有模型使用 `routewise` 或 `nimbus`。可以从"
+" "
 "[`config/examples/models.routewise.json`](../../config/examples/models.routewise.json)"
-" 开始，这个注册表不用修改就能对两个回环 provider 运行。{download}`config/examples/routewise-"
-"options.md <../../config/examples/routewise-options.md>` 说明了每个选项。"
+" 开始，它无需修改即可对两个回环 provider 运行；{download}`config/examples/routewise-"
+"options.md <../../config/examples/routewise-options.md>` 列出了所有选项。"
 
-#: ../operator/routing.md:427
+#: ../operator/routing.md:307
 msgid ""
-"**Measurements.** Until RouteWise has measured an endpoint, it sends "
-"everything to the cheapest one. It learns from live traffic, from request"
-" logs replayed at startup (`db_bootstrap_enabled`, on by default) and "
-"from its latency prober (`routewise_probe_enabled`, off by default). A "
-"new deployment has no logs, so turn the prober on."
+"**Measurements.** Until it has measurements, RouteWise sends everything "
+"to the cheapest endpoint. It learns from live traffic, request logs "
+"replayed at startup (`db_bootstrap_enabled`, on by default) and its "
+"latency prober (`routewise_probe_enabled`, off by default), so turn the "
+"prober on for a new deployment. Models in one worker share the lowest "
+"`routewise_probe_max_concurrency` (default `1`) any of them sets."
 msgstr ""
-"**测量**。RouteWise "
-"在测量某个端点之前，会把所有请求发给最便宜的那个。它从实时流量、启动时回放的请求日志（`db_bootstrap_enabled`，默认开启）以及它的延迟探测器（`routewise_probe_enabled`，默认关闭）中学习。新部署没有日志可回放，所以要打开探测器。"
+"**测量**。在有测量数据之前，RouteWise "
+"把所有请求发给最便宜的端点。它从实时流量、启动时回放的请求日志（`db_bootstrap_enabled`，默认开启）以及它的延迟探测器（`routewise_probe_enabled`，默认关闭）中学习，所以新部署要打开探测器。同一"
+" worker 中的模型共用其中任一模型设置的最小 `routewise_probe_max_concurrency`（默认 `1`）。"
 
-#: ../operator/routing.md:433
-msgid ""
-"All RouteWise models in a worker share one probe limit, the lowest "
-"`routewise_probe_max_concurrency` (default `1`) any of them sets, so two "
-"models on one subscription don't probe it at once. A database lease "
-"(`routewise_probe_leases`) keeps two workers from probing the same model."
-msgstr ""
-"同一个 worker 中的所有 RouteWise 模型共用一个探测上限，取它们设置的 "
-"`routewise_probe_max_concurrency`（默认 "
-"`1`）中的最小值，这样同一订阅上的两个模型不会同时探测它。数据库租约（`routewise_probe_leases`）防止两个 worker "
-"同时探测同一个模型。"
-
-#: ../operator/routing.md:438
-msgid "**Configuration** splits by ownership:"
-msgstr "**配置**按归属划分："
-
-#: ../operator/routing.md:440
-msgid ""
-"`router_params:` (per model) holds algorithm settings. The fields of "
-"`RouteWiseConfig` in `apps/backend/routing/routewise/config.py` are the "
-"complete list, with their defaults."
-msgstr ""
-"`router_params:`（按模型）保存算法设置。`apps/backend/routing/routewise/config.py` 中 "
-"`RouteWiseConfig` 的字段就是完整列表，并附有默认值。"
-
-#: ../operator/routing.md:443
+#: ../operator/routing.md:314
 #, python-brace-format
 msgid ""
-"Route entries hold resources: `provider_type: on_demand | quota | "
-"concurrency`, `pricing:`, `quota: {limit}` with a `quota_source:`, "
-"`concurrency: {limit}`, and `quota_pool:` / `concurrency_pool:` ids for "
-"routes that share one subscription."
-msgstr ""
-"路由条目保存资源设置：`provider_type: on_demand | quota | "
-"concurrency`、`pricing:`、`quota: {limit}` 及其 `quota_source:`、`concurrency:"
-" {limit}`，以及供共享同一订阅的路由使用的 `quota_pool:` / `concurrency_pool:` id。"
-
-#: ../operator/routing.md:448
-msgid ""
-"A resource limit in `router_params:` fails at boot with a message naming "
-"its route-level replacement. RouteWise doesn't use prefill load, so the "
-"retired keys `prefill_load_routing_enabled`, "
+"**Configuration.** Algorithm settings go in `router_params:` (the fields "
+"of `RouteWiseConfig` in `apps/backend/routing/routewise/config.py`). "
+"Resources go on routes: `provider_type: on_demand | quota | concurrency`,"
+" `pricing:`, `quota: {limit}` with a `quota_source:`, `concurrency: "
+"{limit}`, and `quota_pool:` / `concurrency_pool:` ids for routes that "
+"share a subscription. A resource limit in `router_params:` fails at boot."
+" The retired keys `prefill_load_routing_enabled`, "
 "`prefill_load_scale_ms_per_1k`, `prefill_load_max_penalty_ms` and "
 "`latency_min_samples` are ignored with a warning; remove them."
 msgstr ""
-"写在 `router_params:` 中的资源上限会在启动时报错，消息会指出它在路由级别的替代写法。RouteWise 不使用 prefill "
-"负载，所以已停用的键 "
+"**配置**。算法设置放在 `router_params:` 中（即 "
+"`apps/backend/routing/routewise/config.py` 中 `RouteWiseConfig` "
+"的字段）。资源设置放在路由上：`provider_type: on_demand | quota | "
+"concurrency`、`pricing:`、带 `quota_source:` 的 `quota: "
+"{limit}`、`concurrency: {limit}`，以及共享同一订阅的路由使用的 `quota_pool:` / "
+"`concurrency_pool:` id。在 `router_params:` 中设置资源上限会导致启动失败。已停用的键 "
 "`prefill_load_routing_enabled`、`prefill_load_scale_ms_per_1k`、`prefill_load_max_penalty_ms`"
 " 和 `latency_min_samples` 会被忽略并给出警告；请删除它们。"
 
-#: ../operator/routing.md:454
+#: ../operator/routing.md:324
 msgid ""
 "**Hedging.** With `latency_hedge_mode: probability_target`, a primary "
-"that hasn't started answering by a checkpoint may be raced against a "
-"backup. RouteWise expects longer prompts to start later, so a long "
-"prefill alone doesn't trigger a hedge. A primary that refuses the request"
-" as malformed or too long gets no backup, and RouteWise stops re-solving "
-"after two malformed refusals. The stream race's 60-second deadline counts"
-" as a failed attempt of each open leg, but is charged to no breaker."
+"that hasn't started answering by a checkpoint may race a backup; long "
+"prefill alone doesn't trigger one. A primary that refuses the request as "
+"malformed or too long gets no backup, and two malformed refusals stop re-"
+"solving. The stream race's 60-second deadline counts as a failed attempt "
+"for each open leg but against no breaker."
 msgstr ""
 "**对冲**。设置 `latency_hedge_mode: probability_target` "
-"后，主路由到某个检查点还没开始回答时，可能会与一个备用路由竞速。RouteWise 预期较长的提示词开始得更晚，所以单纯 prefill "
-"时间长不会触发对冲。以格式错误或过长为由拒绝请求的主路由不会得到备用路由，并且在两次格式错误拒绝之后 RouteWise 停止重新求解。流式竞速的"
-" 60 秒期限会记为每条仍未结束的分支的一次失败尝试，但不计入任何熔断器。"
+"后，到某个检查点还没开始回答的主路由可能会与一个备用路由竞速；单纯 prefill "
+"时间长不会触发对冲。以格式错误或过长为由拒绝请求的主路由不会得到备用路由，两次格式错误拒绝之后停止重新求解。流式竞速的 60 "
+"秒期限会记为每条仍未结束的分支的一次失败尝试，但不计入任何熔断器。"
 
-#: ../operator/routing.md:462
-#, no-python-format, python-format
+#: ../operator/routing.md:330
+#, no-python-format
 msgid ""
-"**Weights don't split traffic.** Every route with a weight above `0` is a"
-" full candidate, so a 1% canary or a last-resort route becomes a peer. To"
-" keep a route out, set its weight to `0` (`optional: true` only controls "
-"whether a route with unset environment is skipped). The admin console "
-"refuses to switch a model to `routewise` while it has such a weighting, "
-"and the router logs `routewise_route_weights_ignored` when one arrives "
-"another way."
+"**Weights don't split traffic.** Every route with weight above `0` is a "
+"full candidate, so a 1% canary becomes a peer; set a weight to `0` to "
+"exclude a route (`optional: true` only skips routes with unset "
+"environment). The console won't switch such a model to `routewise`, and "
+"the router logs `routewise_route_weights_ignored` otherwise."
 msgstr ""
-"**权重不用于分流**。每条权重大于 `0` 的路由都是完整的候选，所以 1% "
-"的金丝雀路由或最后备用的路由也会成为平等的一员。要把某条路由排除在外，请把它的权重设为 `0`（`optional: true` "
-"只决定环境变量未设置的路由是否被跳过）。模型带有这种权重配置时，管理控制台拒绝把它切换到 "
-"`routewise`；如果这种权重通过其他途径到达，router 会记录 `routewise_route_weights_ignored`。"
+"**权重不用于分流**。每条权重大于 `0` 的路由都是完整的候选，所以 1% 的金丝雀路由也会成为平等的一员；要排除某条路由，请把它的权重设为 "
+"`0`（`optional: true` 只跳过环境变量未设置的路由）。控制台不会把这种模型切换到 "
+"`routewise`；通过其他途径切换时，router 会记录 `routewise_route_weights_ignored`。"
 
-#: ../operator/routing.md:469
+#: ../operator/routing.md:336
 msgid ""
-"**Quota sources.** `quota_source:` names a `provider`, `usage_label` and "
+"**Quota sources.** `quota_source:` gives a `provider`, `usage_label` and "
 "`unit` that must exactly match a usage record from that provider's quota "
 "fetcher."
 msgstr ""
 "**配额来源**。`quota_source:` 指定一组 `provider`、`usage_label` 和 `unit`，它们必须与该 "
 "provider 的配额获取器返回的某条用量记录完全一致。"
 
-#: ../operator/routing.md:472
+#: ../operator/routing.md:339
 msgid ""
-"The gateway ships no fetchers: a backend extension registers one with "
+"The gateway ships no fetchers; a backend extension registers one with "
 "`register_quota_fetcher` (see [Quota reporting](../developer/backend-"
 "extensions.md#quota-reporting))."
 msgstr ""
-"网关不自带任何获取器：由后端扩展用 `register_quota_fetcher` 注册（见[配额上报](../developer"
+"网关不自带任何获取器；由后端扩展用 `register_quota_fetcher` 注册（见[配额上报](../developer"
 "/backend-extensions.md#quota-reporting)）。"
 
-#: ../operator/routing.md:475
+#: ../operator/routing.md:342
 msgid ""
-"A source that never matches leaves the route unready and skipped, with no"
-" warning, so check a new one against its fetcher. The [local quota "
-"example](../../config/examples/models.routewise.quota.json) runs without "
-"a real supplier account."
-msgstr "始终匹配不上的来源会让路由一直处于未就绪状态并被跳过，而且没有任何警告，所以新来源要对照它的获取器检查一遍。[本地配额示例](../../config/examples/models.routewise.quota.json)不需要真实的供应商账号就能运行。"
+"A source that never matches silently leaves the route unready and "
+"skipped, so check it against its fetcher. The [local quota "
+"example](../../config/examples/models.routewise.quota.json) needs no "
+"supplier account."
+msgstr "始终匹配不上的来源会让路由一直处于未就绪状态并被跳过，而且没有任何提示，所以要对照它的获取器检查。[本地配额示例](../../config/examples/models.routewise.quota.json)不需要供应商账号。"
 
-#: ../operator/routing.md:479
+#: ../operator/routing.md:346
 msgid ""
-"The `local` provider on admin-created routes is a per-worker daily "
-"request counter (reset at server midnight, zero after a restart). It's "
-"used when `route_metadata` sets `local_quota_fallback: true`, or when the"
-" route and upstream providers differ. Any other window or limit needs a "
-"real `quota_source`."
+"On admin-created routes, the `local` provider is a per-worker daily "
+"request counter (reset at server midnight and on restart), used when "
+"`route_metadata` sets `local_quota_fallback: true` or the route and "
+"upstream providers differ. Other windows need a real `quota_source`."
 msgstr ""
-"管理员创建的路由上的 `local` provider 是按 worker 计的每日请求计数器（在服务器所在时区的午夜重置，重启后归零）。当 "
+"在管理员创建的路由上，`local` provider 是按 worker 计的每日请求计数器（在服务器时区的午夜和重启时重置），在 "
 "`route_metadata` 设置了 `local_quota_fallback: true`，或者路由与上游的 provider "
-"不同时，就会使用它。其他任何时间窗口或上限都需要真正的 `quota_source`。"
+"不同时使用。其他时间窗口需要真正的 `quota_source`。"
 
-#: ../operator/routing.md:485
+#: ../operator/routing.md:351
 #, python-brace-format
 msgid ""
-"**Endpoint identity.** Latency profiles, availability and logs are keyed "
-"by the endpoint id, `{model_id}:{location}`. The location is "
-"`local-{port}` for a local host; otherwise it's a name from the hostname "
-"for generic kinds (`api.minimax.io` → `minimax-api`), or `{kind}-api`. "
-"Changing the port or vendor host renames the endpoint and restarts its "
-"latency profile."
+"**Endpoint identity.** Latency profiles are keyed by "
+"`{model_id}:{location}` (`local-{port}`, a hostname-derived name such as "
+"`api.minimax.io` → `minimax-api`, or `{kind}-api`), so changing the port "
+"or vendor host starts a new profile."
 msgstr ""
-"**端点标识**。延迟画像、可用率和日志都以端点 id `{model_id}:{location}` 为键。本地主机的 location 为 "
-"`local-{port}`；否则，通用 kind 取主机名中的名称（`api.minimax.io` → `minimax-api`），其他为 "
-"`{kind}-api`。更改端口或供应商主机会重命名端点，并重新开始它的延迟画像。"
+"**端点标识**。延迟画像以 `{model_id}:{location}` 为键（`local-{port}`、取自主机名的名称，例如 "
+"`api.minimax.io` → `minimax-api`，或 `{kind}-api`），所以更改端口或供应商主机会开始一个新的画像。"
 
-#: ../operator/routing.md:491
+#: ../operator/routing.md:356
 msgid ""
 "**Startup.** A quota route needs a cost envelope calibrated from recent "
-"traffic. Beside a non-quota route it starts masked; a model with only "
-"quota routes raises `EnvelopeNotCalibratedError` and startup fails. "
-"RouteWise state is per process, so a `quota` or `concurrency` route with "
+"traffic. Next to a non-quota route it starts masked; with only quota "
+"routes, startup fails with `EnvelopeNotCalibratedError`. RouteWise state "
+"is per process, so a `quota` or `concurrency` route with "
 "`WEB_CONCURRENCY`, `UVICORN_WORKERS` or `GUNICORN_WORKERS` above 1 also "
 "fails startup (`stateful_providers_single_worker_only`, default true)."
 msgstr ""
-"**启动**。配额路由需要一个根据近期流量校准过的成本包络。与非配额路由并存时，它在启动时被屏蔽；只有配额路由的模型会抛出 "
-"`EnvelopeNotCalibratedError`，启动失败。RouteWise 的状态按进程保存，所以当 "
+"**启动**。配额路由需要一个根据近期流量校准过的成本包络。与非配额路由并存时，它在启动时被屏蔽；只有配额路由时，启动以 "
+"`EnvelopeNotCalibratedError` 失败。RouteWise 的状态按进程保存，所以当 "
 "`WEB_CONCURRENCY`、`UVICORN_WORKERS` 或 `GUNICORN_WORKERS` 大于 1 时，存在 "
 "`quota` 或 `concurrency` "
 "路由也会导致启动失败（`stateful_providers_single_worker_only`，默认为 true）。"
 
-#: ../operator/routing.md:498
+#: ../operator/routing.md:363
 msgid ""
 "**Runtime tuning.** The model id is a query parameter because it may "
 "contain `/`:"
 msgstr "**运行时调优**。模型 id 作为查询参数传递，因为它可能包含 `/`："
 
-#: ../operator/routing.md:507
+#: ../operator/routing.md:372
 msgid ""
-"An alias reads and writes its canonical model's settings, and `DELETE` "
-"restores the inherited value. `GET`/`PATCH /admin/routewise/settings` set"
-" the fallback for models with neither an override nor a `router_params:` "
-"value."
+"Aliases use their canonical model's settings, and `DELETE` restores the "
+"inherited value. `GET`/`PATCH /admin/routewise/settings` sets the "
+"fallback for models with no override or `router_params:` value."
 msgstr ""
-"别名读写的是其规范模型的设置，`DELETE` 会恢复继承的值。`GET`/`PATCH /admin/routewise/settings` "
+"别名使用其规范模型的设置，`DELETE` 会恢复继承的值。`GET`/`PATCH /admin/routewise/settings` "
 "为既没有覆盖值、也没有 `router_params:` 值的模型设置后备值。"
 
-#: ../operator/routing.md:511
+#: ../operator/routing.md:376
 msgid "Nimbus admission"
 msgstr "Nimbus 准入"
 
-#: ../operator/routing.md:513
+#: ../operator/routing.md:378
 msgid ""
-"Use `router: nimbus` for a model whose engine has a Nimbus admission "
-"process beside it. The gateway sends each request to that process, which "
-"either lets the engine serve it or declines it with a 409. A declined "
-"request goes to the model's cloud routes, once, and so does one that "
-"fails on the local route before any output. The process holds the "
-"engine's queue and counts each prompt's tokens itself, so the gateway "
-"keeps no queue for these routes."
+"Use `router: nimbus` when a Nimbus admission process runs beside the "
+"engine. The process lets the engine serve each request or declines it "
+"with a 409. Declined requests, and those that fail locally before any "
+"output, go to the cloud routes once. The process owns the engine's queue,"
+" so the gateway doesn't queue these routes."
 msgstr ""
-"引擎旁部署了 Nimbus 准入进程的模型，请使用 `router: nimbus`。网关把每个请求发给这个进程，它要么让引擎处理，要么以 409"
-" 退回。被退回的请求会转给该模型的云端路由，只转一次；在本地路由上尚未产生任何输出就失败的请求也是如此。引擎的队列由这个进程持有，每个 "
-"prompt 的 token 数也由它自己统计，所以网关不为这些路由维护队列。"
+"引擎旁运行 Nimbus 准入进程时，请使用 `router: nimbus`。这个进程让引擎处理每个请求，或以 409 "
+"拒绝它。被拒绝的请求，以及在本地产生任何输出之前就失败的请求，会转给云端路由一次。引擎的队列由这个进程持有，所以网关不为这些路由排队。"
 
-#: ../operator/routing.md:549
+#: ../operator/routing.md:413
 msgid "The first route's `base_url` is the admission process, not the engine."
 msgstr "第一条路由的 `base_url` 指向准入进程，而不是引擎。"
 
@@ -1427,13 +1138,12 @@ msgstr "必填"
 
 #: ../operator/routing.md
 msgid ""
-"The cloud's first-token time for an uncached prompt, as a line over the "
-"prompt's length: `fixed_ms` plus `per_input_token_ms` for each prompt "
-"token. The gateway sends it with the request, and the process counts the "
-"request's cutoff from it"
+"Cloud first-token time for an uncached prompt: `fixed_ms` plus "
+"`per_input_token_ms` per prompt token. The process derives each request's"
+" cutoff from it"
 msgstr ""
-"云端处理未命中缓存的 prompt 时的首 token 时间，表示为随 prompt 长度变化的一条直线：`fixed_ms` 加上每个 "
-"prompt token 的 `per_input_token_ms`。网关随请求把它发给进程，进程据此计算该请求的 cutoff"
+"云端处理未缓存提示词的首 token 时间：`fixed_ms` 加上每个提示词 token 的 "
+"`per_input_token_ms`。进程据此计算每个请求的 cutoff"
 
 #: ../operator/routing.md
 msgid "`cloud_max_input_tokens`"
@@ -1445,13 +1155,9 @@ msgstr "不限"
 
 #: ../operator/routing.md
 msgid ""
-"A request whose estimated prompt is longer goes to no cloud route. The "
-"process is told so, and one it still declines gets a 503"
-msgstr "估算的 prompt 超过这个长度的请求不会转给任何云端路由。网关会把这一点告知进程；进程仍然退回的这类请求会得到 503"
-
-#: ../operator/routing.md
-msgid "`routewise`"
-msgstr ""
+"Longer prompts go to no cloud route; if the process still declines one, "
+"it gets a 503"
+msgstr "更长的提示词不会转给任何云端路由；如果进程仍然拒绝这类请求，它会得到 503"
 
 #: ../operator/routing.md
 #, python-brace-format
@@ -1465,180 +1171,141 @@ msgid ""
 "such as `{\"budget_alpha\": 0.4}`."
 msgstr "该模型云端池的可选 [RouteWise](#routewise) 参数，例如 `{\"budget_alpha\": 0.4}`。"
 
-#: ../operator/routing.md:557
+#: ../operator/routing.md:421
 msgid ""
-"When Nimbus offloads a chat completion, the model's cloud-scoped "
-"RouteWise router chooses the provider. It selects, retries and probes "
-"within that pool. Cloud routes support `on_demand`, `quota` and "
-"`concurrency`."
+"Offloaded requests go through a RouteWise router over the cloud routes, "
+"which may be `on_demand`, `quota` or `concurrency`. `/v1/messages` uses "
+"the same admission plan and, when every cloud route speaks the OpenAI "
+"protocol, the same RouteWise router; native Anthropic passthrough routes "
+"(`kind: anthropic`) keep direct adapter selection so their blocks pass "
+"through verbatim. The first-token budget and cutoff margin are the "
+"process's settings."
 msgstr ""
-"Nimbus 将聊天补全请求转到云端时，由该模型的 RouteWise 路由器选择供应商。选路、重试和探测都在这个云端池内进行。云端路由支持 "
-"`on_demand`、`quota` 和 `concurrency`。"
+"卸载的请求经过一个覆盖云端路由的 RouteWise router，云端路由可以是 `on_demand`、`quota` 或 "
+"`concurrency`。`/v1/messages` 使用同样的准入计划；当每条云端路由都使用 OpenAI 协议时，也使用同一个 "
+"RouteWise router。原生 Anthropic 透传路由（`kind: anthropic`）保留直接选择 adapter "
+"的方式，让它们的块原样透传。首 token 预算和 cutoff 余量是进程的设置。"
 
-#: ../operator/routing.md:561
-msgid ""
-"`/v1/messages` uses the same Nimbus admission plan. When every cloud "
-"route in scope speaks the OpenAI protocol, offloaded requests go through "
-"the same cloud-scoped RouteWise router, which records decisions, online "
-"latency observations and reservations. Routes that use native Anthropic "
-"passthrough (`kind: anthropic`) keep direct adapter selection, so native "
-"Anthropic blocks are forwarded verbatim."
-msgstr ""
-"`/v1/messages` 使用相同的 Nimbus 准入方案。当范围内的所有云端路由都使用 OpenAI "
-"协议时，转云请求会交由同一个限定于云端的 RouteWise router 处理，它会记录决策、在线延迟观测和预留。使用原生 Anthropic "
-"透传的路由（`kind: anthropic`）保持直接选择 adapter，以便原样转发原生 Anthropic 内容块。"
+#: ../operator/routing.md:428
+msgid "The router refuses a model unless:"
+msgstr "除非满足以下条件，router 会拒绝该模型："
 
-#: ../operator/routing.md:568
-msgid ""
-"The first-token budget and the margin before the cutoff are the process's"
-" own settings, not the gateway's."
-msgstr "首 token 预算和 cutoff 之前的 margin 是进程自己的设置，不由网关配置。"
-
-#: ../operator/routing.md:571
-msgid ""
-"The router refuses a model whose routes don't fit what the process relies"
-" on:"
-msgstr "如果模型的路由不满足进程所依赖的条件，router 会拒绝该模型："
-
-#: ../operator/routing.md:573
+#: ../operator/routing.md:430
 msgid "at least one route sets `admission: \"nimbus\"`, and at least one doesn't;"
 msgstr "至少有一条路由设置了 `admission: \"nimbus\"`，并且至少有一条没有设置；"
 
-#: ../operator/routing.md:574
+#: ../operator/routing.md:431
 msgid ""
-"a route that sets it is self-hosted (`deployment_type: self_hosted`, or "
-"omitted in the catalog so boot infers `self_hosted`) and declares text "
-"input only;"
-msgstr ""
-"设置了它的路由必须是自托管的（`deployment_type: self_hosted`，或在目录中省略并由启动推断为 "
-"`self_hosted`），并且只声明文本输入；"
+"each route that sets it is self-hosted (`deployment_type: self_hosted`, "
+"or inferred at boot) and text-only;"
+msgstr "设置了它的每条路由都是自部署的（`deployment_type: self_hosted`，或在启动时推断），并且只接受文本；"
 
-#: ../operator/routing.md:577
+#: ../operator/routing.md:433
 msgid ""
-"every other route is a cloud route, and none reaches the address of a "
-"route that sets it."
-msgstr "其余每条路由都是云端路由，并且都不指向设置了它的路由所在的地址。"
+"every other route is a cloud route that doesn't reach an admission "
+"route's address."
+msgstr "其余每条路由都是云端路由，并且不指向准入路由的地址。"
 
-#: ../operator/routing.md:580
+#: ../operator/routing.md:436
 msgid ""
-"The gateway can't see a route that reaches the engine directly, past the "
-"process. Make sure the engine is reachable from the process alone."
-msgstr "绕过进程直接到达引擎的路由，网关是看不到的。请确保只有这个进程能访问引擎。"
+"Make sure only the process can reach the engine: the gateway can't detect"
+" a route that bypasses it."
+msgstr "请确保只有该进程能访问引擎：网关无法发现绕过它的路由。"
 
-#: ../operator/routing.md:583
-msgid ""
-"Some requests can't be served as asked by the process's route, so they go"
-" to the cloud routes without being sent to it:"
-msgstr "有些请求无法按要求由进程的路由处理，所以它们不会发给该路由，而是直接转给云端路由："
+#: ../operator/routing.md:439
+msgid "These requests go straight to the cloud routes:"
+msgstr "以下请求直接发往云端路由："
 
-#: ../operator/routing.md:586
+#: ../operator/routing.md:441
 msgid "a `tool_choice` that forces a call;"
 msgstr "强制调用工具的 `tool_choice`；"
 
-#: ../operator/routing.md:587
+#: ../operator/routing.md:442
 msgid "`parallel_tool_calls: false`;"
 msgstr "`parallel_tool_calls: false`；"
 
-#: ../operator/routing.md:588
+#: ../operator/routing.md:443
 msgid "the legacy `functions` and `function_call` fields;"
 msgstr "旧式的 `functions` 和 `function_call` 字段；"
 
-#: ../operator/routing.md:589
+#: ../operator/routing.md:444
 msgid "a `response_format` other than text that the route doesn't take."
 msgstr "该路由不接受的非文本 `response_format`。"
 
-#: ../operator/routing.md:591
+#: ../operator/routing.md:446
 msgid ""
-"A request with a JSON `response_format` (`json_object`, or `json_schema` "
-"with a `name` and a `schema`) goes to a route that sets "
-"`admission_json_formats: true` beside `admission`. The field needs the "
-"model's `supports_structured_output`, which makes the adapter send the "
-"route the format. Nimbus passes such a format on to its engine where the "
-"engine holds the reply to it (SGLang with a grammar backend), and its "
-"`/router/state` then reports `json_formats: true`. Set the field once it "
-"does. It's off by default because an older process refuses the format "
-"with a 400. The design is in the [Nimbus admission design "
+"JSON `response_format` requests (`json_object`, or `json_schema` with a "
+"`name` and `schema`) can use a route with `admission_json_formats: true`,"
+" which needs the model's `supports_structured_output`. Set it only once "
+"the process's `/router/state` reports `json_formats: true` (an engine "
+"that enforces the format, such as SGLang with a grammar backend); older "
+"processes reject the format with a 400. See the [Nimbus admission design "
 "record](https://github.com/HarvardMadSys/hybridInference/blob/dev/docs/agents/specs/2026-11-26"
 "-nimbus-admission-design.zh.md)."
 msgstr ""
-"带 JSON `response_format`（`json_object`，或带 `name` 和 `schema` 的 "
-"`json_schema`）的请求，会发给在 `admission` 旁边设置了 `admission_json_formats: true` "
-"的路由。这个字段要求模型有 `supports_structured_output`，adapter "
-"凭它才会把格式发给这条路由。引擎能让回复遵守这类格式时（带 grammar backend 的 SGLang），Nimbus "
-"会把格式转给引擎，它的 `/router/state` 也会报告 `json_formats: "
-"true`。等它报告之后再设置这个字段。这个字段默认关闭，因为旧版本的进程会用 400 拒绝这类格式。设计见 [Nimbus "
+"JSON `response_format` 请求（`json_object`，或带 `name` 和 `schema` 的 "
+"`json_schema`）可以使用设置了 `admission_json_formats: true` 的路由，这要求模型有 "
+"`supports_structured_output`。只有在进程的 `/router/state` 报告 `json_formats: "
+"true` 后才设置它（即引擎能强制执行格式，例如带 grammar backend 的 SGLang）；较旧的进程会以 400 拒绝这种格式。见"
+" [Nimbus "
 "准入设计记录](https://github.com/HarvardMadSys/hybridInference/blob/dev/docs/agents/specs/2026-11-26"
 "-nimbus-admission-design.zh.md)。"
 
-#: ../operator/routing.md:601
+#: ../operator/routing.md:454
 msgid "Reserving upstream keys for a tier"
 msgstr "为某个层级预留上游 key"
 
-#: ../operator/routing.md:603
+#: ../operator/routing.md:456
 msgid ""
-"You can reserve a provider key for a role and above with its `min_role`: "
-"`free` (the default, meaning no reservation), then `pro`, `internal`, "
-"`admin`. The two role settings answer different questions. The catalog's "
-"`required_role` decides what a user may call; a key's `min_role` decides "
-"whose requests may spend it."
+"A provider key's `min_role` reserves it for a role and above: `free` "
+"(default, no reservation), `pro`, `internal`, `admin`. The catalog's "
+"`required_role` controls who may call a model; `min_role` controls whose "
+"requests may spend a key."
 msgstr ""
-"你可以通过 provider key 的 `min_role` 把它预留给某个角色及以上的用户：`free`（默认，表示不预留），往上依次是 "
-"`pro`、`internal`、`admin`。这两个角色设置回答的是不同的问题。模型目录的 `required_role` "
-"决定用户可以调用什么；key 的 `min_role` 决定谁的请求可以使用这个 key。"
+"provider key 的 `min_role` "
+"把它预留给某个角色及以上：`free`（默认，不预留）、`pro`、`internal`、`admin`。模型目录的 "
+"`required_role` 决定谁可以调用模型；`min_role` 决定谁的请求可以使用这个 key。"
 
-#: ../operator/routing.md:609
-msgid ""
-"The key pool hides reserved keys from callers below their role, and "
-"offers the most reserved keys first."
-msgstr "key 池对角色不够的调用方隐藏预留的 key，并优先提供预留级别最高的 key。"
+#: ../operator/routing.md:461
+msgid "Callers below a key's role can't use it; the most reserved keys go first."
+msgstr "角色低于 key 所需角色的调用方无法使用它；预留级别最高的 key 优先使用。"
 
-#: ../operator/routing.md:611
+#: ../operator/routing.md:462
 msgid ""
-"A caller with no usable key gets `KeyPoolExhausted`, and the router fails"
-" over; with no route left, the client gets 429. When the pool could still"
-" serve a higher tier, the refusal is `KeyPoolRoleRestricted`. Neither "
-"counts against the endpoint's health, since nothing was sent."
+"A caller with no usable key gets `KeyPoolExhausted` "
+"(`KeyPoolRoleRestricted` when a higher tier could be served), and the "
+"router fails over; with no route left, the client gets 429. Neither "
+"counts against health."
 msgstr ""
-"没有可用 key 的调用方会得到 `KeyPoolExhausted`，router 随即回退；没有别的路由可用时，客户端收到 "
-"429。如果这个池仍能为更高层级服务，拒绝就是 `KeyPoolRoleRestricted`。两者都不计入端点的健康状态，因为请求根本没有发出。"
+"没有可用 key 的调用方会得到 `KeyPoolExhausted`（如果更高层级可以得到服务，则为 "
+"`KeyPoolRoleRestricted`），router 随即回退；没有路由可用时，客户端收到 429。两者都不计入健康状态。"
 
-#: ../operator/routing.md:615
+#: ../operator/routing.md:465
 msgid ""
-"A route left with no key at all, because its provider's last key or the "
-"one key the route pins was deleted or disabled, refuses every caller with"
-" `KeyPoolEmpty`. The router fails over the same way and health isn't "
-"charged either, but with no route left the client gets 503, since waiting"
-" won't help. Unlike the 429, it counts toward the failed-request and 5xx "
-"alerts. The refusal is logged as `key_pool_empty_skip_breaker`."
+"A route with no key at all (its provider's last key, or its pinned key, "
+"was deleted or disabled) refuses everyone with `KeyPoolEmpty`, logged as "
+"`key_pool_empty_skip_breaker`. With no route left the client gets 503, "
+"which counts toward failed-request and 5xx alerts."
 msgstr ""
-"如果路由一个 key 都不剩（它所属 provider 的最后一个 key，或这条路由固定使用的那个 key 被删除或停用），这条路由会以 "
-"`KeyPoolEmpty` 拒绝所有调用方。router 同样随即回退，也不计入健康状态，但没有别的路由可用时客户端收到 "
-"503，因为等待也无济于事。与 429 不同，它会计入失败请求和 5xx 告警。这种拒绝记录为 "
-"`key_pool_empty_skip_breaker`。"
+"一个 key 都没有的路由（它的 provider 的最后一个 key 或它固定使用的 key 被删除或停用）会以 `KeyPoolEmpty` "
+"拒绝所有人，并记录为 `key_pool_empty_skip_breaker`。没有路由可用时客户端收到 503，它会计入失败请求和 5xx "
+"告警。"
 
-#: ../operator/routing.md:621
+#: ../operator/routing.md:469
 msgid ""
-"Such a route serves again, without a restart, as soon as it holds a key. "
-"A key added or re-enabled for its provider in **Admin → Routing → "
-"Providers** reaches it, unless the route is pinned to one key. A pinned "
-"route takes only that key, so re-enable it, or set another key on the "
-"route in **Admin → Routing → Routes**."
+"The route recovers without a restart once its provider gets a key in "
+"**Admin → Routing → Providers**. A route pinned to one key needs that key"
+" re-enabled, or another key set in **Admin → Routing → Routes**."
 msgstr ""
-"这样的路由一旦重新持有 key，无需重启即可恢复服务。在 **Admin → Routing → Providers** 中为其 provider"
-" 添加或重新启用的 key 会到达这条路由，除非这条路由固定使用某一个 key。固定使用某个 key 的路由只接受那个 "
-"key，因此需要重新启用它，或在 **Admin → Routing → Routes** 中为这条路由设置另一个 key。"
+"一旦在 **Admin → Routing → Providers** 中为其 provider 添加 "
+"key，这条路由无需重启即可恢复。固定使用某个 key 的路由需要重新启用那个 key，或在 **Admin → Routing → "
+"Routes** 中设置另一个 key。"
 
-#: ../operator/routing.md:626
-msgid "`/v1/messages` picks the first adapter holding a key the caller may spend."
-msgstr "`/v1/messages` 选择第一个持有该调用方可用 key 的 adapter。"
-
-#: ../operator/routing.md:627
-msgid "Requests with no user identity (probes, warmups) are unrestricted."
-msgstr "没有用户身份的请求（探测、预热）不受限制。"
-
-#: ../operator/routing.md:629
-msgid "Set reservations through the admin API; they apply immediately:"
-msgstr "通过管理 API 设置预留，立即生效："
+#: ../operator/routing.md:472
+msgid ""
+"`/v1/messages` picks the first adapter with a key the caller may spend. "
+"Requests with no user identity (probes, warmups) are unrestricted."
+msgstr "`/v1/messages` 选择第一个带有调用方可以使用的 key 的 adapter。没有用户身份的请求（探测、预热）不受限制。"
 
 #: ../operator/routing.md
 msgid "Source"
@@ -1677,164 +1344,144 @@ msgstr ""
 msgid "`provider_env_key_min_roles`, keyed by the key's hash"
 msgstr "`provider_env_key_min_roles`，以该 key 的哈希为键"
 
-#: ../operator/routing.md:636
+#: ../operator/routing.md:480
 msgid ""
-"New keys accept `min_role` on `POST /admin/provider-keys`. An environment"
-" key's reservation is keyed by hash, so it survives the key leaving "
-"rotation. When one credential is configured twice, the most restrictive "
-"declaration wins."
+"Reservations apply immediately. New keys accept `min_role` on `POST "
+"/admin/provider-keys`. Environment reservations survive the key leaving "
+"rotation, and the most restrictive one wins for a credential configured "
+"twice. They work only through the key pool (`openai_compat`, "
+"`openrouter`, and single-key routes once reserved); the `anthropic`, "
+"`claude` and `gemini` adapters ignore them, so gate those models with "
+"`required_role`."
 msgstr ""
-"新 key 可以在 `POST /admin/provider-keys` 中带上 `min_role`。环境变量 key 的预留以哈希为键，所以"
-" key 退出轮换后预留仍然保留。同一个凭据配置了两次时，以最严格的声明为准。"
+"预留立即生效。新 key 可以在 `POST /admin/provider-keys` 中带上 `min_role`。环境变量的预留在 key "
+"退出轮换后仍然保留；同一凭据配置了两次时，以最严格的预留为准。预留只通过 key "
+"池生效（`openai_compat`、`openrouter`，以及设置预留后的单 key 路由）；`anthropic`、`claude` 和"
+" `gemini` adapter 会忽略预留，所以这些模型请用 `required_role` 来限制。"
 
-#: ../operator/routing.md:640
+#: ../operator/routing.md:487
 msgid ""
-"To remove an environment key for good, use `POST /admin/provider-keys"
-"/remove-env` (same body as disable). It blanks the saved settings that "
-"hold the key, and refuses to re-enable it until it's configured again. "
-"What happens to the routes that used it:"
+"`POST /admin/provider-keys/remove-env` (same body as disable) removes an "
+"environment key for good: it blanks the settings that contain it and "
+"blocks re-enabling until it's configured again."
 msgstr ""
-"要彻底删除一个环境变量 key，请使用 `POST /admin/provider-keys/remove-"
-"env`（请求体与禁用相同）。它清空保存该 key 的设置项，并在重新配置之前拒绝再启用它。使用过它的路由会这样处理："
+"`POST /admin/provider-keys/remove-env`（请求体与禁用相同）彻底删除一个环境变量 key：它清空包含该 key"
+" 的设置项，并在重新配置之前拒绝再启用它。"
 
-#: ../operator/routing.md:645
+#: ../operator/routing.md:491
 #, python-brace-format
 msgid ""
-"A catalog route that names a removed key setting (`api_key: "
-"${DEEPSEEK_API_KEY}` or an `api_keys` entry) keeps serving after a "
-"restart, on the provider's other key settings and the Keys-tab keys "
-"present at boot."
+"Catalog routes that referenced it (`api_key: ${DEEPSEEK_API_KEY}` or an "
+"`api_keys` entry) keep serving after a restart on the provider's other "
+"key settings and Keys-tab keys. With neither, the route isn't registered "
+"and a model left without routes is skipped, as with a setting never set."
 msgstr ""
-"引用了已删除 key 设置项的目录路由（`api_key: ${DEEPSEEK_API_KEY}` 或 `api_keys` "
-"中的一项）重启后仍继续服务，使用该 provider 的其他 key 设置项，以及启动时 Keys 标签页中已有的 key。"
+"引用了它的目录路由（`api_key: ${DEEPSEEK_API_KEY}` 或 `api_keys` 中的一项）重启后继续使用该 "
+"provider 的其他 key 设置项和 Keys 标签页中的 key "
+"服务。两者都没有时，路由不会注册，失去所有路由的模型会被跳过，与从未设置的设置项相同。"
 
-#: ../operator/routing.md:648
+#: ../operator/routing.md:495
 msgid ""
-"With neither, the route isn't registered, and a model left with no route "
-"is skipped. The same happens to a model whose key setting is blank in the"
-" environment or was never set."
-msgstr "如果两者都没有，这条路由不会被注册，而没有剩下任何路由的模型会被跳过。key 设置项在环境变量中为空或从未设置的模型也是如此。"
+"It returns 409 if a route would be left with no key; disable the key or "
+"add another first."
+msgstr "如果会有路由因此没有 key，它返回 409；请先停用这个 key 或添加另一个 key。"
 
-#: ../operator/routing.md:651
-msgid ""
-"Remove returns 409 when a route would be left with no key (the provider "
-"has no other key, or the route draws keys from a provider that doesn't "
-"own the setting). Disable the key instead, or add another first."
-msgstr ""
-"如果删除会让某条路由没有 key 可用（该 provider 没有其他 key，或者这条路由从一个并不拥有该设置项的 provider 取 "
-"key），删除会返回 409。这时请改为禁用这个 key，或者先添加另一个 key。"
-
-#: ../operator/routing.md:655
-msgid ""
-"Reservations work only through the key pool: on `openai_compat` and "
-"`openrouter` routes, and single-key routes once a reservation applies. "
-"The `anthropic`, `claude` and `gemini` adapters ignore them; gate those "
-"models with `required_role`."
-msgstr ""
-"预留只通过 key 池生效：作用于 `openai_compat` 和 `openrouter` 路由，以及适用预留之后的单 key "
-"路由。`anthropic`、`claude` 和 `gemini` adapter 会忽略预留；这些模型请用 `required_role` "
-"来限制。"
-
-#: ../operator/routing.md:660
+#: ../operator/routing.md:498
 msgid "Auto models"
 msgstr "Auto 模型"
 
-#: ../operator/routing.md:662
+#: ../operator/routing.md:500
 msgid ""
-"An auto model picks the model, not the endpoint. A client names a tier, "
-"such as `auto-balance`, and each request goes to one of the tier's "
-"candidate models and is served as a request for that model. You define "
-"tiers in an `auto:` section of the model registry, next to `models:`:"
+"An auto model picks a model rather than an endpoint: a client asks for a "
+"tier such as `auto-balance`, and each request is served as a request for "
+"one of the tier's candidates. Define tiers in an `auto:` section next to "
+"`models:`:"
 msgstr ""
-"auto 模型选择的是模型，而不是端点。客户端指定一个层级，例如 `auto-"
-"balance`，每个请求会被发给该层级的某个候选模型，并像直接请求那个模型一样处理。层级定义在模型注册表的 `auto:` 部分，与 "
-"`models:` 并列："
+"auto 模型选择的是模型而不是端点：客户端请求一个层级，例如 `auto-balance`，每个请求都会作为对该层级某个候选模型的请求来处理。在"
+" `models:` 旁边的 `auto:` 部分定义层级："
 
-#: ../operator/routing.md:714
+#: ../operator/routing.md:551
 msgid ""
-"Each profile is served as `auto-<name>`, and bare `auto` serves "
-"`default_profile`. Auto models exist only while the `auto_mode_enabled` "
-"runtime setting is on. It's off by default, and the Settings tab offers "
-"it once the backend has started with a valid `auto:` section. While it's "
-"off, auto models get 404 and aren't listed."
+"Profiles are served as `auto-<name>`, and `auto` serves "
+"`default_profile`. They exist only while the `auto_mode_enabled` setting "
+"is on (off by default; the Settings tab offers it once the backend has "
+"started with a valid `auto:` section). Otherwise they get 404 and aren't "
+"listed."
 msgstr ""
-"每个 profile 以 `auto-<name>` 提供服务，单独的 `auto` 对应 `default_profile`。只有当 "
-"`auto_mode_enabled` 运行时设置项开启时，auto 模型才存在。它默认关闭，后端以有效的 `auto:` "
-"部分启动后，Settings 标签页才提供这个开关。关闭时，请求 auto 模型会得到 404，它们也不会出现在模型列表中。"
+"每个 profile 以 `auto-<name>` 提供服务，`auto` 对应 `default_profile`。只有 "
+"`auto_mode_enabled` 设置项开启时它们才存在（默认关闭；后端以有效的 `auto:` 部分启动后，Settings "
+"标签页才提供这个开关）。否则请求它们会得到 404，它们也不会出现在列表中。"
 
-#: ../operator/routing.md:720
+#: ../operator/routing.md:556
 msgid ""
 "**Which candidate serves:** the first one that can. A candidate is "
 "skipped when:"
 msgstr "**由哪个候选处理：** 第一个能处理的。出现以下情况时，候选会被跳过："
 
-#: ../operator/routing.md:723
+#: ../operator/routing.md:559
 msgid "the caller may not use its model;"
 msgstr "调用方无权使用它的模型；"
 
-#: ../operator/routing.md:724
+#: ../operator/routing.md:560
 msgid "none of its endpoints is admitted;"
 msgstr "它的端点没有一个被准入；"
 
-#: ../operator/routing.md:725
+#: ../operator/routing.md:561
 msgid "the request needs tools or an input kind the model lacks;"
 msgstr "请求需要该模型不具备的工具能力或输入类型；"
 
-#: ../operator/routing.md:726
+#: ../operator/routing.md:562
 msgid ""
 "the prompt estimate (times 1.25, plus `max_tokens`) doesn't fit its "
 "smallest context window;"
 msgstr "提示词估算值（乘以 1.25，再加上 `max_tokens`）超出它最小的上下文窗口；"
 
-#: ../operator/routing.md:728
+#: ../operator/routing.md:564
 msgid ""
 "the model doesn't accept the candidate's `reasoning_effort` (applied only"
 " when the request sets none)."
 msgstr "该模型不接受候选的 `reasoning_effort`（只在请求自己没有设置时才应用）。"
 
-#: ../operator/routing.md:731
+#: ../operator/routing.md:567
 msgid ""
-"**Sessions.** A conversation in its tool loop (the last message carries a"
-" tool result) stays on its model until that model can't serve; a new user"
-" turn ranks the candidates again. A conversation is identified by the "
-"caller, the declared session and its opening messages. Sessions live in "
-"the process for `idle_timeout_seconds`, at most `max_sessions` of them. "
-"When a session has changed models and goes to an Anthropic-native "
-"endpoint, earlier thinking blocks are removed first."
+"**Sessions.** A conversation in a tool loop (last message is a tool "
+"result) stays on its model while it can serve; a new user turn re-ranks. "
+"Conversations are identified by caller, declared session and opening "
+"messages, and kept in the process for `idle_timeout_seconds`, up to "
+"`max_sessions`. A session that switched models has earlier thinking "
+"blocks removed before it reaches an Anthropic-native endpoint."
 msgstr ""
-"**会话**。处于工具调用循环中的对话（最后一条消息带有工具结果）会一直留在它的模型上，直到该模型无法处理；新的用户轮次会重新给候选排序。对话由调用方、声明的会话和开头的几条消息来识别。会话保存在进程内，存活"
-" `idle_timeout_seconds`，最多保留 `max_sessions` 个。当会话换过模型并发往 Anthropic "
-"原生端点时，会先删除之前的 thinking 块。"
+"**会话**。处于工具调用循环中的对话（最后一条消息是工具结果）只要它的模型还能处理就会一直留在该模型上；新的用户轮次会重新排序。对话由调用方、声明的会话和开头的几条消息来识别，在进程内保留"
+" `idle_timeout_seconds`，最多 `max_sessions` 个。换过模型的会话在发往 Anthropic "
+"原生端点前会先删除之前的 thinking 块。"
 
-#: ../operator/routing.md:739
+#: ../operator/routing.md:574
 msgid ""
-"**Errors:** 404 when the caller can use none of the tier's models, 503 "
-"when a usable model has no endpoint admitted, and 400 when every usable "
-"model is unable to take the request."
-msgstr "**错误**：调用方不能使用该层级的任何模型时返回 404；可用的模型没有被准入的端点时返回 503；所有可用的模型都无法处理该请求时返回 400。"
+"**Errors:** 404 if the caller can use none of the tier's models, 503 if "
+"no usable model has an admitted endpoint, 400 if none can take the "
+"request."
+msgstr "**错误**：调用方不能使用该层级的任何模型时返回 404；可用的模型都没有被准入的端点时返回 503；都无法处理该请求时返回 400。"
 
-#: ../operator/routing.md:743
+#: ../operator/routing.md:577
 msgid ""
-"**What the client sees** is always the auto model: in responses, stream "
-"chunks, error messages, request history and grant ledgers. `/v1/models` "
-"lists an auto model to callers who may use any of its models. The log "
-"row's `model_id` is the model that served the request, with the decision "
-"in `metadata.auto`."
+"**What the client sees** is always the auto model, including in request "
+"history and grant ledgers; `/v1/models` lists it to callers who may use "
+"any of its models. The log row's `model_id` is the serving model, with "
+"the decision in `metadata.auto`."
 msgstr ""
-"**客户端看到的**始终是 auto 模型：响应、流式 chunk、错误消息、请求记录和授权台账中都是如此。`/v1/models` "
-"会向可以使用其中任一模型的调用方列出该 auto 模型。日志行的 `model_id` 是实际处理请求的模型，决策记录在 "
-"`metadata.auto` 中。"
+"**客户端看到的**始终是 auto 模型，包括在请求记录和授权台账中；`/v1/models` 会向可以使用其中任一模型的调用方列出它。日志行的"
+" `model_id` 是实际处理请求的模型，决策记录在 `metadata.auto` 中。"
 
-#: ../operator/routing.md:748
+#: ../operator/routing.md:582
 msgid ""
 "An invalid `auto:` section, or a tier named like a registered model, "
-"turns auto off and logs why. The admin API refuses models named `auto` or"
-" `auto-<anything>`, and the admin playground doesn't offer auto models."
+"turns auto off with a log message. The admin API refuses models named "
+"`auto` or `auto-<anything>`."
 msgstr ""
-"`auto:` 部分无效，或者某个层级与已注册的模型同名时，auto 会被关闭并记录原因。管理 API 拒绝名为 `auto` 或 "
-"`auto-<anything>` 的模型，管理员 playground 也不提供 auto 模型。"
+"`auto:` 部分无效，或者某个层级与已注册的模型同名时，auto 会被关闭并记录日志。管理 API 拒绝名为 `auto` 或 "
+"`auto-<anything>` 的模型。"
 
-#: ../operator/routing.md:752
+#: ../operator/routing.md:586
 msgid "API endpoints"
 msgstr "API 端点"
 
@@ -1886,30 +1533,23 @@ msgid ""
 "route's `base_url` and the probe's `endpoint_health` map."
 msgstr "每个模型当前的权重分布；对管理员还会给出每条路由的 `base_url` 和探测循环的 `endpoint_health` 映射。"
 
-#: ../operator/routing.md:762
+#: ../operator/routing.md:596
 msgid ""
-"The three status endpoints, `/health`, `/health/deep` and `/routing`, "
-"need no authentication. Anonymous callers see no upstream addresses: "
-"`/routing` shows each route's `provider` and weight, and `/health/deep` "
-"keys `providers` by `endpoint_id`. Only an administrator's JWT or "
-"`ADMIN_TOKEN`, sent as `Authorization: Bearer ...`, shows base URLs and "
-"the probe's `endpoint_health` map; any other credential gets the "
-"anonymous answer. An `endpoint_id` can still reveal a local port or a "
-"host's first label (`local-12003`, `10-api`). If that's too much, gate "
-"these paths at your reverse proxy."
+"The three status endpoints need no authentication, but only an "
+"administrator's JWT or `ADMIN_TOKEN` (as `Authorization: Bearer ...`) "
+"sees base URLs and `endpoint_health`; anonymous `/health/deep` keys "
+"`providers` by `endpoint_id`. An `endpoint_id` can still reveal a local "
+"port or host label (`local-12003`, `10-api`); if that matters, gate these"
+" paths at your reverse proxy."
 msgstr ""
-"`/health`、`/health/deep` 和 `/routing` "
-"这三个状态端点都不需要鉴权。匿名调用方看不到任何上游地址：`/routing` 显示每条路由的 `provider` "
-"和权重，`/health/deep` 以 `endpoint_id` 为键列出 `providers`。只有以 `Authorization: "
-"Bearer ...` 发送管理员 JWT 或 `ADMIN_TOKEN`，才能看到 base URL 和探测的 "
-"`endpoint_health` 映射；其他任何凭据得到的都是匿名结果。`endpoint_id` "
-"仍可能透露本地端口或主机名的第一段（`local-12003`、`10-api`）。如果连这些都不能暴露，请在反向代理上限制这些路径。"
+"三个状态端点不需要鉴权，但只有管理员的 JWT 或 `ADMIN_TOKEN`（作为 `Authorization: Bearer "
+"...`）才能看到 base URL 和 `endpoint_health`；匿名请求的 `/health/deep` 以 "
+"`endpoint_id` 作为 `providers` 的键。`endpoint_id` "
+"仍可能暴露本地端口或主机标签（`local-12003`、`10-api`）；如果这很重要，请在反向代理处限制这些路径。"
 
-#: ../operator/routing.md:771
-msgid ""
-"These admin endpoints manage routing. All of them need admin "
-"authentication:"
-msgstr "以下管理端点用于管理路由，全部需要管理员鉴权："
+#: ../operator/routing.md:603
+msgid "Admin routing endpoints, all requiring admin authentication:"
+msgstr "以下管理路由端点全部需要管理员鉴权："
 
 #: ../operator/routing.md
 msgid "`GET /admin/routing`"
@@ -1926,11 +1566,11 @@ msgstr ""
 #: ../operator/routing.md
 #, python-brace-format
 msgid ""
-"Every route the gateway serves, per model, tagged `source: yaml`, "
-"`override` or `runtime`; `.../{model_id}` for one model."
+"Every served route per model, tagged `source: yaml`, `override` or "
+"`runtime`; `.../{model_id}` for one model."
 msgstr ""
-"网关服务的每一条路由，按模型列出，标着 `source: yaml`、`override` 或 "
-"`runtime`；`.../{model_id}` 只看一个模型。"
+"按模型列出所服务的每一条路由，标着 `source: yaml`、`override` 或 `runtime`；`.../{model_id}` "
+"只看一个模型。"
 
 #: ../operator/routing.md
 msgid "`POST /admin/routing/provider-route-models`"
@@ -1968,9 +1608,9 @@ msgstr ""
 
 #: ../operator/routing.md
 msgid ""
-"Disable or enable a route of either source; a disabled route keeps its "
-"weights but takes no request, retry, fallback or offload."
-msgstr "停用或启用一条路由（两种来源都可以）；停用的路由保留权重，但不接收任何请求、重试、fallback 或 offload。"
+"Disable or enable a route; a disabled route keeps its weights but gets no"
+" traffic."
+msgstr "停用或启用一条路由；停用的路由保留权重，但不接收流量。"
 
 #: ../operator/routing.md
 #, python-brace-format
@@ -1979,12 +1619,12 @@ msgstr ""
 
 #: ../operator/routing.md
 msgid ""
-"Allow or forbid batch work on a route, or let it follow its locality "
-"(`null`): see [Which routes batch work may use](batches.md#which-routes-"
-"batch-work-may-use)."
+"Allow or forbid batch work on a route, or follow its locality (`null`); "
+"see [Which routes batch work may use](batches.md#which-routes-batch-work-"
+"may-use)."
 msgstr ""
-"允许或禁止某条路由执行批处理，或让它重新按所在位置决定（`null`）：参见[批处理可以使用哪些路由](batches.md#which-"
-"routes-batch-work-may-use)。"
+"允许或禁止某条路由执行批处理，或让它按所在位置决定（`null`）；见[批处理可以使用哪些路由](batches.md#which-routes-"
+"batch-work-may-use)。"
 
 #: ../operator/routing.md
 #, python-brace-format
@@ -1995,9 +1635,9 @@ msgstr ""
 
 #: ../operator/routing.md
 msgid ""
-"Delete a registry route from this deployment, or restore it; the catalog "
-"baseline is not changed."
-msgstr "从此部署删除或恢复某条目录路由；不会修改目录基线。"
+"Delete or restore a registry route in this deployment, leaving the "
+"catalog unchanged."
+msgstr "在此部署中删除或恢复一条注册表路由，不修改目录。"
 
 #: ../operator/routing.md
 #, python-brace-format
@@ -2025,10 +1665,10 @@ msgstr ""
 #, python-brace-format
 msgid ""
 "Every model's offload route and whether routing applies it; `PUT` / "
-"`DELETE .../{model_id}` sets or clears one — see [Queue-wait offload"
+"`DELETE .../{model_id}` sets or clears one. See [Queue-wait offload"
 "](#queue-wait-offload)."
 msgstr ""
-"每个模型的卸载路由，以及它当前是否生效；`PUT` / `DELETE .../{model_id}` 用来设置或清除——见[排队等待卸载"
+"每个模型的卸载路由，以及路由是否应用它；`PUT` / `DELETE .../{model_id}` 用来设置或清除。见[排队等待卸载"
 "](#queue-wait-offload)。"
 
 #: ../operator/routing.md
@@ -2038,14 +1678,13 @@ msgstr ""
 #: ../operator/routing.md
 #, python-brace-format
 msgid ""
-"The provider registry: `GET` lists every provider, `POST` adds a custom "
-"one, its API key optional, and `PATCH` / `DELETE .../{provider}` edit or "
-"delete one. `POST .../verify` probes a server and `POST .../discover` "
-"lists its models; neither saves anything."
+"The provider registry: `GET`, `POST` (custom, key optional), `PATCH` / "
+"`DELETE .../{provider}`. `POST .../verify` and `POST .../discover` probe "
+"a server or list its models without saving."
 msgstr ""
-"provider 注册表：`GET` 列出所有 provider，`POST` 添加一个自定义 provider（API key "
-"可选），`PATCH` / `DELETE .../{provider}` 编辑或删除一个 provider。`POST .../verify` "
-"探测一台服务器，`POST .../discover` 列出它的模型；两者都不保存任何内容。"
+"provider 注册表：`GET`、`POST`（自定义，key 可选）、`PATCH` / `DELETE "
+".../{provider}`。`POST .../verify` 和 `POST .../discover` "
+"探测服务器或列出它的模型，不保存任何内容。"
 
 #: ../operator/routing.md
 msgid "`/admin/experiments`"
@@ -2053,141 +1692,118 @@ msgstr ""
 
 #: ../operator/routing.md
 msgid ""
-"Experiments, which run a sampled share of a model's requests again in "
-"shadow on another route, model or router and compare the outcomes — see "
+"Shadow experiments on another route, model or router. See "
 "[Experiments](experiments.md)."
-msgstr ""
-"实验：把一个模型的一部分抽样请求以影子方式在另一条路由、另一个模型或另一个 router "
-"上再运行一次，并比较两边的结果——见[实验](experiments.md)。"
+msgstr "在另一条路由、另一个模型或另一个 router 上运行影子实验。见[实验](experiments.md)。"
 
 #: ../operator/routing.md
 msgid "`/admin/routewise/model-settings`"
 msgstr ""
 
 #: ../operator/routing.md
-msgid "Per-model RouteWise tuning — see [RouteWise](#routewise)."
-msgstr "按模型的 RouteWise 调参——见 [RouteWise](#routewise)。"
+msgid "Per-model RouteWise tuning. See [RouteWise](#routewise)."
+msgstr "按模型的 RouteWise 调参。见 [RouteWise](#routewise)。"
 
-#: ../operator/routing.md:790
+#: ../operator/routing.md:622
 msgid ""
-"[Runtime configuration from the admin console](configuration.md#runtime-"
-"configuration-from-the-admin-console) describes the console tabs behind "
-"these endpoints."
+"The console tabs behind these are described in [Runtime configuration "
+"from the admin console](configuration.md#runtime-configuration-from-the-"
+"admin-console)."
 msgstr ""
 "[在管理控制台中做运行时配置](configuration.md#runtime-configuration-from-the-admin-"
 "console)介绍了这些端点对应的控制台标签页。"
 
-#: ../operator/routing.md:793
+#: ../operator/routing.md:625
 msgid "Checks and confirmations on route changes"
 msgstr "修改路由时的测试与确认"
 
-#: ../operator/routing.md:795
+#: ../operator/routing.md:627
 msgid ""
 "Each `POST` or `PUT` that changes a route has a `...-verifications` twin "
-"that tries the upstream without saving. A save tries it the same way "
-"before it writes anything. The audit log records each check, a failed one"
-" too, as `routing.provider_routes.verify`."
+"that tests the upstream without saving, and a save runs the same test "
+"first. Each test, failed or not, is audited as "
+"`routing.provider_routes.verify`."
 msgstr ""
 "每个修改路由的 `POST` 或 `PUT` 都有一个 `...-verifications` "
-"孪生端点，只测试上游而不保存。保存时也会在写入任何内容之前以同样的方式测试上游。审计日志把每次测试都记为 "
-"`routing.provider_routes.verify`，失败的测试也会记录。"
+"孪生端点，只测试上游而不保存；保存时也会先运行同样的测试。每次测试，无论失败与否，都会作为 "
+"`routing.provider_routes.verify` 记入审计日志。"
 
-#: ../operator/routing.md:800
+#: ../operator/routing.md:631
 msgid ""
-"A check sends the provider's stored API keys to the route's base URL, so "
-"verify sends them only where they already go: the scheme, host and port "
-"of the provider's own base URL or of one its routes uses. Plain `http`, "
-"or another port on the provider's host, counts as somewhere else. A "
-"custom provider's own base URL counts only for the keys added to it in "
-"Admin; a key from the environment or the model catalog counts only where "
-"one of its live routes already sends it."
+"The test sends the provider's stored keys to the route's base URL, so "
+"it's only allowed where the keys already go: the scheme, host and port of"
+" the provider's base URL or one of its routes (plain `http` or another "
+"port is elsewhere). A custom provider's base URL counts only for keys "
+"added to it in Admin; environment and catalog keys count only where one "
+"of their live routes already sends them."
 msgstr ""
-"测试会把 provider 保存的 API key 发送到路由的 base URL，所以 verify 只会把 key "
-"发送到它们已经发往的地方：与 provider 自己的 base URL 或其某条路由所用的 base URL 协议、主机和端口都相同的地址。明文"
-" `http`，或 provider 主机上的其他端口，都算作其他地方。自定义 provider 自己的 base URL 只对在 Admin "
-"中为它添加的 key 算数；来自环境变量或模型目录的 key，只在它已有的某条在线路由已经发往的地方算数。"
+"测试会把 provider 保存的 key 发送到路由的 base URL，所以只允许发往 key 已经发往的地方：与 provider 的 "
+"base URL 或其某条路由的 base URL 协议、主机和端口都相同的地址（明文 `http` 或其他端口都算其他地方）。自定义 "
+"provider 的 base URL 只对在 Admin 中为它添加的 key 算数；环境变量和目录中的 key "
+"只在它们的某条在线路由已经发往的地方算数。"
 
-#: ../operator/routing.md:808
+#: ../operator/routing.md:638
 msgid ""
-"A save that would send the keys anywhere else answers `403` with "
-"`error_code` `ADMIN_CONFIRMATION_REQUIRED` until the body carries the "
-"signed-in administrator's `password`, or `\"\"` when the account confirms"
-" with an authenticator code or a fresh single sign-on instead. The "
-"console asks for it. `ADMIN_TOKEN` can't confirm, so it can't point a "
-"route there. A refused confirmation (the admin token, a wrong password, "
-"too many attempts) is audited as a failed "
-"`routing.provider_routes.verify`, without the password; the `403` that "
-"only asks isn't."
+"Anywhere else, the save returns `403` with `error_code` "
+"`ADMIN_CONFIRMATION_REQUIRED` until the body includes the administrator's"
+" `password`, or `\"\"` for accounts that confirm with an authenticator "
+"code or a fresh single sign-on. `ADMIN_TOKEN` can't confirm. Refused "
+"confirmations (admin token, wrong password, too many attempts) are "
+"audited as failed `routing.provider_routes.verify`, without the password;"
+" the initial `403` isn't."
 msgstr ""
-"如果保存会把 key 发送到其他地方，接口会返回 `403`，`error_code` 为 "
-"`ADMIN_CONFIRMATION_REQUIRED`，直到请求体带上已登录管理员的 "
-"`password`；账号改用身份验证器验证码或新的单点登录确认时，则带上 `\"\"`。控制台会提示管理员确认。`ADMIN_TOKEN` "
-"无法确认，因此不能把路由指向那里。被拒绝的确认（管理令牌、错误的密码、尝试次数过多）会作为失败的 "
-"`routing.provider_routes.verify` 记入审计日志，但不记录密码；仅提示确认的 `403` 不会记录。"
+"发往其他地方时，保存会返回 `403`，`error_code` 为 "
+"`ADMIN_CONFIRMATION_REQUIRED`，直到请求体带上管理员的 "
+"`password`；用身份验证器验证码或新的单点登录确认的账号则带上 `\"\"`。`ADMIN_TOKEN` "
+"无法确认。被拒绝的确认（管理令牌、错误的密码、尝试次数过多）会作为失败的 `routing.provider_routes.verify` "
+"记入审计日志，不记录密码；最初的 `403` 不记录。"
 
-#: ../operator/routing.md:817
-msgid "Two other writes need the same confirmation:"
-msgstr "另外两种写操作也需要同样的确认："
+#: ../operator/routing.md:646
+msgid "The same confirmation is needed for:"
+msgstr "以下操作也需要同样的确认："
 
-#: ../operator/routing.md:819
+#: ../operator/routing.md:648
 msgid ""
-"**Creating a model that more accounts can reach.** A `required_role` "
-"other than `admin` opens the model to accounts other than administrators,"
-" as changing who may use a model does. So does creating a model, whatever"
-" its role, under an id that `API_KEY_AUTHORIZATION_RESERVED_MODELS` "
-"reserves for an application, because every user of that application "
-"reaches it (the audit row's `reserved_for` names the applications). When "
-"the model's route would also send the keys somewhere new, one "
-"confirmation covers both."
+"creating a model with a `required_role` other than `admin`, or under an "
+"id that `API_KEY_AUTHORIZATION_RESERVED_MODELS` reserves for an "
+"application (the audit row's `reserved_for` lists them). One confirmation"
+" also covers a new key destination on its route;"
 msgstr ""
-"**创建让更多账号可以访问的模型**。`required_role` 不是 `admin` "
-"时，模型会向管理员以外的账号开放，与更改谁可以使用某个模型的效果相同。以 "
-"`API_KEY_AUTHORIZATION_RESERVED_MODELS` 为某个应用保留的 id "
-"创建模型时，不论它的角色如何，也是如此，因为该应用的每个用户都能访问它（审计记录中的 `reserved_for` "
-"会写明这些应用）。如果模型的路由还会把 key 发送到新的地方，一次确认就同时涵盖两者。"
+"创建 `required_role` 不是 `admin` 的模型，或使用 "
+"`API_KEY_AUTHORIZATION_RESERVED_MODELS` 为某个应用预留的 id 创建模型（审计记录的 "
+"`reserved_for` 会列出这些应用）。一次确认同时涵盖其路由上新的 key 目的地；"
 
-#: ../operator/routing.md:826
+#: ../operator/routing.md:652
 #, python-brace-format
 msgid ""
-"**Deleting a catalog model's last route**, with `POST .../provider-route-"
+"deleting a catalog model's last route (`POST .../provider-route-"
 "removals/{model_id}/{route_id}` or `DELETE .../provider-route-"
-"candidates/{model_id}/{route_id}`. This takes the model out of "
-"`MODEL_CATALOG` with its overrides, its required role among them; the "
-"optional body carries the `password`. The last route of a model created "
-"in Admin is deleted without one."
+"candidates/{model_id}/{route_id}`), which removes the model and its "
+"overrides from `MODEL_CATALOG`; the optional body takes the `password`. "
+"Models created in Admin need none."
 msgstr ""
-"**删除目录模型的最后一条路由**，即使用 `POST .../provider-route-"
-"removals/{model_id}/{route_id}` 或 `DELETE .../provider-route-"
-"candidates/{model_id}/{route_id}`。这会把模型连同它的覆盖项（包括所需角色）一起从 `MODEL_CATALOG`"
-" 中移除；可选的请求体携带 `password`。在 Admin 中创建的模型，删除其最后一条路由时不需要确认。"
+"删除目录模型的最后一条路由（`POST .../provider-route-removals/{model_id}/{route_id}` 或 "
+"`DELETE .../provider-route-candidates/{model_id}/{route_id}`），这会把模型及其覆盖项从"
+" `MODEL_CATALOG` 中移除；可选的请求体携带 `password`。在 Admin 中创建的模型不需要确认。"
 
-#: ../operator/routing.md:833
+#: ../operator/routing.md:657
 msgid ""
-"A refused confirmation is audited as a failed "
-"`routing.provider_routes.model.create` or "
+"Refusals are audited as failed `routing.provider_routes.model.create` or "
 "`routing.provider_routes.model.delete`."
 msgstr ""
 "被拒绝的确认会作为失败的 `routing.provider_routes.model.create` 或 "
 "`routing.provider_routes.model.delete` 记入审计日志。"
 
-#: ../operator/routing.md:837
+#: ../operator/routing.md:660
 #, python-brace-format
 msgid ""
-"A created model is open to exactly its `required_role`, and to the users "
-"of an application that has its id reserved. A visibility override (`PATCH"
-" /admin/models/{model_id}/visibility`) is kept by the model's id, so an "
-"override that an earlier model of the id left is dropped when the model "
-"is created; the audit row's `discarded_override_required_role` names it. "
-"While `MODEL_CATALOG` lists the id, or can't be read, such an override "
-"may belong to a catalog model, so the create answers `409` instead, "
-"before anything is confirmed. A catalog model that leaves `MODEL_CATALOG`"
-" loses an override that let more accounts use it than its catalog entry "
-"did, when each process stops serving it."
+"Visibility overrides (`PATCH /admin/models/{model_id}/visibility`) are "
+"stored by model id. Creating a model drops one left by an earlier model "
+"of that id (recorded as `discarded_override_required_role`), but while "
+"`MODEL_CATALOG` lists the id or can't be read, the create returns `409` "
+"before any confirmation. See [Routing tab](configuration.md#routing-tab)."
 msgstr ""
-"创建出的模型恰好向它的 `required_role` 开放，并向为其 id 保留了它的应用的用户开放。可见性覆盖（`PATCH "
-"/admin/models/{model_id}/visibility`）按模型 id 保存，所以同一 id "
-"的早先模型留下的覆盖会在创建模型时被丢弃；审计记录中的 `discarded_override_required_role` 会写明它。如果 "
-"`MODEL_CATALOG` 列出了这个 id 或无法读取，这条覆盖可能属于某个目录模型，因此创建请求改为返回 "
-"`409`，且在任何确认之前就返回。目录模型离开 `MODEL_CATALOG` "
-"时，如果某条覆盖让比其目录条目更多的账号可以使用它，那么每个进程停止提供该模型时都会移除这条覆盖。"
-
+"可见性覆盖（`PATCH /admin/models/{model_id}/visibility`）按模型 id 保存。创建模型时会丢弃同 id "
+"的旧模型留下的覆盖（记录为 `discarded_override_required_role`），但如果 `MODEL_CATALOG` "
+"列出了该 id 或无法读取，创建会在确认之前返回 `409`。见 [Routing 标签页](configuration.md#routing-"
+"tab)。"
