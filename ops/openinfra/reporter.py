@@ -1428,6 +1428,40 @@ _loads_refused_until: dict[str, float] = {}
 #: Seconds a refused /v1/loads is left alone, read from /metrics, before it is asked again.
 LOADS_RETRY_S = 300.0
 _no_api_key_noted: set[str] = set()
+#: The variable in ``reporter.env`` holding a Slack incoming-webhook URL. Set, the
+#: reporter posts there when an engine's /v1/loads starts refusing its key and when
+#: it answers again; unset, those changes are only logged.
+ALERT_WEBHOOK_ENV = "OPENINFRA_ALERT_WEBHOOK_URL"
+
+
+def _post_alert(url: str, text: str) -> None:
+    """Post *text* to the Slack webhook *url*; a failure is logged, never raised or echoed."""
+    req = urllib.request.Request(
+        url,
+        data=json.dumps({"text": text}).encode("utf-8"),
+        method="POST",
+        headers={"Content-Type": "application/json", "User-Agent": USER_AGENT},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as response:
+            response.read()
+    except Exception as exc:  # an alert must never stop the reporter
+        # The exception text can carry the URL, which is a secret: name only its type.
+        print(f"alert not delivered: {type(exc).__name__}", file=sys.stderr, flush=True)
+
+
+def _run_in_background(fn: Any) -> None:
+    threading.Thread(target=fn, daemon=True, name="openinfra-alert").start()
+
+
+def alert(text: str) -> None:
+    """Send *text* to the webhook ``OPENINFRA_ALERT_WEBHOOK_URL`` names, off the flush loop."""
+    url = os.environ.get(ALERT_WEBHOOK_ENV, "").strip()
+    if not url:
+        return
+    _run_in_background(lambda: _post_alert(url, text))
+
+
 #: Each repeating failure's last report and the reports held back since.
 _error_log: dict[str, tuple[float, int]] = {}
 #: Seconds between reports of one failure; main() sets it from --log-interval.
@@ -1522,10 +1556,21 @@ def fetch_engine(target: dict[str, Any]) -> tuple[str, str | None]:
                 file=sys.stderr,
                 flush=True,
             )
+            alert(
+                f":warning: OpenInfra reporter on {os.uname().nodename}: engine {ident} "
+                f"answered HTTP {exc.code} on /v1/loads, so its waiting and running-batch "
+                "tokens are missing. The engine key in /etc/openinfra/reporter.env "
+                f"({target.get('api_key_env') or 'no api_key_env set'}) is stale or missing; "
+                "it changes when the host reboots or LOCAL_API_KEY rotates."
+            )
         _loads_refused_until[ident] = time.monotonic() + LOADS_RETRY_S
         return fetch(metrics_url), None
     if _loads_refused_until.pop(ident, None) is not None:
         print(f"sglang {ident}: {url} answers again", file=sys.stderr, flush=True)
+        alert(
+            f":white_check_mark: OpenInfra reporter on {os.uname().nodename}: engine {ident} "
+            "answers /v1/loads again."
+        )
     return body, metrics_url
 
 
