@@ -497,10 +497,18 @@ Some arms end without logging a row:
 - A batch item cut short, which its batch settles, is recorded with a `504` at
   the item's deadline, or a `499` otherwise.
 
-An answer is compared by its text: a chat reply's content, else its reasoning,
-else `[tool_call]` for a reply that only calls a tool. A Messages answer is
-read alike, from its text blocks, else its thinking, else `[tool_call]`, and
-its finish reason is the message's `stop_reason`, such as `end_turn`.
+The two answers are compared by their text, which is also what a sample's
+**Details** show when the text is kept:
+
+- For a chat reply, that's its content followed by each tool call on a line of
+  its own, such as `[tool_call] get_weather({"city": "Paris"})`. A reply with
+  neither is read by its reasoning.
+- For a Messages answer, it's the text and `tool_use` blocks in their order, or
+  the thinking if there are none. Its finish reason is the message's
+  `stop_reason`, such as `end_turn`.
+- Tool-call arguments are written out again as JSON, so two calls with the same
+  name and arguments count as the same answer, whatever their ids and however
+  an engine spaced them. Arguments that aren't JSON are kept as sent.
 
 The shadow's arm is written as soon as the shadow ends, and the user's
 completes the row when it comes. A sample waits for its user's arm until 30
