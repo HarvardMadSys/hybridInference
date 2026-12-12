@@ -19,6 +19,7 @@ import pytest_asyncio
 
 from serving.audit import AuditActor, AuditTarget
 from serving.config import settings as settings_module
+from serving.storage import user_usage_rollup
 from serving.storage.postgres_operational import PostgresOperationalStore
 from tests.fixtures import postgres
 
@@ -78,7 +79,7 @@ _seq = iter(range(10**6))
 
 
 async def _spend(pool: Any, user_id: str, cost: str, at: datetime) -> None:
-    async with pool.acquire() as conn:
+    async with pool.acquire() as conn, conn.transaction():
         await conn.execute(
             "INSERT INTO api_logs (request_id, model_id, provider, timestamp, user_id, cost_usd) "
             "VALUES ($1, 'm', 'p', $2, $3, $4)",
@@ -87,6 +88,10 @@ async def _spend(pool: Any, user_id: str, cost: str, at: datetime) -> None:
             user_id,
             Decimal(cost),
         )
+        # A row written straight into a past day: drop whatever the daily
+        # rollup stored for it, as a delete does, or the list's spend reads the
+        # stored day (left by any earlier test that started the app) instead.
+        await user_usage_rollup.invalidate_days(conn, [at.astimezone(UTC).date()])
 
 
 async def _daily(pool: Any, user_id: str, days_ago: int, cost: str) -> None:
