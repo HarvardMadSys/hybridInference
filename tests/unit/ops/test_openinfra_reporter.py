@@ -1373,3 +1373,73 @@ def test_other_errors_from_v1_loads_are_not_masked(monkeypatch, engine):
     monkeypatch.setattr(reporter, "fetch", busy)
     with pytest.raises(reporter.urllib.error.HTTPError):
         reporter.fetch_engine(_CHAT)
+
+
+@pytest.fixture
+def alerts(monkeypatch) -> list[tuple[str, str]]:
+    """Alerts the reporter sends, delivered in the test's thread instead of a new one."""
+    sent: list[tuple[str, str]] = []
+    monkeypatch.setattr(reporter, "_run_in_background", lambda fn: fn())
+    monkeypatch.setattr(reporter, "_post_alert", lambda url, text: sent.append((url, text)))
+    monkeypatch.setenv(reporter.ALERT_WEBHOOK_ENV, "https://hooks.example/T/B/x")
+    return sent
+
+
+def test_a_refused_v1_loads_alerts_once_and_its_recovery_too(monkeypatch, engine, alerts):
+    now = [1000.0]
+    monkeypatch.setattr(reporter.time, "monotonic", lambda: now[0])
+    monkeypatch.setenv("CHAT_ENGINE_KEY", "rotated")
+    reporter.fetch_engine(_CHAT)
+    reporter.fetch_engine(_CHAT)
+    now[0] += reporter.LOADS_RETRY_S
+    reporter.fetch_engine(_CHAT)  # asked again, refused again: still the same outage
+    assert len(alerts) == 1
+    url, text = alerts[0]
+    assert url == "https://hooks.example/T/B/x"
+    assert "node-a-chat" in text and "HTTP 401" in text and "CHAT_ENGINE_KEY" in text
+    assert "rotated" not in text  # never the key itself
+
+    monkeypatch.setenv("CHAT_ENGINE_KEY", "secret")
+    now[0] += reporter.LOADS_RETRY_S
+    reporter.fetch_engine(_CHAT)
+    assert len(alerts) == 2 and "answers /v1/loads again" in alerts[1][1]
+
+
+def test_no_webhook_means_no_alert(monkeypatch, engine, alerts):
+    monkeypatch.delenv(reporter.ALERT_WEBHOOK_ENV)
+    monkeypatch.setenv("CHAT_ENGINE_KEY", "wrong")
+    reporter.fetch_engine(_CHAT)
+    assert alerts == []
+
+
+def test_an_alert_that_fails_is_logged_without_its_url(monkeypatch, capsys):
+    def down(req, timeout):
+        raise reporter.urllib.error.URLError(f"cannot reach {req.full_url}")
+
+    monkeypatch.setattr(reporter.urllib.request, "urlopen", down)
+    reporter._post_alert("https://hooks.example/T/B/secret-path", "hello")
+    err = capsys.readouterr().err
+    assert "alert not delivered: URLError" in err
+    assert "secret-path" not in err
+
+
+def test_an_alert_posts_slack_json(monkeypatch):
+    seen = {}
+
+    class _Resp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self):
+            return b"ok"
+
+    def fake(req, timeout):
+        seen.update(url=req.full_url, body=json.loads(req.data), timeout=timeout)
+        return _Resp()
+
+    monkeypatch.setattr(reporter.urllib.request, "urlopen", fake)
+    reporter._post_alert("https://hooks.example/x", "hi")
+    assert seen == {"url": "https://hooks.example/x", "body": {"text": "hi"}, "timeout": 10}

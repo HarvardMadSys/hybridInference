@@ -134,7 +134,12 @@ What each source needs:
   open, so name the variable holding the key in `api_key_env`. Without a key,
   or with a wrong one, the reporter logs the refusal, reads `/metrics` alone and
   asks `/v1/loads` again every five minutes; those three figures stay empty on
-  the page until it answers.
+  the page until it answers. With `OPENINFRA_ALERT_WEBHOOK_URL` (a Slack
+  incoming webhook) in `reporter.env`, the reporter also posts to Slack once
+  when an engine starts refusing and once when it answers again. FreeInference's
+  idle proxies derive each engine's key from `LOCAL_API_KEY`, the boot and the
+  container, so the copy in `reporter.env` goes stale on a reboot or a key
+  rotation, and that is what the alert is for.
 - **vLLM.** It has no `/v1/loads`: point `url` at `/metrics` and set
   `"engine": "vllm"`. An engine started with KV offloading to host memory
   (`--kv-offloading-size`) fills the HiCache card and charts as SGLang's
