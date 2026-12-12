@@ -206,7 +206,12 @@ async def test_the_user_is_answered_and_recorded_as_ever_whatever_the_shadow_doe
 ):
     path, body = _SURFACES[surface]
     candidate, gate = _target(behaviour)
-    experiment = with_timeout(running_experiment(variant=engine_variant(route_id=CANDIDATE)), 0.5)
+    # Only the hanging target needs the timeout to fire; the others get one a
+    # slow CI runner cannot reach, so an answering shadow is never cut short.
+    timeout_s = 0.5 if behaviour == "hangs" else 5.0
+    experiment = with_timeout(
+        running_experiment(variant=engine_variant(route_id=CANDIDATE)), timeout_s
+    )
     response_store = FakeResponseStore()
     gw = await gateway(
         candidate, experiments=(experiment,), response_store=response_store, user_ctx=CALLER
