@@ -26,7 +26,7 @@ caller asked for, error messages do too, and the console's request history
 shows the auto model. Operators see the served model in the log and the admin
 views.
 
-Behaviour: ``docs/developer/routing.md`` (Auto models).
+Behaviour: ``docs/operator/routing.md`` (Auto models).
 """
 
 from __future__ import annotations

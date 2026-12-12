@@ -4,7 +4,7 @@ Every RouteWise option and its default. Set them in `router_params` of a
 `router: routewise` model in the model catalog (Admin → Routing → Models).
 `models.routewise.json` is a runnable example catalog, and
 `route-capacity-reference.json` shows optional quota and concurrency route
-shapes. The [routing guide](../../docs/developer/routing.md#routewise) explains
+shapes. The [routing guide](../../docs/operator/routing.md#routewise) explains
 the options; `apps/backend/routing/routewise/config.py` defines them.
 
 | Option | Default |

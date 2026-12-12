@@ -4,8 +4,8 @@
 
 已完成（核心仓库）：
 
-- 阶段一的核心部分：公开路径清单 `deploy/public-paths.json` 及其比对测试、网关的 `X-Content-Type-Options: nosniff`、两个分流前缀上的尾斜杠重定向、外部探针 `ops/dev/entry_split_probe.py`。入口约定和探针用法见[部署指南](../../developer/deployment.md#splitting-inference-traffic-at-the-entry)。
-- 阶段二中网关进程一侧的交接接口 `/internal/handoff`（drain、seal、resume），见[部署指南](../../developer/deployment.md#handing-traffic-to-a-new-gateway-process)。
+- 阶段一的核心部分：公开路径清单 `deploy/public-paths.json` 及其比对测试、网关的 `X-Content-Type-Options: nosniff`、两个分流前缀上的尾斜杠重定向、外部探针 `ops/dev/entry_split_probe.py`。入口约定和探针用法见[部署指南](../../operator/deployment.md#splitting-inference-traffic-at-the-entry)。
+- 阶段二中网关进程一侧的交接接口 `/internal/handoff`（drain、seal、resume），见[部署指南](../../operator/deployment.md#handing-traffic-to-a-new-gateway-process)。
 
 未完成：
 
@@ -70,7 +70,7 @@
 
 发行版负责：决定是否启用并配置入口规则（核心不提供入口配置）；提供入口能力和信任配置的实测证据；在自己的 staging 跑验收和实验并保留结果；发布编排。
 
-入口约定 E1 到 E9（只把两个前缀交给网关且在解析 `.`、`..` 和百分号编码之后匹配；不缓冲；空闲超时大于 `REQUEST_TIMEOUT_SECONDS`；请求体上限不低于网关；客户端断开时关闭到网关的请求；覆盖客户端送来的来源头；网关端口只有入口和控制台能连；已发给网关的 `POST` 不自动重发；摘除实例时不关闭已建立的连接）写在[部署指南](../../developer/deployment.md#splitting-inference-traffic-at-the-entry)。
+入口约定 E1 到 E9（只把两个前缀交给网关且在解析 `.`、`..` 和百分号编码之后匹配；不缓冲；空闲超时大于 `REQUEST_TIMEOUT_SECONDS`；请求体上限不低于网关；客户端断开时关闭到网关的请求；覆盖客户端送来的来源头；网关端口只有入口和控制台能连；已发给网关的 `POST` 不自动重发；摘除实例时不关闭已建立的连接）写在[部署指南](../../operator/deployment.md#splitting-inference-traffic-at-the-entry)。
 
 ### 公开路径清单
 
@@ -152,7 +152,7 @@ T3 改变了失效时的表现：前端来源失效时网关不再整体退出�
 
 ### 4.3 网关一侧（已实现）
 
-网关提供 `/internal/handoff`（`GET` 状态，`POST` 的 `drain`、`seal`、`resume`），用进程环境变量 `HANDOFF_TOKEN` 授权，没有这个变量时接口不存在。不用管理凭据，是因为要求管理员第二重验证的部署里管理令牌对修改是只读的。接口、`blocking` 原因和发布顺序见[部署指南](../../developer/deployment.md#handing-traffic-to-a-new-gateway-process)。设计上的几个要点：
+网关提供 `/internal/handoff`（`GET` 状态，`POST` 的 `drain`、`seal`、`resume`），用进程环境变量 `HANDOFF_TOKEN` 授权，没有这个变量时接口不存在。不用管理凭据，是因为要求管理员第二重验证的部署里管理令牌对修改是只读的。接口、`blocking` 原因和发布顺序见[部署指南](../../operator/deployment.md#handing-traffic-to-a-new-gateway-process)。设计上的几个要点：
 
 - 封口（seal）是检查加切换的一步：排空中的进程只有在没有在途请求、没有后续工作、没有打开的客户端连接（发布调用和探活除外）、X3 已确认入账时才能封口，否则返回 409 并保持排空。封口后到达的请求在做任何事之前被拒绝（503，`instance_sealed`）并计数，这个数不为零就不能记为无损。这样“刚查到为零又来了请求”不会被截断，而是被如实记下。
 - X3 按“已确认入账”判定，不是“没有正在执行的写入”。结果未知或被计数表拒收的费用、被隔离或无法核对的预留、写入失败或被丢弃的请求日志行、收尾超时被中断的流，都让封口返回 409，且不会自行消失。没有强制封口的例外。

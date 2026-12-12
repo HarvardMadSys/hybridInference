@@ -36,7 +36,7 @@ embeddings body:
     organization's 429 states none either). Absent when the request passed no
     quota gate (user authentication off).
 
-Money follows ``docs/developer/accounting.md``: every ``*_usd`` amount is USD
+Money follows ``docs/operator/accounting.md``: every ``*_usd`` amount is USD
 on every ledger. A non-USD ledger adds the exact native amounts beside them --
 ``cost``, and ``quota``, ``spent`` and ``remaining`` in the quota -- with their
 ``currency``. A USD ledger adds neither.

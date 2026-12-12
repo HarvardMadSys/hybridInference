@@ -1,7 +1,7 @@
 # OpenInfra reporter: posts this GPU host's metrics to the gateway every second
 # (the node configuration's flush_interval, or --flush-interval, changes it).
 #
-# Install (see docs/developer/openinfra.md):
+# Install (see docs/operator/openinfra.md):
 #   sudo useradd --system --no-create-home --shell /usr/sbin/nologin openinfra
 #   sudo usermod -aG docker openinfra   # request events come from `docker logs`
 #   sudo install -d /opt/openinfra /etc/openinfra

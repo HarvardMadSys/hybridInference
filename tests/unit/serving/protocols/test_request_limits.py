@@ -329,7 +329,7 @@ def _four_mib_of(text: str) -> str:
 
 
 def _prose() -> str:
-    return "".join(path.read_text() for path in sorted(_REPOSITORY.glob("docs/developer/*.md")))
+    return "".join(path.read_text() for path in sorted(_REPOSITORY.glob("docs/*/*.md")))
 
 
 def _source_code() -> str:

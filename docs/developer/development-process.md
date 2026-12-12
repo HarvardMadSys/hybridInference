@@ -32,7 +32,7 @@ process.
    to look at it before it merges.
 
 A change reaches `main`, and the published images, only through a release; see
-[Releases and upgrades](releases.md).
+[Releases and upgrades](../operator/releases.md).
 
 ## On a schedule
 

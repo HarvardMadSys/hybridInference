@@ -9,7 +9,7 @@ own records through ``POST /internal/alert-history/events``.
 
 Only a committed PostgreSQL row is saved history. A record in the queue may be
 lost to a crash, a full buffer or a shutdown that runs out of time, so every
-read reports ``unknown_gaps_possible``. See ``docs/developer/alert-history.md``.
+read reports ``unknown_gaps_possible``. See ``docs/operator/alert-history.md``.
 
 Nothing here may change what the alerting does: every hook swallows its own
 failures, and the notification path never waits on the database.
