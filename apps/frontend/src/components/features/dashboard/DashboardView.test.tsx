@@ -29,6 +29,7 @@ vi.mock('@/components/providers', () => ({
 
 vi.mock('@/components/features/dashboard/UsageStats', () => ({ UsageStats: () => null }));
 vi.mock('@/components/features/dashboard/UsageActivity', () => ({ UsageActivity: () => null }));
+vi.mock('@/components/features/dashboard/ActiveHours', () => ({ ActiveHours: () => null }));
 vi.mock('@/components/ui/UpdatesBanner', () => ({ UpdatesBanner: () => null }));
 
 import { DashboardView } from './DashboardView';

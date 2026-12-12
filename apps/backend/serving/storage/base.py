@@ -3149,6 +3149,22 @@ class LogStore(ABC):
         from a cache a minute old.
         """
 
+    async def get_user_active_hours(
+        self, user_id: str, days: int, timezone: str = "UTC"
+    ) -> dict[str, Any]:
+        """Return a user's requests of the last *days* days by weekday and hour of the day.
+
+        Used by the user dashboard ``/user/usage/active-hours`` and by Admin →
+        Users ``/admin/users/{user_id}/active-hours``. The hours are those of
+        *timezone*, an IANA name. Returns ``days``, ``timezone`` (the zone the
+        hours were counted in), ``start``, ``end``, ``requests``,
+        ``active_hours``, ``active_days`` and ``cells``, one per weekday and
+        hour with requests; the figures are ``None`` when they could not be read
+        in time (see :mod:`serving.storage.user_active_hours`). An
+        implementation may answer from a cache a minute old.
+        """
+        raise NotImplementedError
+
     async def get_batch_usage_amount(
         self, user_ids: list[str], period: Literal["today", "month"]
     ) -> dict[str, Decimal]:

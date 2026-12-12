@@ -45,6 +45,9 @@ class RoutingSynchronizer:
     # used them: each refresh that applies a change unregisters those no route
     # uses any more.
     undefined_providers: set[str] = field(default_factory=set)
+    # Failed models whose traceback is logged: until one applies, each further
+    # failure is logged in one line.
+    _reported: set[str] = field(default_factory=set)
     _task: asyncio.Task | None = None
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
@@ -108,6 +111,12 @@ class RoutingSynchronizer:
         from serving.adapters import dynamic_keys
 
         async with self._lock:
+            # What start could not build for a fault that can pass is retried
+            # like a failure, whether or not the store has a counter for it.
+            retry = getattr(self.services, "routing_retry_models", None)
+            if isinstance(retry, set) and retry:
+                self.failed |= retry
+                retry.clear()
             try:
                 # Taken before the snapshot's first read: a key-less route
                 # registered after it may be of a provider the snapshot does not
@@ -145,6 +154,7 @@ class RoutingSynchronizer:
                 else:
                     self.applied.pop(key, None)
             self.failed = failed
+            self._reported &= failed
             self.version = checked
             if failed:
                 self._report("failed", error="routing_apply_failed")
@@ -222,13 +232,22 @@ class RoutingSynchronizer:
                     await reconcile_model_from_store(
                         self.services, store, model_id, stored.get(model_id)
                     )
-            except Exception:
+            except Exception as exc:
                 failed.add(model_id)
-                logger.warning(
-                    "Routing configuration for model=%s could not be applied; retrying",
-                    model_id,
-                    exc_info=True,
-                )
+                if model_id in self._reported:
+                    logger.warning(
+                        "Routing configuration for model=%s still could not be applied; "
+                        "retrying: %s",
+                        model_id,
+                        exc,
+                    )
+                else:
+                    self._reported.add(model_id)
+                    logger.warning(
+                        "Routing configuration for model=%s could not be applied; retrying",
+                        model_id,
+                        exc_info=True,
+                    )
         try:
             self._forget_undefined_providers(undefined)
         except Exception:

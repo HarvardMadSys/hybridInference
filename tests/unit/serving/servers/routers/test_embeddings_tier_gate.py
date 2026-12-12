@@ -1,6 +1,6 @@
 """Embedding models honor the model-level access gate (required_role/admin_only).
 
-``docs/developer/adding-models.md`` documents ``required_role`` as "the lowest
+``docs/operator/adding-models.md`` documents ``required_role`` as "the lowest
 user role that can see and call the model" — a model-level field with no
 chat-only qualifier. But embedding models never enter the weighted route table
 where the chat surface reads that field: the registry's embedding branch

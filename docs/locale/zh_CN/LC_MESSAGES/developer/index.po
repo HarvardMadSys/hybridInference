@@ -1,0 +1,142 @@
+# Chinese (Simplified, China) translations for HybridInference.
+# Copyright (C) 2026 ORGANIZATION
+# This file is distributed under the same license as the HybridInference
+# project.
+# FIRST AUTHOR <EMAIL@ADDRESS>, 2026.
+#
+#, fuzzy
+msgid ""
+msgstr ""
+"Project-Id-Version: HybridInference VERSION\n"
+"Report-Msgid-Bugs-To: EMAIL@ADDRESS\n"
+"POT-Creation-Date: 2026-12-12 16:37+0000\n"
+"PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
+"Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
+"Language: zh_CN\n"
+"Language-Team: zh_CN <LL@li.org>\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Generated-By: Babel 2.18.0\n"
+
+#: ../developer/index.md:1
+msgid "Developer Guide"
+msgstr "开发者指南"
+
+#: ../developer/index.md:3
+msgid ""
+"This guide is for you if you want to change HybridInference itself: fix a"
+" bug, teach the gateway a new provider's API, add a routing strategy, or "
+"customize a distribution in code. If you only want to run a gateway, the "
+"[Operator Guide](../operator/index.md) is the better place to start."
+msgstr ""
+"如果你想修改 HybridInference 本身，比如修复 bug、让网关支持新 provider 的 "
+"API、添加路由策略，或用代码定制一个发行版，这份指南就是为你准备的。如果你只是想运行一个网关，从[运维指南](../operator/index.md)开始会更合适。"
+
+#: ../developer/index.md:8
+msgid ""
+"The backend is Python 3.11–3.13 under `apps/backend/`. Inside it, "
+"`serving/` holds the HTTP API, authentication, adapters, storage and "
+"observability, and `routing/` holds the route table, the strategies, "
+"endpoint health and fallback. The console is a Next.js app under "
+"`apps/frontend/`."
+msgstr ""
+"后端是 `apps/backend/` 下的 Python 3.11–3.13 代码。其中 `serving/` 包含 HTTP "
+"API、鉴权、adapter、存储和可观测性，`routing/` 包含路由表、路由策略、端点健康和回退。控制台是 "
+"`apps/frontend/` 下的 Next.js 应用。"
+
+#: ../developer/index.md:13
+msgid ""
+"A deployment keeps its identity, branding and model catalog in its own "
+"database, and its code and assets in a *distribution overlay* under "
+"`distributions/`. So a fresh clone isn't anybody's gateway until you make"
+" it yours; see [Distribution customization](../operator/distribution-"
+"customization.md)."
+msgstr ""
+"每个部署把站点信息、品牌和模型目录保存在自己的数据库里，把代码和资源放在 `distributions/` 下的*发行版 overlay* "
+"中。所以刚克隆下来的代码还不属于任何人的网关，要由你把它变成你自己的；见[发行版定制](../operator/distribution-"
+"customization.md)。"
+
+#: ../developer/index.md
+msgid "If you want to"
+msgstr "如果你想"
+
+#: ../developer/index.md
+msgid "Read"
+msgstr "请阅读"
+
+#: ../developer/index.md
+msgid "Follow a request from HTTP through to an upstream call"
+msgstr "跟着一个请求从 HTTP 一路走到上游调用"
+
+#: ../developer/index.md
+msgid "[Architecture](architecture.md)"
+msgstr "[架构](architecture.md)"
+
+#: ../developer/index.md
+msgid "Change how routers choose and execute an endpoint, or write a new strategy"
+msgstr "修改 router 选择和执行端点的方式，或编写新的策略"
+
+#: ../developer/index.md
+msgid "[Routing Internals](routing-internals.md)"
+msgstr "[路由内部实现](routing-internals.md)"
+
+#: ../developer/index.md
+msgid "Support a provider whose API the gateway can't speak yet"
+msgstr "支持网关还不会对接的 provider API"
+
+#: ../developer/index.md
+msgid "[Writing a Provider Adapter](provider-adapters.md)"
+msgstr "[编写 provider adapter](provider-adapters.md)"
+
+#: ../developer/index.md
+msgid "Add private backend code to a distribution"
+msgstr "为发行版添加私有的后端代码"
+
+#: ../developer/index.md
+msgid "[Backend Extensions](backend-extensions.md)"
+msgstr "[后端扩展](backend-extensions.md)"
+
+#: ../developer/index.md
+msgid "Change the console's look and pages for a distribution"
+msgstr "为发行版修改控制台的外观和页面"
+
+#: ../developer/index.md
+msgid "[Site UI Modules](site-ui-modules.md)"
+msgstr "[站点 UI 模块](site-ui-modules.md)"
+
+#: ../developer/index.md
+msgid "Publish a new path through the console"
+msgstr "通过控制台公开一个新路径"
+
+#: ../developer/index.md
+msgid "[The Public Path Table](public-path-table.md)"
+msgstr "[公开路径表](public-path-table.md)"
+
+#: ../developer/index.md
+msgid "Set up a checkout, run the tests and send a patch"
+msgstr "搭建开发环境、运行测试并提交补丁"
+
+#: ../developer/index.md
+msgid "[Contributing](contributing.md)"
+msgstr "[参与贡献](contributing.md)"
+
+#: ../developer/index.md
+msgid ""
+"See how a change is reviewed and merged, and what's reviewed every week "
+"and month"
+msgstr "了解改动如何审阅与合并，以及每周和每月审阅哪些内容"
+
+#: ../developer/index.md
+msgid "[Development process](development-process.md)"
+msgstr "[开发流程](development-process.md)"
+
+#: ../developer/index.md
+msgid "Translate the docs or the console"
+msgstr "翻译文档或控制台"
+
+#: ../developer/index.md
+msgid "[Translating the Docs and the Console](translations.md)"
+msgstr "[翻译文档和控制台](translations.md)"
+

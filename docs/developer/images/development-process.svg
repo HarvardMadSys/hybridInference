@@ -1,0 +1,156 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="560" viewBox="0 0 1040 560" role="img" aria-labelledby="t-process d-process">
+  <title id="t-process">Development process</title>
+  <desc id="d-process">Every pull request: an issue, filed by the community or the team, is implemented by a core developer on a branch from dev. One or more coding agents review the pull request. Most pull requests then merge into dev; one that changes the architecture first waits for another core developer to review it. The community contributes issues only, and new code contributors must already have contributed to other open-source projects. On a schedule: every week agents review and refactor the system for security, efficiency and performance, and production measurements find regressions; both open pull requests that go through the same review. Every week a lightweight human code review, and every month a comprehensive one, read what merged and keep the team on the same page.</desc>
+  <!-- Editable SVG source. No browser scripts, external fonts or build-time renderer. -->
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="8.4" refY="5" markerWidth="7" markerHeight="7"
+            orient="auto-start-reverse"><path d="M0 0.6L9.4 5L0 9.4Z" fill="#8b97a8"/></marker>
+    <marker id="av" viewBox="0 0 10 10" refX="8.4" refY="5" markerWidth="7" markerHeight="7"
+            orient="auto-start-reverse"><path d="M0 0.6L9.4 5L0 9.4Z" fill="#8b7cd8"/></marker>
+    <marker id="ag" viewBox="0 0 10 10" refX="8.4" refY="5" markerWidth="7" markerHeight="7"
+            orient="auto-start-reverse"><path d="M0 0.6L9.4 5L0 9.4Z" fill="#3aa987"/></marker>
+    <filter id="sh" x="-12%" y="-12%" width="124%" height="140%">
+      <feDropShadow dx="0" dy="1.5" stdDeviation="1.6" flood-color="#1f2a37" flood-opacity="0.10"/>
+    </filter>
+  </defs>
+  <style>
+    text { font-family: -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif; text-anchor: middle; fill: #1f2a37; }
+    .t { font-size: 15.5px; font-weight: 600; fill: #111827; }
+    .d { font-size: 13px; fill: #64748b; }
+    .h { font-size: 12.5px; font-weight: 700; letter-spacing: 0.08em; fill: #52607a; text-anchor: start; }
+    .l { font-size: 12.5px; fill: #52607a; paint-order: stroke; stroke: #fbfcfe;
+         stroke-width: 6px; stroke-linejoin: round; }
+    .ls { text-anchor: start; }
+    .le { text-anchor: end; }
+    .m { font-family: ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace; font-size: 13px; fill: #3f4c63; }
+    .nt { font-size: 13px; fill: #3f4c63; text-anchor: start; }
+    .nb { font-weight: 600; fill: #111827; }
+    .ct { font-size: 15.5px; font-weight: 600; fill: #111827; text-anchor: start; }
+    .cd { font-size: 13px; fill: #64748b; text-anchor: start; }
+    .pt { font-size: 10.5px; font-weight: 700; letter-spacing: 0.06em; fill: #ffffff; }
+    .e { fill: none; stroke: #8b97a8; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+    .ev { stroke: #8b7cd8; }
+    .eg { stroke: #3aa987; }
+    .dash { stroke-dasharray: 7 5; }
+    .n { stroke-width: 1.5; filter: url(#sh); }
+    .panel { fill: #f6f8fb; stroke: #e2e8f0; stroke-width: 1.2; }
+    .plain { fill: #ffffff; stroke: #9fb0c4; }
+    .agent { fill: #f5f2ff; stroke: #8b7cd8; }
+    .human { fill: #ecfbf4; stroke: #3aa987; }
+    .prod { fill: #fffaef; stroke: #d99a2b; }
+    .merge { fill: #eef5ff; stroke: #5b8def; }
+    .note { fill: #ffffff; stroke: #c3cfdc; stroke-width: 1.3; stroke-dasharray: 6 4; }
+    .pa { fill: #7a69cc; }
+    .pp { fill: #b7791f; }
+    .ph { fill: #2f9a7a; }
+  </style>
+  <rect x="0.75" y="0.75" width="1038.5" height="558.5" rx="14" fill="#fbfcfe" stroke="#e7ecf3"/>
+
+  <!-- Panel A: every pull request -->
+  <rect class="panel" x="12" y="12" width="1016" height="290" rx="12"/>
+  <text class="h" x="30" y="38">EVERY PULL REQUEST</text>
+
+  <!-- edges, drawn under the boxes -->
+  <path class="e" d="M178 103 L208 103" marker-end="url(#a)"/>
+  <path class="e" d="M375 103 L405 103" marker-end="url(#a)"/>
+  <path class="e ev" d="M587 103 L618 103" marker-end="url(#av)"/>
+  <path class="e" d="M760 103 L818 103" marker-end="url(#a)"/>
+  <text class="l" x="789" y="93">no</text>
+  <path class="e" d="M690 147 L690 194" marker-end="url(#a)"/>
+  <text class="l ls" x="700" y="175">yes</text>
+  <path class="e eg" d="M765 229 L870 229 Q880 229 880 219 L880 150" marker-end="url(#ag)"/>
+  <text class="l" x="826" y="249">approved</text>
+
+    <g>
+    <rect class="n plain" x="28" y="58" width="150" height="90" rx="11"/>
+    <text class="t" x="103.0" y="90.0">Issue</text>
+    <text class="d" x="103.0" y="111.0">bug, feature, RFC</text>
+    <text class="d" x="103.0" y="129.0">from anyone</text>
+  </g>
+    <g>
+    <rect class="n plain" x="210" y="58" width="165" height="90" rx="11"/>
+    <text class="t" x="292.5" y="90.0">Branch and build</text>
+    <text class="d" x="292.5" y="111.0">core developer,</text>
+    <text class="d" x="292.5" y="129.0">from <tspan class="m">dev</tspan></text>
+  </g>
+    <g>
+    <rect class="n agent" x="407" y="58" width="180" height="90" rx="11"/>
+    <text class="t" x="497.0" y="90.0">Agent review</text>
+    <text class="d" x="497.0" y="111.0">one or more agents;</text>
+    <text class="d" x="497.0" y="129.0">findings fixed, CI green</text>
+  </g>
+  <g>
+    <path class="n agent" d="M690 59 L760 103 L690 147 L620 103 Z"/>
+    <text class="t" x="690" y="99" style="font-size:14px">Architecture</text>
+    <text class="t" x="690" y="117" style="font-size:14px">change?</text>
+  </g>
+    <g>
+    <rect class="n merge" x="820" y="58" width="192" height="90" rx="11"/>
+    <text class="t" x="916.0" y="90.0">Merge</text>
+    <text class="d" x="916.0" y="111.0">squash into</text>
+    <text class="d" x="916.0" y="129.0"><tspan class="m">dev</tspan></text>
+  </g>
+    <g>
+    <rect class="n human" x="615" y="196" width="150" height="66" rx="11"/>
+    <text class="t" x="690.0" y="225.0">Human review</text>
+    <text class="d" x="690.0" y="246.0">another core developer</text>
+  </g>
+
+  <g>
+    <rect class="note" x="28" y="186" width="347" height="94" rx="10"/>
+    <text class="nt" x="44" y="212"><tspan class="nb">Community:</tspan> issues only, no pull requests.</text>
+    <text class="nt" x="44" y="235"><tspan class="nb">New code contributors:</tspan> only people who</text>
+    <text class="nt" x="44" y="254">have already contributed to other</text>
+    <text class="nt" x="44" y="273">open-source projects.</text>
+  </g>
+
+  <!-- Panel B: on a schedule -->
+  <rect class="panel" x="12" y="336" width="1016" height="212" rx="12"/>
+  <text class="h" x="30" y="362">ON A SCHEDULE</text>
+
+  <!-- scheduled work opens pull requests that go through the same review -->
+  <path class="e ev" d="M220 380 L220 329 Q220 319 230 319 L487 319 Q497 319 497 309 L497 150" marker-end="url(#av)"/>
+  <path class="e ev" d="M420 380 L420 319"/>
+  <text class="l" x="310" y="323">open pull requests</text>
+  <!-- the team reads what merged -->
+  <path class="e eg dash" d="M960 148 L960 309 Q960 319 950 319 L658 319 Q648 319 648 329 L648 378" marker-end="url(#ag)"/>
+  <path class="e eg dash" d="M900 319 L900 378" marker-end="url(#ag)"/>
+  <text class="l le" x="950" y="280">the team reads what merged</text>
+
+    <g>
+    <rect class="n agent" x="28" y="380" width="232" height="152" rx="11"/>
+    <rect class="pa" x="44" y="396" width="123" height="20" rx="10"/>
+    <text class="pt" x="105.5" y="410">WEEKLY · AGENTS</text>
+    <text class="ct" x="44" y="440">Review and refactor</text>
+    <text class="cd" x="44" y="464">Agents scan the whole system</text>
+    <text class="cd" x="44" y="482">for security, efficiency and</text>
+    <text class="cd" x="44" y="500">performance problems.</text>
+  </g>
+    <g>
+    <rect class="n prod" x="280" y="380" width="232" height="152" rx="11"/>
+    <rect class="pp" x="296" y="396" width="153" height="20" rx="10"/>
+    <text class="pt" x="372.7" y="410">WEEKLY · PRODUCTION</text>
+    <text class="ct" x="296" y="440">Production measurements</text>
+    <text class="cd" x="296" y="464">Measure the live system; each</text>
+    <text class="cd" x="296" y="482">problem found becomes a PR</text>
+    <text class="cd" x="296" y="500">that fixes it.</text>
+  </g>
+    <g>
+    <rect class="n human" x="532" y="380" width="232" height="152" rx="11"/>
+    <rect class="ph" x="548" y="396" width="108" height="20" rx="10"/>
+    <text class="pt" x="601.9" y="410">WEEKLY · TEAM</text>
+    <text class="ct" x="548" y="440">Lightweight code review</text>
+    <text class="cd" x="548" y="464">A short human pass over</text>
+    <text class="cd" x="548" y="482">what changed, so everyone</text>
+    <text class="cd" x="548" y="500">stays on the same page.</text>
+  </g>
+    <g>
+    <rect class="n human" x="784" y="380" width="232" height="152" rx="11"/>
+    <rect class="ph" x="800" y="396" width="115" height="20" rx="10"/>
+    <text class="pt" x="857.7" y="410">MONTHLY · TEAM</text>
+    <text class="ct" x="800" y="440">Comprehensive review</text>
+    <text class="cd" x="800" y="464">An in-depth human review</text>
+    <text class="cd" x="800" y="482">of the system, its design</text>
+    <text class="cd" x="800" y="500">and its direction.</text>
+  </g>
+</svg>

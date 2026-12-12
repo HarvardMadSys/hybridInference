@@ -3,7 +3,7 @@
 The single decision point for client identity. Everything downstream — request
 logs, per-IP rate limits, the auth-failure blocklist, sticky routing affinity,
 and the rows written to ``api_logs`` — reads its answer. See
-``docs/developer/trusted-proxies-and-client-ips.md`` for the full trust model.
+``docs/operator/trusted-proxies-and-client-ips.md`` for the full trust model.
 
 Security model
 --------------

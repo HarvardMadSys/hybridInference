@@ -17,10 +17,15 @@ The switch governs what the console accepts and probes, and every connection
 single sign-on opens to an identity provider (:mod:`serving.auth.oidc`), which
 also keeps the endpoints of an issuer on a public address off private ones
 whatever the switch says. Inference traffic to a saved route keeps the
-metadata-only connect-time guard (``serving.http``): routes that were saved
+metadata-only connect-time guard (``serving.http``), and a saved route is built
+from its row at start and in the routing refresh without the switch's check
+(``rebuilt`` in ``provider_routes._validate_base_url``): routes that were saved
 before the switch was turned off, and the gateway's own local engines, keep
-working. Contain the gateway's egress at the network layer as well when that
-matters.
+working. An administrator who brings a route back is checked as for a new
+route: restoring a deleted route, or a configuration backup that adds,
+brings back or moves a route off its saved row, is refused for a private
+address. Re-enabling a disabled route builds nothing and is not checked.
+Contain the gateway's egress at the network layer as well when that matters.
 """
 
 from __future__ import annotations

@@ -3,7 +3,7 @@
 The answer is ``200`` only after the transaction holding the batch committed.
 Nothing is queued in memory here: a request that cannot be committed now is
 answered with a retryable error, and the source resends the same events with
-the same ids. Contract: ``docs/developer/alert-history.md``.
+the same ids. Contract: ``docs/operator/alert-history.md``.
 """
 
 from __future__ import annotations

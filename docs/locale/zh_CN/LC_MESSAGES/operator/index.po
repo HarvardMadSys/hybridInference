@@ -1,0 +1,159 @@
+# Chinese (Simplified, China) translations for HybridInference.
+# Copyright (C) 2026 ORGANIZATION
+# This file is distributed under the same license as the HybridInference
+# project.
+# FIRST AUTHOR <EMAIL@ADDRESS>, 2026.
+#
+#, fuzzy
+msgid ""
+msgstr ""
+"Project-Id-Version: HybridInference VERSION\n"
+"Report-Msgid-Bugs-To: EMAIL@ADDRESS\n"
+"POT-Creation-Date: 2026-12-12 16:37+0000\n"
+"PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
+"Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
+"Language: zh_CN\n"
+"Language-Team: zh_CN <LL@li.org>\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Generated-By: Babel 2.18.0\n"
+
+#: ../operator/index.md:1
+msgid "Operator Guide"
+msgstr "运维指南"
+
+#: ../operator/index.md:3
+msgid ""
+"This guide is for you if you run a HybridInference gateway, whether "
+"that's a laptop experiment or a service for a whole university. It walks "
+"you through installing the gateway, adding models and providers, choosing"
+" how requests are routed, letting people sign in, and keeping the whole "
+"thing healthy."
+msgstr ""
+"如果你在运行一个 HybridInference "
+"网关，无论是笔记本上的小实验，还是服务整所大学的平台，这份指南都适合你。它会带你安装网关、添加模型和 "
+"provider、决定请求如何路由、让大家登录，并让整个系统保持健康运行。"
+
+#: ../operator/index.md:8
+msgid ""
+"New here? Start with the [Quickstart](router-tutorial.md). It runs a "
+"complete gateway on your machine with no account, key or GPU, so you can "
+"watch it serve a request before you set up anything real."
+msgstr ""
+"第一次来？先看[快速上手](router-tutorial.md)。它在你的机器上运行一个完整的网关，不需要账号、key 或 "
+"GPU，让你在配置任何真实服务之前，先亲眼看到网关处理一个请求。"
+
+#: ../operator/index.md
+msgid "If you want to"
+msgstr "如果你想"
+
+#: ../operator/index.md
+msgid "Read"
+msgstr "请阅读"
+
+#: ../operator/index.md
+msgid "Watch a gateway serve a request, with no account, key or GPU"
+msgstr "不需要账号、key 或 GPU，看网关处理一个请求"
+
+#: ../operator/index.md
+msgid "[Quickstart](router-tutorial.md)"
+msgstr "[快速上手](router-tutorial.md)"
+
+#: ../operator/index.md
+msgid "Run your own gateway against real providers"
+msgstr "用真实的 provider 运行你自己的网关"
+
+#: ../operator/index.md
+msgid "[Installation](installation.md)"
+msgstr "[安装](installation.md)"
+
+#: ../operator/index.md
+msgid "Find out where each setting lives and how to change it"
+msgstr "了解每个设置项在哪里、怎样修改"
+
+#: ../operator/index.md
+msgid "[Configuration](configuration.md)"
+msgstr "[配置](configuration.md)"
+
+#: ../operator/index.md
+msgid "Serve another model from a provider the gateway already supports"
+msgstr "从网关已支持的 provider 提供另一个模型"
+
+#: ../operator/index.md
+msgid "[Adding a New Model](adding-models.md)"
+msgstr "[添加新模型](adding-models.md)"
+
+#: ../operator/index.md
+msgid "Serve a model from your own GPUs"
+msgstr "用你自己的 GPU 提供模型"
+
+#: ../operator/index.md
+msgid "[Adding a New Local Model](add-local-model.md)"
+msgstr "[添加新的本地模型](add-local-model.md)"
+
+#: ../operator/index.md
+msgid "Decide how the gateway picks an endpoint for each request"
+msgstr "决定网关如何为每个请求挑选端点"
+
+#: ../operator/index.md
+msgid "[Routing](routing.md)"
+msgstr "[路由](routing.md)"
+
+#: ../operator/index.md
+msgid "Let an organization's members sign in with their own accounts"
+msgstr "让某个机构的成员用他们自己的账号登录"
+
+#: ../operator/index.md
+msgid "[Single Sign-On](sso.md)"
+msgstr "[单点登录](sso.md)"
+
+#: ../operator/index.md
+msgid "Let an organization see and manage its own members"
+msgstr "让机构查看和管理自己的成员"
+
+#: ../operator/index.md
+msgid "[Organizations](organizations.md)"
+msgstr "[机构](organizations.md)"
+
+#: ../operator/index.md
+msgid "Let an application create API keys on your users' accounts"
+msgstr "让应用在你的用户账号上创建 API key"
+
+#: ../operator/index.md
+msgid "[API Key Authorization](api-key-authorization.md)"
+msgstr "[API key 授权](api-key-authorization.md)"
+
+#: ../operator/index.md
+msgid "Let outside researchers run experiments on your gateway"
+msgstr "让外部研究人员在你的网关上做实验"
+
+#: ../operator/index.md
+msgid "[Research Platform](research-platform.md)"
+msgstr "[研究平台](research-platform.md)"
+
+#: ../operator/index.md
+msgid "Put the gateway on the internet and keep it running"
+msgstr "把网关放到公网上并保持运行"
+
+#: ../operator/index.md
+msgid "[Deployment Guide](deployment.md)"
+msgstr "[部署指南](deployment.md)"
+
+#: ../operator/index.md
+msgid "Identify a version or plan an upgrade"
+msgstr "确认版本或规划升级"
+
+#: ../operator/index.md
+msgid "[Releases and upgrades](releases.md)"
+msgstr "[发布与升级](releases.md)"
+
+#: ../operator/index.md
+msgid "Choose what your distribution configures or customizes"
+msgstr "决定你的发行版配置或定制哪些内容"
+
+#: ../operator/index.md
+msgid "[Distribution customization](distribution-customization.md)"
+msgstr "[发行版定制](distribution-customization.md)"
+
