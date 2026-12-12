@@ -12,6 +12,7 @@ checks the view itself.
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
 import math
 
@@ -20,6 +21,7 @@ import pytest
 from serving.storage.log_content import (
     HASH_BYTES,
     RING_PARAM_COUNT,
+    RING_SLOTS,
     LogContent,
     Prompt,
     content_hash,
@@ -77,6 +79,13 @@ def content_of(prompt: object, **overrides) -> LogContent:
     }
     fields.update(overrides)
     return LogContent.build(**fields)
+
+
+def test_the_service_knows_the_slots_the_migration_made():
+    """The hard delete walks every slot; a ring of another size is a new revision."""
+    ring = importlib.import_module("migrations.versions.0044_api_log_content_ring")
+
+    assert RING_SLOTS == ring.SLOTS == 16
 
 
 def test_the_key_is_the_first_sixteen_bytes_of_sha256():
