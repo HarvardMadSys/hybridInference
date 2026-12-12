@@ -271,6 +271,23 @@ def _reset_dynamic_keys_registry():
 
 
 @pytest.fixture(autouse=True)
+def _reset_provider_registry():
+    """Clear the in-process custom provider definitions between tests.
+
+    ``serving.adapters.provider_registry`` keeps them process-global, and a
+    test that saves, restores or boots a provider definition registers it. Left
+    registered, a later test reads that name as a custom provider, not as the
+    unknown name it means (an OpenRouter pin, say), while the key registry,
+    reset above, no longer knows it.
+    """
+    from serving.adapters import provider_registry
+
+    provider_registry.reset()
+    yield
+    provider_registry.reset()
+
+
+@pytest.fixture(autouse=True)
 def _reset_password_work_state():
     """Give each test the stand-in hash budget unspent.
 
