@@ -304,16 +304,17 @@ at start and when it applies a change, whatever the switch says. With the
 switch off, restoring a deleted route is refused when the edit saved for it has
 a Base URL on a private address, or on a host that does not resolve, unless the
 edit keeps the route's catalog provider and Base URL. A configuration restore
-is held to the same rule for each route it would send to a provider or Base URL
-the route does not use now: a route it adds, moves or brings back. A route that
-keeps what it uses now, or its catalog route's provider and Base URL, is not
-checked, even on a private address, whatever else the restore changes in it.
-The restore lists each route whose target it changes for you to confirm, with a
-code, your password or a new single sign-on. Re-enabling a disabled route
-builds nothing, so nothing is checked: the route serves its saved edit again,
-even on a private address, as other saved routes do after a restart. A cloud
-metadata address is refused for every route, saved or new. So restrict the
-gateway's egress at the network layer as well.
+is held to the same rule for each route it adds, brings back, or moves off the
+provider or Base URL of its saved row. A route that keeps its saved row's
+provider and Base URL, and that the restore does not bring back, is not checked,
+nor is one given its catalog route's provider and Base URL, even on a private
+address, whatever else the restore changes in it. The restore lists each route
+whose target it changes for you to confirm, with a code, your password or a new
+single sign-on. Re-enabling a disabled route builds nothing, so nothing is
+checked: the route serves its saved edit again, even on a private address, as
+other saved routes do after a restart. A cloud metadata address is refused for
+every route, saved or new. So restrict the gateway's egress at the network layer
+as well.
 
 ### Experiments tab
 

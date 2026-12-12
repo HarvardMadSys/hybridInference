@@ -9,6 +9,7 @@ import signal
 import socket
 import time
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -2004,6 +2005,44 @@ async def test_a_route_deleted_during_a_restore_is_not_brought_back_unchecked(
     op_store.upsert_provider_route_config.assert_not_awaited()
     audit.assert_not_awaited()
     assert lookups == []
+
+
+@pytest.mark.asyncio
+async def test_the_restore_recheck_tells_apart_routes_that_share_a_label(monkeypatch) -> None:
+    """Model and route ids may hold a "/", so two routes can share a label.
+
+    The plan checked the route of model ``lab/chat``. That of model ``lab``,
+    which the restore would move too, was not checked, so it is named.
+    """
+    monkeypatch.setenv("ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS", "0")
+    domain = "provider_route_candidates"
+    checked = SimpleNamespace(
+        model_id="lab/chat", route_id="gpu", provider="acme", base_url="http://10.0.0.7:8000/v1"
+    )
+    unchecked = SimpleNamespace(
+        model_id="lab", route_id="chat/gpu", provider="acme", base_url="http://10.0.0.8:8000/v1"
+    )
+    label = config_backup_routes._route_label(domain, checked)
+    assert label == config_backup_routes._route_label(domain, unchecked)
+    payload = SimpleNamespace(
+        provider_route_candidates=[checked, unchecked],
+        provider_route_configs=[],
+        provider_route_states=[],
+    )
+    op_store = SimpleNamespace(
+        list_all_provider_route_states=AsyncMock(return_value=[]),
+        list_all_provider_route_candidates=AsyncMock(return_value=[]),
+        list_all_provider_route_configs=AsyncMock(return_value=[]),
+    )
+
+    named = await config_backup_routes._unchecked_moved_routes(
+        payload,
+        op_store,
+        None,
+        frozenset({config_backup_routes._route_key(domain, checked)}),
+    )
+
+    assert named == [label]
 
 
 @pytest.mark.asyncio

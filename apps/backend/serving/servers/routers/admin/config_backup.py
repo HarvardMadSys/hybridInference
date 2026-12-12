@@ -1111,9 +1111,18 @@ def _route_label(domain: str, route: Any) -> str:
     return f"{domain}:{route.model_id}/{route.route_id}"
 
 
+#: A bundle's route by table, model id and route id. Its label is not enough
+#: to tell two routes apart: a model or route id may hold a "/".
+_RouteKey = tuple[str, str, str]
+
+
+def _route_key(domain: str, route: Any) -> _RouteKey:
+    return (domain, route.model_id, route.route_id)
+
+
 async def _refuse_private_route_targets(
     payload: ConfigBackupPayload, op_store: Any, services: Any
-) -> frozenset[str] | None:
+) -> frozenset[_RouteKey] | None:
     """Refuse a restore that points a route at a private address while the switch is off.
 
     With ``ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS`` off, Admin refuses a route
@@ -1127,9 +1136,9 @@ async def _refuse_private_route_targets(
     written.
 
     Returns:
-        The routes checked, as labels, for the restore transaction to compare
-        with what it would then move; None when the switch allows private
-        addresses and nothing was checked.
+        The routes checked (:func:`_route_key`), for the restore transaction
+        to compare with what it would then move; None when the switch allows
+        private addresses and nothing was checked.
 
     Raises:
         HTTPException: 422 naming the route; nothing is restored.
@@ -1144,23 +1153,23 @@ async def _refuse_private_route_targets(
             raise HTTPException(
                 status_code=422,
                 detail=(
-                    f"Nothing was restored: while {ALLOW_PRIVATE_KEY}=0, a restore may not send "
-                    f"the route {_route_label(domain, route)} to a Base URL it does not use now: "
-                    f"{exc.detail}"
+                    f"Nothing was restored: while {ALLOW_PRIVATE_KEY}=0, a restore may not add, "
+                    f"bring back or move the route {_route_label(domain, route)} onto this "
+                    f"Base URL: {exc.detail}"
                 ),
             ) from None
         except HTTPException:
             # Refused whatever the switch says: no process builds it, the
             # same as with the switch on.
             continue
-    return frozenset(_route_label(domain, route) for domain, route in moved)
+    return frozenset(_route_key(domain, route) for domain, route in moved)
 
 
 async def _unchecked_moved_routes(
     payload: ConfigBackupPayload,
     op_store: Any,
     services: Any,
-    checked: frozenset[str] | None,
+    checked: frozenset[_RouteKey] | None,
 ) -> list[str]:
     """The routes *payload* would now move whose Base URL was not checked, as sorted labels.
 
@@ -1171,12 +1180,9 @@ async def _unchecked_moved_routes(
     if private_upstreams_allowed():
         return []
     return sorted(
-        label
-        for label in (
-            _route_label(domain, route)
-            for domain, route in await _moved_routes(payload, op_store, services)
-        )
-        if checked is None or label not in checked
+        _route_label(domain, route)
+        for domain, route in await _moved_routes(payload, op_store, services)
+        if checked is None or _route_key(domain, route) not in checked
     )
 
 
@@ -1372,7 +1378,7 @@ async def _check_confirmed_plan(
     batch_store: Any,
     confirmed: list[str],
     services: Any,
-    checked_routes: frozenset[str] | None,
+    checked_routes: frozenset[_RouteKey] | None,
 ) -> None:
     """Refuse a restore whose security-relevant changes are no longer *confirmed*.
 
@@ -1943,7 +1949,7 @@ async def _refresh_live_caches(services: Any, op_store: Any) -> None:
 
 async def _plan_or_refuse(
     payload: ConfigBackupPayload, op_store: Any, services: Any
-) -> tuple[list[str], list[str], app_config.RestoreSummary, frozenset[str] | None]:
+) -> tuple[list[str], list[str], app_config.RestoreSummary, frozenset[_RouteKey] | None]:
     """Plan restoring *payload*, or refuse it; also the routes whose Base URL was checked."""
     _validate_backup_payload(payload)
     checked_routes = await _refuse_private_route_targets(payload, op_store, services)
@@ -2012,11 +2018,10 @@ async def restore_config_backup(
     administrator's ``password``. The list is checked again here, so a
     configuration that changed since the preview is refused with 409 rather
     than changed past what was confirmed. While
-    ``ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS`` is off, a bundle that sends a
-    route to a private address it does not use now (adds, moves or brings it
-    back) is refused (:func:`_refuse_private_route_targets`), and one that
-    would send a route somewhere unchecked by the time it is written is
-    refused with 409.
+    ``ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS`` is off, a bundle that adds,
+    brings back or moves a route off its saved row onto a private address is
+    refused (:func:`_refuse_private_route_targets`), and one that would send a
+    route somewhere unchecked by the time it is written is refused with 409.
 
     Every table is written in the ``app_config`` transaction, on its
     connection, so a failure anywhere rolls all of it back: nothing is
