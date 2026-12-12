@@ -2,7 +2,7 @@
 
 This page is for adding a provider the gateway cannot talk to yet. Serving
 another model from a supported provider needs no code; see
-[Adding a New Model](adding-models.md).
+[Adding a New Model](../operator/adding-models.md).
 
 ## Step 1: decide whether you need an adapter at all
 
@@ -233,7 +233,7 @@ from serving.adapters import (
 
 Add an entry like this to the `models` list of the catalog (**Admin →
 Routing → Models**); every field is in the
-[Configuration Reference](adding-models.md#configuration-reference):
+[Configuration Reference](../operator/adding-models.md#configuration-reference):
 
 ```json
 {
@@ -276,7 +276,7 @@ is skipped and the log names the model and variable. Mark a route
 ## Step 5: verify it
 
 Restart the backend with your code, then check the model as in
-[Verify it through the gateway](adding-models.md#verify-it-through-the-gateway).
+[Verify it through the gateway](../operator/adding-models.md#verify-it-through-the-gateway).
 
 ## Deployment-local adapters
 
@@ -415,7 +415,7 @@ self.http         # AsyncHTTPClient (apps/backend/serving/http.py), shared
   branches. An upstream that enforces the schema still does.
 - **Concurrency.** Do not add a limiter. The gateway caps open requests per
   provider key and lowers the cap on 429 (see
-  [Outbound concurrency](routing.md#outbound-concurrency)); wrap your upstream
+  [Outbound concurrency](../operator/routing.md#outbound-concurrency)); wrap your upstream
   call in a slot from `apps/backend/serving/adapters/upstream_limiter.py`, as
   the built-in adapters do.
 

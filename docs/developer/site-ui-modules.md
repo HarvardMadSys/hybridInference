@@ -2,7 +2,7 @@
 
 This page is for frontend developers building a distribution's own public
 pages. If configuration and branding are enough, see
-[Distribution customization](distribution-customization.md) instead.
+[Distribution customization](../operator/distribution-customization.md) instead.
 
 A Site UI module replaces the public pages a visitor sees (the landing page, the
 frame around the account pages, the legal page) without forking the console. It

@@ -3,7 +3,7 @@
 A backend extension is a trusted Python module that a deployment loads into the
 gateway at startup. It can add an adapter kind, decide who may use the Cloud
 Agent, or report provider quotas. For changes that need no code, see
-[Distribution customization](distribution-customization.md).
+[Distribution customization](../operator/distribution-customization.md).
 
 ## Loading an extension
 
@@ -140,7 +140,7 @@ restart the quota fixture with `--quota-limit 100 --quota-used 100`; after the
 next snapshot, requests go to the fallback.
 
 To see the card in the console, configure the same extension and registry on a
-local full-stack demo backend (see the [Quickstart](router-tutorial.md)), open
+local full-stack demo backend (see the [Quickstart](../operator/router-tutorial.md)), open
 **Routing → Providers** and scroll to **Quotas**, below the keys. Inside Compose,
 `127.0.0.1` is the backend container, not the host. Without results, the Quotas
 section links back here; the rest of the Providers page needs no quota source.

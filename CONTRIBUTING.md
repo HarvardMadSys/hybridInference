@@ -4,7 +4,7 @@ The full contribution guide is part of the developer documentation:
 **[doc.hybridinference.org/contributing.html](https://doc.hybridinference.org/contributing.html)**,
 with its source in [`docs/developer/contributing.md`](docs/developer/contributing.md)
 (edit the source, not a copy). For release identity, support and upgrades, see
-[Releases and upgrades](docs/developer/releases.md).
+[Releases and upgrades](docs/operator/releases.md).
 
 ## External contributors: open an issue
 

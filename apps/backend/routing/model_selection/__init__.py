@@ -8,7 +8,7 @@ router picks the endpoint, and the caller's access to it is checked as usual.
 
 This package only decides. It reads no request and performs no I/O; the serving
 layer extracts :class:`RequestFeatures`, builds the catalog, stores session
-state and rewrites the request. Behaviour: ``docs/developer/routing.md``
+state and rewrites the request. Behaviour: ``docs/operator/routing.md``
 (Auto models).
 """
 

@@ -2,7 +2,7 @@
 
 A complete, neutral HybridInference distribution for learning. It needs no
 provider account, host `.env`, GPU, SMTP service or paid API key. The
-[Quickstart](../../docs/developer/router-tutorial.md) walks through it; this
+[Quickstart](../../docs/operator/router-tutorial.md) walks through it; this
 page is a quick reference. Run every command from the repository root.
 
 ## Stage 1: prove the router works

@@ -1,0 +1,615 @@
+# SOME DESCRIPTIVE TITLE.
+# Copyright (C) 2026, The HybridInference contributors
+# This file is distributed under the same license as the HybridInference
+# package.
+# FIRST AUTHOR <EMAIL@ADDRESS>, 2026.
+#
+#, fuzzy
+msgid ""
+msgstr ""
+"Project-Id-Version: HybridInference \n"
+"Report-Msgid-Bugs-To: \n"
+"POT-Creation-Date: 2026-12-12 03:41+0000\n"
+"PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
+"Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
+"Language: zh_CN\n"
+"Language-Team: zh_CN <LL@li.org>\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Generated-By: Babel 2.18.0\n"
+
+#: ../developer/routing-internals.md:1
+msgid "Routing Internals"
+msgstr "路由内部实现"
+
+#: ../developer/routing-internals.md:3
+msgid ""
+"This page is for contributors who change the routing code. It shows where"
+" each routing layer lives, how routers hand a request to the code that "
+"executes it, and how to add a routing strategy. To choose and configure a"
+" router for a model, see [Routing](../operator/routing.md)."
+msgstr ""
+"本页面向修改路由代码的贡献者。它说明每一层路由代码在哪里、router 如何把请求交给执行它的代码，以及如何添加路由策略。要为某个模型选择和配置 "
+"router，请看[路由](../operator/routing.md)。"
+
+#: ../developer/routing-internals.md:5
+msgid "Where the code lives"
+msgstr "代码在哪里"
+
+#: ../developer/routing-internals.md:7
+msgid "Four pieces, all under `apps/backend/routing/`:"
+msgstr "共四个部分，全部位于 `apps/backend/routing/` 下："
+
+#: ../developer/routing-internals.md
+msgid "Layer"
+msgstr "层"
+
+#: ../developer/routing-internals.md
+msgid "Code"
+msgstr "代码"
+
+#: ../developer/routing-internals.md
+msgid "Responsibility"
+msgstr "职责"
+
+#: ../developer/routing-internals.md
+msgid "Deployment-wide weight strategy"
+msgstr "部署级权重策略"
+
+#: ../developer/routing-internals.md
+msgid "`manager.py` + `strategies/weight.py`"
+msgstr ""
+
+#: ../developer/routing-internals.md
+msgid ""
+"Reads the routing file and rewrites each model's per-route weights from a"
+" local/remote split. Optional."
+msgstr "读取路由配置文件，按本地/远端的分流比例重写每个模型各条路由的权重。可选。"
+
+#: ../developer/routing-internals.md
+msgid "Per-model router selection"
+msgstr "按模型选择 router"
+
+#: ../developer/routing-internals.md
+msgid "`model_router_registry.py` + `strategies/__init__.py`"
+msgstr ""
+
+#: ../developer/routing-internals.md
+msgid ""
+"Maps each model id to a `RouterProtocol` implementation, chosen by that "
+"model's `router:` field."
+msgstr "把每个模型 id 映射到一个 `RouterProtocol` 实现，由该模型的 `router:` 字段决定选哪个。"
+
+#: ../developer/routing-internals.md
+msgid "Routing"
+msgstr "路由"
+
+#: ../developer/routing-internals.md
+msgid ""
+"`routers.py` (`FixedRouter`), `routewise/`, `hybrid.py` (`HybridRouter`),"
+" `nimbus.py` (`NimbusRouter`)"
+msgstr "`routers.py`（`FixedRouter`）、`routewise/`、`hybrid.py`（`HybridRouter`）、`nimbus.py`（`NimbusRouter`）"
+
+#: ../developer/routing-internals.md
+msgid ""
+"Chooses the endpoint for a request, admits it against capacity, walks the"
+" fallback order, and records endpoint health."
+msgstr "为请求选定端点，按容量做准入，按回退顺序逐个尝试，并记录端点健康状况。"
+
+#: ../developer/routing-internals.md
+msgid "Execution"
+msgstr "执行"
+
+#: ../developer/routing-internals.md
+msgid ""
+"`backends.py` (public re-exports), `backends_contract.py`, "
+"`backends_leaf.py`, `backends_tree.py`, `backends_domains.py`, "
+"`backends_routewise.py` + `dispatch.py`"
+msgstr ""
+"`backends.py`（公共重导出）、`backends_contract.py`、`backends_leaf.py`、`backends_tree.py`、`backends_domains.py`、`backends_routewise.py`"
+" + `dispatch.py`"
+
+#: ../developer/routing-internals.md
+msgid ""
+"Runs the one endpoint the router already chose, or delegates the request "
+"to a pool that chooses inside its own declared range."
+msgstr "调用 router 已经选定的那个端点，或者把请求交给一个池，由池在自己声明的范围内选择。"
+
+#: ../developer/routing-internals.md:16
+msgid "Router types and execution boundaries"
+msgstr "router 类型与执行边界"
+
+#: ../developer/routing-internals.md:18
+msgid ""
+"At startup, `apps/backend/serving/servers/bootstrap.py` registers the "
+"catalog into one shared `FixedRouter`, applies the optional "
+"`RoutingManager`, and builds a `ModelRouterRegistry` over the same route "
+"table. It builds every model's router at boot, so a bad strategy name or "
+"`router_params:` fails at startup. The current design is in the "
+"[composable routing design "
+"record](https://github.com/HarvardMadSys/hybridInference/blob/dev/docs/agents/specs/2026-09-14"
+"-composable-hybrid-routing-design.zh.md)."
+msgstr ""
+"启动时，`apps/backend/serving/servers/bootstrap.py` 把目录注册到一个共享的 `FixedRouter`"
+" 中，应用可选的 `RoutingManager`，再在同一张路由表上构建 `ModelRouterRegistry`。它在启动时就构建每个模型的"
+" router，所以错误的策略名或 `router_params:` "
+"会在启动时报错。当前的设计见[可组合路由设计记录](https://github.com/HarvardMadSys/hybridInference/blob/dev/docs/agents/specs/2026-09-14"
+"-composable-hybrid-routing-design.zh.md)。"
+
+#: ../developer/routing-internals.md:25
+msgid ""
+"![FixedRouter, RouteWiseRouter, HybridRouter and NimbusRouter implement "
+"RouterProtocol. Fixed and RouteWise execute a chosen endpoint through "
+"LeafBackend, which calls one Adapter. HybridRouter selects no endpoint of"
+" its own and delegates to the RoutingBackend pool contract, which "
+"TreeBackend implements by holding a scoped router. NimbusRouter delegates"
+" to the same contract. GreedyRouter is dashed because it does not exist "
+"yet.](images/routing-contracts.svg)"
+msgstr ""
+"![FixedRouter、RouteWiseRouter、HybridRouter 和 NimbusRouter 实现 "
+"RouterProtocol。Fixed 和 RouteWise 通过 LeafBackend 执行选中的端点，LeafBackend 调用一个 "
+"Adapter。HybridRouter 自己不选择端点，而是委托给 RoutingBackend 池契约，TreeBackend "
+"通过持有一个限定范围的 router 来实现这个契约。NimbusRouter 委托给同一个契约。GreedyRouter "
+"用虚线表示，因为它还不存在。](images/routing-contracts.svg)"
+
+#: ../developer/routing-internals.md:25
+msgid ""
+"FixedRouter, RouteWiseRouter, HybridRouter and NimbusRouter implement "
+"RouterProtocol. Fixed and RouteWise execute a chosen endpoint through "
+"LeafBackend, which calls one Adapter. HybridRouter selects no endpoint of"
+" its own and delegates to the RoutingBackend pool contract, which "
+"TreeBackend implements by holding a scoped router. NimbusRouter delegates"
+" to the same contract. GreedyRouter is dashed because it does not exist "
+"yet."
+msgstr ""
+"FixedRouter、RouteWiseRouter、HybridRouter 和 NimbusRouter 实现 "
+"RouterProtocol。Fixed 和 RouteWise 通过 LeafBackend 执行选中的端点，LeafBackend 调用一个 "
+"Adapter。HybridRouter 自己不选择端点，而是委托给 RoutingBackend 池契约，TreeBackend "
+"通过持有一个限定范围的 router 来实现这个契约。NimbusRouter 委托给同一个契约。GreedyRouter "
+"用虚线表示，因为它还不存在。"
+
+#: ../developer/routing-internals.md:27
+msgid "*Router contracts. Dashed boxes and edges are not built yet.*"
+msgstr "*router 契约。虚线框和虚线边表示尚未实现的部分。*"
+
+#: ../developer/routing-internals.md:29
+msgid ""
+"`FixedRouter` and `RouteWiseRouter` are peer implementations of "
+"`RouterProtocol`, and a future Greedy router belongs beside them. Each "
+"owns its own selection, admission, retries and feedback. Once a router "
+"picks an endpoint, it executes it through a `LeafBackend`, which calls "
+"that one adapter with the adapter's own signature. `HybridRouter` selects"
+" nothing itself: it hands each attempt to a pool, a `TreeBackend` that "
+"holds a scoped router (which can be RouteWise). `NimbusRouter` ([Nimbus "
+"admission](../operator/routing.md#nimbus-admission)) uses the shared "
+"`FixedRouter` to reach its admission routes and delegates cloud selection"
+" to a `RouteWiseRouter` scoped to that model's provider APIs."
+msgstr ""
+"`FixedRouter` 和 `RouteWiseRouter` 是 `RouterProtocol` 的平级实现，未来的 Greedy "
+"router 也属于这一层。每个 router 都自己负责选路、准入、重试和反馈。router 选定端点后，通过 `LeafBackend` "
+"执行它，后者以 adapter 自己的调用签名调用这一个 adapter。`HybridRouter` "
+"自己什么都不选：它把每次尝试交给一个池，即持有一个限定范围 router（可以是 RouteWise）的 "
+"`TreeBackend`。`NimbusRouter`（[Nimbus 准入](../operator/routing.md#nimbus-"
+"admission)）通过共享的 `FixedRouter` 联系准入路由。转云后，由 `RouteWiseRouter` 在该模型的供应商 "
+"API 中选路。"
+
+#: ../developer/routing-internals.md:39
+msgid "Leaves, pools, and dispatch instructions"
+msgstr "叶子、池与分派指令"
+
+#: ../developer/routing-internals.md:41
+msgid ""
+"A router binds its choice in an `EndpointBinding`: the endpoint id, "
+"model, pool, a diagnostic `generation` and the adapter itself. Execution "
+"never looks the target up again, so an admin route edit cannot redirect a"
+" request in flight. Each hedge leg gets its own leaf, and RouteWise "
+"refuses a binding whose adapter has been replaced before it reserves "
+"capacity."
+msgstr ""
+"router 把它的选择绑定在一个 `EndpointBinding` 中：端点 id、模型、池、一个用于诊断的 `generation`，以及 "
+"adapter 本身。执行时不会再查找一次目标，所以管理员修改路由不会改变正在进行的请求的去向。每条对冲分支都有自己的叶子；如果某个 "
+"binding 的 adapter 已被替换，RouteWise 会在预留容量之前拒绝它。"
+
+#: ../developer/routing-internals.md:47
+msgid ""
+"The router that chose the endpoint keeps all accounting: the admission "
+"claim, the prefill lease, retry and hedge bookkeeping, `_routing` "
+"metadata and the feedback to `record_observation()`. A leaf keeps no "
+"second copy."
+msgstr ""
+"选定端点的 router 保留全部记账：准入 claim、prefill 租约、重试和对冲的记录、`_routing` 元数据，以及交给 "
+"`record_observation()` 的反馈。叶子不保留第二份副本。"
+
+#: ../developer/routing-internals.md:51
+msgid "A pool takes one of two instructions (`apps/backend/routing/dispatch.py`):"
+msgstr "池接受两种指令之一（`apps/backend/routing/dispatch.py`）："
+
+#: ../developer/routing-internals.md
+msgid "Instruction"
+msgstr "指令"
+
+#: ../developer/routing-internals.md
+msgid "Permission"
+msgstr "权限"
+
+#: ../developer/routing-internals.md
+msgid "Pool behavior"
+msgstr "池的行为"
+
+#: ../developer/routing-internals.md
+msgid "`ExecuteEndpoint(binding)`"
+msgstr ""
+
+#: ../developer/routing-internals.md
+msgid "Execute exactly the bound endpoint."
+msgstr "只执行绑定的那个端点。"
+
+#: ../developer/routing-internals.md
+msgid ""
+"`TreeBackend` accepts a binding within its model and endpoint scope. The "
+"child router admits that target and executes it through a leaf, with re-"
+"selection and fallback disabled."
+msgstr "`TreeBackend` 接受其模型和端点范围内的 binding。子 router 准入该目标，并通过叶子执行它，同时关闭重新选择和回退。"
+
+#: ../developer/routing-internals.md
+msgid "`DelegatePool(pool_id)`"
+msgstr ""
+
+#: ../developer/routing-internals.md
+msgid "Select inside the named pool."
+msgstr "在指定的池内选择。"
+
+#: ../developer/routing-internals.md
+msgid ""
+"`TreeBackend` delegates selection, admission, retries, and hedging to its"
+" scoped router."
+msgstr "`TreeBackend` 把选路、准入、重试和对冲委托给它限定范围的 router。"
+
+#: ../developer/routing-internals.md:58
+msgid ""
+"`check_dispatch()` refuses a wrong pool, an excluded model or an out-of-"
+"scope binding before any upstream I/O, as a composition error: no "
+"fallback and no provider failure. A leaf cannot carry out `DelegatePool`."
+" `LocalBackend` and `FixedCloudBackend` narrow "
+"`RoutingRequestOptions.endpoint_scope` before calling the shared router, "
+"and `RouteWiseCloudBackend` binds a `RouteScopeView` (`route_scope.py`) "
+"that keeps the child's selection, retries, hedges and probes in range. An"
+" empty scope intersection is refused, never treated as unrestricted. A "
+"pool with no capacity raises `TargetUnavailableError`, and `HybridRouter`"
+" tries the next attempt; if every attempt is refused before reaching an "
+"upstream, the request gets 503 (as an SSE error once headers are sent)."
+msgstr ""
+"`check_dispatch()` 会在任何上游 I/O 之前拒绝错误的池、被排除的模型或超出范围的 "
+"binding，作为组合错误处理：不回退，也不记为 provider 失败。叶子无法执行 "
+"`DelegatePool`。`LocalBackend` 和 `FixedCloudBackend` 在调用共享 router 之前收窄 "
+"`RoutingRequestOptions.endpoint_scope`，`RouteWiseCloudBackend` 则绑定一个 "
+"`RouteScopeView`（`route_scope.py`），让子 router "
+"的选路、重试、对冲和探测都留在范围内。范围交集为空时会被拒绝，绝不会被当成不受限制。没有容量的池会抛出 "
+"`TargetUnavailableError`，`HybridRouter` 随即尝试下一次；如果每次尝试都在到达上游之前被拒绝，请求得到 "
+"503（响应头已发送时以 SSE 错误的形式返回）。"
+
+#: ../developer/routing-internals.md:70
+msgid "Hybrid composition"
+msgstr "混合组合"
+
+#: ../developer/routing-internals.md:72
+msgid ""
+"The hybrid composition is an opt-in, experimental `HybridRouter` for a "
+"`fixed` model with both local and cloud candidates:"
+msgstr "混合组合是一个需要显式开启的实验性 `HybridRouter`，用于同时拥有本地和云端候选的 `fixed` 模型："
+
+#: ../developer/routing-internals.md:81
+msgid ""
+"Without both kinds of candidate the model keeps the shared `FixedRouter`,"
+" and pinned requests (`X-Route-Pin`, the admin playground) always use it."
+" Local means what outbound admission means: a route's resolved "
+"`deployment_type` (`self_hosted` vs `provider_api`). A composition root "
+"can instead pass `local_scope` or `local_ownership` to "
+"`apps/backend/serving/servers/hybrid_composition.py`."
+msgstr ""
+"如果不同时具备这两类候选，模型继续使用共享的 `FixedRouter`；固定到某条路由的请求（`X-Route-Pin`、管理员 "
+"playground）也总是使用它。“本地”的含义与出站准入相同：由路由解析后的 `deployment_type`（`self_hosted` "
+"或 `provider_api`）决定。组合根也可以改为向 "
+"`apps/backend/serving/servers/hybrid_composition.py` 传入 `local_scope` 或 "
+"`local_ownership`。"
+
+#: ../developer/routing-internals.md:87
+msgid ""
+"![HybridRouter and FixedPolicy dispatch through LocalBackend or "
+"FixedCloudBackend. Both scoped TreeBackend wrappers hold one shared "
+"FixedRouter, which executes the selected endpoint through its own "
+"LeafBackend and Adapter.](images/routing-fixed-composition.svg)"
+msgstr ""
+"![HybridRouter 和 FixedPolicy 通过 LocalBackend 或 FixedCloudBackend "
+"分派。这两个限定范围的 TreeBackend 包装器持有同一个共享的 FixedRouter，由它通过自己的 LeafBackend 和 "
+"Adapter 执行选中的端点。](images/routing-fixed-composition.svg)"
+
+#: ../developer/routing-internals.md:87
+msgid ""
+"HybridRouter and FixedPolicy dispatch through LocalBackend or "
+"FixedCloudBackend. Both scoped TreeBackend wrappers hold one shared "
+"FixedRouter, which executes the selected endpoint through its own "
+"LeafBackend and Adapter."
+msgstr ""
+"HybridRouter 和 FixedPolicy 通过 LocalBackend 或 FixedCloudBackend "
+"分派。这两个限定范围的 TreeBackend 包装器持有同一个共享的 FixedRouter，由它通过自己的 LeafBackend 和 "
+"Adapter 执行选中的端点。"
+
+#: ../developer/routing-internals.md:89
+msgid "*Fixed composition: two scoped pools, one shared FixedRouter.*"
+msgstr "*Fixed 组合：两个限定范围的池，一个共享的 FixedRouter。*"
+
+#: ../developer/routing-internals.md:91
+msgid ""
+"`HybridRouter` plans attempts with `FixedPolicy`. The primary attempt is "
+"a `DelegatePool`, so the pool may choose inside its scope; every planned "
+"fallback is an `ExecuteEndpoint`, so the child router cannot reorder the "
+"plan. The composition is not the default because its affinity updates, "
+"its re-selection after a refused primary claim and its fallback circuit "
+"timing are not yet proven equivalent to `FixedRouter` "
+"([#1457](https://github.com/HarvardMadSys/hybridInference/issues/1457))."
+msgstr ""
+"`HybridRouter` 用 `FixedPolicy` 规划尝试。主尝试是 "
+"`DelegatePool`，所以池可以在自己的范围内选择；每个计划好的回退都是 `ExecuteEndpoint`，所以子 router "
+"无法打乱计划。这种组合不是默认行为，因为它的亲和更新、主 claim 被拒后的重新选择以及回退的熔断时机，尚未被证明与 `FixedRouter`"
+" "
+"等价（[#1457](https://github.com/HarvardMadSys/hybridInference/issues/1457)）。"
+
+#: ../developer/routing-internals.md:99
+msgid ""
+"A planned extension puts a Greedy router in front, owning local "
+"admission, with a cloud-scoped RouteWise under a `TreeBackend` choosing "
+"among cloud endpoints. The pool side exists (`backends_tree.py`, and the "
+"transitional `RouteWiseCloudBackend` in `backends_routewise.py`), and "
+"`HybridFixedRouterFactory` accepts a `cloud_backend` builder, but no "
+"configuration reaches it: `GreedyRouter` is not registered. "
+"`NimbusRouter` is registered, and builds its own two pools instead of "
+"using this composition. Separate scopes do not divide physical capacity; "
+"sharing quota or concurrency across router instances is not implemented "
+"(#1457)."
+msgstr ""
+"一个计划中的扩展是在前面放一个负责本地准入的 Greedy router，再在 `TreeBackend` 下放一个限定于云端的 "
+"RouteWise，在云端端点之间选择。池这一侧已经存在（`backends_tree.py`，以及 "
+"`backends_routewise.py` 中过渡用的 "
+"`RouteWiseCloudBackend`），`HybridFixedRouterFactory` 也接受 `cloud_backend` "
+"构建器，但任何配置都到达不了这种形态：`GreedyRouter` 没有注册。`NimbusRouter` "
+"已经注册，它自己构建两个池，不使用这种组合。不同的范围并不会划分物理容量；在多个 router 实例之间共享配额或并发尚未实现（#1457）。"
+
+#: ../developer/routing-internals.md:109
+msgid "Adding a routing strategy"
+msgstr "添加路由策略"
+
+#: ../developer/routing-internals.md:111
+msgid ""
+"A strategy is a class that satisfies `RouterProtocol`, registered under a"
+" name a model's `router:` field can select."
+msgstr "路由策略是一个满足 `RouterProtocol` 的类，以模型的 `router:` 字段可以选择的名称注册。"
+
+#: ../developer/routing-internals.md:114
+msgid "1. Understand the contract"
+msgstr "1\\. 理解这份契约"
+
+#: ../developer/routing-internals.md:116
+msgid ""
+"`RouterProtocol` (`apps/backend/routing/protocols.py`) is a runtime-"
+"checkable `Protocol` with four members:"
+msgstr ""
+"`RouterProtocol`（`apps/backend/routing/protocols.py`）是一个可在运行时检查的 "
+"`Protocol`，有四个成员："
+
+#: ../developer/routing-internals.md:143
+msgid ""
+"`RoutingRequestOptions` carries router-owned controls that must never "
+"reach a provider adapter: `pin_provider` (a hard pin that disables "
+"fallback), `preferred_endpoint_id` (mandatory only with "
+"`require_target`), `endpoint_scope`, `allow_fallback`, `bound_endpoint`, "
+"`required_modalities` and `affinity` (whether to follow and update the "
+"caller's pin)."
+msgstr ""
+"`RoutingRequestOptions` 携带由 router 掌握、绝不能传给 provider adapter "
+"的控制项：`pin_provider`（硬性固定，会关闭回退）、`preferred_endpoint_id`（只有配合 "
+"`require_target` "
+"时才是强制的）、`endpoint_scope`、`allow_fallback`、`bound_endpoint`、`required_modalities`"
+" 和 `affinity`（是否遵循并更新调用方的亲和绑定）。"
+
+#: ../developer/routing-internals.md:149
+msgid ""
+"`RoutingObservation` (`routers.py`) reports a completed request: endpoint"
+" id, TTFT, total latency, token counts, success, `status_code` for a "
+"failure, `uncharged` for a failure no endpoint is charged with, and the "
+"`strategy_metadata` the strategy filled in. A stateless strategy ignores "
+"it. A learning one should take only what the attempt shows about its "
+"endpoint, as RouteWise does: it measures time to first content from the "
+"attempt's own dispatch, ignores total latency, and leaves client errors "
+"(a 4xx other than 408, 429, 401 and 407) and uncharged failures out of "
+"its latency profiles. An uncharged failure means the gateway refused the "
+"attempt before sending it, so RouteWise re-solves over the other "
+"candidates."
+msgstr ""
+"`RoutingObservation`（`routers.py`）报告一次已完成的请求：端点 id、TTFT、总延迟、token "
+"数、是否成功、失败时的 `status_code`、表示失败不归咎于任何端点的 `uncharged`，以及策略自己填写的 "
+"`strategy_metadata`。无状态的策略可以忽略它。会学习的策略应该只采纳这次尝试反映出的端点信息，RouteWise "
+"就是这样做的：它从这次尝试自己的分派时刻开始测量首个内容的时间，忽略总延迟，并把客户端错误（408、429、401 和 407 以外的 4xx）和"
+" uncharged 失败排除在延迟画像之外。uncharged 失败表示网关在发出之前就拒绝了这次尝试，所以 RouteWise "
+"会在其他候选上重新求解。"
+
+#: ../developer/routing-internals.md:160
+msgid "Two optional capabilities:"
+msgstr "另有两项可选能力："
+
+#: ../developer/routing-internals.md:162
+msgid ""
+"`RouteTableRefreshable`: implement `refresh_route_table()` if your router"
+" derives state from the route table; "
+"`ModelRouterRegistry.refresh_route_tables()` calls it after an admin "
+"route change."
+msgstr ""
+"`RouteTableRefreshable`：如果你的 router 从路由表派生状态，就实现 "
+"`refresh_route_table()`；管理员修改路由后，`ModelRouterRegistry.refresh_route_tables()`"
+" 会调用它。"
+
+#: ../developer/routing-internals.md:165
+msgid ""
+"`ManagedRouter` (`routers.py`): implement `async start()` / `async "
+"stop()` if your router owns background tasks. Bootstrap drives their "
+"lifecycle."
+msgstr ""
+"`ManagedRouter`（`routers.py`）：如果你的 router 有后台任务，就实现 `async start()` / "
+"`async stop()`。启动流程会负责它们的生命周期。"
+
+#: ../developer/routing-internals.md:168
+msgid "2. Get the routes"
+msgstr "2\\. 拿到路由"
+
+#: ../developer/routing-internals.md:170
+msgid ""
+"The registry builds your router, then calls "
+"`attach_route_table(route_table)` on it. A router without that method "
+"sees no routes at all. The object satisfies `RouteTableView` "
+"(`apps/backend/routing/route_table.py`):"
+msgstr ""
+"registry 构建你的 router 之后，会调用它的 `attach_route_table(route_table)`。没有这个方法的 "
+"router 看不到任何路由。传入的对象满足 "
+"`RouteTableView`（`apps/backend/routing/route_table.py`）："
+
+#: ../developer/routing-internals.md:179
+msgid ""
+"Each `EffectiveRoute` is a frozen `(route_key, canonical_model_id, "
+"adapters)` triple, where `adapters` holds `(adapter, weight)` pairs with "
+"weight overrides and provider disables applied. Snapshot it; do not hold "
+"a lock across a dispatch."
+msgstr ""
+"每个 `EffectiveRoute` 是一个不可变的 `(route_key, canonical_model_id, adapters)` "
+"三元组，其中 `adapters` 是已经应用了权重覆盖和 provider 禁用的 `(adapter, weight)` "
+"对。请先做快照；不要在分派期间持有锁。"
+
+#: ../developer/routing-internals.md:184
+msgid "3. Write the strategy module"
+msgstr "3\\. 写策略模块"
+
+#: ../developer/routing-internals.md:186
+msgid ""
+"Strategies live in `apps/backend/routing/strategies/`, one module each, "
+"exporting a router class and a Pydantic params model. A complete round-"
+"robin strategy, saved as "
+"`apps/backend/routing/strategies/round_robin.py`:"
+msgstr ""
+"路由策略放在 `apps/backend/routing/strategies/` 中，每个策略一个模块，导出一个 router 类和一个 "
+"Pydantic 参数模型。下面是一个完整的轮询策略，保存为 "
+"`apps/backend/routing/strategies/round_robin.py`："
+
+#: ../developer/routing-internals.md:343
+msgid "Points to copy:"
+msgstr "值得照搬的要点："
+
+#: ../developer/routing-internals.md:345
+msgid ""
+"**`extra=\"forbid\"` on the params model**, so a typo in `router_params:`"
+" fails at boot instead of silently using a default."
+msgstr ""
+"**在参数模型上设置 `extra=\"forbid\"`**，这样 `router_params:` "
+"中的拼写错误会在启动时报错，而不是悄悄使用默认值。"
+
+#: ../developer/routing-internals.md:347
+msgid ""
+"**Accept `health_registry=`** (or `**kwargs`). The registry requires it "
+"when it passes `RouterBuildDependencies` and raises `TypeError` "
+"otherwise; sharing the process registry makes one endpoint's circuit "
+"visible to every router."
+msgstr ""
+"**接受 `health_registry=`**（或 `**kwargs`）。registry 传入 "
+"`RouterBuildDependencies` 时要求有这个参数，否则抛出 `TypeError`；共享进程级的 registry "
+"能让一个端点的熔断状态对所有 router 可见。"
+
+#: ../developer/routing-internals.md:350
+msgid ""
+"**Name the first parameter `params`.** `build_router` calls "
+"`router_cls(params=validated, ...)`."
+msgstr ""
+"**第一个参数命名为 `params`**。`build_router` 调用的是 `router_cls(params=validated, "
+"...)`。"
+
+#: ../developer/routing-internals.md:352
+msgid ""
+"**Use `endpoint_id_for_adapter`.** Endpoint ids key health, latency "
+"profiling and log attribution; your own would split them."
+msgstr "**使用 `endpoint_id_for_adapter`**。端点 id 是健康状态、延迟画像和日志归属的键；自己另造一套会把它们拆散。"
+
+#: ../developer/routing-internals.md:354
+msgid ""
+"**Execute through a leaf.** Bind with `binding_for_adapter()`, build the "
+"leaf with `LeafBackend.for_binding()` and call it with the adapter's "
+"arguments, keeping admission, health and `_routing` metadata in your "
+"router. When delegating to a pool, send `ExecuteEndpoint` only for an "
+"exact target you resolved, else `DelegatePool`, and pass the binding and "
+"target/fallback controls in `RoutingRequestOptions`."
+msgstr ""
+"**通过叶子执行**。用 `binding_for_adapter()` 绑定，用 `LeafBackend.for_binding()` "
+"构建叶子，再以 adapter 的参数调用它，同时把准入、健康状态和 `_routing` 元数据留在你的 router "
+"中。委托给池时，只有已经解析出确切目标时才发送 `ExecuteEndpoint`，否则发送 `DelegatePool`，并通过 "
+"`RoutingRequestOptions` 传递 binding 以及目标和回退控制项。"
+
+#: ../developer/routing-internals.md:361
+msgid "4. Register it at import time"
+msgstr "4\\. 在导入时注册它"
+
+#: ../developer/routing-internals.md:363
+msgid ""
+"Registration is an import side effect. Import the module at the *bottom* "
+"of `apps/backend/routing/strategies/__init__.py`, beside the existing "
+"imports; strategy modules import `routing.routers` at their top, so a "
+"top-of-file import here would be a cycle:"
+msgstr ""
+"注册是导入时的副作用。在 `apps/backend/routing/strategies/__init__.py` "
+"的*底部*、现有导入语句旁边导入这个模块；策略模块在顶部导入了 `routing.routers`，所以在这里的文件顶部导入会造成循环："
+
+#: ../developer/routing-internals.md:373
+msgid ""
+"If your strategy needs an optional package, guard the import and call "
+"`register_missing_strategy(name, reason)` in the `except ImportError:` "
+"branch, as `routewise` does. Selecting it then fails configuration "
+"validation with your message instead of breaking backend import."
+msgstr ""
+"如果你的策略依赖一个可选的包，请把导入放进保护块，并在 `except ImportError:` 分支中调用 "
+"`register_missing_strategy(name, reason)`，`routewise` "
+"就是这样做的。这样，选择它时会在配置校验阶段报出你的消息，而不会让后端导入失败。"
+
+#: ../developer/routing-internals.md:378
+msgid "5. Select it"
+msgstr "5\\. 选用它"
+
+#: ../developer/routing-internals.md:380
+msgid "Per model, in the model registry:"
+msgstr "按模型来，写在模型注册表里："
+
+#: ../developer/routing-internals.md:396
+msgid "Or deployment-wide, in the routing file:"
+msgstr "或者按部署来，写在路由配置文件里："
+
+#: ../developer/routing-internals.md:404
+msgid ""
+"`RoutingManager.apply()` rewrites weights only when the effective "
+"`default_router` is `fixed`; otherwise each model's `route:` weights stay"
+" as written."
+msgstr ""
+"只有当实际生效的 `default_router` 是 `fixed` 时，`RoutingManager.apply()` "
+"才会改写权重；否则每个模型的 `route:` 权重保持原样。"
+
+#: ../developer/routing-internals.md:408
+msgid "6. Test it"
+msgstr "6\\. 测试它"
+
+#: ../developer/routing-internals.md:410
+msgid ""
+"Add your class to `tests/unit/routing/test_router_contract.py`, the "
+"contract every serving router must satisfy; `test_strategies.py` covers "
+"registration, params validation and the dependency check. "
+"`isinstance(router, RouterProtocol)` works because the protocol is "
+"`@runtime_checkable`."
+msgstr ""
+"把你的类加到 `tests/unit/routing/test_router_contract.py` 中，这是每个服务用 router "
+"都必须满足的契约；`test_strategies.py` 覆盖注册、参数校验和依赖检查。由于这个协议是 "
+"`@runtime_checkable`，`isinstance(router, RouterProtocol)` 是有效的。"
+

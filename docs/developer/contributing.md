@@ -54,7 +54,7 @@ your fork remote.
 
 `make setup-dev` creates `.venv` on Python 3.12, installs the project editable
 with the `dev` dependency group, and installs the pre-commit hooks;
-[Installation](installation.md) has the full prerequisites. Every `make` target
+[Installation](../operator/installation.md) has the full prerequisites. Every `make` target
 that runs Python goes through `uv run`; override it if you need to, for example
 `make lint UV_RUN="uv run --active"`.
 
@@ -63,8 +63,8 @@ that runs Python goes through `uv run`; override it if you need to, for example
 This walkthrough is an onboarding exercise for new lab members and invited
 contributors (such as candidates completing an assigned task).
 
-Run the [Quickstart](router-tutorial.md) or the
-[source development setup](installation.md#development-checkout-no-docker)
+Run the [Quickstart](../operator/router-tutorial.md) or the
+[source development setup](../operator/installation.md#development-checkout-no-docker)
 first, so you can tell a failure your change causes from a setup problem. A
 local example deployment is enough. Pick a small reproducible bug, an
 uncovered configuration case or a confusing instruction, and search the issues
@@ -144,9 +144,9 @@ deploy/
   kubernetes/     example RBAC for discovering a proxy Pod's address
   systemd/        unit files for host-level deployments
   public-paths.json  the public path table
-docs/
-  developer/      this guide (MyST Markdown, built with Sphinx)
-  agents/         design specs and plans
+docs/             the doc site (MyST Markdown, built with Sphinx): user/,
+                  operator/ and developer/ guides, locale/ translations
+  agents/         design specs and plans, not part of the site
 ops/              maintenance and CI helper scripts (admin, ci, db, dev), and
                   the OpenInfra reporter that GPU hosts run (openinfra)
 tests/            unit/ and integration/ mirror apps/backend; external/ and
@@ -282,8 +282,8 @@ CI also runs `npm run format:check` (prettier) and
 
 ## Documentation
 
-These pages are MyST Markdown built by Sphinx from `docs/developer/`, with
-`docs/developer/index.rst` as the root toctree. Before pushing, run the checks
+These pages are MyST Markdown built by Sphinx from `docs/`, with
+`docs/index.rst` as the root toctree. Before pushing, run the checks
 CI runs:
 
 ```bash
@@ -292,7 +292,7 @@ make docs-verify
 
 It builds the English and Chinese sites with warnings as errors, checks local
 links, and checks that no translation has fallen back to English. `make docs`
-builds the site alone. Add a new page to `docs/developer/index.rst`; an orphan
+builds the site alone. Add a new page to `docs/index.rst`; an orphan
 page is a warning, and warnings fail the build.
 
 The build also publishes an [llms.txt](https://llmstxt.org) index for language
@@ -315,13 +315,13 @@ Most readers arrive from a search or the sidebar with one task in mind:
   belong in the pull request or the release notes.
 - **Leave out the details of any one installation**: its hosts, model ids,
   accounts and measurements belong in that distribution's own documentation.
-- **Use the words in the [Glossary](glossary.md)**, and add a new term there
+- **Use the words in the [Glossary](../glossary.md)**, and add a new term there
   first.
 - **Keep a paragraph to one idea.** When it piles up conditions, make it a list
   or a table.
 - **When a setting does not do what its name suggests, say so in one
   sentence**, add it to
-  [Settings that currently have no effect](configuration.md#settings-that-currently-have-no-effect),
+  [Settings that currently have no effect](../operator/configuration.md#settings-that-currently-have-no-effect),
   and open an issue.
 
 ### Translations
@@ -348,7 +348,7 @@ each English paragraph. Update the Chinese in the same pull request;
   and add tests for new behavior.
 - Call out changes to API behavior, configuration, defaults or database schema,
   with migration steps and rollback limits. See
-  [Releases and upgrades](releases.md#compatibility-and-breaking-changes).
+  [Releases and upgrades](../operator/releases.md#compatibility-and-breaking-changes).
 - Do not commit to `main` or `dev` directly.
 
 ### What CI will run

@@ -3334,7 +3334,7 @@ class ExperimentVariantSpec(BaseModel):
     call runs as it did for the user's request. ``prompt`` also adds text to
     the shadow's prompt: ``system`` to its system prompt, ``user`` to its last
     user message, at least one of them; an ``engine`` variant sets neither.
-    Where each API keeps those parts is in ``docs/developer/experiments.md``.
+    Where each API keeps those parts is in ``docs/operator/experiments.md``.
     """
 
     model_config = ConfigDict(extra="forbid")

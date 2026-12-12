@@ -14,7 +14,7 @@ file, so a partly translated page still builds complete.
 ```bash
 make docs-gettext                      # extract one catalog template per page
 make docs-translate DOCS_LANG=zh_CN    # create or update that language's catalogs
-# edit docs/developer/locale/zh_CN/LC_MESSAGES/*.po -- fill in msgstr
+# edit docs/locale/zh_CN/LC_MESSAGES/**/*.po -- fill in msgstr
 make docs-lang DOCS_LANG=zh_CN         # build it and read the result
 ```
 
@@ -69,7 +69,7 @@ stop outside the bold: `**术语**。后文`.
 newer than its `.po`. Before any verification build, run:
 
 ```bash
-find docs/developer/locale -name '*.mo' -delete
+find docs/locale -name '*.mo' -delete
 ```
 
 A fifth problem fails loudly: `make docs-translate` can add `python-format` to
@@ -192,7 +192,7 @@ edit to their English must come with its translation in the same change.
 ## Chinese terminology
 
 Use the same Chinese for an English term everywhere, and define a new term in
-the [Glossary](glossary.md) first. Terms that stay in English are written in
+the [Glossary](../glossary.md) first. Terms that stay in English are written in
 English in the Chinese text too.
 
 In the docs:

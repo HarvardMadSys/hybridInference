@@ -3,7 +3,7 @@
 Every model forbids unknown fields, which is also how a body that tries to
 name its own ``source``, ``source_namespace`` or ``deployment_id`` is refused:
 those come from the writer credential. Limits are the contract's
-(``docs/developer/alert-history.md``, "Ingestion API").
+(``docs/operator/alert-history.md``, "Ingestion API").
 """
 
 from __future__ import annotations

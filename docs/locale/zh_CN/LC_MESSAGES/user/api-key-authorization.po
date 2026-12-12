@@ -1,0 +1,319 @@
+# SOME DESCRIPTIVE TITLE.
+# Copyright (C) 2026, The HybridInference contributors
+# This file is distributed under the same license as the HybridInference
+# package.
+# FIRST AUTHOR <EMAIL@ADDRESS>, 2026.
+#
+#, fuzzy
+msgid ""
+msgstr ""
+"Project-Id-Version: HybridInference \n"
+"Report-Msgid-Bugs-To: \n"
+"POT-Creation-Date: 2026-12-12 03:41+0000\n"
+"PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
+"Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
+"Language: zh_CN\n"
+"Language-Team: zh_CN <LL@li.org>\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Generated-By: Babel 2.18.0\n"
+
+#: ../user/api-key-authorization.md:1
+msgid "Getting API Keys for Your Application's Users"
+msgstr "为你的应用用户获取 API key"
+
+#: ../user/api-key-authorization.md:3
+msgid ""
+"This page is for developers of an application that needs an API key on "
+"its users' gateway accounts. It explains what your users see and how to "
+"implement the flow. The gateway's operator turns the flow on for your "
+"application, as [API Key Authorization](../operator/api-key-"
+"authorization.md) describes."
+msgstr ""
+"本页面向这样一类应用的开发者：应用需要在用户的网关账号上持有一个 API "
+"key。它说明你的用户会看到什么，以及如何实现这个流程。网关运营方会按照[API key 授权](../operator/api-key-"
+"authorization.md)中的说明为你的应用开启这个流程。"
+
+#: ../user/api-key-authorization.md:5
+msgid "What the user sees"
+msgstr "用户看到什么"
+
+#: ../user/api-key-authorization.md:7
+msgid ""
+"The application sends the browser to the console's consent page, "
+"`<FRONTEND_URL>/authorize/key`. The page names the application by its "
+"callback's host, never by a name the application supplies, and says that "
+"the application will hold an API key on the user's account. The user "
+"chooses **Allow** or **Cancel**."
+msgstr ""
+"应用把浏览器引到控制台的授权确认页面 "
+"`<FRONTEND_URL>/authorize/key`。页面用回调的主机名称呼这个应用，从不使用应用自己提供的名字，并说明应用将持有用户账号上的一个"
+" API key。用户选择 **Allow** 或 **Cancel**。"
+
+#: ../user/api-key-authorization.md:13
+msgid ""
+"A user who is not signed in goes through the sign-in page and comes back."
+" A new user can create an account on the way."
+msgstr "未登录的用户会先经过登录页面再回来。新用户可以在途中注册账号。"
+
+#: ../user/api-key-authorization.md:15
+msgid ""
+"The account must be active and its email address verified. A user whose "
+"address is not verified is asked to verify it on the page."
+msgstr "账号必须处于启用状态，且邮箱地址已验证。邮箱尚未验证的用户会在这个页面上被要求先完成验证。"
+
+#: ../user/api-key-authorization.md:17
+msgid "With several accounts signed in on the browser, the user picks one."
+msgstr "浏览器上登录了多个账号时，由用户选择其中一个。"
+
+#: ../user/api-key-authorization.md:19
+msgid ""
+"The key is created in the account's Default project, named after the "
+"callback's host, with a note that API key authorization created it. It is"
+" listed on the user's API keys page, where it can be revoked."
+msgstr ""
+"这个 key 创建在账号的 Default 项目中，以回调的主机名命名，并附有一条说明，表明它由 API key 授权创建。它会列在用户的 API"
+" keys 页面上，可以在那里吊销。"
+
+#: ../user/api-key-authorization.md:23
+msgid "Implement the application"
+msgstr "实现应用"
+
+#: ../user/api-key-authorization.md:25
+msgid "Send the user to the consent page"
+msgstr "把用户引到授权确认页面"
+
+#: ../user/api-key-authorization.md:27
+msgid ""
+"Make a random code verifier and keep it in the user's session: 43 to 128 "
+"characters of letters, digits, `-`, `.`, `_` and `~`. The code challenge "
+"is the SHA-256 of the verifier, base64url-encoded without padding, which "
+"is 43 characters long. Then send the browser to:"
+msgstr ""
+"生成一个随机的 code verifier 并保存在用户的会话中：长 43 到 128 个字符，由字母、数字、`-`、`.`、`_` 和 `~` "
+"组成。code challenge 是 verifier 的 SHA-256，经 base64url 编码且不带填充，长 43 "
+"个字符。然后把浏览器引到："
+
+#: ../user/api-key-authorization.md:36
+msgid ""
+"URL-encode the callback. Put your own state, such as a CSRF token, in the"
+" callback's query string: it comes back unchanged. The callback must not "
+"carry a `code` or `error` parameter of its own."
+msgstr ""
+"对回调做 URL 编码。把你自己的状态（例如 CSRF token）放在回调的查询字符串里：它会原样带回。回调本身不能带 `code` 或 "
+"`error` 参数。"
+
+#: ../user/api-key-authorization.md:40
+msgid "Receive the answer"
+msgstr "接收结果"
+
+#: ../user/api-key-authorization.md:42
+msgid ""
+"The browser returns to the callback with one parameter appended to its "
+"query string:"
+msgstr "浏览器回到回调地址，查询字符串末尾追加了一个参数："
+
+#: ../user/api-key-authorization.md:45
+msgid "`code=<code>` when the user allowed the request;"
+msgstr "用户允许时为 `code=<code>`；"
+
+#: ../user/api-key-authorization.md:46
+msgid "`error=access_denied` when the user cancelled."
+msgstr "用户取消时为 `error=access_denied`。"
+
+#: ../user/api-key-authorization.md:48
+msgid "The code can be exchanged once, within three minutes."
+msgstr "code 只能兑换一次，且须在三分钟内兑换。"
+
+#: ../user/api-key-authorization.md:50
+msgid "Exchange the code for the key"
+msgstr "用 code 兑换 key"
+
+#: ../user/api-key-authorization.md:52
+msgid "From the application's server:"
+msgstr "从应用的服务器发出："
+
+#: ../user/api-key-authorization.md:61
+#, python-brace-format
+msgid ""
+"A `200` answers `{\"key\": \"<API key>\", \"user_id\": \"<account "
+"id>\"}`. The key is returned this once, so store it. The request carries "
+"no credential of the application's: the verifier proves it started the "
+"flow. It works on the gateway directly and through the console's `/v1` "
+"path."
+msgstr ""
+"成功时返回 `200` 和 `{\"key\": \"<API key>\", \"user_id\": \"<account "
+"id>\"}`。key 只返回这一次，请保存好。这个请求不带应用的任何凭据：verifier 证明流程是它发起的。直接请求网关或经由控制台的 "
+"`/v1` 路径都可以。"
+
+#: ../user/api-key-authorization.md:66
+#, python-brace-format
+msgid ""
+"Errors are JSON in OAuth's shape, `{\"error\": \"...\", "
+"\"error_description\": \"...\"}`:"
+msgstr ""
+"错误以 OAuth 格式的 JSON 返回，即 `{\"error\": \"...\", \"error_description\": "
+"\"...\"}`："
+
+#: ../user/api-key-authorization.md
+msgid "Status"
+msgstr "状态码"
+
+#: ../user/api-key-authorization.md
+msgid "`error`"
+msgstr ""
+
+#: ../user/api-key-authorization.md
+msgid "Meaning"
+msgstr "含义"
+
+#: ../user/api-key-authorization.md
+msgid "400"
+msgstr ""
+
+#: ../user/api-key-authorization.md
+msgid "`invalid_request`"
+msgstr ""
+
+#: ../user/api-key-authorization.md
+msgid ""
+"The body is malformed: no code, a verifier of the wrong length or "
+"characters, or a method other than `S256`"
+msgstr "请求体格式不对：没有 code，verifier 的长度或字符不对，或者方法不是 `S256`"
+
+#: ../user/api-key-authorization.md
+msgid "`invalid_grant`"
+msgstr ""
+
+#: ../user/api-key-authorization.md
+msgid ""
+"The code is unknown, expired or already used, the verifier does not "
+"match, or the callback was taken off the list. Start again from the "
+"consent page"
+msgstr "code 不存在、已过期或已使用，verifier 不匹配，或者回调已从列表中移除。请从授权确认页面重新开始"
+
+#: ../user/api-key-authorization.md
+msgid "403"
+msgstr ""
+
+#: ../user/api-key-authorization.md
+msgid "`access_denied`"
+msgstr ""
+
+#: ../user/api-key-authorization.md
+msgid ""
+"The account may no longer create keys, for example because it or its "
+"[organization](../operator/organizations.md) was suspended"
+msgstr "该账号已不能再创建 key，例如它或它所在的[机构](../operator/organizations.md)已被停用"
+
+#: ../user/api-key-authorization.md
+msgid "404"
+msgstr ""
+
+#: ../user/api-key-authorization.md
+msgid "`not_configured`"
+msgstr ""
+
+#: ../user/api-key-authorization.md
+msgid "This gateway does not offer API key authorization"
+msgstr "这个网关没有提供 API key 授权"
+
+#: ../user/api-key-authorization.md
+msgid "409"
+msgstr ""
+
+#: ../user/api-key-authorization.md
+msgid "`key_limit_reached`"
+msgstr ""
+
+#: ../user/api-key-authorization.md
+msgid "The account already holds the most active API keys it may"
+msgstr "该账号持有的有效 API key 已达上限"
+
+#: ../user/api-key-authorization.md
+msgid "429"
+msgstr ""
+
+#: ../user/api-key-authorization.md
+msgid "`rate_limited`"
+msgstr ""
+
+#: ../user/api-key-authorization.md
+msgid ""
+"Too many failed exchanges came from this address. Wait as long as `Retry-"
+"After` says"
+msgstr "来自这个地址的失败兑换次数太多。请按 `Retry-After` 指示的时间等待"
+
+#: ../user/api-key-authorization.md:77
+msgid "Each code gets one exchange attempt, whatever its outcome."
+msgstr "每个 code 只有一次兑换机会，无论结果如何。"
+
+#: ../user/api-key-authorization.md:79
+msgid "Security"
+msgstr "安全性"
+
+#: ../user/api-key-authorization.md:81
+msgid ""
+"A code is random, stored only as a hash, valid for three minutes and "
+"spent by its first exchange attempt."
+msgstr "code 是随机生成的，只以哈希形式存储，有效期三分钟，第一次兑换尝试后即作废。"
+
+#: ../user/api-key-authorization.md:83
+msgid ""
+"PKCE binds a code to the application that started the flow. A code read "
+"from a log or a browser history cannot be exchanged without the verifier."
+msgstr "PKCE 把 code 绑定到发起流程的应用。从日志或浏览器历史中读到的 code，没有 verifier 就无法兑换。"
+
+#: ../user/api-key-authorization.md:85
+msgid ""
+"Only a listed callback receives a code or a cancellation. The consent "
+"page checks the request with the gateway before it shows anything, and "
+"sends the browser only to an address the gateway built."
+msgstr "只有列表中的回调才会收到 code 或取消结果。授权确认页面在显示任何内容之前先请网关检查请求，并且只把浏览器引到网关构造的地址。"
+
+#: ../user/api-key-authorization.md:88
+msgid ""
+"The key belongs to the user's own account and spends its quota. Revoking "
+"it on the API keys page cuts the application off."
+msgstr "这个 key 属于用户自己的账号，消耗该账号的配额。在 API keys 页面吊销它即可切断应用的访问。"
+
+#: ../user/api-key-authorization.md:90
+#, python-brace-format
+msgid ""
+"An administrator who suspends an account's API keys or gives them an "
+"expiry (`PATCH /admin/api-keys/{user_id}`) does so for the account: while"
+" its keys are suspended, or once their expiry has passed, neither flow "
+"gives it a key, and a key it gets expires no later than they do."
+msgstr ""
+"管理员停用一个账号的 API key 或给它们设置过期时间（`PATCH /admin/api-"
+"keys/{user_id}`）时，作用的是整个账号：这些 key 处于停用状态期间，或它们的过期时间已过之后，两种流程都不会给该账号 "
+"key；它新得到的 key 也不会晚于它们过期。"
+
+#: ../user/api-key-authorization.md:94
+msgid "Failed exchanges are limited for each client address."
+msgstr "失败的兑换按客户端地址限流。"
+
+#: ../user/api-key-authorization.md:95
+msgid ""
+"A reserved model needs the application's secret as well as its key, so a "
+"key the user copies out of the application does not reach it. The gateway"
+" cannot tell which program the application's server sends a request for: "
+"an application that relays whatever its users run reaches the model for "
+"them."
+msgstr ""
+"被保留的模型既要应用的 key 也要应用的密钥，所以用户从应用里复制出来的 key "
+"用不到它。网关无法分辨应用的服务器是在替哪个程序发请求：应用如果转发用户运行的任何程序，就等于替他们用到了这个模型。"
+
+#: ../user/api-key-authorization.md:99
+msgid ""
+"An application that may make accounts can have one made for any handle, "
+"so its secret is a credential for that too: it stays on the application's"
+" server, and one that leaks is replaced as a reserved model's secret is. "
+"A request with a wrong secret counts against the client address, as a "
+"failed exchange does."
+msgstr ""
+"能创建账号的应用可以为任意 handle "
+"创建账号，所以它的密钥同样是这项能力的凭据：密钥只留在应用的服务器上，泄露后按更换保留模型密钥的方式更换。密钥错误的请求和失败的兑换一样，计入客户端地址的失败次数。"
+

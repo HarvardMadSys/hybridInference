@@ -5,7 +5,7 @@ experiments can be saved, started, stopped and read, from Admin → Experiments
 or the Admin API, and the gateway runs shadows of requests to the chat,
 completions, Responses and Messages APIs and of chat and Responses batch
 items. For what exists now, see
-[Experiments](../../developer/experiments.md).
+[Experiments](../../operator/experiments.md).
 
 This record replaces the traffic-mirroring design of 2026-12-03, which copied a
 request late, inside `execute_chat`, and sent the copy straight to one adapter

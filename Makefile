@@ -90,14 +90,14 @@ test-external: ## Run the live external-provider tests (needs real keys/servers)
 	$(UV_RUN) pytest -m external -vv
 
 docs:  ## Build the publishable docs site (every language) into docs/build/html
-	@echo "$(YELLOW)Building developer docs...$(RESET)"
+	@echo "$(YELLOW)Building docs...$(RESET)"
 	@# Same command and flags as the "Docs Build" CI job and as the published
 	@# site: warnings are errors, --keep-going reports all of them instead of
 	@# stopping at the first. conf.py emits each non-root language into
 	@# docs/build/html/<code>/ from this one invocation, so what this produces
 	@# is the whole published tree. DOCS_LANGUAGES="en:English" builds English
 	@# alone when you only care about the source language.
-	$(UV_RUN) sphinx-build -b html docs/developer docs/build/html -W --keep-going
+	$(UV_RUN) sphinx-build -b html docs docs/build/html -W --keep-going
 	@echo "$(GREEN)OK Docs built: docs/build/html/index.html$(RESET)"
 
 DOCS_LANG ?= zh_CN
@@ -109,25 +109,25 @@ docs-verify: docs docs-gettext  ## Build the site and check every translation st
 	@# string it cannot translate, so a stale catalog builds clean under -W and
 	@# reads as English. This is what notices.
 	$(UV_RUN) python ops/ci/check_docs_translations.py \
-		docs/build/html docs/developer/locale --gettext-dir docs/gettext
+		docs/build/html docs/locale --gettext-dir docs/gettext
 
 docs-gettext:  ## Extract translatable strings from the docs into docs/gettext/
 	@echo "$(YELLOW)Extracting translatable strings...$(RESET)"
-	$(UV_RUN) sphinx-build -b gettext docs/developer docs/gettext -q
+	$(UV_RUN) sphinx-build -b gettext docs docs/gettext -q
 	@echo "$(GREEN)OK Catalog templates: docs/gettext/$(RESET)"
 
 docs-translate: docs-gettext  ## Create or update catalogs for DOCS_LANG (default zh_CN)
 	@echo "$(YELLOW)Updating $(DOCS_LANG) catalogs...$(RESET)"
 	@# uvx rather than a pinned dev dependency: this runs only when someone is
 	@# actually translating, so it should not sit in every contributor's venv.
-	uvx sphinx-intl update -p docs/gettext -d docs/developer/locale -l $(DOCS_LANG)
-	@echo "$(GREEN)OK Edit docs/developer/locale/$(DOCS_LANG)/LC_MESSAGES/*.po$(RESET)"
+	uvx sphinx-intl update -p docs/gettext -d docs/locale -l $(DOCS_LANG)
+	@echo "$(GREEN)OK Edit docs/locale/$(DOCS_LANG)/LC_MESSAGES/**/*.po$(RESET)"
 
 docs-lang:  ## Build one translated language into docs/build/html-$(DOCS_LANG)
 	@echo "$(YELLOW)Building docs in $(DOCS_LANG)...$(RESET)"
 	@# Untranslated strings fall back to English, so this builds a complete
 	@# site however little has been translated.
-	$(UV_RUN) sphinx-build -b html docs/developer docs/build/html-$(DOCS_LANG) \
+	$(UV_RUN) sphinx-build -b html docs docs/build/html-$(DOCS_LANG) \
 		-D language=$(DOCS_LANG) -W --keep-going
 	@echo "$(GREEN)OK Docs built: docs/build/html-$(DOCS_LANG)/index.html$(RESET)"
 
@@ -209,7 +209,7 @@ all-with-frontend: format check-all  ## Format and check everything (backend + f
 # Which deployment's identity `make up` and `make build` compile in.
 #
 # Discovered by default, because the runbooks tell operators to run these by
-# hand on the server (docs/developer/deployment.md, adding-models.md), and a
+# hand on the server (docs/operator/deployment.md, adding-models.md), and a
 # rebuild that quietly dropped the identity would publish an unbranded console
 # from a routine command. Discovery keeps that working with no change to any
 # machine.
@@ -302,7 +302,7 @@ endif
 # the example, another overlay or a second project in this checkout never
 # starts this one's images. While images.env exists, every Compose command of
 # this deployment starts those images instead of building the checkout; `make
-# build` refuses until the file is removed (docs/developer/deployment.md).
+# build` refuses until the file is removed (docs/operator/deployment.md).
 OPS_STATE := .ops/$(if $(DISTRIBUTION_PATH),$(DISTRIBUTION),none)$(if $(COMPOSE_PROJECT_NAME),/$(COMPOSE_PROJECT_NAME),)
 ARTIFACT_ENV_FILE := $(wildcard $(OPS_STATE)/images.env)
 ARTIFACT_ENV_ARGS := $(if $(ARTIFACT_ENV_FILE),--env-file $(ARTIFACT_ENV_FILE),)

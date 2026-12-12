@@ -30,13 +30,13 @@ A deployment's entry (its CDN, tunnel or load balancer) may send the paths
 marked `entry_split`, `/v1` and `/anthropic`, straight to the gateway, so that a
 console release or restart does not interrupt inference. That choice belongs to
 the deployment's entry; this repository ships no entry configuration.
-[Splitting inference traffic at the entry](deployment.md#splitting-inference-traffic-at-the-entry)
+[Splitting inference traffic at the entry](../operator/deployment.md#splitting-inference-traffic-at-the-entry)
 lists the conditions an entry must meet.
 
 The console keeps forwarding those prefixes either way, so removing the entry's
 rules sends the traffic back through it, and a new route under a split prefix
 needs no entry change. Adding or moving a split prefix does change the entry,
-and the [probe](deployment.md#checking-an-entry-split-with-the-probe) must run
+and the [probe](../operator/deployment.md#checking-an-entry-split-with-the-probe) must run
 again.
 
 ## The manifest
@@ -183,9 +183,9 @@ none of it.
 | `/internal/users/:userId/agent-access` | `src/app/internal/users/[userId]/agent-access/route.ts` | whether one user may use the Cloud Agent, read by the standalone agent (see [Backend Extensions](backend-extensions.md#cloud-agent-access)) |
 | `/internal/agent-grants` | `src/app/internal/agent-grants/[[...path]]/route.ts` | mint an inference grant (`POST`) |
 | `/internal/agent-grants/:path*` | `src/app/internal/agent-grants/[[...path]]/route.ts` | renew / usage / revoke for one grant |
-| `/internal/research/:path*` | `src/app/internal/research/[[...path]]/route.ts` | the research API the research platform (openEval) calls (research credential, `404` while none is configured; see [Research Platform](research-platform.md)) |
-| `/internal/alert-history/events` | `src/app/internal/alert-history/events/route.ts` | alert-history ingestion from external sources (`POST`; scoped writer token, `404` while off; see [Alert history](alert-history.md)) |
-| `/internal/openinfra/ingest` | `src/app/internal/openinfra/ingest/route.ts` | OpenInfra snapshots from the reporters on the deployment's GPU servers (`POST`; ingest token, `404` while none is configured; see [OpenInfra](openinfra.md)) |
+| `/internal/research/:path*` | `src/app/internal/research/[[...path]]/route.ts` | the research API the research platform (openEval) calls (research credential, `404` while none is configured; see [Research Platform](../operator/research-platform.md)) |
+| `/internal/alert-history/events` | `src/app/internal/alert-history/events/route.ts` | alert-history ingestion from external sources (`POST`; scoped writer token, `404` while off; see [Alert history](../operator/alert-history.md)) |
+| `/internal/openinfra/ingest` | `src/app/internal/openinfra/ingest/route.ts` | OpenInfra snapshots from the reporters on the deployment's GPU servers (`POST`; ingest token, `404` while none is configured; see [OpenInfra](../operator/openinfra.md)) |
 
 Each published `/internal` path has a route file of its own. The prefix is
 shared with `/internal/verify-admin`, which authenticates a browser session by
@@ -214,7 +214,7 @@ The gateway receives every request header except the hop-by-hop ones, with
 handler frames the body itself. The caller's own `X-Forwarded-For` reaches the
 gateway unchanged, with no address added; Next fills in `X-Forwarded-For`,
 `-Proto` and `-Port` from the connection only when the caller sent none. Read
-[Behind the console](trusted-proxies-and-client-ips.md#behind-the-console)
+[Behind the console](../operator/trusted-proxies-and-client-ips.md#behind-the-console)
 before trusting them. When the caller hangs up, the gateway's request is
 cancelled at once.
 

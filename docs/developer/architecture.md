@@ -90,7 +90,7 @@ middlewares. From the outside in:
 1. `NoSniffMiddleware`: adds `X-Content-Type-Options: nosniff`.
 2. `HandoffMiddleware`: counts requests for a release handoff and refuses new
    ones with `503` once the process is sealed; see
-   [Handing traffic to a new gateway process](deployment.md#handing-traffic-to-a-new-gateway-process).
+   [Handing traffic to a new gateway process](../operator/deployment.md#handing-traffic-to-a-new-gateway-process).
 3. `RequestIdMiddleware`: the request id on every log line.
 4. `FallbackErrorMiddleware`: shapes errors nothing else handled.
 5. `KubernetesProxyTrustMiddleware`: discovers which proxies may report the
@@ -219,7 +219,7 @@ request adds at most $1,000; a larger cost is capped and logged as
 The ledger is per process, so limits hold within each worker but not across
 workers; production runs one. A shared spend mode, off unless an operator turns
 it on, keeps reservations in PostgreSQL for all processes; see
-[Shared accounting](accounting.md#shared-accounting).
+[Shared accounting](../operator/accounting.md#shared-accounting).
 
 A response cut off by the client or the request timeout is billed for what the
 upstream already did: its reported usage, or an estimate marked
@@ -247,7 +247,7 @@ its `extra_body` included, carries a `reasoning_effort` other than `none`, a
 `"effort": "none"` (`"exclude": true` only hides it), or a `thinking` object
 whose `type` is not `disabled`; a control that turns reasoning on outweighs one
 that turns it off. When the body carries none of these, the route's
-[`hides_reasoning`](adding-models.md#route-configuration) decides. The upstream
+[`hides_reasoning`](../operator/adding-models.md#route-configuration) decides. The upstream
 bills that reasoning as output but reports it only in the usage that ends the
 stream.
 
@@ -342,7 +342,7 @@ open circuit, then draws one by weight, biased away from endpoints busy with
 prefill. A 5-minute per-caller affinity keeps a conversation on the endpoint
 that holds its prefix cache. An admin can pin a request with `X-Route-Pin:
 <provider-or-endpoint-id>`; pinned requests never fall back. See
-[How `FixedRouter` picks an endpoint](routing.md#how-fixedrouter-picks-an-endpoint).
+[How `FixedRouter` picks an endpoint](../operator/routing.md#how-fixedrouter-picks-an-endpoint).
 
 ### 5. Dispatch, fallback, and the circuit breaker
 
@@ -357,7 +357,7 @@ Each `endpoint_id` has a circuit breaker
 (`apps/backend/routing/endpoint_health.py`). Client errors other than 408, 429,
 401 and 407 never trip it: 408 and 429 mean overload, and 401 and 407 reject the
 gateway's own credential. Thresholds and the per-caller rule are in
-[Endpoint health and circuit breaking](routing.md#endpoint-health-and-circuit-breaking).
+[Endpoint health and circuit breaking](../operator/routing.md#endpoint-health-and-circuit-breaking).
 
 ### 6. Logging
 
@@ -369,7 +369,7 @@ cost model.
 ## The routing engine in detail
 
 Diagrams are in
-[Router types and execution boundaries](routing.md#router-types-and-execution-boundaries).
+[Router types and execution boundaries](routing-internals.md#router-types-and-execution-boundaries).
 
 ### Routers and strategies
 
@@ -382,7 +382,7 @@ Diagrams are in
 `router` accepts `fixed` or `routewise`; any other name is refused when the
 catalog or routing policy is saved. Each strategy's params model sets
 `extra="forbid"`, so a typo in `router_params` is refused rather than ignored.
-To add one, see [Adding a routing strategy](routing.md#adding-a-routing-strategy).
+To add one, see [Adding a routing strategy](routing-internals.md#adding-a-routing-strategy).
 
 ### Two layers of "strategy"
 
@@ -405,14 +405,14 @@ ModelRouterRegistry ──▶ build_router()           → chooses WHICH ROUTER 
 once at startup, and only when `default_router` is `fixed`. A gateway with a
 database still runs it, but selects from the catalog weights plus Admin
 overrides, so the rewrite has no effect there; see
-[Routes excluded from selection](routing.md#routes-excluded-from-selection).
+[Routes excluded from selection](../operator/routing.md#routes-excluded-from-selection).
 
 ### Execution and composition
 
 Every router runs its chosen endpoint through a thin wrapper called a leaf. An
 experimental composition, `HybridRouter`, splits a model's routes into a local
 and a cloud pool; a model opts in with `router_params.hybrid_composition: true`.
-See [Hybrid composition](routing.md#hybrid-composition).
+See [Hybrid composition](routing-internals.md#hybrid-composition).
 
 ### `provider` versus `endpoint_id`
 
@@ -441,7 +441,7 @@ registry, first checking factories registered by
 | Module | Class | Covers |
 | --- | --- | --- |
 | `openai_compat.py` | `OpenAICompatAdapter` | Every OpenAI-compatible service, including local vLLM, SGLang, and Ollama. Local inference servers have no dedicated adapter |
-| `openrouter.py` | `OpenRouterAdapter` | OpenRouter; see [OpenRouter routes](adding-models.md#openrouter-routes) |
+| `openrouter.py` | `OpenRouterAdapter` | OpenRouter; see [OpenRouter routes](../operator/adding-models.md#openrouter-routes) |
 | `anthropic.py` | `AnthropicAdapter` | The Anthropic Messages API directly |
 | `claude.py` | `ClaudeAdapter` | Claude served through Google Vertex |
 | `gemini.py` | `GeminiAdapter` | The Gemini API |
@@ -485,7 +485,7 @@ Credentials are secret settings that documents reference as `${NAME}`.
 Admin route edits apply across backend processes without a restart, and
 requests in flight keep the router and feedback they started with. Catalog,
 routing-policy and alert-rule changes need a restart. See
-[Configuration](configuration.md) and the
+[Configuration](../operator/configuration.md) and the
 {download}`accepted design <../agents/specs/2026-11-08-database-only-configuration.md>`.
 
 ## Storage
@@ -498,7 +498,7 @@ the operational store because authentication reads it on every request.
 
 The schema comes only from the migrations in `apps/backend/migrations/`. A
 deploy applies them before restarting the backend, and the backend refuses to
-start on a database they have not reached; see [Database](database.md). Useful
+start on a database they have not reached; see [Database](../operator/database.md). Useful
 `api_logs` columns: `request_id`, `model_id`, `provider`, `served_model_id` and
 `served_endpoint_id` (what actually answered), `ttft_ms`, `latency_ms`, token
 counts, `cost_usd` (what the caller is billed) and `upstream_cost_usd` (what
@@ -506,7 +506,7 @@ the upstream reported).
 
 With `DB_ENABLED=false` the gateway reads its documents from environment
 values and still routes requests, without request logging or accounts. Stage 1
-of the [Quickstart](router-tutorial.md) runs this way.
+of the [Quickstart](../operator/router-tutorial.md) runs this way.
 
 ## Observability
 
@@ -526,12 +526,12 @@ There is no Prometheus exporter. The gateway reports through:
   webhook, set in **Admin → Settings → Alerts**. Thresholds come from
   `ALERT_RULES`. A channel change needs a restart unless the `alerts.runtime`
   live group is active; see
-  [Settings that apply without a restart](configuration.md#settings-that-apply-without-a-restart).
+  [Settings that apply without a restart](../operator/configuration.md#settings-that-apply-without-a-restart).
   The circuit breaker pages on `circuit_open` and on rejected upstream
   credentials, with a cooldown per endpoint.
 - **Alert history**, on when there is a database (`ALERT_HISTORY_ENABLED=false`
   turns it off), records every alert decision without changing what is sent;
-  see [Alert history](alert-history.md).
+  see [Alert history](../operator/alert-history.md).
 
 ## HTTP surface
 
@@ -539,9 +539,9 @@ There is no Prometheus exporter. The gateway reports through:
 | --- | --- | --- |
 | OpenAI-compatible inference | `POST /v1/chat/completions`, `POST /v1/completions`, `POST /completion`, `POST /v1/embeddings`, `POST /v1/responses`; `GET` and `DELETE /v1/responses/{id}` | API key |
 | Anthropic-compatible inference | `POST /v1/messages`, `POST /anthropic/v1/messages`, `…/count_tokens` | API key |
-| [Batch inference](batches.md) | `POST` and `GET /v1/batches`, `GET` and `DELETE /v1/batches/{id}`, `POST /v1/batches/{id}/cancel`, `POST /v1/batches/{id}/retry-failed`, `GET /v1/batches/{id}/results`, `GET /v1/batches/{id}/output.jsonl` | API key; creating a batch needs `BATCH_MIN_ROLE` (default `internal`) |
-| [Batch files](batches.md#batches-from-a-file) | `POST` and `GET /v1/files`, `GET` and `DELETE /v1/files/{id}`, `GET /v1/files/{id}/content` | API key; uploading needs `BATCH_MIN_ROLE` |
-| [Batch webhooks](batches.md#webhooks) | `GET`, `PUT` and `DELETE /v1/batch_webhook`, `GET /v1/batch_webhook/events` | API key; changing a webhook needs `BATCH_MIN_ROLE` |
+| [Batch inference](../user/batches.md) | `POST` and `GET /v1/batches`, `GET` and `DELETE /v1/batches/{id}`, `POST /v1/batches/{id}/cancel`, `POST /v1/batches/{id}/retry-failed`, `GET /v1/batches/{id}/results`, `GET /v1/batches/{id}/output.jsonl` | API key; creating a batch needs `BATCH_MIN_ROLE` (default `internal`) |
+| [Batch files](../user/batches.md#batches-from-a-file) | `POST` and `GET /v1/files`, `GET` and `DELETE /v1/files/{id}`, `GET /v1/files/{id}/content` | API key; uploading needs `BATCH_MIN_ROLE` |
+| [Batch webhooks](../user/batches.md#webhooks) | `GET`, `PUT` and `DELETE /v1/batch_webhook`, `GET /v1/batch_webhook/events` | API key; changing a webhook needs `BATCH_MIN_ROLE` |
 | Model catalog | `GET /v1/models`, `GET /models`, `GET /openrouter/models`, `GET /anthropic/v1/models` | Optional: a key only widens what is listed |
 | Balance probes | `GET /v1/usage`, `GET /v1/dashboard/billing/subscription`, `GET /v1/dashboard/billing/usage`, `GET /v1/dashboard/billing/credit_grants`, `GET /v1/sub2api/billing`, `GET /anthropic/user/balance` | API key; answers even when the quota is spent |
 | API key description | `GET /v1/key` | API key |
@@ -578,5 +578,5 @@ published `/internal` paths, and `apps/frontend/next.config.js` rewrites
 are [the public path table](public-path-table.md). The frontend has its own
 quality gates, separate from the Python `make` targets.
 
-Next: [Deployment Guide](deployment.md), [Installation](installation.md),
+Next: [Deployment Guide](../operator/deployment.md), [Installation](../operator/installation.md),
 [Contributing](contributing.md).

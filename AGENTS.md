@@ -76,7 +76,7 @@ client → FastAPI gateway (serving/) → routing engine (routing/) → adapter 
 
 [Architecture](docs/developer/architecture.md) explains adapters, `provider`
 versus `endpoint_id`, and the two kinds of strategy.
-[Routing](docs/developer/routing.md#router-types-and-execution-boundaries) explains routers,
+[Routing](docs/developer/routing-internals.md#router-types-and-execution-boundaries) explains routers,
 leaves and pools, and the
 [composable hybrid routing design](docs/agents/specs/2026-09-14-composable-hybrid-routing-design.zh.md)
 is their agreed contract, with the opt-in wiring and deferred work. The rules:
@@ -173,7 +173,7 @@ process reports whether it applied them. Preserve request ownership and
 feedback across those updates. Nothing reads or imports the old YAML files.
 See
 [the accepted design](docs/agents/specs/2026-11-08-database-only-configuration.md)
-and [configuration.md](docs/developer/configuration.md).
+and [configuration.md](docs/operator/configuration.md).
 
 ### 6.4 Tests: markers and tiers
 
@@ -236,7 +236,7 @@ gateway's side of its contracts (backend paths relative to
   with its secret and a random handle per user it gets a key on the account
   that handle is bound to (`application_accounts`), made the first time and
   never matched by email. See
-  [docs/developer/api-key-authorization.md](docs/developer/api-key-authorization.md).
+  [docs/operator/api-key-authorization.md](docs/operator/api-key-authorization.md).
 - Inference grants: `grants.py`, `grant_auth.py`,
   `servers/routers/agent_grants.py` (`/internal/agent-grants*`), the
   `/internal/*` lookups (`servers/routers/internal_lookups.py`,
@@ -277,7 +277,7 @@ of the contract (backend paths relative to `apps/backend/serving/`):
 
 openEval proposes and administrators start: the research credential never
 starts or widens an experiment. See
-[docs/developer/research-platform.md](docs/developer/research-platform.md) and
+[docs/operator/research-platform.md](docs/operator/research-platform.md) and
 the [design record](docs/agents/specs/2026-12-07-research-platform-contract-design.md).
 
 ## 7. Common tasks
@@ -300,8 +300,8 @@ Every skill follows these rules:
 | Debug a bug or test failure | [.agents/skills/debug/SKILL.md](.agents/skills/debug/SKILL.md) |
 | Address PR review / fix CI | [.agents/skills/check-pr/SKILL.md](.agents/skills/check-pr/SKILL.md) |
 | Follow one PR to readiness | [.agents/skills/babysit-pr/SKILL.md](.agents/skills/babysit-pr/SKILL.md) |
-| Add a new model or route | [docs/developer/adding-models.md](docs/developer/adding-models.md), and the items of its [checklist](docs/developer/adding-models.md#checklist-for-a-new-model) that apply, before the model or route serves users |
-| Add a local model (vLLM/SGLang/Ollama) | [docs/developer/add-local-model.md](docs/developer/add-local-model.md), then the same [checklist](docs/developer/adding-models.md#checklist-for-a-new-model) |
+| Add a new model or route | [docs/operator/adding-models.md](docs/operator/adding-models.md), and the items of its [checklist](docs/operator/adding-models.md#checklist-for-a-new-model) that apply, before the model or route serves users |
+| Add a local model (vLLM/SGLang/Ollama) | [docs/operator/add-local-model.md](docs/operator/add-local-model.md), then the same [checklist](docs/operator/adding-models.md#checklist-for-a-new-model) |
 | Run or operate the cloud agent | `docs/developer/operations.md` in [cloud-agent](https://github.com/HarvardMadSys/cloud-agent) |
 
 ## 8. Local subsystem guidance
