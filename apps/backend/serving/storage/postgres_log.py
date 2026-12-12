@@ -23,6 +23,7 @@ from serving.storage import (
     daily_activity_rollup,
     experiment_store,
     log_content,
+    user_active_hours,
     user_activity,
     user_usage_rollup,
 )
@@ -119,6 +120,10 @@ USER_USAGE_CACHE_ENTRIES = 4096
 #: their timeout is kept as well, rather than read again at once.
 USER_ACTIVITY_CACHE_TTL_SEC = 60.0
 
+#: How long a user's active hours (``get_user_active_hours``) are answered from
+#: memory, per user, period and time zone: as long as the activity above.
+USER_ACTIVE_HOURS_CACHE_TTL_SEC = 60.0
+
 #: How long a duplicate-account scan's result is reused for the same window and
 #: bounds: repeated clicks and a second administrator cost one scan, not two.
 DUPLICATE_SCAN_CACHE_TTL_SEC = 30.0
@@ -183,6 +188,9 @@ class PostgresLogStore(LogStore):
         )
         self._user_activity: SingleFlightCache[dict[str, Any]] = SingleFlightCache(
             USER_ACTIVITY_CACHE_TTL_SEC, max_entries=USER_USAGE_CACHE_ENTRIES
+        )
+        self._user_active_hours: SingleFlightCache[dict[str, Any]] = SingleFlightCache(
+            USER_ACTIVE_HOURS_CACHE_TTL_SEC, max_entries=USER_USAGE_CACHE_ENTRIES
         )
         # A window's scan, by its ``days``: a report's other bounds only
         # filter it. Few are kept, since each holds the whole scan.
@@ -702,6 +710,31 @@ class PostgresLogStore(LogStore):
         # A history read, as the usage above.
         async with history_read_connection(self.pool) as conn:
             return await user_activity.fetch_activity(conn, user_id, days)
+
+    async def get_user_active_hours(
+        self, user_id: str, days: int, timezone: str = "UTC"
+    ) -> dict[str, Any]:
+        """Return the user's requests by weekday and hour (:mod:`.user_active_hours`).
+
+        The answer is kept for :data:`USER_ACTIVE_HOURS_CACHE_TTL_SEC` per user,
+        period and time zone, and concurrent calls for the same share one read.
+        """
+        if not user_active_hours.is_timezone_name(timezone):
+            # Counted in UTC whatever its spelling: one cache entry, not one per string.
+            timezone = user_active_hours.DEFAULT_TIMEZONE
+        hours = await self._user_active_hours.get(
+            (user_id, days, timezone),
+            lambda: self._read_user_active_hours(user_id, days, timezone),
+        )
+        # Callers get their own copy: the cached one answers the next caller.
+        return copy.deepcopy(hours)
+
+    async def _read_user_active_hours(
+        self, user_id: str, days: int, timezone: str
+    ) -> dict[str, Any]:
+        # A history read, as the usage above.
+        async with history_read_connection(self.pool) as conn:
+            return await user_active_hours.fetch_active_hours(conn, user_id, days, timezone)
 
     async def get_batch_usage(
         self,

@@ -134,6 +134,7 @@ on the `issue tracker <https://github.com/HarvardMadSys/hybridInference/issues>`
    :caption: Operator Guide: Understanding Your Users
 
    operator/usage-insights
+   operator/active-hours
    operator/automation-score
    operator/user-portraits
    operator/user-tags
