@@ -9,7 +9,7 @@ import aiohttp
 import pytest
 
 from serving.adapters.base import ModelConfig
-from serving.adapters.key_pool import KeyPoolExhausted
+from serving.adapters.key_pool import KeyPoolEmpty, KeyPoolExhausted, KeyPoolRoleRestricted
 from serving.adapters.openai_compat import OpenAICompatAdapter, _key_pool_provider_label
 from serving.adapters.processors import (
     DefaultProcessor,
@@ -100,17 +100,30 @@ def test_key_pool_provider_label_falls_back_to_route_metadata_and_base_url():
     assert _key_pool_provider_label(malformed_config) == "minimax-fast:broken-api"
 
 
+#: What an emptied pool says, for the operator who has to add a key.
+_NO_KEY = r"No API key is configured for provider 'openai_compat': add one in Admin"
+
+
+async def _send_through_pool(adapter: OpenAICompatAdapter, *, stream: bool) -> None:
+    """Send one request through the adapter's pooled path, as chat or as a stream."""
+    url = "http://mock.local/v1/chat/completions"
+    payload = {"model": "glm-4.7-flash"}
+    if stream:
+        async for _ in adapter._open_stream_with_pool(url, payload):
+            pass
+    else:
+        await adapter._post_with_pool(url, payload)
+
+
 @pytest.mark.asyncio
 async def test_post_with_pool_raises_clear_error_when_pool_empty():
     adapter = _make_adapter(processor="default", api_keys=["sk-one"])
     assert adapter._key_pool is not None
     adapter._key_pool.remove_key("sk-one")
 
-    with pytest.raises(KeyPoolExhausted, match="No active API keys"):
-        await adapter._post_with_pool(
-            "http://mock.local/v1/chat/completions",
-            {"model": "glm-4.7-flash"},
-        )
+    with pytest.raises(KeyPoolEmpty, match=_NO_KEY):
+        await _send_through_pool(adapter, stream=False)
+    adapter.http.json_post.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -119,12 +132,44 @@ async def test_stream_with_pool_raises_clear_error_when_pool_empty():
     assert adapter._key_pool is not None
     adapter._key_pool.remove_key("sk-one")
 
-    with pytest.raises(KeyPoolExhausted, match="No active API keys"):
-        async for _ in adapter._open_stream_with_pool(
-            "http://mock.local/v1/chat/completions",
-            {"model": "glm-4.7-flash"},
-        ):
-            pass
+    with pytest.raises(KeyPoolEmpty, match=_NO_KEY):
+        await _send_through_pool(adapter, stream=True)
+    adapter.http.stream_post.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["post", "stream"])
+async def test_pre_flight_says_empty_only_once_no_key_is_left(stream):
+    """The pre-flight check types its refusal as ``KeyPool.acquire`` does.
+
+    A free caller with no key of its own while a pro-reserved key is healthy is
+    tier-restricted; with that key muted too, the pool is exhausted (429, issue
+    #1440). Neither is ``KeyPoolEmpty``: the pool still holds a key. Only once
+    the last one is removed is it.
+    """
+    from serving.utils import context as req_ctx
+
+    adapter = _make_adapter(processor="default", api_keys=["sk-shared", "sk-reserved"])
+    pool = adapter._key_pool
+    assert pool is not None
+    pool.set_key_min_role("sk-reserved", "pro")
+    pool.remove_key("sk-shared")
+
+    with req_ctx.push(**{req_ctx.USER_ROLE: "free"}):
+        with pytest.raises(KeyPoolRoleRestricted) as restricted:
+            await _send_through_pool(adapter, stream=stream)
+        assert not isinstance(restricted.value, KeyPoolEmpty)
+
+        pool._keys[1].cooldown_until = float("inf")
+        with pytest.raises(KeyPoolExhausted) as muted:
+            await _send_through_pool(adapter, stream=stream)
+        assert type(muted.value) is KeyPoolExhausted
+
+        pool.remove_key("sk-reserved")
+        with pytest.raises(KeyPoolEmpty, match=_NO_KEY):
+            await _send_through_pool(adapter, stream=stream)
+    adapter.http.json_post.assert_not_called()
+    adapter.http.stream_post.assert_not_called()
 
 
 @pytest.mark.asyncio

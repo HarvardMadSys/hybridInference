@@ -154,7 +154,8 @@ class KeyPoolExhausted(Exception):
 
     Either every key is in cooldown or already tried by this request, or the
     ones still usable are all reserved for a higher tier than the caller holds
-    (see ``KeyPoolRoleRestricted``).
+    (see ``KeyPoolRoleRestricted``), or the pool holds no key at all (see
+    ``KeyPoolEmpty``).
     """
 
 
@@ -173,6 +174,38 @@ class KeyPoolRoleRestricted(KeyPoolExhausted):
     Anthropic surface, the router's fallback chain) keep their behavior without
     change; only the health-accounting log label looks for the distinction.
     """
+
+
+class KeyPoolEmpty(KeyPoolExhausted):
+    """The pool holds no key at all, so it has nothing to send for anyone.
+
+    Every slot is removed: an administrator deleted or disabled the provider's
+    last key, or the route may no longer send requests without one (see
+    ``dynamic_keys``). No caller's role, cooldown or exclusion has anything to
+    do with it, and waiting does not help, so the surfaces answer 503 where the
+    other exhaustion cases answer 429 (a client told it was rate-limited would
+    back off and retry against a route that cannot serve until a key is added).
+    Like the other subtypes it is raised before anything is sent, so endpoint
+    health does not count it, and the route serves again as soon as a key is
+    added for the provider.
+
+    Subclasses ``KeyPoolExhausted`` so the router's fallback chain and every
+    handler written for the parent keep working: a model with another usable
+    route still falls back to it.
+    """
+
+    @classmethod
+    def for_provider(cls, provider_label: str) -> KeyPoolEmpty:
+        """Return the error for *provider_label*, worded for the operator who must fix it.
+
+        Names the provider, as the other key-pool errors do: the text goes to
+        logs and operator surfaces, and the client-facing scrubbers replace it
+        (``serving.exceptions.scrub_error_for_user``).
+        """
+        return cls(
+            f"No API key is configured for provider {provider_label!r}: "
+            "add one in Admin → Routing → Providers"
+        )
 
 
 @dataclass
@@ -457,6 +490,8 @@ class KeyPool:
         of sending its next request back to the one that just failed.
 
         Raises:
+            KeyPoolEmpty: if the pool holds no key at all, whatever the caller's
+                role or exclusions.
             KeyPoolExhausted: if every key the caller may use is in cooldown or
                 excluded (or the caller may use none at all). Exhaustion caused
                 by *exclude* is always this plain class, never the health-exempt
@@ -520,6 +555,12 @@ class KeyPool:
                     raise KeyPoolExhausted(
                         prefix + "every key the caller may use was already tried by this request"
                     )
+                # Not one key left for anyone (see ``KeyPoolEmpty``). Asked
+                # before the questions below, which are about keys the pool
+                # holds: no cooldown ends it and no tier change helps, so it is
+                # a configuration problem, not a rate limit.
+                if all(state.removed for state in self._keys):
+                    raise KeyPoolEmpty.for_provider(self._provider_label)
                 # Nothing usable even ignoring exclusions. Now the original
                 # question stands: "this endpoint is down" or "this endpoint has
                 # nothing for your tier"? If an unrestricted caller could still be

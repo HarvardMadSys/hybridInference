@@ -13,7 +13,7 @@ from pydantic import ValidationError
 
 from routing.endpoints import endpoint_id_for_config
 from serving.accounting import Money, get_accounting_policy
-from serving.adapters.key_pool import KeyPoolExhausted
+from serving.adapters.key_pool import KeyPoolEmpty, KeyPoolExhausted
 from serving.batch.attempts import note_request_id, observe_billing
 from serving.config.batch_routes import batch_embedding_adapter, batch_route_refusal
 from serving.config.runtime_settings import get_runtime_settings
@@ -595,18 +595,25 @@ async def execute_embeddings(
         # clients back off for the mute window and the burst stays out of the
         # failed-request rule, instead of filing it as a 500 outage
         # (issue #1440; the anthropic surface maps the same condition to 429).
-        logger.warning(f"Embedding request rate-limited for model={model}: key pool exhausted")
+        # A pool holding no key at all is another matter: no wait fixes it, so
+        # the model is unavailable (503) until a key is added for its provider.
+        no_key = isinstance(exc, KeyPoolEmpty)
+        key_pool_status = 503 if no_key else 429
+        if no_key:
+            logger.warning(f"Embedding request refused for model={model}: no API key configured")
+        else:
+            logger.warning(f"Embedding request rate-limited for model={model}: key pool exhausted")
         req_ctx.publish_upstream_provider(provider)
         _schedule_log(
             provider=provider,
             endpoint_id=endpoint_id,
-            status_code=429,
+            status_code=key_pool_status,
             response=None,
             usage=None,
             pricing=None,
             error=format_exception_for_db(exc),
         )
-        raise HTTPException(429, "Embedding service error") from exc
+        raise HTTPException(key_pool_status, "Embedding service error") from exc
     except Exception as exc:
         logger.error(f"Embedding request failed for model={model}: {exc}")
         # Reached only after dispatch, so an upstream is always attributable here

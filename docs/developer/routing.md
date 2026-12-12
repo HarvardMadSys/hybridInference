@@ -565,8 +565,15 @@ The catalog's `required_role` decides what a user may call; a key's
 - `KeyPool` (`apps/backend/serving/adapters/key_pool.py`) hides reserved keys
   from callers below their role and offers the most reserved keys first.
 - A caller with no usable key gets `KeyPoolExhausted`, and the router fails
-  over. When the pool could still serve a higher tier, the refusal is
-  `KeyPoolRoleRestricted` and does not count against the endpoint's health.
+  over; with no route left, the client gets 429. When the pool could still
+  serve a higher tier, the refusal is `KeyPoolRoleRestricted`. Neither counts
+  against the endpoint's health, since nothing was sent.
+- A route whose provider has no key left at all, because its last key was
+  deleted or disabled, refuses every caller with `KeyPoolEmpty`. The router
+  fails over in the same way, and health is not charged either, but with no
+  route left the client gets 503: waiting does not help until a key is added
+  in **Admin → Routing → Providers**, and the route serves again once one is,
+  without a restart. The refusal is logged as `key_pool_empty_skip_breaker`.
 - `/v1/messages` picks the first adapter holding a key the caller may spend.
 - Requests with no user identity (probes, warmups) are unrestricted.
 

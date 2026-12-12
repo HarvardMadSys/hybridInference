@@ -2357,6 +2357,110 @@ async def test_key_pool_exhausted_returns_429_rate_limit(anthropic_test_client, 
     assert r.headers.get("retry-after") == str(int(KeyPool.MUTE_SECONDS))
 
 
+def _empty_the_openai_route_pool(router) -> None:
+    """Delete the provider's last key from the ``glm-4.7`` route, as Admin leaves it.
+
+    The route is a real ``OpenAICompatAdapter``; any request it sent would reach
+    the patched HTTP client, which refuses.
+    """
+    adapter = router.routes[OPENAI_MODEL].adapters[0][0]
+    pool = adapter.ensure_key_pool()
+    assert pool is not None
+    pool.remove_key("zai-test")
+
+
+def _refuse_every_send(monkeypatch) -> list[str]:
+    """Patch every way the HTTP client sends, recording any call; return the record."""
+    from serving.http import AsyncHTTPClient
+
+    sent: list[str] = []
+
+    async def refuse_post(self, url, *args, **kwargs):
+        sent.append(url)
+        raise AssertionError("nothing may be sent without a key")
+
+    def refuse_stream(self, url, *args, **kwargs):
+        sent.append(url)
+        raise AssertionError("nothing may be sent without a key")
+
+    monkeypatch.setattr(AsyncHTTPClient, "json_post", refuse_post)
+    monkeypatch.setattr(AsyncHTTPClient, "json_post_with_retry", refuse_post)
+    monkeypatch.setattr(AsyncHTTPClient, "stream_post", refuse_stream)
+    return sent
+
+
+@pytest.mark.asyncio
+async def test_a_route_with_no_key_left_returns_503_not_429(
+    anthropic_test_client, anthropic_compat_router, monkeypatch
+):
+    """No key configured at all is unavailability, not a rate limit.
+
+    503 overloaded_error, with no Retry-After: no wait brings a key back the way
+    the mute window brings back a muted one. The message names no provider.
+    """
+    _empty_the_openai_route_pool(anthropic_compat_router)
+    sent = _refuse_every_send(monkeypatch)
+    captured: dict = {}
+    monkeypatch.setattr(
+        anthropic_messages, "_schedule_log_store_task", lambda log_store, **kw: captured.update(kw)
+    )
+
+    body = {
+        "model": OPENAI_MODEL,
+        "max_tokens": 50,
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    r = await anthropic_test_client.post("/v1/messages", json=body, headers=_auth())
+
+    assert r.status_code == 503
+    err = r.json()
+    assert err["error"]["type"] == "overloaded_error"
+    assert "retry-after" not in r.headers
+    assert "zai" not in err["error"]["message"].lower()
+    assert sent == []
+    assert captured["status_code"] == 503
+    assert "No API key is configured for provider 'zai'" in captured["operator_error"]
+
+
+@pytest.mark.asyncio
+async def test_a_stream_on_a_route_with_no_key_left_ends_in_overloaded_error(
+    anthropic_test_client, anthropic_compat_router, monkeypatch
+):
+    """The streamed answer's error event says the same as the plain one: 503, not 429."""
+    _empty_the_openai_route_pool(anthropic_compat_router)
+    sent = _refuse_every_send(monkeypatch)
+    captured: dict = {}
+    monkeypatch.setattr(
+        anthropic_messages, "_schedule_log_store_task", lambda log_store, **kw: captured.update(kw)
+    )
+
+    body = {
+        "model": OPENAI_MODEL,
+        "max_tokens": 50,
+        "stream": True,
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    collected = b""
+    async with anthropic_test_client.stream(
+        "POST", "/v1/messages", json=body, headers=_auth()
+    ) as r:
+        assert r.status_code == 200
+        async for raw in r.aiter_bytes():
+            collected += raw
+
+    events = [
+        json.loads(line.removeprefix(b"data: "))
+        for line in collected.splitlines()
+        if line.startswith(b"data: ")
+    ]
+    (error,) = [event["error"] for event in events if event.get("type") == "error"]
+    assert error["type"] == "overloaded_error"
+    assert "zai" not in error["message"].lower()
+    assert sent == []
+    assert captured["status_code"] == 503
+    assert "No API key is configured for provider 'zai'" in captured["operator_error"]
+
+
 @pytest.mark.asyncio
 async def test_dict_detail_error_wrapped_in_anthropic_envelope():
     """C8: a pre-shaped dict error on the Anthropic surface gets the Anthropic envelope."""

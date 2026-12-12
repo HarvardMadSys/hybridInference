@@ -1445,14 +1445,30 @@ msgstr ""
 "`KeyPool`（`apps/backend/serving/adapters/key_pool.py`）对角色不够的调用方隐藏预留的 "
 "key，并优先提供预留级别最高的 key。"
 
-#: ../developer/routing.md:538
+#: ../developer/routing.md:567
 msgid ""
 "A caller with no usable key gets `KeyPoolExhausted`, and the router fails"
-" over. When the pool could still serve a higher tier, the refusal is "
-"`KeyPoolRoleRestricted` and does not count against the endpoint's health."
+" over; with no route left, the client gets 429. When the pool could still"
+" serve a higher tier, the refusal is `KeyPoolRoleRestricted`. Neither "
+"counts against the endpoint's health, since nothing was sent."
 msgstr ""
-"没有可用 key 的调用方会得到 `KeyPoolExhausted`，router 随即回退。如果这个池仍能为更高层级服务，拒绝就是 "
-"`KeyPoolRoleRestricted`，不会计入端点的健康状态。"
+"没有可用 key 的调用方会得到 `KeyPoolExhausted`，router 随即回退；没有别的路由可用时，客户端收到 "
+"429。如果这个池仍能为更高层级服务，拒绝就是 `KeyPoolRoleRestricted`。两者都不计入端点的健康状态，因为请求根本没有发出。"
+
+#: ../developer/routing.md:571
+msgid ""
+"A route whose provider has no key left at all, because its last key was "
+"deleted or disabled, refuses every caller with `KeyPoolEmpty`. The router"
+" fails over in the same way, and health is not charged either, but with "
+"no route left the client gets 503: waiting does not help until a key is "
+"added in **Admin → Routing → Providers**, and the route serves again once"
+" one is, without a restart. The refusal is logged as "
+"`key_pool_empty_skip_breaker`."
+msgstr ""
+"如果路由所属的 provider 一个 key 都不剩（最后一个 key 被删除或停用），这条路由会以 `KeyPoolEmpty` "
+"拒绝所有调用方。router 同样随即回退，也不计入健康状态，但没有别的路由可用时客户端收到 503：在 **Admin → "
+"Routing → Providers** 中添加 key 之前，等待也无济于事；添加之后，这条路由无需重启即可恢复服务。这种拒绝记录为 "
+"`key_pool_empty_skip_breaker`。"
 
 #: ../developer/routing.md:541
 msgid "`/v1/messages` picks the first adapter holding a key the caller may spend."

@@ -15,7 +15,7 @@ import aiohttp
 
 from routing.engine_wait import EngineWaitExpired
 from routing.usage_limit import MIN_ALERT_GAP, detect_usage_limit
-from serving.adapters.key_pool import KeyPoolExhausted, KeyPoolRoleRestricted
+from serving.adapters.key_pool import KeyPoolEmpty, KeyPoolExhausted, KeyPoolRoleRestricted
 from serving.adapters.upstream_limiter import UpstreamSaturated
 from serving.config.app_config import config_value
 from serving.exceptions import (
@@ -326,6 +326,14 @@ def _uncharged_failure_event(exc: BaseException) -> str | None:
         # rather than per-router so the FixedRouter, RouteWise and hedging
         # paths all inherit it.
         return "role_restricted_skip_breaker"
+    if isinstance(exc, KeyPoolEmpty):
+        # The endpoint's pool holds no key at all, typically because the
+        # provider's last key was deleted or disabled. Nothing was sent, so it
+        # says nothing about the endpoint, and charging it would open the
+        # circuit and hold the route out for a cooldown after a key is added.
+        # A label of its own so operators can tell a missing key from muted
+        # ones; the key-pool exhaustion burst rule counts both.
+        return "key_pool_empty_skip_breaker"
     if isinstance(exc, KeyPoolExhausted):
         # Every key this endpoint could use is muted (the tail of a provider
         # 429/auth storm), removed, or already tried by this request, so

@@ -1399,15 +1399,25 @@ class ClientErrorBurstRule:
         )
 
 
+#: The registry's log events for a key-pool refusal this rule counts
+#: (``routing.endpoint_health``): every key the caller may use muted or tried,
+#: and a pool holding no key at all. Tier-reserved refusals are left out: that
+#: pool is serving the tiers its keys are reserved for. A tuple, so a record
+#: whose ``event`` is unhashable is compared rather than raising.
+_KEY_POOL_REFUSAL_EVENTS = ("key_pool_exhausted_skip_breaker", "key_pool_empty_skip_breaker")
+
+
 class KeyPoolExhaustionBurstRule:
     """Alert when one endpoint's key-pool refusals pile up past the breaker.
 
     Fires when more than ``threshold_count`` ``key_pool_exhausted_skip_breaker``
-    events arrive for a single endpoint within ``window_sec``. The breaker
-    exemption is intentional: exhaustion happens before an upstream dispatch, so
-    it is not endpoint failure evidence. Provider-wide 402/403 incidents are also
-    exempt as client errors, which makes this rule their alerting surface after
-    the circuit no longer opens on the exhaustion echo.
+    or ``key_pool_empty_skip_breaker`` events arrive for a single endpoint
+    within ``window_sec``. The breaker exemption is intentional: exhaustion
+    happens before an upstream dispatch, so it is not endpoint failure evidence.
+    Provider-wide 402/403 incidents are also exempt as client errors, which makes
+    this rule their alerting surface after the circuit no longer opens on the
+    exhaustion echo; and a route left with no key at all fails over to the
+    model's other routes, so this rule may be the only alert it raises.
 
     **Per endpoint**, in both the count and the incident key, because the page it
     stands in for -- ``circuit_open:<endpoint>`` -- was per endpoint. One shared
@@ -1429,7 +1439,7 @@ class KeyPoolExhaustionBurstRule:
         """Track breaker-exempt key-pool refusals per endpoint and alert on a burst."""
         if not self._cfg.enabled:
             return
-        if getattr(record, "event", None) != "key_pool_exhausted_skip_breaker":
+        if getattr(record, "event", None) not in _KEY_POOL_REFUSAL_EVENTS:
             return
         # ``record_failure`` always names the endpoint; the fallback only keeps a
         # malformed record from raising or from sharing a key with a real one.
@@ -1451,8 +1461,10 @@ class KeyPoolExhaustionBurstRule:
                     "key-pool exhaustion happens before an upstream dispatch and bypasses "
                     "the circuit breaker by design. Provider-wide 402/403 incidents can "
                     "produce these refusals without a circuit-open alert; inspect "
-                    "key-pool mutes and recent upstream statuses in logs. Endpoints "
-                    "sharing these keys are counted and paged separately"
+                    "key-pool mutes and recent upstream statuses in logs. A route whose "
+                    "provider has no key left logs key_pool_empty_skip_breaker and refuses "
+                    "every request until a key is added in Admin → Routing → Providers. "
+                    "Endpoints sharing these keys are counted and paged separately"
                 ),
             }
 

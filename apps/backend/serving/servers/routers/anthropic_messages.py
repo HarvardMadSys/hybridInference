@@ -68,7 +68,7 @@ from serving.adapters.dispatch_watch import (
     hidden_reasoning_rate,
 )
 from serving.adapters.engine_admission import admission_context
-from serving.adapters.key_pool import KeyPool, KeyPoolExhausted
+from serving.adapters.key_pool import KeyPool, KeyPoolEmpty, KeyPoolExhausted
 from serving.adapters.reasoning_effort import (
     ReasoningEffortRefused,
     effort_contract,
@@ -1169,8 +1169,8 @@ def _pick_adapter_for_role(adapters, user_role: str):
 
     Falls back to the first candidate when none can serve the role, so the
     resulting error is the same one the caller would have seen before: the
-    request is genuinely unservable, and the adapter raises the 429 the handler
-    already maps.
+    request is genuinely unservable, and the adapter raises the key-pool error
+    the handler already maps (429, or 503 when the pool holds no key at all).
     """
     for entry in adapters:
         candidate = entry[0]
@@ -3929,15 +3929,21 @@ async def execute_messages(
                 }
                 yield f"event: error\ndata: {json.dumps(err)}\n\n".encode()
             except KeyPoolExhausted as exc:
+                # A route with no key at all is unavailable until one is added,
+                # not rate-limited: 503 overloaded_error, as for an open circuit.
+                no_key = isinstance(exc, KeyPoolEmpty)
                 stream_failed = True
                 stream_exception = exc
-                stream_status_code = 429
-                stream_error_message = scrub_error_for_user(None, request_id, 429)
+                stream_status_code = 503 if no_key else 429
+                stream_error_message = scrub_error_for_user(None, request_id, stream_status_code)
                 stream_error_operator = operator_safe_error(exc)
-                logger.warning(f"[{request_id}] Streaming dispatch failed: key pool exhausted")
+                logger.warning(
+                    f"[{request_id}] Streaming dispatch failed: "
+                    + ("no API key configured" if no_key else "key pool exhausted")
+                )
                 # The registry filters this pre-dispatch refusal out of the
-                # breaker and emits key_pool_exhausted_skip_breaker; nothing was
-                # sent upstream.
+                # breaker and emits key_pool_exhausted_skip_breaker (or
+                # key_pool_empty_skip_breaker); nothing was sent upstream.
                 _record_dispatch_failure(
                     dispatch_endpoint_id,
                     reason="messages_stream_exception",
@@ -3947,7 +3953,7 @@ async def execute_messages(
                 err = {
                     "type": "error",
                     "error": {
-                        "type": "rate_limit_error",
+                        "type": _ERROR_TYPE_BY_STATUS[stream_status_code],
                         "message": stream_error_message,
                     },
                 }
@@ -4313,8 +4319,16 @@ async def execute_messages(
             upstream_status=exc.status,
         )
     except KeyPoolExhausted as exc:
-        error_message = scrub_error_for_user(None, request_id, 429)
-        logger.warning(f"[{request_id}] Adapter messages() failed: key pool exhausted")
+        # A route with no key at all is unavailable until one is added, not
+        # rate-limited: 503, and no Retry-After, since no wait brings a key back
+        # the way the mute window brings back a muted one.
+        no_key = isinstance(exc, KeyPoolEmpty)
+        key_pool_status = 503 if no_key else 429
+        error_message = scrub_error_for_user(None, request_id, key_pool_status)
+        logger.warning(
+            f"[{request_id}] Adapter messages() failed: "
+            + ("no API key configured" if no_key else "key pool exhausted")
+        )
         _record_dispatch_failure(
             dispatch_endpoint_id,
             reason="messages_exception",
@@ -4323,13 +4337,12 @@ async def execute_messages(
         )
         _log_and_observe_ns_failure(
             exc,
-            status_code=429,
+            status_code=key_pool_status,
             error_message=error_message,
             operator_error=operator_safe_error(exc),
         )
-        return _messages_error(
-            429, error_message, headers={"retry-after": str(int(KeyPool.MUTE_SECONDS))}
-        )
+        retry_after = None if no_key else {"retry-after": str(int(KeyPool.MUTE_SECONDS))}
+        return _messages_error(key_pool_status, error_message, headers=retry_after)
     except UpstreamSaturated as exc:
         saturated_status = 503 if isinstance(exc, EngineDeclined) else 429
         error_message = scrub_error_for_user(None, request_id, saturated_status)

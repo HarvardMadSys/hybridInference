@@ -8,19 +8,28 @@ default — while the ``anthropic_messages`` surface answers the same condition
 with a deliberate 429 so clients back off instead of hammering retries for the
 whole mute window (``KeyPoolExhausted`` mutes clear in 20s; see key_pool).
 These tests pin the 429 mapping on the remaining surfaces.
+
+A pool that holds no key at all (``KeyPoolEmpty``: the provider's last key was
+deleted or disabled) is the exception: no wait brings a key back, so it answers
+503, and a client is not told it was rate-limited.
 """
 
 from __future__ import annotations
 
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
 
-from routing.routers import AllCircuitsOpenError
-from serving.adapters.key_pool import KeyPoolExhausted, KeyPoolRoleRestricted
+from routing.routers import AllCircuitsOpenError, FixedRouter
+from serving.adapters.base import ModelConfig
+from serving.adapters.key_pool import KeyPoolEmpty, KeyPoolExhausted, KeyPoolRoleRestricted
+from serving.adapters.openai_compat import OpenAICompatAdapter
 from serving.servers.routers.completions_stream import _extract_exception_status_code
 from serving.servers.routers.routing_info import _status_code_from_exception
+from tests.fixtures.completions import _wait_for_db_log_kwargs
 
 
 @pytest.mark.parametrize(
@@ -30,6 +39,8 @@ from serving.servers.routers.routing_info import _status_code_from_exception
         # ``KeyPoolRoleRestricted`` subclasses ``KeyPoolExhausted`` and is a
         # rate-limit-shaped answer for the caller it shuts out.
         pytest.param(KeyPoolRoleRestricted("reserved for pro"), 429, id="role-restricted"),
+        # No key left at all: no wait helps, so not a rate limit.
+        pytest.param(KeyPoolEmpty.for_provider("zai"), 503, id="no-key-configured"),
         pytest.param(AllCircuitsOpenError("all open"), 503, id="all-circuits-open-still-503"),
     ],
 )
@@ -53,6 +64,86 @@ def test_extract_exception_status_code_real_status_still_wins():
 def test_status_code_from_exception_key_pool_exhausted_is_429():
     assert _status_code_from_exception(KeyPoolExhausted("all keys muted")) == 429
     assert _status_code_from_exception(KeyPoolRoleRestricted("reserved for pro")) == 429
+
+
+def test_status_code_from_exception_no_key_configured_is_503():
+    assert _status_code_from_exception(KeyPoolEmpty.for_provider("zai")) == 503
+
+
+# ---------------------------------------------------------------------------
+# Chat completions, plain and streamed, through the real router and adapter: a
+# route whose provider's last key was deleted.
+# ---------------------------------------------------------------------------
+
+
+def _emptied_route(model: str) -> OpenAICompatAdapter:
+    """A real route whose provider's only key was deleted, so its pool holds none."""
+    adapter = OpenAICompatAdapter(
+        ModelConfig(
+            id=model,
+            name=model,
+            provider="zai",
+            base_url="https://example-zai.test/v1",
+            provider_model_id=model,
+            api_keys=["zai-deleted-key"],
+        )
+    )
+    # Nothing may be sent without a key: any call would be a bug.
+    adapter.http = MagicMock()
+    assert adapter._key_pool is not None
+    adapter._key_pool.remove_key("zai-deleted-key")
+    return adapter
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["plain", "streamed"])
+async def test_chat_completions_with_no_key_configured_answer_503(
+    monkeypatch, mock_db_logger, mock_log_store, stream
+):
+    from serving.config.settings import get_settings
+    from serving.servers.deps import AppServices
+    from serving.servers.middleware.error import install_error_handlers
+    from serving.servers.routers import completions
+
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    monkeypatch.setattr("serving.servers.auth.is_user_auth_enabled", lambda: False)
+    get_settings.cache_clear()
+    router = FixedRouter()
+    adapter = _emptied_route("glm-test")
+    router.register_route("glm-test", [(adapter, 1.0)])
+    app = FastAPI()
+    app.state.services = AppServices(
+        router=router, db_logger=mock_db_logger, log_store=mock_log_store
+    )
+    install_error_handlers(app)
+    app.include_router(completions.router)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "glm-test",
+                "messages": [{"role": "user", "content": "Hi"}],
+                "stream": stream,
+            },
+        )
+    get_settings.cache_clear()
+
+    # Streamed too: the refusal comes back before a byte is sent.
+    assert response.status_code == 503
+    error = response.json()["error"]
+    assert error["code"] == 503
+    # The client is not told it was rate-limited, nor which provider serves it.
+    assert "Rate limit" not in error["message"]
+    assert "zai" not in error["message"].lower()
+    adapter.http.json_post.assert_not_called()
+    adapter.http.stream_post.assert_not_called()
+    # The request log keeps the status the client saw and the operator's text.
+    logged = await _wait_for_db_log_kwargs(mock_log_store)
+    assert logged is not None
+    assert logged["status_code"] == 503
+    assert "KeyPoolEmpty" in logged["error"]
+    assert "No API key is configured for provider 'zai'" in logged["error"]
 
 
 # ---------------------------------------------------------------------------
@@ -179,3 +270,25 @@ async def test_embeddings_key_pool_exhausted_answers_429():
     # burst as a 500 outage.
     assert len(logger.calls) == 1
     assert logger.calls[0][1]["status_code"] == 429
+
+
+@pytest.mark.asyncio
+async def test_embeddings_with_no_key_configured_answers_503():
+    import asyncio
+
+    adapter = _FakeAdapter(raises=KeyPoolEmpty.for_provider("fake-provider"))
+    logger = _CapturingLogger()
+    app = _build_app(adapter, logger)
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post(
+            "/v1/embeddings", json={"model": "emb-model", "input": "hello"}
+        )
+    await asyncio.sleep(0.05)
+
+    # No wait brings a key back, so not the 429 a muted pool answers with.
+    assert response.status_code == 503
+    assert "fake-provider" not in response.text
+    assert len(logger.calls) == 1
+    assert logger.calls[0][1]["status_code"] == 503
+    assert "KeyPoolEmpty" in logger.calls[0][1]["error"]
