@@ -831,7 +831,9 @@ class PostgresLogStore(LogStore):
         if not user_ids:
             return {}
         async with self.pool.acquire() as conn:
-            metrics = await user_usage_rollup.fetch_metrics(conn, user_ids)
+            metrics = await user_usage_rollup.fetch_metrics(
+                conn, user_ids, user_usage_rollup.TURN_METRICS
+            )
         return {uid: user_usage_rollup.turn_averages(m) for uid, m in metrics.items()}
 
     async def get_bulk_user_ask_question_fractions(
@@ -854,7 +856,9 @@ class PostgresLogStore(LogStore):
         if not user_ids:
             return {}
         async with self.pool.acquire() as conn:
-            metrics = await user_usage_rollup.fetch_metrics(conn, user_ids)
+            metrics = await user_usage_rollup.fetch_metrics(
+                conn, user_ids, user_usage_rollup.ASK_QUESTION_METRICS
+            )
         return {
             uid: user_usage_rollup.ask_question_share(m)
             for uid, m in metrics.items()
