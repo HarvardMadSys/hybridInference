@@ -17,7 +17,7 @@ from serving.adapters.key_pool import KeyPoolExhausted
 from serving.batch.attempts import note_request_id, observe_billing
 from serving.config.batch_routes import batch_embedding_adapter, batch_route_refusal
 from serving.config.runtime_settings import get_runtime_settings
-from serving.exceptions import UpstreamModelQueued, user_safe_upstream_error
+from serving.exceptions import UpstreamModelQueued, scrub_error_for_user, user_safe_upstream_error
 from serving.grant_auth import ledger_attribution
 from serving.model_access import ModelAccessDenial, model_access_denial
 from serving.pricing import effective_pricing, require_embedding_pricing
@@ -32,6 +32,7 @@ from serving.servers.deps import (
     get_operational_store,
     get_router,
 )
+from serving.servers.embedding_fallback import rejects_the_input
 from serving.servers.model_availability import model_not_found_detail
 from serving.servers.request_body import json_body_after, json_body_schema, take_json_body
 from serving.servers.surface_http import client_origin, timeout_probe
@@ -465,22 +466,28 @@ async def execute_embeddings(
         params["dimensions"] = request.dimensions
 
     try:
-        response = await adapter.embeddings(request.input, **params)
+        try:
+            response = await adapter.embeddings(request.input, **params)
+        finally:
+            # Attribute the log row and cost increment to the backend whose
+            # answer the request got. For a fallback chain
+            # (FallbackEmbeddingAdapter) that is the backend that served it --
+            # the staging canary rather than the primary when the primary is
+            # down -- or, on failure, the backend whose error ended the walk,
+            # which need not be the primary. Plain single-route adapters expose
+            # no ``serving_config``, so this is a no-op for them.
+            serving_cfg = getattr(adapter, "serving_config", None)
+            if serving_cfg is not None:
+                provider = getattr(serving_cfg, "provider", None) or provider
+                endpoint_id = endpoint_id_for_config(serving_cfg) or endpoint_id
+        if serving_cfg is not None:
+            pricing = effective_pricing(serving_cfg)
         # An upstream's own accounting is not the caller's (an upstream
         # gateway's quota, OpenRouter's cost), and need not fit the schema
         # validated below: dropped before it. The gateway's own is added once
         # the request is charged.
         if isinstance(response, dict) and isinstance(response.get("usage"), dict):
             response = {**response, "usage": without_billing(response["usage"])}
-        # Attribute the log row and cost increment to whichever backend actually
-        # served. For a fallback chain (FallbackEmbeddingAdapter) this may be the
-        # staging canary rather than the primary when the primary is down; plain
-        # single-route adapters expose no ``serving_config`` so this is a no-op.
-        serving_cfg = getattr(adapter, "serving_config", None)
-        if serving_cfg is not None:
-            provider = getattr(serving_cfg, "provider", None) or provider
-            endpoint_id = endpoint_id_for_config(serving_cfg) or endpoint_id
-            pricing = effective_pricing(serving_cfg)
         # Validate against the response schema *before* recording any success
         # side effects. ``response_model=EmbeddingResponse`` is only enforced
         # after the handler returns, so a malformed (but non-raising) upstream
@@ -585,9 +592,23 @@ async def execute_embeddings(
             response=None,
             usage=None,
             pricing=None,
-            error=f"{exc.status} {exc.message}",
+            # The upstream's answer with its body, cut to the stored bound: the
+            # reason it gave, not only its status line.
+            error=format_exception_for_db(exc),
         )
-        raise HTTPException(exc.status, "Embedding service error") from exc
+        # A rejection of the request's input (``rejects_the_input``: a 400 or
+        # 422, for an input too long or empty, say) is answered with the
+        # upstream's status and its own reason, scrubbed as a chat error is, so
+        # the caller can see what to fix. Any other status keeps the generic
+        # message, as before: it can be about the route rather than the request
+        # (a 401 refuses the gateway's own key), and a 5xx body is often a
+        # proxy's error page.
+        detail = (
+            scrub_error_for_user(exc, None, exc.status)
+            if rejects_the_input(exc)
+            else "Embedding service error"
+        )
+        raise HTTPException(exc.status, detail) from exc
     except KeyPoolExhausted as exc:
         # Every key the adapter could use is muted or reserved above this
         # caller's tier — raised before anything was sent, a local
