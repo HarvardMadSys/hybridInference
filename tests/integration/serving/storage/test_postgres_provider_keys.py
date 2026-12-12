@@ -7,6 +7,8 @@ admin routes are tested with the store mocked, so this is where their SQL runs.
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 import pytest_asyncio
 
@@ -351,3 +353,48 @@ async def test_a_key_written_inside_a_restore_clears_the_mark_with_it(
 
     assert await _marked(postgres_op_store) is True
     assert await postgres_op_store.list_provider_keys(GPU_BOX) == []
+
+
+@pytest.mark.parametrize("marked_before", [False, True])
+async def test_a_key_added_while_a_restore_marks_the_provider_clears_the_mark(
+    postgres_op_store: PostgresOperationalStore, marked_before
+):
+    """Two connections: the key insert waits for the restore, then clears the mark after it.
+
+    A configuration restore marks the provider in its transaction once it has
+    found no key row, and it cannot see a key another connection has inserted
+    but not committed. The ``provider_key_added`` trigger takes the row's lock
+    whatever its mark, so the insert waits for the restore to commit and then
+    clears the mark. Matching only a row already marked, the trigger passed the
+    row it saw unmarked; the insert still waited (both bump the routing
+    version), but both committed and left a marked provider beside a key row.
+    """
+    await _define(postgres_op_store, marked_before)
+
+    async with postgres_op_store._pool.acquire() as conn:
+        restore = conn.transaction()
+        await restore.start()
+        bound = postgres_op_store.on_connection(conn)
+        try:
+            # Restore step 2, then step 3b: the backup marks the provider.
+            await _define(bound, False)
+            assert (await _define(bound, True)).serves_without_key is True
+            # Another administrator adds a key on another connection meanwhile.
+            added = asyncio.create_task(
+                postgres_op_store.add_provider_key(
+                    provider=GPU_BOX,
+                    api_key="sk-gpu-box-concurrent-1234567890",
+                    label="concurrent",
+                    created_by=None,
+                )
+            )
+            done, _pending = await asyncio.wait({added}, timeout=1)
+            assert not done, "the key insert finished before the restore committed"
+        except BaseException:
+            await restore.rollback()
+            raise
+        await restore.commit()
+
+    key_id = await asyncio.wait_for(added, timeout=10)
+    assert await _marked(postgres_op_store) is False
+    assert [row.id for row in await postgres_op_store.list_provider_keys(GPU_BOX)] == [key_id]

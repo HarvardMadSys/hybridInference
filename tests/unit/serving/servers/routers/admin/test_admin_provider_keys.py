@@ -14,7 +14,13 @@ from fastapi import FastAPI, HTTPException
 from httpx import ASGITransport, AsyncClient
 
 from routing.routers import FixedRouter
-from serving.adapters import ModelConfig, OpenAICompatAdapter, OpenRouterAdapter, dynamic_keys
+from serving.adapters import (
+    ModelConfig,
+    OpenAICompatAdapter,
+    OpenRouterAdapter,
+    dynamic_keys,
+    provider_registry,
+)
 from serving.adapters.key_pool import KeyPool, KeyPoolRoleRestricted
 from serving.admin.provider_key_probe import (
     FEATHERLESS_PLAN_API_DISABLED_MESSAGE,
@@ -34,7 +40,7 @@ from serving.servers.registry import (
 )
 from serving.servers.routers import admin as admin_router
 from serving.servers.routers.admin import provider_keys as provider_keys_routes
-from serving.storage.base import ProviderKeyRow
+from serving.storage.base import ProviderDefinitionRow, ProviderKeyRow
 
 pytestmark = pytest.mark.unit
 
@@ -790,6 +796,79 @@ async def test_list_provider_key_providers_comes_from_runtime_registry(client, m
     assert "featherless" in resp.json()["providers"]
     assert "example" in resp.json()["providers"]
     assert "extension_alias" not in resp.json()["providers"]
+
+
+def _custom_provider(provider: str, *, serves_without_key: bool) -> ProviderDefinitionRow:
+    return ProviderDefinitionRow(
+        provider=provider,
+        display_name=provider,
+        adapter_kind="openai_compat",
+        default_base_url="http://10.20.30.40:8000/v1",
+        status="active",
+        created_at=_NOW,
+        updated_at=_NOW,
+        serves_without_key=serves_without_key,
+    )
+
+
+@pytest.fixture
+def custom_providers(client):
+    """``gpu-box``, added without a key, and ``api-box``, added with one, both still keyless."""
+    _http, store = client
+    rows = {
+        "gpu-box": _custom_provider("gpu-box", serves_without_key=True),
+        "api-box": _custom_provider("api-box", serves_without_key=False),
+    }
+    for row in rows.values():
+        provider_registry.register_provider_definition(row)
+    store.services.operational_store.get_provider_definition = AsyncMock(side_effect=rows.get)
+    try:
+        yield rows
+    finally:
+        for provider in rows:
+            provider_registry.unregister_provider_definition(provider)
+
+
+@pytest.mark.asyncio
+async def test_list_provider_key_providers_names_those_serving_without_a_key(
+    client, custom_providers
+):
+    """A custom provider recorded as taking no key, which has none: the Keys tab says so."""
+    http, store = client
+    dynamic_keys.register_known_provider("featherless")
+
+    listed = await http.get("/admin/provider-keys/providers", headers=AUTH)
+
+    assert listed.status_code == 200, listed.text
+    assert {"api-box", "featherless", "gpu-box"} <= set(listed.json()["providers"])
+    assert listed.json()["serves_without_key"] == ["gpu-box"]
+    # Its first key ends that: the key row, and the record the trigger cleared.
+    await store.add_provider_key(
+        provider="gpu-box", api_key="sk-gpu-box-first-1234567890", label=None, created_by=None
+    )
+    custom_providers["gpu-box"] = _custom_provider("gpu-box", serves_without_key=False)
+    listed = await http.get("/admin/provider-keys/providers", headers=AUTH)
+    assert listed.status_code == 200, listed.text
+    assert listed.json()["serves_without_key"] == []
+
+
+@pytest.mark.asyncio
+async def test_list_provider_key_providers_lists_them_when_that_cannot_be_read(
+    client, custom_providers, caplog
+):
+    """Shown, never relied on: a provider whose record cannot be read is said to need a key."""
+    http, store = client
+    store.services.operational_store.get_provider_definition = AsyncMock(
+        side_effect=RuntimeError("definitions down")
+    )
+
+    with caplog.at_level("WARNING"):
+        listed = await http.get("/admin/provider-keys/providers", headers=AUTH)
+
+    assert listed.status_code == 200, listed.text
+    assert {"api-box", "gpu-box"} <= set(listed.json()["providers"])
+    assert listed.json()["serves_without_key"] == []
+    assert "Could not tell whether provider gpu-box serves without a key" in caplog.text
 
 
 @pytest.mark.asyncio

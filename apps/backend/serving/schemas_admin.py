@@ -2753,6 +2753,10 @@ class ProviderRouteOption(BaseModel):
     # Route types this deployment allows the target to be added as, in display
     # order; the deployment's PROVIDER_ROUTE_TYPES policy narrows the default.
     route_types: list[str] = Field(default_factory=lambda: list(ROUTE_TYPE_ORDER))
+    # A custom provider recorded as taking no API key, which has none now: a
+    # route to it is saved with no key and sends none. False for every other
+    # target, and for a custom provider once it has a key.
+    serves_without_key: bool = False
 
 
 class OpenRouterProviderOption(BaseModel):
@@ -4426,6 +4430,9 @@ class ListProviderApiKeyProvidersResponse(BaseModel):  # type: ignore[no-any-uni
     """Response for listing providers that can accept runtime API keys."""
 
     providers: list[str]
+    # Those of ``providers`` that serve without a key now: custom providers
+    # recorded as taking none, which have no key. Adding one ends that for good.
+    serves_without_key: list[str] = Field(default_factory=list)
 
 
 class AddProviderApiKeyRequest(BaseModel):  # type: ignore[no-any-unimported]

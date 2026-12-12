@@ -5846,6 +5846,393 @@ async def test_a_disabled_catalog_key_keeps_a_keyless_provider_refused(keyless_g
     verify_mock.assert_not_awaited()
 
 
+# --- a custom provider this process has not loaded yet, and OpenRouter pins ---------
+
+
+@pytest.fixture
+def unsynced_gpu_server(admin_client):
+    """``gpu-box`` added without a key through another process, which this one has not loaded.
+
+    Its definition row is in the store, and this process loads it at its next
+    routing refresh. Until then a name it has no provider for reads as an
+    OpenRouter provider pin.
+    """
+    _client, op_store, _route_executor, _fake_routewise, _verify_mock = admin_client
+    row = _gpu_box_definition(serves_without_key=True)
+    op_store.get_provider_definition.side_effect = lambda provider: (
+        row if provider == "gpu-box" else None
+    )
+    assert provider_registry.get_provider_definition("gpu-box") is None
+    try:
+        yield admin_client
+    finally:
+        provider_registry.unregister_provider_definition("gpu-box")
+
+
+def _goes_to_gpu_server_without_a_key(adapter) -> bool:
+    """Whether *adapter* is a route of ``gpu-box`` itself, sending no key to its server."""
+    return (
+        adapter.registered_kind == "openai_compat"
+        and adapter.config.base_url == GPU_SERVER_URL
+        and adapter._key_pool is None
+        and "Authorization" not in adapter._build_headers()
+    )
+
+
+#: ``gpu-box``'s definition row once an administrator disabled the provider.
+DISABLED_GPU_BOX = ProviderDefinitionRow(
+    provider="gpu-box",
+    display_name="GPU box",
+    adapter_kind="openai_compat",
+    default_base_url=GPU_SERVER_URL,
+    status="disabled",
+    created_at=NOW,
+    updated_at=NOW,
+    serves_without_key=True,
+)
+
+#: What a route of ``gpu-box`` is told where no provider by that name is defined.
+NO_GPU_BOX = (
+    "No provider named 'gpu-box' is defined here, so this route would be an OpenRouter route "
+    "pinned to 'gpu-box', which sends this deployment's OpenRouter keys and goes only to "
+    "https://openrouter.ai, not http://10.20.30.40:8000. Create the provider first."
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["create-model", "add-route"])
+async def test_a_save_loads_a_provider_this_process_has_not_loaded_yet(unsynced_gpu_server, kind):
+    """The Connect GPU server dialog saves at once, on whichever process answers."""
+    client, op_store, route_executor, _fake_routewise, verify_mock = unsynced_gpu_server
+
+    response = await _gpu_server_route(client, kind)
+
+    assert response.status_code == 200, response.text
+    assert provider_registry.get_provider_definition("gpu-box") is not None
+    assert _goes_to_gpu_server_without_a_key(verify_mock.await_args.args[0].adapter)
+    assert _goes_to_gpu_server_without_a_key(_gpu_server_adapter(route_executor, kind))
+    assert op_store.upsert_provider_route_candidate.await_args.args[3] == "gpu-box"
+
+
+@pytest.mark.asyncio
+async def test_an_edit_loads_a_provider_this_process_has_not_loaded_yet(unsynced_gpu_server):
+    """A runtime route of another provider, moved to the server."""
+    client, op_store, route_executor, _fake_routewise, _verify_mock = unsynced_gpu_server
+    _CandidateTable(op_store)
+    await _add_minimax_runtime_route(client, op_store)
+    op_store.list_provider_keys_full.return_value = []
+
+    edited = await _patch_candidate(
+        client,
+        MINIMAX_ROUTE_ID,
+        {
+            "upstream_provider": "gpu-box",
+            "base_url": GPU_SERVER_URL,
+            "deployment_type": "self_hosted",
+            "provider_model_id": "Qwen/Qwen3-8B",
+        },
+    )
+
+    assert edited.status_code == 200, edited.text
+    _index, adapter, _weight, _endpoint_id = _live_entry(route_executor, MINIMAX_ROUTE_ID)
+    assert _goes_to_gpu_server_without_a_key(adapter)
+
+
+@pytest.mark.asyncio
+async def test_a_catalog_route_edit_loads_a_provider_this_process_has_not_loaded_yet(
+    unsynced_gpu_server,
+):
+    client, _op_store, route_executor, _fake_routewise, _verify_mock = unsynced_gpu_server
+
+    response = await client.put(
+        f"/admin/routing/provider-routes/{YAML_ROUTE_PATH}",
+        json={
+            "upstream_provider": "gpu-box",
+            "base_url": GPU_SERVER_URL,
+            "deployment_type": "self_hosted",
+            "provider_model_id": "Qwen/Qwen3-8B",
+        },
+        headers=AUTH,
+    )
+
+    assert response.status_code == 200, response.text
+    assert _goes_to_gpu_server_without_a_key(
+        _route_adapter(route_executor, "minimax-fast:featherless-api")
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_check_loads_a_provider_this_process_has_not_loaded_yet(unsynced_gpu_server):
+    client, _op_store, _route_executor, _fake_routewise, verify_mock = unsynced_gpu_server
+
+    response = await client.post(
+        "/admin/routing/provider-route-candidate-verifications/minimax-fast",
+        json={
+            "capabilities": RUNTIME_CAPABILITIES,
+            "route_type": "on_demand",
+            "upstream_provider": "gpu-box",
+            "base_url": GPU_SERVER_URL,
+            "deployment_type": "self_hosted",
+            "provider_model_id": "Qwen/Qwen3-8B",
+            "weight": 1,
+        },
+        headers=AUTH,
+    )
+
+    assert response.status_code == 200, response.text
+    assert _goes_to_gpu_server_without_a_key(verify_mock.await_args.args[0].adapter)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["create-model", "add-route"])
+@pytest.mark.parametrize("stored", [None, DISABLED_GPU_BOX], ids=["no-row", "disabled-row"])
+async def test_a_route_to_a_provider_no_process_has_is_refused_not_pinned_there(
+    admin_client, kind, stored
+):
+    """Read as an OpenRouter pin, it would send OpenRouter's keys to the server."""
+    client, op_store, _route_executor, _fake_routewise, verify_mock = admin_client
+    op_store.get_provider_definition.return_value = stored
+
+    response = await _gpu_server_route(client, kind)
+
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"] == NO_GPU_BOX
+    op_store.get_provider_definition.assert_awaited_with("gpu-box")
+    assert provider_registry.get_provider_definition("gpu-box") is None
+    verify_mock.assert_not_awaited()
+    op_store.upsert_provider_route_candidate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_definition_that_cannot_be_read_is_a_503_not_a_pin(admin_client):
+    client, op_store, _route_executor, _fake_routewise, verify_mock = admin_client
+    op_store.get_provider_definition.side_effect = RuntimeError("definitions down")
+
+    response = await _gpu_server_route(client, "add-route")
+
+    assert response.status_code == 503, response.text
+    assert response.json()["detail"] == (
+        "Failed to load the definition of provider gpu-box: definitions down"
+    )
+    verify_mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_only_a_name_that_would_read_as_a_pin_is_looked_up(admin_client):
+    """A pin, a built-in target or a provider this process knows is not read again."""
+    _client, op_store, _route_executor, _fake_routewise, _verify_mock = admin_client
+    dynamic_keys.register_known_provider("sglang")
+
+    for provider in ("openrouter", "openrouter[parasail]", "parasail", "chutes", "sglang"):
+        await provider_routes._load_unsynced_provider(op_store, provider)
+    op_store.get_provider_definition.assert_not_awaited()
+
+    await provider_routes._load_unsynced_provider(op_store, "gpu-box")
+    op_store.get_provider_definition.assert_awaited_once_with("gpu-box")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        (
+            "/admin/routing/provider-route-candidate-verifications/minimax-fast",
+            {"capabilities": RUNTIME_CAPABILITIES, "route_type": "on_demand", "weight": 1},
+        ),
+        (
+            "/admin/routing/provider-route-model-verifications",
+            {
+                "capabilities": RUNTIME_CAPABILITIES,
+                "route_type": "on_demand",
+                "model_id": "deepseek-v4-flash",
+                "pricing": RUNTIME_PRICING,
+            },
+        ),
+        ("/admin/routing/provider-route-verifications/minimax-fast/minimax-fast:chutes-api", {}),
+    ],
+    ids=["add-route", "create-model", "edit-route"],
+)
+async def test_a_check_of_an_openrouter_pin_elsewhere_is_refused(admin_client, path, body):
+    client, op_store, _route_executor, _fake_routewise, verify_mock = admin_client
+    op_store.get_provider_key_full.return_value = ("openrouter", "openrouter-db-key-1234567890")
+
+    response = await client.post(
+        path,
+        json={**body, **OPENROUTER_PARASAIL_TARGET, "base_url": GPU_SERVER_URL},
+        headers=AUTH,
+    )
+
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"].startswith("An OpenRouter route pinned to 'parasail'")
+    verify_mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_name_no_provider_has_still_pins_openrouter_at_its_api(admin_client):
+    """An OpenRouter provider the catalog of targets does not list, saved as a catalog edit."""
+    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
+    op_store.get_provider_key_full.return_value = ("openrouter", "openrouter-db-key-1234567890")
+
+    response = await client.put(
+        f"/admin/routing/provider-routes/{YAML_ROUTE_PATH}",
+        json={
+            **OPENROUTER_PARASAIL_TARGET,
+            "upstream_provider": "novita",
+            "openrouter_provider": None,
+        },
+        headers=AUTH,
+    )
+
+    assert response.status_code == 200, response.text
+    op_store.get_provider_definition.assert_awaited_with("novita")
+    adapter = _route_adapter(route_executor, "minimax-fast:featherless-api")
+    assert adapter.registered_kind == "openrouter[novita]"
+    assert adapter.config.base_url == "https://openrouter.ai/api/v1"
+
+
+@pytest.mark.asyncio
+async def test_a_stored_route_of_a_provider_that_is_gone_is_left_out_at_start(admin_client, caplog):
+    """OpenRouter's own routes come back, pinned or not; one read as a pin elsewhere does not."""
+    orphan = {
+        **_stored_runtime_row(("deepseek-v4-flash:gpu-box-api", "gpu-box"), RUNTIME_CAPABILITIES),
+        "base_url": GPU_SERVER_URL,
+        "api_key_id": None,
+        "provider_model_id": "Qwen/Qwen3-8B",
+    }
+
+    with caplog.at_level(logging.WARNING, logger=provider_routes.logger.name):
+        restored = await _restore_runtime_rows(
+            admin_client,
+            [
+                _stored_runtime_row(FIRST_ROUTE, RUNTIME_CAPABILITIES),
+                _stored_runtime_row(SECOND_ROUTE, RUNTIME_CAPABILITIES),
+                orphan,
+            ],
+        )
+
+    assert set(restored) == {FIRST_ROUTE[0], SECOND_ROUTE[0]}
+    assert restored[SECOND_ROUTE[0]].registered_kind == "openrouter[parasail]"
+    assert "route_id=deepseek-v4-flash:gpu-box-api" in caplog.text
+    assert NO_GPU_BOX in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_stored_catalog_route_edit_onto_a_provider_that_is_gone_is_not_applied(
+    admin_client, caplog
+):
+    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
+    override = _gpu_server_override()
+    op_store.list_provider_route_configs_for_model.return_value = [override]
+    op_store.list_all_provider_route_configs.return_value = [override]
+
+    with caplog.at_level(logging.WARNING, logger=provider_routes.logger.name):
+        await apply_persisted_provider_route_configs(client.app.state.services, op_store)
+
+    adapter = route_executor.routes["minimax-fast"].raw_adapters[0][0]
+    assert adapter.config.base_url == "https://llm.chutes.ai/v1"
+    assert NO_GPU_BOX in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("defined", [True, False], ids=["defined-since", "not-defined"])
+async def test_the_refresh_replaces_a_route_built_as_an_openrouter_pin_to_a_server(
+    admin_client, monkeypatch, defined
+):
+    """As a process built one before a save loaded a provider it had not loaded yet."""
+    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
+    table = _CandidateTable(op_store)
+    refuse = provider_routes._refuse_openrouter_pin_elsewhere
+    monkeypatch.setattr(provider_routes, "_load_unsynced_provider", AsyncMock())
+    monkeypatch.setattr(provider_routes, "_refuse_openrouter_pin_elsewhere", lambda *_: None)
+    monkeypatch.setattr(provider_routes, "confirm_administrator", AsyncMock())
+    saved = await client.post(
+        "/admin/routing/provider-route-candidates/minimax-fast",
+        json={
+            "capabilities": RUNTIME_CAPABILITIES,
+            "route_type": "on_demand",
+            "upstream_provider": "gpu-box",
+            "base_url": GPU_SERVER_URL,
+            "deployment_type": "self_hosted",
+            "provider_model_id": "Qwen/Qwen3-8B",
+            "password": "confirmed",
+        },
+        headers=AUTH,
+    )
+    assert saved.status_code == 200, saved.text
+    route_id = saved.json()["route_id"]
+    _index, misbuilt, _weight, _endpoint_id = _live_entry(route_executor, route_id)
+    # OpenRouter's keys, going to the server.
+    assert misbuilt.registered_kind == "openrouter[gpu-box]"
+    assert misbuilt.config.base_url == GPU_SERVER_URL and provider_routes._route_secrets(misbuilt)
+    monkeypatch.setattr(provider_routes, "_refuse_openrouter_pin_elsewhere", refuse)
+    if defined:
+        row = _gpu_box_definition(serves_without_key=True)
+        provider_registry.register_provider_definition(row)
+        op_store.get_provider_definition.side_effect = lambda provider: (
+            row if provider == "gpu-box" else None
+        )
+    services = client.app.state.services
+
+    try:
+        async with provider_routes.model_router_transition_lock(services, "minimax-fast"):
+            await provider_routes.reconcile_model_from_store(
+                services,
+                op_store,
+                "minimax-fast",
+                provider_routes.StoredModelRoutes([table.row("minimax-fast", route_id)], {}, []),
+            )
+    finally:
+        provider_registry.unregister_provider_definition("gpu-box")
+
+    live = [entry[0] for entry in route_executor.routes["minimax-fast"].raw_adapters]
+    assert misbuilt not in live
+    if defined:
+        _index, adapter, _weight, _endpoint_id = _live_entry(route_executor, route_id)
+        assert _goes_to_gpu_server_without_a_key(adapter)
+    else:
+        assert all(adapter.config.route_metadata.get("route_id") != route_id for adapter in live)
+
+
+# --- which providers serve without a key, as the console lists them ---------------
+
+
+def _option(response, provider: str) -> dict[str, Any]:
+    assert response.status_code == 200, response.text
+    return {option["provider"]: option for option in response.json()["provider_options"]}[provider]
+
+
+@pytest.mark.asyncio
+async def test_route_options_mark_a_custom_provider_that_serves_without_a_key(keyless_gpu_server):
+    client, op_store, _route_executor, _fake_routewise, _verify_mock = keyless_gpu_server
+
+    listed = await client.get("/admin/routing/provider-routes", headers=AUTH)
+
+    assert _option(listed, "gpu-box")["serves_without_key"] is True
+    others = [o for o in listed.json()["provider_options"] if o["provider"] != "gpu-box"]
+    assert others and not any(option["serves_without_key"] for option in others)
+    # Its first key ends that: the key row, and the record the trigger cleared.
+    cleared = _gpu_box_definition(serves_without_key=False)
+    op_store.get_provider_definition.side_effect = lambda provider: (
+        cleared if provider == "gpu-box" else None
+    )
+    op_store.list_provider_keys.return_value = [_gpu_box_key_row()]
+    listed = await client.get("/admin/routing/provider-routes/minimax-fast", headers=AUTH)
+    assert _option(listed, "gpu-box")["serves_without_key"] is False
+
+
+@pytest.mark.asyncio
+async def test_route_options_still_list_when_that_cannot_be_read(keyless_gpu_server, caplog):
+    """Shown, never relied on: a save resolves its key material again."""
+    client, op_store, _route_executor, _fake_routewise, _verify_mock = keyless_gpu_server
+    op_store.get_provider_definition.side_effect = RuntimeError("definitions down")
+
+    with caplog.at_level(logging.WARNING, logger=provider_routes.logger.name):
+        listed = await client.get("/admin/routing/provider-routes", headers=AUTH)
+
+    assert _option(listed, "gpu-box")["serves_without_key"] is False
+    assert "Could not tell whether provider gpu-box serves without a key" in caplog.text
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("api_key_id", ["db-minimax", None], ids=["named-key", "provider-keys"])
 async def test_a_check_never_sends_a_stored_key_to_a_host_its_routes_do_not_use(
@@ -5945,9 +6332,16 @@ async def _prepare_save(client, op_store, save: str) -> None:
     getattr(op_store, SAVE_WRITES[save]).reset_mock()
 
 
-async def _save(client, save: str, **body: Any):
-    """Save an OpenRouter target through *save*, one of the four paths that check upstream."""
+async def _save(client, save: str, *, pinned: bool = True, **body: Any):
+    """Save an OpenRouter target through *save*, one of the four paths that check upstream.
+
+    It is pinned to Parasail unless *pinned* is false. A pin goes to OpenRouter's
+    API alone, so a save that would send OpenRouter's keys elsewhere names plain
+    OpenRouter.
+    """
     target = {**OPENROUTER_PARASAIL_TARGET, **body}
+    if not pinned:
+        target["openrouter_provider"] = None
     if save == "add-route":
         return await client.post(
             "/admin/routing/provider-route-candidates/minimax-fast",
@@ -5971,7 +6365,11 @@ async def _save(client, save: str, **body: Any):
         return await _patch_candidate(client, MINIMAX_ROUTE_ID, target)
     return await client.put(
         f"/admin/routing/provider-routes/{YAML_ROUTE_PATH}",
-        json={**target, "upstream_provider": "parasail", "openrouter_provider": None},
+        json={
+            **target,
+            "upstream_provider": "parasail" if pinned else "openrouter",
+            "openrouter_provider": None,
+        },
         headers=AUTH,
     )
 
@@ -6050,8 +6448,8 @@ async def test_the_admin_token_cannot_send_a_providers_keys_to_a_new_host(admin_
     await _prepare_save(client, op_store, save)
 
     responses = [
-        await _save(client, save, base_url=NEW_HOST_URL),
-        await _save(client, save, base_url=NEW_HOST_URL, password=WRONG_PASSWORD),
+        await _save(client, save, pinned=False, base_url=NEW_HOST_URL),
+        await _save(client, save, pinned=False, base_url=NEW_HOST_URL, password=WRONG_PASSWORD),
     ]
 
     for response in responses:
@@ -6071,7 +6469,7 @@ async def test_a_new_host_is_confirmed_before_anything_is_sent(console_admin, sa
     client, op_store, _route_executor, _fake_routewise, verify_mock = console_admin
     await _prepare_save(client, op_store, save)
 
-    asked = await _save(client, save, base_url=NEW_HOST_URL)
+    asked = await _save(client, save, pinned=False, base_url=NEW_HOST_URL)
 
     # Asked first, with nothing checked: asking costs no sign-in attempt and,
     # being the console's ordinary way to a confirmed save, leaves no audit row.
@@ -6080,7 +6478,7 @@ async def test_a_new_host_is_confirmed_before_anything_is_sent(console_admin, sa
     assert "the provider's stored API keys" in asked.json()["detail"]
     provider_routes.log_admin_action.assert_not_awaited()
 
-    wrong = await _save(client, save, base_url=NEW_HOST_URL, password=WRONG_PASSWORD)
+    wrong = await _save(client, save, pinned=False, base_url=NEW_HOST_URL, password=WRONG_PASSWORD)
 
     assert wrong.status_code == 400, wrong.text
     assert op_store.get_user_by_id.await_count == 1
@@ -6103,7 +6501,7 @@ async def test_a_code_the_session_owes_is_asked_for_and_not_audited(console_admi
     )
     await _prepare_save(client, op_store, "add-route")
 
-    response = await _save(client, "add-route", base_url=NEW_HOST_URL, password="")
+    response = await _save(client, "add-route", pinned=False, base_url=NEW_HOST_URL, password="")
 
     assert response.status_code == 403, response.text
     assert response.json()["error_code"] == "TWO_FACTOR_REQUIRED"
@@ -6129,7 +6527,7 @@ async def test_the_providers_host_counts_only_with_its_scheme_and_port(
     client, op_store, _route_executor, _fake_routewise, verify_mock = admin_client
     await _prepare_save(client, op_store, "add-route")
 
-    response = await _save(client, "add-route", base_url=base_url)
+    response = await _save(client, "add-route", pinned=False, base_url=base_url)
 
     if goes_there:
         assert response.status_code == 200, response.text
@@ -6164,6 +6562,8 @@ async def test_verify_refuses_another_scheme_or_port_on_the_providers_host(
             "capabilities": RUNTIME_CAPABILITIES,
             "route_type": "on_demand",
             **OPENROUTER_PARASAIL_TARGET,
+            # Plain OpenRouter: a pin is refused anywhere but OpenRouter's API.
+            "openrouter_provider": None,
             "base_url": base_url,
         },
         headers=AUTH,
@@ -6212,7 +6612,9 @@ async def test_a_confirmed_save_to_a_new_host_is_checked_and_audited(console_adm
     client, op_store, _route_executor, _fake_routewise, verify_mock = console_admin
     await _prepare_save(client, op_store, "add-route")
 
-    response = await _save(client, "add-route", base_url=NEW_HOST_URL, password=ADMIN_PASSWORD)
+    response = await _save(
+        client, "add-route", pinned=False, base_url=NEW_HOST_URL, password=ADMIN_PASSWORD
+    )
 
     assert response.status_code == 200, response.text
     verify_mock.assert_awaited_once()
@@ -6235,7 +6637,7 @@ async def test_an_authenticator_confirms_a_new_host_without_a_password(console_a
     monkeypatch.setattr(reauthentication, "confirmed_by_two_factor", AsyncMock(return_value=True))
     await _prepare_save(client, op_store, "add-route")
 
-    response = await _save(client, "add-route", base_url=NEW_HOST_URL, password="")
+    response = await _save(client, "add-route", pinned=False, base_url=NEW_HOST_URL, password="")
 
     assert response.status_code == 200, response.text
     verify_mock.assert_awaited_once()
@@ -6254,6 +6656,26 @@ async def test_a_host_the_keys_already_go_to_needs_no_confirmation(console_admin
     verify_mock.assert_awaited_once()
     op_store.get_user_by_id.assert_not_awaited()
     assert _audited_actions()[0] == "routing.provider_routes.verify"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("save", SAVES)
+async def test_an_openrouter_pin_goes_nowhere_but_openrouters_api(console_admin, save):
+    """A pin sends OpenRouter's keys: refused elsewhere, confirmed or not, before any check."""
+    client, op_store, _route_executor, _fake_routewise, verify_mock = console_admin
+    await _prepare_save(client, op_store, save)
+
+    response = await _save(client, save, base_url=NEW_HOST_URL, password=ADMIN_PASSWORD)
+
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"] == (
+        "An OpenRouter route pinned to 'parasail' sends this deployment's OpenRouter keys, so "
+        "its Base URL must be OpenRouter's API (https://openrouter.ai/api/v1), not "
+        "https://keys.elsewhere.example."
+    )
+    op_store.get_user_by_id.assert_not_awaited()
+    verify_mock.assert_not_awaited()
+    getattr(op_store, SAVE_WRITES[save]).assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -9549,7 +9971,10 @@ async def test_one_confirmation_covers_the_role_and_the_keys_new_address(console
     """A fresh single sign-on confirms one change, so the save asks once for both."""
     client, op_store, route_executor, _fake_routewise, verify_mock = console_admin
 
-    asked = await _create_open_model(client, op_store, "pro", base_url=NEW_HOST_URL)
+    # Plain OpenRouter: a pin is refused anywhere but OpenRouter's API.
+    asked = await _create_open_model(
+        client, op_store, "pro", base_url=NEW_HOST_URL, openrouter_provider=None
+    )
 
     assert asked.status_code == 403, asked.text
     assert asked.json()["error_code"] == "ADMIN_CONFIRMATION_REQUIRED"
@@ -9559,7 +9984,12 @@ async def test_one_confirmation_covers_the_role_and_the_keys_new_address(console
     )
 
     created = await _create_open_model(
-        client, op_store, "pro", base_url=NEW_HOST_URL, password=ADMIN_PASSWORD
+        client,
+        op_store,
+        "pro",
+        base_url=NEW_HOST_URL,
+        openrouter_provider=None,
+        password=ADMIN_PASSWORD,
     )
 
     assert created.status_code == 200, created.text

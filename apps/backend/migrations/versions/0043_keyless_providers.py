@@ -16,6 +16,14 @@ secrets, looks like.
   provider given a key needs one from then on, like any other: deleting or
   disabling its keys stops its routes.
 
+The trigger's ``UPDATE`` matches the provider's row whatever its mark, so it
+always takes the row lock. A transaction still marking the row (a
+configuration restore, which marks a provider only after checking that it has
+no key row) holds that lock: the key insert waits for it to commit, then reads
+the row again and clears the mark. Matching only a row already marked would let
+the insert pass the row it sees unmarked, and both would commit, leaving a
+marked provider beside a key row.
+
 Expand only. Earlier releases name their columns, so they never read the new
 one, and a row they insert gets its default. Their key inserts fire the
 trigger too, so a key added during a rollback still clears the flag.
@@ -44,7 +52,7 @@ STATEMENTS: tuple[str, ...] = (
     LANGUAGE plpgsql AS $$
     BEGIN
         UPDATE provider_definitions SET serves_without_key = FALSE
-        WHERE provider = NEW.provider AND serves_without_key;
+        WHERE provider = NEW.provider;
         RETURN NULL;
     END $$""",
     """DO $$ BEGIN
