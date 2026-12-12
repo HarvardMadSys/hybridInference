@@ -54,8 +54,20 @@ class OneModel:
         return await self._store.list_route_capability_overrides_for_model(self._model_id)
 
 
+_REAL_GETADDRINFO = socket.getaddrinfo
+
+
 def _resolver(*unresolved: str):
-    def getaddrinfo(host, port, *_args, **_kwargs):
+    """Resolve the routes' ``.example`` hosts to a public address, or fail for *unresolved*.
+
+    Every other name resolves as usual: the database's host may be a name (it
+    is ``localhost`` in CI), and the pool opens new connections during a test.
+    """
+
+    def getaddrinfo(host, port, *args, **kwargs):
+        name = host.decode() if isinstance(host, bytes) else str(host)
+        if not name.rstrip(".").lower().endswith(".example"):
+            return _REAL_GETADDRINFO(host, port, *args, **kwargs)
         if host in unresolved:
             raise socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution")
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port or 443))]
