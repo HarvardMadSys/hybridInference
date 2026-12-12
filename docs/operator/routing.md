@@ -82,16 +82,24 @@ For each request, the `fixed` router narrows the model's routes in this order:
 1. **Published route.** A model without a published, non-empty route gets a
    404.
 2. **Modalities.** A request with non-text input keeps only the routes whose
-   `input_modalities` cover it. If none do, the router raises
-   `AllCircuitsOpenError` naming the modalities.
+   `input_modalities` cover it. If none do, or every one that does has weight
+   `0`, the router raises `UnsupportedInputModalityError`. The client gets
+   `400` `invalid_request_error` with the code `unsupported_input_modality`,
+   because a retry fails the same way until an administrator enables such a
+   route. `routewise` and `nimbus` models answer the same way. A selection
+   inside a dispatch scope (a pool, a batch item's range, an exact dispatch)
+   raises `AllCircuitsOpenError` instead, so its caller can look for the route
+   elsewhere.
 3. **Pin.** `X-Route-Pin: <provider-or-endpoint-id>` on `/v1/chat/completions`
    selects that route and turns fallback off. The gateway honours the header
    only on an administrator's request. A pin that matches nothing raises
    `ProviderPinError`.
 4. **Admission.** Routes with weight `0`, an open circuit or a half-open test
    request in flight drop out. If none is left, `AllCircuitsOpenError` names
-   the endpoints it considered. The model's offload route is held back unless
-   it's the only one left (see [Queue-wait offload](#queue-wait-offload)).
+   the endpoints it considered, and the client gets `503` with `Retry-After`
+   and a message that names no endpoint. The model's offload route is held
+   back unless it's the only one left (see
+   [Queue-wait offload](#queue-wait-offload)).
 5. **Affinity.** A live pin for this caller and model wins, unless its endpoint
    is backlogged (see [Session affinity](#session-affinity)).
 6. **Weighted draw**, biased away from endpoints busy with prefill (see
