@@ -1552,15 +1552,6 @@ async def get_usage_activity(
     )
 
 
-def active_hours_timezone(tz: str) -> str:
-    """*tz*, the time zone an active-hours request names, or a 422 when it is no IANA name."""
-    if not user_active_hours.is_timezone_name(tz):
-        raise HTTPException(
-            status_code=422, detail="tz must be an IANA time zone name, such as Europe/Paris"
-        )
-    return tz
-
-
 @router.get("/usage/active-hours", response_model=ActiveHoursResponse)
 async def get_usage_active_hours(
     period: Literal["7d", "30d", "90d"] = "30d",
@@ -1570,19 +1561,20 @@ async def get_usage_active_hours(
 ) -> ActiveHoursResponse:
     """Get when the user is active: their requests by weekday and hour of the day.
 
-    Counts the requests of the last 7, 30 or 90 days by the weekday and hour of
-    time zone *tz* (an IANA name, normally the browser's own) they were made
-    at, and how many clock hours and days had any. Only the requests' times
-    are read. ``timezone`` says the zone the hours were counted in: UTC when
-    the gateway's database does not know *tz*. The figures are null when they
-    could not be read in time. A history read
+    Counts the requests of the last 7, 30 or 90 local dates, today included,
+    by the weekday and hour of time zone *tz* (an IANA name, normally the
+    browser's own) they were made at, and how many clock hours and dates had
+    any. Only the requests' times are read. ``timezone`` says the zone the
+    hours were counted in: UTC when *tz* is not spelled as an IANA name or the
+    gateway's database does not know it. The figures are null when they could
+    not be read in time. A history read
     (:func:`serving.storage.pools.history_read_connection`): when it cannot
     start in time, the answer is a 503 with ``Retry-After``.
     """
     if not log_store:
         raise HTTPException(status_code=500, detail="Database not available")
     hours = await log_store.get_user_active_hours(
-        current_user["user_id"], user_active_hours.PERIOD_DAYS[period], active_hours_timezone(tz)
+        current_user["user_id"], user_active_hours.PERIOD_DAYS[period], tz
     )
     return ActiveHoursResponse.model_validate(hours)
 

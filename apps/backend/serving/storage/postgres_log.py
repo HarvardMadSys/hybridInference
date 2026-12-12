@@ -708,6 +708,9 @@ class PostgresLogStore(LogStore):
         The answer is kept for :data:`USER_ACTIVE_HOURS_CACHE_TTL_SEC` per user,
         period and time zone, and concurrent calls for the same share one read.
         """
+        if not user_active_hours.is_timezone_name(timezone):
+            # Counted in UTC whatever its spelling: one cache entry, not one per string.
+            timezone = user_active_hours.DEFAULT_TIMEZONE
         hours = await self._user_active_hours.get(
             (user_id, days, timezone),
             lambda: self._read_user_active_hours(user_id, days, timezone),

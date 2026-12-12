@@ -132,7 +132,7 @@ export function ActiveHoursHeatmap({ data }: { data: ActiveHours }): JSX.Element
           label={t('console.active_hours.active_hours', 'Active hours')}
           value={fmt.number(data.active_hours)}
           note={fill(t('console.active_hours.of_hours', 'of {count} hours'), {
-            count: fmt.number(data.days * 24),
+            count: fmt.number(data.window_hours),
           })}
         />
         <Figure

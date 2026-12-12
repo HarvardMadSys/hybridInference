@@ -454,11 +454,15 @@ export interface ActiveHoursCell {
 
 /** An account's requests by weekday and hour of the day, in one time zone. */
 export interface ActiveHours {
+  /** How many local dates the window covers, today the last. */
   days: number;
   /** The IANA zone the hours were counted in: the one asked for, or UTC. */
   timezone: string;
+  /** The local midnight that starts the window. */
   start: string;
   end: string;
+  /** The clock hours the window touches: the most active hours it can have. */
+  window_hours: number;
   /** The figures are null when the gateway could not read them in time. */
   requests: number | null;
   /** Clock hours of the window with at least one request. */

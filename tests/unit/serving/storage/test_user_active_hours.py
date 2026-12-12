@@ -64,7 +64,16 @@ def test_clock_hours_add_up_by_weekday_and_hour():
 
 @pytest.mark.parametrize(
     "name",
-    ["UTC", "Europe/Paris", "America/New_York", "America/Argentina/Buenos_Aires", "Etc/GMT+5"],
+    [
+        "UTC",
+        "utc",
+        "GMT",
+        "Japan",
+        "Europe/Paris",
+        "America/New_York",
+        "America/Argentina/Buenos_Aires",
+        "Etc/GMT+5",
+    ],
 )
 def test_iana_names_are_time_zones(name):
     assert user_active_hours.is_timezone_name(name)
@@ -82,14 +91,24 @@ def test_posix_strings_offsets_and_junk_are_not(name):
 async def test_an_unspelled_zone_is_counted_in_utc_without_asking_the_database():
     conn = AsyncMock()
     conn.transaction = lambda **_: _NoTransaction()
+    start = datetime(2026, 12, 6, tzinfo=UTC)
+    conn.fetchval.return_value = start
     conn.fetch.return_value = []
     now = datetime(2026, 12, 12, 12, tzinfo=UTC)
 
     hours = await user_active_hours.fetch_active_hours(conn, "u1", 7, "+5", now=now)
 
     assert hours["timezone"] == "UTC"
-    assert (hours["start"], hours["end"]) == (datetime(2026, 12, 5, 12, tzinfo=UTC), now)
-    assert conn.fetch.await_args.args[1:] == ("u1", hours["start"], now, "UTC")
+    assert (hours["start"], hours["end"], hours["window_hours"]) == (start, now, 6 * 24 + 12)
+    assert conn.fetchval.await_args.args[1:] == (now, "UTC", 7)
+    assert conn.fetch.await_args.args[1:] == ("u1", start, now, "UTC")
+
+
+def test_the_window_hours_count_a_started_hour():
+    start = datetime(2026, 12, 6, tzinfo=UTC)
+    assert user_active_hours.window_hours(start, start) == 0
+    assert user_active_hours.window_hours(start, datetime(2026, 12, 6, 0, 1, tzinfo=UTC)) == 1
+    assert user_active_hours.window_hours(start, datetime(2026, 12, 7, tzinfo=UTC)) == 24
 
 
 class _NoTransaction:
@@ -109,8 +128,9 @@ def _answer(days: int = 30, timezone: str = "UTC") -> dict:
     return {
         "days": days,
         "timezone": timezone,
-        "start": datetime(2026, 11, 12, tzinfo=UTC),
+        "start": datetime(2026, 11, 13, tzinfo=UTC),
         "end": datetime(2026, 12, 12, tzinfo=UTC),
+        "window_hours": 29 * 24,
         "requests": 4,
         "active_hours": 2,
         "active_days": 1,
@@ -150,7 +170,8 @@ async def test_the_dashboard_route_reads_the_users_own_hours():
         week = await client.get("/user/usage/active-hours?period=7d&tz=Europe/Paris")
         quarter = await client.get("/user/usage/active-hours?period=90d")
         bad_period = await client.get("/user/usage/active-hours?period=year")
-        bad_zone = await client.get("/user/usage/active-hours?tz=%2B5")
+        # The store counts a zone it cannot use in UTC: the route passes it on.
+        posix = await client.get("/user/usage/active-hours?tz=%2B5")
 
     assert default.status_code == 200
     body = default.json()
@@ -158,12 +179,14 @@ async def test_the_dashboard_route_reads_the_users_own_hours():
     assert body["cells"][0] == {"weekday": 2, "hour": 14, "requests": 3, "active_hours": 1}
     assert week.json()["timezone"] == "Europe/Paris"
     assert quarter.status_code == 200
+    assert body["window_hours"] == 29 * 24
     assert bad_period.status_code == 422
-    assert bad_zone.status_code == 422
+    assert posix.status_code == 200
     assert [call.args for call in store.get_user_active_hours.await_args_list] == [
         ("u1", 30, "UTC"),
         ("u1", 7, "Europe/Paris"),
         ("u1", 90, "UTC"),
+        ("u1", 30, "+5"),
     ]
 
 
@@ -194,16 +217,17 @@ async def test_the_admin_route_reads_the_named_users_hours():
         default = await client.get("/admin/users/u-42/active-hours")
         named = await client.get("/admin/users/u-42/active-hours?days=7&tz=Asia/Shanghai")
         too_long = await client.get("/admin/users/u-42/active-hours?days=91")
-        bad_zone = await client.get("/admin/users/u-42/active-hours?tz=EST5EDT")
+        posix = await client.get("/admin/users/u-42/active-hours?tz=EST5EDT")
 
     assert default.status_code == 200
     assert default.json()["active_hours"] == 2
     assert named.json()["timezone"] == "Asia/Shanghai"
     assert too_long.status_code == 422
-    assert bad_zone.status_code == 422
+    assert posix.status_code == 200
     assert [call.args for call in store.get_user_active_hours.await_args_list] == [
         ("u-42", 30, "UTC"),
         ("u-42", 7, "Asia/Shanghai"),
+        ("u-42", 30, "EST5EDT"),
     ]
 
 

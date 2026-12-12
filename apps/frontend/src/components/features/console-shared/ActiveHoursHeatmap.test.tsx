@@ -10,8 +10,9 @@ afterEach(cleanup);
 const DATA: ActiveHours = {
   days: 30,
   timezone: 'America/New_York',
-  start: '2026-11-12T12:00:00Z',
+  start: '2026-11-13T05:00:00Z',
   end: '2026-12-12T12:00:00Z',
+  window_hours: 703,
   requests: 112,
   active_hours: 7,
   active_days: 4,
@@ -51,7 +52,8 @@ describe('ActiveHoursHeatmap', () => {
     render(<ActiveHoursHeatmap data={DATA} />);
 
     expect(screen.getByText('Active hours').nextSibling).toHaveTextContent('7');
-    expect(screen.getByText('of 720 hours')).toBeInTheDocument();
+    // The hours the window touched, from the backend: not 30 × 24.
+    expect(screen.getByText('of 703 hours')).toBeInTheDocument();
     expect(screen.getByText('of 30 days')).toBeInTheDocument();
     expect(screen.getByText('Mon 09:00')).toBeInTheDocument();
     expect(screen.getByText('100 requests')).toBeInTheDocument();

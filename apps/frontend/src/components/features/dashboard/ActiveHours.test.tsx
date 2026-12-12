@@ -18,8 +18,9 @@ afterEach(() => {
 const DATA = {
   days: 30,
   timezone: 'Asia/Shanghai',
-  start: '2026-11-12T12:00:00Z',
+  start: '2026-11-12T16:00:00Z',
   end: '2026-12-12T12:00:00Z',
+  window_hours: 716,
   requests: 5,
   active_hours: 3,
   active_days: 2,

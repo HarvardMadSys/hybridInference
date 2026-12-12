@@ -1310,8 +1310,9 @@ async def admin_get_user_active_hours(
     """When a user is active: their requests by weekday and hour of the day (1..90 days).
 
     The figure the user's own dashboard shows (``/user/usage/active-hours``),
-    in time zone *tz* (an IANA name, normally the administrator's browser's);
-    ``timezone`` says the zone the hours were counted in. Only the requests'
+    over the last *days* local dates, today included, in time zone *tz* (an
+    IANA name, normally the administrator's browser's); ``timezone`` says the
+    zone the hours were counted in, UTC for a *tz* it could not use. Only the requests'
     times are read. A user with no requests in the window gets zeros and no
     cells; the figures are null when they could not be read in time.
     """
@@ -1319,8 +1320,6 @@ async def admin_get_user_active_hours(
         raise HTTPException(500, "Log store not configured")
     if days < 1 or days > 90:
         raise HTTPException(422, "days must be between 1 and 90")
-    if not user_active_hours.is_timezone_name(tz):
-        raise HTTPException(422, "tz must be an IANA time zone name, such as Europe/Paris")
     hours = await log_store.get_user_active_hours(user_id, days, tz)
     return ActiveHoursResponse.model_validate(hours)
 

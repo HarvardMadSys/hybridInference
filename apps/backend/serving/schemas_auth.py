@@ -961,15 +961,18 @@ class ActiveHoursCell(BaseModel):
 class ActiveHoursResponse(BaseModel):
     """An account's requests by weekday and hour of the day, in one time zone."""
 
-    days: int = Field(description="How many days back from ``end`` the window reaches")
+    days: int = Field(description="How many local dates the window covers, today the last")
     timezone: str = Field(
         description=(
             "The IANA time zone the hours were counted in: the one asked for, or UTC "
-            "when none was asked for or the gateway does not know it"
+            "when none was asked for or the gateway could not use it"
         )
     )
-    start: datetime
-    end: datetime
+    start: datetime = Field(description="The local midnight that starts the window")
+    end: datetime = Field(description="When the window ends: the time of the read")
+    window_hours: int = Field(
+        description="The clock hours the window touches: the most active hours it can have"
+    )
     requests: int | None = Field(
         default=None, description="The window's requests; null when they could not be read in time"
     )

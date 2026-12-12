@@ -33,7 +33,11 @@ export function UserActiveHours({ userId }: { userId: string }) {
         const result = await getUserActiveHours(userId, days);
         if (!cancelled) setData(result);
       } catch (err) {
-        if (!cancelled) setError(getErrorMessage(err));
+        if (!cancelled) {
+          // The window shown would no longer be the one chosen.
+          setData(null);
+          setError(getErrorMessage(err));
+        }
       } finally {
         if (!cancelled) setLoading(false);
       }
