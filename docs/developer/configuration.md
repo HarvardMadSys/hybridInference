@@ -184,11 +184,12 @@ routes, lists it as not applied and retries. A route whose host does not
 resolve yet holds back only itself. The rest of the change applies, while the
 route serves what it served, if anything; in a process that has just started, a
 catalog route serves its catalog target. The process lists the model as not
-applied, tries the route again at each refresh and keeps its saved row. A route
-edit keeps the model's RouteWise router, and what it has learned, unless the
-edit changes the strategy. A disabled key is out of service in every process,
-and Admin refuses it for a new or edited route. Repoint the routes that pin a
-key before deleting it: a restarted process drops a route whose key is gone.
+applied, tries the route again at most about once a minute and keeps its saved
+row. A route edit keeps the model's RouteWise router, and what it has learned,
+unless the edit changes the strategy. A disabled key is out of service in every
+process, and Admin refuses it for a new or edited route. Repoint the routes that
+pin a key before deleting it: a restarted process drops a route whose key is
+gone.
 
 ### Routing tab
 
@@ -301,13 +302,18 @@ through a route are refused only for a cloud metadata address, and routes saved
 earlier keep serving: every backend process builds them from their saved rows,
 at start and when it applies a change, whatever the switch says. With the
 switch off, restoring a deleted route is refused when the edit saved for it has
-a Base URL on a private address, or on a host that does not resolve, and so is
-a configuration restore that adds, changes or brings back a route with such a
-Base URL. Routes a configuration restore does not change are not checked, even
-on a private address. It lists each route whose target it changes for you to
-confirm, with a code, your password or a new single sign-on. A cloud metadata
-address is refused for every route, saved or new. So restrict the gateway's
-egress at the network layer as well.
+a Base URL on a private address, or on a host that does not resolve, unless the
+edit keeps the route's catalog provider and Base URL. A configuration restore
+is held to the same rule for each route it would send to a provider or Base URL
+the route does not use now: a route it adds, moves or brings back. A route that
+keeps what it uses now, or its catalog route's provider and Base URL, is not
+checked, even on a private address, whatever else the restore changes in it.
+The restore lists each route whose target it changes for you to confirm, with a
+code, your password or a new single sign-on. Re-enabling a disabled route
+builds nothing, so nothing is checked: the route serves its saved edit again,
+even on a private address, as other saved routes do after a restart. A cloud
+metadata address is refused for every route, saved or new. So restrict the
+gateway's egress at the network layer as well.
 
 ### Experiments tab
 

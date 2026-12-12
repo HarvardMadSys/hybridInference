@@ -134,6 +134,9 @@ logger = get_logger(__name__)
 VERIFY_TIMEOUT_SEC = 20.0
 MANAGED_ROUTER_STOP_TIMEOUT_SEC = 10.0
 BASE_URL_DNS_TIMEOUT_SEC = 5.0
+# How long a rebuild waits before it looks up again a host it could not
+# resolve (_resolve_base_url_host).
+UNRESOLVED_HOST_RETRY_SEC = 60.0
 OPENROUTER_ENDPOINT_DISCOVERY_TIMEOUT_SEC = 8.0
 OPENROUTER_ENDPOINT_DISCOVERY_CACHE_TTL_SEC = 300.0
 OPENROUTER_API_BASE_URL = "https://openrouter.ai/api/v1"
@@ -161,6 +164,8 @@ OPENROUTER_MODEL_ID_RE = re.compile(
 )
 OPENROUTER_SORT_POLICIES = {"price", "throughput", "latency"}
 OPENROUTER_ENDPOINT_DISCOVERY_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+# Hosts a rebuild could not resolve: when the lookup failed and why.
+_UNRESOLVED_HOSTS: dict[str, tuple[float, str]] = {}
 _T = TypeVar("_T")
 
 
@@ -1795,8 +1800,10 @@ class _BaseUrlNotResolved(HTTPException):
 
     Answered like any other refused URL. Start and the routing refresh keep the
     route's row and try it again (:func:`_retry_in_routing_refresh`,
-    :class:`_RoutesNotResolved`). Meanwhile the route serves what it served, a
-    config route its models.yaml target at start, and a new runtime route waits.
+    :class:`_RoutesNotResolved`), looking the host up at most once a minute
+    (:func:`_resolve_base_url_host`). Meanwhile the route serves what it
+    served, a config route its models.yaml target at start, and a new runtime
+    route waits.
     """
 
 
@@ -1823,6 +1830,51 @@ def _normalize_base_url(base_url: str) -> str:
     if "://" not in cleaned:
         return f"https://{cleaned.lstrip('/')}"
     return cleaned
+
+
+def reset_unresolved_host_state() -> None:
+    """Forget the hosts rebuilds could not resolve (tests)."""
+    _UNRESOLVED_HOSTS.clear()
+
+
+async def _resolve_base_url_host(hostname: str, port: int | None, *, rebuilt: bool) -> list[str]:
+    """Return the addresses *hostname* resolves to, or raise :class:`_BaseUrlNotResolved`.
+
+    A rebuild that could not resolve a host does not look it up again for
+    ``UNRESOLVED_HOST_RETRY_SEC``: the routing refresh rebuilds a route held
+    back by its host every few seconds, and a lookup that times out keeps its
+    thread running in the default executor, where inference resolves names
+    too. An Admin request always looks the host up, and a lookup that succeeds
+    clears it.
+    """
+    held = _UNRESOLVED_HOSTS.get(hostname)
+    if rebuilt and held is not None and time.monotonic() - held[0] < UNRESOLVED_HOST_RETRY_SEC:
+        raise _BaseUrlNotResolved(status_code=422, detail=held[1])
+    try:
+        resolved = await asyncio.wait_for(
+            asyncio.to_thread(
+                socket.getaddrinfo,
+                hostname,
+                port,
+                type=socket.SOCK_STREAM,
+            ),
+            timeout=BASE_URL_DNS_TIMEOUT_SEC,
+        )
+    except (TimeoutError, socket.gaierror) as exc:
+        detail = (
+            "base_url host resolution timed out"
+            if isinstance(exc, TimeoutError)
+            else "base_url host could not be resolved"
+        )
+        if rebuilt:
+            now = time.monotonic()
+            for host, (failed_at, _detail) in list(_UNRESOLVED_HOSTS.items()):
+                if now - failed_at >= UNRESOLVED_HOST_RETRY_SEC:
+                    del _UNRESOLVED_HOSTS[host]
+            _UNRESOLVED_HOSTS[hostname] = (now, detail)
+        raise _BaseUrlNotResolved(status_code=422, detail=detail) from exc
+    _UNRESOLVED_HOSTS.pop(hostname, None)
+    return [str(result[4][0]) for result in resolved]
 
 
 async def _validate_base_url(base_url: str, *, rebuilt: bool = False) -> str:
@@ -1869,27 +1921,7 @@ async def _validate_base_url(base_url: str, *, rebuilt: bool = False) -> str:
     try:
         addresses = [str(parse_ip(hostname))]
     except ValueError:
-        try:
-            resolved = await asyncio.wait_for(
-                asyncio.to_thread(
-                    socket.getaddrinfo,
-                    hostname,
-                    parsed.port,
-                    type=socket.SOCK_STREAM,
-                ),
-                timeout=BASE_URL_DNS_TIMEOUT_SEC,
-            )
-        except TimeoutError as exc:
-            raise _BaseUrlNotResolved(
-                status_code=422,
-                detail="base_url host resolution timed out",
-            ) from exc
-        except socket.gaierror as exc:
-            raise _BaseUrlNotResolved(
-                status_code=422,
-                detail="base_url host could not be resolved",
-            ) from exc
-        addresses = [str(result[4][0]) for result in resolved]
+        addresses = await _resolve_base_url_host(hostname, parsed.port, rebuilt=rebuilt)
 
     for address in addresses:
         refusal = upstream_refusal(address)
@@ -3526,6 +3558,42 @@ def _effort_catalog_adapter(
     return None
 
 
+def _same_route_destination(
+    provider: str, base_url: str, current_provider: str, current_base_url: str
+) -> bool:
+    """Whether a route on *provider* at *base_url* goes where one on the current pair goes.
+
+    The test an edit passes to keep its Base URL unchecked
+    (:func:`_prepare_route_update`): the same upstream target, at the same
+    canonical Base URL.
+    """
+    canonical_url = _canonical_base_url(base_url)
+    if canonical_url is None or canonical_url != _canonical_base_url(current_base_url):
+        return False
+    try:
+        target = _target_for_provider(provider)
+    except HTTPException:
+        return False
+    return _same_upstream_target(target, current_provider)
+
+
+def _catalog_route_destination(services, model_id: str, route_id: str) -> tuple[str, str] | None:
+    """The upstream provider and Base URL the catalog gives config route *route_id*, if any."""
+    routes = getattr(getattr(services, "router", None), "routes", None)
+    route = routes.get(model_id) if isinstance(routes, dict) else None
+    if route is None:
+        return None
+    baseline = getattr(route, BASELINE_ENTRIES_ATTR, None)
+    for adapter, _weight, endpoint_id in (
+        _raw_route_entries(route) if baseline is None else baseline
+    ):
+        if _route_id_for_entry(adapter, endpoint_id) == route_id and not _is_runtime_candidate(
+            adapter
+        ):
+            return _upstream_provider(adapter), str(adapter.config.base_url)
+    return None
+
+
 async def _prepare_route_update(
     services,
     op_store,
@@ -3567,29 +3635,12 @@ async def _prepare_route_update(
             status_code=400,
             detail="Runtime-added provider routes cannot be overridden",
         )
-    route_type = _route_type(current_adapter)
-    route_provider = _route_provider(current_adapter)
-    if quota_limit_override is not None:
-        if route_type != "quota":
-            raise HTTPException(
-                status_code=400,
-                detail="quota_limit can only be set for quota routes",
-            )
-        if route_provider == upstream_provider:
-            raise HTTPException(
-                status_code=400,
-                detail="quota_limit is only supported when using an override provider",
-            )
-    if concurrency_limit_override is not None and route_type != "concurrency":
-        raise HTTPException(
-            status_code=400,
-            detail="concurrency_limit can only be set for concurrency routes",
-        )
     target = _target_for_provider(upstream_provider)
-    openrouter_sort = _openrouter_sort_from_request(
-        _primary_provider_for_target(target),
-        openrouter_sort,
-    )
+    # The Base URL is checked before the limits and the sort. A restore leaves
+    # out a saved edit that fails one of those but keeps its row, which every
+    # rebuild builds without the private address rule once that check passes
+    # (after a catalog change, say). Checked first, the restore is refused for
+    # it instead (_prepare_restored_route_edit).
     # Reusing the exact registered target does not grant access to a new
     # destination; keep its URL verbatim for metadata/credential edits and
     # reloads. Any URL or provider change still passes the Base URL policy.
@@ -3608,6 +3659,28 @@ async def _prepare_route_update(
         _validate_base_url_for_target(target, cleaned_base_url)
     # Kept URL or not: see _target_base_url.
     _refuse_openrouter_pin_elsewhere(target, cleaned_base_url)
+    route_type = _route_type(current_adapter)
+    route_provider = _route_provider(current_adapter)
+    if quota_limit_override is not None:
+        if route_type != "quota":
+            raise HTTPException(
+                status_code=400,
+                detail="quota_limit can only be set for quota routes",
+            )
+        if route_provider == upstream_provider:
+            raise HTTPException(
+                status_code=400,
+                detail="quota_limit is only supported when using an override provider",
+            )
+    if concurrency_limit_override is not None and route_type != "concurrency":
+        raise HTTPException(
+            status_code=400,
+            detail="concurrency_limit can only be set for concurrency routes",
+        )
+    openrouter_sort = _openrouter_sort_from_request(
+        _primary_provider_for_target(target),
+        openrouter_sort,
+    )
 
     api_key, api_keys = await _resolve_key_material(
         op_store,
@@ -8308,10 +8381,12 @@ async def _prepare_restored_route_edit(
     that target serving, the way boot treats it, and is reported as such.
 
     The restore is an Admin request, so the edit's Base URL is checked as a new
-    one is. While ``ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS`` is off, one on a
-    private address, or whose host does not resolve to show it is not, refuses
-    the restore (422): restored without it, the route would keep the edit's
-    row, which every process builds when it next rebuilds the model.
+    one is, before the rest of the edit (:func:`_prepare_route_update`). While
+    ``ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS`` is off, one on a private address,
+    or whose host does not resolve to show it is not, refuses the restore
+    (422): restored without it, the route would keep the edit's row, which
+    every process builds when it next rebuilds the model. An edit that keeps
+    the route's catalog provider and Base URL is not checked, as in Admin.
     """
     try:
         update = await _prepare_route_update(

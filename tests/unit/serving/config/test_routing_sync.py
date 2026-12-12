@@ -567,6 +567,8 @@ async def test_a_failure_that_can_pass_keeps_the_model_serving_and_is_retried(wo
     assert _urls(world, "z-model")[-1] == "http://127.0.0.1:8201/v1"
     assert sync.state == "failed" and sync.failed == {"rt-model"}
 
+    # A minute on, the name resolves, and the refresh looks it up again.
+    monkeypatch.setattr(provider_routes, "UNRESOLVED_HOST_RETRY_SEC", 0.0)
     monkeypatch.setattr(
         provider_routes.socket,
         "getaddrinfo",
@@ -602,6 +604,8 @@ async def test_an_override_start_cannot_build_keeps_its_row_and_is_applied_once_
     assert _adapters(world, "cfg-model") == baseline
     assert sync.state == "failed" and sync.failed == {"cfg-model"}
 
+    # A minute on, the name resolves, and the refresh looks it up again.
+    monkeypatch.setattr(provider_routes, "UNRESOLVED_HOST_RETRY_SEC", 0.0)
     monkeypatch.setattr(
         provider_routes.socket,
         "getaddrinfo",
@@ -643,6 +647,8 @@ async def test_what_start_left_out_is_retried_for_models_with_no_revision_counte
     assert "rt-model" not in world.router.routes
     assert sync.state == "failed" and sync.failed == {"cfg-model", "rt-model"}
 
+    # A minute on, the name resolves, and the refresh looks it up again.
+    monkeypatch.setattr(provider_routes, "UNRESOLVED_HOST_RETRY_SEC", 0.0)
     monkeypatch.setattr(provider_routes.socket, "getaddrinfo", _names_resolve_publicly)
     await sync.refresh()
 
@@ -696,6 +702,8 @@ async def test_a_route_whose_host_does_not_resolve_holds_back_only_itself(
         ("Routing configuration for model=rt-model still", False),
     ]
 
+    # A minute on, the name resolves, and the refresh looks it up again.
+    monkeypatch.setattr(provider_routes, "UNRESOLVED_HOST_RETRY_SEC", 0.0)
     monkeypatch.setattr(provider_routes.socket, "getaddrinfo", _names_resolve_publicly)
     await sync.refresh()
 

@@ -9674,6 +9674,84 @@ async def test_restore_refuses_a_saved_edit_on_a_private_address_with_the_switch
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fault",
+    [
+        # Chutes's own route takes no quota of its own.
+        {"quota_limit": 5},
+        # A quota route takes no concurrency limit.
+        {"concurrency_limit": 3},
+        # Only an OpenRouter route takes a sort.
+        {"openrouter_sort": "price"},
+    ],
+    ids=["quota_limit", "concurrency_limit", "openrouter_sort"],
+)
+@pytest.mark.parametrize(
+    ("base_url", "restored"),
+    [
+        ("http://10.20.30.40:8000/v1", False),
+        # The route's own catalog Base URL, which Admin does not check.
+        ("https://llm.chutes.ai/v1", True),
+    ],
+    ids=["private", "catalog"],
+)
+async def test_restore_checks_a_saved_edits_base_url_before_the_rest_of_it(
+    admin_client, monkeypatch, fault, base_url, restored
+):
+    """A saved edit that fails another check is restored without it, its row kept.
+
+    Every process builds that row, without the private address rule, at the
+    first rebuild after the other check passes. So the Base URL is checked
+    first: with the switch off, one on a private address refuses the restore.
+    """
+    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
+    states = _RouteStateTable(client, op_store, route_executor)
+    edit = {
+        "model_id": "minimax-fast",
+        "route_id": CHUTES,
+        "provider": "chutes",
+        "openrouter_sort": None,
+        "base_url": base_url,
+        "api_key_id": None,
+        "provider_model_id": "vendor/self-hosted",
+        "quota_limit": None,
+        "concurrency_limit": None,
+        "deployment_type": "self_hosted",
+        "updated_at": NOW,
+        "updated_by": "seed-admin",
+        **fault,
+    }
+    op_store.list_provider_route_configs_for_model.return_value = [edit]
+    op_store.list_all_provider_route_configs.return_value = [edit]
+
+    # Nothing resolves: a Base URL that is looked up is refused too.
+    def getaddrinfo(host, *_args, **_kwargs):
+        raise socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution")
+
+    monkeypatch.setattr(provider_routes.socket, "getaddrinfo", getaddrinfo)
+    await apply_persisted_provider_route_configs(client.app.state.services, op_store)
+    assert (await _remove(client, CHUTES)).status_code == 200
+    monkeypatch.setenv("ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS", "0")
+
+    response = await _restore(client, CHUTES)
+
+    op_store.delete_provider_route_config.assert_not_awaited()
+    if not restored:
+        assert response.status_code == 422, response.text
+        assert "private, loopback or link-local" in response.json()["detail"]
+        assert CHUTES not in _live_route_ids(route_executor)
+        assert states.rows[("minimax-fast", CHUTES)]["removed"] is True
+        return
+    # Restored on its catalog target, without the edit.
+    assert response.status_code == 200, response.text
+    served = _route_adapter(route_executor, CHUTES).config
+    assert (served.base_url, served.provider_model_id) == (
+        "https://llm.chutes.ai/v1",
+        "MiniMaxAI/MiniMax-M2.5-TEE",
+    )
+
+
+@pytest.mark.asyncio
 async def test_a_disabled_config_route_comes_back_disabled(admin_client):
     client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
     _RouteStateTable(client, op_store, route_executor)

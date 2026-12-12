@@ -182,6 +182,8 @@ async def test_start_keeps_an_edit_whose_host_does_not_resolve(gateway, monkeypa
         await _refresh(services, gateway.model_id)
     assert _served_url(services, gateway.model_id) == CATALOG_URL
 
+    # A minute on, the name resolves, and the refresh looks it up again.
+    monkeypatch.setattr(provider_routes, "UNRESOLVED_HOST_RETRY_SEC", 0.0)
     monkeypatch.setattr(provider_routes.socket, "getaddrinfo", _resolver())
     await _refresh(services, gateway.model_id)
 
@@ -212,6 +214,8 @@ async def test_the_refresh_retries_what_start_left_out_with_no_revision_counter(
     assert _served_url(services, gateway.model_id) == CATALOG_URL
     assert gateway.model_id in sync.failed
 
+    # A minute on, the name resolves, and the refresh looks it up again.
+    monkeypatch.setattr(provider_routes, "UNRESOLVED_HOST_RETRY_SEC", 0.0)
     monkeypatch.setattr(provider_routes.socket, "getaddrinfo", _resolver())
     await sync.refresh()
 

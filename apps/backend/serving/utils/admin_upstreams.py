@@ -22,9 +22,10 @@ from its row at start and in the routing refresh without the switch's check
 (``rebuilt`` in ``provider_routes._validate_base_url``): routes that were saved
 before the switch was turned off, and the gateway's own local engines, keep
 working. An administrator who brings a route back is checked as for a new
-route: restoring a deleted route, or a configuration backup that adds,
-changes or brings back a route, is refused for a private address. Contain
-the gateway's egress at the network layer as well when that matters.
+route: restoring a deleted route, or a configuration backup that sends a
+route to a Base URL it does not use now, is refused for a private address.
+Re-enabling a disabled route builds nothing and is not checked. Contain the
+gateway's egress at the network layer as well when that matters.
 """
 
 from __future__ import annotations

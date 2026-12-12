@@ -163,7 +163,9 @@ async def test_start_keeps_an_edit_whose_host_does_not_resolve_and_the_refresh_a
         await _refresh(services, op_store, model_id, stored)
     assert _served_url(route_executor, model_id, route_id) == CATALOG_URL
 
-    # Once the name resolves, the refresh applies the edit it kept.
+    # A minute on, the name resolves, and the refresh looks it up again and
+    # applies the edit it kept.
+    monkeypatch.setattr(provider_routes, "UNRESOLVED_HOST_RETRY_SEC", 0.0)
     monkeypatch.setattr(provider_routes.socket, "getaddrinfo", _resolver())
     await _refresh(services, op_store, model_id, stored)
 
