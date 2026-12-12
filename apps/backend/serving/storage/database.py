@@ -20,6 +20,7 @@ from serving.storage.erasure_fence import (
     insert_api_logs_row,
     validate_or_init_fingerprint,
 )
+from serving.storage.log_content import LogContent, Prompt
 from serving.storage.payload_dedup import strip_duplicated_payload_keys
 from serving.storage.pools import (
     COMMAND_TIMEOUT_SEC,
@@ -235,11 +236,7 @@ class DatabaseLogger:
                 stored_messages=sanitized_prompt,
                 stored_tools=sanitized_tools,
             )
-            prompt_str = (
-                json.dumps(sanitized_prompt)
-                if isinstance(sanitized_prompt, list)
-                else str(sanitized_prompt)
-            )
+            stored_prompt = Prompt.of(sanitized_prompt)
             response_str = (
                 json.dumps(json_safe(sanitized_response))
                 if isinstance(sanitized_response, dict)
@@ -254,7 +251,7 @@ class DatabaseLogger:
             )
         else:
             # Privacy mode: do not persist request/response content.
-            prompt_str = None
+            stored_prompt = None
             response_str = None
             request_payload_str = None
 
@@ -296,6 +293,16 @@ class DatabaseLogger:
             user_id=_row_user_id,
             credential_owner_id=_row_credential_owner,
         )
+        # Content goes to the content ring, as PostgresLogStore writes it.
+        content = LogContent.build(
+            user_id=_row_user_id,
+            credential_owner_id=_row_credential_owner,
+            prompt=stored_prompt,
+            response=response_str,
+            request_payload=request_payload_str,
+            tools=sanitized_tools,
+        )
+        prompt_col, response_col, request_payload_col, tools_col = content.row_columns()
 
         async with self.pool.acquire() as conn:
             fenced = await insert_api_logs_row(
@@ -303,6 +310,7 @@ class DatabaseLogger:
                 columns=_LOG_COLUMNS,
                 values=_LOG_VALUES,
                 fence_keys=fence_keys,
+                content=content,
                 args=(
                     request_id,
                     model_id,
@@ -325,17 +333,17 @@ class DatabaseLogger:
                     (usage or {}).get("cache_read_tokens"),
                     (usage or {}).get("cache_write_tokens"),
                     cost_usd,
-                    # Content
-                    prompt_str,
-                    response_str,
-                    request_payload_str,
+                    # Content, when the content ring does not hold it
+                    prompt_col,
+                    response_col,
+                    request_payload_col,
                     # Metadata
                     status_code,
                     sanitized_error,
                     (sanitized_metadata or {}).get("user_id"),
                     (sanitized_metadata or {}).get("session_id"),
                     json.dumps(json_safe(sanitized_metadata)) if sanitized_metadata else None,
-                    json.dumps(json_safe(sanitized_tools)) if sanitized_tools else None,
+                    tools_col,
                     upstream_cost_usd,
                     # Conversation shape
                     num_turns,

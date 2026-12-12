@@ -28,7 +28,7 @@ from migrations.baseline.api_logs import ensure_api_logs_schema
 from serving.servers.routers.admin import metrics
 from serving.storage import admin_view_results, perf_metrics_index
 from serving.storage.postgres_log import PostgresLogStore
-from tests.fixtures import postgres
+from tests.fixtures import migrations as mig, postgres
 
 if TYPE_CHECKING:
     from serving.schemas_admin import AdminPerformanceMetricsResponse
@@ -49,6 +49,8 @@ async def db():
     try:
         async with pool.acquire() as conn:
             await ensure_api_logs_schema(conn)
+            # The hard delete takes the account's content in the content ring too.
+            await mig.ensure_content_ring(conn)
         yield pool
     finally:
         await pool.close()

@@ -8,9 +8,10 @@ user-turn text. This answers "what is this person building?" rather than just ho
 much traffic they generate.
 
 Handles both OpenAI-shape (``messages``) and Anthropic-shape (``system`` + content
-blocks) requests, and both storage eras: the conversation turns are read from the
-dedicated ``prompt`` column, falling back to the ``messages`` copy that older rows
-still keep inside ``request_payload``.
+blocks) requests, and every storage era: the conversation turns are read from the
+``prompt`` column of ``api_logs_full`` (which rebuilds it from the content ring),
+falling back to the ``messages`` copy that older rows still keep inside
+``request_payload``.
 
 Usage:
     python ops/db/analysis/user_prompt_sample.py user@example.com --model minimax
@@ -88,7 +89,7 @@ async def _sample(
     )
     if model:
         rows = await conn.fetch(
-            cols + "FROM api_logs WHERE user_id = $1 AND model_id ILIKE '%' || $2 || '%' "
+            cols + "FROM api_logs_full WHERE user_id = $1 AND model_id ILIKE '%' || $2 || '%' "
             "ORDER BY timestamp DESC LIMIT $3",
             uid,
             model,
@@ -96,7 +97,7 @@ async def _sample(
         )
     else:
         rows = await conn.fetch(
-            cols + "FROM api_logs WHERE user_id = $1 ORDER BY timestamp DESC LIMIT $2",
+            cols + "FROM api_logs_full WHERE user_id = $1 ORDER BY timestamp DESC LIMIT $2",
             uid,
             limit,
         )

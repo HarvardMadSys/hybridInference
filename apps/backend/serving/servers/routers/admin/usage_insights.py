@@ -218,22 +218,25 @@ async def _fetch_samples(conn, user_id: str | None, payload: UsageInsightsReques
         " AND (metadata->>'synthetic_probe') IS DISTINCT FROM 'true'"
     )
     # Two-stage: bound a recent candidate window (the inner query, cheap thanks
-    # to the timestamp index), then draw the random sample from it. Adding the
-    # prompt column costs about what it saves: the same message text used to ride
-    # along inside request_payload, which no longer stores it.
+    # to the timestamp index), then draw the random sample from it. The content
+    # is read through api_logs_full, which rebuilds it from the content ring, and
+    # only for the rows drawn: the window itself carries ids alone.
     if user_id:
         rows = await conn.fetch(
             f"""
-            SELECT timestamp, model_id, provider, metadata, request_payload, prompt
+            SELECT f.timestamp, f.model_id, f.provider, f.metadata, f.request_payload, f.prompt
             FROM (
-                SELECT timestamp, model_id, provider, metadata, request_payload, prompt
-                FROM api_logs
-                WHERE user_id = $1 AND {_content_filter}
-                ORDER BY timestamp DESC
-                LIMIT $2
-            ) pool
-            ORDER BY random()
-            LIMIT $3
+                SELECT id FROM (
+                    SELECT id, timestamp
+                    FROM api_logs_full
+                    WHERE user_id = $1 AND {_content_filter}
+                    ORDER BY timestamp DESC
+                    LIMIT $2
+                ) pool
+                ORDER BY random()
+                LIMIT $3
+            ) drawn
+            JOIN api_logs_full f ON f.id = drawn.id
             """,
             user_id,
             _SAMPLE_POOL,
@@ -242,16 +245,19 @@ async def _fetch_samples(conn, user_id: str | None, payload: UsageInsightsReques
     else:
         rows = await conn.fetch(
             f"""
-            SELECT timestamp, model_id, provider, metadata, request_payload, prompt
+            SELECT f.timestamp, f.model_id, f.provider, f.metadata, f.request_payload, f.prompt
             FROM (
-                SELECT timestamp, model_id, provider, metadata, request_payload, prompt
-                FROM api_logs
-                WHERE user_id IS NOT NULL AND {_content_filter}
-                ORDER BY timestamp DESC
-                LIMIT $1
-            ) pool
-            ORDER BY random()
-            LIMIT $2
+                SELECT id FROM (
+                    SELECT id, timestamp
+                    FROM api_logs_full
+                    WHERE user_id IS NOT NULL AND {_content_filter}
+                    ORDER BY timestamp DESC
+                    LIMIT $1
+                ) pool
+                ORDER BY random()
+                LIMIT $2
+            ) drawn
+            JOIN api_logs_full f ON f.id = drawn.id
             """,
             _SAMPLE_POOL,
             payload.limit,

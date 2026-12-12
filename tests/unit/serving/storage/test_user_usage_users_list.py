@@ -108,6 +108,11 @@ def test_each_figure_reads_only_its_own_metrics():
         assert "jsonb_array_elements" not in user_usage_rollup.metrics_sql(_IDS, columns)
     ask = user_usage_rollup.metrics_sql(_IDS, user_usage_rollup.ASK_QUESTION_METRICS)
     assert "jsonb_array_elements" in ask
+    # And only it reads api_logs_full, for the tool lists the content ring holds.
+    for columns in (user_usage_rollup.TOTALS_METRICS, user_usage_rollup.TURN_METRICS):
+        sql = user_usage_rollup.metrics_sql(_IDS, columns)
+        assert "FROM api_logs l" in sql and "api_logs_full" not in sql
+    assert "FROM api_logs_full l" in ask and "FROM api_logs l" not in ask
 
 
 @pytest.mark.parametrize("columns", [(), ("cost_usd",), ("request_count", "decade")])

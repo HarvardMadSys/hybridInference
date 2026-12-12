@@ -149,7 +149,12 @@ def _text_array(values: tuple[str, ...]) -> str:
 
 
 # What a day stores per user: ``(column, aggregate over api_logs rows as l)``.
-# The fill and every live part of a read use these same expressions.
+# The fill and every live part of a read use these same expressions. The fill,
+# and a read that counts ``early_ask_requests``, read ``l`` from
+# ``api_logs_full`` (:data:`METRICS_SOURCE`): that count needs the tool list,
+# which the content ring holds for rows the gateway wrote since it moved there.
+# Changing an expression's text changes the fingerprint below and has every
+# stored day counted again, so the source changes instead.
 METRICS: tuple[tuple[str, str], ...] = (
     ("request_count", "COUNT(*)"),
     ("total_tokens", "COALESCE(SUM(l.total_tokens), 0)"),
@@ -174,6 +179,10 @@ METRICS: tuple[tuple[str, str], ...] = (
 )
 _COLUMNS = [column for column, _ in METRICS]
 _AGGREGATES = ", ".join(expression for _, expression in METRICS)
+
+#: Where :data:`METRICS` read their rows. The view costs nothing beyond
+#: ``api_logs`` for the columns other than the tool list.
+METRICS_SOURCE = "api_logs_full"
 
 # Fingerprint of :data:`METRICS`, recorded with each counted day. Any change to
 # what a day stores changes it, and the days counted before are filled again.
@@ -294,11 +303,22 @@ def metrics_sql(user_match: str, columns: Iterable[str] | None = None) -> str:
     """
     wanted = _metric_columns(columns)
     aggregates = ", ".join(dict(METRICS)[column] for column in wanted)
-    return _summed_sql(user_match, wanted, aggregates, f"c.definition = {_CURRENT}", _GAP_RUNS_SQL)
+    # Only the ask-question count reads the tool list, which api_logs_full puts
+    # back from the content ring; every other figure reads api_logs itself.
+    source = METRICS_SOURCE if "early_ask_requests" in wanted else "api_logs"
+    return _summed_sql(
+        user_match, wanted, aggregates, f"c.definition = {_CURRENT}", _GAP_RUNS_SQL, source=source
+    )
 
 
 def _summed_sql(
-    user_match: str, columns: Iterable[str], aggregates: str, covered: str, gap_runs: str
+    user_match: str,
+    columns: Iterable[str],
+    aggregates: str,
+    covered: str,
+    gap_runs: str,
+    *,
+    source: str = "api_logs",
 ) -> str:
     """All-time sums of *columns* per matching user, as :func:`metrics_sql` describes.
 
@@ -306,9 +326,9 @@ def _summed_sql(
     summed per user before they meet the other parts: grouped with them, every
     stored day of every user was sorted, which spilled to disk when the whole
     list was summed for a sort. Counted live with *aggregates*, one expression
-    per column: the days from the settled one on, the rows without a
-    timestamp, and the runs of *gap_runs*, which must be exactly the earlier
-    days *covered* leaves out.
+    per column, over *source* rows: the days from the settled one on, the rows
+    without a timestamp, and the runs of *gap_runs*, which must be exactly the
+    earlier days *covered* leaves out.
     """
     columns = list(columns)
     stored_columns = ", ".join(f"SUM(d.{column}) AS {column}" for column in columns)
@@ -323,12 +343,12 @@ FROM (
     GROUP BY d.user_id
     UNION ALL
     SELECT l.user_id, {aggregates}
-    FROM api_logs l
+    FROM {source} l
     WHERE l.user_id {user_match} AND l.timestamp >= {_day_start(SETTLED_DAY_SQL)}
     GROUP BY l.user_id
     UNION ALL
     SELECT l.user_id, {aggregates}
-    FROM api_logs l
+    FROM {source} l
     WHERE l.user_id {user_match} AND l.timestamp IS NULL
     GROUP BY l.user_id
     UNION ALL
@@ -336,7 +356,7 @@ FROM (
     FROM ({gap_runs}) gap
     CROSS JOIN LATERAL (
         SELECT l.user_id, {aggregates}
-        FROM api_logs l
+        FROM {source} l
         WHERE l.user_id {user_match}
           AND l.timestamp >= {_day_start("gap.first_day")}
           AND l.timestamp < {_day_start("gap.end_day")}
@@ -404,7 +424,7 @@ NO_JIT_SQL = "SET LOCAL jit = off"
 _FILL_DAY_SQL = f"""
 INSERT INTO user_usage_daily (user_id, day, {", ".join(_FILL_COLUMNS)})
 SELECT l.user_id, $1::date, {_FILL_AGGREGATES}
-FROM api_logs l
+FROM {METRICS_SOURCE} l
 WHERE l.timestamp >= {_day_start("$1::date")}
   AND l.timestamp < {_day_start("$1::date + 1")}
   AND l.user_id IS NOT NULL

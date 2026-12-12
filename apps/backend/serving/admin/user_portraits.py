@@ -328,21 +328,26 @@ async def day_samples(conn: Any, user_id: str, day: date) -> list[dict[str, Any]
     from serving.servers.routers.admin.usage_insights import _sample_of
 
     start, end = day_window(day)
+    # The content comes from api_logs_full (the content ring), rebuilt for the
+    # rows drawn only: the pool carries ids.
     rows = await conn.fetch(
         f"""
-        SELECT timestamp, model_id, provider, metadata, request_payload, prompt
+        SELECT f.timestamp, f.model_id, f.provider, f.metadata, f.request_payload, f.prompt
         FROM (
-            SELECT timestamp, model_id, provider, metadata, request_payload, prompt
-            FROM api_logs
-            WHERE user_id = $1 AND timestamp >= $2 AND timestamp < $3
-              AND request_payload IS NOT NULL
-              AND (metadata->>'request_type') IS DISTINCT FROM 'embedding'
-              AND {_REAL}
-            ORDER BY timestamp DESC
-            LIMIT $4
-        ) pool
-        ORDER BY random()
-        LIMIT $5
+            SELECT id FROM (
+                SELECT id, timestamp
+                FROM api_logs_full
+                WHERE user_id = $1 AND timestamp >= $2 AND timestamp < $3
+                  AND request_payload IS NOT NULL
+                  AND (metadata->>'request_type') IS DISTINCT FROM 'embedding'
+                  AND {_REAL}
+                ORDER BY timestamp DESC
+                LIMIT $4
+            ) pool
+            ORDER BY random()
+            LIMIT $5
+        ) drawn
+        JOIN api_logs_full f ON f.id = drawn.id
         """,
         user_id,
         start,

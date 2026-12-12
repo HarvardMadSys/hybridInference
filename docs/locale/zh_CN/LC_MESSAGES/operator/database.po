@@ -378,17 +378,20 @@ msgstr "请求历史"
 
 #: ../operator/database.md
 msgid ""
-"`api_logs`, `api_stats_hourly`, `provider_hourly_*`, "
-"`request_volume_hourly`, `user_usage_daily*`, `daily_activity`, "
-"`admin_view_*`"
+"`api_logs`, `api_log_content`, `api_log_messages`, `api_log_tool_sets`, "
+"`api_stats_hourly`, `provider_hourly_*`, `request_volume_hourly`, "
+"`user_usage_daily*`, `daily_activity`, `admin_view_*`"
 msgstr ""
 
 #: ../operator/database.md
 msgid ""
 "One row per request (model, provider, tokens, latency, TTFT, status, "
-"cost), the hourly and daily rollups behind the dashboards, and cached "
-"results of the slowest admin views"
-msgstr "每个请求一行（模型、provider、token、延迟、TTFT、状态、费用），仪表盘所用的按小时和按天汇总，以及最慢的几个管理视图的缓存结果"
+"cost), its content (see [Where request content is stored](#where-request-"
+"content-is-stored)), the hourly and daily rollups behind the dashboards, "
+"and cached results of the slowest admin views"
+msgstr ""
+"每个请求一行（模型、provider、token、延迟、TTFT、状态、费用）及其内容（见[请求内容存放在哪里](#where-request-"
+"content-is-stored)），仪表盘所用的按小时和按天汇总，以及最慢的几个管理视图的缓存结果"
 
 #: ../operator/database.md
 msgid "Public statistics"
@@ -735,20 +738,20 @@ msgstr ""
 msgid "Request logging and privacy"
 msgstr "请求日志与隐私"
 
-#: ../operator/database.md:185
+#: ../operator/database.md
 msgid ""
 "By default the gateway never writes the text of a request. With "
-"`DB_STORE_FULL_CONTENT` at its default, `false`, `api_logs.prompt`, "
-"`api_logs.response` and `api_logs.request_payload` are `NULL`, and "
-"`/v1/responses` state isn't stored. Token counts, cost, latency, TTFT, "
-"the conversation's shape (`num_turns`, `num_user_turns`, "
+"`DB_STORE_FULL_CONTENT` at its default, `false`, the `prompt`, `response`"
+" and `request_payload` of every request are `NULL`, and `/v1/responses` "
+"state isn't stored. The tool list is kept either way. Token counts, cost,"
+" latency, TTFT, the conversation's shape (`num_turns`, `num_user_turns`, "
 "`num_tool_calls`) and a fingerprint of the newest user message "
 "(`last_user_msg_chars`, `last_user_msg_entropy`, `last_user_msg_hash`) "
 "are recorded either way, for the dashboards."
 msgstr ""
-"默认情况下，网关从不写入请求的文本。`DB_STORE_FULL_CONTENT` 保持默认的 `false` "
-"时，`api_logs.prompt`、`api_logs.response` 和 `api_logs.request_payload` 为 "
-"`NULL`，也不存储 `/v1/responses` 状态。token "
+"默认情况下，网关从不写入请求的文本。`DB_STORE_FULL_CONTENT` 保持默认的 `false` 时，每个请求的 "
+"`prompt`、`response` 和 `request_payload` 都为 `NULL`，也不存储 `/v1/responses` "
+"状态。工具列表无论如何都会保存。token "
 "数、费用、延迟、TTFT、对话的形态（`num_turns`、`num_user_turns`、`num_tool_calls`）以及最新一条用户消息的指纹（`last_user_msg_chars`、`last_user_msg_entropy`、`last_user_msg_hash`）无论如何都会记录，供仪表盘使用。"
 
 #: ../operator/database.md:194
@@ -779,6 +782,148 @@ msgid ""
 msgstr ""
 "在聊天路由上，对话指它们读取的 messages 和 tools；它们不读取的字段，例如 `system` 或 "
 "`input`，属于其余部分。`metadata.payload_truncated` 标记被截断的行。"
+
+#: ../operator/database.md
+msgid "Where request content is stored"
+msgstr "请求内容存放在哪里"
+
+#: ../operator/database.md
+msgid ""
+"`api_logs` holds one row of metadata per request. The request's content "
+"(the prompt, the response, the rest of the request body and the tool "
+"list) is in the [content ring](../glossary.md#deployments), three tables "
+"beside `api_logs`:"
+msgstr ""
+"`api_logs` "
+"为每个请求保存一行元数据。请求的内容（提示词、响应、请求体的其余部分以及工具列表）存放在[内容环](../glossary.md#deployments)中，即"
+" `api_logs` 旁边的三张表："
+
+#: ../operator/database.md
+msgid "Table"
+msgstr "表"
+
+#: ../operator/database.md
+msgid "One row per"
+msgstr "每行对应"
+
+#: ../operator/database.md
+msgid "`api_log_content`"
+msgstr ""
+
+#: ../operator/database.md
+msgid ""
+"request: the hashes of its messages in order (or its prompt text, when "
+"the prompt isn't a list of messages), its response, the rest of its body "
+"and the hash of its tool list"
+msgstr "一个请求：按顺序排列的各条消息的哈希（提示词不是消息列表时则为提示词文本）、响应、请求体的其余部分以及工具列表的哈希"
+
+#: ../operator/database.md
+msgid "`api_log_messages`"
+msgstr ""
+
+#: ../operator/database.md
+msgid "message an account sent on one UTC day"
+msgstr "一个账号在一个 UTC 日内发送的一条消息"
+
+#: ../operator/database.md
+msgid "`api_log_tool_sets`"
+msgstr ""
+
+#: ../operator/database.md
+msgid "tool list an account sent on one UTC day"
+msgstr "一个账号在一个 UTC 日内发送的一个工具列表"
+
+#: ../operator/database.md
+msgid ""
+"An agent resends its whole conversation with every request, so each "
+"message is stored once a day rather than once per request. Each table is "
+"split into 16 slots, one per UTC day number modulo 16, so an old day's "
+"content can be removed in one step."
+msgstr ""
+"代理每发一个请求都会重发整段对话，所以每条消息每天只存一次，而不是每个请求存一次。每张表分成 16 个槽，各对应 UTC 日序号对 16 "
+"取模后的一个值，这样旧的一天的内容可以一步删除。"
+
+#: ../operator/database.md
+msgid ""
+"To read content, query the `api_logs_full` view. It has the columns of "
+"`api_logs`, in the same order, and puts `prompt`, `response`, "
+"`request_payload` and `tools` back together. The prompt comes back byte "
+"for byte as `api_logs.prompt` would have held it. Rows logged before the "
+"content ring keep their content in `api_logs` itself, and the view "
+"returns them unchanged:"
+msgstr ""
+"要读取内容，请查询 `api_logs_full` 视图。它的列与 `api_logs` 相同，顺序也相同，并把 "
+"`prompt`、`response`、`request_payload` 和 `tools` 重新拼回来。提示词与原本会存进 "
+"`api_logs.prompt` 的内容逐字节一致。有内容环之前记录的行仍把内容保存在 `api_logs` 本身，视图原样返回它们："
+
+#: ../operator/database.md
+msgid ""
+"Select content only for the rows you need. The view's other columns cost "
+"no more than reading `api_logs`, but each content column costs a lookup "
+"per row, and the prompt one per message."
+msgstr "只为需要的行选取内容。视图的其他列与直接读取 `api_logs` 的开销相同，但每个内容列每行要多一次查找，提示词则每条消息一次。"
+
+#: ../operator/database.md
+msgid ""
+"Permanently deleting an account removes its content and every message and"
+" tool list stored under it. If you roll back to a release from before the"
+" content ring, it keeps working on this schema, but it shows no content "
+"for the requests a newer release logged."
+msgstr ""
+"永久删除一个账号会删除它的内容，以及存在它名下的每条消息和每个工具列表。如果回滚到有内容环之前的版本，该版本在这个 schema "
+"上照常工作，但较新版本记录的请求在它那里看不到内容。"
+
+#: ../operator/database.md
+msgid "Keeping a fixed window of request logs"
+msgstr "只保留固定时间窗口的请求日志"
+
+#: ../operator/database.md
+msgid ""
+"The gateway doesn't delete request logs on its own. To keep a fixed "
+"window, run a daily job that:"
+msgstr "网关不会自行删除请求日志。要只保留固定的时间窗口，请每天运行一个任务，它会："
+
+#: ../operator/database.md
+msgid ""
+"archives the days it's about to delete, reading `api_logs_full` so the "
+"archive has their content;"
+msgstr "归档即将删除的那几天，从 `api_logs_full` 读取，这样归档中才有它们的内容；"
+
+#: ../operator/database.md
+msgid "deletes those days' rows from `api_logs`;"
+msgstr "从 `api_logs` 删除这几天的行；"
+
+#: ../operator/database.md
+msgid "calls `api_log_content_expire` with the first UTC day it keeps:"
+msgstr "以保留的第一个 UTC 日为参数调用 `api_log_content_expire`："
+
+#: ../operator/database.md
+msgid ""
+"Keep at most 14 days, which leaves room for a missed run. Without the "
+"call, no content ever expires."
+msgstr "最多保留 14 天，为错过的运行留出余地。不做这个调用，内容永远不会过期。"
+
+#: ../operator/database.md
+msgid ""
+"The call returns a row for each slot it removed days from, with the "
+"action it took and the number of requests whose content it removed:"
+msgstr "这个调用为每个从中删除了若干天内容的槽返回一行，包括所采取的动作，以及内容被删除的请求数："
+
+#: ../operator/database.md
+msgid ""
+"`truncate` empties a slot that held only days you're removing. It writes "
+"almost no WAL, leaves nothing to vacuum and returns the space at once."
+msgstr "`truncate` 清空只含有要删除的那些天的槽。它几乎不写 WAL，不留下需要 vacuum 的内容，并立即归还空间。"
+
+#: ../operator/database.md
+msgid ""
+"`delete` removes those days' rows one by one. It's used when the slot "
+"also held a day you keep (because missed runs left content there for 16 "
+"days or more) or a reader was using it, and always for the slots of today"
+" and tomorrow, which request logging is filling."
+msgstr ""
+"`delete` 逐行删除那几天的行。槽中还有要保留的一天（因为错过的运行让内容在那里留了 16 "
+"天或更久），或者有读取方正在使用该槽时，使用这种方式；今天和明天的槽正在被请求日志写入，总是使用这种方式。"
 
 #: ../operator/database.md:206
 msgid "Which session a request belongs to"
@@ -1202,4 +1347,3 @@ msgid ""
 "The gateway must enforce mTLS and restrict access to pgAdmin itself: the "
 "console's check doesn't protect a pgAdmin exposed elsewhere."
 msgstr "网关必须自己强制 mTLS 并限制对 pgAdmin 的访问：控制台的检查保护不了在别处暴露的 pgAdmin。"
-

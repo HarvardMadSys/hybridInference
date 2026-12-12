@@ -144,6 +144,12 @@ Operational store
 : The Postgres tables that hold accounts, API keys and everything you change
   in the admin console.
 
+Content ring
+: The tables beside `api_logs` that hold each request's content, in 16 slots by
+  UTC day, with each message and tool list stored once per account and day.
+  You read it through the `api_logs_full` view. See
+  [Where request content is stored](operator/database.md#where-request-content-is-stored).
+
 Setting
 : A value the gateway reads by name, such as `SMTP_PASSWORD` or a `${VAR}` the
   model registry names. With a database, settings are stored there and edited

@@ -87,6 +87,39 @@ async def test_startup_and_the_paths_that_used_to_build_tables_issue_no_ddl(
         await logger.cleanup()
 
 
+async def test_the_content_ring_paths_issue_no_ddl(ddl_forbidden):
+    """Logging content, reading it back, clearing errors and erasing an account."""
+    pool = await postgres.create_pool(database=ddl_forbidden, min_size=1, max_size=2)
+    try:
+        store = PostgresLogStore(pool, store_full_prompts=True, fence_secret=postgres.FENCE_SECRET)
+        await store.initialize()
+        for request_id, status_code in (("ring-ok", 200), ("ring-failed", 500)):
+            await store.log_request(
+                request_id=request_id,
+                model_id="m",
+                provider="p",
+                prompt=[{"role": "user", "content": "hi"}],
+                response={"text": "hello"},
+                usage=None,
+                latency_ms=1,
+                status_code=status_code,
+                params={"tools": [{"name": "t"}]},
+                metadata={"user_id": "u-tripwire"},
+            )
+        async with pool.acquire() as conn:
+            prompt = await conn.fetchval(
+                "SELECT prompt FROM api_logs_full WHERE request_id = 'ring-ok'"
+            )
+        await store.delete_recent_error_requests(hours=1)
+        counts = await store.hard_delete_user_data("u-tripwire")
+    finally:
+        await pool.close()
+
+    assert prompt == '[{"role": "user", "content": "hi"}]'
+    assert counts["api_logs"] == 1
+    assert counts["api_log_content"] == 1
+
+
 async def test_startup_refuses_a_database_the_migrations_have_not_reached(monkeypatch, config_env):
     async with mig.scratch_database() as name:
         for key, value in postgres.target().app_env().items():

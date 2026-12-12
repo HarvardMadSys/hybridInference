@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from serving.storage.postgres_log import PostgresLogStore
+from tests.fixtures.api_log_capture import logged_content
 
 
 @pytest.mark.asyncio
@@ -45,12 +46,13 @@ async def test_postgres_log_request_strips_null_bytes_from_all_serialized_fields
     )
 
     args = conn.execute.await_args.args
-    prompt_str = args[18]
-    response_str = args[19]
-    request_payload_str = args[20]
+    content = logged_content(args)
+    prompt_str = content["prompt"]
+    response_str = content["response"]
+    request_payload_str = content["request_payload"]
     error_str = args[22]
     metadata_str = args[25]
-    tools_str = args[26]
+    tools_str = content["tools"]
 
     assert "\x00" not in prompt_str
     assert "\x00" not in response_str
@@ -108,7 +110,8 @@ async def test_a_field_nested_past_the_recursion_limit_does_not_drop_the_row() -
     )
 
     args = conn.execute.await_args.args
-    stored = json.loads(args[20])
+    content = logged_content(args)
+    stored = json.loads(content["request_payload"])
     depth = 1
     node = stored["x"]
     while isinstance(node, list):
@@ -116,8 +119,8 @@ async def test_a_field_nested_past_the_recursion_limit_does_not_drop_the_row() -
         depth += 1
     assert node == DEPTH_ELIDED
     assert depth == MAX_STORED_DEPTH
-    for index in (18, 19, 25, 26):
-        json.loads(args[index])
+    for value in (content["prompt"], content["response"], args[25], content["tools"]):
+        json.loads(value)
 
 
 def test_strip_null_bytes_keeps_what_it_kept() -> None:

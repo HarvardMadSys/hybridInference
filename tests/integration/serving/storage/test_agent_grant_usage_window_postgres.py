@@ -332,7 +332,10 @@ async def test_message_identity_query_keeps_grant_and_window_fences(log_store):
     assert [row["request_id"] for row in rows] == ["match"]
     assert rows[0]["response_id"] == "msg_1"
     async with log_store.pool.acquire() as conn:
-        assert await conn.fetchval("SELECT response FROM api_logs WHERE request_id='match'") is None
+        assert (
+            await conn.fetchval("SELECT response FROM api_logs_full WHERE request_id='match'")
+            is None
+        )
     assert (
         await log_store.list_agent_grant_requests(
             agent_job_id=JOB,
