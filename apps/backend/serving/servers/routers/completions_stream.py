@@ -40,7 +40,7 @@ from serving.adapters.dispatch_watch import (
     OutputFloor,
     hidden_reasoning_rate,
 )
-from serving.adapters.key_pool import KeyPoolExhausted
+from serving.adapters.key_pool import KeyPoolEmpty, KeyPoolExhausted
 from serving.adapters.upstream_limiter import EngineDeclined
 from serving.exceptions import UpstreamModelQueued, scrub_error_for_user
 from serving.protocols.openai_chat_serializer import resolve_mode, sanitize_chunk
@@ -97,6 +97,12 @@ def _extract_exception_status_code(exc: BaseException, default: int = 500) -> in
     # A decline by an engine's admission process that nothing carried to the
     # cloud: the request reached no engine, and the decline has no status.
     if isinstance(exc, (AllCircuitsOpenError, TargetUnavailableError, EngineDeclined)):
+        return 503
+
+    # A route whose key pool holds no key at all: it has nothing to send, and
+    # no wait fixes that, so the route is unavailable until it holds a key
+    # again, not rate-limited. Asked before the 429 below, which it subclasses.
+    if isinstance(exc, KeyPoolEmpty):
         return 503
 
     # Key-pool exhaustion raised before anything was sent: a local

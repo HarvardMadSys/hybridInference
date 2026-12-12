@@ -1877,6 +1877,32 @@ async def _resolve_base_url_host(hostname: str, port: int | None, *, rebuilt: bo
     return [str(result[4][0]) for result in resolved]
 
 
+#: How a Base URL with a query or fragment is refused, whatever follows the ``?`` or ``#``.
+_QUERY_OR_FRAGMENT = "base_url must not include a query or fragment"
+
+
+def _refuse_query_or_fragment(base_url: str) -> None:
+    """Refuse a Base URL that holds a ``?`` or ``#``, whether or not anything follows it.
+
+    :func:`_validate_base_url` refuses a query or fragment only when it holds
+    something, so ``http://h/v1?`` passes it, and the path the gateway appends
+    would land in the query: a route would post to ``/v1?/chat/completions``,
+    a request for ``/v1``. After ``http://h/v1#`` the appended path would not
+    be sent at all. A Base URL needs neither character, so either one is
+    refused, with one message, before the host is looked up.
+
+    Only where an administrator saves or checks a route's or a provider's Base
+    URL. Boot, the routing refresh and a restore build a stored route with
+    :func:`_validate_base_url` alone, so a route saved with a bare ``?`` or
+    ``#`` before this rule keeps loading rather than drop out on a deploy.
+
+    Raises:
+        HTTPException: 422 for a Base URL holding ``?`` or ``#``.
+    """
+    if "?" in base_url or "#" in base_url:
+        raise HTTPException(status_code=422, detail=_QUERY_OR_FRAGMENT)
+
+
 async def _validate_base_url(base_url: str, *, rebuilt: bool = False) -> str:
     """Return *base_url* normalized, or raise ``HTTPException`` (422) for a refused URL.
 
@@ -1900,7 +1926,7 @@ async def _validate_base_url(base_url: str, *, rebuilt: bool = False) -> str:
     if parsed.username or parsed.password:
         raise HTTPException(status_code=422, detail="base_url must not include credentials")
     if parsed.query or parsed.fragment:
-        raise HTTPException(status_code=422, detail="base_url must not include query or fragment")
+        raise HTTPException(status_code=422, detail=_QUERY_OR_FRAGMENT)
 
     if parsed.scheme not in {"http", "https"}:
         raise HTTPException(status_code=422, detail="base_url must use http or https")
@@ -1972,23 +1998,27 @@ def _validate_base_url_for_target(target: ProviderTarget, base_url: str) -> None
 
 
 def _refuse_openrouter_pin_elsewhere(target: ProviderTarget, base_url: str) -> None:
-    """Refuse an OpenRouter-pinned *target* whose *base_url* is not OpenRouter's API.
+    """Refuse a route read as an OpenRouter pin for want of a provider, if it goes elsewhere.
 
-    A pin (``openrouter[<slug>]``, ``deepinfra`` and ``parasail`` among them)
-    is a routing preference of OpenRouter's API and sends this deployment's
-    OpenRouter keys. A name no provider here has is read as one
-    (:func:`_target_for_provider`): a custom provider's route on a process that
-    has not loaded the definition, or whose definition is gone. So a pin goes
-    to OpenRouter's API host only (``https``, its own port), whatever the path,
-    and fails closed anywhere else: refused at save, Verify and edit, and left
-    out, with the reason logged, at boot and by the routing refresh. Plain
-    ``openrouter``, which an administrator names as such, is not a pin.
+    :func:`_target_for_provider` reads a name no provider here has as
+    ``openrouter[<name>]``, an OpenRouter route pinned to that name, which
+    sends this deployment's OpenRouter keys. So it reads a custom provider's
+    route on a process that has not loaded the definition, or once the
+    definition is gone. Such a route goes to OpenRouter's API host only
+    (``https``, its own port), whatever the path, and fails closed anywhere
+    else: refused at save, Verify and edit, and left out, with the reason
+    logged, at boot and by the routing refresh.
+
+    A pin named as one, ``openrouter[<slug>]`` or a built-in pin such as
+    ``deepinfra`` and ``parasail``, is not refused here: an administrator chose
+    OpenRouter, and its Base URL, an OpenRouter proxy say, passes the host
+    checks and the new-host confirmation any route's does.
 
     Raises:
-        HTTPException: 422 naming the pin and where *base_url* points.
+        HTTPException: 422 naming the provider and where *base_url* points.
     """
     pin = _openrouter_pin_for_target(target)
-    if pin is None:
+    if pin is None or target.provider != pin or pin in PROVIDER_TARGETS:
         return
     allowed = _url_origin(OPENROUTER_API_BASE_URL)
     origin = _url_origin(base_url)
@@ -1996,18 +2026,14 @@ def _refuse_openrouter_pin_elsewhere(target: ProviderTarget, base_url: str) -> N
         return
     where = _origin_text(origin) if origin is not None else repr(base_url)
     openrouter = _origin_text(allowed) if allowed is not None else OPENROUTER_API_BASE_URL
-    if target.provider == pin and pin not in PROVIDER_TARGETS:
-        detail = (
+    raise HTTPException(
+        status_code=422,
+        detail=(
             f"No provider named {pin!r} is defined here, so this route would be an OpenRouter "
             f"route pinned to {pin!r}, which sends this deployment's OpenRouter keys and goes "
             f"only to {openrouter}, not {where}. Create the provider first."
-        )
-    else:
-        detail = (
-            f"An OpenRouter route pinned to {pin!r} sends this deployment's OpenRouter keys, so "
-            f"its Base URL must be OpenRouter's API ({OPENROUTER_API_BASE_URL}), not {where}."
-        )
-    raise HTTPException(status_code=422, detail=detail)
+        ),
+    )
 
 
 # Fields that describe the *server behind* a route rather than the route's
@@ -2071,10 +2097,11 @@ def _canonical_base_url(base_url: str | None) -> str | None:
         return None
     cleaned = base_url.strip()
     if "?" in cleaned or "#" in cleaned:
-        # _validate_base_url rejects a *non-empty* query or fragment, so what
-        # reaches here is the empty `?`/`#` form. urlsplit drops the bare
-        # separator while the adapter keeps it, which would make two different
-        # request paths look identical.
+        # An administrator can no longer save either, but a route stored
+        # before that rule may carry the empty `?`/`#` form, which
+        # _validate_base_url lets through. urlsplit drops the bare separator
+        # while the adapter keeps it, which would make two different request
+        # paths look identical.
         return None
     try:
         parts = urlsplit(cleaned)
@@ -3148,10 +3175,18 @@ def _runtime_route_ids_for_target(
 
 
 async def _target_base_url(
-    target: ProviderTarget, base_url: str, *, validate_url: bool, rebuilt: bool = False
+    target: ProviderTarget,
+    base_url: str,
+    *,
+    validate_url: bool,
+    restoring: bool,
+    rebuilt: bool = False,
 ) -> str:
     cleaned = base_url
     if validate_url:
+        if not restoring:
+            # A route stored before this rule still loads with a bare `?` or `#`.
+            _refuse_query_or_fragment(base_url)
         if rebuilt:
             cleaned = await _validate_base_url(base_url, rebuilt=True)
         else:
@@ -3197,9 +3232,10 @@ async def _prepare_route_candidate(
     and ``identity_entries`` stand in for the model's live strategy and route
     table, for a reconcile that publishes the route together with them.
     ``restoring`` builds a stored route, which keeps a disabled pinned key's
-    binding without serving the key. ``rebuilt`` is a stored route this process
-    rebuilds at start or in the routing refresh, which is not refused for a
-    private address (:func:`_validate_base_url`).
+    binding without serving the key, and a bare ``?`` or ``#`` in its Base URL.
+    ``rebuilt`` is a stored route this process rebuilds at start or in the
+    routing refresh, which is not refused for a private address
+    (:func:`_validate_base_url`).
     """
     route = _validate_canonical_route(services, model_id)
     entries = _raw_route_entries(route)
@@ -3231,7 +3267,11 @@ async def _prepare_route_candidate(
         openrouter_sort,
     )
     cleaned_base_url = await _target_base_url(
-        target, base_url, validate_url=validate_url, rebuilt=rebuilt
+        target,
+        base_url,
+        validate_url=validate_url,
+        restoring=restoring,
+        rebuilt=rebuilt,
     )
     provider_model_id = provider_model_id.strip()
     if not provider_model_id:
@@ -3398,9 +3438,10 @@ async def _prepare_model_route_candidate(
     ``existing_model`` rebuilds that route for a model already registered (an
     edit); the caller checks its identity against the model's other routes.
     ``restoring`` builds a stored route, which keeps a disabled pinned key's
-    binding without serving the key. ``rebuilt`` is a stored route this process
-    rebuilds at start or in the routing refresh, which is not refused for a
-    private address (:func:`_validate_base_url`).
+    binding without serving the key, and a bare ``?`` or ``#`` in its Base URL.
+    ``rebuilt`` is a stored route this process rebuilds at start or in the
+    routing refresh, which is not refused for a private address
+    (:func:`_validate_base_url`).
     """
     model_id = model_id.strip() if existing_model else _validate_new_model_id(services, model_id)
     if route_type not in {"quota", "concurrency", "on_demand"}:
@@ -3429,7 +3470,11 @@ async def _prepare_model_route_candidate(
         openrouter_sort,
     )
     cleaned_base_url = await _target_base_url(
-        target, base_url, validate_url=validate_url, rebuilt=rebuilt
+        target,
+        base_url,
+        validate_url=validate_url,
+        restoring=restoring,
+        rebuilt=rebuilt,
     )
     provider_model_id = provider_model_id.strip()
     if not provider_model_id:
@@ -3620,9 +3665,10 @@ async def _prepare_route_update(
     that prepares the route's saved edit before the route is served again, or
     the route's models.yaml entry for a reconcile that rebuilds its saved edit.
     ``restoring`` builds a saved edit, which keeps a disabled pinned key's
-    binding without serving the key. ``rebuilt`` is a saved edit this process
-    rebuilds at start or in the routing refresh, which is not refused for a
-    private address (:func:`_validate_base_url`).
+    binding without serving the key, and a bare ``?`` or ``#`` in its Base URL.
+    ``rebuilt`` is a saved edit this process rebuilds at start or in the
+    routing refresh, which is not refused for a private address
+    (:func:`_validate_base_url`).
     """
     route = _validate_canonical_route(services, model_id)
     entries = _raw_route_entries(route)
@@ -3652,6 +3698,9 @@ async def _prepare_route_update(
     if same_target and same_url:
         cleaned_base_url = current_adapter.config.base_url
     else:
+        if not restoring:
+            # As in _target_base_url: a saved edit still loads with a bare `?` or `#`.
+            _refuse_query_or_fragment(base_url)
         if rebuilt:
             cleaned_base_url = await _validate_base_url(base_url, rebuilt=True)
         else:
@@ -4107,6 +4156,7 @@ async def _prepare_route_candidate_edit(
         # destination, so its URL is kept verbatim and not re-resolved.
         base_url = current.base_url
     else:
+        _refuse_query_or_fragment(requested.base_url)
         base_url = await _validate_base_url(requested.base_url)
         _validate_base_url_for_target(target, base_url)
         effective_url = _canonical_base_url(base_url)

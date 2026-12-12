@@ -22,7 +22,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from serving.adapters.key_pool import KeyPoolExhausted
+from serving.adapters.key_pool import KeyPoolEmpty, KeyPoolExhausted
 from serving.utils import context as req_ctx
 
 if TYPE_CHECKING:
@@ -253,6 +253,12 @@ def _status_code_from_exception(exc: BaseException) -> int:
 
     Returns ``500`` when none of the above yield an integer.
     """
+    # A route whose key pool holds no key at all: it has nothing to send, and
+    # no wait fixes that, so the route is unavailable until it holds a key
+    # again, not rate-limited. Asked before the 429 below, which it subclasses.
+    if isinstance(exc, KeyPoolEmpty):
+        return 503
+
     # Key-pool exhaustion raised before anything was sent: a local
     # precondition (every key muted, typically the tail of a provider 429
     # storm, or reserved above the caller's tier), not an internal error.
