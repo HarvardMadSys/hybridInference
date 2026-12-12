@@ -700,7 +700,8 @@ async def test_openai_compat_reports_an_effort_reasoned_out_of_sight(
     [
         ({"max_tokens": 1500}, {}, 1500),
         ({"max_tokens": 99_999}, {}, 4096),
-        ({"max_completion_tokens": 1}, {}, 4096),
+        # The alias is read as max_tokens and sent as it (BaseAdapter.validate_params).
+        ({"max_completion_tokens": 1}, {}, 1),
         ({"max_output_tokens": 1}, {}, 4096),
         ({}, {"max_completion_tokens": 2000}, 2000),
         ({"max_tokens": 1500}, {"max_completion_tokens": 3000}, 3000),
@@ -708,14 +709,14 @@ async def test_openai_compat_reports_an_effort_reasoned_out_of_sight(
     ids=[
         "max-tokens",
         "clamped-to-the-route",
-        "max-completion-tokens-never-sent",
+        "max-completion-tokens-sent-as-max-tokens",
         "max-output-tokens-never-sent",
         "route-extra-body",
         "largest-sent",
     ],
 )
 async def test_openai_compat_reports_the_output_cap_it_sent(monkeypatch, params, extra_body, cap):
-    """Read from the body that went upstream, never from a field the client added."""
+    """Read from the body that went upstream, never from a field it did not carry."""
     adapter = _reasoning_route()
     adapter.config.extra_body = extra_body
     frames = [
@@ -742,6 +743,8 @@ async def test_openai_compat_reports_the_output_cap_it_sent(monkeypatch, params,
     (payload,) = payloads
     assert payload["reasoning_effort"] == "high"
     assert "max_output_tokens" not in payload
+    # Only the route's extra_body sends the alias under its own name.
+    assert payload.get("max_completion_tokens") == extra_body.get("max_completion_tokens")
     assert record.hidden_reasoning_cap == cap
 
 
@@ -1121,10 +1124,17 @@ async def test_claude_reports_the_thinking_its_chat_stream_drops(monkeypatch, se
         ({}, 4096),
         ({"max_tokens": 1500}, 1500),
         ({"max_tokens": 10**6}, 4096),
-        ({"max_tokens": 1500, "max_completion_tokens": 1}, 1500),
+        # The alias is read as max_tokens, the smaller of the two winning.
+        ({"max_tokens": 1500, "max_completion_tokens": 1}, 1),
         ({"max_output_tokens": 1}, 4096),
     ],
-    ids=["route-limit", "max-tokens", "clamped", "max-completion-tokens", "max-output-tokens"],
+    ids=[
+        "route-limit",
+        "max-tokens",
+        "clamped",
+        "max-completion-tokens-smaller",
+        "max-output-tokens",
+    ],
 )
 async def test_claude_reports_the_max_tokens_it_sent_with_the_thinking(
     monkeypatch, serve, params, cap

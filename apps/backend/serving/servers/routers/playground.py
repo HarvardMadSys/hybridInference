@@ -443,6 +443,8 @@ class PlaygroundChatRequest(BaseModel):
     messages: list[dict[str, Any]] = Field(max_length=MAX_MESSAGES)
     temperature: float = Field(default=0.7, ge=0.0, le=2.0)
     max_tokens: int = Field(default=4096, ge=1, le=32768)
+    # Read as the public chat request reads it: the smaller of the two limits.
+    max_completion_tokens: int | None = Field(default=None, ge=1, le=32768)
     reasoning_effort: str | None = None
     tools: list[dict[str, Any]] | None = Field(default=None, max_length=MAX_TOOLS)
     tool_choice: str | dict[str, Any] | None = None
@@ -585,6 +587,8 @@ def _public_chat_request(body: PlaygroundChatRequest) -> dict[str, Any]:
         "max_tokens": body.max_tokens,
         "stream": True,
     }
+    if body.max_completion_tokens is not None:
+        payload["max_completion_tokens"] = body.max_completion_tokens
     if body.reasoning_effort is not None:
         payload["reasoning_effort"] = body.reasoning_effort
     if body.tools:

@@ -2680,6 +2680,11 @@ def _normalize_runtime_model_capabilities(raw: Any) -> dict[str, Any] | None:
 # with the config, so a route rebuilt from an overridden config (a target edit)
 # still knows what resetting the override returns it to.
 _CAPABILITY_BASELINE = "capability_baseline"
+# route_metadata key holding, beside the baseline, whether the route's own
+# context window and output limit were declared (ModelConfig.token_limits_declared).
+# An override's are, since the admin states them; resetting it returns the route
+# to its own.
+_BASELINE_TOKEN_LIMITS_DECLARED = "capability_baseline_token_limits_declared"
 
 
 def _config_capabilities(config) -> dict[str, Any]:
@@ -2700,15 +2705,21 @@ def _config_capabilities(config) -> dict[str, Any]:
     return capabilities
 
 
-def _capability_config_fields(capabilities: dict[str, Any]) -> dict[str, Any]:
+def _capability_config_fields(
+    capabilities: dict[str, Any], *, declared: bool = True
+) -> dict[str, Any]:
     """The ``ModelConfig`` fields a route declared with ``capabilities`` is built with.
 
     A declaration without an effort map -- every one stored before the field
     existed -- builds a route with none, which is what such a route always had.
+    ``declared=False`` for values nobody declared for this route (another
+    route's baseline): its token limits are then not declared either
+    (``ModelConfig.token_limits_declared``).
     """
     return {
         "context_length": capabilities["context_length"],
         "max_output_length": capabilities["max_output_length"],
+        "token_limits_declared": declared,
         "input_modalities": capabilities["input_modalities"],
         "supports_tools": capabilities["supports_tools"],
         EFFORT_MAP_FIELD: read_effort_map(capabilities.get(EFFORT_MAP_FIELD)),
@@ -2825,7 +2836,9 @@ def _apply_capability_overrides(route, entries: list[tuple[object, float, str]])
     route) and a cleared one leaves no trace. The config is changed in place:
     adapters and routers read these four fields on each request, so the next
     request is served with them, and an adapter's identity, endpoint id and
-    RouteWise state stay as they were.
+    RouteWise state stay as they were. An override's window and output limit
+    count as declared (``ModelConfig.token_limits_declared``); a reset gives the
+    route back its own.
     """
     overrides = getattr(route, CAPABILITY_OVERRIDES_ATTR, None) or {}
     for adapter, _weight, endpoint_id in entries:
@@ -2837,14 +2850,20 @@ def _apply_capability_overrides(route, entries: list[tuple[object, float, str]])
             if not isinstance(baseline, dict):
                 baseline = _config_capabilities(config)
                 route_metadata[_CAPABILITY_BASELINE] = baseline
+                route_metadata[_BASELINE_TOKEN_LIMITS_DECLARED] = (
+                    getattr(config, "token_limits_declared", False) is True
+                )
             target = override
+            limits_declared = True
         elif isinstance(baseline, dict):
             del route_metadata[_CAPABILITY_BASELINE]
             target = baseline
+            limits_declared = route_metadata.pop(_BASELINE_TOKEN_LIMITS_DECLARED, False) is True
         else:
             continue
         config.context_length = int(target["context_length"])
         config.max_output_length = int(target["max_output_length"])
+        config.token_limits_declared = limits_declared
         config.input_modalities = list(target["input_modalities"])
         config.supports_tools = bool(target["supports_tools"])
         # The effort map is optional in an override: one without it (every row
@@ -3357,7 +3376,8 @@ async def _prepare_route_candidate(
         # Never the first route's effort map: it names one server's values.
         cfg.update(
             _capability_config_fields(
-                {**_baseline_capabilities(template_adapter.config), EFFORT_MAP_FIELD: None}
+                {**_baseline_capabilities(template_adapter.config), EFFORT_MAP_FIELD: None},
+                declared=False,
             )
         )
     _apply_target_adapter_defaults(cfg, target)

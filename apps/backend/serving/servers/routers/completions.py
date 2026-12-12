@@ -1374,6 +1374,10 @@ async def execute_chat(
         params["top_k"] = payload.top_k
     if payload.min_p is not None:
         params["min_p"] = payload.min_p
+    # The one output limit, ``max_completion_tokens`` folded in by the schema.
+    # Without one, an OpenAI-compatible route that declared its limits sends its
+    # max_output_length where the prompt leaves room
+    # (OpenAICompatAdapter._apply_default_output_limit).
     if payload.max_tokens is not None:
         params["max_tokens"] = payload.max_tokens
     if payload.stop is not None:

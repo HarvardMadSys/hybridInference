@@ -2212,19 +2212,24 @@ async def test_an_items_text_beyond_ascii_counts_as_its_escaped_bytes(worker, di
 _ESSAY = [{"role": "user", "content": "write a very long essay"}]
 
 #: Items that may cost dollars on a $15/$75 route: for their prompt, or for
-#: the output the field their target's API forwards allows, beside another
+#: the output the fields their target's API reads allow, beside another
 #: output-limit field set to 1 that the API ignores. Each: its target and body.
 _IGNORED_FIELD_ITEMS = (
     pytest.param("chat", _PRICEY_ITEM, id="chat-long-prompt"),
     pytest.param(
         "chat",
-        {"model": "m1", "max_completion_tokens": 1, "max_tokens": 20_000, "messages": _ESSAY},
-        id="chat-max_completion_tokens",
+        {"model": "m1", "max_output_tokens": 1, "max_tokens": 20_000, "messages": _ESSAY},
+        id="chat-max_output_tokens",
     ),
     pytest.param(
         "chat",
-        {"model": "m1", "max_completion_tokens": 1, "messages": _ESSAY},
-        id="chat-max_completion_tokens-alone",
+        {
+            "model": "m1",
+            "max_output_tokens": 1,
+            "max_completion_tokens": 20_000,
+            "messages": _ESSAY,
+        },
+        id="chat-max_completion_tokens",
     ),
     pytest.param(
         "responses",
@@ -2281,15 +2286,27 @@ async def test_near_the_limit_one_item_holds_what_is_left_and_the_rest_wait_unpa
 _OUTPUT_LIMITS = (
     pytest.param(
         "chat",
-        {"model": "m1", "max_completion_tokens": 1, "max_tokens": 20_000, "messages": []},
+        {"model": "m1", "max_completion_tokens": 30_000, "max_tokens": 20_000, "messages": []},
         20_000,
         id="chat-max_tokens",
     ),
     pytest.param(
         "chat",
-        {"model": "m1", "max_completion_tokens": 1, "messages": []},
-        32_000,
+        {"model": "m1", "max_completion_tokens": 10_000, "max_tokens": 20_000, "messages": []},
+        10_000,
+        id="chat-max_completion_tokens",
+    ),
+    pytest.param(
+        "chat",
+        {"model": "m1", "max_completion_tokens": 20_000, "messages": []},
+        20_000,
         id="chat-max_completion_tokens-alone",
+    ),
+    pytest.param(
+        "chat",
+        {"model": "m1", "max_output_tokens": 1, "messages": []},
+        32_000,
+        id="chat-max_output_tokens-alone",
     ),
     pytest.param(
         "messages",
@@ -2316,12 +2333,12 @@ _OUTPUT_LIMITS = (
 async def test_an_item_reserves_the_output_its_targets_api_lets_it_write(
     worker, dispatch, auth, target, item, output_tokens
 ):
-    """The field its target's API forwards and no other; without it, the model's output limit.
+    """The fields its target's API reads and no other; without them, the model's output limit.
 
-    The batch API accepts a Chat item with ``max_completion_tokens`` beside
-    ``max_tokens`` (the chat request ignores it), and its attempt runs with
-    ``max_tokens``. Read first, a ``max_completion_tokens`` of 1 reserved the
-    item at the flat minimum.
+    A Chat item runs with the smaller of ``max_tokens`` and its alias
+    ``max_completion_tokens``, and is reserved at it. Messages reads
+    ``max_tokens`` alone and Responses ``max_output_tokens``: read first, a
+    field the API ignores, set to 1, reserved the item at the flat minimum.
     """
     ledger = SpendLedger(object())
     auth.outcome = _owner_ctx(**{SPEND_CHECK_KEY: _spend_check(ledger, quota_usd=100.0)})

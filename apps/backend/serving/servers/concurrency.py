@@ -296,25 +296,27 @@ if TYPE_CHECKING:
 
 _Endpoint = TypeVar("_Endpoint", bound=Callable[..., Any])
 
-#: The one body field each API forwards upstream as a request's output limit,
-#: by the names its batch target shares; None for embeddings, which write no
-#: output. An API ignores every other output-limit field a body carries, so
-#: the estimate of what a request may cost does too: trusted, a field set to
-#: 1 would shrink the request's reservation to the flat minimum while it ran
-#: with the limit it forwards, or with none.
-OUTPUT_LIMIT_FIELDS: Mapping[str, str | None] = MappingProxyType(
+#: The body fields each API reads as a request's output limit, by the names its
+#: batch target shares; none for embeddings, which write no output. A request
+#: runs with the smallest of them it sets, forwarded upstream as one limit. An
+#: API ignores every other output-limit field a body carries, so the estimate
+#: of what a request may cost does too: trusted, a field set to 1 would shrink
+#: the request's reservation to the flat minimum while it ran with the limit it
+#: forwards, or with its route's.
+OUTPUT_LIMIT_FIELDS: Mapping[str, tuple[str, ...]] = MappingProxyType(
     {
-        # The chat request (``ChatCompletionRequest``) reads ``max_tokens``
-        # and drops ``max_completion_tokens`` and ``max_output_tokens``; the
-        # legacy completions and the playground's chat are served as it.
-        "chat": "max_tokens",
+        # The chat request (``ChatCompletionRequest``) reads ``max_tokens`` and
+        # its alias ``max_completion_tokens``, the smaller when both are set,
+        # and drops ``max_output_tokens``; the legacy completions and the
+        # playground's chat are served as it.
+        "chat": ("max_tokens", "max_completion_tokens"),
         # Required; forwarded as it is, or translated to the chat ``max_tokens``.
-        "messages": "max_tokens",
+        "messages": ("max_tokens",),
         # Translated to the chat ``max_tokens``
         # (``responses_request_to_chat_params``); a ``max_tokens`` of its own
         # is dropped.
-        "responses": "max_output_tokens",
-        "embeddings": None,
+        "responses": ("max_output_tokens",),
+        "embeddings": (),
     }
 )
 #: The attribute a route's endpoint names the API it serves with (:func:`estimated_as`).
@@ -339,7 +341,7 @@ async def _admit_spend(
     budget. Raises the same 429 the gate does when the request no longer fits.
     What is reserved is the request's own estimate (:func:`_reserved_cost`),
     up to what the caller's limits have left: the output it allows read from
-    the field its route's API forwards (:func:`estimated_as`), and for an auto
+    the fields its route's API reads (:func:`estimated_as`), and for an auto
     model at the dearest model its tier may serve the caller
     (:func:`_auto_candidates`), since which of them serves is decided only
     after admission. ``None`` for a caller with no check (auth disabled, or a
@@ -423,9 +425,9 @@ def estimated_as(surface: str) -> Callable[[_Endpoint], _Endpoint]:
     Admission (:func:`enforce_user_concurrency`, and the playground's) runs
     before the route and estimates from the body what the request may cost.
     Which output limit the request runs with depends on the API that reads
-    it, not on the body: the estimate reads the one field *surface* forwards
+    it, not on the body: the estimate reads the fields *surface* reads
     (:data:`OUTPUT_LIMIT_FIELDS`) and no other, and the model's output limit
-    when that field is absent. A route that declares nothing is estimated
+    when they are absent. A route that declares nothing is estimated
     trusting no field, at the output limit. Every route admitted this way
     declares its API.
 
@@ -496,13 +498,14 @@ def request_cost_estimate(
     :func:`serving.quota.estimate_request_cost` of the prompt -- *body*, the
     bytes the request sends, a token for every four, at most the context
     window -- and of the output *payload*, the JSON they hold, allows. That
-    is the one field the request's API, *surface*, forwards as its output
-    limit (:data:`OUTPUT_LIMIT_FIELDS`: ``max_tokens`` for Chat Completions
-    and Messages, ``max_output_tokens`` for Responses), at most the output
-    limit, and that limit when the field is absent: the request then runs
-    with no limit of its own. Any other output-limit field the body carries
-    is ignored, as its API ignores it, and with *surface* None (an API not
-    known) every one is. An embedding has no output: its input is all it
+    is the smallest of the fields the request's API, *surface*, reads as its
+    output limit (:data:`OUTPUT_LIMIT_FIELDS`: ``max_tokens`` or its alias
+    ``max_completion_tokens`` for Chat Completions, ``max_tokens`` for
+    Messages, ``max_output_tokens`` for Responses), at most the output limit,
+    and that limit when they are absent: the request then runs with no limit
+    of its own, or with its route's. Any other output-limit field the body
+    carries is ignored, as its API ignores it, and with *surface* None (an API
+    not known) every one is. An embedding has no output: its input is all it
     costs. Each at the dearest of the routes of *models*
     (:func:`_route_configs`), since any of them may serve it: the model the
     request names, or every model an auto model's tier may serve the
@@ -535,8 +538,8 @@ def request_cost_estimate(
         ):
             output_tokens = 0
         else:
-            field = OUTPUT_LIMIT_FIELDS.get(surface) if surface is not None else None
-            output_tokens = output_allowance(payload, output_limit, field)
+            fields = OUTPUT_LIMIT_FIELDS.get(surface, ()) if surface is not None else ()
+            output_tokens = output_allowance(payload, output_limit, fields)
         return quota.estimate_request_cost(
             prompt_tokens=prompt_tokens,
             output_tokens=output_tokens,

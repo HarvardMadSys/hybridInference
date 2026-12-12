@@ -120,9 +120,10 @@ route as the only route of a separate admin-only model.
 - **Declare both limits.** Set each route's context and output limit yourself
   in **Routes**, or set the catalog's `context_length` and `max_output_length`,
   the defaults a route starts from. Left out everywhere, they become 8,192 and
-  4,096 without a warning. **Create model** and a route's edit form refuse an
-  output limit larger than the context, and the catalog JSON does not, so check
-  it there yourself.
+  4,096 without a warning, and a request that sets no output limit is sent
+  none, so it can run until the window is full. **Create model** and a route's
+  edit form refuse an output limit larger than the context, and the catalog
+  JSON does not, so check it there yourself.
 - **Use the model's full context.** Start from the window the model supports
   natively, `max_position_embeddings` in its config or the longer window its
   card documents with rope scaling. Declare less only when the server cannot
@@ -142,7 +143,9 @@ route as the only route of a separate admin-only model.
   card documents a longer one. On a hosted route, use the window the provider
   documents for its endpoint. The gateway never reads the upstream's window. A
   larger value advertises prompts the upstream refuses, and the router then
-  skips fallback routes that could have served them.
+  skips fallback routes that could have served them. It also makes the gateway
+  send the output limit with a request whose prompt leaves the real window no
+  room for it, and the upstream then refuses that request with a `400`.
 - **Test the window.** Send a prompt just under the declared window, with one
   fact hidden in the middle and a question about it at the end, and check the
   answer. Stream it and time the first token. By default the gateway answers
@@ -154,9 +157,19 @@ route as the only route of a separate admin-only model.
 - **Give the real output limit.** Set `max_output_length` to what the model can
   generate, with room for its reasoning as well as the answer. Clients of
   `/v1/messages`, Claude Code among them, always send `max_tokens`, so a small
-  limit cuts their answers short. Send one request at the highest level the
-  model takes, as you find under [Reasoning levels](#reasoning-levels), with a
-  realistic `max_tokens`, and check that `finish_reason` is not `length`.
+  limit cuts their answers short. On an OpenAI-compatible route whose context
+  and output limits are both declared, a chat request that sets neither
+  `max_tokens` nor `max_completion_tokens` is sent `max_tokens` equal to the
+  output limit, so a model caught in a loop stops there instead of filling its
+  window. The gateway sends none, as it does on a route with undeclared limits,
+  when the prompt, estimated with a margin, leaves the window too little room
+  for the whole limit, and when the prompt holds audio, video or a file. A
+  route whose `extra_body` sets either field sends that one instead. An
+  upstream that refuses `max_tokens` and takes only `max_completion_tokens`
+  needs `max_completion_tokens` in the route's `extra_body`. Send one request
+  at the highest level the model takes, as you find under
+  [Reasoning levels](#reasoning-levels), with a realistic `max_tokens`, and
+  check that `finish_reason` is not `length`.
 
 ### Output quality
 
@@ -236,7 +249,9 @@ and [Mapping reasoning-effort levels on a route](#mapping-reasoning-effort-level
   and keep the setting only if every request shows one attempt.
 - **Other parameters.** `temperature`, `top_p`, `max_tokens` and `stop` are
   forwarded whatever `supported_params` says, with `max_tokens` cut to
-  `max_output_length`. On an OpenAI-compatible route, `seed`, `top_k`, `min_p`,
+  `max_output_length`. Chat Completions also takes `max_completion_tokens`,
+  OpenAI's newer name for `max_tokens`, and forwards the smaller of the two as
+  `max_tokens`. On an OpenAI-compatible route, `seed`, `top_k`, `min_p`,
   the penalties, `logprobs` with `top_logprobs`, `reasoning_effort` and
   `thinking` reach the upstream only when `supported_params` names them, and are
   dropped silently otherwise. A route with a `reasoning_effort_map` is the
@@ -363,8 +378,8 @@ set them on the route in **Admin → Routing → Routes**.
 | `quantization` | string | `bf16` | Quantization format |
 | `input_modalities` | list[string] | `["text"]` | `text`, `image` |
 | `output_modalities` | list[string] | `["text"]` | `text` |
-| `context_length` | int | 8192 | Context window |
-| `max_output_length` | int | 4096 | `max_tokens` is clamped to it, except on the native Anthropic `/v1/messages` passthrough, which forwards it unchanged. A stream cut off after reasoning it did not show is billed at least the `max_tokens` sent, or this limit for a request sent without one, unless the time the upstream ran bounds it lower ([Authentication and quota](architecture.md#2-authentication-and-quota)), so give a reasoning model its real limit |
+| `context_length` | int | 8192 | Context window. Declare it with `max_output_length`: only a route that declares both sends its output limit with a request that sets none |
+| `max_output_length` | int | 4096 | `max_tokens`, or on Chat Completions the smaller of it and `max_completion_tokens`, is clamped to it, except on the native Anthropic `/v1/messages` passthrough, which forwards it unchanged. Declared together with `context_length`, it is also sent as `max_tokens` on an OpenAI-compatible route with a chat request that sets no limit, when the prompt leaves room for it in the window ([Context and output limits](#context-and-output-limits)); at its default it is never sent. A stream cut off after reasoning it did not show is billed at least the `max_tokens` sent, or this limit for a request sent without one, unless the time the upstream ran bounds it lower ([Authentication and quota](architecture.md#2-authentication-and-quota)), so give a reasoning model its real limit |
 | `supports_tools` | bool | false | Function calling |
 | `supports_structured_output` | bool | false | JSON mode |
 | `supported_params` | list[string] | `temperature`, `top_p`, `max_tokens` | Optional parameters forwarded upstream, such as `seed` or `logprobs`. `temperature`, `top_p`, `max_tokens` and `stop` are forwarded whatever this list says |

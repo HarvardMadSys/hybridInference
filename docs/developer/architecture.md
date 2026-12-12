@@ -260,9 +260,11 @@ tokens for each second the attempt had been running, rounded up. The cap is the
 `max_tokens` the adapter sent (on an OpenAI-compatible route, the larger of it
 and `max_completion_tokens`), or the route's `max_output_length` when it sent
 neither. The native `/v1/messages` passthrough forwards the client's
-`max_tokens` unchanged; the other routes clamp it to `max_output_length`. A
-field the client sent that the gateway does not forward, such as its
-`max_completion_tokens`, plays no part. The output billed is the larger of the
+`max_tokens` unchanged; the other routes clamp it to `max_output_length`. Chat
+Completions reads a client's `max_completion_tokens` as `max_tokens`, the
+smaller of the two, and sends that. A field the client sent that the gateway
+does not forward, such as `max_output_tokens` on Chat Completions, plays no
+part. The output billed is the larger of the
 floor and the estimate. When the floor is what it was billed at,
 `metadata.usage_output_floor` records the floor, and
 `metadata.usage_output_floor_bound` the bound that set it: `output_cap` or

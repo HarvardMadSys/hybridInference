@@ -326,14 +326,18 @@ _ESSAY = {
 }
 
 #: Requests that may cost dollars: for their prompt, or for the output their
-#: ``max_tokens`` allows beside an output-limit field the Chat Completions API
-#: ignores, set to 1, which must not shrink what the request is reserved at;
-#: or of a model registered under an id the Anthropic alias map rewrites,
-#: which Chat Completions serves by that id.
+#: ``max_tokens`` or its alias ``max_completion_tokens`` allows, beside an
+#: output-limit field the Chat Completions API ignores, set to 1, which must
+#: not shrink what the request is reserved at; or of a model registered under
+#: an id the Anthropic alias map rewrites, which Chat Completions serves by
+#: that id.
 _NEAR_THE_QUOTA = (
     pytest.param(_PRICEY, id="long-prompt"),
     pytest.param(_ESSAY, id="long-output"),
-    pytest.param({**_ESSAY, "max_completion_tokens": 1}, id="long-output-max_completion_tokens"),
+    pytest.param(
+        {"model": "pricey", "max_completion_tokens": 20_000, "messages": _ESSAY["messages"]},
+        id="long-output-max_completion_tokens",
+    ),
     pytest.param({**_ESSAY, "max_output_tokens": 1}, id="long-output-max_output_tokens"),
     pytest.param({**_ESSAY, "model": "claude-opus-4-6"}, id="long-output-model-id-an-alias"),
 )

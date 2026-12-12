@@ -508,9 +508,16 @@ async def _reserved_for(send: Callable[..., Any], **extra: Any) -> tuple[float, 
 @pytest.mark.parametrize(
     ("send", "extra", "output_tokens"),
     [
-        pytest.param(_chat, {"max_completion_tokens": 1}, 4096, id="chat-default"),
+        pytest.param(_chat, {"max_output_tokens": 1}, 4096, id="chat-default"),
         pytest.param(
-            _chat, {"max_completion_tokens": 1, "max_tokens": 2000}, 2000, id="chat-max_tokens"
+            _chat, {"max_output_tokens": 1, "max_tokens": 2000}, 2000, id="chat-max_tokens"
+        ),
+        pytest.param(_chat, {"max_completion_tokens": 2000}, 2000, id="chat-max_completion_tokens"),
+        pytest.param(
+            _chat,
+            {"max_completion_tokens": 3000, "max_tokens": 2000},
+            2000,
+            id="chat-the-smaller-of-both",
         ),
         pytest.param(
             _responses,
@@ -531,9 +538,10 @@ async def test_the_playground_reserves_the_output_its_api_lets_the_turn_write(
 ) -> None:
     """An output-limit field the playground's API ignores, set to 1, does not shrink it.
 
-    The chat turn ignores ``max_completion_tokens`` and runs with its own
-    ``max_tokens``, 4096 by default: read first, the field made the turn's
-    reservation the flat minimum.
+    The chat turn runs with the smaller of its ``max_tokens``, 4096 by default,
+    and ``max_completion_tokens``, as the public chat request does, and ignores
+    ``max_output_tokens``: read first, such a field made the turn's reservation
+    the flat minimum.
     """
     reserved, response, sent = await _reserved_for(send, **extra)
 

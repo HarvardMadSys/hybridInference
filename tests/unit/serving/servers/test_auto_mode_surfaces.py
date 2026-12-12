@@ -662,21 +662,30 @@ async def test_an_auto_request_is_reserved_at_the_dearest_model_its_tier_may_ser
     assert ledger._reserved_users == {}
 
 
-#: Requests that also carry an output-limit field their API ignores, set to 1.
-#: Each: its path, its body, the output it may write and the limit the model is sent.
+#: Requests that carry the output-limit fields their API reads, or one it
+#: ignores, set to 1. Each: its path, its body, the output it may write and the
+#: limit the model is sent. Chat reads ``max_completion_tokens`` as
+#: ``max_tokens``, the smaller of the two.
 _IGNORED_FIELDS = (
     pytest.param(
         "/v1/chat/completions",
-        _chat("auto-intelligence", max_completion_tokens=1, max_tokens=20_000),
+        _chat("auto-intelligence", max_completion_tokens=30_000, max_tokens=20_000),
         20_000,
         20_000,
         id="chat-max_completion_tokens",
     ),
     pytest.param(
         "/v1/chat/completions",
-        _chat("auto-intelligence", max_completion_tokens=1),
-        32_000,
-        None,
+        _chat("auto-intelligence", max_completion_tokens=10_000, max_tokens=20_000),
+        10_000,
+        10_000,
+        id="chat-max_completion_tokens-smaller",
+    ),
+    pytest.param(
+        "/v1/chat/completions",
+        _chat("auto-intelligence", max_completion_tokens=20_000),
+        20_000,
+        20_000,
         id="chat-max_completion_tokens-alone",
     ),
     pytest.param(
@@ -691,11 +700,11 @@ _IGNORED_FIELDS = (
         {
             "model": "auto-intelligence",
             "prompt": "hi",
-            "max_completion_tokens": 1,
+            "max_completion_tokens": 10_000,
             "max_tokens": 20_000,
         },
-        20_000,
-        20_000,
+        10_000,
+        10_000,
         id="legacy-completions-max_completion_tokens",
     ),
     pytest.param(
@@ -726,7 +735,7 @@ _IGNORED_FIELDS = (
     ),
     pytest.param(
         "/v1/chat/completions",
-        _chat(FRONTIER, max_completion_tokens=1, max_tokens=20_000),
+        _chat(FRONTIER, max_output_tokens=1, max_tokens=20_000),
         20_000,
         20_000,
         id="named-model-chat",
@@ -741,7 +750,8 @@ async def test_admission_reads_only_the_output_limit_the_api_forwards(
 ):
     """A field the API ignores, set to 1, no longer shrinks the reservation to $0.01.
 
-    Chat Completions forwards ``max_tokens`` alone, Messages ``max_tokens`` and
+    Chat Completions reads ``max_tokens`` and its alias ``max_completion_tokens``
+    and forwards the smaller as ``max_tokens``, Messages reads ``max_tokens`` and
     Responses ``max_output_tokens`` alone. Admission read the first of the
     three a body carried, so a request reserved $0.01 while the model was sent
     20,000 tokens, or no limit at all, which may cost $1.50 to $2.40 on the

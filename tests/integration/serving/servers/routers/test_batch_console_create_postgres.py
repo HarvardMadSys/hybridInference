@@ -695,7 +695,7 @@ async def test_every_problem_is_reported_by_line_and_nothing_is_created(gateway)
         json.dumps(chat_row("stream", model, stream=True)),  # 7
         f'{{"custom_id":"twice","url":"/v1/chat/completions","body":{{"model":"{model}",'
         f'"model":"{model}","messages":[]}}}}',  # 8: repeated key
-        json.dumps(chat_row("mct", model, max_completion_tokens=64)),  # 9
+        json.dumps(chat_row("mot", model, max_output_tokens=64)),  # 9
         json.dumps(chat_row("user", model, user="u-1")),  # 10
         json.dumps(
             {
@@ -720,6 +720,7 @@ async def test_every_problem_is_reported_by_line_and_nothing_is_created(gateway)
                 response_format={"type": "json_schema", "json_schema": {"any": {"key": 1}}},
             )
         ),  # 16: free-form JSON is not looked into
+        json.dumps(chat_row("mct", model, max_completion_tokens=64)),  # 17: read as max_tokens
     ]
     source = await upload(gw, alice, jsonl(rows))
     report = (await preflight(gw, alice, source["id"])).json()
@@ -737,15 +738,14 @@ async def test_every_problem_is_reported_by_line_and_nothing_is_created(gateway)
     assert codes[7] == ["invalid_request"] and by_line[7][0]["field"] == "body.stream"
     assert codes[8] == ["duplicate_key"]
     assert codes[9] == ["unsupported_parameter"]
-    assert by_line[9][0]["field"] == "body.max_completion_tokens"
-    assert "max_tokens" in by_line[9][0]["message"]
+    assert by_line[9][0]["field"] == "body.max_output_tokens"
     assert by_line[10][0]["field"] == "body.user"
     assert by_line[11][0]["field"] == "body.messages[0].audio"
     assert codes[12] == ["invalid_json_line"]
     assert codes[13] == ["invalid_request"] and by_line[13][0]["field"] == "body.max_tokens"
     assert codes[14] == ["invalid_method"]
     assert codes[15] == ["unsupported_parameter"] and by_line[15][0]["field"] == "metadata"
-    assert 16 not in by_line and 4 not in by_line
+    assert 16 not in by_line and 4 not in by_line and 17 not in by_line
     assert SECRET not in json.dumps(report["errors"])
 
     refused = await submit(
@@ -1678,8 +1678,9 @@ async def test_batch_enabled_off_hides_every_console_create_route(gateway):
 async def test_the_public_api_still_accepts_what_the_console_refuses(gateway):
     gw, alice = gateway, gateway.users["alice"]
     api = {"Authorization": f"Bearer api-{alice['user_id']}"}
+    # Chat ignores max_output_tokens (a Responses field); the console refuses it.
     body, content_type = multipart(
-        jsonl([chat_row("pub-1", gw.chat.config.id, max_completion_tokens=32)])
+        jsonl([chat_row("pub-1", gw.chat.config.id, max_output_tokens=32)])
     )
     file_id = (
         await gw.client.post(

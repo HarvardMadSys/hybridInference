@@ -3929,6 +3929,7 @@ async def test_post_provider_route_model_creates_runtime_model(admin_client):
     assert runtime_adapter.config.input_modalities == ["text", "image"]
     assert runtime_adapter.config.supports_tools is True
     assert runtime_adapter.config.route_metadata["declared_capabilities"] is True
+    assert runtime_adapter.config.token_limits_declared is True
 
     list_response = await client.get(
         "/admin/routing/provider-routes/deepseek-v4-flash",
@@ -4210,6 +4211,7 @@ async def test_runtime_route_added_to_a_declared_model_keeps_its_capabilities(ad
     assert row["concurrency_limit"] == 4
     added_adapter = route_executor.routes["deepseek-v4-flash"].raw_adapters[-1][0]
     assert added_adapter.config.route_metadata["declared_capabilities"] is True
+    assert added_adapter.config.token_limits_declared is True
     assert added_adapter.config.context_length == 131072
     assert added_adapter.config.supports_tools is True
 
@@ -7629,6 +7631,7 @@ async def test_apply_persisted_provider_route_candidates_restores_runtime_model(
     assert runtime_adapter.config.input_modalities == ["text"]
     assert runtime_adapter.config.supports_tools is False
     assert "declared_capabilities" not in runtime_adapter.config.route_metadata
+    assert runtime_adapter.config.token_limits_declared is False
     registry.prepare_router_strategy_change.assert_called_once_with("deepseek-v4-flash", "fixed")
     registry.commit_router_strategy_change.assert_called_once_with(change)
     registry.refresh_route_tables.assert_called_once_with()
@@ -7746,6 +7749,8 @@ def _assert_capabilities(adapter, capabilities: dict, *, declared: bool) -> None
     assert adapter.config.supports_tools is capabilities["supports_tools"]
     # What the route writes back on its next save: its declaration, or nothing.
     assert provider_routes._declared_capabilities(adapter) == (capabilities if declared else None)
+    # And whether a request naming no output limit is sent the route's.
+    assert adapter.config.token_limits_declared is declared
 
 
 DEFAULT_CAPABILITIES = {
@@ -7822,6 +7827,8 @@ async def test_restore_does_not_declare_an_undeclared_route(admin_client):
     second = restored[SECOND_ROUTE[0]]
     assert second.config.context_length == RUNTIME_CAPABILITIES["context_length"]
     assert provider_routes._declared_capabilities(second) is None
+    # The first route's values are no declaration for it: no default output limit.
+    assert second.config.token_limits_declared is False
 
 
 @pytest.mark.asyncio
@@ -11142,6 +11149,17 @@ async def test_put_route_capabilities_overrides_a_yaml_route(admin_client, monke
     assert payload["tools"]
     assert payload["max_tokens"] == 32000
 
+    # The admin declared the override's limits, so a request naming no output
+    # limit is sent its own; the sibling, at ModelConfig's defaults, is sent none.
+    sibling = _route_adapter(route_executor, "minimax-fast:chutes-api")
+    sibling_sent = _capture_upstream_payloads(sibling, monkeypatch)
+    for routed in (adapter, sibling):
+        await routed.chat_completion([{"role": "user", "content": "hi"}])
+    assert adapter.config.token_limits_declared is True
+    assert sent[-1]["max_tokens"] == RUNTIME_CAPABILITIES["max_output_length"]
+    assert sibling.config.token_limits_declared is False
+    assert "max_tokens" not in sibling_sent[-1]
+
 
 @pytest.mark.asyncio
 async def test_delete_route_capabilities_returns_the_route_to_its_baseline(admin_client):
@@ -11159,6 +11177,9 @@ async def test_delete_route_capabilities_returns_the_route_to_its_baseline(admin
     adapter = _route_adapter(route_executor, "minimax-fast:featherless-api")
     _assert_capabilities_values(adapter, DEFAULT_CAPABILITIES)
     assert provider_routes._CAPABILITY_BASELINE not in adapter.config.route_metadata
+    # Back to ModelConfig's defaults, which nobody declared for the route.
+    assert adapter.config.token_limits_declared is False
+    assert provider_routes._BASELINE_TOKEN_LIMITS_DECLARED not in adapter.config.route_metadata
 
 
 @pytest.mark.asyncio
@@ -11256,6 +11277,9 @@ async def test_route_capability_override_survives_a_target_edit_and_its_reset(ad
     _assert_capabilities_values(
         _route_adapter(route_executor, "minimax-fast:featherless-api"), NARROW_CAPABILITIES
     )
+    assert _route_adapter(
+        route_executor, "minimax-fast:featherless-api"
+    ).config.token_limits_declared
 
     # Changed while the edited target serves: the models.yaml adapter that the
     # reset reinstalls still holds the earlier values until it is reconciled.
@@ -11271,11 +11295,14 @@ async def test_route_capability_override_survives_a_target_edit_and_its_reset(ad
         _route_adapter(route_executor, "minimax-fast:featherless-api"), RUNTIME_CAPABILITIES
     )
 
-    # Clearing the override after the rebuilds still finds the models.yaml values.
+    # Clearing the override after the rebuilds still finds the models.yaml values,
+    # which nobody declared.
     cleared = await client.delete(
         f"/admin/routing/provider-route-capabilities/{YAML_ROUTE_PATH}", headers=AUTH
     )
     assert cleared.json()["capabilities"] == _served(DEFAULT_CAPABILITIES)
+    adapter = _route_adapter(route_executor, "minimax-fast:featherless-api")
+    assert adapter.config.token_limits_declared is False
 
 
 # -- Saving capabilities with a route's target edit ---------------------------
@@ -11908,6 +11935,8 @@ async def test_runtime_route_edit_keeps_its_capability_override_and_declaration(
     assert reset.status_code == 200, reset.text
     assert reset.json()["capabilities"] == _served(RUNTIME_CAPABILITIES)
     assert reset.json()["capabilities_overridden"] is False
+    adapter = _live_entry(route_executor, route_id, model_id=model_id)[1]
+    assert adapter.config.token_limits_declared is True
 
 
 def _seed_chutes_edit(op_store) -> None:
