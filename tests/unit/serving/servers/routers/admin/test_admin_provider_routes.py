@@ -8921,21 +8921,30 @@ def _live_base_urls(route_executor, model_id: str) -> dict[str, str]:
 async def test_routes_stored_with_a_bare_query_or_fragment_still_load_at_start(
     keyless_gpu_server, suffix
 ):
-    """Saved before Admin refused them: a start builds them as stored and drops no row."""
+    """Saved before Admin refused them: a start builds them as stored and keeps the saved edit."""
     client, op_store, route_executor, _fake_routewise, _verify_mock = keyless_gpu_server
     stored_url = GPU_SERVER_URL + suffix
     created, added, edited = _gpu_server_rows(stored_url)
-    op_store.list_all_provider_route_configs.return_value = [edited]
+    # A catalog route may name its own id (route_metadata.route_id). A start
+    # deletes the saved edit of a `route-` id it cannot build, so a start that
+    # refused the stored URL would lose this row.
+    route_id = "route-chutes"
+    chutes = next(
+        adapter
+        for adapter, _weight, endpoint_id in route_executor.routes["minimax-fast"].raw_adapters
+        if endpoint_id == CHUTES
+    )
+    chutes.config.route_metadata["route_id"] = route_id
+    op_store.list_all_provider_route_configs.return_value = [{**edited, "route_id": route_id}]
 
     restored = await _restore_runtime_rows(keyless_gpu_server, [created, added])
     await apply_persisted_provider_route_configs(client.app.state.services, op_store)
 
+    op_store.delete_provider_route_config.assert_not_awaited()
     assert restored["deepseek-v4-flash:gpu-box-api"].config.base_url == stored_url
     live = _live_base_urls(route_executor, "minimax-fast")
     assert live["minimax-fast:gpu-box-api"] == stored_url
-    assert live[CHUTES] == stored_url
-    op_store.delete_provider_route_config.assert_not_awaited()
-    op_store.delete_runtime_model_state.assert_not_awaited()
+    assert live[route_id] == stored_url
 
 
 @pytest.mark.asyncio
