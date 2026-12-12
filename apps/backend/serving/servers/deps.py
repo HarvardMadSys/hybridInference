@@ -162,6 +162,9 @@ class AppServices:
     offload_route_refresh_task: Any | None = None
     experiment_refresh_task: Any | None = None
     routing_sync: Any | None = None
+    # Models whose stored routes start could not build for a fault that can pass;
+    # the routing refresh (``routing_sync``) takes them and tries them again.
+    routing_retry_models: set[str] = field(default_factory=set)
 
 
 def model_router_transition_lock(

@@ -257,21 +257,22 @@ class TestPrivateUpstreamsSwitchedOff:
 
     @pytest.mark.parametrize("url", ["http://10.0.0.5:8000/v1", "http://[::1]:8001/v1"])
     async def test_a_stored_route_keeps_its_private_address(self, url):
-        """The switch governs what Admin accepts; a route saved before it keeps serving."""
-        assert await provider_routes._validate_base_url(url, stored=True) == url
+        """The switch governs what Admin accepts; a route saved before it keeps serving,
+        rebuilt from its row at start and in the routing refresh."""
+        assert await provider_routes._validate_base_url(url, rebuilt=True) == url
 
     async def test_a_stored_route_keeps_a_name_resolving_privately(self, monkeypatch):
         monkeypatch.setattr(provider_routes.socket, "getaddrinfo", _resolves_to("10.20.30.40"))
 
         url = "http://gpu-box.lab.example:8000/v1"
-        assert await provider_routes._validate_base_url(url, stored=True) == url
+        assert await provider_routes._validate_base_url(url, rebuilt=True) == url
 
     async def test_metadata_is_refused_for_a_stored_route_too(self, monkeypatch):
         monkeypatch.setattr(provider_routes.socket, "getaddrinfo", _resolves_to("169.254.169.254"))
 
         for url in ("http://169.254.169.254/latest", "http://rebound.example/v1"):
             with pytest.raises(HTTPException) as caught:
-                await provider_routes._validate_base_url(url, stored=True)
+                await provider_routes._validate_base_url(url, rebuilt=True)
             assert caught.value.detail == "base_url host is not allowed"
 
 

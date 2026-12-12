@@ -114,7 +114,11 @@ from serving.servers.routewise_compat import (
 from serving.servers.routewise_rebuild import (
     rebuild_routewise_routers as _rebuild_routewise_routers,
 )
-from serving.utils.admin_upstreams import admin_upstream_socket, upstream_refusal
+from serving.utils.admin_upstreams import (
+    admin_upstream_socket,
+    private_upstreams_allowed,
+    upstream_refusal,
+)
 from serving.utils.ip_classification import parse_ip
 from serving.utils.logging import get_logger
 from serving.utils.metadata_addresses import is_metadata_hostname
@@ -1789,10 +1793,27 @@ def _route_type(adapter) -> str:
 class _BaseUrlNotResolved(HTTPException):
     """A base URL whose host did not resolve: a passing fault, not a bad URL.
 
-    Answered like any other refused URL. A live reconcile retries the route
-    instead of leaving it out as it leaves out a stored route that cannot be built.
-    Boot leaves the route out and keeps its row, for the routing refresh to retry.
+    Answered like any other refused URL. Start and the routing refresh keep the
+    route's row and try it again (:func:`_retry_in_routing_refresh`,
+    :class:`_RoutesNotResolved`). Meanwhile the route serves what it served, a
+    config route its models.yaml target at start, and a new runtime route waits.
     """
+
+
+class _PrivateUpstreamRefused(HTTPException):
+    """A base URL on a private address while ``ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS`` is off."""
+
+
+class _RoutesNotResolved(Exception):
+    """Stored routes left as they were because their host did not resolve.
+
+    Raised once the rest of the model is applied, so that the routing refresh
+    tries the model again.
+    """
+
+    def __init__(self, model_id: str, unresolved: list[tuple[str, HTTPException]]) -> None:
+        routes = ", ".join(f"{route_id!r} ({exc.detail})" for route_id, exc in unresolved)
+        super().__init__(f"model {model_id!r} waits for these routes' hosts to resolve: {routes}")
 
 
 def _normalize_base_url(base_url: str) -> str:
@@ -1804,15 +1825,17 @@ def _normalize_base_url(base_url: str) -> str:
     return cleaned
 
 
-async def _validate_base_url(base_url: str, *, stored: bool = False) -> str:
+async def _validate_base_url(base_url: str, *, rebuilt: bool = False) -> str:
     """Return *base_url* normalized, or raise ``HTTPException`` (422) for a refused URL.
 
-    ``stored`` checks a route built from its stored row: at start, in the
-    routing refresh, or when a deleted route is restored. Such a route is not
-    refused for a private or loopback address while
-    ``ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS`` is off: the switch governs what
-    Admin accepts and probes, and a route saved before it was turned off keeps
-    serving. A cloud metadata address is refused all the same.
+    ``rebuilt`` checks a route this process rebuilds from its stored row, at
+    start or in the routing refresh: one the deployment already serves. It is
+    not refused for a private or loopback address while
+    ``ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS`` is off, since the switch governs
+    what Admin accepts and probes, and a route saved before it was turned off
+    keeps serving. An Admin request is checked as a new route is, even one
+    that brings a stored route back. A cloud metadata address is refused for
+    every route.
     """
     cleaned = _normalize_base_url(base_url)
     try:
@@ -1877,8 +1900,8 @@ async def _validate_base_url(base_url: str, *, stored: bool = False) -> str:
             )
         if refusal == "metadata":
             raise HTTPException(status_code=422, detail="base_url host is not allowed")
-        if refusal == "private" and not stored:
-            raise HTTPException(
+        if refusal == "private" and not rebuilt:
+            raise _PrivateUpstreamRefused(
                 status_code=422,
                 detail="base_url host is a private, loopback or link-local address, which this "
                 "deployment does not allow (ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS)",
@@ -3093,11 +3116,14 @@ def _runtime_route_ids_for_target(
 
 
 async def _target_base_url(
-    target: ProviderTarget, base_url: str, *, validate_url: bool, stored: bool = False
+    target: ProviderTarget, base_url: str, *, validate_url: bool, rebuilt: bool = False
 ) -> str:
     cleaned = base_url
     if validate_url:
-        cleaned = await _validate_base_url(base_url, stored=stored)
+        if rebuilt:
+            cleaned = await _validate_base_url(base_url, rebuilt=True)
+        else:
+            cleaned = await _validate_base_url(base_url)
         _validate_base_url_for_target(target, cleaned)
     # Whether or not the URL was validated again: a route that keeps its URL
     # was built before this rule, or by a process that misread its provider.
@@ -3129,6 +3155,7 @@ async def _prepare_route_candidate(
     strategy: str | None = None,
     identity_entries: list[tuple[object, float, str]] | None = None,
     restoring: bool = False,
+    rebuilt: bool = False,
 ) -> PreparedRouteCandidate:
     """Build a runtime route for an existing model, cloning its first route's config.
 
@@ -3137,9 +3164,10 @@ async def _prepare_route_candidate(
     edit that keeps the route's exact registered URL and target. ``strategy``
     and ``identity_entries`` stand in for the model's live strategy and route
     table, for a reconcile that publishes the route together with them.
-    ``restoring`` builds a stored route: it keeps a disabled pinned key's binding
-    without serving the key, and is not refused for a private address
-    (:func:`_validate_base_url`).
+    ``restoring`` builds a stored route, which keeps a disabled pinned key's
+    binding without serving the key. ``rebuilt`` is a stored route this process
+    rebuilds at start or in the routing refresh, which is not refused for a
+    private address (:func:`_validate_base_url`).
     """
     route = _validate_canonical_route(services, model_id)
     entries = _raw_route_entries(route)
@@ -3171,7 +3199,7 @@ async def _prepare_route_candidate(
         openrouter_sort,
     )
     cleaned_base_url = await _target_base_url(
-        target, base_url, validate_url=validate_url, stored=restoring
+        target, base_url, validate_url=validate_url, rebuilt=rebuilt
     )
     provider_model_id = provider_model_id.strip()
     if not provider_model_id:
@@ -3331,14 +3359,16 @@ async def _prepare_model_route_candidate(
     existing_model: bool = False,
     validate_url: bool = True,
     restoring: bool = False,
+    rebuilt: bool = False,
 ) -> PreparedRouteCandidate:
     """Build the route a runtime model is created (or restored) from.
 
     ``existing_model`` rebuilds that route for a model already registered (an
     edit); the caller checks its identity against the model's other routes.
-    ``restoring`` builds a stored route: it keeps a disabled pinned key's binding
-    without serving the key, and is not refused for a private address
-    (:func:`_validate_base_url`).
+    ``restoring`` builds a stored route, which keeps a disabled pinned key's
+    binding without serving the key. ``rebuilt`` is a stored route this process
+    rebuilds at start or in the routing refresh, which is not refused for a
+    private address (:func:`_validate_base_url`).
     """
     model_id = model_id.strip() if existing_model else _validate_new_model_id(services, model_id)
     if route_type not in {"quota", "concurrency", "on_demand"}:
@@ -3367,7 +3397,7 @@ async def _prepare_model_route_candidate(
         openrouter_sort,
     )
     cleaned_base_url = await _target_base_url(
-        target, base_url, validate_url=validate_url, stored=restoring
+        target, base_url, validate_url=validate_url, rebuilt=rebuilt
     )
     provider_model_id = provider_model_id.strip()
     if not provider_model_id:
@@ -3513,6 +3543,7 @@ async def _prepare_route_update(
     deployment_type_inferred_override: bool = False,
     removed_entry: tuple[object, float, str] | None = None,
     restoring: bool = False,
+    rebuilt: bool = False,
     strategy: str | None = None,
 ) -> PreparedRouteUpdate:
     """Build a config route's edited adapter without installing it.
@@ -3520,9 +3551,10 @@ async def _prepare_route_update(
     ``removed_entry`` is the models.yaml entry of a deleted route, for a restore
     that prepares the route's saved edit before the route is served again, or
     the route's models.yaml entry for a reconcile that rebuilds its saved edit.
-    ``restoring`` builds a saved edit: it keeps a disabled pinned key's binding
-    without serving the key, and is not refused for a private address
-    (:func:`_validate_base_url`).
+    ``restoring`` builds a saved edit, which keeps a disabled pinned key's
+    binding without serving the key. ``rebuilt`` is a saved edit this process
+    rebuilds at start or in the routing refresh, which is not refused for a
+    private address (:func:`_validate_base_url`).
     """
     route = _validate_canonical_route(services, model_id)
     entries = _raw_route_entries(route)
@@ -3569,7 +3601,10 @@ async def _prepare_route_update(
     if same_target and same_url:
         cleaned_base_url = current_adapter.config.base_url
     else:
-        cleaned_base_url = await _validate_base_url(base_url, stored=restoring)
+        if rebuilt:
+            cleaned_base_url = await _validate_base_url(base_url, rebuilt=True)
+        else:
+            cleaned_base_url = await _validate_base_url(base_url)
         _validate_base_url_for_target(target, cleaned_base_url)
     # Kept URL or not: see _target_base_url.
     _refuse_openrouter_pin_elsewhere(target, cleaned_base_url)
@@ -5257,9 +5292,10 @@ async def _route_row(
     # Runtime-added candidates own their full config row. Ignore any stale
     # override row for the same route_id so list responses do not mix sources.
     stored_override = None if is_runtime else override_row
-    # A row that failed to apply at boot (e.g. its endpoint no longer passes
-    # the address policy) leaves the models.yaml target live. Report what is
-    # actually serving instead of the row, and say the row is not in effect.
+    # A row that could not be applied (its host did not resolve, say) leaves
+    # the route on what it served, its models.yaml target at start. Report
+    # what is actually serving instead of the row, and say the row is not in
+    # effect.
     override_applied = stored_override is None or _canonical_base_url(
         str(stored_override["base_url"])
     ) == _canonical_base_url(str(adapter.config.base_url))
@@ -8270,6 +8306,12 @@ async def _prepare_restored_route_edit(
     Built while the route is still out of the table, so nothing selects it on
     its models.yaml target meanwhile. An edit that no longer applies leaves
     that target serving, the way boot treats it, and is reported as such.
+
+    The restore is an Admin request, so the edit's Base URL is checked as a new
+    one is. While ``ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS`` is off, one on a
+    private address, or whose host does not resolve to show it is not, refuses
+    the restore (422): restored without it, the route would keep the edit's
+    row, which every process builds when it next rebuilds the model.
     """
     try:
         update = await _prepare_route_update(
@@ -8295,6 +8337,18 @@ async def _prepare_restored_route_edit(
         # resolves to another endpoint than that check saw.
         _ensure_endpoint_free(route, route_id, update.endpoint_id)
     except Exception as exc:
+        if (
+            isinstance(exc, (_PrivateUpstreamRefused, _BaseUrlNotResolved))
+            and not private_upstreams_allowed()
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"route {route_id!r} cannot be restored while "
+                    "ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS=0, which refuses the Base URL of "
+                    f"its saved edit: {exc.detail}"
+                ),
+            ) from exc
         logger.warning(
             "Restored route model=%s route_id=%s without its edit override: %s",
             model_id,
@@ -8587,6 +8641,7 @@ async def apply_persisted_provider_route_candidates(services, op_store) -> set[s
                     strategy=strategy_overrides.get(model_id, "fixed"),
                     endpoint_id=row.get("endpoint_id"),
                     restoring=True,
+                    rebuilt=True,
                 )
                 _install_provider_route_model(
                     services,
@@ -8646,6 +8701,7 @@ async def apply_persisted_provider_route_candidates(services, op_store) -> set[s
                     )[1],
                     endpoint_id=row.get("endpoint_id"),
                     restoring=True,
+                    rebuilt=True,
                 )
                 _install_route_candidate(services, candidate)
         except BaseException as exc:
@@ -8674,16 +8730,31 @@ async def apply_persisted_provider_route_candidates(services, op_store) -> set[s
                 route_id,
                 exc,
             )
+            if not _is_unbuildable_route(exc):
+                _retry_in_routing_refresh(services, model_id)
     return restored_routewise_model_ids
+
+
+def _retry_in_routing_refresh(services, model_id: str) -> None:
+    """Have the routing refresh try *model_id* again, whatever its revision counter says.
+
+    For a stored route start could not build for a fault that can pass, such
+    as a host that did not resolve. The refresh's first pass checks only the
+    models the counters name, so one whose rows predate the counters would
+    otherwise wait for its next edit or restart.
+    """
+    pending = getattr(services, "routing_retry_models", None)
+    if isinstance(pending, set):
+        pending.add(model_id)
 
 
 async def apply_persisted_provider_route_configs(services, op_store) -> None:
     """Apply persisted provider route configs to the in-process router at boot.
 
     An edit that cannot be built is left out with a warning and its row is
-    kept: the route serves its models.yaml target meanwhile, and the routing
-    refresh tries the edit again. What stops it can pass (a host that does not
-    resolve yet) or be put right in Admin, and deleting the row would take the
+    kept: the route serves its models.yaml target meanwhile. What stops it can
+    pass (a host that does not resolve yet), and the routing refresh then tries
+    the edit again, or be put right in Admin; deleting the row would take the
     edit out of every process. Only an edit stored under a runtime route's id
     is removed, since nothing can ever apply it.
     """
@@ -8728,6 +8799,7 @@ async def apply_persisted_provider_route_configs(services, op_store) -> None:
                 deployment_type_override=row.get("deployment_type"),
                 deployment_type_inferred_override=bool(row.get("deployment_type_inferred", False)),
                 restoring=True,
+                rebuilt=True,
             )
             # Runtime routes are restored first, so one that holds the endpoint
             # this edit moves to keeps it: the edit is skipped (its row kept)
@@ -8744,6 +8816,8 @@ async def apply_persisted_provider_route_configs(services, op_store) -> None:
                 route_id,
                 exc,
             )
+            if not _is_unbuildable_route(exc):
+                _retry_in_routing_refresh(services, model_id)
 
 
 async def apply_persisted_model_router_strategy_overrides(services, op_store) -> None:
@@ -9002,11 +9076,13 @@ async def _install_runtime_model(
 
     As boot restores it: its first row that builds creates it and the others
     join it. It stays unpublished until every route is in place and its router
-    has started, so the model appears whole or not at all.
+    has started, so the model appears whole or not at all. A route whose host
+    does not resolve is left out until it does (:class:`_RoutesNotResolved`).
     """
     strategy = stored.strategy or "fixed"
     registry = services.model_router_registry
     staged: list[PreparedRouteCandidate] = []
+    unresolved: list[tuple[str, HTTPException]] = []
     published = False
 
     def publish() -> None:
@@ -9033,6 +9109,7 @@ async def _install_runtime_model(
                         pricing=row.get("pricing"),
                         strategy=strategy,
                         restoring=True,
+                        rebuilt=True,
                     )
                     _install_provider_route_model(
                         services,
@@ -9042,9 +9119,17 @@ async def _install_runtime_model(
                     )
                 else:
                     candidate = await _prepare_route_candidate(
-                        services, op_store, **args, strategy=strategy, restoring=True
+                        services,
+                        op_store,
+                        **args,
+                        strategy=strategy,
+                        restoring=True,
+                        rebuilt=True,
                     )
                     _install_route_candidate(services, candidate)
+            except _BaseUrlNotResolved as exc:
+                unresolved.append((args["route_id"], exc))
+                continue
             except Exception as exc:
                 if not _is_unbuildable_route(exc):
                     raise
@@ -9056,14 +9141,13 @@ async def _install_runtime_model(
                 )
                 continue
             staged.append(candidate)
-        if not staged:
-            return
-        if registry is None:
-            publish()
-        else:
-            await _apply_model_router_strategy_locked(
-                services, model_id, strategy, on_commit=publish
-            )
+        if staged:
+            if registry is None:
+                publish()
+            else:
+                await _apply_model_router_strategy_locked(
+                    services, model_id, strategy, on_commit=publish
+                )
     except BaseException:
         if staged and not published:
             previous_router = _detach_model_router_strategy_override(services, model_id)
@@ -9081,6 +9165,17 @@ async def _install_runtime_model(
                     )
                 )
         raise
+    if unresolved:
+        raise _RoutesNotResolved(model_id, unresolved)
+
+
+def _entry_ids_free(entries: list[tuple[object, float, str]], route_id: str, entry) -> bool:
+    """Whether no route of *entries* but *route_id* holds *entry*'s route or endpoint id."""
+    try:
+        _ensure_route_id_available(entries, route_id, entry[2], replacing_route_id=route_id)
+    except HTTPException:
+        return False
+    return True
 
 
 def _removed_route_ids(services, model_id: str) -> set[str] | None:
@@ -9216,6 +9311,10 @@ async def _reconcile_live_model(
         )
 
     prepared: list[PreparedRouteCandidate | PreparedRouteUpdate] = []
+    # Routes whose host did not resolve keep what they served (a config route
+    # that served nothing, its models.yaml target) while the rest is applied;
+    # the model is then tried again.
+    unresolved: list[tuple[str, HTTPException]] = []
     template_route_id = live_ids[0] if runtime and live_ids else None
     for row in pending_candidates:
         args = _candidate_row_args(row)
@@ -9234,6 +9333,7 @@ async def _reconcile_live_model(
                     strategy=strategy,
                     existing_model=True,
                     restoring=True,
+                    rebuilt=True,
                 )
                 _ensure_route_id_available(
                     identity_view(),
@@ -9251,7 +9351,13 @@ async def _reconcile_live_model(
                     strategy=strategy,
                     identity_entries=identity_view(),
                     restoring=True,
+                    rebuilt=True,
                 )
+        except _BaseUrlNotResolved as exc:
+            unresolved.append((route_id, exc))
+            if replacing is not None and _entry_ids_free(identity_view(), route_id, current):
+                candidate_entries[route_id] = current
+            continue
         except Exception as exc:
             if not _is_unbuildable_route(exc):
                 raise
@@ -9284,6 +9390,7 @@ async def _reconcile_live_model(
                 deployment_type_inferred_override=bool(row.get("deployment_type_inferred", False)),
                 removed_entry=baseline_entry,
                 restoring=True,
+                rebuilt=True,
                 strategy=strategy,
             )
             # A runtime route holding the endpoint this edit moves to keeps it,
@@ -9294,6 +9401,12 @@ async def _reconcile_live_model(
                     status_code=409,
                     detail=f"route {holder!r} already uses endpoint id {update.endpoint_id!r}",
                 )
+        except _BaseUrlNotResolved as exc:
+            unresolved.append((route_id, exc))
+            current = live_by_id.get(route_id)
+            kept = current is not None and _entry_ids_free(identity_view(), route_id, current)
+            config_entries[route_id] = current if kept else baseline_entry
+            continue
         except Exception as exc:
             if not _is_unbuildable_route(exc):
                 raise
@@ -9323,6 +9436,8 @@ async def _reconcile_live_model(
     if runtime and not entries:
         # No stored route builds: boot would not install the model either.
         await _retire_runtime_model(services, model_id, route)
+        if unresolved:
+            raise _RoutesNotResolved(model_id, unresolved)
         return
 
     model_overrides = _capability_overrides_by_model(stored.capability_rows)
@@ -9352,6 +9467,8 @@ async def _reconcile_live_model(
         await _apply_stored_strategy(services, model_id, strategy_change)
     if not runtime:
         apply_persisted_provider_route_removals(services, {model_id})
+    if unresolved:
+        raise _RoutesNotResolved(model_id, unresolved)
 
 
 async def reconcile_model_from_store(
@@ -9363,12 +9480,15 @@ async def reconcile_model_from_store(
     transition lock held. What already matches stays as it is: a route whose
     row is unchanged keeps its adapter, and a model whose strategy is unchanged
     keeps its router, with what it learned and the reservations it holds. What
-    changed is built first and published in one swap, so no request sees a
-    partly applied model or a target the store has replaced.
+    changed is built first and published in one swap, so no request sees the
+    model half swapped, or a target the store has replaced in between.
 
     A stored route that cannot be built is left out with a warning, as boot
-    leaves it out. Any other failure raises before the model's table changes,
-    so the model keeps serving what it served until a later reconcile.
+    leaves it out. A route whose host does not resolve keeps what it served (a
+    config route that served nothing, its models.yaml target) while the rest is
+    applied, and :class:`_RoutesNotResolved` is raised after, so the model is
+    tried again. Any other failure raises before the model's table changes, so
+    the model keeps serving what it served until a later reconcile.
     """
     stored = stored or StoredModelRoutes([], {}, [])
     route = services.router.routes.get(model_id)

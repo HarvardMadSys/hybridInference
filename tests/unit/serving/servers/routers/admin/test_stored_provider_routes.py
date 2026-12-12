@@ -159,7 +159,7 @@ async def test_start_keeps_an_edit_whose_host_does_not_resolve_and_the_refresh_a
     # The refresh meets the same passing fault and raises, so the model is
     # retried at the next refresh and serves what it served meanwhile.
     stored = StoredModelRoutes([], {route_id: edit}, [])
-    with pytest.raises(provider_routes._BaseUrlNotResolved):
+    with pytest.raises(provider_routes._RoutesNotResolved):
         await _refresh(services, op_store, model_id, stored)
     assert _served_url(route_executor, model_id, route_id) == CATALOG_URL
 

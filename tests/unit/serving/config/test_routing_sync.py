@@ -615,6 +615,101 @@ async def test_an_override_start_cannot_build_keeps_its_row_and_is_applied_once_
     assert _urls(world, "cfg-model") == ["http://gpu-box.lab.example:7002/v1"]
 
 
+def _names_do_not_resolve(_host, _port, **_kwargs):
+    raise socket.gaierror("temporary failure in name resolution")
+
+
+def _names_resolve_publicly(_host, port, **_kwargs):
+    return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+
+async def test_what_start_left_out_is_retried_for_models_with_no_revision_counter(
+    world, monkeypatch
+):
+    """Rows saved before the counters existed have none, and nothing moves one."""
+    db = world.db
+    db.put_config(
+        "cfg-model", "cfg-model:local-7001", 7002, base_url="http://gpu-box.example:7002/v1"
+    )
+    db.put_runtime_model("rt-model")
+    db.put_candidate("rt-model", 8001, base_url="http://gpu-box.example:8001/v1")
+    db.revisions.clear()
+    baseline = _adapters(world, "cfg-model")
+    monkeypatch.setattr(provider_routes.socket, "getaddrinfo", _names_do_not_resolve)
+
+    sync = await _boot(world)
+
+    assert _adapters(world, "cfg-model") == baseline
+    assert "rt-model" not in world.router.routes
+    assert sync.state == "failed" and sync.failed == {"cfg-model", "rt-model"}
+
+    monkeypatch.setattr(provider_routes.socket, "getaddrinfo", _names_resolve_publicly)
+    await sync.refresh()
+
+    assert sync.state == "applied" and sync.failed == set()
+    assert _urls(world, "cfg-model") == ["http://gpu-box.example:7002/v1"]
+    assert _urls(world, "rt-model") == ["http://gpu-box.example:8001/v1"]
+
+
+async def test_a_route_whose_host_does_not_resolve_holds_back_only_itself(
+    world, monkeypatch, caplog
+):
+    """It serves what it served; the rest of its model applies, and the model is retried.
+
+    Its failure is logged with a traceback once, then in one line per refresh.
+    """
+    db = world.db
+    route_id = "cfg-model:local-7001"
+    db.put_config("cfg-model", route_id, 7002)
+    db.put_runtime_model("rt-model")
+    db.put_candidate("rt-model", 8001)
+    sync = await _boot(world)
+    [edit_served] = _adapters(world, "cfg-model")
+    [runtime_served] = _adapters(world, "rt-model")
+
+    # Elsewhere, each model's route moves to a host this process cannot
+    # resolve yet, and each model gets a new route.
+    db.put_config("cfg-model", route_id, 7003, base_url="http://gpu-box.example:7003/v1")
+    db.put_candidate("cfg-model", 7101)
+    db.put_candidate("rt-model", 8001, base_url="http://gpu-box.example:8001/v1")
+    db.put_candidate("rt-model", 8002)
+    monkeypatch.setattr(provider_routes.socket, "getaddrinfo", _names_do_not_resolve)
+    caplog.set_level("WARNING", logger="serving.config.routing_sync")
+
+    await sync.refresh()
+    await sync.refresh()
+
+    assert _adapters(world, "cfg-model")[0] is edit_served
+    assert _urls(world, "cfg-model") == ["http://127.0.0.1:7002/v1", "http://127.0.0.1:7101/v1"]
+    assert _adapters(world, "rt-model")[0] is runtime_served
+    assert _urls(world, "rt-model") == ["http://127.0.0.1:8001/v1", "http://127.0.0.1:8002/v1"]
+    assert sync.state == "failed" and sync.failed == {"cfg-model", "rt-model"}
+    logged = [
+        (record.getMessage().split(" could")[0], record.exc_info is not None)
+        for record in caplog.records
+        if record.name == "serving.config.routing_sync"
+    ]
+    assert sorted(logged) == [
+        ("Routing configuration for model=cfg-model", True),
+        ("Routing configuration for model=cfg-model still", False),
+        ("Routing configuration for model=rt-model", True),
+        ("Routing configuration for model=rt-model still", False),
+    ]
+
+    monkeypatch.setattr(provider_routes.socket, "getaddrinfo", _names_resolve_publicly)
+    await sync.refresh()
+
+    assert sync.state == "applied" and sync.failed == set()
+    assert _urls(world, "cfg-model") == [
+        "http://gpu-box.example:7003/v1",
+        "http://127.0.0.1:7101/v1",
+    ]
+    assert _urls(world, "rt-model") == [
+        "http://gpu-box.example:8001/v1",
+        "http://127.0.0.1:8002/v1",
+    ]
+
+
 async def test_routes_saved_before_private_networks_went_off_survive_edits_made_elsewhere(
     world, monkeypatch
 ):

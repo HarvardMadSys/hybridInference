@@ -10,15 +10,18 @@ from __future__ import annotations
 
 import socket
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
 
 from routing.model_router_registry import ModelRouterRegistry
 from routing.routers import FixedRouter
-from serving.adapters import ModelConfig, OpenAICompatAdapter, dynamic_keys
+from serving.adapters import ModelConfig, OpenAICompatAdapter, dynamic_keys, provider_registry
+from serving.config import live
+from serving.config.routing_sync import RoutingSynchronizer
 from serving.servers.deps import AppServices, model_router_transition_lock
-from serving.servers.routers.admin import provider_routes
+from serving.servers.routers.admin import provider_definitions, provider_routes
 from serving.storage.postgres_operational import PostgresOperationalStore
 from tests.fixtures import postgres
 
@@ -37,6 +40,9 @@ class OneModel:
 
     def __getattr__(self, name):
         return getattr(self._store, name)
+
+    def on_connection(self, conn):
+        return OneModel(self._store.on_connection(conn), self._model_id)
 
     async def list_all_provider_route_configs(self):
         return await self._store.list_provider_route_configs_for_model(self._model_id)
@@ -114,14 +120,21 @@ async def gateway():
         rows = await store.list_provider_route_configs_for_model(model_id)
         return [str(row["base_url"]) for row in rows]
 
+    async def drop_revision() -> None:
+        """Leave the model without a counter, as rows saved before the counters were."""
+        async with pool.acquire() as conn:
+            await conn.execute("DELETE FROM routing_config_revisions WHERE model_id = $1", model_id)
+
     try:
         yield SimpleNamespace(
             model_id=model_id,
             route_id=route_id,
+            pool=pool,
             process=process,
             save_edit=save_edit,
             revision=revision,
             stored_urls=stored_urls,
+            drop_revision=drop_revision,
         )
     finally:
         try:
@@ -165,7 +178,7 @@ async def test_start_keeps_an_edit_whose_host_does_not_resolve(gateway, monkeypa
     assert await gateway.stored_urls() == [lab_url]
     assert await gateway.revision() == saved_revision
     # The refresh meets the same fault and raises, so it tries again next time.
-    with pytest.raises(provider_routes._BaseUrlNotResolved):
+    with pytest.raises(provider_routes._RoutesNotResolved):
         await _refresh(services, gateway.model_id)
     assert _served_url(services, gateway.model_id) == CATALOG_URL
 
@@ -174,6 +187,37 @@ async def test_start_keeps_an_edit_whose_host_does_not_resolve(gateway, monkeypa
 
     assert _served_url(services, gateway.model_id) == lab_url
     assert await gateway.stored_urls() == [lab_url]
+
+
+async def test_the_refresh_retries_what_start_left_out_with_no_revision_counter(
+    gateway, monkeypatch
+):
+    """Nothing moves a counter for rows saved before the counters existed."""
+    lab_url = f"http://{LAB_HOST}:8000/v1"
+    await gateway.save_edit(lab_url)
+    await gateway.drop_revision()
+    monkeypatch.setattr(provider_routes.socket, "getaddrinfo", _resolver(LAB_HOST))
+    # This process's provider definitions and status report are not under test.
+    monkeypatch.setattr(provider_definitions, "_configured_provider_specs", lambda: {})
+    monkeypatch.setattr(provider_registry, "apply_provider_definitions_at_boot", AsyncMock())
+    monkeypatch.setattr(live.COORDINATOR, "reporter", Mock())
+    services = gateway.process()
+    await provider_routes.apply_persisted_provider_route_configs(
+        services, services.operational_store
+    )
+    sync = RoutingSynchronizer(services, gateway.pool)
+
+    await sync.refresh()
+
+    assert _served_url(services, gateway.model_id) == CATALOG_URL
+    assert gateway.model_id in sync.failed
+
+    monkeypatch.setattr(provider_routes.socket, "getaddrinfo", _resolver())
+    await sync.refresh()
+
+    assert _served_url(services, gateway.model_id) == lab_url
+    assert gateway.model_id not in sync.failed
+    assert await gateway.revision() is None
 
 
 async def test_a_private_edit_saved_before_the_switch_went_off_loads_and_is_kept(
