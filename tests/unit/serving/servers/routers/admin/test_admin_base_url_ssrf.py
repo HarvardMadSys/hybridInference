@@ -138,8 +138,8 @@ async def test_a_public_name_or_address_is_accepted(monkeypatch):
         ("file:///etc/passwd", "base_url must include a host"),
         ("https:///v1", "base_url must include a host"),
         ("https://user:pass@api.example.com/v1", "base_url must not include credentials"),
-        ("https://api.example.com/v1?key=x", "base_url must not include query or fragment"),
-        ("https://api.example.com/v1#frag", "base_url must not include query or fragment"),
+        ("https://api.example.com/v1?key=x", "base_url must not include a query or fragment"),
+        ("https://api.example.com/v1#frag", "base_url must not include a query or fragment"),
     ],
 )
 async def test_a_malformed_base_url_is_refused(url, detail):

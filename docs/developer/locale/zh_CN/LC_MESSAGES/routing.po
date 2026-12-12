@@ -1445,14 +1445,42 @@ msgstr ""
 "`KeyPool`（`apps/backend/serving/adapters/key_pool.py`）对角色不够的调用方隐藏预留的 "
 "key，并优先提供预留级别最高的 key。"
 
-#: ../developer/routing.md:538
+#: ../developer/routing.md:567
 msgid ""
 "A caller with no usable key gets `KeyPoolExhausted`, and the router fails"
-" over. When the pool could still serve a higher tier, the refusal is "
-"`KeyPoolRoleRestricted` and does not count against the endpoint's health."
+" over; with no route left, the client gets 429. When the pool could still"
+" serve a higher tier, the refusal is `KeyPoolRoleRestricted`. Neither "
+"counts against the endpoint's health, since nothing was sent."
 msgstr ""
-"没有可用 key 的调用方会得到 `KeyPoolExhausted`，router 随即回退。如果这个池仍能为更高层级服务，拒绝就是 "
-"`KeyPoolRoleRestricted`，不会计入端点的健康状态。"
+"没有可用 key 的调用方会得到 `KeyPoolExhausted`，router 随即回退；没有别的路由可用时，客户端收到 "
+"429。如果这个池仍能为更高层级服务，拒绝就是 `KeyPoolRoleRestricted`。两者都不计入端点的健康状态，因为请求根本没有发出。"
+
+#: ../developer/routing.md:571
+msgid ""
+"A route left with no key at all, because its provider's last key or the "
+"one key the route pins was deleted or disabled, refuses every caller with"
+" `KeyPoolEmpty`. The router fails over in the same way, and health is not"
+" charged either, but with no route left the client gets 503, since "
+"waiting does not help; unlike the 429, it counts toward the failed-"
+"request and 5xx alerts. The refusal is logged as "
+"`key_pool_empty_skip_breaker`."
+msgstr ""
+"如果路由一个 key 都不剩（它所属 provider 的最后一个 key，或这条路由固定使用的那个 key 被删除或停用），这条路由会以 "
+"`KeyPoolEmpty` 拒绝所有调用方。router 同样随即回退，也不计入健康状态，但没有别的路由可用时客户端收到 "
+"503，因为等待也无济于事；与 429 不同，它会计入失败请求和 5xx 告警。这种拒绝记录为 "
+"`key_pool_empty_skip_breaker`。"
+
+#: ../developer/routing.md:577
+msgid ""
+"Such a route serves again, without a restart, once it holds a key. A key "
+"added or re-enabled for its provider in **Admin → Routing → Providers** "
+"reaches it, unless the route is pinned to one key: it takes only that "
+"key, so re-enable it or set another key on the route in **Admin → Routing"
+" → Routes**."
+msgstr ""
+"这样的路由一旦重新持有 key，无需重启即可恢复服务。在 **Admin → Routing → Providers** 中为其 provider "
+"添加或重新启用的 key 会到达这条路由，除非这条路由固定使用某一个 key：它只接受那个 key，因此需要重新启用它，或在 "
+"**Admin → Routing → Routes** 中为这条路由设置另一个 key。"
 
 #: ../developer/routing.md:541
 msgid "`/v1/messages` picks the first adapter holding a key the caller may spend."

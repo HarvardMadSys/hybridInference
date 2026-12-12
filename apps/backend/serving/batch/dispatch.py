@@ -56,6 +56,7 @@ from fastapi import HTTPException
 from pydantic import ValidationError
 
 from routing.routers import AllCircuitsOpenError, TargetUnavailableError
+from serving.adapters.key_pool import KeyPoolEmpty
 from serving.adapters.upstream_limiter import EngineDeclined
 from serving.batch.admission import has_invalid_unicode
 from serving.batch.attempts import observing
@@ -702,11 +703,13 @@ _TIMED_OUT = _failure(504, "The request did not complete in time.")
 _UPSTREAM_TIMED_OUT = _failure(504, "The upstream did not answer within its timeout.")
 
 #: What a surface raises when no route of the model could take the request:
-#: every circuit open or its half-open probe held, every route at weight 0, or
-#: an engine's admission declining what nothing else could carry. The chat
-#: surface answers it 503 with the generic "Internal server error", which reads
-#: in a result as a fault of the gateway rather than a model waiting to recover.
-_NO_ROUTE_CAUSES = (AllCircuitsOpenError, TargetUnavailableError, EngineDeclined)
+#: every circuit open or its half-open probe held, every route at weight 0, an
+#: engine's admission declining what nothing else could carry, or a route
+#: holding no key at all (its key deleted or disabled) while no other route
+#: served the request. The chat surface answers it 503 with the generic
+#: "Internal server error", which reads in a result as a fault of the gateway
+#: rather than a model waiting to recover.
+_NO_ROUTE_CAUSES = (AllCircuitsOpenError, TargetUnavailableError, EngineDeclined, KeyPoolEmpty)
 
 
 def _no_route(exc: HTTPException) -> bool:

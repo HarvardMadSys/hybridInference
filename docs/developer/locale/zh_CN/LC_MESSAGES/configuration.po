@@ -648,6 +648,23 @@ msgstr ""
 "地址，因此可以添加自托管的推理引擎（vLLM、SGLang、Ollama）。云实例元数据地址无论以何种写法出现，都一律拒绝。探测失败时，只有当上游的错误消息符合"
 " OpenAI 错误格式时才会显示。"
 
+#: ../developer/configuration.md:277
+msgid ""
+"Admin refuses a Base URL that holds a `?` or `#`, even with nothing after"
+" it, since the path the gateway appends would land in the query or "
+"fragment. It does so when you add, edit or verify a provider (**Connect "
+"GPU server** included), and when you create a model or add, edit or "
+"verify a route. The model catalog is not checked for either: a route it "
+"declares with a `?` or `#` keeps loading, and so does a route saved "
+"before this rule, though the requests of either miss the API path. Remove"
+" the `?` or `#` from such a route's Base URL on **Routes**."
+msgstr ""
+"Admin 会拒绝含有 `?` 或 `#` 的 Base "
+"URL，即使其后没有任何内容也一样，因为网关追加的路径会落进查询字符串或片段中。添加、编辑或验证 provider（包括 **Connect "
+"GPU server**）时，以及创建模型或添加、编辑或验证路由时，都会这样检查。模型目录不检查这两个字符：模型目录中声明了 `?` 或 `#` "
+"的路由仍会加载，在这条规则之前保存的路由也一样，只是这两种路由的请求都到不了 API 路径。请在 **Routes** 中从这类路由的 Base "
+"URL 里删去 `?` 或 `#`。"
+
 #: ../developer/configuration.md:269
 msgid ""
 "A custom provider's API key is optional, for a server that takes none. "

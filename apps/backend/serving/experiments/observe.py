@@ -38,7 +38,7 @@ from routing.nimbus import NimbusRoutingError
 from routing.response_text import response_text
 from routing.routers import AllCircuitsOpenError, TargetUnavailableError
 from serving.accounting import get_accounting_policy
-from serving.adapters.key_pool import KeyPoolExhausted, KeyPoolRoleRestricted
+from serving.adapters.key_pool import KeyPoolEmpty, KeyPoolExhausted, KeyPoolRoleRestricted
 from serving.adapters.remote_media import RemoteMediaRefused
 from serving.adapters.upstream_limiter import (
     EngineDeclined,
@@ -297,6 +297,10 @@ def classify_failure(exc: BaseException) -> Failure:
         # The pool's keys are reserved above this caller's role, and it serves
         # the roles that own them: no evidence about the target (key_pool.py).
         return Failure(STATUS_NOT_SENT, "key_pool_role_restricted")
+    if isinstance(exc, KeyPoolEmpty):
+        # The target's route has no key left: it refuses every request until it
+        # holds one again, so it is backed off like a target with no room.
+        return Failure(STATUS_NO_CAPACITY, "key_pool_empty")
     if isinstance(exc, KeyPoolExhausted):
         return Failure(STATUS_NO_CAPACITY, "key_pool_exhausted")
     if isinstance(exc, EngineDeclined):
