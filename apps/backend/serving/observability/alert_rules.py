@@ -1416,8 +1416,10 @@ class KeyPoolExhaustionBurstRule:
     happens before an upstream dispatch, so it is not endpoint failure evidence.
     Provider-wide 402/403 incidents are also exempt as client errors, which makes
     this rule their alerting surface after the circuit no longer opens on the
-    exhaustion echo; and a route left with no key at all fails over to the
-    model's other routes, so this rule may be the only alert it raises.
+    exhaustion echo. A route left with no key at all opens no circuit either:
+    while another route of its model takes its requests, this rule may be the
+    only alert it raises. With no route left, its requests fail with 503, which
+    the failed-request and 5xx-rate rules count as well.
 
     **Per endpoint**, in both the count and the incident key, because the page it
     stands in for -- ``circuit_open:<endpoint>`` -- was per endpoint. One shared
@@ -1461,10 +1463,12 @@ class KeyPoolExhaustionBurstRule:
                     "key-pool exhaustion happens before an upstream dispatch and bypasses "
                     "the circuit breaker by design. Provider-wide 402/403 incidents can "
                     "produce these refusals without a circuit-open alert; inspect "
-                    "key-pool mutes and recent upstream statuses in logs. A route whose "
-                    "provider has no key left logs key_pool_empty_skip_breaker and refuses "
-                    "every request until a key is added in Admin → Routing → Providers. "
-                    "Endpoints sharing these keys are counted and paged separately"
+                    "key-pool mutes and recent upstream statuses in logs. A route left with "
+                    "no key logs key_pool_empty_skip_breaker and refuses every request until "
+                    "it holds one again: add or re-enable a key in Admin → Routing → "
+                    "Providers, or, for a route pinned to one key, re-enable that key or set "
+                    "another on the route in Admin → Routing → Routes. Endpoints sharing "
+                    "these keys are counted and paged separately"
                 ),
             }
 

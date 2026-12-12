@@ -253,9 +253,9 @@ def _status_code_from_exception(exc: BaseException) -> int:
 
     Returns ``500`` when none of the above yield an integer.
     """
-    # A route whose key pool holds no key at all: nothing is configured to
-    # send, and no wait fixes that, so the route is unavailable until a key is
-    # added, not rate-limited. Asked before the 429 below, which it subclasses.
+    # A route whose key pool holds no key at all: it has nothing to send, and
+    # no wait fixes that, so the route is unavailable until it holds a key
+    # again, not rate-limited. Asked before the 429 below, which it subclasses.
     if isinstance(exc, KeyPoolEmpty):
         return 503
 

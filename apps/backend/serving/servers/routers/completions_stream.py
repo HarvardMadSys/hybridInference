@@ -99,9 +99,9 @@ def _extract_exception_status_code(exc: BaseException, default: int = 500) -> in
     if isinstance(exc, (AllCircuitsOpenError, TargetUnavailableError, EngineDeclined)):
         return 503
 
-    # A route whose key pool holds no key at all: nothing is configured to
-    # send, and no wait fixes that, so the route is unavailable until a key is
-    # added, not rate-limited. Asked before the 429 below, which it subclasses.
+    # A route whose key pool holds no key at all: it has nothing to send, and
+    # no wait fixes that, so the route is unavailable until it holds a key
+    # again, not rate-limited. Asked before the 429 below, which it subclasses.
     if isinstance(exc, KeyPoolEmpty):
         return 503
 

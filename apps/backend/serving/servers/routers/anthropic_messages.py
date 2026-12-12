@@ -3929,8 +3929,9 @@ async def execute_messages(
                 }
                 yield f"event: error\ndata: {json.dumps(err)}\n\n".encode()
             except KeyPoolExhausted as exc:
-                # A route with no key at all is unavailable until one is added,
-                # not rate-limited: 503 overloaded_error, as for an open circuit.
+                # A route with no key at all is unavailable until it holds one
+                # again, not rate-limited: 503 overloaded_error, as for an open
+                # circuit.
                 no_key = isinstance(exc, KeyPoolEmpty)
                 stream_failed = True
                 stream_exception = exc
@@ -4319,9 +4320,9 @@ async def execute_messages(
             upstream_status=exc.status,
         )
     except KeyPoolExhausted as exc:
-        # A route with no key at all is unavailable until one is added, not
-        # rate-limited: 503, and no Retry-After, since no wait brings a key back
-        # the way the mute window brings back a muted one.
+        # A route with no key at all is unavailable until it holds one again,
+        # not rate-limited: 503, and no Retry-After, since no wait brings a key
+        # back the way the mute window brings back a muted one.
         no_key = isinstance(exc, KeyPoolEmpty)
         key_pool_status = 503 if no_key else 429
         error_message = scrub_error_for_user(None, request_id, key_pool_status)

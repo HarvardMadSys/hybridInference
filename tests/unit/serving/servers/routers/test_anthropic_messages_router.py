@@ -2419,7 +2419,7 @@ async def test_a_route_with_no_key_left_returns_503_not_429(
     assert "zai" not in err["error"]["message"].lower()
     assert sent == []
     assert captured["status_code"] == 503
-    assert "No API key is configured for provider 'zai'" in captured["operator_error"]
+    assert "No API key is left for this route (provider 'zai')" in captured["operator_error"]
 
 
 @pytest.mark.asyncio
@@ -2458,7 +2458,7 @@ async def test_a_stream_on_a_route_with_no_key_left_ends_in_overloaded_error(
     assert "zai" not in error["message"].lower()
     assert sent == []
     assert captured["status_code"] == 503
-    assert "No API key is configured for provider 'zai'" in captured["operator_error"]
+    assert "No API key is left for this route (provider 'zai')" in captured["operator_error"]
 
 
 @pytest.mark.asyncio

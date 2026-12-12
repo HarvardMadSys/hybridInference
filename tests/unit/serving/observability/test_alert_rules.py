@@ -2205,10 +2205,11 @@ async def test_key_pool_exhaustion_burst_counts_routes_left_with_no_key(
 ) -> None:
     """Refusals for want of any key count toward the endpoint's burst too.
 
-    A route whose provider has no key left falls back to the model's other
-    routes and opens no circuit, so this rule may be the only alert it raises.
-    Its refusals share the endpoint's window with those of muted keys, and the
-    card says what the new event means and where the fix is.
+    A route left with no key opens no circuit, and while another route of its
+    model takes its requests this rule may be the only alert it raises. Its
+    refusals share the endpoint's window with those of muted keys, and the
+    card says what the new event means and where the fix is, for a route
+    pinned to one key too: a key added for the provider never reaches it.
     """
     posted, _clock = key_pool_delivery
     rule = _key_pool_rule()
@@ -2226,6 +2227,8 @@ async def test_key_pool_exhaustion_burst_counts_routes_left_with_no_key(
     assert "• *Count:* 13" in message
     assert "key_pool_empty_skip_breaker" in message
     assert "Admin → Routing → Providers" in message
+    assert "for a route pinned to one key, re-enable that key" in message
+    assert "Admin → Routing → Routes" in message
 
 
 async def test_key_pool_exhaustion_burst_does_not_add_endpoints_together(

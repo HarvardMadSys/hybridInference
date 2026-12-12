@@ -180,14 +180,19 @@ class KeyPoolEmpty(KeyPoolExhausted):
     """The pool holds no key at all, so it has nothing to send for anyone.
 
     Every slot is removed: an administrator deleted or disabled the provider's
-    last key, or the route may no longer send requests without one (see
-    ``dynamic_keys``). No caller's role, cooldown or exclusion has anything to
-    do with it, and waiting does not help, so the surfaces answer 503 where the
-    other exhaustion cases answer 429 (a client told it was rate-limited would
-    back off and retry against a route that cannot serve until a key is added).
-    Like the other subtypes it is raised before anything is sent, so endpoint
-    health does not count it, and the route serves again as soon as a key is
-    added for the provider.
+    last key, or the one key the route pins, or the route may no longer send
+    requests without one (see ``dynamic_keys``). No caller's role, cooldown or
+    exclusion has anything to do with it, and waiting does not help, so the
+    surfaces answer 503 where the other exhaustion cases answer 429 (a client
+    told it was rate-limited would back off and retry against a route that
+    cannot serve until it holds a key again). Like the other subtypes it is
+    raised before anything is sent, so endpoint health does not count it, and
+    the route serves again as soon as it holds a key.
+
+    Which key brings it back depends on the route: a key added or re-enabled
+    for the provider reaches every route of it except one pinned to a single
+    key, which takes only that key (``dynamic_keys.add_key_to_provider``). Such
+    a route needs its key re-enabled, or another key set on the route.
 
     Subclasses ``KeyPoolExhausted`` so the router's fallback chain and every
     handler written for the parent keep working: a model with another usable
@@ -200,11 +205,15 @@ class KeyPoolEmpty(KeyPoolExhausted):
 
         Names the provider, as the other key-pool errors do: the text goes to
         logs and operator surfaces, and the client-facing scrubbers replace it
-        (``serving.exceptions.scrub_error_for_user``).
+        (``serving.exceptions.scrub_error_for_user``). Gives the remedy for a
+        route pinned to one key as well, since a pool cannot tell whether its
+        route is pinned, and a key added for the provider never reaches one.
         """
         return cls(
-            f"No API key is configured for provider {provider_label!r}: "
-            "add one in Admin → Routing → Providers"
+            f"No API key is left for this route (provider {provider_label!r}): add or "
+            "re-enable one in Admin → Routing → Providers. A route pinned to one key "
+            "takes only that key: re-enable it, or set another key on the route in "
+            "Admin → Routing → Routes"
         )
 
 

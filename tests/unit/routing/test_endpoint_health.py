@@ -223,7 +223,7 @@ async def test_a_pool_with_no_key_left_keeps_the_circuit_closed_under_its_own_la
     labelled = [r for r in caplog.records if r.getMessage() == "key_pool_empty_skip_breaker"]
     assert len(labelled) == 3
     assert labelled[0].endpoint_id == endpoint_id
-    assert "No API key is configured for provider 'zai'" in labelled[0].detail
+    assert "No API key is left for this route (provider 'zai')" in labelled[0].detail
     assert not [r for r in caplog.records if r.getMessage() == "key_pool_exhausted_skip_breaker"]
 
 

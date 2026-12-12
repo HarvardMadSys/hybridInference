@@ -328,9 +328,10 @@ def _uncharged_failure_event(exc: BaseException) -> str | None:
         return "role_restricted_skip_breaker"
     if isinstance(exc, KeyPoolEmpty):
         # The endpoint's pool holds no key at all, typically because the
-        # provider's last key was deleted or disabled. Nothing was sent, so it
-        # says nothing about the endpoint, and charging it would open the
-        # circuit and hold the route out for a cooldown after a key is added.
+        # provider's last key, or the one key the route pins, was deleted or
+        # disabled. Nothing was sent, so it says nothing about the endpoint,
+        # and charging it would open the circuit and hold the route out for a
+        # cooldown after it holds a key again.
         # A label of its own so operators can tell a missing key from muted
         # ones; the key-pool exhaustion burst rule counts both.
         return "key_pool_empty_skip_breaker"

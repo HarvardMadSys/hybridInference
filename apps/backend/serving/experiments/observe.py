@@ -298,8 +298,8 @@ def classify_failure(exc: BaseException) -> Failure:
         # the roles that own them: no evidence about the target (key_pool.py).
         return Failure(STATUS_NOT_SENT, "key_pool_role_restricted")
     if isinstance(exc, KeyPoolEmpty):
-        # The target's provider has no key left: it refuses every request until
-        # one is added, so it is backed off like a target with no room.
+        # The target's route has no key left: it refuses every request until it
+        # holds one again, so it is backed off like a target with no room.
         return Failure(STATUS_NO_CAPACITY, "key_pool_empty")
     if isinstance(exc, KeyPoolExhausted):
         return Failure(STATUS_NO_CAPACITY, "key_pool_exhausted")

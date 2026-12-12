@@ -521,7 +521,9 @@ def test_a_pool_whose_keys_were_all_removed_is_empty_for_everyone(role, exclude)
     assert isinstance(excinfo.value, KeyPoolExhausted)
     assert not isinstance(excinfo.value, KeyPoolRoleRestricted)
     assert str(excinfo.value) == (
-        "No API key is configured for provider 'test': add one in Admin → Routing → Providers"
+        "No API key is left for this route (provider 'test'): add or re-enable one in "
+        "Admin → Routing → Providers. A route pinned to one key takes only that key: "
+        "re-enable it, or set another key on the route in Admin → Routing → Routes"
     )
 
     # A key added afterwards serves at once: nothing about the refusals lingers.

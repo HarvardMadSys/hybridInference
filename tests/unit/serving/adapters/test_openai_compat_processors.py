@@ -100,8 +100,11 @@ def test_key_pool_provider_label_falls_back_to_route_metadata_and_base_url():
     assert _key_pool_provider_label(malformed_config) == "minimax-fast:broken-api"
 
 
-#: What an emptied pool says, for the operator who has to add a key.
-_NO_KEY = r"No API key is configured for provider 'openai_compat': add one in Admin"
+#: What an emptied pool says, for the operator who has to give the route a key.
+_NO_KEY = (
+    r"No API key is left for this route \(provider 'openai_compat'\): "
+    r"add or re-enable one in Admin"
+)
 
 
 async def _send_through_pool(adapter: OpenAICompatAdapter, *, stream: bool) -> None:
@@ -170,6 +173,42 @@ async def test_pre_flight_says_empty_only_once_no_key_is_left(stream):
             await _send_through_pool(adapter, stream=stream)
     adapter.http.json_post.assert_not_called()
     adapter.http.stream_post.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_route_pinned_to_a_revoked_key_is_told_what_brings_it_back():
+    """A route pinned to one key takes no other, and its refusal says so.
+
+    Disabling or deleting the key a route pins empties that route's pool while
+    its provider keeps other keys, and a key added for the provider never
+    reaches it (``dynamic_keys.add_key_to_provider``). The operator's text must
+    not send them to add a key: it names what does bring the route back,
+    re-enabling that key or setting another on the route.
+    """
+    from serving.adapters import dynamic_keys
+
+    provider = "openai_compat"
+    shared = _make_adapter(processor="default", api_keys=["sk-shared"])
+    pinned = _make_adapter(processor="default", api_keys=["sk-pinned"])
+    dynamic_keys.register_adapter_for_provider(provider, shared)
+    dynamic_keys.register_adapter_for_provider(
+        provider, pinned, allow_db_key_injection=False, api_key_id="key-row-1"
+    )
+    # An administrator disables the key the route pins, then adds another.
+    assert dynamic_keys.remove_key_from_pools(provider, "sk-pinned") == 1
+    assert dynamic_keys.add_key_to_provider(provider, "sk-added") == 1
+    assert pinned._key_pool is not None
+    assert pinned._key_pool.size() == 0
+
+    with pytest.raises(KeyPoolEmpty) as refused:
+        await _send_through_pool(pinned, stream=False)
+    assert "A route pinned to one key takes only that key: re-enable it" in str(refused.value)
+    assert "set another key on the route in Admin → Routing → Routes" in str(refused.value)
+    pinned.http.json_post.assert_not_called()
+
+    # What the text names does bring it back.
+    dynamic_keys.add_key_to_provider(provider, "sk-pinned")
+    assert pinned._key_pool.acquire(None)[0] == "sk-pinned"
 
 
 @pytest.mark.asyncio

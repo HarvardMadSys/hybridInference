@@ -123,7 +123,7 @@ async def test_a_route_with_no_key_left_falls_back_to_the_models_other_route(str
     (attempt,) = routing["failed_attempts"]
     assert attempt["endpoint_id"] == EMPTIED
     assert attempt["error_type"] == "KeyPoolEmpty"
-    assert "add one in Admin" in attempt["error"]
+    assert "add or re-enable one in Admin" in attempt["error"]
     # Refused before anything was sent, so no endpoint is charged with it.
     assert attempt["uncharged"] is True
     assert router.endpoint_health_registry.allow_request(EMPTIED) is True

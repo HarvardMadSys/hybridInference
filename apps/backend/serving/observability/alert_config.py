@@ -251,8 +251,8 @@ class KeyPoolExhaustionBurstConfig(BaseModel):
     ``cooldown_sec``. With breaker exemption restored, this is the alerting
     surface for provider-wide key exhaustion: upstream 402/403 responses are also
     breaker-exempt, so neither the original auth failures nor their local
-    exhaustion echo can open the circuit. Nor can a route whose provider has no
-    key left, which refuses every request until one is added.
+    exhaustion echo can open the circuit. Nor can a route left with no key at
+    all, which refuses every request until it holds one again.
     """
 
     enabled: bool = True

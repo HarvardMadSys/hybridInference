@@ -143,7 +143,7 @@ async def test_chat_completions_with_no_key_configured_answer_503(
     assert logged is not None
     assert logged["status_code"] == 503
     assert "KeyPoolEmpty" in logged["error"]
-    assert "No API key is configured for provider 'zai'" in logged["error"]
+    assert "No API key is left for this route (provider 'zai')" in logged["error"]
 
 
 # ---------------------------------------------------------------------------

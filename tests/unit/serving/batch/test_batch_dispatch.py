@@ -336,6 +336,32 @@ async def test_no_available_route_is_reported_as_such_and_retried(monkeypatch):
     assert upstream.calls == []
 
 
+async def test_a_model_whose_route_has_no_key_left_is_reported_as_unavailable():
+    """Its only route lost its key: no route could take the item, as for open circuits.
+
+    The chat surface answers a route holding no key at all with 503 and the
+    generic "Internal server error", which in a result reads as a fault of the
+    gateway; the item says what it says when every circuit is open, and nothing
+    of the provider the operator's text names.
+    """
+    from serving.adapters.key_pool import KeyPoolEmpty
+
+    upstream = _Upstream(error=KeyPoolEmpty.for_provider("zai"))
+    app, services = _setup(upstream)
+
+    result = await _dispatch(app, services)
+
+    assert result.error is not None
+    assert (result.status_code, result.error["code"], result.retryable) == (
+        503,
+        "service_unavailable",
+        True,
+    )
+    assert result.error["message"] == f"No provider is currently available for model '{MODEL}'"
+    assert "zai" not in result.error["message"]
+    assert result.timed_out is False
+
+
 async def test_a_connection_that_timed_out_opening_is_retried_not_timed_out():
     """Opening the connection timed out: nothing was sent, as with a refused connection.
 

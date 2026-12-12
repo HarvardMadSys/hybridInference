@@ -596,7 +596,7 @@ async def execute_embeddings(
         # failed-request rule, instead of filing it as a 500 outage
         # (issue #1440; the anthropic surface maps the same condition to 429).
         # A pool holding no key at all is another matter: no wait fixes it, so
-        # the model is unavailable (503) until a key is added for its provider.
+        # the model is unavailable (503) until its route holds a key again.
         no_key = isinstance(exc, KeyPoolEmpty)
         key_pool_status = 503 if no_key else 429
         if no_key:
