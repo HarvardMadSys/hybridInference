@@ -139,6 +139,16 @@ const providerOptions = [
   },
 ];
 
+// A GPU server connected without a key, which serves without one.
+const labGpuOption = {
+  provider: 'lab_gpu',
+  label: 'Lab GPU',
+  kind: 'openai_compat',
+  key_provider: 'lab_gpu',
+  default_base_url: 'http://10.0.0.5:8000/v1',
+  serves_without_key: true,
+};
+
 const openRouterProviderOptions = [
   { provider: 'deepinfra', label: 'DeepInfra' },
   { provider: 'parasail', label: 'Parasail' },
@@ -877,16 +887,7 @@ describe('ProviderRoutesTab', () => {
       endpoint_id: 'qwen3-8b:lab_gpu-api',
     };
     vi.mocked(listProviderRoutes).mockResolvedValue({
-      provider_options: [
-        ...providerOptions,
-        {
-          provider: 'lab_gpu',
-          label: 'Lab GPU',
-          kind: 'openai_compat',
-          key_provider: 'lab_gpu',
-          default_base_url: 'http://10.0.0.5:8000/v1',
-        },
-      ],
+      provider_options: [...providerOptions, labGpuOption],
       openrouter_provider_options: openRouterProviderOptions,
       routes: [route, keylessRoute],
     });
@@ -915,6 +916,29 @@ describe('ProviderRoutesTab', () => {
     const key = within(screen.getByRole('dialog')).getByLabelText('API key');
     expect(key).toHaveAttribute('data-value', '');
     expect(key).toHaveTextContent('No key');
+  });
+
+  it('offers no default key for a provider connected without one before its first route', async () => {
+    // Where Connect GPU server sends the administrator for a model it did not save.
+    vi.mocked(listProviderRoutes).mockResolvedValue({
+      provider_options: [...providerOptions, labGpuOption],
+      openrouter_provider_options: openRouterProviderOptions,
+      routes: [route],
+    });
+    vi.mocked(listProviderKeys).mockImplementation(async (provider?: string) =>
+      providerKeysResponse(provider),
+    );
+
+    render(<ProviderRoutesTab />);
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Add provider' }));
+    const create = screen.getByRole('dialog', { name: 'Add provider route' });
+    chooseValue(within(create).getByLabelText('Provider'), 'lab_gpu');
+    await waitFor(() => expect(listProviderKeys).toHaveBeenCalledWith('lab_gpu'));
+    const key = within(create).getByLabelText('API key');
+    expect(key).toHaveAttribute('data-value', '');
+    expect(key).toHaveTextContent('No key');
+    expect(screen.queryByText('Configured default lab_gpu key')).toBeNull();
   });
 
   it('shows current daily quota remaining in the RouteWise summary and routes table', async () => {

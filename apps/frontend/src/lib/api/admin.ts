@@ -4161,6 +4161,11 @@ export interface ProviderRouteOption {
    * order (the gateway's PROVIDER_ROUTE_TYPES policy). Absent means unrestricted.
    */
   route_types?: ProviderRouteType[];
+  /**
+   * A custom provider that serves without a key now: a route that picks no
+   * key of its own sends none.
+   */
+  serves_without_key?: boolean;
 }
 
 export interface OpenRouterProviderOption {
@@ -4933,6 +4938,11 @@ export interface ListProviderApiKeysResponse {
 
 interface ListProviderApiKeyProvidersResponse {
   providers: string[];
+  /**
+   * The listed providers that serve without a key now: custom providers
+   * connected without one and never given one since.
+   */
+  serves_without_key?: string[];
 }
 
 interface AddProviderApiKeyResponse {

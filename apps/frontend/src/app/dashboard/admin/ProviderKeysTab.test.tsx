@@ -11,7 +11,6 @@ vi.mock('@/lib/api/admin', () => ({
   deleteProviderKey: vi.fn(),
   disableProviderEnvKey: vi.fn(),
   enableProviderEnvKey: vi.fn(),
-  listProviderDefinitions: vi.fn(),
   listProviderKeyProviders: vi.fn(),
   listProviderKeys: vi.fn(),
   removeProviderEnvKey: vi.fn(),
@@ -34,7 +33,6 @@ import {
   deleteProviderKey,
   disableProviderEnvKey,
   enableProviderEnvKey,
-  listProviderDefinitions,
   listProviderKeyProviders,
   listProviderKeys,
   removeProviderEnvKey,
@@ -43,11 +41,7 @@ import {
   setProviderKeyStatus,
   verifyProviderKey,
 } from '@/lib/api/admin';
-import type {
-  ProviderApiKeyItem,
-  ProviderDefinitionItem,
-  SetProviderApiKeyMinRoleResponse,
-} from '@/lib/api/admin';
+import type { ProviderApiKeyItem, SetProviderApiKeyMinRoleResponse } from '@/lib/api/admin';
 import { chooseValue, openOptions } from '@/test-utils/select';
 
 const dbKey = {
@@ -73,21 +67,6 @@ const envKey = {
 };
 
 const NEW_SECRET = 'sk-zai-new-key-0123456789';
-
-// A GPU server connected without a key: it serves without one.
-const LAB_GPU: ProviderDefinitionItem = {
-  provider: 'lab_gpu',
-  display_name: 'Lab GPU',
-  adapter_kind: 'openai_compat',
-  default_base_url: 'http://10.0.0.5:8000/v1',
-  source: 'custom',
-  status: 'active',
-  keys_count: 0,
-  models_count: 2,
-  serves_without_key: true,
-  created_at: null,
-  updated_at: null,
-};
 
 const KEYLESS_NOTE =
   'It was connected without one, so its requests go without an Authorization header. A key ' +
@@ -135,10 +114,6 @@ describe('ProviderKeysTab tier reservation', () => {
     vi.mocked(listProviderKeys).mockResolvedValue({
       provider: 'zai',
       keys: [dbKey, envKey],
-    });
-    vi.mocked(listProviderDefinitions).mockResolvedValue({
-      adapter_kinds: ['openai_compat'],
-      providers: [],
     });
     vi.mocked(setProviderKeyMinRole).mockResolvedValue({
       id: 'key-1',
@@ -306,18 +281,15 @@ describe('ProviderKeysTab tier reservation', () => {
   });
 
   it('says a provider connected without a key sends none until one is added', async () => {
-    vi.mocked(listProviderKeyProviders).mockResolvedValue({ providers: ['acme', 'lab_gpu'] });
+    // A GPU server connected without a key serves without one.
+    vi.mocked(listProviderKeyProviders).mockResolvedValue({
+      providers: ['acme', 'lab_gpu'],
+      serves_without_key: ['lab_gpu'],
+    });
     vi.mocked(listProviderKeys).mockImplementation(async (provider?: string) => ({
       provider: provider ?? null,
       keys: [],
     }));
-    vi.mocked(listProviderDefinitions).mockResolvedValue({
-      adapter_kinds: ['openai_compat'],
-      providers: [
-        LAB_GPU,
-        { ...LAB_GPU, provider: 'acme', display_name: 'Acme', serves_without_key: false },
-      ],
-    });
     render(<ProviderKeysTab initialProvider="lab_gpu" />);
 
     expect(await screen.findByText(KEYLESS_NOTE)).toBeInTheDocument();
@@ -339,21 +311,20 @@ describe('ProviderKeysTab tier reservation', () => {
       label: null,
     };
     let labKeys: ProviderApiKeyItem[] = [];
-    vi.mocked(listProviderKeyProviders).mockResolvedValue({ providers: ['lab_gpu'] });
+    vi.mocked(listProviderKeyProviders).mockResolvedValue({
+      providers: ['lab_gpu'],
+      serves_without_key: ['lab_gpu'],
+    });
     vi.mocked(listProviderKeys).mockImplementation(async () => ({
       provider: 'lab_gpu',
       keys: labKeys,
     }));
-    vi.mocked(listProviderDefinitions).mockResolvedValue({
-      adapter_kinds: ['openai_compat'],
-      providers: [LAB_GPU],
-    });
     vi.mocked(addProviderKey).mockImplementation(async () => {
       labKeys = [added];
       // The first key ends serving without one, for good.
-      vi.mocked(listProviderDefinitions).mockResolvedValue({
-        adapter_kinds: ['openai_compat'],
-        providers: [{ ...LAB_GPU, keys_count: 1, serves_without_key: false }],
+      vi.mocked(listProviderKeyProviders).mockResolvedValue({
+        providers: ['lab_gpu'],
+        serves_without_key: [],
       });
       return { key: added, pools_updated: 2 };
     });

@@ -20,7 +20,6 @@ import {
   deleteProviderKey,
   disableProviderEnvKey,
   enableProviderEnvKey,
-  listProviderDefinitions,
   listProviderKeyProviders,
   listProviderKeys,
   removeProviderEnvKey,
@@ -113,8 +112,8 @@ export function ProviderKeysTab({
   const [selectedProvider, setSelectedProvider] = useState<string>(initialProvider);
   const [keys, setKeys] = useState<ProviderApiKeyItem[]>([]);
   const [loading, setLoading] = useState(false);
-  // Providers connected without a key, which send none until one is added.
-  const [keyless, setKeyless] = useState<ReadonlySet<string>>(() => new Set());
+  // The listed providers that serve without a key: connected without one.
+  const [keyless, setKeyless] = useState<string[]>([]);
 
   const [addOpen, setAddOpen] = useState(false);
   const [formProvider, setFormProvider] = useState<string>(initialProvider);
@@ -139,6 +138,7 @@ export function ProviderKeysTab({
       const resp = await listProviderKeyProviders();
       const names = resp.providers;
       setProviders(names);
+      setKeyless(resp.serves_without_key ?? []);
       setProvidersLoaded(true);
       if (names.length > 0) {
         const pick = (current: string) =>
@@ -170,22 +170,9 @@ export function ProviderKeysTab({
     [toast],
   );
 
-  // Only the note on an empty key list needs to know, so a failure leaves the note out.
-  const loadKeyless = useCallback(async () => {
-    try {
-      const resp = await listProviderDefinitions();
-      setKeyless(
-        new Set(resp.providers.filter((p) => p.serves_without_key).map((p) => p.provider)),
-      );
-    } catch {
-      setKeyless(new Set());
-    }
-  }, []);
-
   useEffect(() => {
     void loadProviders();
-    void loadKeyless();
-  }, [loadProviders, loadKeyless, refreshKey]);
+  }, [loadProviders, refreshKey]);
 
   useEffect(() => {
     if (providers.includes(selectedProvider)) void loadKeys(selectedProvider);
@@ -244,8 +231,8 @@ export function ProviderKeysTab({
         resetAddForm();
         setAddOpen(false);
         onKeysChange?.();
-        // A provider connected without a key now sends this one, and needs a key from now on.
-        void loadKeyless();
+        // The gateway ends serving without a key with the first key, for good.
+        setKeyless((current) => current.filter((name) => name !== provider));
         if (provider === selectedProvider) {
           await loadKeys(selectedProvider);
         } else {
@@ -405,8 +392,7 @@ export function ProviderKeysTab({
     setTierSaveError(null);
     // The registry above may have listed it since these keys opened.
     void loadProviders();
-    void loadKeyless();
-  }, [request, tiersChanged, confirmation.busy, loadProviders, loadKeyless, toast]);
+  }, [request, tiersChanged, confirmation.busy, loadProviders, toast]);
 
   const changeTierDraft = (key: ProviderApiKeyItem, value: ProviderKeyMinRole) => {
     setTierDrafts((prev) => {
@@ -662,7 +648,7 @@ export function ProviderKeysTab({
         ) : sortedKeys.length === 0 ? (
           <>
             <p className="mt-3 text-[13px] text-gray-500">No keys configured for this provider.</p>
-            {keyless.has(selectedProvider) && (
+            {keyless.includes(selectedProvider) && (
               <p className="mt-1 max-w-2xl text-[12px] leading-5 text-gray-500">
                 It was connected without one, so its requests go without an Authorization header. A
                 key added here is sent from then on, and the provider then needs a key like any

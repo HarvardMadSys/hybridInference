@@ -34,6 +34,7 @@ import {
 } from '@/components/features/admin/confirm/adminSsoReauth';
 import { useConfirmAction } from '@/components/features/admin/confirm/useConfirmAction';
 import { withoutSecret } from '@/components/features/admin/confirm/withoutSecret';
+import { SsoReauthConfirm } from '@/components/features/auth/SsoReauth';
 import {
   BUTTON_PRIMARY,
   BUTTON_SECONDARY,
@@ -65,6 +66,7 @@ const NOTICE =
 /** Each step's heading names the dialog. */
 const TITLE_ID = 'gpu-server-dialog-title';
 const CONTEXT_HELP_ID = 'gpu-model-context-help';
+const SIGN_IN_FIRST_ID = 'gpu-server-sign-in-first';
 
 function inputClass(invalid: boolean, extra = ''): string {
   return [INPUT, invalid ? FIELD_INVALID : '', extra].filter(Boolean).join(' ');
@@ -203,11 +205,12 @@ function choiceFor(served: DiscoveredProviderModel, selected: boolean): ModelCho
 }
 
 /**
- * The choices for the models a server lists: a model listed before keeps the
- * administrator's edits, matched by the name it is served under, and a new
- * one gets a fresh choice. A model is chosen for the administrator only when
- * it is the only one listed and its suggested ID names no existing model:
- * adding a route to a model others use is always their own choice.
+ * The choices for the models a server lists: a model in `previous`, the
+ * choices made for the same server, keeps the administrator's edits, matched
+ * by the name it is served under, and a new one gets a fresh choice. A model
+ * is chosen for the administrator only when it is the only one listed and its
+ * suggested ID names no existing model: adding a route to a model others use
+ * is always their own choice.
  */
 function keepChoices(
   previous: readonly ModelChoice[],
@@ -296,11 +299,8 @@ interface PlannedSave {
 /** What became of one chosen model. */
 interface ConnectResult extends PlannedSave {
   error: string | null;
-  /**
-   * Its save asked for a confirmation, which the single sign-on that confirmed
-   * the provider cannot give twice: Try again cannot save it either.
-   */
-  needsSignIn: boolean;
+  /** Whether Try again may save it: see {@link saveFailure}. */
+  retryable: boolean;
 }
 
 // The gateway's own reason: the shared mapping puts the sign-in pages' words in
@@ -309,16 +309,25 @@ function gatewayReason(err: unknown): string {
   return err instanceof APIError && err.message ? err.message : getErrorMessage(err);
 }
 
-function asksForConfirmation(err: unknown): boolean {
-  return err instanceof APIError && err.code === 'ADMIN_CONFIRMATION_REQUIRED';
-}
-
-/** Why a model whose save asks for a confirmation is not saved after a single sign-on. */
-function signInSpent(identityProvider: string): string {
-  return (
-    `it needs its own confirmation, and a sign-in at ${identityProvider} confirms one change. ` +
-    'Sign in there again, then add it under Routing → Routes.'
-  );
+/**
+ * Why a model's save failed, and whether Try again may save it. A save the
+ * gateway asks to confirm says what it would do (send the provider's keys
+ * elsewhere, open a model to other accounts): the administrator confirmed
+ * adding the provider, not that, so it is never sent again with their
+ * confirmation. A conflict (an alias, or a model created meanwhile) cannot be
+ * settled by trying again either. A server still loading a model can.
+ */
+function saveFailure(err: unknown): { reason: string; retryable: boolean } {
+  if (err instanceof APIError && err.code === 'ADMIN_CONFIRMATION_REQUIRED') {
+    return {
+      reason: `${gatewayReason(err)} It needs a confirmation of its own: add it under Routing → Routes, which asks for one.`,
+      retryable: false,
+    };
+  }
+  return {
+    reason: gatewayReason(err),
+    retryable: !(err instanceof APIError && err.statusCode === 409),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -331,8 +340,9 @@ const FOCUSABLE =
 /**
  * A modal dialog's keys, as ConfirmDialog keeps them: Escape closes it unless
  * `locked`, Tab and Shift+Tab stay inside it, and focus goes back where it was
- * when it opened once it closes. A dialog drawn over this one (the code the
- * gateway may ask for while a request waits) keeps its own keys.
+ * when it opened once it closes. While another modal dialog is open beside it
+ * (the code the gateway may ask for while a request waits), the keys are that
+ * dialog's, wherever the focus is.
  */
 function useModalKeys(
   open: boolean,
@@ -353,22 +363,29 @@ function useModalKeys(
     const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const onKey = (event: globalThis.KeyboardEvent) => {
       const dialog = dialogRef.current;
-      const active = document.activeElement;
-      const inside = active instanceof HTMLElement && dialog?.contains(active) === true;
-      if (!dialog || (!inside && active?.closest('[role="dialog"]'))) return;
+      if (!dialog) return;
+      const modals = Array.from(document.querySelectorAll('[aria-modal="true"]'));
+      if (modals.some((modal) => !dialog.contains(modal) && !modal.contains(dialog))) return;
       if (event.key === 'Escape') {
         if (!lockedRef.current) onCloseRef.current();
         return;
       }
       if (event.key !== 'Tab') return;
-      const focusables = Array.from(dialog.querySelectorAll<HTMLElement>(FOCUSABLE));
+      const focusables = dialog.querySelectorAll<HTMLElement>(FOCUSABLE);
       if (focusables.length === 0) return;
-      // -1 is the step's heading, focused when the step opens, or a place outside.
-      const at = inside ? focusables.indexOf(active as HTMLElement) : -1;
-      const wraps = event.shiftKey ? at <= 0 : !inside || at === focusables.length - 1;
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement;
+      const inside = active instanceof HTMLElement && dialog.contains(active) ? active : null;
+      // Round from outside, or past either end. From a step's heading or a
+      // result line, which take focus but are not in the Tab order, the browser
+      // moves on unless no control lies that way.
+      const wraps = event.shiftKey
+        ? !inside || !(inside.compareDocumentPosition(first) & Node.DOCUMENT_POSITION_PRECEDING)
+        : !inside || !(inside.compareDocumentPosition(last) & Node.DOCUMENT_POSITION_FOLLOWING);
       if (!wraps) return;
       event.preventDefault();
-      focusables[event.shiftKey ? focusables.length - 1 : 0].focus();
+      (event.shiftKey ? last : first).focus();
     };
     window.addEventListener('keydown', onKey);
     return () => {
@@ -584,7 +601,12 @@ function ModelChoiceRow({
   );
 }
 
-/** What became of one chosen model, with Try again when it was not saved. */
+/** The id of a result's line, which takes focus once Try again has run for it. */
+function resultLineId(index: number): string {
+  return `gpu-result-${index}`;
+}
+
+/** What became of one chosen model, with Try again when another try may save it. */
 function ResultRow({
   result,
   index,
@@ -596,27 +618,38 @@ function ResultRow({
   disabled: boolean;
   onRetry: () => void;
 }) {
+  const lineId = resultLineId(index);
   if (result.error == null) {
     return (
-      <li className="text-emerald-700 [overflow-wrap:anywhere]">
+      <li
+        id={lineId}
+        tabIndex={-1}
+        className="text-emerald-700 [overflow-wrap:anywhere] focus:outline-none"
+      >
         {result.kind === 'model' ? 'Created ' : 'Added a route to '}
         <code className="text-[12px]">{result.modelId}</code>
       </li>
     );
   }
-  const reasonId = `gpu-result-${index}`;
   return (
-    <li className="flex flex-wrap items-start justify-between gap-x-3 gap-y-1">
-      <span id={reasonId} className="min-w-0 flex-1 text-red-600 [overflow-wrap:anywhere]">
+    <li
+      id={lineId}
+      tabIndex={-1}
+      className="flex flex-wrap items-start justify-between gap-x-3 gap-y-1 focus:outline-none"
+    >
+      <span
+        id={`${lineId}-reason`}
+        className="min-w-0 flex-1 text-red-600 [overflow-wrap:anywhere]"
+      >
         <code className="text-[12px]">{result.modelId}</code> was not saved: {result.error}
       </span>
       {/* A model still loading on its server may need several tries. */}
-      {result.needsSignIn ? null : (
+      {result.retryable && (
         <button
           type="button"
           onClick={onRetry}
           disabled={disabled}
-          aria-describedby={reasonId}
+          aria-describedby={`${lineId}-reason`}
           className={BUTTON_SECONDARY}
         >
           Try again
@@ -654,7 +687,8 @@ interface ConnectGpuServerModalProps {
  * It then adds the server as a custom provider, which the administrator
  * confirms, and saves each chosen model as a new admin-only model, or as a
  * route of the model that has its ID, each checked against the server first.
- * Without a key the server is asked, and served, without one.
+ * That confirmation covers the provider only: no model's save is ever sent
+ * with it. Without a key the server is asked, and served, without one.
  */
 export function ConnectGpuServerModal({
   open,
@@ -666,8 +700,8 @@ export function ConnectGpuServerModal({
   const money = useMoney();
   const writes = useConfirmAction();
   // The server's Base URL receives requests, and the key stored for it: the
-  // administrator confirms adding it. Kept until the dialog closes, for a Try
-  // again the gateway asks to confirm; Back forgets it, as its field does.
+  // administrator confirms adding it, and nothing else. Forgotten once the
+  // provider is added, on Back, as its field is, and on close.
   const password = useRef('');
   const confirmMode = useConfirmMode();
   const sso = useAdminSsoReauth();
@@ -690,8 +724,15 @@ export function ConnectGpuServerModal({
   // What Connect, or Try again, is doing, read out as it changes.
   const [progress, setProgress] = useState('');
   const [server, setServer] = useState<ConnectedServer | null>(null);
+  // An account that signs in elsewhere confirms there first: Connect waits.
+  // Once the provider is added, the sign-in it spent is not asked for again:
+  // leaving for it while the models save would leave them unsaved.
+  const signInFirst =
+    confirmMode === 'sso' && sso != null && !sso.confirmed && server == null ? sso : null;
   const [results, setResults] = useState<ConnectResult[]>([]);
-  const [refreshError, setRefreshError] = useState<string | null>(null);
+  // The model whose Try again button a try took away (saved, or not to be
+  // tried again): its line takes focus once drawn again.
+  const retried = useRef<string | null>(null);
   const busy = writes.busy;
   const dialogRef = useModalKeys(open, finding || busy, onClose);
   const nameRef = useRef<HTMLInputElement>(null);
@@ -719,7 +760,6 @@ export function ConnectGpuServerModal({
     setProgress('');
     setServer(null);
     setResults([]);
-    setRefreshError(null);
     password.current = '';
   }, [open]);
 
@@ -743,6 +783,13 @@ export function ConnectGpuServerModal({
     const first = SERVER_FIELDS.find((field) => problems[field]);
     if (first) document.getElementById(SERVER_FIELD_IDS[first])?.focus();
   }, [problems, finding]);
+
+  useEffect(() => {
+    if (retried.current == null) return;
+    const index = results.findIndex((result) => result.servedId === retried.current);
+    retried.current = null;
+    document.getElementById(resultLineId(index))?.focus();
+  }, [results]);
 
   const chosen = useMemo(() => choices.filter((choice) => choice.selected), [choices]);
   const chosenIds = useMemo(() => {
@@ -768,6 +815,7 @@ export function ConnectGpuServerModal({
     chosen.length > 0 &&
     chosen.every((choice) => problemOf(choice) == null) &&
     (!createsModels || pricesValid) &&
+    !signInFirst &&
     !busy;
 
   const updateChoice = (servedId: string, change: Partial<ModelChoice>) => {
@@ -810,9 +858,14 @@ export function ConnectGpuServerModal({
       const known = routes
         ? new Set(routes.routes.filter((route) => !route.removed).map((route) => route.model_id))
         : null;
+      // Edits are kept for the same server only: another one's models, even of
+      // the same name, run with their own context windows.
+      const listedAt = canonicalBaseUrl(listing.base_url);
+      const sameServer =
+        listedAt != null && found != null && canonicalBaseUrl(found.base_url) === listedAt;
       setExisting(known);
       setFound(listing);
-      setChoices((previous) => keepChoices(previous, listing.models, known));
+      setChoices((previous) => keepChoices(sameServer ? previous : [], listing.models, known));
       setStep('models');
     } catch (err) {
       setError(withoutSecret(gatewayReason(err), key));
@@ -821,22 +874,18 @@ export function ConnectGpuServerModal({
     }
   };
 
-  // The page behind reads the registry and routing again. Its failure is shown
-  // here: the server and its models are saved all the same.
-  const refresh = async () => {
-    setRefreshError(null);
-    try {
-      await onConnected();
-    } catch (err) {
-      setRefreshError(getErrorMessage(err));
-    }
+  // The page behind reads the registry and routing again. Close does not wait
+  // for it, and the server and its models are saved whatever it answers.
+  const refresh = () => {
+    onConnected().catch((err: unknown) =>
+      toast.error(
+        `The server is saved, but this page could not read it again: ${getErrorMessage(err)}`,
+      ),
+    );
   };
 
-  // Saves one chosen model on the provider Connect added. Asked to confirm (an
-  // application has its ID reserved, say), it is sent again with the password,
-  // or with '' when a code confirms. A single sign-on confirms one change, and
-  // adding the provider spent it: such a model is listed as not saved instead
-  // of sent with '', which the gateway always refuses.
+  // Saves one chosen model on the provider Connect added, with no confirmation:
+  // a save the gateway asks to confirm is listed as not saved (`saveFailure`).
   const saveModel = async (target: ConnectedServer, save: PlannedSave): Promise<ConnectResult> => {
     const route = {
       route_type: 'on_demand' as const,
@@ -848,9 +897,9 @@ export function ConnectGpuServerModal({
       weight: 1,
       capabilities: save.capabilities,
     };
-    const send = (confirmed: { password?: string }) =>
-      save.kind === 'route'
-        ? createProviderRouteCandidate(save.modelId, { ...route, ...confirmed })
+    try {
+      await (save.kind === 'route'
+        ? createProviderRouteCandidate(save.modelId, route)
         : createProviderRouteModel({
             ...route,
             model_id: save.modelId,
@@ -859,28 +908,11 @@ export function ConnectGpuServerModal({
             required_role: 'admin',
             prices: target.prices,
             currency: money.currency,
-            ...confirmed,
-          });
-    const outcome = (reason: string | null, needsSignIn = false): ConnectResult => ({
-      ...save,
-      error: reason == null ? null : withoutSecret(reason, key),
-      needsSignIn,
-    });
-    try {
-      await send({});
-      return outcome(null);
+          }));
+      return { ...save, error: null, retryable: false };
     } catch (err) {
-      if (!asksForConfirmation(err)) return outcome(gatewayReason(err));
-      if (confirmMode === 'sso') {
-        return outcome(signInSpent(sso?.provider.name ?? 'your identity provider'), true);
-      }
-    }
-    try {
-      const confirmation = confirmMode === 'password' ? password.current : '';
-      await spendSso(() => send({ password: confirmation }));
-      return outcome(null);
-    } catch (err) {
-      return outcome(gatewayReason(err));
+      const { reason, retryable } = saveFailure(err);
+      return { ...save, error: withoutSecret(reason, key), retryable };
     }
   };
 
@@ -942,6 +974,8 @@ export function ConnectGpuServerModal({
           // A refused name says why in the gateway's own words.
           throw new Error(withoutSecret(conflictMessage(err) ?? gatewayReason(err), key));
         });
+        // It confirmed the provider, and confirms nothing more.
+        password.current = '';
         setServer(target);
         // Then each model, on its own: one the gateway refuses leaves the others.
         const outcome: ConnectResult[] = [];
@@ -955,7 +989,7 @@ export function ConnectGpuServerModal({
         const failed = outcome.filter((result) => result.error != null).length;
         if (failed === 0) toast.success('GPU server connected');
         else toast.error(`GPU server added; ${failed} of ${outcome.length} models were not saved`);
-        await refresh();
+        refresh();
       },
     });
     if (failure == null) return;
@@ -973,13 +1007,15 @@ export function ConnectGpuServerModal({
       run: async () => {
         setProgress(`Saving ${previous.modelId}…`);
         const next = await saveModel(server, previous);
+        // Failing again, it keeps its button, and the focus stays there.
+        if (next.error == null || !next.retryable) retried.current = servedId;
         setResults((current) =>
           current.map((result) => (result.servedId === servedId ? next : result)),
         );
         setProgress(
           next.error == null ? `Saved ${next.modelId}.` : `Saving ${next.modelId} failed again.`,
         );
-        if (next.error == null) await refresh();
+        if (next.error == null) refresh();
       },
     });
   };
@@ -1016,6 +1052,16 @@ export function ConnectGpuServerModal({
               </p>
             </StepHeading>
             <div className="space-y-4 overflow-y-auto px-5 py-4">
+              {/* Before anything is typed: the sign-in leaves this page. */}
+              {signInFirst && (
+                <div className="space-y-1.5 text-[12px] text-gray-700">
+                  <p>
+                    Confirm with {signInFirst.provider.name} first, then connect the server within
+                    five minutes.
+                  </p>
+                  <SsoReauthConfirm reauth={signInFirst} />
+                </div>
+              )}
               <div className="grid gap-3 sm:grid-cols-2">
                 <div>
                   <label className={LABEL} htmlFor={SERVER_FIELD_IDS.name}>
@@ -1266,7 +1312,13 @@ export function ConnectGpuServerModal({
                     : 'Requests routed to this server go to its Base URL.'}
                   {confirmMode === 'password' ? ' Confirm connecting it with your password.' : null}
                 </p>
-                <ReauthPassword valueRef={password} label="Your password" />
+                {/* Gone once the provider is added, which spent the confirmation. */}
+                {server == null && <ReauthPassword valueRef={password} label="Your password" />}
+                {signInFirst && (
+                  <p id={SIGN_IN_FIRST_ID} className={HELP}>
+                    Connect waits for your sign-in at {signInFirst.provider.name}.
+                  </p>
+                )}
               </div>
             </div>
             <StepFooter error={error} status={progress}>
@@ -1280,6 +1332,7 @@ export function ConnectGpuServerModal({
                 type="submit"
                 disabled={!canConnect}
                 aria-busy={busy || undefined}
+                aria-describedby={signInFirst ? SIGN_IN_FIRST_ID : undefined}
                 className={BUTTON_PRIMARY}
               >
                 {busy ? 'Connecting…' : 'Connect'}
@@ -1343,15 +1396,6 @@ export function ConnectGpuServerModal({
                     Routing → Routes
                   </Link>
                   , with the provider <span className="font-mono">{server?.provider}</span>.
-                </p>
-              )}
-              {refreshError && (
-                <p
-                  className="rounded-lg bg-red-50 px-3 py-2 text-[12px] text-red-600 [overflow-wrap:anywhere]"
-                  role="alert"
-                >
-                  The server is saved, but this page could not read it again: {refreshError} Reload
-                  the page to see it.
                 </p>
               )}
             </div>

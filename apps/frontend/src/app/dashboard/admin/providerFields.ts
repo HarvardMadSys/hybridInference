@@ -11,14 +11,17 @@
  */
 export const PROVIDER_SLUG_PATTERN = '[a-z0-9][a-z0-9_\\-]{0,63}';
 
-/** A provider slug made from a display name: lower case, other characters as `_`, none at either end. */
+/**
+ * A provider slug made from a display name: lower case, other characters as
+ * `_`, at most 64, and no `_` or `-` at either end.
+ */
 export function slugify(value: string): string {
   return value
-    .trim()
     .toLowerCase()
     .replace(/[^a-z0-9_-]+/g, '_')
-    .replace(/^_+|_+$/g, '')
-    .slice(0, 64);
+    .replace(/^[_-]+/, '')
+    .slice(0, 64)
+    .replace(/[_-]+$/, '');
 }
 
 /**

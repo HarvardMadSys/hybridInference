@@ -59,13 +59,16 @@ vi.mock('@/components/features/admin/confirm/adminSsoReauth', async (importOrigi
     },
 }));
 
-/** Back from the identity provider, confirmed: the next guarded change needs no password. */
-function confirmedSso() {
+/**
+ * An account that confirms by signing in at Okta, which it has done (the next
+ * guarded change needs no password) unless `confirmed` is false.
+ */
+function signsInAtOkta(confirmed = true) {
   const settle = vi.fn();
   adminSso.current = {
     provider: { id: 'okta', name: 'Okta' },
     purpose: 'admin_action',
-    confirmed: true,
+    confirmed,
     draft: null,
     settle,
     returnTo: '/dashboard/admin/providers',
@@ -75,6 +78,7 @@ function confirmedSso() {
 }
 
 import toast from 'react-hot-toast';
+import { ConfirmDialog } from '@/components/features/configuration/ConfirmDialog';
 import {
   createProviderDefinition,
   createProviderRouteCandidate,
@@ -92,6 +96,10 @@ import { APIError } from '@/lib/utils/errors';
 
 const SECRET = 'typed-gpu-server-key';
 const SERVER = 'http://10.0.0.5:8000/v1';
+/** The gateway's answer to a save it asks the administrator to confirm. */
+const ASKS_TO_CONFIRM =
+  "Sending the provider's stored API keys where none of its routes sends them needs your " +
+  'confirmation: your password, or the code or single sign-on your account confirms with.';
 
 const LAB_GPU: ProviderDefinitionItem = {
   provider: 'lab_gpu_1',
@@ -473,7 +481,7 @@ describe('ConnectGpuServerModal', () => {
   });
 
   it('saves nothing, and spends no sign-in, when the server fails the check', async () => {
-    const settle = confirmedSso();
+    const settle = signsInAtOkta();
     vi.mocked(probeProviderDefinition).mockRejectedValueOnce(
       new APIError(
         'BAD_REQUEST',
@@ -482,6 +490,8 @@ describe('ConnectGpuServerModal', () => {
       ),
     );
     renderModal();
+    // Confirmed already: nothing to sign in to first.
+    expect(screen.queryByRole('button', { name: 'Confirm with Okta' })).toBeNull();
     fillServer({ key: SECRET });
     await findModels();
     choose('Qwen/Qwen3-8B');
@@ -587,17 +597,22 @@ describe('ConnectGpuServerModal', () => {
 
     const results = await connectionResults();
     expect(screen.getByRole('heading', { name: 'GPU server added' })).toHaveFocus();
-    fireEvent.click(results.getByRole('button', { name: 'Try again' }));
+    const again = results.getByRole('button', { name: 'Try again' });
+    again.focus();
+    fireEvent.click(again);
 
     await waitFor(() =>
       expect(results.getByText(/^Added a route to/)).toHaveTextContent('Added a route to glm-4.6'),
     );
+    // Its button is gone: focus is on the line that says what became of it.
+    expect(results.getByText(/^Added a route to/)).toHaveFocus();
     expect(screen.getByRole('heading', { name: 'GPU server connected' })).toBeVisible();
     expect(screen.getByRole('status')).toHaveTextContent('Saved glm-4.6.');
-    // That model alone was sent again, as Connect sent it.
+    // That model alone was sent again, as Connect sent it: with no confirmation.
     const calls = vi.mocked(createProviderRouteCandidate).mock.calls;
     expect(calls).toHaveLength(2);
     expect(calls[1]).toEqual(calls[0]);
+    expect(calls[1][1]).not.toHaveProperty('password');
     expect(createProviderRouteModel).toHaveBeenCalledTimes(1);
     expect(createProviderDefinition).toHaveBeenCalledTimes(1);
     // The page behind reads the new route too.
@@ -605,9 +620,59 @@ describe('ConnectGpuServerModal', () => {
     expect(results.queryByRole('button', { name: 'Try again' })).toBeNull();
   });
 
-  it('saves a model the gateway asks to confirm again, with the password', async () => {
+  it.each([
+    ['the password', () => {}, 'admin-password'],
+    [
+      'a code',
+      () => {
+        twoFactor.status = { enabled: true };
+      },
+      '',
+    ],
+    ['a single sign-on', () => signsInAtOkta(), ''],
+  ])(
+    'never sends a model with %s that confirmed the provider, even when the gateway asks',
+    async (_, confirmsWith, sent) => {
+      confirmsWith();
+      vi.mocked(createProviderRouteModel).mockRejectedValueOnce(
+        new APIError('ADMIN_CONFIRMATION_REQUIRED', ASKS_TO_CONFIRM, 403),
+      );
+      renderModal();
+      fillServer();
+      await findModels();
+      choose('Qwen/Qwen3-8B');
+      choose('glm-4.6');
+      sizeGlm();
+      if (sent) confirmWithPassword();
+
+      connect();
+
+      expect(await screen.findByRole('heading', { name: 'GPU server added' })).toBeVisible();
+      expect(vi.mocked(createProviderDefinition).mock.calls[0][0]).toMatchObject({
+        password: sent,
+      });
+      // The sign-in, if one confirmed, was spent on the provider alone.
+      if (adminSso.current) expect(adminSso.current.settle).toHaveBeenCalledTimes(1);
+      // Each model was sent once, with no confirmation.
+      const models = vi.mocked(createProviderRouteModel).mock.calls;
+      expect(models).toHaveLength(1);
+      expect(models[0][0]).not.toHaveProperty('password');
+      expect(vi.mocked(createProviderRouteCandidate).mock.calls[0][1]).not.toHaveProperty(
+        'password',
+      );
+      const results = await connectionResults();
+      expect(results.getByText(/was not saved/)).toHaveTextContent(
+        `qwen3-8b was not saved: ${ASKS_TO_CONFIRM} It needs a confirmation of its own: add it ` +
+          'under Routing → Routes, which asks for one.',
+      );
+      expect(results.queryByRole('button', { name: 'Try again' })).toBeNull();
+      expect(results.getByText(/^Added a route to/)).toHaveTextContent('Added a route to glm-4.6');
+    },
+  );
+
+  it('offers no Try again for a model the gateway has already', async () => {
     vi.mocked(createProviderRouteModel).mockRejectedValueOnce(
-      new APIError('ADMIN_CONFIRMATION_REQUIRED', 'Confirm creating this model.', 403),
+      new APIError('UNKNOWN_ERROR', 'Model already exists: qwen3-8b', 409),
     );
     renderModal();
     fillServer();
@@ -617,66 +682,68 @@ describe('ConnectGpuServerModal', () => {
 
     connect();
 
-    expect(await screen.findByRole('heading', { name: 'GPU server connected' })).toBeVisible();
-    const calls = vi.mocked(createProviderRouteModel).mock.calls;
-    expect(calls).toHaveLength(2);
-    expect(calls[0][0]).not.toHaveProperty('password');
-    expect(calls[1][0]).toMatchObject({ model_id: 'qwen3-8b', password: 'admin-password' });
+    const results = await connectionResults();
+    expect(results.getByText(/was not saved/)).toHaveTextContent(
+      'qwen3-8b was not saved: Model already exists: qwen3-8b',
+    );
+    // An alias, or a model created meanwhile: another try cannot save it.
+    expect(results.queryByRole('button', { name: 'Try again' })).toBeNull();
   });
 
-  it('confirms with a code: sends an empty password, and again when a model asks', async () => {
-    twoFactor.status = { enabled: true };
-    vi.mocked(createProviderRouteModel).mockRejectedValueOnce(
-      new APIError('ADMIN_CONFIRMATION_REQUIRED', 'Confirm creating this model.', 403),
-    );
-    renderModal();
-    fillServer();
-    await findModels();
-    choose('Qwen/Qwen3-8B');
-    expect(screen.queryByLabelText('Your password')).toBeNull();
-    expect(screen.getByText(/A code from your authenticator app confirms this/)).toBeVisible();
-
-    connect();
-
-    expect(await screen.findByRole('heading', { name: 'GPU server connected' })).toBeVisible();
-    expect(vi.mocked(createProviderDefinition).mock.calls[0][0]).toMatchObject({ password: '' });
-    const calls = vi.mocked(createProviderRouteModel).mock.calls;
-    expect(calls).toHaveLength(2);
-    expect(calls[0][0]).not.toHaveProperty('password');
-    // A code from the last few minutes covers it, or the console asks for one.
-    expect(calls[1][0]).toMatchObject({ model_id: 'qwen3-8b', password: '' });
-  });
-
-  it('does not send a model again with the single sign-on adding the server spent', async () => {
-    const settle = confirmedSso();
-    vi.mocked(createProviderRouteModel).mockRejectedValueOnce(
-      new APIError('ADMIN_CONFIRMATION_REQUIRED', 'Confirm creating this model.', 403),
-    );
+  it('moves focus to the line when Try again ends in a request to confirm', async () => {
+    const loading = () =>
+      new APIError('BAD_REQUEST', 'Provider verification failed: the model is loading', 400);
+    vi.mocked(createProviderRouteModel).mockRejectedValueOnce(loading());
+    vi.mocked(createProviderRouteCandidate)
+      .mockRejectedValueOnce(loading())
+      .mockRejectedValueOnce(new APIError('ADMIN_CONFIRMATION_REQUIRED', ASKS_TO_CONFIRM, 403));
     renderModal();
     fillServer();
     await findModels();
     choose('Qwen/Qwen3-8B');
     choose('glm-4.6');
     sizeGlm();
-
+    confirmWithPassword();
     connect();
 
-    expect(await screen.findByRole('heading', { name: 'GPU server added' })).toBeVisible();
-    expect(vi.mocked(createProviderDefinition).mock.calls[0][0]).toMatchObject({ password: '' });
-    // Adding the provider spent the sign-in, which confirms one change.
-    expect(settle.mock.calls).toEqual([[]]);
-    // So the model is not sent again with '', which the gateway would refuse.
-    const calls = vi.mocked(createProviderRouteModel).mock.calls;
-    expect(calls).toHaveLength(1);
-    expect(calls[0][0]).not.toHaveProperty('password');
     const results = await connectionResults();
-    expect(results.getByText(/was not saved/)).toHaveTextContent(
-      'qwen3-8b was not saved: it needs its own confirmation, and a sign-in at Okta confirms ' +
-        'one change. Sign in there again, then add it under Routing → Routes.',
+    const again = results.getAllByRole('button', { name: 'Try again' })[1];
+    again.focus();
+    fireEvent.click(again);
+
+    const line = (await results.findByText(/It needs a confirmation/)).closest('li');
+    expect(line).toHaveFocus();
+    expect(within(line as HTMLElement).queryByRole('button')).toBeNull();
+    expect(vi.mocked(createProviderRouteCandidate).mock.calls[1][1]).not.toHaveProperty('password');
+    // Shift+Tab is the browser's to move from there, to the Try again above:
+    // the dialog wraps it round only past its first control.
+    fireEvent.keyDown(line as HTMLElement, { key: 'Tab', shiftKey: true });
+    expect(line).toHaveFocus();
+  });
+
+  it('keeps focus on Try again when the model fails again', async () => {
+    const loading = () =>
+      new APIError('BAD_REQUEST', 'Provider verification failed: the model is loading', 400);
+    vi.mocked(createProviderRouteModel)
+      .mockRejectedValueOnce(loading())
+      .mockRejectedValueOnce(loading());
+    renderModal();
+    fillServer();
+    await findModels();
+    choose('Qwen/Qwen3-8B');
+    confirmWithPassword();
+    connect();
+
+    const results = await connectionResults();
+    const again = results.getByRole('button', { name: 'Try again' });
+    again.focus();
+    fireEvent.click(again);
+
+    await waitFor(() =>
+      expect(screen.getByRole('status')).toHaveTextContent('Saving qwen3-8b failed again.'),
     );
-    // Try again could not confirm it either.
-    expect(results.queryByRole('button', { name: 'Try again' })).toBeNull();
-    expect(results.getByText(/^Added a route to/)).toHaveTextContent('Added a route to glm-4.6');
+    // A model still loading may need several tries: the next is one Enter away.
+    expect(results.getByRole('button', { name: 'Try again' })).toHaveFocus();
   });
 
   it('refuses two models under one gateway model ID', async () => {
@@ -754,6 +821,12 @@ describe('ConnectGpuServerModal', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Back' }));
     expect(screen.getByRole('heading', { name: 'Connect GPU server' })).toHaveFocus();
+    // The same server, however the gateway writes it.
+    vi.mocked(discoverProviderModels).mockResolvedValueOnce({
+      base_url: `${SERVER}/`,
+      models: [QWEN, GLM],
+      truncated: false,
+    });
     await findModels();
 
     expect(discoverProviderModels).toHaveBeenCalledTimes(2);
@@ -764,6 +837,32 @@ describe('ConnectGpuServerModal', () => {
     expect(screen.getByLabelText('Tool calls for Qwen/Qwen3-8B')).toBeChecked();
     expect(screen.getByLabelText('Image input for Qwen/Qwen3-8B')).toBeChecked();
     expect(screen.getByRole('checkbox', { name: /^glm-4\.6/ })).not.toBeChecked();
+  });
+
+  it('keeps no choice for another server, whose models run with their own windows', async () => {
+    renderModal();
+    fillServer();
+    await findModels();
+    choose('Qwen/Qwen3-8B');
+    fireEvent.change(screen.getByLabelText('Max output for Qwen/Qwen3-8B'), {
+      target: { value: '16384' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Back' }));
+
+    // Another engine on the same machine, serving the model with a smaller window.
+    const other = 'http://10.0.0.5:8001/v1';
+    vi.mocked(discoverProviderModels).mockResolvedValueOnce({
+      base_url: other,
+      models: [{ ...QWEN, context_length: 4096 }, GLM],
+      truncated: false,
+    });
+    fireEvent.change(screen.getByLabelText('Base URL'), { target: { value: other } });
+    await findModels();
+
+    expect(screen.getByRole('checkbox', { name: /^Qwen\/Qwen3-8B/ })).not.toBeChecked();
+    choose('Qwen/Qwen3-8B');
+    expect(screen.getByLabelText('Context length for Qwen/Qwen3-8B')).toHaveValue('4096');
+    expect(screen.getByLabelText('Max output for Qwen/Qwen3-8B')).toHaveValue('4096');
   });
 
   it('forgets the password on Back, as its field does', async () => {
@@ -825,20 +924,90 @@ describe('ConnectGpuServerModal', () => {
     expect(createProviderRouteModel).toHaveBeenCalledTimes(1);
   });
 
-  it('shows why the page behind could not read the new server', async () => {
-    renderModal({ onConnected: vi.fn().mockRejectedValue(new Error('Failed to load providers')) });
+  it('does not hold Close while the page behind reads the server again', async () => {
+    let fail!: (reason: unknown) => void;
+    const onConnected = vi.fn(
+      () =>
+        new Promise<void>((_, reject) => {
+          fail = reject;
+        }),
+    );
+    const { onClose } = renderModal({ onConnected });
     fillServer();
     await findModels();
     choose('Qwen/Qwen3-8B');
     confirmWithPassword();
+    connect();
+
+    await screen.findByRole('heading', { name: 'GPU server connected' });
+    expect(onConnected).toHaveBeenCalledTimes(1);
+    const close = screen.getByRole('button', { name: 'Close' });
+    await waitFor(() => expect(close).toBeEnabled());
+    fireEvent.click(close);
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    // The server is saved whatever the page answers; a failure says so.
+    fail(new Error('Failed to load providers'));
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith(
+        'The server is saved, but this page could not read it again: Failed to load providers',
+      ),
+    );
+  });
+
+  it('asks an account that signs in elsewhere to confirm before anything is typed', async () => {
+    signsInAtOkta(false);
+    renderModal();
+
+    // The sign-in leaves this page: offered before the fields are filled.
+    expect(
+      screen.getByText('Confirm with Okta first, then connect the server within five minutes.'),
+    ).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Confirm with Okta' })).toBeVisible();
+    fillServer();
+    await findModels();
+    choose('Qwen/Qwen3-8B');
+
+    const connectButton = screen.getByRole('button', { name: 'Connect' });
+    expect(connectButton).toBeDisabled();
+    expect(connectButton).toHaveAccessibleDescription('Connect waits for your sign-in at Okta.');
+    fireEvent.submit(connectButton.closest('form') as HTMLFormElement);
+    expect(probeProviderDefinition).not.toHaveBeenCalled();
+    expect(createProviderDefinition).not.toHaveBeenCalled();
+  });
+
+  it('offers no sign-in while the models save, once the provider has spent it', async () => {
+    const settle = signsInAtOkta();
+    // Spending the sign-in ends it, as the page's own spend does.
+    settle.mockImplementation(() => {
+      if (adminSso.current) adminSso.current.confirmed = false;
+    });
+    let finish = () => {};
+    vi.mocked(createProviderRouteModel).mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = () => resolve({} as ProviderRoute);
+      }),
+    );
+    renderModal();
+    fillServer();
+    await findModels();
+    choose('Qwen/Qwen3-8B');
 
     connect();
 
-    expect(await screen.findByRole('alert')).toHaveTextContent(
-      'The server is saved, but this page could not read it again: Failed to load providers ' +
-        'Reload the page to see it.',
+    // The provider is added, and the model's save is under way.
+    await waitFor(() => expect(createProviderRouteModel).toHaveBeenCalledTimes(1));
+    expect(settle).toHaveBeenCalledTimes(1);
+    // Leaving for a sign-in now would leave the models unsaved.
+    expect(screen.queryByRole('button', { name: 'Confirm with Okta' })).toBeNull();
+    expect(screen.queryByText(/Sign in there again/)).toBeNull();
+    expect(screen.queryByText(/Connect waits for your sign-in/)).toBeNull();
+    expect(screen.getByRole('button', { name: 'Connecting…' })).not.toHaveAttribute(
+      'aria-describedby',
     );
-    expect(screen.getByRole('heading', { name: 'GPU server connected' })).toBeVisible();
+
+    finish();
+    expect(await screen.findByRole('heading', { name: 'GPU server connected' })).toBeVisible();
   });
 
   it('closes from the models step with Cancel, saving nothing', async () => {
@@ -1024,6 +1193,61 @@ describe('ConnectGpuServerModal', () => {
 
       fireEvent.keyDown(name, { key: 'Tab', shiftKey: true });
       expect(cancel).toHaveFocus();
+    });
+
+    it('leaves the keys to a dialog drawn over it', () => {
+      const { onClose } = renderModal();
+      const onCancel = vi.fn();
+      render(
+        <ConfirmDialog
+          title="Enter a code"
+          confirmLabel="Verify"
+          onConfirm={() => {}}
+          onCancel={onCancel}
+        >
+          A code from your authenticator app.
+        </ConfirmDialog>,
+      );
+      // Focus on neither, as after a click on the backdrop.
+      (document.activeElement as HTMLElement).blur();
+
+      fireEvent.keyDown(document.body, { key: 'Tab' });
+      expect(document.body).toHaveFocus();
+      fireEvent.keyDown(document.body, { key: 'Escape' });
+      expect(onCancel).toHaveBeenCalledTimes(1);
+      expect(onClose).not.toHaveBeenCalled();
+    });
+
+    it('starts from nothing again when it opens again', async () => {
+      render(<WithOpener />);
+      const opener = screen.getByRole('button', { name: 'Connect GPU server' });
+      fireEvent.click(opener);
+      fillServer({ key: SECRET });
+      await findModels();
+      choose('Qwen/Qwen3-8B');
+      fireEvent.change(screen.getByLabelText('Gateway model ID for Qwen/Qwen3-8B'), {
+        target: { value: 'qwen3-8b-lab' },
+      });
+      confirmWithPassword();
+      fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+      expect(screen.queryByRole('dialog')).toBeNull();
+
+      fireEvent.click(opener);
+      expect(screen.getByRole('heading', { name: 'Connect GPU server' })).toBeVisible();
+      for (const field of ['Server name', 'Slug', 'Base URL', 'API key']) {
+        expect(screen.getByLabelText(field)).toHaveValue('');
+      }
+      fillServer();
+      await findModels();
+      expect(screen.getByRole('checkbox', { name: /^Qwen\/Qwen3-8B/ })).not.toBeChecked();
+      choose('Qwen/Qwen3-8B');
+      expect(screen.getByLabelText('Gateway model ID for Qwen/Qwen3-8B')).toHaveValue('qwen3-8b');
+      expect(screen.getByLabelText('Your password')).toHaveValue('');
+      connect();
+      expect(await screen.findByRole('alert')).toHaveTextContent(
+        'Enter your password to connect this server.',
+      );
+      expect(probeProviderDefinition).not.toHaveBeenCalled();
     });
   });
 });
