@@ -2159,9 +2159,13 @@ class PostgresOperationalStore(
         """Return ``(total_count, user_rows, status_counts_row)``.
 
         All filters are applied in SQL so ``total``, the returned rows, and
-        pagination are consistent. Cost-based filters and sorts use CTEs that
-        join against ``api_logs`` (which lives in the same Postgres instance
-        for this implementation).
+        pagination are consistent. Spend today and this month (``usage_today``,
+        ``usage_month``) and the cost sorts sum the users' ``api_logs`` costs,
+        read through the daily rollup in :mod:`serving.storage.user_usage_rollup`
+        (:func:`~serving.storage.user_usage_rollup.cost_windows_sql`); the
+        cost filters sum the rows themselves, in correlated subqueries.
+        ``usage_alltime`` comes from ``user_daily_cost``, except when sorting
+        by ``cost_alltime``, which reads ``api_logs`` through the rollup too.
 
         ``sort_by`` also supports ``requests`` (all-time request count) and
         ``tokens`` (all-time ``total_tokens`` total). Both count every logged
@@ -2293,15 +2297,16 @@ class PostgresOperationalStore(
             )
             filter_params.append(tag)
 
-        # Whether we need today/month aggregates for filtering or sorting.
-        needs_today_filter = (
-            min_cost_today is not None or quota_state in ("near", "over") or sort_by == "cost_today"
-        )
-        needs_month_filter = min_cost_month is not None or sort_by == "cost_month"
-        needs_alltime_sort = sort_by == "cost_alltime"
-        needs_today = needs_today_filter or needs_alltime_sort
-        needs_month = needs_month_filter or needs_alltime_sort
-        needs_alltime = needs_alltime_sort
+        # The spend window the rows are sorted by, if any. Spend is the sum of
+        # the users' api_logs costs, read through the daily rollup in
+        # user_usage_rollup: summing the rows themselves read each one from
+        # the table (``cost_amount`` is in no index), every row of the month
+        # for each page and the whole log to sort by all-time spend.
+        cost_sort_window = {
+            "cost_today": "today",
+            "cost_month": "month",
+            "cost_alltime": "alltime",
+        }.get(sort_by)
         # All-time request count and all-time token total — both count every
         # logged api_logs row, through the daily rollup in user_usage_rollup.
         # The request count must not come from user_daily_cost: it is only
@@ -2393,9 +2398,9 @@ class PostgresOperationalStore(
         # Sort clause map (uses fu.* aliases defined in the CTE below).
         _sort_clauses = {
             "created": "fu.created_at DESC, fu.id",
-            "cost_today": "COALESCE(ut.cost_amount, 0) DESC, fu.created_at DESC, fu.id",
-            "cost_month": "COALESCE(um.cost_amount, 0) DESC, fu.created_at DESC, fu.id",
-            "cost_alltime": "COALESCE(ua.cost_amount, 0) DESC, fu.created_at DESC, fu.id",
+            "cost_today": "COALESCE(uc.today_cost_amount, 0) DESC, fu.created_at DESC, fu.id",
+            "cost_month": "COALESCE(uc.month_cost_amount, 0) DESC, fu.created_at DESC, fu.id",
+            "cost_alltime": "COALESCE(uc.alltime_cost_amount, 0) DESC, fu.created_at DESC, fu.id",
             "last_login": "fu.last_login_at DESC NULLS LAST, fu.created_at DESC, fu.id",
             "requests": "COALESCE(ux.request_count, 0) DESC, fu.created_at DESC, fu.id",
             "tokens": "COALESCE(ux.total_tokens, 0) DESC, fu.created_at DESC, fu.id",
@@ -2476,52 +2481,27 @@ class PostgresOperationalStore(
             join_parts: list[str] = []
             select_extras: list[str] = []
 
-            if needs_today:
-                cte_parts.append(
-                    "usage_today AS ("
-                    "  SELECT user_id, COALESCE(SUM(cost_usd), 0) AS cost, "
-                    "COALESCE(SUM(COALESCE(cost_amount, cost_usd)), 0) AS cost_amount"
-                    "  FROM api_logs"
-                    "  WHERE user_id IN (SELECT id FROM filtered_users)"
-                    "    AND timestamp >= (date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')"
-                    "  GROUP BY user_id"
-                    ")"
+            if cost_sort_window is not None:
+                # Every filtered user's spend in the window, so the sort
+                # applies before LIMIT/OFFSET, and today's and this month's
+                # beside it, which the page shows: one statement reads the
+                # rows still counted live once.
+                cost_windows = tuple(dict.fromkeys(("today", "month", cost_sort_window)))
+                usage_costs = user_usage_rollup.cost_windows_sql(
+                    "IN (SELECT id FROM filtered_users)", cost_windows
                 )
-                join_parts.append("LEFT JOIN usage_today ut ON ut.user_id = fu.id")
-                select_extras.append("COALESCE(ut.cost, 0) AS usage_today")
-                select_extras.append("COALESCE(ut.cost_amount, 0) AS usage_today_amount")
-
-            if needs_month:
-                cte_parts.append(
-                    "usage_month AS ("
-                    "  SELECT user_id, COALESCE(SUM(cost_usd), 0) AS cost, "
-                    "COALESCE(SUM(COALESCE(cost_amount, cost_usd)), 0) AS cost_amount"
-                    "  FROM api_logs"
-                    "  WHERE user_id IN (SELECT id FROM filtered_users)"
-                    "    AND timestamp >= (date_trunc('month', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')"
-                    "  GROUP BY user_id"
-                    ")"
-                )
-                join_parts.append("LEFT JOIN usage_month um ON um.user_id = fu.id")
-                select_extras.append("COALESCE(um.cost, 0) AS usage_month")
-                select_extras.append("COALESCE(um.cost_amount, 0) AS usage_month_amount")
-
-            if needs_alltime:
-                cte_parts.append(
-                    "usage_alltime AS ("
-                    "  SELECT user_id, COALESCE(SUM(cost_usd), 0) AS cost, "
-                    "COALESCE(SUM(COALESCE(cost_amount, cost_usd)), 0) AS cost_amount"
-                    "  FROM api_logs"
-                    "  WHERE user_id IN (SELECT id FROM filtered_users)"
-                    "  GROUP BY user_id"
-                    ")"
-                )
-                join_parts.append("LEFT JOIN usage_alltime ua ON ua.user_id = fu.id")
-                select_extras.append("COALESCE(ua.cost, 0) AS usage_alltime")
-                select_extras.append("COALESCE(ua.cost_amount, 0) AS usage_alltime_amount")
+                cte_parts.append(f"usage_costs AS ({usage_costs})")
+                join_parts.append("LEFT JOIN usage_costs uc ON uc.user_id = fu.id")
+                for window in cost_windows:
+                    select_extras.append(f"COALESCE(uc.{window}_cost, 0) AS usage_{window}")
+                    select_extras.append(
+                        f"COALESCE(uc.{window}_cost_amount, 0) AS usage_{window}_amount"
+                    )
 
             if needs_usage_sort:
-                usage_totals = user_usage_rollup.metrics_sql("IN (SELECT id FROM filtered_users)")
+                usage_totals = user_usage_rollup.metrics_sql(
+                    "IN (SELECT id FROM filtered_users)", user_usage_rollup.TOTALS_METRICS
+                )
                 cte_parts.append(f"usage_totals AS ({usage_totals})")
                 join_parts.append("LEFT JOIN usage_totals ux ON ux.user_id = fu.id")
                 select_extras.append("COALESCE(ux.request_count, 0) AS usage_alltime_requests")
@@ -2532,7 +2512,7 @@ class PostgresOperationalStore(
             ctes = ", ".join(cte_parts)
 
             async with conn.transaction():
-                if needs_usage_sort:
+                if needs_usage_sort or cost_sort_window is not None:
                     await conn.execute(user_usage_rollup.NO_JIT_SQL)
                 rows = await conn.fetch(
                     f"WITH {ctes} "
@@ -2549,39 +2529,14 @@ class PostgresOperationalStore(
             # response always carries usage costs for the page.
             user_ids = [row["id"] for row in rows]
 
-            if user_ids and not needs_today:
-                today_rows = await conn.fetch(
-                    "SELECT user_id, COALESCE(SUM(cost_usd), 0) AS cost, "
-                    "COALESCE(SUM(COALESCE(cost_amount, cost_usd)), 0) AS cost_amount "
-                    "FROM api_logs "
-                    "WHERE user_id = ANY($1::text[]) "
-                    "  AND timestamp >= (date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') "
-                    "GROUP BY user_id",
-                    user_ids,
-                )
-                today_map = {r["user_id"]: r["cost"] for r in today_rows}
-                today_amount_map = {r["user_id"]: r.get("cost_amount") for r in today_rows}
+            # Today's and this month's spend, in one statement through the
+            # rollup, unless a cost sort returned them above.
+            if cost_sort_window is None:
+                page_costs = await user_usage_rollup.fetch_costs(conn, user_ids, ("today", "month"))
             else:
-                today_map = {}
-                today_amount_map = {}
+                page_costs = {}
 
-            if user_ids and not needs_month:
-                month_rows = await conn.fetch(
-                    "SELECT user_id, COALESCE(SUM(cost_usd), 0) AS cost, "
-                    "COALESCE(SUM(COALESCE(cost_amount, cost_usd)), 0) AS cost_amount "
-                    "FROM api_logs "
-                    "WHERE user_id = ANY($1::text[]) "
-                    "  AND timestamp >= (date_trunc('month', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') "
-                    "GROUP BY user_id",
-                    user_ids,
-                )
-                month_map = {r["user_id"]: r["cost"] for r in month_rows}
-                month_amount_map = {r["user_id"]: r.get("cost_amount") for r in month_rows}
-            else:
-                month_map = {}
-                month_amount_map = {}
-
-            if user_ids and not needs_alltime:
+            if user_ids and cost_sort_window != "alltime":
                 alltime_rows = await conn.fetch(
                     "SELECT user_id, COALESCE(SUM(cost_usd), 0) AS cost, "
                     "COALESCE(SUM(COALESCE(cost_amount, cost_usd)), 0) AS cost_amount "
@@ -2610,18 +2565,12 @@ class PostgresOperationalStore(
         result_rows: list[Row] = []
         for row in rows:
             r = dict(row)
-            r["usage_today"] = r.get("usage_today") or today_map.get(r["id"], 0)
-            r["usage_today_amount"] = r.get("usage_today_amount") or today_amount_map.get(
-                r["id"], 0
-            )
-            r["usage_month"] = r.get("usage_month") or month_map.get(r["id"], 0)
-            r["usage_month_amount"] = r.get("usage_month_amount") or month_amount_map.get(
-                r["id"], 0
-            )
-            r["usage_alltime"] = r.get("usage_alltime") or alltime_map.get(r["id"], 0)
-            r["usage_alltime_amount"] = r.get("usage_alltime_amount") or alltime_amount_map.get(
-                r["id"], 0
-            )
+            costs = page_costs.get(r["id"], {})
+            for window in ("today", "month"):
+                r.setdefault(f"usage_{window}", costs.get(f"{window}_cost", 0))
+                r.setdefault(f"usage_{window}_amount", costs.get(f"{window}_cost_amount", 0))
+            r.setdefault("usage_alltime", alltime_map.get(r["id"], 0))
+            r.setdefault("usage_alltime_amount", alltime_amount_map.get(r["id"], 0))
             for field, metric in (
                 ("usage_alltime_requests", "requests"),
                 ("usage_alltime_tokens", "tokens"),

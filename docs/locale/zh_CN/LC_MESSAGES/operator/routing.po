@@ -9,7 +9,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: HybridInference \n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-12 04:03+0000\n"
+"POT-Creation-Date: 2026-12-12 16:37+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: zh_CN\n"
@@ -1595,21 +1595,48 @@ msgstr "key 池对角色不够的调用方隐藏预留的 key，并优先提供�
 #: ../operator/routing.md:611
 msgid ""
 "A caller with no usable key gets `KeyPoolExhausted`, and the router fails"
-" over. When the pool could still serve a higher tier, the refusal is "
-"`KeyPoolRoleRestricted` and doesn't count against the endpoint's health."
+" over; with no route left, the client gets 429. When the pool could still"
+" serve a higher tier, the refusal is `KeyPoolRoleRestricted`. Neither "
+"counts against the endpoint's health, since nothing was sent."
 msgstr ""
-"没有可用 key 的调用方会得到 `KeyPoolExhausted`，router 随即回退。如果这个池仍能为更高层级服务，拒绝就是 "
-"`KeyPoolRoleRestricted`，不会计入端点的健康状态。"
+"没有可用 key 的调用方会得到 `KeyPoolExhausted`，router 随即回退；没有别的路由可用时，客户端收到 "
+"429。如果这个池仍能为更高层级服务，拒绝就是 `KeyPoolRoleRestricted`。两者都不计入端点的健康状态，因为请求根本没有发出。"
 
-#: ../operator/routing.md:614
+#: ../operator/routing.md:615
+msgid ""
+"A route left with no key at all, because its provider's last key or the "
+"one key the route pins was deleted or disabled, refuses every caller with"
+" `KeyPoolEmpty`. The router fails over the same way and health isn't "
+"charged either, but with no route left the client gets 503, since waiting"
+" won't help. Unlike the 429, it counts toward the failed-request and 5xx "
+"alerts. The refusal is logged as `key_pool_empty_skip_breaker`."
+msgstr ""
+"如果路由一个 key 都不剩（它所属 provider 的最后一个 key，或这条路由固定使用的那个 key 被删除或停用），这条路由会以 "
+"`KeyPoolEmpty` 拒绝所有调用方。router 同样随即回退，也不计入健康状态，但没有别的路由可用时客户端收到 "
+"503，因为等待也无济于事。与 429 不同，它会计入失败请求和 5xx 告警。这种拒绝记录为 "
+"`key_pool_empty_skip_breaker`。"
+
+#: ../operator/routing.md:621
+msgid ""
+"Such a route serves again, without a restart, as soon as it holds a key. "
+"A key added or re-enabled for its provider in **Admin → Routing → "
+"Providers** reaches it, unless the route is pinned to one key. A pinned "
+"route takes only that key, so re-enable it, or set another key on the "
+"route in **Admin → Routing → Routes**."
+msgstr ""
+"这样的路由一旦重新持有 key，无需重启即可恢复服务。在 **Admin → Routing → Providers** 中为其 provider"
+" 添加或重新启用的 key 会到达这条路由，除非这条路由固定使用某一个 key。固定使用某个 key 的路由只接受那个 "
+"key，因此需要重新启用它，或在 **Admin → Routing → Routes** 中为这条路由设置另一个 key。"
+
+#: ../operator/routing.md:626
 msgid "`/v1/messages` picks the first adapter holding a key the caller may spend."
 msgstr "`/v1/messages` 选择第一个持有该调用方可用 key 的 adapter。"
 
-#: ../operator/routing.md:615
+#: ../operator/routing.md:627
 msgid "Requests with no user identity (probes, warmups) are unrestricted."
 msgstr "没有用户身份的请求（探测、预热）不受限制。"
 
-#: ../operator/routing.md:617
+#: ../operator/routing.md:629
 msgid "Set reservations through the admin API; they apply immediately:"
 msgstr "通过管理 API 设置预留，立即生效："
 
@@ -1650,7 +1677,7 @@ msgstr ""
 msgid "`provider_env_key_min_roles`, keyed by the key's hash"
 msgstr "`provider_env_key_min_roles`，以该 key 的哈希为键"
 
-#: ../operator/routing.md:624
+#: ../operator/routing.md:636
 msgid ""
 "New keys accept `min_role` on `POST /admin/provider-keys`. An environment"
 " key's reservation is keyed by hash, so it survives the key leaving "
@@ -1660,7 +1687,7 @@ msgstr ""
 "新 key 可以在 `POST /admin/provider-keys` 中带上 `min_role`。环境变量 key 的预留以哈希为键，所以"
 " key 退出轮换后预留仍然保留。同一个凭据配置了两次时，以最严格的声明为准。"
 
-#: ../operator/routing.md:628
+#: ../operator/routing.md:640
 msgid ""
 "To remove an environment key for good, use `POST /admin/provider-keys"
 "/remove-env` (same body as disable). It blanks the saved settings that "
@@ -1670,7 +1697,7 @@ msgstr ""
 "要彻底删除一个环境变量 key，请使用 `POST /admin/provider-keys/remove-"
 "env`（请求体与禁用相同）。它清空保存该 key 的设置项，并在重新配置之前拒绝再启用它。使用过它的路由会这样处理："
 
-#: ../operator/routing.md:633
+#: ../operator/routing.md:645
 #, python-brace-format
 msgid ""
 "A catalog route that names a removed key setting (`api_key: "
@@ -1681,14 +1708,14 @@ msgstr ""
 "引用了已删除 key 设置项的目录路由（`api_key: ${DEEPSEEK_API_KEY}` 或 `api_keys` "
 "中的一项）重启后仍继续服务，使用该 provider 的其他 key 设置项，以及启动时 Keys 标签页中已有的 key。"
 
-#: ../operator/routing.md:636
+#: ../operator/routing.md:648
 msgid ""
 "With neither, the route isn't registered, and a model left with no route "
 "is skipped. The same happens to a model whose key setting is blank in the"
 " environment or was never set."
 msgstr "如果两者都没有，这条路由不会被注册，而没有剩下任何路由的模型会被跳过。key 设置项在环境变量中为空或从未设置的模型也是如此。"
 
-#: ../operator/routing.md:639
+#: ../operator/routing.md:651
 msgid ""
 "Remove returns 409 when a route would be left with no key (the provider "
 "has no other key, or the route draws keys from a provider that doesn't "
@@ -1697,7 +1724,7 @@ msgstr ""
 "如果删除会让某条路由没有 key 可用（该 provider 没有其他 key，或者这条路由从一个并不拥有该设置项的 provider 取 "
 "key），删除会返回 409。这时请改为禁用这个 key，或者先添加另一个 key。"
 
-#: ../operator/routing.md:643
+#: ../operator/routing.md:655
 msgid ""
 "Reservations work only through the key pool: on `openai_compat` and "
 "`openrouter` routes, and single-key routes once a reservation applies. "
@@ -1708,11 +1735,11 @@ msgstr ""
 "路由。`anthropic`、`claude` 和 `gemini` adapter 会忽略预留；这些模型请用 `required_role` "
 "来限制。"
 
-#: ../operator/routing.md:648
+#: ../operator/routing.md:660
 msgid "Auto models"
 msgstr "Auto 模型"
 
-#: ../operator/routing.md:650
+#: ../operator/routing.md:662
 msgid ""
 "An auto model picks the model, not the endpoint. A client names a tier, "
 "such as `auto-balance`, and each request goes to one of the tier's "
@@ -1723,7 +1750,7 @@ msgstr ""
 "balance`，每个请求会被发给该层级的某个候选模型，并像直接请求那个模型一样处理。层级定义在模型注册表的 `auto:` 部分，与 "
 "`models:` 并列："
 
-#: ../operator/routing.md:702
+#: ../operator/routing.md:714
 msgid ""
 "Each profile is served as `auto-<name>`, and bare `auto` serves "
 "`default_profile`. Auto models exist only while the `auto_mode_enabled` "
@@ -1735,37 +1762,37 @@ msgstr ""
 "`auto_mode_enabled` 运行时设置项开启时，auto 模型才存在。它默认关闭，后端以有效的 `auto:` "
 "部分启动后，Settings 标签页才提供这个开关。关闭时，请求 auto 模型会得到 404，它们也不会出现在模型列表中。"
 
-#: ../operator/routing.md:708
+#: ../operator/routing.md:720
 msgid ""
 "**Which candidate serves:** the first one that can. A candidate is "
 "skipped when:"
 msgstr "**由哪个候选处理：** 第一个能处理的。出现以下情况时，候选会被跳过："
 
-#: ../operator/routing.md:711
+#: ../operator/routing.md:723
 msgid "the caller may not use its model;"
 msgstr "调用方无权使用它的模型；"
 
-#: ../operator/routing.md:712
+#: ../operator/routing.md:724
 msgid "none of its endpoints is admitted;"
 msgstr "它的端点没有一个被准入；"
 
-#: ../operator/routing.md:713
+#: ../operator/routing.md:725
 msgid "the request needs tools or an input kind the model lacks;"
 msgstr "请求需要该模型不具备的工具能力或输入类型；"
 
-#: ../operator/routing.md:714
+#: ../operator/routing.md:726
 msgid ""
 "the prompt estimate (times 1.25, plus `max_tokens`) doesn't fit its "
 "smallest context window;"
 msgstr "提示词估算值（乘以 1.25，再加上 `max_tokens`）超出它最小的上下文窗口；"
 
-#: ../operator/routing.md:716
+#: ../operator/routing.md:728
 msgid ""
 "the model doesn't accept the candidate's `reasoning_effort` (applied only"
 " when the request sets none)."
 msgstr "该模型不接受候选的 `reasoning_effort`（只在请求自己没有设置时才应用）。"
 
-#: ../operator/routing.md:719
+#: ../operator/routing.md:731
 msgid ""
 "**Sessions.** A conversation in its tool loop (the last message carries a"
 " tool result) stays on its model until that model can't serve; a new user"
@@ -1779,14 +1806,14 @@ msgstr ""
 " `idle_timeout_seconds`，最多保留 `max_sessions` 个。当会话换过模型并发往 Anthropic "
 "原生端点时，会先删除之前的 thinking 块。"
 
-#: ../operator/routing.md:727
+#: ../operator/routing.md:739
 msgid ""
 "**Errors:** 404 when the caller can use none of the tier's models, 503 "
 "when a usable model has no endpoint admitted, and 400 when every usable "
 "model is unable to take the request."
 msgstr "**错误**：调用方不能使用该层级的任何模型时返回 404；可用的模型没有被准入的端点时返回 503；所有可用的模型都无法处理该请求时返回 400。"
 
-#: ../operator/routing.md:731
+#: ../operator/routing.md:743
 msgid ""
 "**What the client sees** is always the auto model: in responses, stream "
 "chunks, error messages, request history and grant ledgers. `/v1/models` "
@@ -1798,7 +1825,7 @@ msgstr ""
 "会向可以使用其中任一模型的调用方列出该 auto 模型。日志行的 `model_id` 是实际处理请求的模型，决策记录在 "
 "`metadata.auto` 中。"
 
-#: ../operator/routing.md:736
+#: ../operator/routing.md:748
 msgid ""
 "An invalid `auto:` section, or a tier named like a registered model, "
 "turns auto off and logs why. The admin API refuses models named `auto` or"
@@ -1807,7 +1834,7 @@ msgstr ""
 "`auto:` 部分无效，或者某个层级与已注册的模型同名时，auto 会被关闭并记录原因。管理 API 拒绝名为 `auto` 或 "
 "`auto-<anything>` 的模型，管理员 playground 也不提供 auto 模型。"
 
-#: ../operator/routing.md:740
+#: ../operator/routing.md:752
 msgid "API endpoints"
 msgstr "API 端点"
 
@@ -1859,7 +1886,7 @@ msgid ""
 "route's `base_url` and the probe's `endpoint_health` map."
 msgstr "每个模型当前的权重分布；对管理员还会给出每条路由的 `base_url` 和探测循环的 `endpoint_health` 映射。"
 
-#: ../operator/routing.md:750
+#: ../operator/routing.md:762
 msgid ""
 "The three status endpoints, `/health`, `/health/deep` and `/routing`, "
 "need no authentication. Anonymous callers see no upstream addresses: "
@@ -1878,7 +1905,7 @@ msgstr ""
 "`endpoint_health` 映射；其他任何凭据得到的都是匿名结果。`endpoint_id` "
 "仍可能透露本地端口或主机名的第一段（`local-12003`、`10-api`）。如果连这些都不能暴露，请在反向代理上限制这些路径。"
 
-#: ../operator/routing.md:759
+#: ../operator/routing.md:771
 msgid ""
 "These admin endpoints manage routing. All of them need admin "
 "authentication:"
@@ -2041,7 +2068,7 @@ msgstr ""
 msgid "Per-model RouteWise tuning — see [RouteWise](#routewise)."
 msgstr "按模型的 RouteWise 调参——见 [RouteWise](#routewise)。"
 
-#: ../operator/routing.md:778
+#: ../operator/routing.md:790
 msgid ""
 "[Runtime configuration from the admin console](configuration.md#runtime-"
 "configuration-from-the-admin-console) describes the console tabs behind "
@@ -2050,11 +2077,11 @@ msgstr ""
 "[在管理控制台中做运行时配置](configuration.md#runtime-configuration-from-the-admin-"
 "console)介绍了这些端点对应的控制台标签页。"
 
-#: ../operator/routing.md:781
+#: ../operator/routing.md:793
 msgid "Checks and confirmations on route changes"
 msgstr "修改路由时的测试与确认"
 
-#: ../operator/routing.md:783
+#: ../operator/routing.md:795
 msgid ""
 "Each `POST` or `PUT` that changes a route has a `...-verifications` twin "
 "that tries the upstream without saving. A save tries it the same way "
@@ -2065,7 +2092,7 @@ msgstr ""
 "孪生端点，只测试上游而不保存。保存时也会在写入任何内容之前以同样的方式测试上游。审计日志把每次测试都记为 "
 "`routing.provider_routes.verify`，失败的测试也会记录。"
 
-#: ../operator/routing.md:788
+#: ../operator/routing.md:800
 msgid ""
 "A check sends the provider's stored API keys to the route's base URL, so "
 "verify sends them only where they already go: the scheme, host and port "
@@ -2080,7 +2107,7 @@ msgstr ""
 " `http`，或 provider 主机上的其他端口，都算作其他地方。自定义 provider 自己的 base URL 只对在 Admin "
 "中为它添加的 key 算数；来自环境变量或模型目录的 key，只在它已有的某条在线路由已经发往的地方算数。"
 
-#: ../operator/routing.md:796
+#: ../operator/routing.md:808
 msgid ""
 "A save that would send the keys anywhere else answers `403` with "
 "`error_code` `ADMIN_CONFIRMATION_REQUIRED` until the body carries the "
@@ -2098,11 +2125,11 @@ msgstr ""
 "无法确认，因此不能把路由指向那里。被拒绝的确认（管理令牌、错误的密码、尝试次数过多）会作为失败的 "
 "`routing.provider_routes.verify` 记入审计日志，但不记录密码；仅提示确认的 `403` 不会记录。"
 
-#: ../operator/routing.md:805
+#: ../operator/routing.md:817
 msgid "Two other writes need the same confirmation:"
 msgstr "另外两种写操作也需要同样的确认："
 
-#: ../operator/routing.md:807
+#: ../operator/routing.md:819
 msgid ""
 "**Creating a model that more accounts can reach.** A `required_role` "
 "other than `admin` opens the model to accounts other than administrators,"
@@ -2119,7 +2146,7 @@ msgstr ""
 "创建模型时，不论它的角色如何，也是如此，因为该应用的每个用户都能访问它（审计记录中的 `reserved_for` "
 "会写明这些应用）。如果模型的路由还会把 key 发送到新的地方，一次确认就同时涵盖两者。"
 
-#: ../operator/routing.md:814
+#: ../operator/routing.md:826
 #, python-brace-format
 msgid ""
 "**Deleting a catalog model's last route**, with `POST .../provider-route-"
@@ -2134,7 +2161,7 @@ msgstr ""
 "candidates/{model_id}/{route_id}`。这会把模型连同它的覆盖项（包括所需角色）一起从 `MODEL_CATALOG`"
 " 中移除；可选的请求体携带 `password`。在 Admin 中创建的模型，删除其最后一条路由时不需要确认。"
 
-#: ../operator/routing.md:821
+#: ../operator/routing.md:833
 msgid ""
 "A refused confirmation is audited as a failed "
 "`routing.provider_routes.model.create` or "
@@ -2143,7 +2170,7 @@ msgstr ""
 "被拒绝的确认会作为失败的 `routing.provider_routes.model.create` 或 "
 "`routing.provider_routes.model.delete` 记入审计日志。"
 
-#: ../operator/routing.md:825
+#: ../operator/routing.md:837
 #, python-brace-format
 msgid ""
 "A created model is open to exactly its `required_role`, and to the users "

@@ -221,9 +221,16 @@ your own list of them. Catalog changes marked **Restart required** still need a
 backend restart.
 
 If a process can't apply one model's change, it keeps serving that model's old
-routes, lists it as not applied and retries. A route edit keeps the model's
-RouteWise router, and what it has learned, unless the edit changes the
-strategy.
+routes, lists it as not applied and retries.
+
+A route whose host doesn't resolve yet holds back only itself. The rest of the
+change applies, and that route keeps serving whatever it served before, if
+anything; in a process that has just started, a catalog route serves its
+catalog target. The process lists the model as not applied, tries the route
+again at most about once a minute, and keeps its saved row.
+
+A route edit keeps the model's RouteWise router, and what it has learned,
+unless the edit changes the strategy.
 
 A disabled key is out of service in every process, and Admin won't let you pick
 it for a new or edited route. Before you delete a key, repoint the routes that
@@ -341,6 +348,14 @@ instance metadata addresses are always refused, however they're spelled. When
 a probe fails, Admin shows the upstream's error message only if it's in the
 OpenAI error format.
 
+A Base URL can't contain a `?` or `#`, even with nothing after it, because the
+path the gateway appends would end up in the query or fragment. Admin checks
+this when you add, edit or verify a provider (**Connect GPU server** included),
+and when you create a model or add, edit or verify a route. The model catalog
+isn't checked: a route it declares with a `?` or `#` keeps loading, and so does
+a route saved before this rule, but requests through either miss the API path.
+To fix such a route, remove the `?` or `#` from its Base URL on **Routes**.
+
 ##### Providers without a key
 
 A custom provider's API key is optional, for a server that takes none. A
@@ -360,11 +375,32 @@ the address the redirect names.
 To keep Admin off the gateway's own network, set
 `ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS=0` (**Admin → Settings → Network**).
 Base URLs saved or probed in Admin, and the model queue status address, must
-then resolve to public addresses, at validation and at every connection. So
-must a single sign-on provider, at every connection: see
-[Where the gateway connects](sso.md#where-the-gateway-connects). Routes saved
-earlier keep serving, so restrict the gateway's egress at the network layer as
-well.
+then resolve to public addresses, both when they're saved and at every
+connection Admin opens to them (a probe or a queue status request). So must a
+single sign-on provider, at every connection: see
+[Where the gateway connects](sso.md#where-the-gateway-connects).
+
+The switch doesn't stop requests sent through routes. Those are refused only
+for a cloud metadata address, and routes saved earlier keep serving: every
+backend process builds them from their saved rows, at start and when it
+applies a change, whatever the switch says. With the switch off:
+
+- Restoring a deleted route is refused when the edit saved for it has a Base
+  URL on a private address, or on a host that doesn't resolve, unless the edit
+  keeps the route's catalog provider and Base URL.
+- A configuration restore follows the same rule for each route it adds, brings
+  back, or moves off the provider or Base URL of its saved row. A route that
+  keeps its saved row's provider and Base URL, and that the restore doesn't
+  bring back, isn't checked; nor is one given its catalog route's provider and
+  Base URL, even on a private address, whatever else the restore changes in it.
+  The restore lists each route whose target it changes, for you to confirm with
+  a code, your password or a new single sign-on.
+- Re-enabling a disabled route builds nothing, so nothing is checked: the route
+  serves its saved edit again, even on a private address, as other saved routes
+  do after a restart.
+
+A cloud metadata address is refused for every route, saved or new. So restrict
+the gateway's egress at the network layer as well.
 
 ### Experiments tab
 

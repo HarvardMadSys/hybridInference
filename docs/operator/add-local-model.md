@@ -93,15 +93,18 @@ In **Admin → Routing → Providers**, choose **Connect GPU server**:
    a new single sign-on, and saves each model after one short check.
 
 The Base URL is the server's OpenAI-compatible API, ending in `/v1`. It starts
-with `http://` or `https://` (a plain-HTTP engine needs `http://`) and has no
-`?` or `#`. You connect each server once: a slug or Base URL that a provider
-already uses is refused. To add more of its models later, use
-**Routing → Routes**.
+with `http://` or `https://` (a plain-HTTP engine needs `http://`). You
+connect each server once: a slug or Base URL that a provider already uses is
+refused. To add more of its models later, use **Routing → Routes**.
 
-The Base URL also has to pass the same checks as any route's. A cloud metadata
-address is refused, and so is a private or loopback one (`host.docker.internal`
-too) when the deployment sets `ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS=0`. The
-gateway must be able to reach the server; for one on another network, see
+The Base URL also has to pass the same checks as any route's:
+
+- It can't contain a `?` or `#`, even with nothing after it.
+- A cloud metadata address is refused, and so is a private or loopback one
+  (`host.docker.internal` too) when the deployment sets
+  `ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS=0`.
+
+The gateway must be able to reach the server; for one on another network, see
 [A server on another machine](#a-server-on-another-machine).
 
 Watch the gateway model ID. If it already exists, you add a route to that
@@ -425,9 +428,11 @@ repoint a route, or change it later. Keep in mind:
 - **Self-hosted engine** doesn't skip the base URL checks.
 - Changing the base URL or provider resets it to **Auto** unless you choose
   again.
-- If a saved override can't be applied at startup (say its target no longer
-  passes the base URL checks), the route shows **Override not applied** until
-  you edit it or reset its config.
+- If a saved override can't be applied when a process starts, the route serves
+  its catalog target and shows **Override not applied**, and the override
+  stays saved. If its host just doesn't resolve yet, the override is applied
+  once it does. For any other cause, such as a target that no longer passes the
+  base URL checks, edit the route or reset its config.
 
 You can also forward the port to the gateway host with an SSH reverse tunnel,
 run on the model host:

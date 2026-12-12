@@ -16,7 +16,7 @@ from routing.engine_wait import EngineWaitExpired
 from routing.nimbus import NimbusRoutingError
 from routing.routers import AllCircuitsOpenError, TargetUnavailableError
 from serving.adapters.anthropic_translator import openai_response_to_anthropic
-from serving.adapters.key_pool import KeyPoolExhausted, KeyPoolRoleRestricted
+from serving.adapters.key_pool import KeyPoolEmpty, KeyPoolExhausted, KeyPoolRoleRestricted
 from serving.adapters.remote_media import RemoteMediaRefused
 from serving.adapters.upstream_limiter import (
     EngineDeclined,
@@ -382,6 +382,7 @@ def test_the_runners_end_overrides_everything():
         (PromptNotEditable("no user message"), "not_sent", "prompt_not_editable"),
         (KeyPoolRoleRestricted("tier"), "not_sent", "key_pool_role_restricted"),
         (KeyPoolExhausted("muted"), "no_capacity", "key_pool_exhausted"),
+        (KeyPoolEmpty.for_provider("zai"), "no_capacity", "key_pool_empty"),
         (UpstreamQueueWaitExpired("busy"), "no_capacity", "upstream_busy"),
         (UpstreamSaturated("full"), "no_capacity", "upstream_saturated"),
         (EngineDeclined("declined"), "no_capacity", "engine_declined"),

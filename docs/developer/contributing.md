@@ -11,6 +11,11 @@ For security reasons, the maintainers and invited contributors write and review
 the code in this repository. **Unsolicited pull requests are closed without
 review**, so please open an issue instead.
 
+Invitations go only to people who have already contributed to other
+open-source projects. [Development process](development-process.md) shows how a
+pull request is reviewed and merged, and the reviews that run every week and
+month.
+
 ## Reporting bugs and proposing features
 
 - **Bug reports**: open a

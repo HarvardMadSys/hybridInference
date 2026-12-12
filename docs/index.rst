@@ -151,6 +151,7 @@ on the `issue tracker <https://github.com/HarvardMadSys/hybridInference/issues>`
    developer/site-ui-modules
    developer/public-path-table
    developer/contributing
+   developer/development-process
    developer/translations
 
 .. toctree::

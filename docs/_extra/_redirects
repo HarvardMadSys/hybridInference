@@ -219,6 +219,10 @@
 /translations.html                     /developer/translations           301
 /zh_CN/translations                    /zh_CN/developer/translations     301
 /zh_CN/translations.html               /zh_CN/developer/translations     301
+/development-process                   /developer/development-process    301
+/development-process.html              /developer/development-process    301
+/zh_CN/development-process             /zh_CN/developer/development-process 301
+/zh_CN/development-process.html        /zh_CN/developer/development-process 301
 
 # --- Language-code guesses ---------------------------------------------
 /zh                                    /zh_CN/                           301

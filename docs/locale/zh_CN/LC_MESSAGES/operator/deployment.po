@@ -9,7 +9,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: HybridInference \n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-12 04:03+0000\n"
+"POT-Creation-Date: 2026-12-12 16:37+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: zh_CN\n"
@@ -1998,13 +1998,14 @@ msgid ""
 "(`upstream_auth`), a provider circuit that opened because the key was "
 "invalid, expired or revoked or the account ran out of balance "
 "(\"Insufficient balance\", \"Please recharge\", `insufficient_quota`), "
-"and key-pool exhaustion bursts (`key_pool_exhaustion_burst`)."
+"and key-pool exhaustion bursts (`key_pool_exhaustion_burst`), whether the"
+" keys are muted or a route has no key left."
 msgstr ""
 "**凭据（Credential）**：上游拒绝了网关的凭据（`upstream_auth`）；服务商熔断因密钥无效、过期或被吊销，或账户余额耗尽（\"Insufficient"
 " balance\"、\"Please "
-"recharge\"、`insufficient_quota`）而打开；以及密钥池耗尽突发（`key_pool_exhaustion_burst`）。"
+"recharge\"、`insufficient_quota`）而打开；以及密钥池耗尽突发（`key_pool_exhaustion_burst`），无论是密钥被静默，还是某条路由已没有密钥。"
 
-#: ../operator/deployment.md:771
+#: ../operator/deployment.md:772
 msgid ""
 "**Client error**: a burst of client errors relayed from upstreams "
 "(`client_error_burst`). They bypass the breaker and are mostly a caller "
@@ -2013,33 +2014,33 @@ msgstr ""
 "**客户端错误（Client "
 "error）**：上游转回的客户端错误突发（`client_error_burst`）。它们绕过熔断器，大多是某个调用方在发送格式错误的请求，看每日汇总就足够了。"
 
-#: ../operator/deployment.md:775
+#: ../operator/deployment.md:776
 msgid ""
 "Every other circuit trip, and every other alert type, pages as before. An"
 " incident whose firings were all held closes without a recovery message; "
 "one that was paged first still gets its recovery."
 msgstr "其他所有熔断跳闸以及其他所有告警类型照常发送。若一个事件的所有告警都被留给报告，它关闭时不会发送恢复消息；先发送过告警的事件仍会收到恢复消息。"
 
-#: ../operator/deployment.md:779
+#: ../operator/deployment.md:780
 msgid ""
 "Once a day, at 13:23 UTC by default, one replica reads alert history for "
 "the time since the last report and sends the card, even on a quiet day. "
 "The card lists:"
 msgstr "每天一次（默认 UTC 13:23），由一个副本读取自上次报告以来的告警历史并发送卡片，即使当天平安无事也会发送。卡片列出："
 
-#: ../operator/deployment.md:783
+#: ../operator/deployment.md:784
 msgid ""
 "each held alert with its incidents, how many firings were held, and when "
 "it was first and last seen;"
 msgstr "每条被留下的告警及其事件数、被留下的次数、首次和末次出现时间；"
 
-#: ../operator/deployment.md:785
+#: ../operator/deployment.md:786
 msgid ""
 "every other alert type with its incidents, how many firings were paged or"
 " not delivered, and how many a mute, a snooze or a policy held back."
 msgstr "其他每种告警类型的事件数、已发送或未送达的次数，以及被静音、暂停提醒或策略拦下的次数。"
 
-#: ../operator/deployment.md:788
+#: ../operator/deployment.md:789
 msgid ""
 "A delivered report writes a `daily_alert_report.sent` row to the audit "
 "log, and the next report starts there. A report the channel refused is "
@@ -2050,7 +2051,7 @@ msgstr ""
 "记录，下一次报告从那里开始。渠道拒收的报告会并入下一次报告，最多覆盖七天。静音 `daily_alert_report` "
 "可停止这张卡片；被留下的告警仍会记录在告警历史中。"
 
-#: ../operator/deployment.md:793
+#: ../operator/deployment.md:794
 msgid ""
 "The report reads [alert history](alert-history.md), so nothing is held "
 "while history is off (`ALERT_HISTORY_ENABLED=false`) or the report is: "
@@ -2059,51 +2060,51 @@ msgstr ""
 "报告读取的是[告警历史](alert-"
 "history.md)，因此在历史记录关闭（`ALERT_HISTORY_ENABLED=false`）或报告关闭时，不会留下任何告警，这些告警照常发送。"
 
-#: ../operator/deployment.md:797
+#: ../operator/deployment.md:798
 msgid "In `ALERT_RULES`:"
 msgstr "在 `ALERT_RULES` 中："
 
-#: ../operator/deployment.md:799
+#: ../operator/deployment.md:800
 msgid "`daily_report.enabled: false` turns the report off;"
 msgstr "`daily_report.enabled: false` 关闭报告；"
 
-#: ../operator/deployment.md:800
+#: ../operator/deployment.md:801
 msgid "`daily_report.hour_utc` (0 to 23) moves it;"
 msgstr "`daily_report.hour_utc`（0 到 23）调整发送时间；"
 
-#: ../operator/deployment.md:801
+#: ../operator/deployment.md:802
 msgid ""
 "`daily_report.report_only` lists the categories held for it. An empty "
 "list pages everything again and keeps the report."
 msgstr "`daily_report.report_only` 列出留给报告的类别。空列表会让所有告警重新逐条发送，同时保留报告。"
 
-#: ../operator/deployment.md:804
+#: ../operator/deployment.md:805
 msgid "All three apply after a restart:"
 msgstr "这三项均在重启后生效："
 
-#: ../operator/deployment.md:810
+#: ../operator/deployment.md:811
 msgid "The first admin account"
 msgstr "第一个管理员账号"
 
-#: ../operator/deployment.md:812
+#: ../operator/deployment.md:813
 msgid ""
 "A new deployment creates its first administrator on the console's setup "
 "page. Until then the backend refuses every sign-up, by email or phone. To"
 " create it:"
 msgstr "新部署在控制台的设置页面上创建第一个管理员。在此之前，后端拒绝所有注册，无论通过邮箱还是手机号。创建步骤："
 
-#: ../operator/deployment.md:815
+#: ../operator/deployment.md:816
 msgid ""
 "Read the setup code from the backend's log. It is stored in the database,"
 " stays the same across restarts until setup is complete, and is logged at"
 " every start whatever `LOG_LEVEL` is:"
 msgstr "从后端日志中读取设置码。它保存在数据库中，在设置完成之前跨重启保持不变，并且无论 `LOG_LEVEL` 如何，每次启动都会打印："
 
-#: ../operator/deployment.md:823
+#: ../operator/deployment.md:824
 msgid "Open the console; while setup is pending every page sends you to `/setup`."
 msgstr "打开控制台；设置未完成时，每个页面都会把你带到 `/setup`。"
 
-#: ../operator/deployment.md:824
+#: ../operator/deployment.md:825
 msgid ""
 "Enter the code and choose a username and password. This administrator has"
 " no email address and signs in with the username. It can add one later in"
@@ -2112,7 +2113,7 @@ msgstr ""
 "输入设置码，选择用户名和密码。这个管理员没有邮箱，用用户名登录。邮件发送可用后，它可以在 **Account Settings → Email "
 "Address** 中添加邮箱。"
 
-#: ../operator/deployment.md:828
+#: ../operator/deployment.md:829
 msgid ""
 "Anyone who can read the backend log or the database can create this "
 "account, so keep both private. Wrong codes are limited to ten per client "
@@ -2123,7 +2124,7 @@ msgstr ""
 "能读取后端日志或数据库的人就能创建这个账号，所以两者都要严格保密。错误的设置码每个客户端地址 15 "
 "分钟内最多十次；正确的设置码永远不会被拒绝。管理员创建之后，可以用运行时设置 `signup_enabled` 关闭注册。"
 
-#: ../operator/deployment.md:833
+#: ../operator/deployment.md:834
 msgid ""
 "**Choose a username that's hard to guess.** `admin` is the first name "
 "anyone tries, and sign-in counts attempts before it checks the password:"
@@ -2173,7 +2174,7 @@ msgstr "1 小时 20 次"
 msgid "`LOGIN_RATE_LIMIT_PER_HOUR_PER_IP`"
 msgstr ""
 
-#: ../operator/deployment.md:842
+#: ../operator/deployment.md:843
 msgid ""
 "A browser that has signed in to the account before holds a device cookie "
 "(`<REFRESH_TOKEN_COOKIE_NAME>_device`, without a `__Host-` or `__Secure-`"
@@ -2185,7 +2186,7 @@ msgstr ""
 "`__Host-` 或 `__Secure-` 前缀，有效期 180 天）。它每 15 分钟有自己的五次尝试，别人的猜测不会把它锁住。更改 "
 "`JWT_SECRET_KEY` 会让设备 cookie 失效。"
 
-#: ../operator/deployment.md:848
+#: ../operator/deployment.md:849
 msgid ""
 "Other browsers share the limits with their address. Behind the bundled "
 "console every browser has the same address unless the gateway trusts your"
@@ -2195,17 +2196,17 @@ msgstr ""
 "其他浏览器与同一地址共享限制。在自带的控制台之后，除非网关信任你的边缘设置的请求头，所有浏览器的地址都相同（见[控制台之后](trusted-"
 "proxies-and-client-ips.md#behind-the-console)）。"
 
-#: ../operator/deployment.md:852
+#: ../operator/deployment.md:853
 msgid ""
 "The recovery tools below need no sign-in. `ADMIN_TOKEN`, when set, also "
 "still reaches the admin API."
 msgstr "下面的恢复工具都不需要登录。设置了 `ADMIN_TOKEN` 时，它也仍能访问管理 API。"
 
-#: ../operator/deployment.md:855
+#: ../operator/deployment.md:856
 msgid "Creating an administrator without the browser"
 msgstr "不用浏览器创建管理员"
 
-#: ../operator/deployment.md:857
+#: ../operator/deployment.md:858
 msgid ""
 "`ops/admin/create_admin.py` creates an account with `role='admin'`, "
 "`status='active'` and `email_verified=TRUE`, or promotes the existing "
@@ -2218,14 +2219,14 @@ msgstr ""
 "的账号，或者提升使用该邮箱的现有账号。在迁移执行之后，在仓库根目录、项目环境中（`make setup-dev` 之后执行 `source "
 ".venv/bin/activate`）运行它："
 
-#: ../operator/deployment.md:867
+#: ../operator/deployment.md:868
 msgid ""
 "It reads the `DB_*` settings from `.env` and prompts for the password "
 "when you omit `--password`. Any account created this way also completes "
 "first-run setup."
 msgstr "它从 `.env` 读取 `DB_*` 设置，省略 `--password` 时会提示输入密码。用这种方式创建任何账号也会完成首次运行设置。"
 
-#: ../operator/deployment.md:870
+#: ../operator/deployment.md:871
 msgid ""
 "To promote an existing account, the script shows the account and asks you"
 " to type its address (`--yes` skips the question). A promoted account "
@@ -2238,17 +2239,17 @@ msgstr ""
 "可跳过此确认）。被提升的账号会保留其所有者设置的密码，因此脚本会拒绝邮箱从未验证过、或状态不是 "
 "active（例如仍在等待审批）的账号。只有确认账号属于你本人时，才可传入 `--promote-unverified`。"
 
-#: ../operator/deployment.md:876
+#: ../operator/deployment.md:877
 msgid "Resetting a forgotten password"
 msgstr "重置忘记的密码"
 
-#: ../operator/deployment.md:878
+#: ../operator/deployment.md:879
 msgid ""
 "The setup administrator has no email, so reset its password where the "
 "backend runs:"
 msgstr "首次设置创建的管理员没有邮箱，所以要在后端运行的地方重置它的密码："
 
-#: ../operator/deployment.md:885
+#: ../operator/deployment.md:886
 msgid ""
 "The command reads only the `DB_*` settings, asks for the new password "
 "twice (or prints a strong one with `--generate`), and signs the account "
@@ -2257,7 +2258,7 @@ msgstr ""
 "这条命令只读取 `DB_*` 设置，要求输入两次新密码（或用 `--generate` "
 "打印一个强密码），并让该账号在所有地方退出登录。它也接受邮箱地址。"
 
-#: ../operator/deployment.md:889
+#: ../operator/deployment.md:890
 msgid ""
 "From a source checkout, run `uv run python -m serving.auth.reset_password"
 " <username>` at the repository root. It works on a database whose "
@@ -2266,17 +2267,17 @@ msgstr ""
 "在源码检出中，在仓库根目录运行 `uv run python -m serving.auth.reset_password "
 "<username>`。它也能用于尚未执行迁移的数据库；这时请用邮箱指定账号。"
 
-#: ../operator/deployment.md:894
+#: ../operator/deployment.md:895
 msgid "Undoing a setting that breaks sign-in"
 msgstr "撤销导致无法登录的设置"
 
-#: ../operator/deployment.md:896
+#: ../operator/deployment.md:897
 msgid ""
 "If a setting stops sign-in, you can't fix it in `.env` or from the "
 "console. Reset it from the command line:"
 msgstr "如果某个设置项导致无法登录，既不能在 `.env` 中修复，也不能在控制台中修复。请在命令行中重置："
 
-#: ../operator/deployment.md:903
+#: ../operator/deployment.md:904
 msgid ""
 "`list`, `get KEY`, `set KEY VALUE` and `reset KEY` validate like Admin "
 "and never print secrets. Pass a secret with `set KEY --value-file -` on "
@@ -2290,11 +2291,11 @@ msgstr ""
 "历史中；见[不用控制台](configuration.md#without-the-console)。后端大约十秒内会读到修改；标有 "
 "**Restart required** 的设置项则在重启后生效。"
 
-#: ../operator/deployment.md:910
+#: ../operator/deployment.md:911
 msgid "Promoting accounts with `ADMIN_EMAILS`"
 msgstr "用 `ADMIN_EMAILS` 提升账号"
 
-#: ../operator/deployment.md:912
+#: ../operator/deployment.md:913
 msgid ""
 "`ADMIN_EMAILS` (under **Security** in **Admin → Settings → Sign-in & "
 "security**) makes the account with a listed address an administrator. You"
@@ -2303,19 +2304,19 @@ msgstr ""
 "`ADMIN_EMAILS`（位于 **Admin → Settings → Sign-in & security** 的 "
 "**Security** 下）会把列出的邮箱对应的账号设为管理员。创建第一个管理员不需要它。它提升账号的时机和条件是："
 
-#: ../operator/deployment.md:916
+#: ../operator/deployment.md:917
 msgid ""
 "when the account signs in, at its next token refresh, and when the "
 "gateway restarts;"
 msgstr "在账号登录、下次刷新令牌以及网关重启时；"
 
-#: ../operator/deployment.md:918
+#: ../operator/deployment.md:919
 msgid ""
 "only while the account still has the default `free` role and its address "
 "is verified."
 msgstr "仅当该账号仍为默认的 `free` 角色，并且它的地址已经验证。"
 
-#: ../operator/deployment.md:921
+#: ../operator/deployment.md:922
 msgid ""
 "Each promotion is one write that gives the role and checks the account "
 "again as it does. So a role given in **Admin → Users**, an address "
@@ -2325,7 +2326,7 @@ msgstr ""
 "每次提升都由一次写入授予该角色，并在写入时再次检查账号。因此如果网关读取账号之后，账号在 **Admin → Users** "
 "中被授予了其他角色、地址被更改或身份验证器被移除，账号会保持原样。"
 
-#: ../operator/deployment.md:926
+#: ../operator/deployment.md:927
 msgid ""
 "Every account it makes an administrator gets an `admin_emails.promote` "
 "row in the audit log, written by the system, with the account as its "
@@ -2340,11 +2341,11 @@ msgstr ""
 "`startup`。[管理员活动检查](#administrator-"
 "activity)会把它作为危险操作报告。永久删除该账号时会保留这条记录，只留下触发它的时机，不保留地址。"
 
-#: ../operator/deployment.md:934
+#: ../operator/deployment.md:935
 msgid "Taking the role away"
 msgstr "收回角色"
 
-#: ../operator/deployment.md:936
+#: ../operator/deployment.md:937
 msgid ""
 "While its address is listed, an account above `free` can't be lowered to "
 "`free`, because `ADMIN_EMAILS` would make it an administrator once it "
@@ -2358,14 +2359,14 @@ msgstr ""
 "就会把它设为管理员。网关会在检查任何确认之前以 409 拒绝这一修改并说明原因，所以即使 **Admin → Users** "
 "先要求你输入密码，也不会消耗任何密码或验证码。"
 
-#: ../operator/deployment.md:943
+#: ../operator/deployment.md:944
 msgid ""
 "To take the admin role away for good, remove the address from "
 "`ADMIN_EMAILS` first, then change the role once the setting has applied, "
 "within about ten seconds."
 msgstr "要永久收回 admin 角色，请先从 `ADMIN_EMAILS` 中删除该地址，等设置生效后（大约十秒内）再修改角色。"
 
-#: ../operator/deployment.md:946
+#: ../operator/deployment.md:947
 msgid ""
 "To contain a compromised administrator at once, suspend the account, "
 "which revokes its sessions and API keys. Send the suspension on its own: "
@@ -2375,15 +2376,15 @@ msgstr ""
 "要立即控制已被攻破的管理员，请暂停该账号，这会撤销它的会话和 API 密钥。请单独发送暂停请求：同时把角色降为 `free` "
 "的请求会被整体拒绝，账号也不会被暂停。"
 
-#: ../operator/deployment.md:950
+#: ../operator/deployment.md:951
 msgid "Any role other than `free` stays as you give it."
 msgstr "`free` 以外的角色会保持你设定的样子。"
 
-#: ../operator/deployment.md:952
+#: ../operator/deployment.md:953
 msgid "Verified addresses"
 msgstr "已验证的地址"
 
-#: ../operator/deployment.md:954
+#: ../operator/deployment.md:955
 msgid ""
 "An address is verified once its owner opens a verification link mailed to"
 " it and presses **Verify this address** on the page it opens, or confirms"
@@ -2395,14 +2396,14 @@ msgstr ""
 "Settings → Email Address** 中确认它之后，这个地址就算已验证。由单点登录或 "
 "`ops/admin/create_admin.py` 创建的账号，其地址也算已验证。"
 
-#: ../operator/deployment.md:959
+#: ../operator/deployment.md:960
 msgid ""
 "Opening the link verifies nothing, so a mail scanner that opens it proves"
 " nothing. The mail says that someone signed up with the address and tells"
 " a reader who didn't to ignore it."
 msgstr "只打开链接不会验证任何东西，所以打开链接的邮件扫描程序证明不了什么。邮件会说明有人用这个地址注册了账号，并告诉不是本人的读者忽略它。"
 
-#: ../operator/deployment.md:963
+#: ../operator/deployment.md:964
 msgid ""
 "Sign-up never marks an address verified. With "
 "`signup_require_email_verification` off, an account signs in without "
@@ -2412,7 +2413,7 @@ msgstr ""
 "注册从不把地址标为已验证。`signup_require_email_verification` 关闭时，账号不用证明地址也能登录，其 "
 "**Account Settings** 页面会提供给该地址发送验证链接的按钮。"
 
-#: ../operator/deployment.md:967
+#: ../operator/deployment.md:968
 msgid ""
 "The console's page describes a link with `POST /auth/verify-"
 "email/preview`, which changes nothing, and verifies it with `POST /auth"
@@ -2422,17 +2423,17 @@ msgstr ""
 "控制台页面用 `POST /auth/verify-email/preview` 读取链接的内容，不做任何改动，再用 `POST /auth"
 "/verify-email` 完成验证。`GET /auth/verify-email` 仍会验证注册链接，供调用它的客户端使用。"
 
-#: ../operator/deployment.md:972
+#: ../operator/deployment.md:973
 msgid "Email verification is on by default and needs working mail. Set either:"
 msgstr "邮箱验证默认开启，需要可用的邮件服务。以下两组设置任选其一："
 
-#: ../operator/deployment.md:974
+#: ../operator/deployment.md:975
 msgid ""
 "`SMTP_HOST`, `SMTP_USER` and `SMTP_PASSWORD` with `EMAIL_PROVIDER=smtp`; "
 "or"
 msgstr "使用 `EMAIL_PROVIDER=smtp` 时设置 `SMTP_HOST`、`SMTP_USER` 和 `SMTP_PASSWORD`；或"
 
-#: ../operator/deployment.md:975
+#: ../operator/deployment.md:976
 msgid ""
 "`CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_EMAIL_API_TOKEN` with "
 "`cloudflare`."
@@ -2440,7 +2441,7 @@ msgstr ""
 "使用 `cloudflare` 时设置 `CLOUDFLARE_ACCOUNT_ID` 和 "
 "`CLOUDFLARE_EMAIL_API_TOKEN`。"
 
-#: ../operator/deployment.md:977
+#: ../operator/deployment.md:978
 msgid ""
 "There is no default mail service; see [Email and SMS delivery "
 "providers](configuration.md#email-and-sms-delivery-providers). "
@@ -2450,11 +2451,11 @@ msgstr ""
 "没有默认的邮件服务；见[邮件与短信发送服务](configuration.md#email-and-sms-delivery-"
 "providers)。`ADMIN_EMAILS` 也是注册审批邮件的默认收件人列表；`SIGNUP_NOTIFY_EMAILS` 可以覆盖它。"
 
-#: ../operator/deployment.md:982
+#: ../operator/deployment.md:983
 msgid "Giving a new administrator an account"
 msgstr "给新管理员一个账号"
 
-#: ../operator/deployment.md:984
+#: ../operator/deployment.md:985
 msgid ""
 "Public sign-up refuses a listed address, whether or not verification is "
 "on, and answers as it answers an address another account holds. Otherwise"
@@ -2463,19 +2464,19 @@ msgid ""
 "administrator an account another way:"
 msgstr "无论是否开启验证，公开注册都会拒绝列出的地址，答复与其他账号已占用的地址相同。否则注册的人会自己选定密码，而地址主人一旦验证该地址，就会把那个账号设为管理员。请用其他方式给新管理员一个账号："
 
-#: ../operator/deployment.md:990
+#: ../operator/deployment.md:991
 msgid "create it on the host with `ops/admin/create_admin.py`;"
 msgstr "在主机上用 `ops/admin/create_admin.py` 创建；"
 
-#: ../operator/deployment.md:991
+#: ../operator/deployment.md:992
 msgid "let its owner sign up and verify the address, then list the address;"
 msgstr "让地址的主人先注册并验证地址，再列出该地址；"
 
-#: ../operator/deployment.md:992
+#: ../operator/deployment.md:993
 msgid "give an existing account the role in **Admin → Users**."
 msgstr "在 **Admin → Users** 中把角色授予一个已有账号。"
 
-#: ../operator/deployment.md:994
+#: ../operator/deployment.md:995
 msgid ""
 "With `ADMIN_TWO_FACTOR_REQUIRED` on, a listed account is made an "
 "administrator only once it has an authenticator, just as **Admin → "
@@ -2490,7 +2491,7 @@ msgstr ""
 "**Two-Factor Authentication** "
 "部分，说明在拥有身份验证器之前管理员权限处于关闭状态。账号主人在那里添加一个之后，该账号的下一次登录或令牌刷新就会把它设为管理员。"
 
-#: ../operator/deployment.md:1002
+#: ../operator/deployment.md:1003
 msgid ""
 "Anyone with the account's password can add theirs first, so ask the owner"
 " to add one before you list the address. Send them to "
@@ -2500,11 +2501,11 @@ msgstr ""
 "任何知道账号密码的人都可以抢先添加自己的身份验证器，所以请在列出该地址之前先让账号主人添加一个。让他们在控制台打开 "
 "`/dashboard/settings#two-factor`，任何账号都能通过它打开该部分。"
 
-#: ../operator/deployment.md:1007
+#: ../operator/deployment.md:1008
 msgid "Adding an address to an existing account"
 msgstr "给现有账号添加地址"
 
-#: ../operator/deployment.md:1009
+#: ../operator/deployment.md:1010
 msgid ""
 "**Account Settings → Email Address** (`POST /auth/email/bind`) mails the "
 "new address a link. Opening the link adds nothing: the page it opens "
@@ -2518,7 +2519,7 @@ msgstr ""
 " "
 "/auth/email/bind/confirm`）。所以邮件扫描程序打开这个链接，或者地址的主人点开了别人的账号请求的链接，都不会给那个账号添加任何东西。"
 
-#: ../operator/deployment.md:1016
+#: ../operator/deployment.md:1017
 msgid ""
 "An account can't add a listed address to itself there unless it already "
 "has the `admin` role, because whoever asks chose the account's password. "
@@ -2530,7 +2531,7 @@ msgstr ""
 "角色，它不能在那里给自己添加列出的地址，因为账号的密码是提出请求的人选定的。这样的请求会像添加其他账号已占用的地址一样被拒绝；如果地址在此期间被列入，确认也会被拒绝。要把现有账号设为管理员，请在"
 " **Admin → Users** 中授予它这个角色。"
 
-#: ../operator/deployment.md:1022
+#: ../operator/deployment.md:1023
 msgid ""
 "Before you list an address that already belongs to an account, check in "
 "**Admin → Users** whose account it is: the role goes to whichever account"
@@ -2542,27 +2543,27 @@ msgstr ""
 "在列出一个已经属于某个账号的地址之前，先在 **Admin → Users** "
 "中确认那是谁的账号：角色会授予持有该地址的账号。只有在该账号已经验证这个地址、并且你确认这个账号属于地址的主人之后，才列出它。地址一经验证，账号就会成为管理员，无论链接是谁请求的。"
 
-#: ../operator/deployment.md:1028
+#: ../operator/deployment.md:1029
 msgid "**Account Settings → Email Address** limits how much mail it sends:"
 msgstr "**Account Settings → Email Address** 会限制发送邮件的数量："
 
-#: ../operator/deployment.md:1030
+#: ../operator/deployment.md:1031
 msgid ""
 "one inbox gets at most three links an hour, however its address is "
 "spelled (with a `+tag`, or with dots at Gmail);"
 msgstr "每小时最多向一个收件箱发送三封链接邮件，无论它的地址怎样书写（带 `+tag`，或在 Gmail 中带点）；"
 
-#: ../operator/deployment.md:1032
+#: ../operator/deployment.md:1033
 msgid "one account can ask for at most five an hour;"
 msgstr "一个账号每小时最多请求五次；"
 
-#: ../operator/deployment.md:1033
+#: ../operator/deployment.md:1034
 msgid ""
 "each client address shares ten an hour with the password-reset and "
 "verification mail."
 msgstr "每个客户端地址每小时的十次额度与重置密码邮件和验证邮件共享。"
 
-#: ../operator/deployment.md:1036
+#: ../operator/deployment.md:1037
 msgid ""
 "Any signed-in account can use up an inbox's three for an hour, and so "
 "keep its owner from adding the address for that hour. A request counts "
@@ -2572,11 +2573,11 @@ msgid ""
 "one, mails nothing, and the owner isn't told."
 msgstr "任何已登录的账号都可以在一小时内用完某个收件箱的三次额度，使该地址的主人在这一小时内无法添加这个地址。请求在查找地址之前就会计数，这样拒绝不会透露地址是否已被占用。对没有其他账号持有的地址的请求会给地址的主人发一封链接邮件；而对其他账号已持有的地址或列出的地址的请求不会发送任何邮件，地址的主人也不会得到通知。"
 
-#: ../operator/deployment.md:1043
+#: ../operator/deployment.md:1044
 msgid "Addresses that earlier releases marked verified"
 msgstr "早期版本标为已验证的地址"
 
-#: ../operator/deployment.md:1045
+#: ../operator/deployment.md:1046
 msgid ""
 "Earlier releases marked an address verified at sign-up whenever "
 "verification was off, and **Admin → Users** shows such an address as "
@@ -2586,13 +2587,13 @@ msgstr ""
 "早期版本在验证关闭时会在注册时把地址标为已验证，**Admin → Users** "
 "也把这样的地址显示为已验证，尽管没有人证明过它。如果你的部署曾经这样注册过账号，请在列出地址之前让该账号重新证明它的地址："
 
-#: ../operator/deployment.md:1054
+#: ../operator/deployment.md:1055
 msgid ""
 "Its owner then verifies the address with the link its **Account "
 "Settings** page sends."
 msgstr "之后由地址的主人用其 **Account Settings** 页面发送的链接验证地址。"
 
-#: ../operator/deployment.md:1057
+#: ../operator/deployment.md:1058
 msgid ""
 "Turning `signup_require_email_verification` on stops every account whose "
 "address is unverified, including those that signed up while it was off, "
@@ -2601,11 +2602,11 @@ msgstr ""
 "开启 `signup_require_email_verification` "
 "会让每个地址未验证的账号（包括验证关闭期间注册的账号）在其主人打开这样的链接之前都无法使用。只在邮件服务可用时开启它。"
 
-#: ../operator/deployment.md:1061
+#: ../operator/deployment.md:1062
 msgid "Requiring two-factor authentication of administrators"
 msgstr "要求管理员使用双重验证"
 
-#: ../operator/deployment.md:1063
+#: ../operator/deployment.md:1064
 msgid ""
 "Any account can add an authenticator app (any TOTP app) in **Settings → "
 "Two-Factor Authentication**. From then on it confirms lasting changes, "
@@ -2615,7 +2616,7 @@ msgstr ""
 "任何账号都可以在 **Settings → Two-Factor Authentication** 中添加身份验证器应用（任何 TOTP "
 "应用）。此后它要用六位数验证码确认持久性的修改，例如提升角色、为其他账号生成 key 或导出密钥。它会得到十个恢复码，只显示一次。"
 
-#: ../operator/deployment.md:1068
+#: ../operator/deployment.md:1069
 msgid ""
 "`ADMIN_TWO_FACTOR_REQUIRED=true` in `.env` makes an authenticator a "
 "condition of administrator access. It's read from the environment only, "
@@ -2624,13 +2625,13 @@ msgstr ""
 "在 `.env` 中设置 `ADMIN_TWO_FACTOR_REQUIRED=true` "
 "后，拥有身份验证器就成为获得管理员权限的前提。它只从环境变量读取，所以管理员会话无法把它关掉。开启后："
 
-#: ../operator/deployment.md:1072
+#: ../operator/deployment.md:1073
 msgid ""
 "a console session reaches the Admin API and pgAdmin only after giving a "
 "code, and again when it appears in a different kind of client;"
 msgstr "控制台会话只有在提供验证码后才能访问 Admin API 和 pgAdmin，出现在另一种客户端中时还要再次提供；"
 
-#: ../operator/deployment.md:1074
+#: ../operator/deployment.md:1075
 msgid ""
 "an administrator without an authenticator has no administrator access "
 "until they add one, and only an account with one is given the `admin` "
@@ -2642,11 +2643,11 @@ msgstr ""
 "`ADMIN_EMAILS` 被授予 `admin` 角色（在主机上运行的 `ops/admin/create_admin.py` "
 "不做这项检查），或在拥有该角色时被批准、重新启用或恢复；"
 
-#: ../operator/deployment.md:1079
+#: ../operator/deployment.md:1080
 msgid "`ADMIN_TOKEN` is read-only, so move automation that writes with it first."
 msgstr "`ADMIN_TOKEN` 变为只读，所以先迁移用它写入的自动化任务。"
 
-#: ../operator/deployment.md:1081
+#: ../operator/deployment.md:1082
 msgid ""
 "Enroll the administrators before you turn it on: until an account has an "
 "authenticator, anyone with its password can add theirs. **Admin → Users**"
@@ -2658,7 +2659,7 @@ msgstr ""
 "显示账号是否有身份验证器，并可以移除丢失的身份验证器。`TWO_FACTOR_STEP_UP_MINUTES`（默认 "
 "10）是验证码可以持续确认修改的时长。"
 
-#: ../operator/deployment.md:1088
+#: ../operator/deployment.md:1089
 #, python-brace-format
 msgid ""
 "An administrator who loses both the device and the recovery codes cannot "
@@ -2671,11 +2672,11 @@ msgstr ""
 "/admin/users/{user_id}/two-"
 "factor/reset`）。如果没有其他管理员，就在数据库中删除它，再用该账号的密码添加新的："
 
-#: ../operator/deployment.md:1097
+#: ../operator/deployment.md:1098
 msgid "Database"
 msgstr "数据库"
 
-#: ../operator/deployment.md:1099
+#: ../operator/deployment.md:1100
 msgid ""
 "PostgreSQL runs in the `postgres` service with its data in the volume "
 "`hybridinference_postgres_data`. The schema, backups, pgAdmin and what "
@@ -2684,47 +2685,47 @@ msgstr ""
 "PostgreSQL 运行在 `postgres` 服务中，数据保存在卷 `hybridinference_postgres_data` "
 "里。schema、备份、pgAdmin 以及数据库中存放的内容见[数据库](database.md)。"
 
-#: ../operator/deployment.md:1103
+#: ../operator/deployment.md:1104
 msgid "Applying schema migrations"
 msgstr "执行表结构迁移"
 
-#: ../operator/deployment.md:1105
+#: ../operator/deployment.md:1106
 msgid ""
 "Run the migrations with the image you're about to start, while the old "
 "one still serves, and start the new one only when they succeed:"
 msgstr "在旧版本仍在服务时，用即将启动的镜像执行迁移，迁移成功后再启动新版本："
 
-#: ../operator/deployment.md:1087
+#: ../operator/deployment.md:1088
 msgid "Deployment"
 msgstr "部署方式"
 
-#: ../operator/deployment.md:1087
+#: ../operator/deployment.md:1088
 msgid "The step"
 msgstr "这一步怎么做"
 
-#: ../operator/deployment.md:1087
+#: ../operator/deployment.md:1088
 msgid "The bundled Compose stack"
 msgstr "自带的 Compose 栈"
 
-#: ../operator/deployment.md:1087
+#: ../operator/deployment.md:1088
 msgid "`make migrate`; `make up` and `make build` run it for you"
 msgstr "`make migrate`；`make up` 和 `make build` 会替你执行"
 
-#: ../operator/deployment.md:1087
+#: ../operator/deployment.md:1088
 msgid "Pinned images (`make deploy`)"
 msgstr "固定镜像（`make deploy`）"
 
-#: ../operator/deployment.md:1087
+#: ../operator/deployment.md:1088
 msgid ""
 "`make deploy` runs it before switching over; `make rollback` never runs "
 "an older image's migrations"
 msgstr "`make deploy` 会在切换之前执行这一步；`make rollback` 从不执行旧镜像的迁移"
 
-#: ../operator/deployment.md:1087
+#: ../operator/deployment.md:1088
 msgid "A systemd unit (`deploy/systemd/`)"
 msgstr "systemd 服务单元（`deploy/systemd/`）"
 
-#: ../operator/deployment.md:1087
+#: ../operator/deployment.md:1088
 msgid ""
 "`.venv/bin/python -m migrations upgrade` in the unit's working directory,"
 " with its environment, before `systemctl restart`"
@@ -2732,11 +2733,11 @@ msgstr ""
 "在 `systemctl restart` 之前，在单元的工作目录里、用它的环境执行 `.venv/bin/python -m "
 "migrations upgrade`"
 
-#: ../operator/deployment.md:1114
+#: ../operator/deployment.md:1115
 msgid "If you write your own deploy script, follow these rules:"
 msgstr "如果你自己编写部署脚本，请遵守以下规则："
 
-#: ../operator/deployment.md:1116
+#: ../operator/deployment.md:1117
 msgid ""
 "Migrate with the same image, by digest, that you start. Images with "
 "versioned migrations carry the label "
@@ -2745,7 +2746,7 @@ msgstr ""
 "用将要启动的同一个镜像（按摘要）执行迁移。带版本化迁移的镜像有 "
 "`org.hybridinference.schema.migrations=alembic` 标签。"
 
-#: ../operator/deployment.md:1118
+#: ../operator/deployment.md:1119
 msgid ""
 "Once the database's compatibility floor is set (`python -m migrations "
 "status` prints it), don't start a backend image without that label, not "
@@ -2757,7 +2758,7 @@ msgstr ""
 "会显示），不要启动没有这个标签的后端镜像，回滚也不行：这样的镜像会忽略兼容下限，并自己建表。`make rollback` 和 `make "
 "deploy` 失败后的恢复都会拒绝它。"
 
-#: ../operator/deployment.md:1122
+#: ../operator/deployment.md:1123
 msgid ""
 "Use a one-off container with `--no-deps`, and check yourself that the "
 "database is up; otherwise Compose may recreate the database first. If the"
@@ -2770,7 +2771,7 @@ msgstr ""
 "`ipv4_address`，请给迁移单独定义一个服务（相同镜像和 `DB_*` 设置，只接入数据库所在网络，并放在一个 profile 中，让 "
 "`up` 永远不会启动它），否则 Docker 会以 `Address already in use` 拒绝。"
 
-#: ../operator/deployment.md:1127
+#: ../operator/deployment.md:1128
 msgid ""
 "If the script arrives on stdin (`ssh host bash -s`), run the one-off with"
 " `</dev/null`; `compose run` reads stdin even with `-T` and swallows the "
@@ -2779,74 +2780,74 @@ msgstr ""
 "如果脚本是通过 stdin 传入的（`ssh host bash -s`），运行一次性容器时加上 `</dev/null`；`compose "
 "run` 即使加了 `-T` 也会读取 stdin，吞掉脚本的剩余部分。"
 
-#: ../operator/deployment.md:1130
+#: ../operator/deployment.md:1131
 msgid ""
 "Don't run migrations on every start (a `service_completed_successfully` "
 "dependency, an init container): every restart would wait on table locks."
 msgstr "不要在每次启动时都运行迁移（`service_completed_successfully` 依赖、init 容器）：每次重启都会等待表锁。"
 
-#: ../operator/deployment.md:1132
+#: ../operator/deployment.md:1133
 msgid ""
 "If the step fails, stop. Exit status 75 means a lock was not available in"
 " time; run it again later."
 msgstr "这一步失败时就停下来。退出码 75 表示没能及时拿到锁；稍后再运行一次。"
 
-#: ../operator/deployment.md:1135
+#: ../operator/deployment.md:1136
 msgid ""
 "The backend refuses to start on an unmigrated database, so a missed step "
 "shows up as a failed start. Have the step working before the first image "
 "with the label arrives."
 msgstr "后端拒绝在未迁移的数据库上启动，所以漏掉这一步会表现为启动失败。在第一个带该标签的镜像到来之前，让这一步先跑通。"
 
-#: ../operator/deployment.md:1139
+#: ../operator/deployment.md:1140
 msgid "Troubleshooting"
 msgstr "故障排查"
 
-#: ../operator/deployment.md:1141
+#: ../operator/deployment.md:1142
 msgid "A service will not start"
 msgstr "某个服务起不来"
 
-#: ../operator/deployment.md:1143
+#: ../operator/deployment.md:1144
 msgid "Start with the logs and the service status:"
 msgstr "先看日志和服务状态："
 
-#: ../operator/deployment.md:1087
+#: ../operator/deployment.md:1088
 msgid "Message"
 msgstr "消息"
 
-#: ../operator/deployment.md:1087
+#: ../operator/deployment.md:1088
 msgid "Fix"
 msgstr "解决办法"
 
-#: ../operator/deployment.md:1087
+#: ../operator/deployment.md:1088
 msgid ""
 "`required variable DB_NAME is missing a value: DB_NAME must be set in "
 ".env file`"
 msgstr ""
 
-#: ../operator/deployment.md:1087
+#: ../operator/deployment.md:1088
 msgid ""
 "Compose stopped before starting anything. Set `DB_NAME`, `DB_USER` and "
 "`DB_PASSWORD` in `.env`"
 msgstr "Compose 在启动任何服务之前就停止了。在 `.env` 中设置 `DB_NAME`、`DB_USER` 和 `DB_PASSWORD`"
 
-#: ../operator/deployment.md:1087
+#: ../operator/deployment.md:1088
 msgid "Port already in use"
 msgstr "端口已被占用"
 
-#: ../operator/deployment.md:1087
+#: ../operator/deployment.md:1088
 msgid "Override `BACKEND_PORT`, `FRONTEND_PORT` or `DB_PORT` in `.env`"
 msgstr "在 `.env` 中改用其他 `BACKEND_PORT`、`FRONTEND_PORT` 或 `DB_PORT`"
 
-#: ../operator/deployment.md:1087
+#: ../operator/deployment.md:1088
 msgid "Database connection failed"
 msgstr "数据库连接失败"
 
-#: ../operator/deployment.md:1087
+#: ../operator/deployment.md:1088
 msgid "Check the `postgres` health in `make ps`"
 msgstr "在 `make ps` 中检查 `postgres` 的健康状态"
 
-#: ../operator/deployment.md:1087
+#: ../operator/deployment.md:1088
 msgid ""
 "`The database records no schema version` or `The database is at revision "
 "…, behind this code's …`"
@@ -2854,13 +2855,13 @@ msgstr ""
 "`The database records no schema version` 或 `The database is at revision "
 "…, behind this code's …`"
 
-#: ../operator/deployment.md:1087
+#: ../operator/deployment.md:1088
 msgid ""
 "Run `make migrate` (or [your deployment's step](#applying-schema-"
 "migrations)), then start the backend"
 msgstr "运行 `make migrate`（或[你的部署方式对应的步骤](#applying-schema-migrations)），然后启动后端"
 
-#: ../operator/deployment.md:1087
+#: ../operator/deployment.md:1088
 msgid ""
 "`Configuration load failed after 3 attempts`, then `Authentication "
 "configuration incomplete`"
@@ -2868,27 +2869,27 @@ msgstr ""
 "`Configuration load failed after 3 attempts`，之后是 `Authentication "
 "configuration incomplete`"
 
-#: ../operator/deployment.md:1087
+#: ../operator/deployment.md:1088
 msgid ""
 "The backend could not read its settings from the database. Fix the "
 "connection; do not add secrets to `.env`"
 msgstr "后端无法从数据库读取设置项。修好数据库连接；不要把密钥写进 `.env`"
 
-#: ../operator/deployment.md:1087
+#: ../operator/deployment.md:1088
 msgid "The console shows a configuration error with a retry button"
 msgstr "控制台显示带重试按钮的配置错误"
 
-#: ../operator/deployment.md:1087
+#: ../operator/deployment.md:1088
 msgid ""
 "The console could not get a valid `/site-config` from the backend within "
 "three seconds. Check the frontend logs and the backend, then retry"
 msgstr "控制台没能在三秒内从后端拿到有效的 `/site-config`。检查前端日志和后端，然后重试"
 
-#: ../operator/deployment.md:1159
+#: ../operator/deployment.md:1160
 msgid "The backend's memory after large requests"
 msgstr "大请求过后后端的内存"
 
-#: ../operator/deployment.md:1161
+#: ../operator/deployment.md:1162
 msgid ""
 "At startup the backend fixes glibc's mmap threshold at 128 KiB, glibc's "
 "own starting value, and logs `Allocator: glibc mmap threshold fixed at "
@@ -2901,7 +2902,7 @@ msgstr ""
 "KiB`。不这样做的话，后端每释放一个大的请求体或回复，阈值就会随之升高，一阵大请求过去很久之后，进程仍占着那批内存。细节见 "
 "`serving/servers/allocator.py`。"
 
-#: ../operator/deployment.md:1167
+#: ../operator/deployment.md:1168
 msgid ""
 "Your own `MALLOC_MMAP_THRESHOLD_`, or `glibc.malloc.mmap_threshold` in "
 "`GLIBC_TUNABLES`, takes precedence. With any other C library the backend "
@@ -2910,11 +2911,11 @@ msgstr ""
 "你自己设置的 `MALLOC_MMAP_THRESHOLD_`，或 `GLIBC_TUNABLES` 中的 "
 "`glibc.malloc.mmap_threshold`，优先生效。换成其他 C 库时，后端不做任何改动。"
 
-#: ../operator/deployment.md:1171
+#: ../operator/deployment.md:1172
 msgid "A monitor or service account is suddenly getting 429s"
 msgstr "监控或服务账号突然开始收到 429"
 
-#: ../operator/deployment.md:1173
+#: ../operator/deployment.md:1174
 msgid ""
 "`Too many authentication failures from this IP. Temporarily blocked.` "
 "comes from the gateway's own abuse defense. A source with "
@@ -2931,7 +2932,7 @@ msgstr ""
 "`ADMIN_TOKEN`、`GATEWAY_GRANT_DISPATCH_TOKEN` 或 `OPENINFRA_INGEST_TOKEN` "
 "也算一次认证失败。"
 
-#: ../operator/deployment.md:1181
+#: ../operator/deployment.md:1182
 msgid ""
 "It usually hits a caller you own whose key was rotated or revoked. The "
 "block is checked before the key, so fixing the credential doesn't lift "
@@ -2940,7 +2941,7 @@ msgstr ""
 "它通常落在你自己的、key 被轮换或吊销的调用方身上。封禁检查在 key 检查之前，所以修好凭据并不能解除封禁，而 429 也掩盖了原来的 401"
 " 或 403 是否已经解决。"
 
-#: ../operator/deployment.md:1185
+#: ../operator/deployment.md:1186
 msgid ""
 "To find the caller, turn on the `log_rejected_requests` runtime setting. "
 "Refusals then appear in **Recent Requests** as `ip_blocked` rows naming "
@@ -2952,17 +2953,17 @@ msgstr ""
 "**Recent Requests** 中，写明 key "
 "背后的账号及其状态（`revoked`、`expired`、`user_suspended`）。没有用户的行表示未能解析，并不能证明是陌生人。"
 
-#: ../operator/deployment.md:1190
+#: ../operator/deployment.md:1191
 msgid "Fix the credential, then clear the block:"
 msgstr "修好凭据，然后解除封禁："
 
-#: ../operator/deployment.md:1205
+#: ../operator/deployment.md:1206
 msgid ""
 "`cleared: false` means nothing was blocked. A blocked source can't use "
 "the admin token either, so send these requests from another address."
 msgstr "`cleared: false` 表示原本就没有封禁。被封禁的来源也无法使用管理员令牌，所以请从另一个地址发送这些请求。"
 
-#: ../operator/deployment.md:1208
+#: ../operator/deployment.md:1209
 msgid ""
 "To exempt a source, list it in `AUTH_FAILURE_BLOCK_EXEMPT_IPS` (comma-"
 "separated addresses or CIDRs) in **Admin → Settings → Sign-in & "
@@ -2972,17 +2973,17 @@ msgstr ""
 "要豁免某个来源，在 **Admin → Settings → Sign-in & security** 中把它加入 "
 "`AUTH_FAILURE_BLOCK_EXEMPT_IPS`（逗号分隔的地址或 CIDR）。它的失败不再计数，它已有的封禁也不再生效。"
 
-#: ../operator/deployment.md:1213
+#: ../operator/deployment.md:1214
 msgid ""
 "The blocklist lives in each process's memory: a restart clears it, and "
 "with several workers each keeps its own."
 msgstr "封禁列表保存在每个进程的内存中：重启会清空它，多个 worker 各自维护一份。"
 
-#: ../operator/deployment.md:1216
+#: ../operator/deployment.md:1217
 msgid "Changing a shared token"
 msgstr "更换共享令牌"
 
-#: ../operator/deployment.md:1218
+#: ../operator/deployment.md:1219
 msgid ""
 "`ADMIN_TOKEN`, `GATEWAY_GRANT_DISPATCH_TOKEN` and "
 "`OPENINFRA_INGEST_TOKEN` are each one value that all of its callers "
@@ -2997,25 +2998,25 @@ msgstr ""
 "reporter。网关换上新值后，仍出示旧值的调用方每次调用都会失败，这些失败都记在它的地址上。失败达到 "
 "`AUTH_FAILURE_BLOCK_THRESHOLD` 次后，这个地址会被封禁，从它使用的每个 API key 也一同被封。"
 
-#: ../operator/deployment.md:1225
+#: ../operator/deployment.md:1226
 msgid "To change a token without getting its callers blocked:"
 msgstr "要在不让调用方被封禁的前提下更换令牌："
 
-#: ../operator/deployment.md:1227
+#: ../operator/deployment.md:1228
 msgid ""
 "Add the callers' addresses to `AUTH_FAILURE_BLOCK_EXEMPT_IPS`, keeping "
 "the entries already there."
 msgstr "把各调用方的地址加入 `AUTH_FAILURE_BLOCK_EXEMPT_IPS`，保留其中已有的条目。"
 
-#: ../operator/deployment.md:1229
+#: ../operator/deployment.md:1230
 msgid "Set the new value on the gateway and on every caller."
 msgstr "在网关和每个调用方上设置新值。"
 
-#: ../operator/deployment.md:1230
+#: ../operator/deployment.md:1231
 msgid "Once every caller succeeds again, remove the addresses you added."
 msgstr "等所有调用方都重新成功后，移除你加入的地址。"
 
-#: ../operator/deployment.md:1232
+#: ../operator/deployment.md:1233
 msgid ""
 "A caller whose address the gateway can't resolve counts instead toward "
 "one brief block that every unresolved caller of a process shares (200 "
@@ -3027,7 +3028,7 @@ msgstr ""
 "次失败），任何条目都无法豁免它。要豁免这样的调用方，先让网关能解析它的地址；见[可信代理与客户端 IP](trusted-proxies-and-"
 "client-ips.md)。"
 
-#: ../operator/deployment.md:1238
+#: ../operator/deployment.md:1239
 msgid ""
 "`OPENINFRA_HISTORY_PASSWORD`, the password for a fine OpenInfra history, "
 "is shared the same way with the readers you gave it to, and a wrong one "
@@ -3039,7 +3040,7 @@ msgstr ""
 "`OPENINFRA_HISTORY_PASSWORD` 是读取 OpenInfra "
 "细粒度历史的密码，同样由你告知过的读者共用，错误的密码也同样计数。页面会丢弃网关拒绝的密码并询问新密码，所以每个仍保存着旧密码的浏览器标签页都会失败一次，这次失败记在它的地址上。设置新密码时，把它告诉你的读者。"
 
-#: ../operator/deployment.md:1245
+#: ../operator/deployment.md:1246
 msgid ""
 "Each token must be at least 32 printable characters without spaces, such "
 "as the output of `openssl rand -hex 32`. A shorter one stored in the "
@@ -3050,11 +3051,11 @@ msgstr ""
 "每个令牌都必须至少有 32 个不含空格的可打印字符，例如 `openssl rand -hex 32` "
 "的输出。数据库中保存的较短值不会生效，来自环境变量的较短值会让网关无法启动。历史密码可以是任意长度：它的用途是把开销大的读取限制在你告知过的人之内，而不是保护数据。"
 
-#: ../operator/deployment.md:1251
+#: ../operator/deployment.md:1252
 msgid "Resetting the stack"
 msgstr "重置这套服务栈"
 
-#: ../operator/deployment.md:1253
+#: ../operator/deployment.md:1254
 msgid ""
 "`make down && make up` keeps the data. To start with an empty database, "
 "remove the volume by name. `docker compose down -v` doesn't remove it, "
@@ -3064,14 +3065,14 @@ msgstr ""
 "`make down && make up` 会保留数据。要从空数据库开始，请按名称删除卷。`docker compose down -v` "
 "不会删除它，因为它被声明为 `external: true`，所以 `make up` 会带着同样的数据回来："
 
-#: ../operator/deployment.md:1263
+#: ../operator/deployment.md:1264
 msgid ""
 "The backend then starts as a new deployment: new secrets unless `.env` "
 "supplies them, the settings `.env` still holds imported, and a new setup "
 "code."
 msgstr "随后后端会像新部署一样启动：除非 `.env` 提供，否则生成新的密钥，导入 `.env` 中仍有的设置项，并打印新的设置码。"
 
-#: ../operator/deployment.md:1267
+#: ../operator/deployment.md:1268
 msgid ""
 "`docker volume rm` is irreversible and takes every account, API key, "
 "request log and stored setting with it. Take a `pg_dump` first if any of "
@@ -3080,7 +3081,7 @@ msgstr ""
 "`docker volume rm` 不可逆，所有账号、API key、请求日志和已存储的设置项都会随之删除。只要其中有任何数据还有用，先做一次 "
 "`pg_dump`。"
 
-#: ../operator/deployment.md:1271
+#: ../operator/deployment.md:1272
 msgid ""
 "pgAdmin's volume is separate; see [Resetting pgAdmin](database.md"
 "#resetting-pgadmin)."

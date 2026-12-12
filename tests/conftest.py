@@ -271,6 +271,23 @@ def _reset_dynamic_keys_registry():
 
 
 @pytest.fixture(autouse=True)
+def _reset_provider_registry():
+    """Clear the in-process custom provider definitions between tests.
+
+    ``serving.adapters.provider_registry`` keeps them process-global, and a
+    test that saves, restores or boots a provider definition registers it. Left
+    registered, a later test reads that name as a custom provider, not as the
+    unknown name it means (an OpenRouter pin, say), while the key registry,
+    reset above, no longer knows it.
+    """
+    from serving.adapters import provider_registry
+
+    provider_registry.reset()
+    yield
+    provider_registry.reset()
+
+
+@pytest.fixture(autouse=True)
 def _reset_password_work_state():
     """Give each test the stand-in hash budget unspent.
 
@@ -300,6 +317,28 @@ def _reset_auth_failure_block():
     reset_auth_failure_block_state()
     yield
     reset_auth_failure_block_state()
+
+
+@pytest.fixture(autouse=True)
+def _reset_unresolved_hosts():
+    """Let each test's route rebuilds look up every host afresh.
+
+    A rebuild that could not resolve a route's host refuses it again without a
+    lookup for a minute (``serving.servers.routers.admin.provider_routes``), in
+    a process-wide table: without this, a name one test's stand-in resolver
+    failed would stay unresolved for the next test in that worker. The table
+    is empty until the module is imported, so a test that never imports it
+    does not pay for the import here.
+    """
+
+    def forget() -> None:
+        module = sys.modules.get("serving.servers.routers.admin.provider_routes")
+        if module is not None:
+            module.reset_unresolved_host_state()
+
+    forget()
+    yield
+    forget()
 
 
 @pytest.fixture(autouse=True)

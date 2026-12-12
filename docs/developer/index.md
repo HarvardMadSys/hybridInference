@@ -24,4 +24,5 @@ yours; see [Distribution customization](../operator/distribution-customization.m
 | Change the console's look and pages for a distribution | [Site UI Modules](site-ui-modules.md) |
 | Publish a new path through the console | [The Public Path Table](public-path-table.md) |
 | Set up a checkout, run the tests and send a patch | [Contributing](contributing.md) |
+| See how a change is reviewed and merged, and what's reviewed every week and month | [Development process](development-process.md) |
 | Translate the docs or the console | [Translating the Docs and the Console](translations.md) |

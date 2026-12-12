@@ -9,7 +9,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: HybridInference VERSION\n"
 "Report-Msgid-Bugs-To: EMAIL@ADDRESS\n"
-"POT-Creation-Date: 2026-12-12 04:03+0000\n"
+"POT-Creation-Date: 2026-12-12 16:37+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: zh_CN\n"
@@ -121,6 +121,16 @@ msgstr "搭建开发环境、运行测试并提交补丁"
 #: ../developer/index.md
 msgid "[Contributing](contributing.md)"
 msgstr "[参与贡献](contributing.md)"
+
+#: ../developer/index.md
+msgid ""
+"See how a change is reviewed and merged, and what's reviewed every week "
+"and month"
+msgstr "了解改动如何审阅与合并，以及每周和每月审阅哪些内容"
+
+#: ../developer/index.md
+msgid "[Development process](development-process.md)"
+msgstr "[开发流程](development-process.md)"
 
 #: ../developer/index.md
 msgid "Translate the docs or the console"
