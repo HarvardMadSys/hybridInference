@@ -1040,8 +1040,11 @@ msgstr "`chat`"
 #: ../operator/adding-models.md
 msgid ""
 "`chat` or `embedding` (alias `type`). Embedding models skip the weighted "
-"router and try their routes in order"
-msgstr "`chat` 或 `embedding`（别名 `type`）。embedding 模型不经过加权 router，而是按顺序尝试各条路由"
+"router and try their routes in order, until one serves the request or "
+"rejects its input (`400` or `422`)"
+msgstr ""
+"`chat` 或 `embedding`（别名 `type`）。embedding 模型不经过加权 "
+"router，而是按顺序尝试各条路由，直到某条路由完成请求或拒绝其输入（`400` 或 `422`）"
 
 #: ../operator/adding-models.md
 msgid "`aliases`"

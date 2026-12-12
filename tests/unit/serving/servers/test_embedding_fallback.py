@@ -8,11 +8,16 @@ in order and falls through on failure.
 from __future__ import annotations
 
 import asyncio
+from functools import partial
 from types import SimpleNamespace
 from typing import Any
 
+import aiohttp
 import pytest
 
+from serving.adapters.key_pool import KeyPoolExhausted
+from serving.adapters.upstream_limiter import UpstreamSaturated
+from serving.exceptions import UpstreamModelQueued
 from serving.servers.embedding_fallback import FallbackEmbeddingAdapter
 
 
@@ -60,6 +65,18 @@ class _RoutingStub:
         if input_data in self._fail:
             raise RuntimeError(f"{self.config.provider} refuses {input_data}")
         return {"served_by": self.config.provider, "input": input_data}
+
+
+def _upstream_error(
+    status: int, *, error_type: type[aiohttp.ClientResponseError] = aiohttp.ClientResponseError
+) -> aiohttp.ClientResponseError:
+    """An upstream's HTTP error answer, shaped as ``serving.http`` raises one."""
+    return error_type(
+        SimpleNamespace(real_url="http://emb.invalid/v1/embeddings"),  # type: ignore[arg-type]
+        (),
+        status=status,
+        message="Upstream error",
+    )
 
 
 def test_requires_at_least_one_adapter():
@@ -116,6 +133,100 @@ async def test_raises_last_exception_when_all_fail():
 
     assert primary.calls == 1
     assert secondary.calls == 1
+    # The error raised is the last backend's, and so is the attribution: falling
+    # back to the primary's config named a backend that did not produce it.
+    assert wrapper.serving_config.provider == "staging"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [400, 422])
+async def test_an_input_rejection_is_raised_without_trying_the_next_route(status):
+    """A 400 or 422 rejects the request's input itself (issue #2063).
+
+    Every route would be sent the same input and reject it the same way, so
+    sending it on only doubled the latency and showed the caller's input to a
+    second backend.
+    """
+    rejection = _upstream_error(status)
+    primary = _StubAdapter(provider="primary", raises=rejection)
+    secondary = _StubAdapter(provider="staging", response={"ok": "staging"})
+    wrapper = FallbackEmbeddingAdapter([primary, secondary])
+
+    with pytest.raises(aiohttp.ClientResponseError) as raised:
+        await wrapper.embeddings("hello")
+
+    assert raised.value is rejection
+    assert primary.calls == 1
+    assert secondary.calls == 0
+    assert wrapper.serving_config.provider == "primary"
+
+
+@pytest.mark.asyncio
+async def test_an_input_rejection_from_a_fallback_route_ends_the_walk_there():
+    primary = _StubAdapter(provider="primary", raises=_upstream_error(502))
+    rejection = _upstream_error(422)
+    secondary = _StubAdapter(provider="staging", raises=rejection)
+    tertiary = _StubAdapter(provider="tertiary", response={"ok": "tertiary"})
+    wrapper = FallbackEmbeddingAdapter([primary, secondary, tertiary])
+
+    with pytest.raises(aiohttp.ClientResponseError) as raised:
+        await wrapper.embeddings("hello")
+
+    assert raised.value is rejection
+    assert tertiary.calls == 0
+    # Attributed to the route that rejected it, not to the primary.
+    assert wrapper.serving_config.provider == "staging"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "make_failure",
+    [
+        # Any other 4xx can be the route's own and another route may serve the
+        # request: its key refused (401, 407), a model it has not loaded (404),
+        # a smaller body limit (413), a timeout or rate limit (408, 429).
+        *(
+            pytest.param(partial(_upstream_error, status), id=str(status))
+            for status in (401, 403, 404, 407, 408, 409, 413, 429, 500, 502, 503, 504)
+        ),
+        pytest.param(
+            lambda: _upstream_error(503, error_type=UpstreamModelQueued), id="model-queued"
+        ),
+        pytest.param(TimeoutError, id="timeout"),
+        pytest.param(aiohttp.ServerDisconnectedError, id="disconnected"),
+        pytest.param(lambda: aiohttp.ClientConnectionError("refused"), id="connection"),
+        # Refused by this gateway before anything was sent: the next route has
+        # its own keys and its own outbound slots.
+        pytest.param(lambda: KeyPoolExhausted("no usable key"), id="no-usable-key"),
+        pytest.param(lambda: UpstreamSaturated("no outbound slot"), id="no-outbound-slot"),
+    ],
+)
+async def test_any_other_failure_falls_back_to_the_next_route(make_failure):
+    primary = _StubAdapter(provider="primary", raises=make_failure())
+    secondary = _StubAdapter(provider="staging", response={"ok": "staging"})
+    wrapper = FallbackEmbeddingAdapter([primary, secondary])
+
+    result = await wrapper.embeddings("hello")
+
+    assert result == {"ok": "staging"}
+    assert primary.calls == 1
+    assert secondary.calls == 1
+    assert wrapper.serving_config.provider == "staging"
+
+
+@pytest.mark.asyncio
+async def test_every_route_failing_is_attributed_to_the_last_route():
+    """The request's answer is the last route's error, so it names that route."""
+    primary = _StubAdapter(provider="primary", raises=_upstream_error(503))
+    last_error = _upstream_error(502)
+    secondary = _StubAdapter(provider="staging", raises=last_error)
+    wrapper = FallbackEmbeddingAdapter([primary, secondary])
+
+    with pytest.raises(aiohttp.ClientResponseError) as raised:
+        await wrapper.embeddings("hello")
+
+    assert raised.value is last_error
+    assert wrapper.serving_config.provider == "staging"
 
 
 @pytest.mark.asyncio

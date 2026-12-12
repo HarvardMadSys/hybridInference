@@ -416,7 +416,7 @@ output limit, image input or tool support, set them on the route in
 | `base_url` | string | required here or on every route | API base URL |
 | `api_key` | string | | API key, as a `${NAME}` reference |
 | `provider_model_id` | string | `id` | Model name sent upstream |
-| `model_type` | string | `chat` | `chat` or `embedding` (alias `type`). Embedding models skip the weighted router and try their routes in order |
+| `model_type` | string | `chat` | `chat` or `embedding` (alias `type`). Embedding models skip the weighted router and try their routes in order, until one serves the request or rejects its input (`400` or `422`) |
 | `aliases` | list[string] | | Other names for the model |
 | `quantization` | string | `bf16` | Quantization format |
 | `input_modalities` | list[string] | `["text"]` | `text`, `image` |

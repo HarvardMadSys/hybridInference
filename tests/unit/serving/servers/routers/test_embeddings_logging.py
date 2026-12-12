@@ -20,6 +20,7 @@ from serving.servers.embedding_fallback import FallbackEmbeddingAdapter
 from serving.servers.middleware.request_id import RequestIdMiddleware
 from serving.servers.middleware.request_log import RequestLogMiddleware
 from serving.servers.routers import embeddings
+from serving.utils.errors import TRUNCATED_SUFFIX
 from tests.fixtures.embeddings_app import (
     _PAID_PRICING,
     _build_app,
@@ -495,8 +496,10 @@ async def test_embeddings_upstream_401_is_attributed_logged_and_counted(caplog):
     with caplog.at_level(logging.DEBUG, logger=_REQUEST_LOG_LOGGER):
         resp = await _post(app, {"model": "emb-model", "input": "hello"})
 
-    # The client still sees the upstream status, as before.
+    # The client still sees the upstream status and the generic message, as
+    # before: the key refused is the gateway's, not the caller's.
     assert resp.status_code == 401
+    assert resp.json()["detail"] == "Embedding service error"
 
     records = [r for r in caplog.records if r.getMessage() == "http_request"]
     assert records, "expected an http_request record for the failed embedding"
@@ -625,3 +628,152 @@ async def test_embeddings_model_queued_is_relayed_and_left_out_of_the_failure_ra
     _, log_data = log_stub.calls[0]
     assert log_data["status_code"] == 503
     assert log_data["error"].startswith("UpstreamModelQueued:")
+
+
+# ---------------------------------------------------------------------------
+# Input rejections and failures of a fallback chain (issue #2063)
+# ---------------------------------------------------------------------------
+
+
+def _upstream_answer(status: int, reason: str, body: str) -> aiohttp.ClientResponseError:
+    """An upstream's error answer with its body, as ``serving.http`` raises one."""
+    url = "http://emb.invalid/v1/embeddings"
+    request_info = SimpleNamespace(real_url=url, method="POST", url=url, headers={})
+    error = aiohttp.ClientResponseError(
+        request_info,  # type: ignore[arg-type]
+        (),
+        status=status,
+        message=reason,
+    )
+    error.error_body = body  # type: ignore[attr-defined]
+    return error
+
+
+def _route(provider: str, **kwargs: Any) -> _FakeAdapter:
+    """A fake route with its own provider label and endpoint id."""
+    adapter = _FakeAdapter(**kwargs)
+    adapter.config.provider = provider
+    adapter.config.endpoint_id = f"emb-model:{provider}"
+    return adapter
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "reason"), [(400, "Bad Request"), (422, "Unprocessable Entity")]
+)
+async def test_embeddings_input_rejection_is_answered_with_the_upstream_reason(
+    monkeypatch, status, reason
+):
+    """A 400 or 422 from the primary is answered as is, not re-sent to the next route.
+
+    Re-sent, it reached the fallback route for the same rejection at several
+    times the latency, while the caller got "Embedding service error" and the
+    log row kept only "400 Bad Request". The caller now gets the upstream's
+    reason, scrubbed as a chat error is, and the log row the upstream's whole
+    answer.
+    """
+    body = (
+        '{"error": {"message": "Input is too long: 9000 tokens, the limit is 8192'
+        ' (emb-a.internal:8000). See https://docs.example.com/limits",'
+        ' "type": "invalid_request_error"}}'
+    )
+    primary = _route("primary", raises=_upstream_answer(status, reason, body))
+    fallback = _route("fallback", response=_ok_response())
+    fallback_dispatch = AsyncMock(return_value=_ok_response())
+    monkeypatch.setattr(fallback, "embeddings", fallback_dispatch)
+    logger = _CapturingLogger()
+    app = _build_app(FallbackEmbeddingAdapter([primary, fallback]), logger)
+
+    resp = await _post(app, {"model": "emb-model", "input": "hello"})
+
+    assert resp.status_code == status
+    detail = resp.json()["detail"]
+    assert detail.startswith("Input is too long: 9000 tokens, the limit is 8192")
+    # Scrubbed as a chat error is: no URL and no host.
+    for leaked in ("https://", "example.com", "emb-a", "internal", "8000"):
+        assert leaked not in detail
+    fallback_dispatch.assert_not_called()
+
+    assert len(logger.calls) == 1
+    _, log_data = logger.calls[0]
+    assert log_data["status_code"] == status
+    assert log_data["provider"] == "primary"
+    assert log_data["metadata"]["endpoint_id"] == "emb-model:primary"
+    # The upstream's reason, not only its status line.
+    assert "upstream_body=" in log_data["error"]
+    assert "Input is too long: 9000 tokens" in log_data["error"]
+
+
+@pytest.mark.asyncio
+async def test_embeddings_input_rejection_log_row_keeps_a_bounded_upstream_body():
+    body = '{"error": {"message": "' + "x" * 10_000 + '"}}'
+    primary = _route("primary", raises=_upstream_answer(400, "Bad Request", body))
+    logger = _CapturingLogger()
+    app = _build_app(primary, logger)
+
+    resp = await _post(app, {"model": "emb-model", "input": "hello"})
+
+    assert resp.status_code == 400
+    error = logger.calls[0][1]["error"]
+    assert "upstream_body=" in error
+    assert len(error) <= 4000
+    assert error.endswith(TRUNCATED_SUFFIX)
+
+
+@pytest.mark.asyncio
+async def test_embeddings_a_key_refused_on_the_primary_falls_back_to_the_next_route():
+    """A 401 refuses the gateway's own key for that route, not the request.
+
+    The next route has a key of its own and serves the request, which is logged
+    against it.
+    """
+    primary = _route(
+        "primary", raises=_upstream_answer(401, "Unauthorized", '{"error": "invalid api key"}')
+    )
+    fallback = _route("fallback", response=_ok_response())
+    logger = _CapturingLogger()
+    app = _build_app(FallbackEmbeddingAdapter([primary, fallback]), logger)
+
+    resp = await _post(app, {"model": "emb-model", "input": "hello"})
+
+    assert resp.status_code == 200
+    assert len(logger.calls) == 1
+    _, log_data = logger.calls[0]
+    assert log_data["status_code"] == 200
+    assert log_data["provider"] == "fallback"
+    assert log_data["metadata"]["endpoint_id"] == "emb-model:fallback"
+
+
+@pytest.mark.asyncio
+async def test_embeddings_all_routes_failing_is_attributed_to_the_last_route(caplog):
+    """When every route fails, the request is logged against the route that failed last.
+
+    Read from the primary's config, a 502 the fallback produced was logged
+    against a primary that had answered 503.
+    """
+    primary = _route(
+        "primary",
+        raises=_upstream_answer(503, "Service Unavailable", '{"error": "engine overloaded"}'),
+    )
+    fallback = _route(
+        "fallback",
+        raises=_upstream_answer(502, "Bad Gateway", "<html>no healthy upstream</html>"),
+    )
+    log_stub = _CapturingLogger()
+    app = _build_logging_app(FallbackEmbeddingAdapter([primary, fallback]), log_stub)
+
+    with caplog.at_level(logging.DEBUG, logger=_REQUEST_LOG_LOGGER):
+        resp = await _post(app, {"model": "emb-model", "input": "hello"})
+
+    assert resp.status_code == 502
+    # Not the request's fault: the generic message, not the proxy's page.
+    assert resp.json()["detail"] == "Embedding service error"
+    record = [r for r in caplog.records if r.getMessage() == "http_request"][-1]
+    assert record.provider == "fallback"
+
+    assert len(log_stub.calls) == 1
+    _, log_data = log_stub.calls[0]
+    assert log_data["status_code"] == 502
+    assert log_data["provider"] == "fallback"
+    assert log_data["metadata"]["endpoint_id"] == "emb-model:fallback"
+    assert "no healthy upstream" in log_data["error"]
