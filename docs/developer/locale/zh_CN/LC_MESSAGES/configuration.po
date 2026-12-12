@@ -648,6 +648,20 @@ msgstr ""
 "地址，因此可以添加自托管的推理引擎（vLLM、SGLang、Ollama）。云实例元数据地址无论以何种写法出现，都一律拒绝。探测失败时，只有当上游的错误消息符合"
 " OpenAI 错误格式时才会显示。"
 
+#: ../developer/configuration.md:277
+msgid ""
+"Neither a provider's nor a route's Base URL may hold a `?` or `#`, even "
+"with nothing after it, since the path the gateway appends would land in "
+"the query or fragment. Admin refuses such a Base URL wherever you enter "
+"one: when you add, edit or verify a provider or a route, or add a model. "
+"A route saved with one before this rule keeps loading; edit the route in "
+"**Routing** and remove the `?` or `#` from its Base URL."
+msgstr ""
+"provider 和路由的 Base URL 都不能含有 `?` 或 "
+"`#`，即使其后没有任何内容也不行，因为网关追加的路径会落进查询字符串或片段中。凡是你输入 Base URL 的地方，Admin 都会拒绝这样的 "
+"Base URL：添加、编辑或验证 provider 或路由时，以及添加模型时。在这条规则之前就以这样的 Base URL "
+"保存的路由仍会加载；请在 **Routing** 中编辑该路由，从它的 Base URL 中删去 `?` 或 `#`。"
+
 #: ../developer/configuration.md:269
 msgid ""
 "A custom provider's API key is optional, for a server that takes none. "

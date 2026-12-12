@@ -52,6 +52,7 @@ from serving.servers.registry import (
 )
 from serving.servers.routers.admin.provider_routes import (
     PROVIDER_TARGETS,
+    _refuse_query_or_fragment,
     _serves_without_keys,
     _validate_base_url,
 )
@@ -619,13 +620,12 @@ async def _validate_server_base_url(base_url: str) -> str:
     request for ``/v1``. After ``http://h/v1#`` the appended path would not be
     sent at all. A server's Base URL needs neither character, so either one is
     refused, with one message whether or not anything follows it, and before
-    the host is looked up.
+    the host is looked up, as a route's is (:func:`_refuse_query_or_fragment`).
 
     Raises:
         HTTPException: 422 for a Base URL that is refused.
     """
-    if "?" in base_url or "#" in base_url:
-        raise HTTPException(status_code=422, detail="base_url must not include a query or fragment")
+    _refuse_query_or_fragment(base_url)
     return await _validate_base_url(base_url)
 
 

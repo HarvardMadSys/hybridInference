@@ -8782,8 +8782,9 @@ def test_canonical_base_url_keeps_rfc3986_params_in_the_path():
 def test_canonical_base_url_refuses_what_it_cannot_resolve(spelling):
     """An unresolvable spelling yields None, which never compares equal.
 
-    A bare `?`/`#` survives `_validate_base_url` (it only rejects a *non-empty*
-    query or fragment) and the adapter carries it into the request path, while
+    Admin refuses a bare `?`/`#`, but a route stored before that rule still
+    carries one (`_validate_base_url` only rejects a *non-empty* query or
+    fragment) and the adapter carries it into the request path, while
     urlsplit drops it -- so the safe answer is to refuse rather than fold.
     """
     assert provider_routes._canonical_base_url(spelling) is None
@@ -8804,6 +8805,191 @@ def test_unresolvable_url_drops_the_licence_rather_than_carrying_it():
     )
 
     assert "null_cache_details_means_miss" not in cfg
+
+
+# --- a Base URL with `?` or `#`: refused when saved or checked, kept when stored ----
+
+#: How Admin refuses a Base URL holding ``?`` or ``#``, whatever follows it.
+QUERY_OR_FRAGMENT = "base_url must not include a query or fragment"
+#: What may follow the server's URL: a bare ``?`` or ``#``, which the adapter
+#: would carry into the request path, or a query or fragment holding something.
+QUERY_OR_FRAGMENT_SUFFIXES = ["?", "#", "?key=x", "#models"]
+#: Admin's entry points that save or check a route's Base URL: the method, the
+#: path under ``/admin/routing/`` and the body each takes. ``{added}`` is a route
+#: added to minimax-fast, ``{catalog}`` one of its catalog routes.
+ROUTE_BASE_URL_ENTRY_POINTS = {
+    "create-model": ("POST", "provider-route-models", "new model"),
+    "verify-new-model": ("POST", "provider-route-model-verifications", "new model"),
+    "add-route": ("POST", "provider-route-candidates/minimax-fast", "new route"),
+    "verify-new-route": (
+        "POST",
+        "provider-route-candidate-verifications/minimax-fast",
+        "new route",
+    ),
+    "edit-added-route": ("PATCH", "provider-route-candidates/minimax-fast/{added}", "target"),
+    "verify-added-route-edit": (
+        "POST",
+        "provider-route-verifications/minimax-fast/{added}",
+        "target",
+    ),
+    "edit-catalog-route": ("PUT", "provider-routes/minimax-fast/{catalog}", "target"),
+    "verify-catalog-route-edit": (
+        "POST",
+        "provider-route-verifications/minimax-fast/{catalog}",
+        "target",
+    ),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("suffix", QUERY_OR_FRAGMENT_SUFFIXES)
+@pytest.mark.parametrize("entry", list(ROUTE_BASE_URL_ENTRY_POINTS))
+async def test_admin_refuses_a_route_base_url_with_a_query_or_fragment(
+    keyless_gpu_server, entry, suffix
+):
+    """As a provider's Base URL is refused: one message, before anything is sent or saved.
+
+    ``/v1?`` would post to ``/v1?/chat/completions``: ``/v1``, with the path as its query.
+    """
+    client, op_store, route_executor, _fake_routewise, verify_mock = keyless_gpu_server
+    method, path, body = ROUTE_BASE_URL_ENTRY_POINTS[entry]
+    added = None
+    if "{added}" in path:
+        saved = await _gpu_server_route(client, "add-route")
+        assert saved.status_code == 200, saved.text
+        added = saved.json()["route_id"]
+        verify_mock.reset_mock()
+        op_store.upsert_provider_route_candidate.reset_mock()
+    provider_routes.log_admin_action.reset_mock()
+    before = list(route_executor.routes["minimax-fast"].raw_adapters)
+    target = {
+        "upstream_provider": "gpu-box",
+        "base_url": GPU_SERVER_URL + suffix,
+        "deployment_type": "self_hosted",
+        "provider_model_id": "Qwen/Qwen3-8B",
+    }
+    new_route = {"route_type": "on_demand", "capabilities": RUNTIME_CAPABILITIES, **target}
+    bodies = {
+        "target": target,
+        "new route": new_route,
+        "new model": {"model_id": "qwen3-8b", "pricing": RUNTIME_PRICING, **new_route},
+    }
+
+    response = await client.request(
+        method,
+        "/admin/routing/" + path.format(added=added, catalog=CHUTES),
+        json=bodies[body],
+        headers=AUTH,
+    )
+
+    assert (response.status_code, response.json()) == (422, {"detail": QUERY_OR_FRAGMENT})
+    verify_mock.assert_not_awaited()
+    provider_routes.log_admin_action.assert_not_awaited()
+    op_store.upsert_provider_route_candidate.assert_not_awaited()
+    op_store.upsert_provider_route_config.assert_not_awaited()
+    assert route_executor.routes["minimax-fast"].raw_adapters == before
+    assert "qwen3-8b" not in route_executor.routes
+
+
+def _gpu_server_rows(base_url: str) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Routes to ``gpu-box``'s server stored at *base_url*, as an earlier release saved them.
+
+    A model created from the server, a route added to minimax-fast and its
+    Chutes route edited onto the server.
+    """
+    created = {**_orphan_gpu_box_row(), "base_url": base_url}
+    added = {
+        **_orphan_gpu_box_row(),
+        "model_id": "minimax-fast",
+        "route_id": "minimax-fast:gpu-box-api",
+        "pricing": None,
+        "base_url": base_url,
+    }
+    edited = {**_gpu_server_override(), "base_url": base_url}
+    return created, added, edited
+
+
+def _live_base_urls(route_executor, model_id: str) -> dict[str, str]:
+    return {
+        provider_routes._route_id_for_entry(adapter, endpoint_id): adapter.config.base_url
+        for adapter, _weight, endpoint_id in route_executor.routes[model_id].raw_adapters
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("suffix", ["?", "#"])
+async def test_routes_stored_with_a_bare_query_or_fragment_still_load_at_start(
+    keyless_gpu_server, suffix
+):
+    """Saved before Admin refused them: a start builds them as stored and drops no row."""
+    client, op_store, route_executor, _fake_routewise, _verify_mock = keyless_gpu_server
+    stored_url = GPU_SERVER_URL + suffix
+    created, added, edited = _gpu_server_rows(stored_url)
+    op_store.list_all_provider_route_configs.return_value = [edited]
+
+    restored = await _restore_runtime_rows(keyless_gpu_server, [created, added])
+    await apply_persisted_provider_route_configs(client.app.state.services, op_store)
+
+    assert restored["deepseek-v4-flash:gpu-box-api"].config.base_url == stored_url
+    live = _live_base_urls(route_executor, "minimax-fast")
+    assert live["minimax-fast:gpu-box-api"] == stored_url
+    assert live[CHUTES] == stored_url
+    op_store.delete_provider_route_config.assert_not_awaited()
+    op_store.delete_runtime_model_state.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("suffix", ["?", "#"])
+async def test_routes_stored_with_a_bare_query_or_fragment_are_built_by_the_refresh(
+    keyless_gpu_server, suffix
+):
+    """Another process, or an earlier release, saved them: this one builds them as stored."""
+    client, op_store, route_executor, _fake_routewise, _verify_mock = keyless_gpu_server
+    stored_url = GPU_SERVER_URL + suffix
+    created, added, edited = _gpu_server_rows(stored_url)
+    services = client.app.state.services
+    registry = services.model_router_registry
+    # As a registry answers it: minimax-fast stays on its configured router.
+    registry.get_configured_router_name.side_effect = registry.get_router_name.side_effect
+
+    for model_id, stored in (
+        ("minimax-fast", provider_routes.StoredModelRoutes([added], {CHUTES: edited}, [])),
+        (
+            "deepseek-v4-flash",
+            provider_routes.StoredModelRoutes(
+                [created], {}, [], strategy="fixed", required_role="admin"
+            ),
+        ),
+    ):
+        async with provider_routes.model_router_transition_lock(services, model_id):
+            await provider_routes.reconcile_model_from_store(services, op_store, model_id, stored)
+
+    assert _live_base_urls(route_executor, "deepseek-v4-flash") == {
+        "deepseek-v4-flash:gpu-box-api": stored_url
+    }
+    live = _live_base_urls(route_executor, "minimax-fast")
+    assert live["minimax-fast:gpu-box-api"] == stored_url
+    assert live[CHUTES] == stored_url
+
+
+@pytest.mark.asyncio
+async def test_a_deleted_catalog_route_is_restored_onto_its_edit_with_a_bare_question_mark(
+    keyless_gpu_server,
+):
+    """A restore brings back the stored edit, as a start and the refresh do, not the catalog's."""
+    client, op_store, route_executor, _fake_routewise, _verify_mock = keyless_gpu_server
+    _RouteStateTable(client, op_store, route_executor)
+    stored_url = GPU_SERVER_URL + "?"
+    _created, _added, edited = _gpu_server_rows(stored_url)
+    op_store.list_provider_route_configs_for_model.return_value = [edited]
+    op_store.list_all_provider_route_configs.return_value = [edited]
+    await apply_persisted_provider_route_configs(client.app.state.services, op_store)
+    assert (await _remove(client, CHUTES)).status_code == 200
+
+    restored = await _restore(client, CHUTES)
+
+    assert restored.status_code == 200, restored.text
+    assert _live_base_urls(route_executor, "minimax-fast")[CHUTES] == stored_url
 
 
 @pytest.mark.asyncio
