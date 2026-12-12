@@ -17,8 +17,9 @@ stays in sync as the injected-wrapper set evolves.
 
 Scope: every row with a retained ``prompt`` is scanned (no prefilter), so the
 recompute exactly tracks the detector regardless of which wrappers a row uses.
-Rows whose prompt was not retained (content storage disabled) cannot be
-recomputed and are left as-is.
+The prompt is read from ``api_logs_full``, which rebuilds it from the content
+ring for the rows that keep it there. Rows whose prompt was not retained (content
+storage disabled, or its day expired) cannot be recomputed and are left as-is.
 
 Idempotent: after a full ``--apply`` pass, re-running reports zero changes.
 Dry-run by default -- pass ``--apply`` to write.
@@ -106,16 +107,23 @@ async def _run(dsn: str, *, apply: bool, batch_size: int, progress_every: int) -
     batches = 0
     try:
         async with pool.acquire() as conn:
-            total = await conn.fetchval("SELECT count(*) FROM api_logs WHERE prompt IS NOT NULL")
+            # Counted where each kind is kept, without rebuilding any prompt.
+            total = await conn.fetchval(
+                "SELECT (SELECT count(*) FROM api_logs WHERE prompt IS NOT NULL)"
+                " + (SELECT count(*) FROM api_log_content"
+                "    WHERE prompt_hashes IS NOT NULL OR prompt_text IS NOT NULL)"
+            )
             print(
                 f"Candidate rows (prompt retained): {total:,}\n"
                 f"Mode: {'APPLY (writing changes)' if apply else 'DRY RUN (no writes)'}\n"
             )
             while True:
+                # Every row of the page, each prompt rebuilt once; the rows
+                # without one are skipped here rather than filtered in SQL,
+                # which would rebuild each prompt twice.
                 rows = await conn.fetch(
-                    "SELECT id, prompt, num_user_turns FROM api_logs "
-                    "WHERE prompt IS NOT NULL AND id > $1 "
-                    "ORDER BY id LIMIT $2",
+                    "SELECT id, prompt, num_user_turns FROM api_logs_full "
+                    "WHERE id > $1 ORDER BY id LIMIT $2",
                     last_id,
                     batch_size,
                 )
@@ -125,6 +133,8 @@ async def _run(dsn: str, *, apply: bool, batch_size: int, progress_every: int) -
                 last_id = rows[-1]["id"]
                 updates: list[tuple[int, int]] = []  # (new_value, id)
                 for r in rows:
+                    if r["prompt"] is None:
+                        continue
                     scanned += 1
                     new_val = _recompute_user_turns(r["prompt"])
                     if new_val is None:

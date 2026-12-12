@@ -504,7 +504,9 @@ class TestListUsersNewFilters:
         # so free/zero-cost requests are included.
         totals_sql, sums_sql = [sql for sql in all_sqls if "FROM user_usage_daily d" in sql]
         assert "COUNT(*)" in totals_sql and "SUM(l.total_tokens)" in totals_sql
-        assert "FROM api_logs l" in totals_sql
+        # The request log through the view that puts back the tool list the
+        # ask-question count reads (the content ring holds it).
+        assert "FROM api_logs_full l" in totals_sql
         assert "user_daily_cost" not in totals_sql
         # Requests and tokens never wait on the dashboard's fingerprint.
         assert "usage_definition" not in totals_sql

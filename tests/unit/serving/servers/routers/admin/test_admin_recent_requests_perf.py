@@ -604,6 +604,8 @@ async def test_content_query_uses_request_id_param(admin_client_capture):
     ]
     assert content_calls, "expected the /content fetchrow to be issued"
     query, args = content_calls[0]
+    # Through the view that puts back what the content ring holds.
+    assert "FROM api_logs_full WHERE" in query
     assert "WHERE request_id = $1" in query
     assert args == ("req-xyz",)
 

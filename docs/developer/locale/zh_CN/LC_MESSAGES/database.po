@@ -332,17 +332,20 @@ msgstr "请求历史"
 
 #: ../developer/database.md
 msgid ""
-"`api_logs`, `api_stats_hourly`, `provider_hourly_*`, "
-"`request_volume_hourly`, `user_usage_daily*`, `daily_activity`, "
-"`admin_view_*`"
+"`api_logs`, `api_log_content`, `api_log_messages`, `api_log_tool_sets`, "
+"`api_stats_hourly`, `provider_hourly_*`, `request_volume_hourly`, "
+"`user_usage_daily*`, `daily_activity`, `admin_view_*`"
 msgstr ""
 
 #: ../developer/database.md
 msgid ""
 "One row per request (model, provider, tokens, latency, TTFT, status, "
-"cost), the hourly and daily rollups behind the dashboards, and cached "
-"results of the slowest admin views"
-msgstr "每个请求一行（模型、provider、token、延迟、TTFT、状态、费用），仪表盘所用的按小时和按天汇总，以及最慢的几个管理视图的缓存结果"
+"cost), its content (see [Where request content is stored](#where-"
+"request-content-is-stored)), the hourly and daily rollups behind the "
+"dashboards, and cached results of the slowest admin views"
+msgstr ""
+"每个请求一行（模型、provider、token、延迟、TTFT、状态、费用）及其内容（见[请求内容存放在哪里](#where-"
+"request-content-is-stored)），仪表盘所用的按小时和按天汇总，以及最慢的几个管理视图的缓存结果"
 
 #: ../developer/database.md
 msgid "Public statistics"
@@ -688,20 +691,22 @@ msgstr ""
 msgid "Request logging and privacy"
 msgstr "请求日志与隐私"
 
-#: ../developer/database.md:148
+#: ../developer/database.md
 msgid ""
 "With `DB_STORE_FULL_CONTENT` at its default, `false`, the text is never "
-"written: `api_logs.prompt`, `api_logs.response` and "
-"`api_logs.request_payload` are `NULL`, and `/v1/responses` state is not "
-"stored. Token counts, cost, latency, TTFT, the conversation's shape "
-"(`num_turns`, `num_user_turns`, `num_tool_calls`) and a fingerprint of "
-"the newest user message (`last_user_msg_chars`, `last_user_msg_entropy`, "
-"`last_user_msg_hash`) are recorded either way, for the dashboards."
+"written: the `prompt`, `response` and `request_payload` of every request"
+" are `NULL`, and `/v1/responses` state is not stored. The tool list is "
+"kept either way. Token counts, cost, latency, TTFT, the conversation's "
+"shape (`num_turns`, `num_user_turns`, `num_tool_calls`) and a "
+"fingerprint of the newest user message (`last_user_msg_chars`, "
+"`last_user_msg_entropy`, `last_user_msg_hash`) are recorded either way, "
+"for the dashboards."
 msgstr ""
-"`DB_STORE_FULL_CONTENT` 保持默认的 `false` "
-"时，文本根本不会写入：`api_logs.prompt`、`api_logs.response` 和 "
-"`api_logs.request_payload` 为 `NULL`，也不存储 `/v1/responses` 状态。token "
-"数、费用、延迟、TTFT、对话的形态（`num_turns`、`num_user_turns`、`num_tool_calls`）以及最新一条用户消息的指纹（`last_user_msg_chars`、`last_user_msg_entropy`、`last_user_msg_hash`）无论如何都会记录，供仪表盘使用。"
+"`DB_STORE_FULL_CONTENT` 保持默认的 `false` 时，文本根本不会写入：每个请求的 "
+"`prompt`、`response` 和 `request_payload` 都为 `NULL`，也不存储 `/v1/responses`"
+" 状态。工具列表无论如何都会保存。token 数、费用、延迟、TTFT、对话的形态（`num_turns`、`num_user_turns`"
+"、`num_tool_calls`）以及最新一条用户消息的指纹（`last_user_msg_chars`、`last_user_msg_e"
+"ntropy`、`last_user_msg_hash`）无论如何都会记录，供仪表盘使用。"
 
 #: ../developer/database.md:156
 msgid ""
@@ -718,6 +723,134 @@ msgstr ""
 "个字符（从最小的字段开始），被拒绝的请求（除 499 外的 4xx）每部分最多保留 64 Ki "
 "个字符。在聊天路由上，对话指它们读取的 messages 和 tools；它们不读取的字段（例如 `system` 或 "
 "`input`）属于其余字段。`metadata.payload_truncated` 标记被截断过的行。"
+
+#: ../developer/database.md
+msgid "Where request content is stored"
+msgstr "请求内容存放在哪里"
+
+#: ../developer/database.md
+msgid ""
+"`api_logs` holds one row of metadata per request. Its content (the "
+"prompt, the response, the rest of the request body and the tool list) is"
+" in the [content ring](glossary.md#deployments), three tables beside it:"
+msgstr ""
+"`api_logs` 为每个请求保存一行元数据。请求的内容（提示词、响应、请求体的其余部分以及工具列表）存放在[内容环](glossary."
+"md#deployments)中，即它旁边的三张表："
+
+#: ../developer/database.md
+msgid "Table"
+msgstr "表"
+
+#: ../developer/database.md
+msgid "One row per"
+msgstr "每行对应"
+
+#: ../developer/database.md
+msgid "`api_log_content`"
+msgstr ""
+
+#: ../developer/database.md
+msgid ""
+"request: the hashes of its messages in order (or its prompt text, when "
+"the prompt is not a list of messages), its response, the rest of its "
+"body and the hash of its tool list"
+msgstr "一个请求：按顺序排列的各条消息的哈希（提示词不是消息列表时则为提示词文本）、响应、请求体的其余部分以及工具列表的哈希"
+
+#: ../developer/database.md
+msgid "`api_log_messages`"
+msgstr ""
+
+#: ../developer/database.md
+msgid "message an account sent on one UTC day"
+msgstr "一个账号在一个 UTC 日内发送的一条消息"
+
+#: ../developer/database.md
+msgid "`api_log_tool_sets`"
+msgstr ""
+
+#: ../developer/database.md
+msgid "tool list an account sent on one UTC day"
+msgstr "一个账号在一个 UTC 日内发送的一个工具列表"
+
+#: ../developer/database.md
+msgid ""
+"An agent resends its whole conversation with every request, so a message"
+" is stored once a day rather than once per request. The migrations split"
+" each table into 16 slots, one per UTC day number modulo 16."
+msgstr ""
+"代理每发一个请求都会重发整段对话，所以一条消息每天只存一次，而不是每个请求存一次。迁移把每张表分成 16 个槽，按 UTC 日序号对 16 "
+"取模。"
+
+#: ../developer/database.md
+msgid ""
+"Read content through the `api_logs_full` view. It has the columns of "
+"`api_logs`, in the same order, and puts `prompt`, `response`, "
+"`request_payload` and `tools` back together; the prompt comes back byte "
+"for byte as `api_logs.prompt` held it. Rows logged before the content "
+"moved keep it in `api_logs` itself, and the view returns those "
+"unchanged:"
+msgstr ""
+"请通过 `api_logs_full` 视图读取内容。它的列与 `api_logs` 相同，顺序也相同，并把 "
+"`prompt`、`response`、`request_payload` 和 `tools` 重新拼回来；提示词与 "
+"`api_logs.prompt` 原先保存的逐字节一致。内容迁出之前记录的行仍把内容保存在 `api_logs` 本身，视图原样返回它们："
+
+#: ../developer/database.md
+msgid ""
+"The view's other columns cost no more than reading `api_logs`; each "
+"content column costs a lookup per row, and the prompt one per message. "
+"Select content only for the rows you need."
+msgstr "视图的其他列与直接读取 `api_logs` 的开销相同；每个内容列每行要多一次查找，提示词则每条消息一次。只为需要的行选取内容。"
+
+#: ../developer/database.md
+msgid ""
+"Permanently deleting an account removes its content and every message "
+"and tool list stored under it. A release from before the content ring "
+"keeps working on this schema after a rollback, but shows no content for "
+"the requests a newer release logged."
+msgstr ""
+"永久删除一个账号会删除它的内容，以及存在它名下的每条消息和每个工具列表。回滚到内容环之前的版本后，该版本在这个 schema "
+"上照常工作，但较新版本记录的请求在它那里看不到内容。"
+
+#: ../developer/database.md
+msgid "Keeping a fixed window of request logs"
+msgstr "只保留固定时间窗口的请求日志"
+
+#: ../developer/database.md
+msgid ""
+"The gateway deletes no request logs on its own. A deployment that keeps "
+"a fixed window runs a daily job that:"
+msgstr "网关不会自行删除请求日志。只保留固定时间窗口的部署每天运行一个任务，它会："
+
+#: ../developer/database.md
+msgid ""
+"archives the days it is about to delete, reading `api_logs_full` so the "
+"archive has their content;"
+msgstr "归档即将删除的那几天，从 `api_logs_full` 读取，这样归档中才有它们的内容；"
+
+#: ../developer/database.md
+msgid "deletes those days' rows from `api_logs`;"
+msgstr "从 `api_logs` 删除这几天的行；"
+
+#: ../developer/database.md
+msgid "calls `api_log_content_expire` with the first UTC day it keeps:"
+msgstr "以保留的第一个 UTC 日为参数调用 `api_log_content_expire`："
+
+#: ../developer/database.md
+msgid ""
+"It returns a row for each slot it emptied, with the number of requests "
+"whose content it removed. The action is `truncate` when the slot held "
+"only earlier days: that writes almost no WAL, leaves nothing to vacuum "
+"and returns the space at once. It is `delete`, removing those days' rows"
+" one by one, when the slot also held a later day (no run for 16 days or "
+"more), when a reader was using the slot, and always for the slots of "
+"today and tomorrow, which request logging is filling. Keep at most 14 "
+"days, which leaves room for a missed run. Without the call, no content "
+"ever expires."
+msgstr ""
+"它为每个清空的槽返回一行，附带内容被删除的请求数。槽中只有更早的日子时，动作为 `truncate`：几乎不写 WAL，不留下需要 "
+"vacuum 的内容，并立即归还空间。槽中还有更晚的一天（16 "
+"天或更久没有运行）、有读取方正在使用该槽，以及今天和明天的槽（请求日志正在写入）时，动作为 `delete`，逐行删除那几天的行。最多保留 "
+"14 天，为错过的运行留出余地。不调用它，内容永远不会过期。"
 
 #: ../developer/database.md:162
 msgid "Which session a request belongs to"
@@ -1166,4 +1299,3 @@ msgstr ""
 
 #~ msgid "`agent_grants`, `agent_invite_tokens`, `agent_provisioned_accounts`"
 #~ msgstr ""
-

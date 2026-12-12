@@ -18,10 +18,14 @@ from __future__ import annotations
 import functools
 from typing import TYPE_CHECKING, Any
 
+from serving.storage.log_content import ring_ctes
+
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
     import asyncpg
+
+    from serving.storage.log_content import LogContent
 
 
 # ---------------------------------------------------------------------------
@@ -53,7 +57,8 @@ if TYPE_CHECKING:
 #          holders coexist; an exclusive hard-delete blocks until they all
 #          COMMIT.
 #       4. The next statement reads erasure_fence for those keys and, only if
-#          none of them has a row, inserts the api_logs row (it reports which).
+#          none of them has a row, inserts the api_logs row and its content in
+#          the content ring (it reports which).
 #       5. COMMIT. A row that names no account takes no lock and checks no
 #          fence: it is a single INSERT, in no transaction of its own.
 #
@@ -77,7 +82,8 @@ if TYPE_CHECKING:
 #       3. INSERT INTO erasure_fence (account_digest) VALUES (fence_key)
 #          ON CONFLICT (account_digest) DO NOTHING.
 #       4. DELETE FROM api_logs WHERE user_id = $1
-#          OR metadata->>'credential_owner_id' = $1.
+#          OR metadata->>'credential_owner_id' = $1, and the account's content
+#          in the content ring (serving.storage.log_content.purge_account).
 #       5. COMMIT.
 #
 # Ordering proof:
@@ -285,8 +291,8 @@ inserted AS (
     SELECT {values}
     FROM fence
     WHERE NOT fence.hit
-    ON CONFLICT (request_id) DO NOTHING
-)
+    ON CONFLICT (request_id) DO NOTHING{returning}
+){ring}
 SELECT hit FROM fence
 """
 
@@ -296,13 +302,51 @@ VALUES ({values})
 ON CONFLICT (request_id) DO NOTHING
 """
 
+# A row whose content goes to the content ring: the insert hands the new row's
+# id and timestamp to the statements that store it
+# (:func:`serving.storage.log_content.ring_ctes`), in the same statement.
+_PLAIN_RING_INSERT_SQL = """
+WITH inserted AS (
+    INSERT INTO api_logs ({columns})
+    VALUES ({values})
+    ON CONFLICT (request_id) DO NOTHING{returning}
+){ring}
+SELECT COUNT(*) FROM inserted
+"""
+
+_RETURNING = "\n    RETURNING id, timestamp AS logged_at"
+
 
 @functools.cache
-def _api_logs_insert_sql(columns: str, values: str, arg_count: int) -> tuple[str, str]:
-    """The plain and the fenced statement for one writer's column and value lists."""
-    plain = _PLAIN_INSERT_SQL.format(columns=columns, values=values)
+def _api_logs_insert_sql(
+    columns: str, values: str, arg_count: int, ring: bool = False
+) -> tuple[str, str]:
+    """The plain and the fenced statement for one writer's column and value lists.
+
+    With *ring*, each also stores the row's content in the content ring, from the
+    parameters after the row's own (and after the fence keys, when fenced).
+    """
+    if not ring:
+        plain = _PLAIN_INSERT_SQL.format(columns=columns, values=values)
+        fenced = _FENCED_INSERT_SQL.format(
+            table=ERASURE_FENCE_TABLE,
+            keys=arg_count + 1,
+            columns=columns,
+            values=values,
+            returning="",
+            ring="",
+        )
+        return plain, fenced
+    plain = _PLAIN_RING_INSERT_SQL.format(
+        columns=columns, values=values, returning=_RETURNING, ring=ring_ctes(arg_count + 1)
+    )
     fenced = _FENCED_INSERT_SQL.format(
-        table=ERASURE_FENCE_TABLE, keys=arg_count + 1, columns=columns, values=values
+        table=ERASURE_FENCE_TABLE,
+        keys=arg_count + 1,
+        columns=columns,
+        values=values,
+        returning=_RETURNING,
+        ring=ring_ctes(arg_count + 2),
     )
     return plain, fenced
 
@@ -314,14 +358,19 @@ async def insert_api_logs_row(
     values: str,
     args: Sequence[Any],
     fence_keys: Sequence[str],
+    content: LogContent | None = None,
 ) -> bool:
     """Insert one ``api_logs`` row, unless the erasure fence covers an account it names.
 
     The write protocol in the comment at the top of this module, in as few
     round trips as it allows: BEGIN, the shared locks in one statement, the
     fence check and the INSERT in the next, COMMIT. A row that names no account
-    (*fence_keys* empty) is one INSERT, in no transaction of its own. A
+    (*fence_keys* empty) is one statement, in no transaction of its own. A
     ``request_id`` already logged is left as it is (``ON CONFLICT DO NOTHING``).
+
+    *content* that goes to the content ring (:attr:`LogContent.in_ring`) is
+    stored by the same statement, only when it inserts the row: under the same
+    fence check, and never twice for one ``request_id``.
 
     Args:
         conn: an asyncpg connection. Inside a transaction already, the locks
@@ -330,17 +379,21 @@ async def insert_api_logs_row(
         values: their values, as SQL over the parameters ``$1`` ... ``$n``.
         args: the *n* parameters.
         fence_keys: from :func:`api_logs_fence_keys`.
+        content: the row's content, from
+            :meth:`serving.storage.log_content.LogContent.build`.
 
     Returns:
         True when a tombstone suppressed the row.
     """
-    plain, fenced = _api_logs_insert_sql(columns, values, len(args))
+    ring = content is not None and content.in_ring
+    ring_args = content.ring_params() if content is not None and ring else ()
+    plain, fenced = _api_logs_insert_sql(columns, values, len(args), ring)
     if not fence_keys:
-        await conn.execute(plain, *args)
+        await conn.execute(plain, *args, *ring_args)
         return False
     async with conn.transaction():
         await lock_fence_keys_shared(conn, list(fence_keys))
-        return bool(await conn.fetchval(fenced, *args, list(fence_keys)))
+        return bool(await conn.fetchval(fenced, *args, list(fence_keys), *ring_args))
 
 
 class ErasureFenceUnavailable(RuntimeError):

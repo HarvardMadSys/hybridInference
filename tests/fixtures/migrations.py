@@ -120,6 +120,20 @@ async def ensure_api_logs_tables(conn: Any) -> None:
     ledger = importlib.import_module("migrations.versions.0022_ledger_currency")
     for statement in (*ledger.API_LOG_STATEMENTS, *ledger.USAGE_STATEMENTS):
         await conn.execute(statement)
+    await ensure_content_ring(conn)
+
+
+async def ensure_content_ring(conn: Any) -> None:
+    """Build the content ring and ``api_logs_full`` on *conn*, as the migrations leave them.
+
+    For a test that builds ``api_logs`` in a schema of its own and writes, reads
+    or deletes request content: after every ``api_logs`` column it adds, since
+    the view lists the columns the table has.
+    """
+    for statement in importlib.import_module(
+        "migrations.versions.0044_api_log_content_ring"
+    ).STATEMENTS:
+        await conn.execute(statement)
 
 
 async def prepare_current_schema(conn: Any) -> None:

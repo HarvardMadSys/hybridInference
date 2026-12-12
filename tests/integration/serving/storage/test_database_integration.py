@@ -598,7 +598,7 @@ async def test_db_logger_accepts_routewise_metadata_with_nonfinite_values(
         row = await conn.fetchrow(
             """
             SELECT user_id, metadata, response, request_payload, tools
-            FROM api_logs WHERE request_id=$1
+            FROM api_logs_full WHERE request_id=$1
             """,
             "req-db-logger-routewise-inf",
         )

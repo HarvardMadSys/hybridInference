@@ -110,7 +110,7 @@ a migration would block request logging. The design record is
 
 | Group | Tables | Holds |
 |---|---|---|
-| Request history | `api_logs`, `api_stats_hourly`, `provider_hourly_*`, `request_volume_hourly`, `user_usage_daily*`, `daily_activity`, `admin_view_*` | One row per request (model, provider, tokens, latency, TTFT, status, cost), the hourly and daily rollups behind the dashboards, and cached results of the slowest admin views |
+| Request history | `api_logs`, `api_log_content`, `api_log_messages`, `api_log_tool_sets`, `api_stats_hourly`, `provider_hourly_*`, `request_volume_hourly`, `user_usage_daily*`, `daily_activity`, `admin_view_*` | One row per request (model, provider, tokens, latency, TTFT, status, cost), its content (see [Where request content is stored](#where-request-content-is-stored)), the hourly and daily rollups behind the dashboards, and cached results of the slowest admin views |
 | Public statistics | `public_stats_snapshots`, `api_log_retained_*` | The snapshots behind `GET /public-stats`, and totals kept for requests pruned from `api_logs`, without account ids |
 | Settings | `app_config`, `site_settings`, `config_*`, `routing_config_revisions` | Stored settings and documents, secrets included; runtime switches and the setup marker; and the counters that carry changes to every process. See [Settings and first-run setup](#settings-and-first-run-setup) |
 | Accounts and sign-in | `users`, `projects`, `api_keys`, `account_quotas`, `auth_sessions`, `browser_session*`, `login_events`, `email_verification_tokens`, `password_reset_tokens`, `identity_auth_codes`, `api_key_authorization_codes`, `application_accounts`, `phone_auth_*`, `user_two_factor`, `two_factor_recovery_codes`, `user_identities`, `sso_*`, `orgs`, `org_sso_connections`, `org_memberships` | Accounts, their projects and API keys with budgets and model allowlists, sessions, sign-in history, email verification and password reset links (each kept as the hash of its token), phone codes, authenticators and recovery codes, single sign-on identities, the [organizations](organizations.md) that own SSO connections with their members, the hashed one-time codes of [API key authorization](api-key-authorization.md), and the accounts applications had made for their users, by the hash of each user's handle |
@@ -169,8 +169,8 @@ a migration would block request logging. The design record is
 ## Request logging and privacy
 
 With `DB_STORE_FULL_CONTENT` at its default, `false`, the text is never written:
-`api_logs.prompt`, `api_logs.response` and `api_logs.request_payload` are
-`NULL`, and `/v1/responses` state is not stored. Token counts, cost, latency,
+the `prompt`, `response` and `request_payload` of every request are `NULL`, and
+`/v1/responses` state is not stored. The tool list is kept either way. Token counts, cost, latency,
 TTFT, the conversation's shape (`num_turns`, `num_user_turns`,
 `num_tool_calls`) and a fingerprint of the newest user message
 (`last_user_msg_chars`, `last_user_msg_entropy`, `last_user_msg_hash`) are
@@ -183,6 +183,64 @@ refused request (a 4xx other than 499) keeps at most 64 Ki characters of each
 part. On the chat routes the conversation is the messages and tools, which they
 read; a field they do not read, such as `system` or `input`, is part of the
 rest. `metadata.payload_truncated` marks a row that was cut.
+
+### Where request content is stored
+
+`api_logs` holds one row of metadata per request. Its content (the prompt, the
+response, the rest of the request body and the tool list) is in the
+[content ring](glossary.md#deployments), three tables beside it:
+
+| Table | One row per |
+|---|---|
+| `api_log_content` | request: the hashes of its messages in order (or its prompt text, when the prompt is not a list of messages), its response, the rest of its body and the hash of its tool list |
+| `api_log_messages` | message an account sent on one UTC day |
+| `api_log_tool_sets` | tool list an account sent on one UTC day |
+
+An agent resends its whole conversation with every request, so a message is
+stored once a day rather than once per request. The migrations split each table
+into 16 slots, one per UTC day number modulo 16.
+
+Read content through the `api_logs_full` view. It has the columns of `api_logs`,
+in the same order, and puts `prompt`, `response`, `request_payload` and `tools`
+back together; the prompt comes back byte for byte as `api_logs.prompt` held it.
+Rows logged before the content moved keep it in `api_logs` itself, and the view
+returns those unchanged:
+
+```sql
+SELECT request_id, prompt, response FROM api_logs_full WHERE request_id = '<request id>';
+```
+
+The view's other columns cost no more than reading `api_logs`; each content
+column costs a lookup per row, and the prompt one per message. Select content
+only for the rows you need.
+
+Permanently deleting an account removes its content and every message and tool
+list stored under it. A release from before the content ring keeps working on
+this schema after a rollback, but shows no content for the requests a newer
+release logged.
+
+### Keeping a fixed window of request logs
+
+The gateway deletes no request logs on its own. A deployment that keeps a fixed
+window runs a daily job that:
+
+1. archives the days it is about to delete, reading `api_logs_full` so the
+   archive has their content;
+2. deletes those days' rows from `api_logs`;
+3. calls `api_log_content_expire` with the first UTC day it keeps:
+
+```sql
+SELECT * FROM api_log_content_expire((now() AT TIME ZONE 'UTC')::date - 7);  -- keep 8 days
+```
+
+It returns a row for each slot it emptied, with the number of requests whose
+content it removed. The action is `truncate` when the slot held only earlier
+days: that writes almost no WAL, leaves nothing to vacuum and returns the space
+at once. It is `delete`, removing those days' rows one by one, when the slot
+also held a later day (no run for 16 days or more), when a reader was using the
+slot, and always for the slots of today and tomorrow, which request logging is
+filling. Keep at most 14 days, which leaves room for a missed run. Without the
+call, no content ever expires.
 
 ### Which session a request belongs to
 

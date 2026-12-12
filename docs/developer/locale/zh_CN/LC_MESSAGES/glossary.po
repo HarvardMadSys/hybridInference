@@ -379,6 +379,21 @@ msgid ""
 "in the admin console."
 msgstr "保存账号、API key 以及在管理控制台中所做的一切修改的 Postgres 表。"
 
+#: ../developer/glossary.md
+msgid "Content ring"
+msgstr "内容环（content ring）"
+
+#: ../developer/glossary.md
+msgid ""
+"The tables beside `api_logs` that hold each request's content, in 16 "
+"slots by UTC day, with each message and tool list stored once per "
+"account and day. Read it through the `api_logs_full` view. See [Where "
+"request content is stored](database.md#where-request-content-is-stored)."
+msgstr ""
+"`api_logs` 旁边保存每个请求内容的几张表，按 UTC 日分成 16 个槽，每条消息和每个工具列表在每个账号每天只存一次。通过 "
+"`api_logs_full` 视图读取。参见[请求内容存放在哪里](database.md#where-request-content-"
+"is-stored)。"
+
 #: ../developer/glossary.md:145
 msgid "Setting"
 msgstr "设置项（setting）"

@@ -22,6 +22,7 @@ from serving.storage import (
     alert_history_store,
     daily_activity_rollup,
     experiment_store,
+    log_content,
     user_activity,
     user_usage_rollup,
 )
@@ -35,6 +36,7 @@ from serving.storage.erasure_fence import (
     insert_api_logs_row,
     validate_or_init_fingerprint,
 )
+from serving.storage.log_content import LogContent, Prompt
 from serving.storage.payload_dedup import strip_duplicated_payload_keys
 from serving.storage.pools import history_read_connection
 from serving.storage.utils import (
@@ -326,11 +328,7 @@ class PostgresLogStore(LogStore):
             )
             if leftovers_cut:
                 sanitized_metadata = {**(sanitized_metadata or {}), "payload_truncated": True}
-            prompt_str = (
-                json.dumps(sanitized_prompt)
-                if isinstance(sanitized_prompt, list)
-                else str(sanitized_prompt)
-            )
+            stored_prompt = Prompt.of(sanitized_prompt)
             response_str = (
                 json.dumps(json_safe(sanitized_response))
                 if isinstance(sanitized_response, dict)
@@ -344,7 +342,7 @@ class PostgresLogStore(LogStore):
                 else None
             )
         else:
-            prompt_str = None
+            stored_prompt = None
             response_str = None
             request_payload_str = None
 
@@ -403,6 +401,18 @@ class PostgresLogStore(LogStore):
             user_id=_row_user_id,
             credential_owner_id=_row_credential_owner,
         )
+        # The text goes to the content ring, deduplicated within the account's
+        # day (serving.storage.log_content); the row's own content columns stay
+        # NULL, unless the row names two accounts.
+        content = LogContent.build(
+            user_id=_row_user_id,
+            credential_owner_id=_row_credential_owner,
+            prompt=stored_prompt,
+            response=response_str,
+            request_payload=request_payload_str,
+            tools=sanitized_tools,
+        )
+        prompt_col, response_col, request_payload_col, tools_col = content.row_columns()
 
         async with self.pool.acquire() as conn:
             fenced = await insert_api_logs_row(
@@ -410,6 +420,7 @@ class PostgresLogStore(LogStore):
                 columns=_LOG_COLUMNS,
                 values=_LOG_VALUES,
                 fence_keys=fence_keys,
+                content=content,
                 args=(
                     request_id,
                     model_id,
@@ -428,15 +439,15 @@ class PostgresLogStore(LogStore):
                     (usage or {}).get("cache_read_tokens"),
                     (usage or {}).get("cache_write_tokens"),
                     cost_usd,
-                    prompt_str,
-                    response_str,
-                    request_payload_str,
+                    prompt_col,
+                    response_col,
+                    request_payload_col,
                     status_code,
                     sanitized_error,
                     (sanitized_metadata or {}).get("user_id"),
                     (sanitized_metadata or {}).get("session_id"),
                     json.dumps(json_safe(sanitized_metadata)) if sanitized_metadata else None,
-                    json.dumps(json_safe(sanitized_tools)) if sanitized_tools else None,
+                    tools_col,
                     upstream_cost_usd,
                     num_turns,
                     num_user_turns,
@@ -1201,7 +1212,9 @@ class PostgresLogStore(LogStore):
         as it leaves them (``_common.MODEL_QUEUED_ERROR_PREFIX``). *batch*
         narrows it as the list's ``source`` filter does (see
         :meth:`LogStore.delete_recent_error_requests`).
-        Returns the deleted row count.
+        Returns the deleted row count. The rows' content in the content ring
+        (:mod:`serving.storage.log_content`) goes with them; messages and tool
+        lists they shared stay, to expire with their day.
 
         The days of ``user_usage_daily`` and ``daily_activity`` the deleted rows
         were counted in are dropped in the same transaction (``invalidate_days``):
@@ -1229,8 +1242,8 @@ class PostgresLogStore(LogStore):
                            OR status_code < 200 OR status_code >= 400)
                       AND (error IS NULL OR error NOT LIKE 'UpstreamModelQueued:%')
                       {source_sql}
-                    RETURNING timestamp
-                )
+                    RETURNING id, timestamp
+                ),{log_content.DELETED_ROWS_CONTENT_CTE}
                 SELECT COUNT(*) AS n,
                        COALESCE(
                            array_agg(DISTINCT (timestamp AT TIME ZONE 'UTC')::date),
@@ -1271,7 +1284,10 @@ class PostgresLogStore(LogStore):
         """Wipe ``api_logs``, ``user_usage_daily`` and ``email_broadcast_recipients`` for *user_id*.
 
         All DELETEs run in a single transaction.  Returns row counts parsed
-        from asyncpg command tags.  Retained public-stats language and client
+        from asyncpg command tags.  The account's request content goes too:
+        the rows' content in the content ring, and every message and tool list
+        stored under the account (:func:`log_content.purge_account`).
+        Retained public-stats language and client
         rows for the account are removed too, when those tables exist.
         ``user_usage_daily`` is the daily rollup of
         the user's ``api_logs`` rows, so it names the user too; it is purged
@@ -1337,22 +1353,26 @@ class PostgresLogStore(LogStore):
             await validate_or_init_fingerprint(conn, secret=self.fence_secret)
 
             purged = await conn.fetchrow(
-                """
+                f"""
                 WITH deleted AS (
                     DELETE FROM api_logs
                     WHERE user_id = $1 OR metadata->>'credential_owner_id' = $1
-                    RETURNING timestamp
-                )
+                    RETURNING id, timestamp
+                ),{log_content.DELETED_ROWS_CONTENT_CTE}
                 SELECT COUNT(*) AS n,
+                       (SELECT COUNT(*) FROM deleted_content) AS content_n,
                        COALESCE(
                            array_agg(DISTINCT (timestamp AT TIME ZONE 'UTC')::date)
                                FILTER (WHERE timestamp IS NOT NULL),
-                           '{}'
+                           '{{}}'
                        ) AS days
                 FROM deleted
                 """,
                 user_id,
             )
+            # The content ring keeps the account's messages and tool lists apart
+            # from any one row, and content whose row a prune already deleted.
+            ring_counts = await log_content.purge_account(conn, user_id)
             usage_count: int | None
             try:
                 # Savepoint, like the recipients below: without the table there
@@ -1429,6 +1449,9 @@ class PostgresLogStore(LogStore):
                 recipients_count = None
 
         counts = {"api_logs": int(purged["n"])}
+        if ring_counts:
+            ring_counts["api_log_content"] += int(purged["content_n"])
+            counts.update(ring_counts)
         if usage_count is not None:
             counts["user_usage_daily"] = usage_count
         if history_count is not None:

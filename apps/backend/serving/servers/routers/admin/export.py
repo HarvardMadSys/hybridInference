@@ -340,6 +340,9 @@ async def _export_response(
     content_cols = (
         ", l.prompt, l.response, l.tools, l.metadata, l.request_payload" if include_content else ""
     )
+    # The content is in the content ring, which api_logs_full puts back; an
+    # export without it reads the table itself.
+    source = "api_logs_full" if include_content else "api_logs"
     # A research export names each account by its id alone: an account's name
     # and email are direct identifiers, which a dataset that may be shared
     # should not carry. The record keeps both fields, empty.
@@ -411,7 +414,7 @@ async def _export_response(
                         l.prompt_tokens, l.completion_tokens, l.reasoning_tokens,
                         l.cache_read_tokens, l.cache_write_tokens, l.total_tokens,
                         l.cost_usd, l.error, l.batch_job_id{content_cols}
-                    FROM api_logs l
+                    FROM {source} l
                     LEFT JOIN users u ON u.id = l.user_id
                     {local_where}
                     ORDER BY l.timestamp DESC, l.request_id DESC

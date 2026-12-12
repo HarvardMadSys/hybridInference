@@ -3364,7 +3364,8 @@ class LogStore(ABC):
         that is missing or outside the 2xx/3xx success range — which includes
         client disconnects (status 499) — less the upstream's "model queued"
         answers (``error`` starting ``UpstreamModelQueued:``), which are a wait,
-        not an error. Returns the number of deleted rows.
+        not an error. Returns the number of deleted rows. Their content in the
+        content ring goes with them (:mod:`serving.storage.log_content`).
 
         *batch* narrows it by who ran the request, as the list's ``source``
         filter does: None deletes every source's errors, False only those of
@@ -3384,7 +3385,8 @@ class LogStore(ABC):
         """Permanently delete LogStore-owned rows for a user.
 
         Wipes ``api_logs``, ``experiment_results`` and
-        ``email_broadcast_recipients`` rows referencing *user_id*.  Returns
+        ``email_broadcast_recipients`` rows referencing *user_id*, and the
+        account's request content in the content ring.  Returns
         ``{table_name: row_count}`` (implementations that cannot return
         per-statement counts may return ``{}``).
 

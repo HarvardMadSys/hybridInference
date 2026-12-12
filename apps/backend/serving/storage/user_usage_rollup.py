@@ -142,7 +142,11 @@ def _text_array(values: tuple[str, ...]) -> str:
 
 
 # What a day stores per user: ``(column, aggregate over api_logs rows as l)``.
-# The fill and every live part of a read use these same expressions.
+# The fill and every live part of a read use these same expressions. They read
+# ``l`` from ``api_logs_full`` (:data:`METRICS_SOURCE`): ``early_ask_requests``
+# needs the tool list, which the content ring holds for rows the gateway wrote
+# since it moved there. Changing an expression's text changes the fingerprint
+# below and has every stored day counted again, so the source changes instead.
 METRICS: tuple[tuple[str, str], ...] = (
     ("request_count", "COUNT(*)"),
     ("total_tokens", "COALESCE(SUM(l.total_tokens), 0)"),
@@ -167,6 +171,10 @@ METRICS: tuple[tuple[str, str], ...] = (
 )
 _COLUMNS = [column for column, _ in METRICS]
 _AGGREGATES = ", ".join(expression for _, expression in METRICS)
+
+#: Where :data:`METRICS` read their rows. The view costs nothing beyond
+#: ``api_logs`` for the columns other than the tool list.
+METRICS_SOURCE = "api_logs_full"
 
 # Fingerprint of :data:`METRICS`, recorded with each counted day. Any change to
 # what a day stores changes it, and the days counted before are filled again.
@@ -261,19 +269,31 @@ def metrics_sql(user_match: str) -> str:
     joined plainly, answered with a scan of the whole table.
     """
     return _summed_sql(
-        user_match, _COLUMNS, _AGGREGATES, f"c.definition = {_CURRENT}", _GAP_RUNS_SQL
+        user_match,
+        _COLUMNS,
+        _AGGREGATES,
+        f"c.definition = {_CURRENT}",
+        _GAP_RUNS_SQL,
+        source=METRICS_SOURCE,
     )
 
 
 def _summed_sql(
-    user_match: str, columns: Iterable[str], aggregates: str, covered: str, gap_runs: str
+    user_match: str,
+    columns: Iterable[str],
+    aggregates: str,
+    covered: str,
+    gap_runs: str,
+    *,
+    source: str = "api_logs",
 ) -> str:
     """All-time sums of *columns* per matching user, as :func:`metrics_sql` describes.
 
     The stored days are those whose coverage row (alias ``c``) meets *covered*.
-    Counted live with *aggregates*, one expression per column: the days from
-    the settled one on, the rows without a timestamp, and the runs of
-    *gap_runs*, which must be exactly the earlier days *covered* leaves out.
+    Counted live with *aggregates*, one expression per column, over *source*
+    rows: the days from the settled one on, the rows without a timestamp, and
+    the runs of *gap_runs*, which must be exactly the earlier days *covered*
+    leaves out.
     """
     columns = list(columns)
     stored_columns = ", ".join(f"d.{column}" for column in columns)
@@ -287,12 +307,12 @@ FROM (
     WHERE d.user_id {user_match} AND d.day < {SETTLED_DAY_SQL}
     UNION ALL
     SELECT l.user_id, {aggregates}
-    FROM api_logs l
+    FROM {source} l
     WHERE l.user_id {user_match} AND l.timestamp >= {_day_start(SETTLED_DAY_SQL)}
     GROUP BY l.user_id
     UNION ALL
     SELECT l.user_id, {aggregates}
-    FROM api_logs l
+    FROM {source} l
     WHERE l.user_id {user_match} AND l.timestamp IS NULL
     GROUP BY l.user_id
     UNION ALL
@@ -300,7 +320,7 @@ FROM (
     FROM ({gap_runs}) gap
     CROSS JOIN LATERAL (
         SELECT l.user_id, {aggregates}
-        FROM api_logs l
+        FROM {source} l
         WHERE l.user_id {user_match}
           AND l.timestamp >= {_day_start("gap.first_day")}
           AND l.timestamp < {_day_start("gap.end_day")}
@@ -368,7 +388,7 @@ NO_JIT_SQL = "SET LOCAL jit = off"
 _FILL_DAY_SQL = f"""
 INSERT INTO user_usage_daily (user_id, day, {", ".join(_FILL_COLUMNS)})
 SELECT l.user_id, $1::date, {_FILL_AGGREGATES}
-FROM api_logs l
+FROM {METRICS_SOURCE} l
 WHERE l.timestamp >= {_day_start("$1::date")}
   AND l.timestamp < {_day_start("$1::date + 1")}
   AND l.user_id IS NOT NULL

@@ -2073,7 +2073,8 @@ async def admin_get_recent_request_content(
 
     Used to lazy-load the expanded view in the admin Recent Requests panel so
     the list endpoint doesn't have to ship those potentially large columns
-    for rows the admin never expands.
+    for rows the admin never expands. Read from ``api_logs_full``, which puts
+    back the content the content ring holds (:mod:`serving.storage.log_content`).
 
     Requires: Admin authentication (JWT or ADMIN_TOKEN)
     """
@@ -2082,7 +2083,7 @@ async def admin_get_recent_request_content(
 
     async with db_logger.pool.acquire() as conn:
         row = await conn.fetchrow(
-            "SELECT prompt, response FROM api_logs WHERE request_id = $1 LIMIT 1",
+            "SELECT prompt, response FROM api_logs_full WHERE request_id = $1 LIMIT 1",
             request_id,
         )
 

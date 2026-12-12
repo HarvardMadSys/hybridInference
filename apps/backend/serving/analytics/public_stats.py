@@ -262,9 +262,10 @@ GROUP BY 1, 2, 3
 # read from the first request that carried it (the shortest history), and the
 # text of that message. ``{valid_json}`` guards the jsonb cast where the server
 # can check it (PostgreSQL 16+), so one plain-text prompt that starts with "["
-# cannot fail the week. The prompt is cast once, in the lateral subquery, and
-# both the array check and the message search read that value; ``OFFSET 0``
-# keeps the planner from folding the cast back into each of them.
+# cannot fail the week. The prompt comes from ``api_logs_full``, which rebuilds
+# it from the content ring, once per row: ``OFFSET 0`` keeps each lateral
+# subquery whole, so neither the rebuild nor the cast is folded back into every
+# place that reads its value.
 LANGUAGE_SAMPLE_SQL = f"""
 WITH candidates AS (
   SELECT user_id, last_user_msg_hash AS h, MIN(id) AS id
@@ -297,7 +298,7 @@ SELECT p.user_id, (
   LIMIT 1
 ) AS text
 FROM picked p
-JOIN api_logs l ON l.id = p.id
+CROSS JOIN LATERAL (SELECT f.prompt FROM api_logs_full f WHERE f.id = p.id OFFSET 0) l
 CROSS JOIN LATERAL (
   SELECT CASE WHEN {{valid_json}} THEN l.prompt::jsonb END AS doc OFFSET 0
 ) d

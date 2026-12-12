@@ -81,6 +81,8 @@ _KINDS = (
     ("SELECT 1 FROM erasure_fence", "fence check"),
     ("WITH fence AS", "fence check and insert"),
     ("INSERT INTO api_logs", "insert"),
+    # The insert with the row's content for the content ring, in one statement.
+    ("WITH inserted AS", "insert"),
 )
 
 
