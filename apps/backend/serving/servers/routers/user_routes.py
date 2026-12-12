@@ -42,6 +42,7 @@ from serving.model_access import route_canonical_model_id
 from serving.quota import DEFAULT_DAILY_QUOTA_USD
 from serving.schemas import ModelList
 from serving.schemas_auth import (
+    ActiveHoursResponse,
     APIKeyCreateRequest,
     APIKeyDeleteResponse,
     APIKeyListItem,
@@ -92,7 +93,7 @@ from serving.servers.deps import (
 )
 from serving.servers.routers.models import _build_model_list_async
 from serving.servers.routers.reauth import confirm_account_owner
-from serving.storage import user_activity
+from serving.storage import user_active_hours, user_activity
 from serving.storage.base import USER_PREFERENCES_MAX_BYTES, PasswordChangedError
 from serving.storage.utils import coerce_json_object
 from serving.user_tags import (
@@ -1549,6 +1550,33 @@ async def get_usage_activity(
         else UsageStats(**_usage_stats_fields(activity["previous"])),
         breakdown=None if breakdown is None else UsageActivityBreakdown.model_validate(breakdown),
     )
+
+
+@router.get("/usage/active-hours", response_model=ActiveHoursResponse)
+async def get_usage_active_hours(
+    period: Literal["7d", "30d", "90d"] = "30d",
+    tz: str = user_active_hours.DEFAULT_TIMEZONE,
+    current_user=Depends(get_current_user),
+    log_store=Depends(get_log_store),
+) -> ActiveHoursResponse:
+    """Get when the user is active: their requests by weekday and hour of the day.
+
+    Counts the requests of the last 7, 30 or 90 local dates, today included,
+    by the weekday and hour of time zone *tz* (an IANA name, normally the
+    browser's own) they were made at, and how many clock hours and dates had
+    any. Only the requests' times are read. ``timezone`` says the zone the
+    hours were counted in: UTC when *tz* is not spelled as an IANA name or the
+    gateway's database does not know it. The figures are null when they could
+    not be read in time. A history read
+    (:func:`serving.storage.pools.history_read_connection`): when it cannot
+    start in time, the answer is a 503 with ``Retry-After``.
+    """
+    if not log_store:
+        raise HTTPException(status_code=500, detail="Database not available")
+    hours = await log_store.get_user_active_hours(
+        current_user["user_id"], user_active_hours.PERIOD_DAYS[period], tz
+    )
+    return ActiveHoursResponse.model_validate(hours)
 
 
 @router.patch("/profile", response_model=UserInfo)

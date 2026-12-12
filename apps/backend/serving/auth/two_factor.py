@@ -22,7 +22,7 @@ This module is the arithmetic and the policy that needs no database:
 
 The rows live in ``user_two_factor``, ``two_factor_recovery_codes`` and two
 columns of ``auth_sessions`` (migration ``0019_two_factor``); the routes are in
-``serving.servers.routers.two_factor_routes``. Operators: ``docs/developer/deployment.md``
+``serving.servers.routers.two_factor_routes``. Operators: ``docs/operator/deployment.md``
 (Requiring two-factor authentication of administrators).
 """
 

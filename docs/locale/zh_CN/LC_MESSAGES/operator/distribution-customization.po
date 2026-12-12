@@ -1,0 +1,559 @@
+# Chinese translations for HybridInference developer documentation.
+#, fuzzy
+msgid ""
+msgstr ""
+"Project-Id-Version:  HybridInference\n"
+"Report-Msgid-Bugs-To: EMAIL@ADDRESS\n"
+"POT-Creation-Date: 2026-12-12 16:37+0000\n"
+"PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
+"Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
+"Language: zh_CN\n"
+"Language-Team: zh_CN <LL@li.org>\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Generated-By: Babel 2.18.0\n"
+
+#: ../operator/distribution-customization.md:1
+msgid "Distribution customization"
+msgstr "发行版定制"
+
+#: ../operator/distribution-customization.md:3
+msgid ""
+"A [distribution](../glossary.md#deployments) is one deployment of "
+"HybridInference. It has its own code, assets and Compose settings, plus "
+"the application settings it keeps in the database, such as its name, "
+"branding, models and feature switches. If you're setting one up, this "
+"page helps you decide how far to customize it, shows you the site "
+"configuration document, and walks you through an upgrade."
+msgstr ""
+"[发行版](../glossary.md#deployments)是 HybridInference 的一个部署。它有自己的代码、静态资源和 "
+"Compose "
+"设置，加上保存在数据库中的应用设置，例如名称、品牌、模型和功能开关。如果你正在搭建一个发行版，本页帮你决定定制到什么程度，介绍站点配置文档，并带你走一遍升级。"
+
+#: ../operator/distribution-customization.md:10
+msgid ""
+"Out of the box, the standard application gives you home, account and "
+"terms pages, a dashboard, API-key management, the Playground, request "
+"history and the admin console. Pick the smallest kind of customization "
+"that covers what you need; the **Cost** column below shows what each kind"
+" takes to apply. To see the standard site running locally, try the "
+"[Quickstart](router-tutorial.md)."
+msgstr ""
+"标准应用开箱即带首页、账号页和条款页，以及控制台首页、API key "
+"管理、Playground、请求历史和管理控制台。请选择能满足需求的最小定制方式；下表的 **Cost** "
+"列说明了每种方式生效需要付出什么。想在本地看看标准站点的运行效果，请试试[快速上手](router-tutorial.md)。"
+
+#: ../operator/distribution-customization.md
+#: ../operator/distribution-customization.md:16
+msgid "What you can customize"
+msgstr "可以定制什么"
+
+#: ../operator/distribution-customization.md
+msgid "Where"
+msgstr "在哪里改"
+
+#: ../operator/distribution-customization.md
+msgid "Cost"
+msgstr "代价"
+
+#: ../operator/distribution-customization.md
+msgid ""
+"Site name, public URL, support email, and feature restrictions such as "
+"public registration and RAG"
+msgstr "站点名称、公开 URL、支持邮箱，以及公开注册、RAG 等功能限制"
+
+#: ../operator/distribution-customization.md
+msgid "`SITE_CONFIGURATION` in Admin"
+msgstr "Admin 中的 `SITE_CONFIGURATION`"
+
+#: ../operator/distribution-customization.md
+msgid "Applies on settings refresh"
+msgstr "设置刷新时应用"
+
+#: ../operator/distribution-customization.md
+msgid "Logo, favicon, links, API example, team and sponsors, data-policy notice"
+msgstr "Logo、favicon、链接、API 示例、团队与赞助方、数据政策说明"
+
+#: ../operator/distribution-customization.md
+msgid ""
+"`SITE_BRANDING` in Admin; optional images mounted through "
+"`SITE_ASSETS_DIR`"
+msgstr "Admin 中的 `SITE_BRANDING`；可选的图片通过 `SITE_ASSETS_DIR` 挂载"
+
+#: ../operator/distribution-customization.md
+msgid ""
+"Research consent: the research version of the default terms, with "
+"confirmations for research participation and data sharing, asked at sign-"
+"up and at the next sign-in of an account that has not given it"
+msgstr "研究同意：默认条款的研究版本，并附带对参与研究和数据共享的确认；注册时询问，尚未同意的账号在下次登录时询问"
+
+#: ../operator/distribution-customization.md
+msgid ""
+"`signup_research_consent` in Admin, on the Sign-up tab; the "
+"`SIGNUP_RESEARCH_CONSENT` environment variable seeds it"
+msgstr ""
+"Admin 注册标签页中的 `signup_research_consent`；环境变量 `SIGNUP_RESEARCH_CONSENT` "
+"为其提供初始值"
+
+#: ../operator/distribution-customization.md
+msgid "Models, endpoints, aliases, weights and router settings"
+msgstr "模型、端点、别名、权重和 router 设置"
+
+#: ../operator/distribution-customization.md
+msgid ""
+"Admin Routing, `MODEL_CATALOG` and `ROUTING_POLICY` (see "
+"[Configuration](configuration.md))"
+msgstr "Admin Routing、`MODEL_CATALOG` 和 `ROUTING_POLICY`（见[配置](configuration.md)）"
+
+#: ../operator/distribution-customization.md
+msgid ""
+"Catalog and policy changes need a backend restart; route edits apply "
+"online"
+msgstr "目录和策略的修改需要重启后端；路由编辑在线生效"
+
+#: ../operator/distribution-customization.md
+msgid "Cloud Agent link and `/agents` proxy"
+msgstr "Cloud Agent 链接和 `/agents` 代理"
+
+#: ../operator/distribution-customization.md
+msgid ""
+"Frontend environment: `AGENT_PUBLIC_URL`, `AGENT_WEB_INTERNAL_URL`, "
+"`AGENT_CONTROL_PLANE_INTERNAL_URL`"
+msgstr "前端环境变量：`AGENT_PUBLIC_URL`、`AGENT_WEB_INTERNAL_URL`、`AGENT_CONTROL_PLANE_INTERNAL_URL`"
+
+#: ../operator/distribution-customization.md
+msgid "Recreate the frontend container"
+msgstr "重建前端容器"
+
+#: ../operator/distribution-customization.md
+msgid "Link to another deployment's OpenInfra page"
+msgstr "链接到另一个部署的 OpenInfra 页面"
+
+#: ../operator/distribution-customization.md
+msgid "Frontend environment: `OPENINFRA_PUBLIC_URL`"
+msgstr "前端环境变量：`OPENINFRA_PUBLIC_URL`"
+
+#: ../operator/distribution-customization.md
+msgid ""
+"The home page, the frame and wording of the account pages, the legal text"
+" and sign-up confirmations, public page titles and language"
+msgstr "首页、账号页的外框和措辞、法律文本和注册确认项、公开页面的标题和语言"
+
+#: ../operator/distribution-customization.md
+msgid "A [Site UI module](../developer/site-ui-modules.md)"
+msgstr "[Site UI 模块](../developer/site-ui-modules.md)"
+
+#: ../operator/distribution-customization.md
+msgid "Build a frontend image with the module"
+msgstr "构建包含模块的前端镜像"
+
+#: ../operator/distribution-customization.md
+msgid "Adapters, Cloud Agent access rules and quota reporting"
+msgstr "adapter、Cloud Agent 访问规则和额度上报"
+
+#: ../operator/distribution-customization.md
+msgid ""
+"[Backend extensions](../developer/backend-extensions.md) listed in "
+"`BACKEND_EXTENSIONS`"
+msgstr "列在 `BACKEND_EXTENSIONS` 中的[后端扩展](../developer/backend-extensions.md)"
+
+#: ../operator/distribution-customization.md
+msgid "Restart the backend; rebuild if the code is packaged in the image"
+msgstr "重启后端；如果代码打包在镜像中，则需重新构建"
+
+#: ../operator/distribution-customization.md
+msgid "Extra routes, a different console layout, a new authentication flow"
+msgstr "新增路由、不同的控制台布局、新的认证流程"
+
+#: ../operator/distribution-customization.md
+msgid "Application source, in upstream or a fork you maintain"
+msgstr "应用源码，在上游或你维护的 fork 中修改"
+
+#: ../operator/distribution-customization.md
+msgid "Rebuild the affected images; outside Site UI API v1"
+msgstr "重新构建受影响的镜像；不在 Site UI API v1 的范围内"
+
+#: ../operator/distribution-customization.md:30
+msgid ""
+"Configuration can't change the console's theme, sidebar or layout. A "
+"navigation link also doesn't create the page it points to: you have to "
+"provide that page yourself."
+msgstr "配置无法改变控制台的主题、侧边栏或布局。导航链接也不会创建它指向的页面：那个页面需要你自己提供。"
+
+#: ../operator/distribution-customization.md:34
+msgid ""
+"A Site UI module ships inside the console image. Its components, "
+"stylesheet and wording travel with the image, never through `/site-"
+"config`, so the pinned pair of source commits decides what a running "
+"image shows. Its dependencies come from the application's lockfile; the "
+"gateway doesn't use a module's own `node_modules`."
+msgstr ""
+"Site UI 模块随控制台镜像一起发布。它的组件、样式表和文案都在镜像里，从不经由 `/site-config` "
+"下发，因此运行中的镜像显示什么，由钉住的那一对源码提交决定。它的依赖来自应用的 lockfile；网关不会使用模块自带的 "
+"`node_modules`。"
+
+#: ../operator/distribution-customization.md:40
+msgid "Research consent"
+msgstr "研究同意"
+
+#: ../operator/distribution-customization.md:42
+msgid ""
+"While `signup_research_consent` is on, the gateway refuses a sign-up "
+"without research consent and records the consent with the account. An "
+"account that hasn't consented is asked at its next console sign-in, "
+"before it can open any page but Admin, and is signed out if it declines. "
+"That covers:"
+msgstr ""
+"开启 `signup_research_consent` "
+"时，网关会拒绝未给出研究同意的注册，并把同意记录在账号上。尚未同意的账号会在下一次登录控制台时被询问，在此之前除 Admin "
+"外打不开任何页面；拒绝则会被退出登录。这适用于："
+
+#: ../operator/distribution-customization.md:47
+msgid ""
+"accounts that signed up while the setting was off, or before the gateway "
+"recorded consent;"
+msgstr "在该设置关闭期间、或在网关开始记录同意之前注册的账号；"
+
+#: ../operator/distribution-customization.md:49
+msgid "accounts that single sign-on or first-run setup created."
+msgstr "由单点登录或首次运行设置创建的账号。"
+
+#: ../operator/distribution-customization.md:51
+msgid ""
+"API keys keep working either way. Consent is recorded once and carries no"
+" terms version. Nothing withdraws it, and changing the research terms "
+"doesn't ask accounts that have already consented to consent again."
+msgstr "无论如何，API key 都照常可用。同意只记录一次，不带条款版本。没有任何操作会撤回它，修改研究条款也不会让已经同意的账号再次同意。"
+
+#: ../operator/distribution-customization.md:55
+msgid ""
+"To build a research dataset, export from Admin → Recent Requests with "
+"**Research consent only** (`research_consent=true` on "
+"`/admin/export/requests`). The export then includes only the requests "
+"each account sent at or after its consent, so an account that never "
+"consented, and anything it sent before, stays out. Each account appears "
+"by its id alone, without its name or email."
+msgstr ""
+"制作研究数据集时，请在 Admin → Recent Requests 中勾选 **Research consent only** 后导出（即 "
+"`/admin/export/requests` 的 "
+"`research_consent=true`）。导出只包含每个账号在同意之时及之后发送的请求，因此从未同意的账号，以及账号在同意之前发送的任何内容，都不会被导出。导出中只用"
+" id 标识账号，不含其名称或邮箱。"
+
+#: ../operator/distribution-customization.md:61
+msgid "Configuration-only customization"
+msgstr "只改配置"
+
+#: ../operator/distribution-customization.md:63
+msgid ""
+"Keep container wiring and assets in your deployment's own repository, and"
+" edit application settings in Admin; the configuration backup includes "
+"them. The JSON examples in `config/examples/` are for you to copy or "
+"import. The gateway never uses them as runtime defaults."
+msgstr ""
+"把容器编排和静态资源放在你的部署自己的仓库中，在 Admin 中编辑应用设置；配置备份会包含这些设置。`config/examples/` 中的 "
+"JSON 示例供你复制或导入。网关从不把它们当作运行时默认值。"
+
+#: ../operator/distribution-customization.md:68
+msgid "The distribution manifest"
+msgstr "发行版 manifest"
+
+#: ../operator/distribution-customization.md:70
+msgid ""
+"The distribution manifest is the `SITE_CONFIGURATION` setting: a JSON "
+"document with your deployment's identity, public site and feature policy."
+" **Admin → Settings → General → Site & features** edits it as a form, "
+"with a switch for each feature below; its **JSON** view shows the whole "
+"document."
+msgstr ""
+"发行版 manifest 就是 `SITE_CONFIGURATION` 设置项：一份 JSON "
+"文档，包含你的部署的身份、公开站点和功能策略。**Admin → Settings → General → Site & features** "
+"以表单编辑它，下文的每项功能都有一个开关；它的 **JSON** 视图显示整份文档。"
+
+#: ../operator/distribution-customization.md:85
+msgid ""
+"`features.public_signup: false` closes sign-up in both the API and the "
+"console, whatever the ordinary sign-up switch says."
+msgstr "`features.public_signup: false` 会同时在 API 和控制台中关闭注册，无论普通的注册开关如何设置。"
+
+#: ../operator/distribution-customization.md:87
+msgid "`features.rag: false` turns off the RAG endpoints."
+msgstr "`features.rag: false` 会关闭 RAG 端点。"
+
+#: ../operator/distribution-customization.md:88
+msgid ""
+"`features.organizations: false` turns organizations off: **Admin → "
+"Organizations**, the organization console and their API routes, which "
+"then answer 404. Admin refuses the change while an organization exists; "
+"see [Turn organizations off](organizations.md#turn-organizations-off)."
+msgstr ""
+"`features.organizations: false` 会关闭机构功能：**Admin → "
+"Organizations**、机构控制台以及它们的 API 路由，这些路由随后返回 404。只要还有机构存在，Admin "
+"就会拒绝这项修改；见[关闭机构功能](organizations.md#turn-organizations-off)。"
+
+#: ../operator/distribution-customization.md:92
+msgid ""
+"`features.openinfra: true` publishes, at `/openinfra`, the GPU fleet and "
+"engine metrics that OpenInfra reporters collect. Collecting is controlled"
+" separately, by the `OPENINFRA_INGEST_TOKEN` setting; see "
+"[OpenInfra](openinfra.md)."
+msgstr ""
+"`features.openinfra: true` 会在 `/openinfra` 公开 OpenInfra 上报程序收集的 GPU "
+"集群和推理引擎指标。数据收集另由 `OPENINFRA_INGEST_TOKEN` 设置项控制；见 "
+"[OpenInfra](openinfra.md)。"
+
+#: ../operator/distribution-customization.md:96
+msgid ""
+"`features.public_stats: true` publishes usage statistics; see [Public "
+"usage statistics](#public-usage-statistics)."
+msgstr "`features.public_stats: true` 会公开用量统计；见[公开用量统计](#public-usage-statistics)。"
+
+#: ../operator/distribution-customization.md:98
+msgid ""
+"`accounting.currency` defaults to `USD`. Switching to `CNY` needs an "
+"offline ledger migration first, and once the gateway runs on a ledger "
+"Admin refuses the change; see [Accounting Currency](accounting.md)."
+msgstr ""
+"`accounting.currency` 默认为 `USD`。改为 `CNY` 之前需要先做一次离线账本迁移；网关一旦在账本上运行，Admin "
+"就会拒绝这项修改；见[记账货币](accounting.md)。"
+
+#: ../operator/distribution-customization.md:102
+msgid ""
+"The document doesn't accept file paths. For the rest of the "
+"configuration, use the `MODEL_CATALOG` setting (**Admin → Routing → "
+"Models**) and the `ROUTING_POLICY`, `ALERT_RULES` and `SITE_BRANDING` "
+"settings (under **Advanced settings** on the **Routing**, **Alerts** and "
+"**General** tabs of **Admin → Settings**). Router selection belongs to "
+"each model in the catalog."
+msgstr ""
+"该文档不接受文件路径。其余配置请使用 `MODEL_CATALOG` 设置项（**Admin → Routing → Models**），以及 "
+"`ROUTING_POLICY`、`ALERT_RULES` 和 `SITE_BRANDING` 设置项（位于 **Admin → "
+"Settings** 中 **Routing**、**Alerts** 和 **General** 标签页的 **Advanced "
+"settings** 下）。router 的选择属于目录中的每个模型。"
+
+#: ../operator/distribution-customization.md:108
+msgid "Public usage statistics"
+msgstr "公开用量统计"
+
+#: ../operator/distribution-customization.md:110
+msgid ""
+"With `features.public_stats: true`, schedule `python -m "
+"serving.analytics.public_stats` to build the statistics. Run it with the "
+"backend's environment, `DB_*` and `BACKEND_EXTENSIONS` included, for "
+"example through `docker compose exec backend`. Without a stored model "
+"catalog, its snapshot has no per-model section."
+msgstr ""
+"开启 `features.public_stats: true` 后，请定时运行 `python -m "
+"serving.analytics.public_stats` 来生成统计。运行时要带上后端的环境，包括 `DB_*` 和 "
+"`BACKEND_EXTENSIONS`，例如通过 `docker compose exec "
+"backend`。没有已保存的模型目录时，它生成的快照不含按模型统计的部分。"
+
+#: ../operator/distribution-customization.md:116
+msgid ""
+"The charts and the headline numbers start at the oldest log the retained "
+"tables hold; `--weeks N` limits the charts to the last N weeks. To count "
+"rows pruned before those tables existed, stream their `api_logs` archives"
+" through `python -m serving.analytics.public_stats_backfill`. It refuses "
+"any range it would count twice."
+msgstr ""
+"图表和顶部的数字都从保留表中最早的日志开始；`--weeks N` 可让图表只覆盖最近 N 周。若要统计这些表出现之前就已删除的行，把它们的 "
+"`api_logs` 归档通过 `python -m serving.analytics.public_stats_backfill` "
+"读入。任何会被重复统计的范围它都会拒绝。"
+
+#: ../operator/distribution-customization.md:122
+msgid "Activating a manifest"
+msgstr "启用 manifest"
+
+#: ../operator/distribution-customization.md:124
+msgid ""
+"Save the form or the document in Admin Settings. It applies when backend "
+"settings refresh, normally within ten seconds. The gateway doesn't import"
+" an old YAML manifest: store its settings as this document instead, as "
+"[the upgrade notes](configuration.md#model-and-routing-documents-in-the-"
+"database) describe."
+msgstr ""
+"在 Admin Settings 中保存表单或该文档。后端刷新设置时它就会生效，通常在十秒以内。网关不会导入旧的 YAML "
+"manifest：请按照[升级说明](configuration.md#model-and-routing-documents-in-the-"
+"database)，把其中的设置改存为这份文档。"
+
+#: ../operator/distribution-customization.md:130
+msgid ""
+"If the stored document stops validating, the gateway passes over it and "
+"plays safe until an administrator corrects it:"
+msgstr "如果保存的文档不再通过校验，网关会跳过它，并在管理员修正之前采取保守做法："
+
+#: ../operator/distribution-customization.md:133
+msgid "the explicit `SITE_*` settings and then neutral defaults apply;"
+msgstr "先采用显式的 `SITE_*` 设置项，再采用中性的默认值；"
+
+#: ../operator/distribution-customization.md:134
+msgid "public sign-up is closed;"
+msgstr "关闭公开注册；"
+
+#: ../operator/distribution-customization.md:135
+msgid "the RAG endpoints answer `503`;"
+msgstr "RAG 端点返回 `503`；"
+
+#: ../operator/distribution-customization.md:136
+msgid "the console reports the configuration as incomplete."
+msgstr "控制台报告配置不完整。"
+
+#: ../operator/distribution-customization.md:138
+msgid "Identity, and what the manifest must not contain"
+msgstr "站点信息，以及 manifest 里不能放什么"
+
+#: ../operator/distribution-customization.md:140
+#, python-brace-format
+msgid ""
+"The site configuration and branding documents are public, so keep "
+"credentials out of them. The site configuration refuses any credential, "
+"even a `${NAME}` reference. Explicit `SITE_*` settings, such as "
+"`SITE_NAME` and `SITE_SUPPORT_EMAIL`, win over the documents. A "
+"deployment that sets neither is neutral."
+msgstr ""
+"站点配置和品牌文档都是公开的，所以不要在其中放入凭据。站点配置会拒绝任何凭据，即使是 `${NAME}` 引用。显式的 `SITE_*` "
+"设置项（例如 `SITE_NAME` 和 `SITE_SUPPORT_EMAIL`）优先于这两份文档。两者都没有设置的部署是中性的。"
+
+#: ../operator/distribution-customization.md:146
+msgid ""
+"`SITE_QUOTA_NOTE` has no document field. Set it to change what users are "
+"told when they run out of quota or ask for more, in the dashboard and in "
+"the `429` message. It replaces \"Need more quota? Email "
+"`SITE_SUPPORT_EMAIL` and explain your use case.\" A deployment that "
+"raises and lowers quotas with load, for example, can say so here. The "
+"note is shown as written in every language, so write it in your users' "
+"language."
+msgstr ""
+"`SITE_QUOTA_NOTE` 没有对应的文档字段。设置它可以改变用户额度用完或想要更多额度时，控制台和 `429` "
+"消息告诉他们的内容。它会取代“Need more quota? Email `SITE_SUPPORT_EMAIL` and explain "
+"your use case.”。例如，按负载调高调低额度的部署可以在这里说明。无论界面是哪种语言，它都按原文显示，所以请用你的用户所用的语言来写。"
+
+#: ../operator/distribution-customization.md:153
+msgid "Runtime branding"
+msgstr "运行时品牌配置"
+
+#: ../operator/distribution-customization.md:155
+msgid ""
+"Set the `SITE_BRANDING` document in Admin Settings; "
+"`config/examples/branding.example.json` shows its shape. The console "
+"reads it from `/site-config`, so a change needs no new image. You can "
+"mount public images read-only through `SITE_ASSETS_DIR`."
+msgstr ""
+"在 Admin Settings 中设置 `SITE_BRANDING` 文档；其结构见 "
+"`config/examples/branding.example.json`。控制台从 `/site-config` "
+"读取它，因此修改后无需新镜像。你可以通过 `SITE_ASSETS_DIR` 以只读方式挂载公开图片。"
+
+#: ../operator/distribution-customization.md:160
+msgid "The example distribution"
+msgstr "示例发行版"
+
+#: ../operator/distribution-customization.md:162
+msgid ""
+"`make up DISTRIBUTION=example` selects the local tutorial overlay and "
+"seeds its JSON settings. `make demo DISTRIBUTION=example` adds PostgreSQL"
+" and the console; from then on, the stored settings win. The "
+"`EXAMPLE_OVERLAY` marker keeps the example out of automatic distribution "
+"discovery, so you always select it by name."
+msgstr ""
+"`make up DISTRIBUTION=example` 选择本地教程用的 overlay，并写入它的 JSON 设置。`make demo "
+"DISTRIBUTION=example` 再加上 PostgreSQL 和控制台；此后以已保存的设置为准。`EXAMPLE_OVERLAY` "
+"标记让示例不参与发行版的自动发现，因此总要按名称显式选择它。"
+
+#: ../operator/distribution-customization.md:168
+msgid "Upgrade checklist"
+msgstr "升级检查清单"
+
+#: ../operator/distribution-customization.md:170
+msgid ""
+"Responsibility is split. This repository maintains the application and "
+"the interfaces it publishes: configuration, Site UI modules and backend "
+"extensions. Your distribution maintains its own configuration, module, "
+"deployment and any fork, and you decide when to upgrade."
+msgstr ""
+"职责是分开的。本仓库维护应用本身，以及它对外发布的接口：配置、Site UI 模块和后端扩展。你的发行版维护自己的配置、模块、部署以及可能有的 "
+"fork，什么时候升级由你决定。"
+
+#: ../operator/distribution-customization.md:175
+msgid "An existing source fork"
+msgstr "已有的源码 fork"
+
+#: ../operator/distribution-customization.md:177
+msgid ""
+"Take stock of your local changes by route and behavior. Sort them into "
+"branding values, public-page presentation, shared-console changes and "
+"backend logic."
+msgstr "按路由和行为盘点你的本地修改，把它们分成品牌值、公开页面展示、共享控制台修改和后端逻辑。"
+
+#: ../operator/distribution-customization.md:180
+msgid ""
+"Where they fit, move values into configuration and public-page "
+"presentation into a Site UI module. This step is optional: you can keep "
+"the fork, along with its ongoing merge and verification work."
+msgstr ""
+"在合适的地方，把各项取值移到配置中，把公开页面的展示移到 Site UI 模块中。这一步可选：你也可以保留 "
+"fork，并承担随之而来的持续合并和验证工作。"
+
+#: ../operator/distribution-customization.md:183
+msgid ""
+"List the source changes that remain. Moving a console redesign, extra "
+"routes or new authentication behavior into the module directory doesn't "
+"make them supported module features."
+msgstr "列出剩下的源码改动。把控制台重新设计、新增路由或新的认证行为挪进模块目录，并不会让它们成为受支持的模块功能。"
+
+#: ../operator/distribution-customization.md:186
+msgid ""
+"Merge the upstream version in a separate branch, resolve conflicts "
+"against the behavior you need, and build the exact frontend and backend "
+"pair."
+msgstr "在单独的分支中合并上游版本，按你需要的行为解决冲突，并构建确定的前后端镜像组合。"
+
+#: ../operator/distribution-customization.md:188
+msgid ""
+"Verify the distribution in staging before you promote it. A clean merge "
+"or a green upstream CI doesn't verify your fork's pages or flows."
+msgstr "在推广上线之前，先在预发布环境验证发行版。干净的合并或上游 CI 通过，都不能证明你的 fork 的页面和流程没有问题。"
+
+#: ../operator/distribution-customization.md:191
+msgid "Before promotion"
+msgstr "上线前"
+
+#: ../operator/distribution-customization.md:193
+msgid ""
+"Pin the upstream version and, for a custom UI, the module version and the"
+" image digest. Make sure you can recover the matching configuration and "
+"asset versions."
+msgstr "钉住上游版本；对于自定义 UI，还要钉住模块版本和镜像 digest。确保你能恢复对应的配置和静态资源版本。"
+
+#: ../operator/distribution-customization.md:196
+msgid "Read the configuration and API migration notes for the target version."
+msgstr "阅读目标版本的配置和 API 迁移说明。"
+
+#: ../operator/distribution-customization.md:197
+msgid ""
+"Check the image's `/app/site-ui-manifest.json` to confirm whether it's "
+"the standard or a custom build, and test packaged and mounted assets over"
+" HTTP."
+msgstr ""
+"检查镜像中的 `/app/site-ui-manifest.json`，确认它是标准构建还是自定义构建，并通过 HTTP "
+"测试打包的和挂载的静态资源。"
+
+#: ../operator/distribution-customization.md:199
+msgid ""
+"Check the public routes, configured links, narrow and wide layouts, "
+"keyboard access, form validation, loading and errors, sign-in and sign-"
+"out, and the registration policy."
+msgstr "检查公开路由、已配置的链接、窄屏和宽屏布局、键盘操作、表单校验、加载和错误状态、登录和退出，以及注册策略。"
+
+#: ../operator/distribution-customization.md:202
+msgid ""
+"Check the signed-in console, user and admin permissions, and an inference"
+" request against the deployed candidate, including any fork behavior."
+msgstr "针对已部署的候选版本，检查登录后的控制台、普通用户和管理员的权限，以及一个推理请求，包括 fork 特有的行为。"
+
+#: ../operator/distribution-customization.md:204
+msgid ""
+"Promote only the tested image and configuration together, and keep the "
+"previous pair for rollback."
+msgstr "只把一起测试过的镜像和配置一同推广上线，并保留之前的组合以便回滚。"
+

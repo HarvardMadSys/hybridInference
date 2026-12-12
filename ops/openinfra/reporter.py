@@ -20,7 +20,7 @@ skips the next one rather than queueing it.
 ``OPENINFRA_URL`` is any address that reaches the gateway: the public site, or
 the backend's address on a private network. The token is the gateway's
 ``OPENINFRA_INGEST_TOKEN``. Standard library only, so it runs on the system
-Python of a GPU host. See docs/developer/openinfra.md.
+Python of a GPU host. See docs/operator/openinfra.md.
 """
 
 from __future__ import annotations
