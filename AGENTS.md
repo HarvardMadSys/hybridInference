@@ -52,6 +52,9 @@ switching to an older branch, run `make test-db-local-reset`.
 
 - Branch off `dev`, never `main`, and target PRs at `dev`. Never commit to
   `main` or `dev` directly.
+- Every PR gets one or more agent reviews before it merges, and one that
+  changes the architecture also gets another core developer's review. Address each finding; see
+  [development-process.md](docs/developer/development-process.md).
 - Name branches `<user>/<scope>/<feature-name>`, for example
   `jason/claude/add-x`.
 - Always work in a git worktree in `/tmp/claude/worktree/<feature-name>`, never

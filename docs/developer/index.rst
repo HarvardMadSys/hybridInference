@@ -81,6 +81,9 @@ Where to start
      - :doc:`organizations`
    * - Send a patch
      - :doc:`contributing`
+   * - See how a change is reviewed and merged, and what is reviewed every
+       week and month
+     - :doc:`development-process`
    * - Identify a version or plan an upgrade
      - :doc:`releases`
    * - Look up a term such as *route*, *endpoint* or *distribution*
@@ -167,4 +170,5 @@ tracker <https://github.com/HarvardMadSys/hybridInference/issues>`_.
    :caption: Contributing
 
    contributing
+   development-process
    translations

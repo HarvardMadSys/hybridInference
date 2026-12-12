@@ -1,0 +1,235 @@
+# SOME DESCRIPTIVE TITLE.
+# Copyright (C) 2026, The HybridInference contributors
+# This file is distributed under the same license as the HybridInference
+# package.
+# FIRST AUTHOR <EMAIL@ADDRESS>, 2026.
+#
+#, fuzzy
+msgid ""
+msgstr ""
+"Project-Id-Version: HybridInference \n"
+"Report-Msgid-Bugs-To: \n"
+"POT-Creation-Date: 2026-12-12 03:51+0000\n"
+"PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
+"Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
+"Language: zh_CN\n"
+"Language-Team: zh_CN <LL@li.org>\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Generated-By: Babel 2.19.0\n"
+
+#: ../developer/development-process.md:1
+msgid "Development process"
+msgstr "开发流程"
+
+#: ../developer/development-process.md:3
+msgid ""
+"This page describes how a change reaches HybridInference, and the reviews"
+" that run on a schedule besides. The lab's other repositories follow the "
+"same process."
+msgstr "本页说明一项改动如何进入 HybridInference，以及另外按计划进行的各项审阅。实验室的其他仓库也遵循同一流程。"
+
+#: ../developer/development-process.md:7
+msgid ""
+"![Every pull request: an issue, filed by the community or the team, is "
+"implemented by a core developer on a branch from dev. One or more coding "
+"agents review the pull request. Most pull requests then merge into dev; "
+"one that changes the architecture first waits for another core developer "
+"to review it. The community contributes issues only, and new code "
+"contributors must already have contributed to other open-source projects."
+" On a schedule: every week agents review and refactor the system for "
+"security, efficiency and performance, and production measurements find "
+"problems; both open pull requests that go through the same review. Every "
+"week a lightweight human code review, and every month a comprehensive "
+"one, read what merged and keep the team on the same page.](images"
+"/development-process.svg)"
+msgstr ""
+"![每个 pull request：一个 issue（由社区或团队提交）由核心开发者在从 dev 拉出的分支上实现，再由一个或多个编码智能体审阅其"
+" pull request。多数 pull request 随后合并进 dev；改动架构的 pull request "
+"还要先等另一位核心开发者审阅。社区只提交 "
+"issue，新的代码贡献者必须已为其他开源项目做过贡献。按计划进行：每周由智能体针对安全、效率与性能审阅并重构系统，生产测量则找出问题；二者都会提交"
+" pull "
+"request，并经过同样的审阅。每周一次轻量的人工代码审阅、每月一次全面的人工代码审阅，阅读已合并的改动，让团队保持同步。](images"
+"/development-process.svg)"
+
+#: ../developer/development-process.md:7
+msgid ""
+"Every pull request: an issue, filed by the community or the team, is "
+"implemented by a core developer on a branch from dev. One or more coding "
+"agents review the pull request. Most pull requests then merge into dev; "
+"one that changes the architecture first waits for another core developer "
+"to review it. The community contributes issues only, and new code "
+"contributors must already have contributed to other open-source projects."
+" On a schedule: every week agents review and refactor the system for "
+"security, efficiency and performance, and production measurements find "
+"problems; both open pull requests that go through the same review. Every "
+"week a lightweight human code review, and every month a comprehensive "
+"one, read what merged and keep the team on the same page."
+msgstr ""
+"每个 pull request：一个 issue（由社区或团队提交）由核心开发者在从 dev 拉出的分支上实现，再由一个或多个编码智能体审阅其 "
+"pull request。多数 pull request 随后合并进 dev；改动架构的 pull request "
+"还要先等另一位核心开发者审阅。社区只提交 "
+"issue，新的代码贡献者必须已为其他开源项目做过贡献。按计划进行：每周由智能体针对安全、效率与性能审阅并重构系统，生产测量则找出问题；二者都会提交"
+" pull request，并经过同样的审阅。每周一次轻量的人工代码审阅、每月一次全面的人工代码审阅，阅读已合并的改动，让团队保持同步。"
+
+#: ../developer/development-process.md:9
+msgid "Who contributes what"
+msgstr "谁贡献什么"
+
+#: ../developer/development-process.md:11
+msgid ""
+"**Core developers** write, review and merge the code, working with coding"
+" agents."
+msgstr "**核心开发者**与编码智能体协作，编写、审阅并合并代码。"
+
+#: ../developer/development-process.md:13
+msgid ""
+"**The community contributes issues**: bug reports, feature requests and "
+"design proposals, as [Contributing](contributing.md#reporting-bugs-and-"
+"proposing-features) describes. For security reasons we do not take pull "
+"requests from the community; one that arrives is closed without review, "
+"and its idea is welcome as an issue."
+msgstr ""
+"**社区贡献 issue**：bug 报告、功能建议与设计提案，详见[参与贡献](contributing.md#reporting-bugs-"
+"and-proposing-features)。出于安全考量，我们不接受来自社区的 pull "
+"request；收到的会直接关闭、不做审阅，欢迎把其中的想法改为提交 issue。"
+
+#: ../developer/development-process.md:18
+msgid ""
+"**New code contributors** join by invitation from a core developer, and "
+"only if they have already contributed to other open-source projects."
+msgstr "**新的代码贡献者**须经核心开发者邀请才能加入，且只邀请已为其他开源项目做过贡献的人。"
+
+#: ../developer/development-process.md:21
+msgid "Every pull request"
+msgstr "每个 pull request"
+
+#: ../developer/development-process.md:23
+msgid ""
+"**Issue.** Work starts from an issue, whether the community filed it, a "
+"core developer opened it or a scheduled review found it."
+msgstr "**Issue。** 工作从一个 issue 开始，无论它由社区提交、由核心开发者创建，还是由定期审阅发现。"
+
+#: ../developer/development-process.md:25
+msgid ""
+"**Branch and build.** A core developer branches from `dev`, makes the "
+"change and runs the [quality gates](contributing.md#quality-gates)."
+msgstr ""
+"**建分支并实现。** 核心开发者从 `dev` 拉出分支，完成改动并运行[质量门禁](contributing.md#quality-"
+"gates)。"
+
+#: ../developer/development-process.md:27
+msgid ""
+"**Agent review.** One or more coding agents review every pull request. "
+"The author fixes or answers each finding, and CI must pass on the head "
+"commit."
+msgstr "**智能体审阅。** 每个 pull request 都由一个或多个编码智能体审阅。作者逐条修复或答复审阅意见，且 CI 必须在最新提交上通过。"
+
+#: ../developer/development-process.md:29
+msgid "**Merge.** Most pull requests then merge, squashed into `dev`."
+msgstr "**合并。** 多数 pull request 随后以 squash 方式合并进 `dev`。"
+
+#: ../developer/development-process.md:30
+msgid ""
+"**An architecture change also gets a human review.** When a pull request "
+"changes the system's architecture, its author asks another core developer"
+" to look at it before it merges."
+msgstr "**架构改动还需人工审阅。** 当 pull request 改动系统架构时，作者在合并前请另一位核心开发者看一遍。"
+
+#: ../developer/development-process.md:34
+msgid ""
+"A change reaches `main`, and the published images, only through a "
+"release; see [Releases and upgrades](releases.md)."
+msgstr "改动只有通过发版才会进入 `main` 和发布的镜像；见[发版与升级](releases.md)。"
+
+#: ../developer/development-process.md:37
+msgid "On a schedule"
+msgstr "按计划进行"
+
+#: ../developer/development-process.md
+msgid "Cadence"
+msgstr "频率"
+
+#: ../developer/development-process.md
+msgid "Who"
+msgstr "执行者"
+
+#: ../developer/development-process.md
+msgid "What"
+msgstr "内容"
+
+#: ../developer/development-process.md
+msgid "Result"
+msgstr "产出"
+
+#: ../developer/development-process.md
+msgid "Weekly"
+msgstr "每周"
+
+#: ../developer/development-process.md
+msgid "Agents"
+msgstr "智能体"
+
+#: ../developer/development-process.md
+msgid ""
+"Review and refactor the system, scanning its security, efficiency and "
+"performance"
+msgstr "审阅并重构系统，检查其安全、效率与性能"
+
+#: ../developer/development-process.md
+msgid "Pull requests, which go through the same agent review"
+msgstr "pull request，经过同样的智能体审阅"
+
+#: ../developer/development-process.md
+msgid "Production measurements"
+msgstr "生产测量"
+
+#: ../developer/development-process.md
+msgid "Measure the production system"
+msgstr "测量生产系统"
+
+#: ../developer/development-process.md
+msgid "Pull requests that fix what the measurements find"
+msgstr "修复测量所发现问题的 pull request"
+
+#: ../developer/development-process.md
+msgid "The team"
+msgstr "团队"
+
+#: ../developer/development-process.md
+msgid "A lightweight human code review of what merged"
+msgstr "对已合并改动的轻量人工代码审阅"
+
+#: ../developer/development-process.md
+msgid "Everyone on the same page; follow-up issues"
+msgstr "全员保持同步；后续 issue"
+
+#: ../developer/development-process.md
+msgid "Monthly"
+msgstr "每月"
+
+#: ../developer/development-process.md
+msgid "A comprehensive human code review of the system"
+msgstr "对整个系统的全面人工代码审阅"
+
+#: ../developer/development-process.md
+msgid "The same, in depth"
+msgstr "同上，更加深入"
+
+#~ msgid ""
+#~ "**A large pull request also gets a"
+#~ " human review.** Its author asks "
+#~ "another core developer to look at "
+#~ "it before it merges. Use judgment "
+#~ "about what is large: a change that"
+#~ " is hard to review in one "
+#~ "sitting, or one that touches the "
+#~ "database schema, a public API, a "
+#~ "security boundary or the release path,"
+#~ " qualifies."
+#~ msgstr ""
+#~ "**大型 pull request 还需人工审阅。** "
+#~ "合并之前，作者请另一位核心开发者看一遍。何为大型由你判断：难以一次审完的改动，或涉及数据库 schema、公开 "
+#~ "API、安全边界或发布流程的改动，都算。"
