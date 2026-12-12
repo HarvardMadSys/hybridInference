@@ -349,18 +349,17 @@ async def test_cache_control_dropped_for_openai_backend(anthropic_test_client, m
         ],
         "thinking": {"type": "enabled", "budget_tokens": 1024},
     }
-    caplog.set_level("WARNING", logger="serving.servers.routers.anthropic_messages")
+    caplog.set_level("DEBUG", logger="serving.servers.routers.anthropic_messages")
     r = await anthropic_test_client.post("/v1/messages", json=body, headers=_auth())
     assert r.status_code == 200
-    # Warning logged for both dropped fields.
-    matches = [
-        rec
+    # One line, at DEBUG (the expected translation), names both dropped fields.
+    [line] = [
+        rec.getMessage()
         for rec in caplog.records
-        if "cache_control" in rec.getMessage() and "thinking" in rec.getMessage()
+        if "Dropped Anthropic-only fields" in rec.getMessage()
     ]
-    assert matches, (
-        f"Expected warning mentioning cache_control + thinking; got: {[rec.getMessage() for rec in caplog.records]}"
-    )
+    assert "cache_control" in line
+    assert "thinking" in line
 
 
 @pytest.mark.asyncio
@@ -562,18 +561,22 @@ async def test_sanitize_openai_backend_drops_top_k_container_extra_metadata(
         "container": "my-container",
         "metadata": {"user_id": "u1", "tenant": "acme", "session_id": "s99"},
     }
-    caplog.set_level("WARNING", logger="serving.servers.routers.anthropic_messages")
+    caplog.set_level("DEBUG", logger="serving.servers.routers.anthropic_messages")
     r = await anthropic_test_client.post("/v1/messages", json=body, headers=_auth())
     assert r.status_code == 200
-    # Warning must mention the dropped fields.
-    warning_text = " ".join(rec.getMessage() for rec in caplog.records)
-    assert "top_k" in warning_text
-    assert "container" in warning_text
-    assert "metadata.tenant" in warning_text
+    # The dropped-fields line (DEBUG) must mention the dropped fields.
+    [line] = [
+        rec.getMessage()
+        for rec in caplog.records
+        if "Dropped Anthropic-only fields" in rec.getMessage()
+    ]
+    assert "top_k" in line
+    assert "container" in line
+    assert "metadata.tenant" in line
     # ``session_id`` is the caller's session declaration, which the gateway
     # consumes before the sanitizer runs -- not an unsupported field it drops on
     # the way to a backend, so it must not be reported as one.
-    assert "session_id" not in warning_text
+    assert "session_id" not in line
 
 
 _TTFT_MESSAGE_START = (

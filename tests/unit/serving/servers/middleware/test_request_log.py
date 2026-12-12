@@ -275,7 +275,11 @@ class TestRequestLogMiddleware:
         assert payload["x_forwarded_for"] == "1.2.3.4, 2606:4700:4700::1111"
 
     def test_unresolved_provenance_warning_survives_json_formatting(self, caplog):
-        """The resolver's warning retains its outcome and source in JSON logs."""
+        """The resolver's warning retains its outcome and source in JSON logs.
+
+        From an untrusted, non-routable peer: a loopback one with no forwarding
+        header is the host's own call, which logs at DEBUG instead.
+        """
         import json
 
         from starlette.requests import Request
@@ -291,7 +295,7 @@ class TestRequestLogMiddleware:
                         "method": "GET",
                         "path": "/",
                         "headers": [],
-                        "client": ("127.0.0.1", 12345),
+                        "client": ("203.0.113.9", 12345),
                     }
                 )
             )

@@ -460,7 +460,9 @@ def get_client_ip_info(request: Request) -> ClientIpInfo:
     x_forwarded_for = ", ".join(xff_values) if xff_present else None
     x_real_ip_present, x_real_ip = _singleton_header(request, "x-real-ip")
     cf_connecting_ip_present, cf_connecting_ip = _singleton_header(request, "cf-connecting-ip")
-    _, cf_connecting_ipv6 = _singleton_header(request, "cf-connecting-ipv6")
+    cf_connecting_ipv6_present, cf_connecting_ipv6 = _singleton_header(
+        request, "cf-connecting-ipv6"
+    )
     cf_primary_header_ambiguous = cf_connecting_ip_present and cf_connecting_ip is None
 
     # Determine whether the immediate peer is a configured trusted proxy.
@@ -487,9 +489,23 @@ def get_client_ip_info(request: Request) -> ClientIpInfo:
     # as though their authoritative header was untrusted.
     headers_trusted = peer_is_trusted_proxy or peer_is_cloudflare
 
+    # A request with no forwarding header at all, from loopback or from a peer
+    # trusted to forward, is that host's or that proxy's own call: the
+    # container's health check, the console fetching its site configuration.
+    # It has no client address to find, so its unresolved result is DEBUG. Any
+    # other peer, or a forwarded identity that could not be used, still warns:
+    # that is the sign of missing trust settings or bad headers.
+    forwarded = any(
+        (xff_present, x_real_ip_present, cf_connecting_ip_present, cf_connecting_ipv6_present)
+    )
+    parsed_peer = _parse_ip(peer_ip)
+    own_call = not forwarded and (
+        headers_trusted or (parsed_peer is not None and parsed_peer.is_loopback)
+    )
+
     def _info(client_ip: str, source: str, resolved: bool) -> ClientIpInfo:
         if not resolved:
-            logger.warning(
+            (logger.debug if own_call else logger.warning)(
                 "client_ip_resolution_unresolved",
                 extra={
                     "event": "client_ip_resolution",

@@ -3,12 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gc
 import logging
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from serving.observability.log_handler import (
+    AlertingLogHandler,
+    install_alert_log_handler,
+    uninstall_alert_log_handler,
+)
 from serving.observability.tracked_tasks import _TRACKED_TASKS, tracked_task
+
+_LOGGER = "serving.observability.tracked_tasks"
 
 
 @pytest.fixture(autouse=True)
@@ -20,12 +29,12 @@ def _clear_tracked_tasks():
 
 
 async def test_tracked_task_emits_success_event(caplog: pytest.LogCaptureFixture) -> None:
-    """Successful coroutine emits a tracked_task_completed event with success=True."""
+    """Successful coroutine emits a tracked_task_completed event with success=True, at DEBUG."""
 
     async def _ok() -> None:
         await asyncio.sleep(0)
 
-    with caplog.at_level(logging.INFO, logger="serving.observability.tracked_tasks"):
+    with caplog.at_level(logging.DEBUG, logger=_LOGGER):
         task = tracked_task(_ok(), name="unit_test_ok")
         await task
 
@@ -36,7 +45,7 @@ async def test_tracked_task_emits_success_event(caplog: pytest.LogCaptureFixture
     assert record.success is True
     assert isinstance(record.duration_ms, int)
     assert record.duration_ms >= 0
-    assert record.levelno == logging.INFO
+    assert record.levelno == logging.DEBUG
 
 
 async def test_tracked_task_emits_failure_event(caplog: pytest.LogCaptureFixture) -> None:
@@ -45,7 +54,7 @@ async def test_tracked_task_emits_failure_event(caplog: pytest.LogCaptureFixture
     async def _fail() -> None:
         raise RuntimeError("boom")
 
-    with caplog.at_level(logging.WARNING, logger="serving.observability.tracked_tasks"):
+    with caplog.at_level(logging.WARNING, logger=_LOGGER):
         task = tracked_task(_fail(), name="unit_test_fail")
         await task  # must not raise
 
@@ -79,7 +88,7 @@ async def test_tracked_task_gc_safety(caplog: pytest.LogCaptureFixture) -> None:
         await asyncio.sleep(0.05)
         completed.set()
 
-    with caplog.at_level(logging.INFO, logger="serving.observability.tracked_tasks"):
+    with caplog.at_level(logging.DEBUG, logger=_LOGGER):
         # Schedule and immediately discard the returned task.
         tracked_task(_slow(), name="gc_safety")
         # Force GC to prove the module-level set keeps it alive.
@@ -104,7 +113,7 @@ async def test_tracked_task_double_wrap_is_noop(caplog: pytest.LogCaptureFixture
         # Inner-as-coro is awaited inside the outer coroutine.
         await _inner()
 
-    with caplog.at_level(logging.INFO, logger="serving.observability.tracked_tasks"):
+    with caplog.at_level(logging.DEBUG, logger=_LOGGER):
         task = tracked_task(_outer(), name="double_wrap")
         await task
 
@@ -113,3 +122,72 @@ async def test_tracked_task_double_wrap_is_noop(caplog: pytest.LogCaptureFixture
     assert len(matching) == 1
     assert matching[0].task_name == "double_wrap"
     assert matching[0].success is True
+
+
+@contextlib.contextmanager
+def _alert_handler():
+    """The alert engine's handler, on the root logger where the gateway installs it."""
+    handler = AlertingLogHandler(maxsize=1_000)
+    install_alert_log_handler(handler)
+    try:
+        yield handler
+    finally:
+        uninstall_alert_log_handler(handler)
+
+
+def _queued(handler: AlertingLogHandler) -> list[logging.LogRecord]:
+    records = []
+    while not handler.queue.empty():
+        records.append(handler.queue.get_nowait())
+    return [r for r in records if getattr(r, "event", None) == "tracked_task_completed"]
+
+
+async def _ok() -> None:
+    await asyncio.sleep(0)
+
+
+async def _fail() -> None:
+    raise RuntimeError("store down")
+
+
+@pytest.mark.parametrize("level", [logging.INFO, logging.DEBUG], ids=["info", "debug"])
+async def test_a_success_reaches_the_alert_engine_once_at_any_level(caplog, level) -> None:
+    """At INFO the log shows no success, yet the alert engine still gets each one."""
+    with _alert_handler() as handler, caplog.at_level(level, logger=_LOGGER):
+        await tracked_task(_ok(), name="alert_feed_ok")
+
+    logged = [r for r in caplog.records if getattr(r, "event", None) == "tracked_task_completed"]
+    assert len(logged) == (1 if level == logging.DEBUG else 0)
+    [record] = _queued(handler)
+    assert (record.task_name, record.success, record.levelno) == (
+        "alert_feed_ok",
+        True,
+        logging.DEBUG,
+    )
+
+
+async def test_the_failure_rate_rule_still_divides_by_every_completion(caplog) -> None:
+    """Five failures in twenty tasks is 25%, under a 50% threshold.
+
+    Had the rule seen the failures alone, it would have read them as 100% and paged.
+    """
+    from serving.observability.alert_config import TrackedTaskFailureRateConfig
+    from serving.observability.alert_rules import TrackedTaskFailureRateRule
+
+    rule = TrackedTaskFailureRateRule(
+        TrackedTaskFailureRateConfig(
+            window_sec=300, threshold_pct=50.0, min_samples=5, cooldown_sec=0
+        )
+    )
+    with _alert_handler() as handler, caplog.at_level(logging.INFO, logger=_LOGGER):
+        for i in range(20):
+            await tracked_task(_fail() if i % 4 == 0 else _ok(), name="rate_rule_denominator")
+    records = _queued(handler)
+
+    with patch("serving.observability.alerts.alert_slack", new_callable=AsyncMock) as mock_alert:
+        for record in records:
+            await rule.on_record(record)
+
+    assert [r.success for r in records].count(False) == 5
+    assert len(records) == 20
+    mock_alert.assert_not_awaited()

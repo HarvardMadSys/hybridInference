@@ -2,7 +2,8 @@
 
 Wraps asyncio.ensure_future to emit a structured ``tracked_task_completed``
 log event on success or failure. Consumed by TrackedTaskFailureRateRule
-in serving.observability.alert_rules.
+in serving.observability.alert_rules. A failure is a WARNING; a success is
+DEBUG, and reaches that rule at any log level (:func:`_log_success`).
 
 Use this for any background work where the caller doesn't await the
 result (DB writes, telemetry, cost increments). The naked
@@ -18,6 +19,8 @@ import contextlib
 import logging
 import time
 from typing import TYPE_CHECKING
+
+from serving.observability.log_handler import hand_to_alert_handlers
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable
@@ -42,15 +45,7 @@ def tracked_task(coro: Awaitable[None], *, name: str) -> asyncio.Task[None]:
             await coro
             with contextlib.suppress(Exception):
                 # Never let logging itself escape.
-                log.info(
-                    "tracked_task_completed",
-                    extra={
-                        "event": "tracked_task_completed",
-                        "task_name": name,
-                        "success": True,
-                        "duration_ms": int((time.monotonic() - start) * 1000),
-                    },
-                )
+                _log_success(name, start)
         except Exception as e:
             with contextlib.suppress(Exception):
                 # Never let logging itself escape.
@@ -72,6 +67,32 @@ def tracked_task(coro: Awaitable[None], *, name: str) -> asyncio.Task[None]:
     _NAMES[task] = name
     task.add_done_callback(_forget)
     return task
+
+
+def _log_success(name: str, start: float) -> None:
+    """Log a success at DEBUG, and count it for the failure-rate alert at any level.
+
+    A line per success was the largest share of the INFO log (a few such tasks
+    run per request) and told an operator nothing. ``TrackedTaskFailureRateRule``
+    still needs every one: it divides the failures by all completions, and
+    seeing failures alone it would read any burst as a 100% failure rate. So
+    below DEBUG, where no record would be made, the record goes to the alert
+    engine alone (:func:`hand_to_alert_handlers`); at DEBUG, logging delivers it
+    there as it does any record.
+    """
+    extra = {
+        "event": "tracked_task_completed",
+        "task_name": name,
+        "success": True,
+        "duration_ms": int((time.monotonic() - start) * 1000),
+    }
+    if log.isEnabledFor(logging.DEBUG):
+        log.debug("tracked_task_completed", extra=extra)
+        return
+    record = log.makeRecord(
+        log.name, logging.DEBUG, __file__, 0, "tracked_task_completed", (), None, extra=extra
+    )
+    hand_to_alert_handlers(record)
 
 
 #: The name each running tracked task was given, for :func:`pending_tracked_tasks`.

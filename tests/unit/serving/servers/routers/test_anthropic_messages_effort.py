@@ -210,16 +210,21 @@ async def test_client_supplied_top_level_effort_meets_the_same_check(effort_clie
 
 
 @pytest.mark.asyncio
-async def test_output_config_is_named_in_the_dropped_warning(effort_client, monkeypatch, caplog):
-    """What is left of output_config after the effort is read must not vanish silently."""
+async def test_output_config_is_named_in_the_dropped_fields_line(
+    effort_client, monkeypatch, caplog
+):
+    """What is left of output_config after the effort is read must not vanish silently.
+
+    The line is DEBUG: dropping these fields is the expected translation, on
+    nearly every request to an OpenAI-backed model.
+    """
     _patch_upstream(monkeypatch)
     body = _body(REASONING_MODEL, output_config={"format": {"type": "json_schema"}})
 
-    with caplog.at_level("WARNING"):
+    with caplog.at_level("DEBUG"):
         r = await effort_client.post("/v1/messages", json=body, headers=_auth())
 
     assert r.status_code == 200
-    assert any(
-        "output_config" in record.message and "Dropped Anthropic-only fields" in record.message
-        for record in caplog.records
-    )
+    [record] = [rec for rec in caplog.records if "Dropped Anthropic-only fields" in rec.message]
+    assert "output_config" in record.message
+    assert record.levelname == "DEBUG"

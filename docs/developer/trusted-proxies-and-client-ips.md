@@ -180,8 +180,12 @@ the client. `8.8.8.8` and `1.2.3.4` are never reached.
 Repeated `X-Forwarded-For` lines are joined in order; a repeated `X-Real-IP` or
 `CF-Connecting-*` header is rejected. At most 32 hops are inspected, and a chain
 that needs more fails closed. An unresolved request logs the
-`client_ip_resolution_unresolved` event, the signal to watch for malformed
-headers or missing trust settings.
+`client_ip_resolution_unresolved` warning, the signal to watch for malformed
+headers or missing trust settings. A request with no forwarding header at all,
+from loopback or from a peer trusted to forward, logs it at `DEBUG` instead.
+Such a request is that host's or that proxy's own call, such as the container's
+health check or the console fetching its site configuration, and has no client
+address to find.
 
 ### What counts as routable
 

@@ -379,25 +379,14 @@ async def anthropic_aware_http_exception_handler(request: Request, exc: HTTPExce
             headers=dict(exc.headers or {}),
         )
 
+    from serving.servers.middleware.error import log_http_error
     from serving.utils.errors import categorize_exception
 
     err_type = categorize_exception(exc)
-    log_fn = logger.error if exc.status_code >= 500 else logger.warning
-    log_fn(
-        "http_error",
-        extra={
-            "error_type": err_type,
-            "status_code": exc.status_code,
-            "path": request.url.path,
-            "method": request.method,
-            # Logged unconditionally, because the response below may not carry
-            # it: redaction is about the response only, and a detail the client
-            # never sees still has to be reconstructible from the log line that
-            # shares its X-Request-ID.
-            "detail": str(exc.detail)[:2000],
-        },
-        exc_info=exc if exc.status_code >= 500 else None,
-    )
+    # Under the neutral ``serving.servers.errors`` logger: this handler answers
+    # every path, not only this router's. The detail is logged whatever the
+    # response below carries.
+    log_http_error(request, exc, err_type)
 
     # ``safe_detail_text`` rather than ``str(exc.detail)`` on both arms below.
     # A string detail is developer-authored contract text and is kept verbatim
@@ -3512,7 +3501,9 @@ async def execute_messages(
         _apply_reasoning_effort(body, adapter, request_id)
         dropped = _sanitize_for_openai_backend(body)
         if dropped:
-            logger.warning(
+            # DEBUG: the expected translation to an OpenAI-backed model, so a
+            # line for nearly every such request. It still names each field.
+            logger.debug(
                 f"[{request_id}] Dropped Anthropic-only fields for OpenAI backend: {dropped}"
             )
 
