@@ -1,162 +1,186 @@
 # Adding a New Model
 
-Add a model in **Admin → Routing → Create model**: choose its router, pricing,
-context and output limits, input capabilities, required role and first
-provider route, then verify the route and save. A required role other than
-admin opens the model to other accounts, and so does an id that
-`API_KEY_AUTHORIZATION_RESERVED_MODELS` reserves for an application, whose users
-reach the model whatever its role. Saving such a model asks you to confirm
-first, with a code, your password or a new single sign-on. Route edits apply
-across all backend processes without a restart.
+Use this page when you add a model to your gateway, or a new route to a model
+you already serve. It walks you through creating the model in Admin, the checks
+to run before users can call it, and every catalog field you can set.
 
-A provider with its own protocol needs an adapter first; see
-[Writing a Provider Adapter](../developer/provider-adapters.md). Local inference servers use
-the OpenAI-compatible adapter; **Connect GPU server**, in
-**Admin → Routing → Providers**, adds one and the models you choose from it in
-one step. See [Adding a New Local Model](add-local-model.md).
+Most models start in **Admin → Routing → Create model**. There you choose the
+model's router, pricing, context and output limits, input capabilities,
+required role and first provider route. Then you verify the route and save.
+Route edits apply across all backend processes without a restart.
 
-Before you open a new model or route to users, go through the
+Admin asks you to confirm the save, with a code, your password or a new single
+sign-on, when it opens the model to other accounts. That happens when:
+
+- the required role is anything other than admin, or
+- the id is one that `API_KEY_AUTHORIZATION_RESERVED_MODELS` reserves for an
+  application. That application's users reach the model whatever its role.
+
+Two kinds of model start somewhere else:
+
+- A provider with its own protocol needs an adapter first; see
+  [Writing a Provider Adapter](../developer/provider-adapters.md).
+- A local inference server uses the OpenAI-compatible adapter. **Connect GPU
+  server**, in **Admin → Routing → Providers**, adds the server and the models
+  you choose from it in one step; see
+  [Adding a New Local Model](add-local-model.md).
+
+Before you open a new model or route to users, work through the
 [Checklist for a new model](#checklist-for-a-new-model). The gateway's own
-checks show only that a route answers, not that its answers are right.
+checks only show that a route answers, not that its answers are right.
 
 ## Where your model registry lives
 
-The model registry is the `MODEL_CATALOG` JSON setting in PostgreSQL, edited in
-**Admin → Routing → Models**. Edit it for aliases or other metadata that
-**Create model** does not offer. No model file is read, and a fresh gateway has
-no models.
+Your model registry is the `MODEL_CATALOG` JSON setting in PostgreSQL, and you
+edit it in **Admin → Routing → Models**. Go there for aliases or other metadata
+that **Create model** doesn't offer. The gateway reads no model file, so a fresh
+gateway starts with no models.
 
-What each route accepts, its context length, max output, image input and tool
-calling, is edited on the route in **Admin → Routing → Routes** and applies
-without a restart; the catalog holds only the defaults (see
+What each route accepts (its context length, max output, image input and tool
+calling) lives on the route itself. You edit it in **Admin → Routing → Routes**,
+and it applies without a restart. The catalog holds only the defaults (see
 [Routing tab](configuration.md#routing-tab)).
 
-Store credentials, browser session cookies included, as secret settings and
-reference them as `${NAME}`; the catalog refuses inline credentials, which it
-recognizes by the key they sit under. A catalog change is marked
-**Restart required** and applies after `make restart s=backend`. A minimal
-entry is in [The model registry](configuration.md#the-model-registry), and every
-field is in the [Configuration Reference](#configuration-reference).
+When you edit the catalog:
+
+- Store credentials, browser session cookies included, as secret settings and
+  reference them as `${NAME}`. The catalog refuses inline credentials, which it
+  recognizes by the key they sit under.
+- Expect Admin to mark the change **Restart required**. It applies after
+  `make restart s=backend`.
+
+[The model registry](configuration.md#the-model-registry) shows a minimal
+entry, and the [Configuration Reference](#configuration-reference) lists every
+field.
 
 ## Checklist for a new model
 
-Follow this list when you add a model, or a route to a model that users
-already call. The gateway checks little of it for you. **Verify** in Admin sends
-a one-token request and passes any reply that is not an error,
-`make smoke MODEL=<id>` checks only that a reply arrives, and nothing compares a declared limit or
-capability with what the upstream does. A model whose fields are wrong still
-loads and still answers, so you check each item below yourself.
+Follow this list whenever you add a model, or add a route to a model that users
+already call. You have to check these items yourself, because the gateway
+checks very little of this for you:
 
-The list is written for chat models. For a model with `model_type: embedding`,
-skip the reasoning, tool and output-quality items and the window and
-output-limit tests. Check instead that a request returns a vector of the
-expected length and that different inputs give different vectors. An embedding
-model tries its routes in order and does not read `X-Route-Pin`, so test each
-route as the only route of a separate admin-only model.
+- **Verify** in Admin sends a one-token request and passes any reply that isn't
+  an error.
+- `make smoke MODEL=<id>` only checks that a reply arrives.
+- Nothing compares a declared limit or capability with what the upstream
+  actually does.
+
+A model whose fields are wrong still loads and still answers, so a passing
+check tells you little.
+
+The list is written for chat models. For a model with `model_type: embedding`:
+
+- Skip the reasoning, tool and output-quality items, and the window and
+  output-limit tests.
+- Check instead that a request returns a vector of the expected length, and
+  that different inputs give different vectors.
+- Test each route as the only route of a separate admin-only model. An
+  embedding model tries its routes in order and doesn't read `X-Route-Pin`, so
+  you can't pin one route.
 
 ### Before you test
 
 - **Work on a test deployment first** if you have one.
 - **Keep the model admin-only.** Set `required_role: admin` until every item
   passes. **Create model** and **Connect GPU server** start a model as
-  admin-only, but a catalog entry
-  without `required_role` is open to `pro` accounts at once, or to `free`
-  accounts when it has no price and only local engine routes.
+  admin-only. A catalog entry without `required_role`, though, is open to `pro`
+  accounts at once, or to `free` accounts when it has no price and only local
+  engine routes.
 - **Test under an id that no application reserves.** An id listed in
   `API_KEY_AUTHORIZATION_RESERVED_MODELS` reaches that application's users
-  whatever its role, and no other caller, an admin included, can reach it to
-  test.
+  whatever its role, and no other caller can reach it to test, not even an
+  admin.
 - **Apply each change before you test it.** Edits in
-  **Admin → Routing → Routes** apply live, among them a route's context, output
-  limit, image input, tool support and reasoning-effort map. Any other
-  `MODEL_CATALOG` change applies only after a backend restart, which can cut
-  requests in flight, so group those edits and restart before each round of
-  tests.
-- **Test one route at a time.** Fallback hides a dead route. Send
+  **Admin → Routing → Routes** apply live: a route's context, output limit,
+  image input, tool support and reasoning-effort map. Any other `MODEL_CATALOG`
+  change needs a backend restart, which can cut requests in flight. So group
+  those edits, and restart once before each round of tests.
+- **Test one route at a time,** because fallback hides a dead route. Send
   `X-Route-Pin` with the route's endpoint id to `/v1/chat/completions` or
-  `/v1/responses`, using an admin key. The gateway ignores the header from
-  other keys without saying so, and `/v1/messages` does not read it. A route at
-  weight `0` or disabled cannot be pinned. In the playground, an admin can
-  choose the route and see which one answered.
-- **Keep a new route away from users until it passes.** A route added in
-  **Admin → Routing → Routes**, or by **Connect GPU server** under a model ID
-  that already exists, to a model users already call joins the weighted draw as
-  soon as it is saved, and a route added in the catalog joins at the next
-  restart. Test its upstream first on a separate admin-only model. A route that
-  serves the same checkpoint on the same engine as a validated route needs only
-  the window test
-  under [Context and output limits](#context-and-output-limits) and the
+  `/v1/responses`, using an admin key. The gateway quietly ignores the header
+  from any other key, `/v1/messages` doesn't read it, and you can't pin a route
+  that's disabled or at weight `0`. In the playground, an admin can choose the
+  route and see which one answered.
+- **Keep a new route away from users until it passes.** On a model users
+  already call, a new route joins the weighted draw as soon as it's saved. That
+  holds for a route you add in **Admin → Routing → Routes**, and for one that
+  **Connect GPU server** adds under a model ID that already exists. A route you
+  add in the catalog joins at the next restart. So test its upstream first on a
+  separate admin-only model. If the route serves the same checkpoint on the
+  same engine as a route you've already validated, it needs only the window
+  test under [Context and output limits](#context-and-output-limits) and the
   [Output quality](#output-quality) checks.
 
 ### If you run the server
 
-- **Serve complete weights.** Check that every shard in the index is present,
+- **Serve complete weights.** Check that every shard in the index is there,
   with sizes or hashes that match the source.
-- **Pin the engine image** by digest and test on that exact image. A newer
+- **Pin the engine image** by digest, and test on that exact image. A newer
   engine can fail to load a model that an older one served.
-- **Start it with the flags the model card names,** the reasoning parser and
-  the tool-call parser among them. Without the parsers, reasoning and tool calls
-  come back as text in the answer.
+- **Start it with the flags the model card names,** including the reasoning
+  parser and the tool-call parser. Without the parsers, reasoning and tool
+  calls come back as plain text in the answer.
 - **Watch the first start** until the server reports ready, and read its
-  warnings. Afterwards, make sure no failed instance still holds GPUs.
-- **Restart after changing flags.** Engine flags are fixed when an instance
-  starts. Confirm the running instance has the new flags before you test.
+  warnings. Afterwards, make sure no failed instance is still holding GPUs.
+- **Restart after changing flags.** An instance fixes its engine flags when it
+  starts, so confirm the running instance has the new flags before you test.
 - **Match the names.** `provider_model_id` must equal the name the server
-  serves, its `--served-model-name` on vLLM or SGLang or the model tag on
+  serves: its `--served-model-name` on vLLM or SGLang, or the model tag on
   Ollama. Compare it with the list the server's `/v1/models` returns.
-- **Match the kind.** Set the route's `kind` to the engine you started,
-  `vllm`, `sglang` or `ollama`, and keep `openai_compat` for a server that is
-  none of these. On `vllm` and `sglang` the kind asks for stream usage, and on
-  `vllm` it also turns on vLLM's structured outputs. A provider added in the
-  dashboard, by **Connect GPU server** or **Add provider**, is always
-  `openai_compat`, so its routes get neither. To have them, declare the route
-  in the model catalog with the engine's kind.
-- **Guard remote code.** A model that needs `--trust-remote-code` runs code from
-  its checkpoint. Keep its weights where only administrators can write, at a
-  pinned revision.
+- **Match the kind.** Set the route's `kind` to the engine you started (`vllm`,
+  `sglang` or `ollama`), and keep `openai_compat` for any other server. The
+  kind matters: on `vllm` and `sglang` it asks for stream usage, and on `vllm`
+  it also turns on vLLM's structured outputs. A provider you add in the
+  dashboard, with **Connect GPU server** or **Add provider**, is always
+  `openai_compat`, so its routes get neither. To get them, declare the route in
+  the model catalog with the engine's kind.
+- **Guard remote code.** A model that needs `--trust-remote-code` runs code
+  from its checkpoint. Keep its weights at a pinned revision, somewhere only
+  administrators can write.
 
 ### Context and output limits
 
 - **Declare both limits.** Set each route's context and output limit yourself
   in **Routes**, or set the catalog's `context_length` and `max_output_length`,
-  the defaults a route starts from. Left out everywhere, they become 8,192 and
-  4,096 without a warning. **Create model** and a route's edit form refuse an
-  output limit larger than the context, and the catalog JSON does not, so check
-  it there yourself.
+  which are the defaults a route starts from. If you leave them out everywhere,
+  they become 8,192 and 4,096 without a warning. **Create model** and a route's
+  edit form refuse an output limit larger than the context, but the catalog
+  JSON doesn't, so check that yourself when you edit the catalog.
 - **Use the model's full context.** Start from the window the model supports
-  natively, `max_position_embeddings` in its config or the longer window its
-  card documents with rope scaling. Declare less only when the server cannot
+  natively: `max_position_embeddings` in its config, or the longer window its
+  card documents with rope scaling. Declare less only when the server can't
   hold it.
-- **On a server you run, make the KV cache hold the full window.** Read the KV
-  cache size in tokens from the server's startup log or its `/metrics`, where
-  vLLM puts it in the `kv_cache_size_tokens` label of `vllm:cache_config_info`
-  and SGLang reports `sglang:max_total_num_tokens`. It must hold at least one
-  request of the full window. If it cannot, give the cache more room before you
-  shorten the window, with a larger GPU memory share, an FP8 KV cache,
-  offloading or more GPUs. After a switch to an FP8 KV cache, run the
+- **On a server you run, make the KV cache hold the full window.** Find the KV
+  cache size in tokens in the server's startup log or its `/metrics`: vLLM puts
+  it in the `kv_cache_size_tokens` label of `vllm:cache_config_info`, and
+  SGLang reports `sglang:max_total_num_tokens`. It must hold at least one
+  request of the full window. If it can't, give the cache more room before you
+  shorten the window: a larger GPU memory share, an FP8 KV cache, offloading or
+  more GPUs. If you switch to an FP8 KV cache, run the
   [Output quality](#output-quality) checks on it. Write down how many
   full-length requests the cache holds.
-- **Declare the window the upstream accepts.** On a server you run, the
-  route's context must equal the window the server was started with, `--max-model-len`
-  on vLLM, `--context-length` on SGLang or `num_ctx` on Ollama, even when the
-  card documents a longer one. On a hosted route, use the window the provider
-  documents for its endpoint. The gateway never reads the upstream's window. A
-  larger value advertises prompts the upstream refuses, and the router then
-  skips fallback routes that could have served them.
+- **Declare the window the upstream accepts.** The gateway never reads the
+  upstream's window, so it relies on what you declare. On a server you run, the
+  route's context must equal the window the server was started with
+  (`--max-model-len` on vLLM, `--context-length` on SGLang or `num_ctx` on
+  Ollama), even when the card documents a longer one. On a hosted route, use
+  the window the provider documents for its endpoint. A larger value advertises
+  prompts the upstream refuses, and the router then skips fallback routes that
+  could have served them.
 - **Test the window.** Send a prompt just under the declared window, with one
   fact hidden in the middle and a question about it at the end, and check the
-  answer. Stream it and time the first token. By default the gateway answers
-  `504` to a request that is not streamed and has not finished within 120
-  seconds, set by `REQUEST_TIMEOUT_SECONDS`, and a streamed `/v1/messages`
-  request waits 300 seconds for its first frame. Then send a prompt just over
-  the window and expect a clean `400`. Ollama cuts long input to `num_ctx`
-  instead of refusing it, so on Ollama only the hidden fact shows the problem.
+  answer. Stream it and time the first token: by default the gateway answers
+  `504` to a non-streamed request that hasn't finished within 120 seconds (set
+  by `REQUEST_TIMEOUT_SECONDS`), and a streamed `/v1/messages` request waits
+  300 seconds for its first frame. Then send a prompt just over the window and
+  expect a clean `400`. Ollama cuts long input to `num_ctx` instead of refusing
+  it, so on Ollama only the hidden fact shows the problem.
 - **Give the real output limit.** Set `max_output_length` to what the model can
   generate, with room for its reasoning as well as the answer. Clients of
   `/v1/messages`, Claude Code among them, always send `max_tokens`, so a small
   limit cuts their answers short. Send one request at the highest level the
-  model takes, as you find under [Reasoning levels](#reasoning-levels), with a
-  realistic `max_tokens`, and check that `finish_reason` is not `length`.
+  model takes (see [Reasoning levels](#reasoning-levels)) with a realistic
+  `max_tokens`, and check that `finish_reason` isn't `length`.
 
 ### Output quality
 
@@ -166,90 +190,96 @@ route as the only route of a separate admin-only model.
   repeats one token, misreads the prompt or gets trivial facts wrong, and it
   still answers with HTTP `200`.
 - **Compare with a reference.** A model can be weak without being broken. When
-  answers are wrong, ask the same questions of a reference, such as the same
-  weights at another precision or on another engine, or a hosted copy. Accept a
-  weak model only when it matches the reference, and record the comparison.
+  answers are wrong, ask a reference the same questions: the same weights at
+  another precision or on another engine, or a hosted copy. Accept a weak model
+  only when it matches the reference, and record the comparison.
 - **Treat a quantized checkpoint as unproven.** Find out which engine and
   version it was validated on, and prefer that engine. Read the server's
   startup log for quantization and KV-scale warnings. If accuracy is poor, try
-  another quantization before tuning engine flags.
+  another quantization before you tune engine flags.
 - **Check where each part of the reply lands.** The answer belongs in `content`
-  and the reasoning in `reasoning_content`. No `<think>` tags, template tokens
-  or tool-call markup may be left in `content`. Check this streamed and not
-  streamed, and over a conversation of several turns. On a server you run, its
-  reasoning and tool-call parsers fix this. On another route, set `processor`.
-  `think_block` removes `<think>` blocks with the reasoning in them, so the reply
-  then carries no `reasoning_content`.
+  and the reasoning in `reasoning_content`. Nothing else may be left in
+  `content`: no `<think>` tags, template tokens or tool-call markup. Check this
+  streamed and not streamed, and over a conversation of several turns. On a
+  server you run, its reasoning and tool-call parsers fix this; on another
+  route, set `processor`. Note that `think_block` removes `<think>` blocks
+  together with the reasoning in them, so the reply then carries no
+  `reasoning_content`.
 
 ### Reasoning levels
 
 - **Let the levels through.** Put `reasoning_effort` in `supported_params` and
   list the levels in `reasoning_efforts`, or give the route a
-  `reasoning_effort_map`. Without the parameter or a map, the gateway drops the
-  client's level without an error. On a route without a map, `/v1/messages`
-  also drops any level that `reasoning_efforts` does not list, so when the model
-  has no list, such a route passes no level from a Messages client.
+  `reasoning_effort_map`. With neither the parameter nor a map, the gateway
+  drops the client's level without an error. On a route without a map,
+  `/v1/messages` also drops any level that `reasoning_efforts` doesn't list. So
+  if the model has no list, a Messages client gets no level through such a
+  route.
 - **Probe every route at every level.** Pin each route in turn and send the
   standard levels `none`, `minimal`, `low`, `medium`, `high`, `xhigh` and
-  `max`, a made-up level, and no level at all, through `/v1/chat/completions`,
-  which passes every level on while the route has no map. For each, record
-  whether it is accepted and how much reasoning comes back, as the median of a
-  few samples of a question that needs some thought.
+  `max`, a made-up level, and no level at all. Send them through
+  `/v1/chat/completions`, which passes every level on while the route has no
+  map. For each, record whether it's accepted and how much reasoning comes
+  back, as the median of a few samples of a question that needs some thought.
 - **Publish what every route takes.** `/v1/models` lists a level only if every
-  route of the model takes it. Set `reasoning_efforts` to the levels that worked
-  on every route. On `/v1/chat/completions` and `/v1/responses` the gateway does
-  not enforce that list, and other values still reach the upstream. To refuse
-  them, or when a server's level names differ from the public ones, use a route
-  `reasoning_effort_map`. The map should include `medium`, OpenAI's default
-  level, and `high`, which Claude Code sends when its user chose nothing.
+  route of the model takes it, so set `reasoning_efforts` to the levels that
+  worked on every route. On `/v1/chat/completions` and `/v1/responses` the
+  gateway doesn't enforce that list, and other values still reach the upstream.
+  To refuse them, or when a server's level names differ from the public ones,
+  use a route `reasoning_effort_map`. Include `medium` in the map, because it's
+  OpenAI's default level, and `high`, which Claude Code sends when its user
+  chose nothing.
 - **Write down what `none` and no level do.** Some servers turn reasoning off
-  for `none`, and others keep the model's default reasoning. A request with no
+  for `none`; others keep the model's default reasoning. A request with no
   level gets the server's default, which can be either, unless the route's
   `extra_body` sets the level or switches thinking.
-- **Switch reasoning with `reasoning_effort`.** Some engines ignore `thinking`.
-  A route whose `extra_body` turns thinking off belongs to a model that lists no
-  levels, because every route without a map delivers the model's
+- **Switch reasoning with `reasoning_effort`,** because some engines ignore
+  `thinking`. A route whose `extra_body` turns thinking off belongs to a model
+  that lists no levels, because every route without a map delivers the model's
   `reasoning_efforts`.
 
-See [Reasoning effort in the model listings](#reasoning-effort-in-the-model-listings)
+For the details, see
+[Reasoning effort in the model listings](#reasoning-effort-in-the-model-listings)
 and [Mapping reasoning-effort levels on a route](#mapping-reasoning-effort-levels-on-a-route).
 
 ### Tools, images and parameters
 
-- **Tools.** Turn on tool support on each route in **Routes** while the model
-  is still admin-only, and check that a tool call works on every route,
+- **Tools.** While the model is still admin-only, turn on tool support on each
+  route in **Routes**, and check that a tool call works on every route,
   streamed and not. The reply must carry `tool_calls` whose arguments parse as
   JSON, with `finish_reason` `tool_calls`, and a following turn with the tool's
-  result must get a sensible answer. Turn it off again on every route if any
-  route fails. With tool support off, OpenAI-compatible routes drop tools
-  silently and the model answers without them.
-- **Images.** Turn on image input on each route while the model is
-  admin-only, and keep it only if the model describes a known test image
-  correctly, sent once as a `data:` URL and once as an `https` link. If you
-  list `image` in the catalog's `input_modalities` instead, check the spelling,
-  because the catalog accepts any word.
-- **Structured output.** Turn on `supports_structured_output` while the model
-  is admin-only, and test `json_object` and `json_schema`. On a request that is
-  not streamed, the gateway takes the JSON out of a fenced or wrapped reply and
-  asks again up to two times when the reply does not match, so the client cannot
-  see a failure. Read `structured_output` in the request's `api_logs` metadata,
-  and keep the setting only if every request shows one attempt.
+  result must get a sensible answer. If any route fails, turn tool support off
+  again on every route. With it off, OpenAI-compatible routes silently drop
+  tools and the model answers without them.
+- **Images.** While the model is admin-only, turn on image input on each route.
+  Keep it only if the model correctly describes a known test image, sent once
+  as a `data:` URL and once as an `https` link. If you list `image` in the
+  catalog's `input_modalities` instead, check the spelling: the catalog accepts
+  any word.
+- **Structured output.** While the model is admin-only, turn on
+  `supports_structured_output` and test `json_object` and `json_schema`. On a
+  non-streamed request, the gateway takes the JSON out of a fenced or wrapped
+  reply, and asks again up to two times when the reply doesn't match, so the
+  client never sees a failure. Read `structured_output` in the request's
+  `api_logs` metadata, and keep the setting only if every request shows one
+  attempt.
 - **Other parameters.** `temperature`, `top_p`, `max_tokens` and `stop` are
   forwarded whatever `supported_params` says, with `max_tokens` cut to
   `max_output_length`. On an OpenAI-compatible route, `seed`, `top_k`, `min_p`,
   the penalties, `logprobs` with `top_logprobs`, `reasoning_effort` and
-  `thinking` reach the upstream only when `supported_params` names them, and are
-  dropped silently otherwise. A route with a `reasoning_effort_map` is the
-  exception for `reasoning_effort`, which it forwards whatever `supported_params`
-  says, and it refuses a level it does not map with a `400`. Name only what the upstream honors, and test it,
-  for example that `logprobs` come back. A server setting that clients cannot
-  send, such as a chat-template switch, goes in `extra_body`.
+  `thinking` reach the upstream only when `supported_params` names them;
+  otherwise they're silently dropped. The exception is `reasoning_effort` on a
+  route with a `reasoning_effort_map`: that route forwards it whatever
+  `supported_params` says, and refuses a level it doesn't map with a `400`.
+  Name only what the upstream honors, and test it, for example that `logprobs`
+  come back. A server setting that clients can't send, such as a chat-template
+  switch, goes in `extra_body`.
 - **Routes that differ.** A route's edit form in **Routes** sets its own
   context, output limit, image input, tool support and reasoning-effort map,
   higher or lower than the catalog's defaults. In the catalog itself, those
   defaults and `supported_params` apply to all the model's routes, and a route
-  can narrow only its own `input_modalities`. `supported_params` cannot differ
-  between routes, so every route must honor the parameters it names.
+  can narrow only its own `input_modalities`. Because `supported_params` can't
+  differ between routes, every route must honor the parameters it names.
 
 ### Every route
 
@@ -259,10 +289,10 @@ and [Mapping reasoning-effort levels on a route](#mapping-reasoning-effort-level
 - **Start a route from a working one.** Copy a working route of the same kind,
   change only what differs, and compare the two before you save.
 - **Mark optional routes.** Set `optional: true` on a route whose key may be
-  missing, so a missing key drops that route and not the whole model.
-- **Remove dead routes.** Remove or disable a route that answers `410` because
-  the upstream retired the model, or that never connects. A route that answers
-  `401` or `403` more often has a wrong key, so check its key first.
+  missing. A missing key then drops only that route, not the whole model.
+- **Remove dead routes.** Remove or disable a route that never connects, or
+  that answers `410` because the upstream retired the model. A route that
+  answers `401` or `403` more likely has a wrong key, so check its key first.
 - **Respect provider limits.** Some plans allow one request at a time. Test
   such a route one request at a time, and note the limit.
 
@@ -271,58 +301,64 @@ and [Mapping reasoning-effort levels on a route](#mapping-reasoning-effort-level
 - **Set real prices.** The gateway bills catalog prices, never the upstream's,
   so a zero price charges callers nothing. If the provider charges more for
   long prompts, use that rate.
-- **Set `required_role` yourself.** A zero price alone does not set the tier. A
-  model without `required_role` is open to `free` accounts when it has no price
-  and every route is `vllm`, `sglang` or `ollama` with a base URL written out as
-  `localhost`, `127.0.0.1`, `0.0.0.0` or `host.docker.internal`. A `${VAR}` URL
-  counts as remote, and every other model is open to `pro` accounts.
+- **Set `required_role` yourself.** A zero price alone doesn't decide the tier.
+  Without `required_role`, a model is open to `free` accounts only when it has
+  no price and every route is `vllm`, `sglang` or `ollama` with a base URL
+  written out as `localhost`, `127.0.0.1`, `0.0.0.0` or `host.docker.internal`.
+  A `${VAR}` URL counts as remote. Every other model is open to `pro` accounts.
 - **Ask for stream usage.** Without the upstream's final usage, the gateway
   estimates a finished stream's counts from its visible text, so cached and
   reasoning tokens go unmeasured. `include_usage_in_stream` is on by default
   for `deepseek`, `zai`, `kimi`, `minimax`, `vllm` and `sglang`, and OpenRouter
-  always asks. On another kind, stream one request straight to the upstream
-  with `stream_options: {"include_usage": true}`, and if its last chunk carries
-  usage, set `include_usage_in_stream: true` on the route in the model catalog.
-  The route editor cannot set it.
-  The `api_logs` row cannot show this, because it marks an estimate only for a
-  request cut off before its end.
-- **Set `quantization`** to the real format. Left out, the listing shows
-  `bf16`.
-- **Name the model, not the machine.** The id and display name describe the
-  model only, never a host, cluster or machine.
+  always asks. For any other kind, stream one request straight to the upstream
+  with `stream_options: {"include_usage": true}`. If its last chunk carries
+  usage, set `include_usage_in_stream: true` on the route in the model catalog;
+  the route editor can't set it. Don't expect the `api_logs` row to show the
+  difference: it marks an estimate only for a request cut off before its end.
+- **Set `quantization`** to the real format. If you leave it out, the listing
+  shows `bf16`.
+- **Name the model, not the machine.** The id and display name describe only
+  the model, never a host, cluster or machine.
 - **Check names against the others.** Compare each id and alias with every
   existing id and alias. Two models that claim one alias only log a warning,
-  and an alias equal to another model's id logs nothing. Either way the name
-  serves whichever model loads last. Avoid `auto` and `auto-*`, because a name
-  that matches an [auto model](routing.md#auto-models) tier turns auto mode off
-  at the next start.
+  and an alias equal to another model's id logs nothing; either way, the name
+  serves whichever model loads last. Avoid `auto` and `auto-*`: a name that
+  matches an [auto model](routing.md#auto-models) tier turns auto mode off at
+  the next start.
 
 ### Opening the model
 
 - **Read the result.** After the restart, check the backend log for
-  `Registered N routes` and for any warning that names the model, because a
-  skipped model leaves that line in place. Then read the model's entry in
-  `/v1/models` with an admin key: context, output limit, `reasoning`, tools and
-  modalities. The listing shows the smallest context and output limit over the
-  model's routes. It shows tools when any route has them and takes modalities
-  from the first route, so check those two on each route.
+  `Registered N routes` and for any warning that names the model. The
+  `Registered` line alone isn't enough, because it still appears when a model
+  is skipped. Then read the model's entry in `/v1/models` with an admin key:
+  context, output limit, `reasoning`, tools and modalities. The listing shows
+  the smallest context and output limit across the model's routes. It shows
+  tools when any route has them, and takes modalities from the first route, so
+  check those two on each route.
 - **Test as a user.** Right after you widen `required_role`, send one request
-  per declared feature through the public API, with a key of that role. Narrow
-  the role again if any of them fails.
+  per declared feature through the public API, with a key of that role. If any
+  of them fails, narrow the role again.
 - **Record what you tested.** Put the server's launch command and engine
   version, the test results and the date in the pull request or in your
   deployment's notes.
 
 ## Removing a model
 
-Delete the model's last route in **Admin → Routing**. That removes the model
-from `MODEL_CATALOG`: it stops serving at once, other processes drop it at
-their next refresh, and the next start does not register it. Its required role
-goes with it, so Admin asks you to confirm first, with a code, your password or
-a new single sign-on; `ADMIN_TOKEN` cannot. Deleting a route while others
-remain only hides that route until you **Restore** it.
+To remove a model, delete its last route in **Admin → Routing**. That removes
+the model from `MODEL_CATALOG`: it stops serving at once, other processes drop
+it at their next refresh, and the next start doesn't register it.
+
+Because the model's required role goes with it, Admin asks you to confirm
+first, with a code, your password or a new single sign-on. `ADMIN_TOKEN` can't
+confirm it.
+
+Deleting a route while other routes remain only hides that route, and you can
+bring it back with **Restore**.
 
 ## Verify it through the gateway
+
+Once the model is saved, check it end to end:
 
 ```bash
 make doctor
@@ -330,25 +366,31 @@ make smoke MODEL=your-model-id
 ```
 
 Set `GATEWAY_API_KEY` first when authentication is on. The smoke test uses the
-real inference path and quota; check streaming separately if clients need it.
+real inference path and quota. If your clients stream, check streaming
+separately.
 
-Both commands show only that the model answers. A reply that is wrong, empty or
-cut short passes them, so go through the
+Both commands only show that the model answers. A wrong, empty or cut-short
+reply still passes, so work through the
 [Checklist for a new model](#checklist-for-a-new-model) as well.
 
 ## Configuration Reference
 
 ### Model fields
 
-A route in the catalog can set its own `base_url`, `api_key`,
-`provider_model_id`, `input_modalities`, pricing fields, `processor` and
-`priority_scheduling`, and its `extra_body` and `route_metadata` are merged over
-the model's. `admission` is read only on a route, and on a route `provider` is
-only a dashboard label. Every other field here is read only on the model, and a
-value a route sets for it is ignored without an error. A route also takes
-route-only fields, such as those in [Route configuration](#route-configuration).
-To give one route its own window, output limit, image input or tool support,
-set them on the route in **Admin → Routing → Routes**.
+Most fields in the table below are read only on the model. A route in the
+catalog can override some of them:
+
+- A route can set its own `base_url`, `api_key`, `provider_model_id`,
+  `input_modalities`, pricing fields, `processor` and `priority_scheduling`.
+- A route's `extra_body` and `route_metadata` are merged over the model's.
+- `admission` is read only on a route, and on a route `provider` is only a
+  dashboard label.
+- Any other field a route sets is ignored without an error.
+
+A route also takes route-only fields, such as those in
+[Route configuration](#route-configuration). To give one route its own window,
+output limit, image input or tool support, set them on the route in
+**Admin → Routing → Routes**.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
@@ -380,15 +422,17 @@ set them on the route in **Admin → Routing → Routes**.
 | `pricing_schedule` | dict | | Price windows by time of day; see [Calendar-aware prices](#calendar-aware-prices) |
 | `pricing_source` | dict | | Follow a provider's published prices; see [Automatic DeepSeek prices](#automatic-deepseek-prices). `null` on a route keeps that route's own prices |
 
-A request is charged its route's `pricing`, one price for each kind of token
-whatever the request asks for: `input_cache_writes` is the price of a
-five-minute cache write, and no price depends on the prompt's length. On a
-route served by the native Anthropic adapter, the gateway refuses what
-Anthropic bills above these prices, such as a one-hour cache or fast mode (see
-[What the Gateway Refuses](../user/claude-code-setup.md#what-the-gateway-refuses)). A
-request to a provider that bills long prompts at a higher rate is still charged
-at these prices: give such a model the prices of its long-prompt rate, or a
-long prompt costs the operator more than the gateway charges for it.
+Each request is charged its route's `pricing`, with one price for each kind of
+token whatever the request asks for. `input_cache_writes` is the price of a
+five-minute cache write, and no price depends on the prompt's length. Two
+things follow from that:
+
+- On a route served by the native Anthropic adapter, the gateway refuses what
+  Anthropic bills above these prices, such as a one-hour cache or fast mode
+  (see [What the Gateway Refuses](../user/claude-code-setup.md#what-the-gateway-refuses)).
+- A request to a provider that bills long prompts at a higher rate is still
+  charged at these prices. Give such a model the prices of its long-prompt
+  rate, or a long prompt costs you more than the gateway charges for it.
 
 A model also takes `route` (below), `router` and `router_params` (see
 [Choosing a router per model](routing.md#choosing-a-router-per-model)), and
@@ -397,21 +441,24 @@ A model also takes `route` (below), `router` and `router_params` (see
 Without `required_role`, a model defaults to `free` only if it has no price and
 every route is a `sglang`, `vllm` or `ollama` engine on `localhost`,
 `127.0.0.1`, `0.0.0.0` or `host.docker.internal`. Every other model defaults to
-`pro`, because a zero price does not prove the upstream is free: an
-`openai_compat` route on localhost can forward to a paid API, and a `${VAR}` URL
-cannot be classified. Set `required_role` to choose another tier.
-`admin_only: true` is an older way to write `required_role: admin`; an explicit
-`required_role` replaces it, except that `required_role: free` with
-`admin_only: true` stays admin-only.
+`pro`, because a zero price doesn't prove the upstream is free: an
+`openai_compat` route on localhost can forward to a paid API, and a `${VAR}`
+URL can't be classified. Set `required_role` to choose another tier.
+
+`admin_only: true` is an older way to write `required_role: admin`. An
+explicit `required_role` replaces it, with one exception: `required_role: free`
+with `admin_only: true` stays admin-only.
 
 ### Reasoning effort in the model listings
 
 `/v1/models` lists the `reasoning_effort` values each model accepts, so a
-client can offer only those. The OpenAI shape carries
-`reasoning: {"supported_efforts": [...]}`. The Anthropic shape (an
-`anthropic-version` header, or `/anthropic/v1/models`) carries
-`capabilities.effort`: `supported`, plus one `{"supported": true|false}` for
-each of `low`, `medium`, `high`, `xhigh` and `max`.
+client can offer only those. The shape depends on the API the client speaks:
+
+- The OpenAI shape carries `reasoning: {"supported_efforts": [...]}`.
+- The Anthropic shape (an `anthropic-version` header, or
+  `/anthropic/v1/models`) carries `capabilities.effort`: `supported`, plus one
+  `{"supported": true|false}` for each of `low`, `medium`, `high`, `xhigh` and
+  `max`.
 
 A value is listed only when every route of the model delivers it. A route
 delivers:
@@ -423,18 +470,18 @@ delivers:
 4. otherwise nothing, if `supported_params` leaves `reasoning_effort` out; the
    model is then listed with no values (`supported: false`).
 
-No effort information is listed (`reasoning: null`) when a route's adapter does
-not forward the parameter (`anthropic`, `claude`, `gemini`) or names
-`reasoning_effort` without a valid `reasoning_efforts` list. Auto models list
-none.
+No effort information is listed at all (`reasoning: null`) when a route's
+adapter doesn't forward the parameter (`anthropic`, `claude`, `gemini`), or
+when a route names `reasoning_effort` without a valid `reasoning_efforts` list.
+Auto models list none.
 
 ### Mapping reasoning-effort levels on a route
 
 When the level clients send differs from the value a server takes, declare the
-translation with `reasoning_effort_map` on the route. Each key is a public level
-(what clients send as `reasoning_effort`, `reasoning.effort` on Responses or
-`output_config.effort` on Messages, and what `/v1/models` lists). Each value is
-what this server receives as `reasoning_effort`.
+translation with `reasoning_effort_map` on the route. Each key is a public
+level: what clients send as `reasoning_effort`, `reasoning.effort` on Responses
+or `output_config.effort` on Messages, and what `/v1/models` lists. Each value
+is what this server receives as `reasoning_effort`.
 
 ```json
 {
@@ -463,29 +510,31 @@ On that route:
 - A request without a level sends none, and the gateway adds no default. Claude
   Code, for one, sends `output_config.effort: high` when its user chose nothing.
 
-The map is allowed only on a route, and only on an OpenAI-compatible kind; on
-`anthropic`, `claude` or `gemini` it is a configuration error. Keys and values
-are up to 32 letters, digits, `_`, `.` or `-`. Admins can set a route's map in
-the console; see [Routing tab](configuration.md#routing-tab).
+You can set the map only on a route, and only on an OpenAI-compatible kind; on
+`anthropic`, `claude` or `gemini` it's a configuration error. Keys and values
+are up to 32 letters, digits, `_`, `.` or `-`. Admins can also set a route's
+map in the console; see [Routing tab](configuration.md#routing-tab).
 
 ### Deployment presets
 
 A trusted backend extension can register a verified mapping with
 `register_reasoning_effort_preset` (from
 `serving.config.reasoning_effort_presets`) in its `register()` hook. A preset
-names the upstream provider, adapter kind, exact upstream model ID and base URL
-it was tested against, plus a display label and an `effort_map`. It applies only
-to that exact target. The provider is the route's real upstream, not its
-dashboard label; for an OpenRouter pin, use provider `openrouter` and kind
-`openrouter[<pin>]`. Admin overrides, route maps and a route's own effort
-declarations take precedence over a preset.
+names the exact target it was tested against: the upstream provider, adapter
+kind, exact upstream model ID and base URL. It also carries a display label and
+an `effort_map`, and it applies only to that exact target.
+
+The provider is the route's real upstream, not its dashboard label. For an
+OpenRouter pin, use provider `openrouter` and kind `openrouter[<pin>]`. Admin
+overrides, route maps and a route's own effort declarations all take
+precedence over a preset.
 
 ## Automatic DeepSeek prices
 
-To follow DeepSeek's published prices, set the official model as the pricing
-source. It works for any route, self-hosted ones included. It needs PostgreSQL,
-cannot be combined with `pricing_schedule`, and supports `deepseek-flash` and
-`deepseek-v4-pro`.
+To follow DeepSeek's published prices automatically, set the official model as
+the pricing source. This works for any route, self-hosted ones included. It
+needs PostgreSQL, can't be combined with `pricing_schedule`, and supports
+`deepseek-flash` and `deepseek-v4-pro`.
 
 ```json
 {
@@ -497,29 +546,33 @@ cannot be combined with `pricing_schedule`, and supports `deepseek-flash` and
 ```
 
 Every five minutes the gateway reads DeepSeek's
-[English price page](https://api-docs.deepseek.com/quick_start/pricing/) (USD
-accounting) or [Chinese price page](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/)
-(CNY accounting), and Chinese public holidays for this year and next from
-[holiday-cn](https://github.com/NateScarlet/holiday-cn), a third-party dataset.
-No API key is sent to either. Peak windows are resolved in UTC and switch
-locally at their boundaries. Workers reload the stored prices every ten
-seconds, and each request keeps the prices it started with.
+[English price page](https://api-docs.deepseek.com/quick_start/pricing/) (for
+USD accounting) or [Chinese price page](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/)
+(for CNY accounting). It also reads Chinese public holidays for this year and
+next from [holiday-cn](https://github.com/NateScarlet/holiday-cn), a
+third-party dataset. It sends no API key to either. Peak windows are resolved
+in UTC and switch locally at their boundaries. Workers reload the stored
+prices every ten seconds, and each request keeps the prices it started with.
 
-A failed fetch or parse keeps the last validated prices and is logged. A first
-start needs stored prices or a successful fetch. An unrecognized page or
-calendar never turns into zero prices or an empty holiday list. The parser
-accepts DeepSeek's weekday schedule only while its UTC peak windows stay within
-one Chinese calendar day.
+If a fetch or parse fails, the gateway keeps the last validated prices and logs
+the failure. A first start needs stored prices or a successful fetch. An
+unrecognized page or calendar never turns into zero prices or an empty holiday
+list. The parser accepts DeepSeek's weekday schedule only while its UTC peak
+windows stay within one Chinese calendar day.
 
 ### Calendar-aware prices
 
-`pricing_schedule` sets prices by UTC time. Before `effective_at`, `pricing`
-applies. After it, each window's `pricing` applies inside its half-open
-`[start, end)` range and `default` applies outside. `weekdays` (ISO numbers,
-1 = Monday) and `excluded_dates` (`YYYY-MM-DD`) limit the UTC dates that use
-windows; other dates use `default` all day, and an overnight window checks the
-current UTC date. You maintain these holidays and prices yourself. A request
-keeps the prices selected at its start, even if its stream crosses a boundary.
+`pricing_schedule` sets prices by UTC time:
+
+- Before `effective_at`, `pricing` applies.
+- After it, each window's `pricing` applies inside its half-open
+  `[start, end)` range, and `default` applies outside.
+- `weekdays` (ISO numbers, 1 = Monday) and `excluded_dates` (`YYYY-MM-DD`)
+  limit the UTC dates that use windows. Other dates use `default` all day, and
+  an overnight window checks the current UTC date.
+
+You maintain these holidays and prices yourself. A request keeps the prices
+selected at its start, even if its stream crosses a boundary.
 
 For example, higher prices on weekday mornings, except on a listed holiday:
 
@@ -574,7 +627,8 @@ For example, higher prices on weekday mornings, except on a listed holiday:
 
 ## Route configuration
 
-Routes give one model several endpoints and split its traffic by weight:
+Routes let one model use several endpoints and split its traffic between them
+by weight:
 
 ```json
 {
@@ -596,7 +650,7 @@ Routes give one model several endpoints and split its traffic by weight:
 ```
 
 A route takes the model fields that [Model fields](#model-fields) allows on a
-route, plus:
+route, plus these:
 
 | Field | Type | Description |
 |-------|------|-------------|
@@ -618,8 +672,8 @@ the same kind share one row.
 
 ### Custom embeddings paths
 
-A base URL ending in `/v1` gets `/embeddings`, and any other base gets
-`/v1/embeddings` (trailing slashes are removed first). For a gateway with
+By default, a base URL ending in `/v1` gets `/embeddings`, and any other base
+gets `/v1/embeddings` (trailing slashes are removed first). For a gateway with
 another prefix, set `embeddings_path` on the route:
 
 ```json
@@ -644,15 +698,16 @@ another prefix, set `embeddings_path` on the route:
 ```
 
 This route then calls `https://gateway.example/api/v2/embeddings`; its
-fallbacks are unaffected. `null` or `""` keeps the default. The field is
-route-only, and Admin refuses a whitespace-only value, a non-string or a `..`
-segment. A `${VAR}` value must resolve to a non-blank path: if it does not, the
-catalog registers no models, unless the route is `optional: true`, in which
-case only that route is skipped.
+fallbacks are unaffected. `null` or `""` keeps the default.
+
+The field is route-only. Admin refuses a whitespace-only value, a non-string or
+a `..` segment. A `${VAR}` value must resolve to a non-blank path. If it
+doesn't, the catalog registers no models at all, unless the route is
+`optional: true`; then only that route is skipped.
 
 ### Supported adapter kinds
 
-Every kind marked OpenAI-compat uses `OpenAICompatAdapter`, with the provider's
+Every kind marked OpenAI-compat uses `OpenAICompatAdapter` with the provider's
 profile applied.
 
 | Kind | Category | Notes |
@@ -674,25 +729,27 @@ profile applied.
 | `claude` | Custom | Anthropic Claude via Google Vertex |
 | `anthropic` | Custom | Anthropic Messages API directly |
 
-Any other kind needs a [backend extension](../developer/backend-extensions.md) that
-registers it. Otherwise Admin refuses the catalog: the kind "names no adapter
-kind this gateway has".
+Any other kind needs a [backend extension](../developer/backend-extensions.md)
+that registers it. Without one, Admin refuses the catalog because the kind
+"names no adapter kind this gateway has".
 
 ### Weights across routes
 
-Traffic splits by the catalog weights, and Admin can override a weight per
-endpoint without editing the catalog. On a gateway without a database, the
-routing policy can also shift weights between local and remote routes. See
-[Routing](routing.md).
+Traffic splits by the catalog weights. Admin can override a weight per
+endpoint, so you don't have to edit the catalog for that. On a gateway without
+a database, the routing policy can also shift weights between local and remote
+routes. See [Routing](routing.md).
 
 ## OpenRouter routes
 
 Add the OpenRouter key in **Admin → Routing → Providers** (the keys are below
-the provider list), then create the model and its OpenRouter route in **Admin → Routing**.
-`config/examples/models.openrouter.json` is an example catalog to import into
-`MODEL_CATALOG`, including a local model with an OpenRouter fallback. Add the
+the provider list), then create the model and its OpenRouter route in
+**Admin → Routing**.
+
+To start from an example, import `config/examples/models.openrouter.json` into
+`MODEL_CATALOG`. It includes a local model with an OpenRouter fallback. Add the
 keys it references as secret settings first, and check its model ids and
-prices for your account: the gateway bills from catalog prices.
+prices for your account, because the gateway bills from catalog prices.
 
 ```json
 {
@@ -707,9 +764,11 @@ prices for your account: the gateway bills from catalog prices.
 ```
 
 `provider_model_id` is OpenRouter's name for the model, independent of the `id`
-your clients use. With `kind: openrouter`, OpenRouter picks the upstream
-provider. To pin one, use `kind: openrouter[<slug>]`, for example
-`openrouter[deepinfra]`: requests then carry
+your clients use.
+
+With `kind: openrouter`, OpenRouter picks the upstream provider. To pin one,
+use `kind: openrouter[<slug>]`, for example `openrouter[deepinfra]`; requests
+then carry
 `provider: {order: [<slug>], allow_fallbacks: false}`. A slug matches
 `[A-Za-z0-9_.-]+`, optionally in `/`-separated segments (`deepinfra/turbo`);
 OpenRouter lists them at <https://openrouter.ai/docs/features/provider-routing>.
@@ -732,13 +791,18 @@ precedence.
   catalog prices.
 
 Errors follow the normal fallback and
-[circuit breaker](routing.md#endpoint-health-and-circuit-breaking) rules. 401 (a
-rejected OpenRouter key) and 407 (an egress proxy) count against the circuit and
-page. 402 and 403 do not count by themselves, but on an `api_keys:` pool they
-rotate and then mute the key, so an account out of credit soon has no usable key
-and the circuit opens. 403 does not page, because providers also use it to
-refuse single requests. If every OpenRouter request returns 401, the gateway's
-key is wrong: check it in **Admin → Routing → Providers**.
+[circuit breaker](routing.md#endpoint-health-and-circuit-breaking) rules, with
+a few specifics:
+
+- 401 (a rejected OpenRouter key) and 407 (an egress proxy) count against the
+  circuit and page.
+- 402 and 403 don't count by themselves. On an `api_keys:` pool, though, they
+  rotate and then mute the key, so an account out of credit soon has no usable
+  key and the circuit opens.
+- 403 doesn't page, because providers also use it to refuse single requests.
+
+If every OpenRouter request returns 401, the gateway's key is wrong: check it
+in **Admin → Routing → Providers**.
 
 ## Troubleshooting
 
@@ -748,11 +812,11 @@ key is wrong: check it in **Admin → Routing → Providers**.
   catalog`, or an error when the catalog is empty or was refused
   (`The model catalog (MODEL_CATALOG in Admin > Routing > Models) was not
   registered: …`).
-- A route whose `${VAR}` key or `base_url` is unset drops its model, and the log
-  names the model and the variable. Mark the route `optional: true` to drop only
-  that route.
-- Check the model's required role, and for an Admin Routing model, whether its
-  route is verified and applied.
+- A route whose `${VAR}` key or `base_url` is unset drops its whole model, and
+  the log names the model and the variable. Mark the route `optional: true` to
+  drop only that route.
+- Check the model's required role. For a model created in Admin Routing, also
+  check that its route is verified and applied.
 - An alias claimed by two models resolves to the one loaded last, with a
   warning in the log.
 
@@ -766,5 +830,5 @@ key is wrong: check it in **Admin → Routing → Providers**.
 - Only a whole value of the form `${NAME}` is expanded, and only in `base_url`,
   `api_key`, `api_keys`, `provider_model_id` and a route's `embeddings_path`.
 
-For a runnable gateway from first request to local server, see the
-[Quickstart](router-tutorial.md).
+For a gateway you can run yourself, from the first request to a local server,
+see the [Quickstart](router-tutorial.md).

@@ -1,8 +1,13 @@
 # Single Sign-On
 
-This page is for an operator who wants an organization's members to sign in to
-the console with the organization's own accounts. The gateway supports OpenID
-Connect identity providers; SAML and CAS are not supported.
+With single sign-on, the members of a university or a company sign in to the
+console with the accounts their organization already manages, instead of a
+password the gateway keeps. This page shows you how to connect their identity
+provider, what happens when someone signs in, and what to check when a sign-in
+fails. The gateway works with OpenID Connect identity providers; it doesn't
+support SAML or CAS. To let the organization see and manage its own members as
+well, set it up as an [organization](organizations.md) once the provider
+works.
 
 ## Connect a provider
 
@@ -27,7 +32,7 @@ Connect identity providers; SAML and CAS are not supported.
    }
    ```
 
-   `client_secret` names a secret setting, never the secret itself.
+   `client_secret` names a secret setting; never put the secret itself here.
 3. **Store the client secret.** Saving the provider adds the setting it names,
    here `SSO_EXAMPLE_UNIV_CLIENT_SECRET`, under
    **Admin → Settings → Sign-in & security**, in the **Security** section.
@@ -40,28 +45,28 @@ Connect identity providers; SAML and CAS are not supported.
    must reach both that host and the host of `FRONTEND_URL`. A console built
    with an empty `NEXT_PUBLIC_API_BASE` calls its own host, and nothing more is
    needed. When `NEXT_PUBLIC_API_BASE` names another host, set `COOKIE_DOMAIN`
-   to a domain that covers both. Two ports on `localhost` are one host for
+   to a domain that covers both. Two ports on `localhost` count as one host for
    cookies.
 
-   No other host of the site may set these cookies: one that could would
-   finish its own sign-in in someone else's browser. Behind HTTPS
-   (`COOKIE_SECURE` on) their names take the `__Host-` prefix, which a browser
-   accepts only from the host itself. With `COOKIE_DOMAIN` they take
+   No other host of the site may be able to set these cookies, because a host
+   that could would finish its own sign-in in someone else's browser. Behind
+   HTTPS (`COOKIE_SECURE` on) their names take the `__Host-` prefix, which a
+   browser accepts only from the host itself. With `COOKIE_DOMAIN` they take
    `__Secure-`, which every host under that domain can set, so name a domain
    whose every host you trust. A callback that carries one of these cookies
    more than once completes nothing and ends as **The sign-in took too long**.
-   So, once, does a sign-in still in progress when the gateway is upgraded to
-   these names.
+   The same happens, once, to a sign-in still in progress when the gateway is
+   upgraded to these names.
 
-The sign-in page shows **Log in with SSO** once the provider is saved; until the
-secret is stored and the gateway restarted, it reports that single sign-on is
-unavailable. A user enters their work or school email and is sent to the
-provider whose `domains` cover it. The page does not list connected
+Once the provider is saved, the sign-in page shows **Log in with SSO**. Until
+you've stored the secret and restarted the gateway, it reports that single
+sign-on is unavailable. A user enters their work or school email and is sent to
+the provider whose `domains` cover it. The page doesn't list the connected
 organizations.
 
 Later changes to `SSO_PROVIDERS` apply without a restart; a changed client
-secret needs one. Saving either asks the administrator to confirm who they are
-(see [Confirming sensitive actions](#confirming-sensitive-actions)).
+secret needs one. Saving either asks you to confirm who you are (see
+[Confirming sensitive actions](#confirming-sensitive-actions)).
 
 ## Provider fields
 
@@ -85,12 +90,12 @@ secret needs one. Saving either asks the administrator to confirm who they are
 
 ## Where the gateway connects
 
-The gateway calls the provider itself: it reads the discovery document at the
+The gateway calls the provider itself. It reads the discovery document at the
 issuer, exchanges the sign-in code at the token endpoint, fetches the signing
 keys from `jwks_uri`, and may ask the UserInfo endpoint for the email. These
-requests connect directly, never through `HTTP_PROXY` or `HTTPS_PROXY`, follow
-no redirect, and are checked against the address each connection reaches,
-after the name is resolved:
+requests connect directly, never through `HTTP_PROXY` or `HTTPS_PROXY`, and
+follow no redirect. Each one is checked against the address the connection
+actually reaches, after the name is resolved:
 
 - A cloud metadata address is always refused.
 - The issuer may be on a private or loopback address, such as a provider on the
@@ -104,22 +109,27 @@ after the name is resolved:
 - Those endpoints must use `https`. `http` on `localhost` is accepted only when
   the issuer itself is `http` on `localhost`.
 
-The authorization endpoint is only where the browser is sent, and follows the
-issuer's rule. TLS trusts the public certificate authorities of the backend's
-`certifi` bundle; for a private authority, set `SSL_CERT_FILE` in the backend's
-environment to a bundle that includes it and the public authorities. A refused
-discovery, token or JWKS request makes the provider unavailable, a refused
-UserInfo request leaves the sign-in without an email, and the gateway's log
-names the refused address.
+The authorization endpoint is only where the browser is sent, so it follows
+the issuer's rule.
+
+TLS trusts the public certificate authorities of the backend's `certifi`
+bundle. If the provider uses a private authority, set `SSL_CERT_FILE` in the
+backend's environment to a bundle that includes it and the public authorities.
+
+When a request is refused, the gateway's log names the refused address. A
+refused discovery, token or JWKS request makes the provider unavailable; a
+refused UserInfo request leaves the sign-in without an email.
 
 ## What a sign-in does
 
-The gateway identifies a member by the provider's identifier for them, not by
+The gateway recognizes a member by the provider's identifier for them, not by
 email. Once that identifier is linked to an account, the member signs in to it
-whatever email the provider reports later. For an identifier not linked yet,
-the gateway trusts the email only if it is in one of the provider's `domains`
-and the provider reports it verified (or `assume_email_verified` is on);
-otherwise the sign-in is refused. Then:
+whatever email the provider reports later.
+
+For an identifier that isn't linked yet, the gateway trusts the email only if
+it's in one of the provider's `domains` and the provider reports it verified
+(or `assume_email_verified` is on). Otherwise the sign-in is refused. If the
+email is trusted, what happens depends on the account that has it:
 
 | Account with that email | Result |
 |---|---|
@@ -128,34 +138,45 @@ otherwise the sign-in is refused. Then:
 | Exists and is active | The member signs in to it once, the usual way, and accepts the link |
 | Exists and is not active | The sign-in is refused. A deleted account's email stays taken, as for signup |
 
-Creating accounts this way ignores the public signup switch and the signup
-allowlist, but never creates an account for an address on `ADMIN_EMAILS`. To
-let every member in at their first sign-in, set `"auto_create": true` and
-`"require_approval": false`.
+To let every member in at their first sign-in, set `"auto_create": true` and
+`"require_approval": false`. Creating accounts this way ignores the public
+signup switch and the signup allowlist, but it never creates an account for an
+address on `ADMIN_EMAILS`.
 
 The account's display name is the provider's `name` claim. Characters that
 [no display name may hold](database.md#settings-and-first-run-setup) are
-cleaned out rather than refused, so the member still signs in: a tab, a line
-break or another separator becomes a space, the others are dropped, as is a
-lone surrogate (U+D800 to U+DFFF), which the database cannot store, and the
-name is cut to 50 characters. Only the claim's first 1,000 characters are
-read, and a name shorter than 2 characters once cleaned is not kept.
+cleaned out rather than refused, so the member still signs in:
+
+- a tab, a line break or another separator becomes a space;
+- other such characters are dropped, as is a lone surrogate (U+D800 to
+  U+DFFF), which the database can't store;
+- the name is cut to 50 characters.
+
+Only the claim's first 1,000 characters are read, and a name shorter than 2
+characters once cleaned isn't kept.
 
 ### Link existing accounts without asking
 
 With `auto_link` on, an active account with the same email is linked at once
-when the deployment requires email verification, the account's email is
-verified, and the account is not an administrator. Leave it off if the
-deployment ran without email verification on an earlier release (sign-up then
-marked every address verified without proof), or if the organization reassigns
-email addresses (a new member would get the previous holder's account).
+when all of these hold:
+
+- the deployment requires email verification;
+- the account's email is verified;
+- the account isn't an administrator.
+
+Leave it off in either of these cases:
+
+- The deployment ran without email verification on an earlier release.
+  Sign-up then marked every address verified without proof.
+- The organization reassigns email addresses. A new member would get the
+  previous holder's account.
 
 An address added to an existing account in **Account Settings** counts as
 verified once that account, signed in, confirms the link mailed to it. Earlier
 releases added it as soon as anyone opened the link, a mail scanner included,
-so an address added then may not be its account owner's. If the deployment ran
-one of them, check the accounts that the `request_bind_email` entries of the
-audit log name before you turn `auto_link` on.
+so an address added then may not belong to the account's owner. If your
+deployment ran one of those releases, check the accounts named by the
+`request_bind_email` entries of the audit log before you turn `auto_link` on.
 
 ### Providers that do not report a verified email
 
@@ -168,8 +189,8 @@ the organization manages its own addresses, set `assume_email_verified` to
 Some providers sign in every organization's accounts at one issuer. At Google,
 an organization account and a personal account both come from
 `https://accounts.google.com`, and a personal account can carry a verified
-email in your domain. Require the claim that names the organization, and a
-sign-in whose ID token lacks it is refused:
+email in your domain. Require the claim that names the organization; a sign-in
+whose ID token lacks it is then refused:
 
 ```json
 "required_claims": {"hd": "example.edu"}
@@ -177,27 +198,28 @@ sign-in whose ID token lacks it is refused:
 
 For Google the claim is `hd`, the organization's primary domain. A member signs
 in only through the provider they were linked through, so a provider's
-`required_claims` and `enabled` switch hold for all of its members.
+`required_claims` and its `enabled` switch hold for all of its members.
 
 ## Linking and unlinking
 
 Users connect and disconnect organization accounts under **Settings → Single
-sign-on**; both ask them to confirm, and the only way to sign in to an account
-cannot be disconnected. The organization account's email may differ from the
-account's, but it cannot be another account's email: the user signs in to that
-account and connects there.
+sign-on**. Both ask them to confirm, and they can't disconnect the only way to
+sign in to an account. The organization account's email may differ from the
+account's, but it can't be another account's email: in that case the user
+signs in to that other account and connects there.
 
-An account connects an organization account only when the account's own email
-is in the provider's `domains`; links made before this rule stay. A member of
-an [organization](organizations.md) cannot disconnect the organization account
-its membership rests on.
+An account can connect an organization account only when the account's own
+email is in the provider's `domains`; links made before this rule stay. A
+member of an [organization](organizations.md) can't disconnect the
+organization account their membership rests on.
 
-An administrator sees a user's links in the user's detail panel under **Admin →
-Users** and can unlink one, but cannot create one. Unlinking removes the link
-only; it does not end sessions or revoke API keys. A sign-in refused because
-the account is linked to a different identity from the same organization means
-the provider recreated the member or gave the address to someone else; confirm
-which, then unlink the old identity.
+You see a user's links in their detail panel under **Admin → Users**, and you
+can unlink one, but you can't create one. Unlinking removes the link only; it
+doesn't end sessions or revoke API keys.
+
+If a sign-in is refused because the account is linked to a different identity
+from the same organization, the provider either recreated the member or gave
+the address to someone else. Find out which, then unlink the old identity.
 
 ## Confirming sensitive actions
 
@@ -205,31 +227,34 @@ An account created by single sign-on has no password. When its owner deletes
 the account, sets a password or changes the sign-in email, the console sends
 them to the provider to sign in again.
 
-An administrator confirms a security-relevant change in **Admin** with a code
-from the account's authenticator app, or with the account's password. An
-administrator who signs in only through a provider, with no password and no
-verified phone, signs in at the provider again instead; each sign-in confirms
-one change in the same session within five minutes. An account with a verified
-phone but no password must set a password under **Settings** first, and adding
-an authenticator app also needs a password.
+In **Admin**, you confirm a security-relevant change with a code from your
+authenticator app, or with your password. If you sign in only through a
+provider, with no password and no verified phone, you sign in at the provider
+again instead; each such sign-in confirms one change in the same session
+within five minutes. An account with a verified phone but no password must set
+a password under **Settings** first, and adding an authenticator app also
+needs a password.
 
 ## When a member leaves the organization
 
-The gateway is not told when a provider disables an account. The member can no
-longer sign in through the provider, but open sessions and API keys keep
-working. Suspend the account in **Admin → Users** to end both. An
-administrator of the member's [organization](organizations.md) can remove the
-member, which does the same.
+The gateway isn't told when a provider disables an account. The member can no
+longer sign in through the provider, but their open sessions and API keys keep
+working. To end both, suspend the account in **Admin → Users**. An
+administrator of the member's [organization](organizations.md) can also remove
+the member, which does the same.
 
 ## Stop offering a provider
 
 Set `enabled` to `false`. Accounts that sign in only through that provider can
-then set a password with **Forgot password**, which needs outgoing email;
-without it, set their passwords before you disable the provider. Removing the
-provider from `SSO_PROVIDERS` keeps its members out too, and their links stay.
-A provider with the same issuer takes over a link only when its `domains` cover
-the email the link was made with. Changing a provider's `issuer` breaks every
-existing link to it, because links are recorded against the issuer.
+then set a password with **Forgot password**, which needs outgoing email. If
+your deployment has none, set their passwords before you disable the provider.
+
+Removing the provider from `SSO_PROVIDERS` keeps its members out too, and their
+links stay. A provider with the same issuer takes over a link only when its
+`domains` cover the email the link was made with.
+
+Changing a provider's `issuer` breaks every existing link to it, because links
+are recorded against the issuer.
 
 ## Try it with a local provider
 
@@ -257,8 +282,9 @@ The gateway reaches Keycloak on `localhost` only while
 
 ## When a sign-in is refused
 
-The sign-in page shows a short message. The gateway's log names the provider and
-the reason, and never contains a token or a secret.
+The sign-in page shows the user a short message. For the details, look in the
+gateway's log: it names the provider and the reason, and never contains a token
+or a secret.
 
 | Message says | Usual cause |
 |---|---|

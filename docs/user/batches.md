@@ -1,6 +1,8 @@
 # Batch Inference
 
-A batch is a set of inference requests you send in one call and collect later. You submit the job, poll it, then read the results. The gateway runs the requests in the background, a few at a time per model, beside its interactive traffic.
+A batch lets you send many inference requests in one call and collect the answers later, for work nobody is waiting on. This page shows you how to submit a batch, follow it and read its results, over the API or in the console.
+
+You submit the job, poll it, then read the results. Meanwhile the gateway runs the requests in the background, a few at a time per model, beside its interactive traffic.
 
 There is one batch API, `/v1/batches`. Each batch has one target, the endpoint all its requests are for:
 
@@ -11,44 +13,62 @@ There is one batch API, `/v1/batches`. Each batch has one target, the endpoint a
 | Responses | `/v1/responses` | An independent Responses request |
 | Messages | `/v1/messages` | An Anthropic Messages request; the create call also sends the `anthropic-version` header |
 
-The requests arrive in one of two ways:
+You can hand over the requests in one of two ways:
 
 | Input method | Submit | Results |
 |---|---|---|
 | Direct requests | `POST /v1/batches` with the requests in a `requests` array | Paged from `/v1/batches/{id}/results`, or one JSONL export |
 | JSONL file | Upload a JSONL file to `/v1/files`, then `POST /v1/batches` with its `input_file_id` | An output file and an error file, downloaded from `/v1/files` |
 
-Every batch is the same object, with the same statuses, results, cancel and delete. The shapes follow OpenAI's Batch API; see [Compared with OpenAI's batch API](#compared-with-openais-batch-api). The official OpenAI SDKs work with the file flow for the chat, embeddings and Responses targets: set the base URL to `https://your-gateway.example/v1` and pass your gateway API key. Direct requests, the results pages and the Messages target are this gateway's own, so call them over HTTP as the examples below do. Anthropic's Message Batches API (`/v1/messages/batches`, the Anthropic SDKs' `messages.batches`) is not served; see [Moving from Message Batches](#moving-from-message-batches).
+Either way you get the same batch object, with the same statuses, results, cancel and delete. The shapes follow OpenAI's Batch API (see [Compared with OpenAI's batch API](#compared-with-openais-batch-api)), so:
+
+- The official OpenAI SDKs work with the file flow for the chat, embeddings and Responses targets: set the base URL to `https://your-gateway.example/v1` and pass your gateway API key.
+- Direct requests, the results pages and the Messages target are this gateway's own, so call them over HTTP, as the examples below do.
+- Anthropic's Message Batches API (`/v1/messages/batches`, the Anthropic SDKs' `messages.batches`) isn't served; see [Moving from Message Batches](#moving-from-message-batches).
+
+Every call needs an API key; [Calling the API](api.md) shows where to get one.
 
 ```{note}
-By default only `internal` users and administrators can create batches; the operator can open them to other roles. A gateway with batch inference turned off, or without a database, answers every batch route with `404`.
+Your gateway's operator decides who may create batches. By default only `internal` users and administrators can. If batch inference is turned off, or the gateway has no database, every batch route answers `404`.
 ```
 
 ## How it works
 
-Creating a batch stores its requests and runs nothing. Every request is checked first: direct requests before the create call answers, a file in the background. One invalid request refuses the whole batch, before any inference call. Checks apply the same per-request limits as interactive requests on messages, content parts, tools, stop sequences and the size of options such as `tool_choice`, and every JSON number must be finite, including numbers inside tool arguments and schemas. The create call's body, and each line of an input file, may nest arrays and objects at most 128 levels deep, and may hold no more JSON values than an interactive request body. A batch of more goes in an input file, which is read a line at a time.
+Creating a batch stores its requests and runs nothing yet. First the gateway checks every request: direct requests before the create call answers, a file in the background. One invalid request refuses the whole batch, before any inference call is made.
 
-The gateway's worker then starts requests as their models have room, in no particular order. Each runs as if you had sent it to its endpoint yourself: the same models, fallback and price, logged under your account and counted toward your daily cost quota. By default it runs only on routes the gateway hosts itself (see [Which routes batch work may use](../operator/batches.md#which-routes-batch-work-may-use)). It takes no slot of your concurrent-request limit, because batch work has its own per-role quota, and a model runs fewer batch requests while interactive requests are in flight on it, so a batch slows down when interactive traffic is heavy.
+The checks are the ones an interactive request gets:
+
+- the same per-request limits on messages, content parts, tools, stop sequences and the size of options such as `tool_choice`;
+- every JSON number must be finite, including numbers inside tool arguments and schemas;
+- the create call's body, and each line of an input file, may nest arrays and objects at most 128 levels deep, and may hold no more JSON values than an interactive request body. A batch of more goes in an input file, which is read a line at a time.
+
+Then the gateway's worker starts the requests as their models have room, in no particular order. Each runs as if you had sent it to its endpoint yourself: the same models, fallback and price, logged under your account and counted toward your daily cost quota. A few things differ:
+
+- By default a batch request runs only on routes the gateway hosts itself (see [Which routes batch work may use](../operator/batches.md#which-routes-batch-work-may-use)).
+- It takes no slot of your concurrent-request limit, because batch work has its own per-role limit.
+- A model runs fewer batch requests while interactive requests are in flight on it, so a batch slows down when interactive traffic is heavy.
 
 Each request succeeds or fails on its own:
 
-- A failure that may pass (`408`, `425`, `429`, a `5xx`) is retried with exponential backoff, from 5 seconds up to 15 minutes, with jitter, while the batch's window is open. When the next try would start after the window closes, the request fails with its last error.
+- A failure that may pass (`408`, `425`, `429`, a `5xx`) is retried with exponential backoff, from 5 seconds up to 15 minutes, with jitter, while the batch's window is open. If the next try would start after the window closes, the request fails with its last error.
 - Any other `4xx` fails at once.
-- A timeout (a `504`, or the upstream call's own timeout) fails at once with `timeout`: it is usually a long or repetitive output with a large `max_tokens`, which would time out again. It doesn't count toward pausing the model, which several retryable failures in a row do. A connection that times out while opening reached nobody and is retried.
-- A provider response that cannot be encoded as valid JSON and UTF-8 fails with `upstream_error` (`502`), without a retry; any known charge stays recorded.
-- An on-demand model (a cluster job, say) may answer `503` `model_queued` while it waits for a GPU. That is not a failure and spends no attempt: the request waits for the deployment's `Retry-After` (two minutes if absent or invalid, at most 168 hours), the worker sends that model no new batch requests for as long (at most 15 minutes), and this repeats until the model is up or the window ends. Interactive callers get the same `503`; the circuit breaker and failed-request alerts ignore it. A wait longer than `BATCH_QUEUED_ALERT_HOURS` raises one "Batch model waiting for capacity" alert.
+- A timeout (a `504`, or the upstream call's own timeout) fails at once with `timeout`. It usually means a long or repetitive output with a large `max_tokens`, which would time out again. It doesn't count toward pausing the model, which several retryable failures in a row do. A connection that times out while opening reached nobody, so it is retried.
+- A provider response that can't be encoded as valid JSON and UTF-8 fails with `upstream_error` (`502`), without a retry; any known charge stays recorded.
+- An on-demand model (a cluster job, say) may answer `503` `model_queued` while it waits for a GPU. That isn't a failure and spends no attempt. The request waits for the deployment's `Retry-After` (two minutes if absent or invalid, at most 168 hours), the worker sends that model no new batch requests for as long (at most 15 minutes), and this repeats until the model is up or the window ends. Interactive callers get the same `503`; the circuit breaker and failed-request alerts ignore it.
 
-With `BATCH_COMPLETION_WINDOW_HOURS` set to `0`, a new batch has a `null` `expires_at` and never expires; a request that keeps failing for a reason that may pass is tried at most 2,000 times (about two weeks at the backoff cap).
+If your operator has turned the completion window off (`BATCH_COMPLETION_WINDOW_HOURS` set to `0`), a new batch has a `null` `expires_at` and never expires. A request that keeps failing for a reason that may pass is then tried at most 2,000 times (about two weeks at the backoff cap).
 
 Before each request, the gateway checks the API key that created the batch again:
 
 - a revoked or expired key, or a suspended or deleted account, fails the batch;
-- a spent daily quota pauses your batches, with a check within the hour, until it is raised or renews at midnight UTC;
-- a spent monthly quota pauses them, with a check within the hour, until it is raised or renews on the 1st (UTC);
-- a key that has spent its own daily or monthly budget pauses the batches created with it, with a check within the hour; your other keys' batches keep running;
+- a spent daily quota pauses your batches until it is raised or renews at midnight UTC;
+- a spent monthly quota pauses them until it is raised or renews on the 1st (UTC);
+- a key that has spent its own daily or monthly budget pauses the batches created with it, while your other keys' batches keep running;
 - a role that no longer allows batches pauses them until it does.
 
-Running requests count against quotas at what they may cost. If only those stand in the way and actual charges leave room, the request waits half a minute instead of pausing. Keep the key you created a batch with until the batch finishes.
+A batch paused by a quota or a budget is checked again within the hour.
+
+While requests run, they count against your quotas at what they may cost. If only those running requests stand in the way, and the actual charges leave room, the request waits half a minute instead of pausing. Keep the key you created a batch with until the batch finishes.
 
 ## Create a batch
 
@@ -92,9 +112,9 @@ curl -s https://your-gateway.example/v1/batches \
 | `requests[].body` | yes | The request body, as you would send it to that endpoint. `stream` must not be `true` |
 | `metadata` | no | Up to 16 string pairs for your own use; keys up to 64 characters, values up to 512 |
 
-A batch of direct requests may use several models, but not auto models (`auto`, `auto-<tier>`). An alias is resolved when you create the batch: the stored request keeps the name you sent, but runs on the alias's model at that time, so changing the alias later moves nothing.
+A batch of direct requests may use several models, but not auto models (`auto`, `auto-<tier>`). An alias is resolved when you create the batch: the stored request keeps the name you sent but runs on the alias's model at that time, so changing the alias later moves nothing.
 
-An invalid request refuses the whole batch with the usual error shape, naming the request. A model you may not use is reported like one that does not exist:
+If any request is invalid, the whole batch is refused with the usual error shape, naming the request. A model you may not use is reported as if it didn't exist:
 
 ```json
 {
@@ -105,7 +125,7 @@ An invalid request refuses the whole batch with the usual error shape, naming th
 }
 ```
 
-The answer is the new batch:
+If every request is valid, the answer is the new batch:
 
 ```json
 {
@@ -134,7 +154,13 @@ The answer is the new batch:
 }
 ```
 
-A batch of direct requests has `null` file fields. `usage` totals the tokens of finished requests. These fields are this gateway's own: `anthropic_version` (a Messages batch's version), `cost_usd` (what finished requests were billed so far), `cost_unknown_attempts` (see [Costs](#costs)), `results_expires_at` (when results will be deleted) and `error` (why the whole batch failed).
+A batch of direct requests has `null` file fields, and `usage` totals the tokens of finished requests. These fields are this gateway's own:
+
+- `anthropic_version`: a Messages batch's version;
+- `cost_usd`: what finished requests were billed so far;
+- `cost_unknown_attempts`: see [Costs](#costs);
+- `results_expires_at`: when the results will be deleted;
+- `error`: why the whole batch failed.
 
 ## Check on a batch
 
@@ -203,9 +229,9 @@ curl -s "https://your-gateway.example/v1/batches/$BATCH_ID/results?limit=100" \
 }
 ```
 
-`limit` is 1–1000 (default 100), and a page also stops at about 8 MiB, so large results such as embeddings come a few to a page. When `has_more` is `true`, pass the page's `last_id` as `after`. Every request is listed, finished or not; a `queued` or `running` request has no `response` yet but may show its last `error` while it is retried.
+`limit` is 1–1000 (default 100). A page also stops at about 8 MiB, so large results such as embeddings come a few to a page. When `has_more` is `true`, pass the page's `last_id` as `after` to get the next page. Every request is listed, finished or not: a `queued` or `running` request has no `response` yet, but may show its last `error` while it's retried.
 
-A finished request is `completed`, with its endpoint's response in `response.body` (a chat completion, an embeddings list, a Responses object or a Messages `message`), or `failed`, with an `error`. A request that never ran is `cancelled`, `expired` or `failed`. `error.status` is the HTTP status behind the error, when there was one.
+A finished request is either `completed`, with its endpoint's response in `response.body` (a chat completion, an embeddings list, a Responses object or a Messages `message`), or `failed`, with an `error`. A request that never ran is `cancelled`, `expired` or `failed`. `error.status` is the HTTP status behind the error, when there was one. The error codes are:
 
 | `code` | Meaning |
 |---|---|
@@ -221,7 +247,7 @@ A finished request is `completed`, with its endpoint's response in `response.bod
 | `batch_failed` | Not run: the batch failed |
 | `batch_expired` | Not run before the completion window closed |
 
-A short Python client that submits a batch, waits for it and collects every result:
+Put together, a short Python client that submits a batch, waits for it to finish and collects every result looks like this:
 
 ```python
 import time
@@ -268,7 +294,7 @@ while True:
 
 ## Retry the failed requests
 
-`POST /v1/batches/{id}/retry-failed` copies a finished batch's requests that failed with `timeout`, `service_unavailable`, `model_queued`, `upstream_error` or `rate_limited` into a new batch of direct requests, with their original `custom_id` and body, in submission order. Requests that failed with any other code would fail the same way and are skipped. Completed requests are not rerun or billed again, and the source batch is unchanged.
+`POST /v1/batches/{id}/retry-failed` gives a finished batch's failed requests another try, when their failure may pass. It copies the requests that failed with `timeout`, `service_unavailable`, `model_queued`, `upstream_error` or `rate_limited` into a new batch of direct requests, with their original `custom_id` and body, in submission order. Requests that failed with any other code would fail the same way again, so they're skipped. Completed requests aren't rerun or billed again, and the source batch is unchanged.
 
 ```json
 {
@@ -280,27 +306,33 @@ while True:
 }
 ```
 
-The new batch keeps the source's target and endpoint, and its `metadata` is the source's plus `retried_from`. Results of a retried file batch are paged from `/v1/batches/{id}/results`; there is no output file. Only the owner may retry (an administrator can read, cancel and delete another user's batch, but not retry it), with the role that creating needs. The new batch counts toward the limits on unfinished batches and requests, and each request is billed when it runs. The endpoint answers `409` while the source is not finished or when nothing in it may be retried, and `404` for an unknown, deleted or another user's batch; otherwise it fails like a create call. You can retry the same source again while its results exist.
+The new batch:
+
+- keeps the source's target and endpoint, and its `metadata` is the source's plus `retried_from`;
+- pages its results from `/v1/batches/{id}/results`, even when the source was a file batch; there is no output file;
+- counts toward the limits on unfinished batches and requests, and each request is billed when it runs.
+
+Only the owner may retry, with the role that creating needs: an administrator can read, cancel and delete another user's batch, but not retry it. The endpoint answers `409` while the source isn't finished or when nothing in it may be retried, and `404` for an unknown, deleted or another user's batch; otherwise it fails like a create call. You can retry the same source again while its results exist.
 
 ## Cancel or delete a batch
 
-`POST /v1/batches/{id}/cancel` cancels the requests that have not started; running ones finish and keep their results. The batch is `cancelling` until they do, then `cancelled`. Cancelling a finished batch returns it unchanged.
+`POST /v1/batches/{id}/cancel` cancels the requests that haven't started; running ones finish and keep their results. The batch is `cancelling` until they do, then `cancelled`. Cancelling a finished batch returns it unchanged.
 
-`DELETE /v1/batches/{id}` deletes a batch with its requests and results, in any status, and answers `{"id": "batch_...", "object": "batch.deleted", "deleted": true}`. It answers `409` while a request holds a live upstream lease: cancel, wait for running requests to finish or their leases to expire, then delete.
+`DELETE /v1/batches/{id}` deletes a batch with its requests and results, in any status, and answers `{"id": "batch_...", "object": "batch.deleted", "deleted": true}`. While a request holds a live upstream lease it answers `409` instead: cancel, wait for running requests to finish or their leases to expire, then delete.
 
-A finished batch is deleted automatically after the retention period, seven days by default, so collect its results before then.
+You don't have to clean up: a finished batch is deleted automatically after the retention period, seven days by default. Collect its results before then.
 
 ## List your batches
 
 `GET /v1/batches` lists your own batches, newest first, with batch objects in `data`. `limit` is 1–100 (default 20); pass the previous page's `last_id` as `after`. The list includes batches created through the removed `/v1/messages/batches` (ids starting `msgbatch_`).
 
-You can read, download, cancel, delete and list your batches with any of your API keys, even when your role no longer allows creating them or your daily quota is spent. Another user's batch reads as not found; administrators may read, cancel and delete any batch.
+You can read, download, cancel, delete and list your batches with any of your API keys, even when your role no longer allows creating them or your daily quota is spent. Another user's batch reads as not found.
 
-Each time an administrator's key reads, cancels or deletes another user's batch or file through `/v1`, the audit log records it against that user, before anything is returned or changed: `batch.jobs.read`, `batch.jobs.cancel` and `batch.jobs.delete` for the batch, `batch.results.read` for each page of results that returns any and `batch.results.download` for `output.jsonl`, and `batch.files.read`, `batch.files.download` and `batch.files.delete` for a file. A read whose audit row cannot be written is not answered, and a cancel or delete is not made. A batch's cancel and delete rows name the status it was in, so a cancel of a batch that had already finished shows as such. A cancel or delete refused after its row was written (`409` while a request is still running, `404` when the batch or file has just gone) adds a second row with `success` false. Another user's uploaded input file holds their prompts, so its content downloads only where the request log keeps prompts (`db_store_full_content`) and answers `403` elsewhere, as **Prompts** on the admin console does; their results and output files download either way.
+Administrators may read, cancel and delete any batch. Each time they do so through `/v1` for another user's batch or file, the audit log records it against that user; see [Other users' batches](../operator/batches.md#other-users-batches).
 
 ## Batches from a file
 
-Upload a JSONL file with one request per line, then create a batch from it:
+For a large job, upload a JSONL file with one request per line, then create a batch from it:
 
 ```bash
 curl -s https://your-gateway.example/v1/files \
@@ -312,11 +344,22 @@ curl -s https://your-gateway.example/v1/batches \
   -d '{"input_file_id": "file-…", "endpoint": "/v1/chat/completions", "completion_window": "24h"}'
 ```
 
-Each line is `{"custom_id", "method": "POST", "url", "body"}`, with `url` equal to the batch's `endpoint`, and every line uses the same model. The batch is `validating` while the gateway reads the file in the background. If any line is invalid (not JSON, a repeated `custom_id`, another `url` or model, a body the endpoint would refuse), the batch is `failed`, nothing runs, and `errors` lists the problems by line number. Otherwise it runs, then is briefly `finalizing` while its result files are written, and ends with `output_file_id` (successful requests) and `error_file_id` (the others); either is `null` when it would be empty.
+Each line is `{"custom_id", "method": "POST", "url", "body"}`, with `url` equal to the batch's `endpoint`, and every line uses the same model.
 
-Download the files with `GET /v1/files/{id}/content`. A result file is the same bytes on every download, and its size and SHA-256 (the `ETag`) are fixed when the batch ends. A download is a stream, so it may run as long as `STREAM_REQUEST_TIMEOUT_SECONDS` allows (an hour by default), not just the 120 seconds an ordinary request gets. `GET /v1/files` lists your files, `GET /v1/files/{id}` returns one and `DELETE /v1/files/{id}` deletes one for good; a deleted output file is not written again, though the batch still names it, and deleting an input file does not affect batches created from it.
+The batch is `validating` while the gateway reads the file in the background. Then:
 
-A download rendered from a batch's results or stored requests (a result file, `GET /v1/batches/{id}/output.jsonl`, the console's downloads) holds one of a gateway process's download slots while it runs: each process serves at most 8 at once, 2 per user. Another is refused with `429` and a `Retry-After`; try again once one of yours has finished. A download whose client reads nothing of it for 60 seconds is ended, which frees its slot, and so is one whose client reads it more slowly than 16 KiB/s on average, once it falls a minute behind that pace. Either way the client gets a truncated file and can download it again, so save a large file before working through it slowly. An uploaded input file takes no slot.
+- If any line is invalid (not JSON, a repeated `custom_id`, another `url` or model, a body the endpoint would refuse), the batch is `failed`, nothing runs, and `errors` lists the problems by line number.
+- Otherwise it runs, then is briefly `finalizing` while its result files are written. It ends with `output_file_id` (successful requests) and `error_file_id` (the others); either is `null` when it would be empty.
+
+Download the files with `GET /v1/files/{id}/content`. A result file is the same bytes on every download, and its size and SHA-256 (the `ETag`) are fixed when the batch ends. A download is a stream, so it may run as long as the gateway lets a stream run (`STREAM_REQUEST_TIMEOUT_SECONDS`, an hour by default), not just the 120 seconds an ordinary request gets.
+
+`GET /v1/files` lists your files, `GET /v1/files/{id}` returns one and `DELETE /v1/files/{id}` deletes one for good. A deleted output file isn't written again, though the batch still names it, and deleting an input file doesn't affect batches created from it.
+
+Downloads rendered from a batch's results or stored requests (a result file, `GET /v1/batches/{id}/output.jsonl`, the console's downloads) share a few slots, so that large downloads can't crowd each other out:
+
+- Each gateway process serves at most 8 at once, 2 per user. Another is refused with `429` and a `Retry-After`; try again once one of yours has finished.
+- A download whose client reads nothing of it for 60 seconds is ended, which frees its slot. So is one whose client reads it more slowly than 16 KiB/s on average, once it falls a minute behind that pace. Either way the client gets a truncated file and can download it again, so save a large file before working through it slowly.
+- Downloading an uploaded input file takes no slot.
 
 With the OpenAI Python SDK:
 
@@ -368,17 +411,17 @@ batch = client.batches.create(
 )
 ```
 
-- The header is required for a Messages batch and refused on any other. The known versions are `2023-06-01` and `2026-10-21`; `BATCH_ANTHROPIC_VERSIONS` chooses which new batches may use. Only the header names the version: an `anthropic_version` field in the create body or in a request body is refused.
+- The header is required for a Messages batch and refused on any other. The known versions are `2023-06-01` and `2026-10-21`; your operator chooses which of them new batches may use (`BATCH_ANTHROPIC_VERSIONS`). Only the header names the version: an `anthropic_version` field in the create body or in a request body is refused.
 - A batch keeps its version (`anthropic_version` in the batch object), and every request is checked and run under it. Under `2026-10-21`, `temperature`, `top_p` and `top_k` are refused, as are document blocks in assistant messages and citations on user text.
 - Reading, listing, cancelling, deleting and downloading need no version header.
 - `anthropic-beta` is refused, and a request body cannot carry `betas`.
-- A request the gateway cannot run as written refuses the whole batch: server tools, Files API sources, MCP servers, containers, a `cache_control` marker other than an `ephemeral` one with the default five-minute lifetime (a longer cache is billed above the route's cache-write price), a `service_tier` other than `auto` or `standard_only`, and any parameter the model's route cannot carry, such as extended thinking, cache control or structured output on a non-Anthropic backend. Nothing is silently dropped.
+- A request the gateway can't run as written refuses the whole batch, rather than having part of it silently dropped. That covers server tools, Files API sources, MCP servers, containers, a `cache_control` marker other than an `ephemeral` one with the default five-minute lifetime (a longer cache is billed above the route's cache-write price), a `service_tier` other than `auto` or `standard_only`, and any parameter the model's route can't carry, such as extended thinking, cache control or structured output on a non-Anthropic backend.
 
-Each request is one inference turn. A result that asks for a tool call is for your program to carry out and send back in a new request; the gateway never runs your tools.
+Each request is one inference turn. If a result asks for a tool call, your program carries it out and sends the result back in a new request; the gateway never runs your tools.
 
 ## Moving from Message Batches
 
-The gateway does not serve Anthropic's Message Batches routes, `/v1/messages/batches` and `/anthropic/v1/messages/batches`. Every operation under them answers `410 Gone` with a note on where to go, so the Anthropic SDKs' `messages.batches` methods fail. Online `/v1/messages` and `/anthropic/v1/messages` work as usual. Use `/v1/batches` with the Messages target:
+The gateway doesn't serve Anthropic's Message Batches routes, `/v1/messages/batches` and `/anthropic/v1/messages/batches`. Every operation under them answers `410 Gone` with a note on where to go, so the Anthropic SDKs' `messages.batches` methods fail. Online `/v1/messages` and `/anthropic/v1/messages` work as usual. Use `/v1/batches` with the Messages target instead; here is how the two map:
 
 | Message Batches | `/v1/batches` |
 |---|---|
@@ -393,17 +436,17 @@ The gateway does not serve Anthropic's Message Batches routes, `/v1/messages/bat
 | `custom_id` up to 64 letters, digits, `_`, `-` | `custom_id` of 1–512 characters |
 | Webhook event `message_batch.ended` | `batch.completed`, `batch.failed`, `batch.expired` or `batch.cancelled` for a new batch |
 
-Batches created through the old routes (ids starting `msgbatch_`) are kept and still run. Manage them through `/v1/batches` and the console like any other batch; their results come as the common result lines. When one ends, its webhook event is still `message_batch.ended`. An `Idempotency-Key` used on the old routes does not replay through `/v1/batches`.
+Batches created through the old routes (ids starting `msgbatch_`) are kept and still run. Manage them through `/v1/batches` and the console like any other batch; their results come as the common result lines. When one ends, its webhook event is still `message_batch.ended`. An `Idempotency-Key` used on the old routes doesn't replay through `/v1/batches`.
 
-Check your requests before you migrate: a program that sent good and bad requests together now has the whole batch refused, and must drop the request the error names and resubmit.
+Check your requests before you migrate. A program that used to send good and bad requests together now has the whole batch refused, and must drop the request the error names and resubmit.
 
 ## Embeddings and Responses in a batch
 
-`/v1/embeddings` and `/v1/responses` batch like chat completions, inline or from a file. A batched Responses request must be independent: omit `store` or set it to `false`, and leave out `previous_response_id`, `conversation`, `background` and `stream`. Hosted tools, file inputs and any other field the gateway would have to drop are refused. `metadata` holds at most 16 pairs of strings, keys of at most 64 characters and values of at most 512, as on `/v1/responses` itself.
+`/v1/embeddings` and `/v1/responses` batch like chat completions, inline or from a file. A batched Responses request must stand on its own: omit `store` or set it to `false`, and leave out `previous_response_id`, `conversation`, `background` and `stream`. Hosted tools, file inputs and any other field the gateway would have to drop are refused. `metadata` holds at most 16 pairs of strings, keys of at most 64 characters and values of at most 512, as on `/v1/responses` itself.
 
 ## Submitting safely twice
 
-Send an `Idempotency-Key` header with a create call to make it safe to retry:
+A create call can time out after the batch was stored. To make it safe to send again, add an `Idempotency-Key` header:
 
 - The same key with the same request (and, for a Messages batch, the same `anthropic-version`) returns the batch the first call created, even if your quota has since run out or your role changed. The same key with a different request answers `409`.
 - A key names one batch across both input methods, even when two calls race.
@@ -414,21 +457,27 @@ The SDKs do not send this header for you.
 
 ## Costs
 
-Each attempt is billed at the same point and price as an interactive request, and the batch adds no charge of its own. `cost_usd` adds up the attempts whose cost is known. When an attempt's result is lost after the request was sent (the gateway timed out, or a worker stopped mid-request), the provider may still have run and charged it. Its cost is then unknown: it counts in `cost_unknown_attempts`, not as zero in `cost_usd`, and a retried request may have run more than once.
+Each attempt is billed at the same point and price as an interactive request, and the batch adds no charge of its own. `cost_usd` adds up the attempts whose cost is known.
+
+Sometimes an attempt's result is lost after the request was sent: the gateway timed out, or a worker stopped mid-request. The provider may still have run and charged it, so its cost is unknown. It counts in `cost_unknown_attempts` rather than as zero in `cost_usd`, and a retried request may have run more than once.
 
 ## Webhooks
 
-Instead of polling, register one HTTPS endpoint for your batches with `PUT /v1/batch_webhook` (`{"url": "https://…"}`) or on the console's **Batches** page. The answer shows the signing secret, `whsec_…`, once; send `"rotate_secret": true` for a new one. `GET /v1/batch_webhook` shows the webhook, `DELETE /v1/batch_webhook` removes it, and `GET /v1/batch_webhook/events` lists recent deliveries.
+Instead of polling, you can have the gateway call you. Register one HTTPS endpoint for your batches with `PUT /v1/batch_webhook` (`{"url": "https://…"}`) or on the console's **Batches** page. The answer shows the signing secret, `whsec_…`, once; send `"rotate_secret": true` for a new one. `GET /v1/batch_webhook` shows the webhook, `DELETE /v1/batch_webhook` removes it, and `GET /v1/batch_webhook/events` lists recent deliveries.
 
-`PUT` needs the role that creating a batch needs (`BATCH_MIN_ROLE`) at the time of the request; below it, `PUT` answers `403` and stores or looks up nothing. With a lowered role you can still read your webhook, list its deliveries and delete it, and events for your existing batches are still delivered while it stays enabled.
+`PUT` needs, at the time of the request, the role your operator set for creating batches (`BATCH_MIN_ROLE`). Below it, `PUT` answers `403` and stores or looks up nothing. With a lowered role you can still read your webhook, list its deliveries and delete it, and events for your existing batches are still delivered while it stays enabled.
 
-When a batch ends and its results can be read, the gateway POSTs `batch.completed`, `batch.failed`, `batch.expired` or `batch.cancelled` (`message_batch.ended` for a batch created through the old Message Batches routes). The body names only the batch (`{"id", "object": "event", "type", "created_at", "data": {"id"}}`); fetch the results with your API key. Deliveries are signed as Standard Webhooks are: verify `webhook-signature` (`v1,` and a base64 HMAC-SHA256 of `"{webhook-id}.{webhook-timestamp}.{body}"`, keyed with the base64 part of the secret).
+When a batch ends and its results can be read, the gateway POSTs `batch.completed`, `batch.failed`, `batch.expired` or `batch.cancelled` (`message_batch.ended` for a batch created through the old Message Batches routes). The body names only the batch (`{"id", "object": "event", "type", "created_at", "data": {"id"}}`); fetch the results with your API key.
 
-A delivery not answered with a `2xx` is retried with backoff, up to eight attempts; the same event can arrive more than once, so deduplicate on `webhook-id`. Your events go out one at a time. An endpoint that times out on three deliveries in a row gets none for ten minutes, doubling each further time up to an hour. A webhook URL must be HTTPS and reach a public address: private, loopback, link-local and cloud-metadata addresses are refused when the URL is saved, on every redirect and on every connection.
+Deliveries are signed as Standard Webhooks are. Verify `webhook-signature`: `v1,` and a base64 HMAC-SHA256 of `"{webhook-id}.{webhook-timestamp}.{body}"`, keyed with the base64 part of the secret.
+
+- A delivery not answered with a `2xx` is retried with backoff, up to eight attempts. The same event can arrive more than once, so deduplicate on `webhook-id`.
+- Your events go out one at a time. An endpoint that times out on three deliveries in a row gets none for ten minutes, doubling each further time up to an hour.
+- A webhook URL must be HTTPS and reach a public address: private, loopback, link-local and cloud-metadata addresses are refused when the URL is saved, on every redirect and on every connection.
 
 ## Batches in the console
 
-The console's **Batches** page (in the side navigation) lists your batches with their name, target, model, input method, status, requests by outcome, tokens and known cost. You can search by name or ID, filter by status, open a batch, cancel or delete it, download its results, and set up your webhook. The page groups statuses for its badges and filter:
+If you'd rather not write code, the console's **Batches** page (in the side navigation) does most of the above. It lists your batches with their name, target, model, input method, status, requests by outcome, tokens and known cost. You can search by name or ID, filter by status, open a batch, cancel or delete it, download its results, and set up your webhook. The page groups statuses for its badges and filter:
 
 | Shown as | Statuses |
 |---|---|
@@ -439,7 +488,7 @@ The console's **Batches** page (in the side navigation) lists your batches with 
 
 A paused batch stays **Processing**, with a note saying why. Results can be downloaded only once the batch has finished.
 
-The page is linked while `BATCH_ENABLED` is on and your role reaches `BATCH_MIN_ROLE`, or you have batches or a webhook of your own; quotas and keys play no part. Below `BATCH_MIN_ROLE` the page offers no **Create batch** button, but you can still manage what you have. The console reads this from `GET /user/batch-capabilities`.
+The page is linked while batch inference is on (`BATCH_ENABLED`) and your role reaches the one creating needs (`BATCH_MIN_ROLE`), or while you have batches or a webhook of your own; quotas and keys play no part. With a lower role the page offers no **Create batch** button, but you can still manage what you have. The console reads all this from `GET /user/batch-capabilities`.
 
 ### Creating a batch in the console
 
@@ -449,19 +498,23 @@ The page is linked while `BATCH_ENABLED` is on and your role reaches `BATCH_MIN_
 2. **Configure.** Name the batch, and optionally describe it. Keep the file's model or choose one for every request, which you must do when the file names several models or one you cannot use. For Chat you may also set `temperature` and `max_tokens` for every request.
 3. **Check and confirm.** The gateway checks every line without running or billing anything. Each problem names its line, `custom_id` and field, never the content, and the list downloads as CSV or JSONL. A valid file shows the first stored requests, the canonical model, the window (24 hours unless the operator set none), billing and result retention.
 
-The console is stricter than `/v1/batches`: a field the gateway would not forward is an error instead of being dropped, for example `max_completion_tokens` (rename it to `max_tokens`) or `user`, and so are a byte-order mark, a key repeated within an object, and `NaN` or `Infinity`. Stored requests name the canonical model and must fit the upload size limit.
+The console is stricter than `/v1/batches`. A field the gateway wouldn't forward is an error instead of being dropped, for example `max_completion_tokens` (rename it to `max_tokens`) or `user`, and so are a byte-order mark, a key repeated within an object, and `NaN` or `Infinity`. Stored requests name the canonical model and must fit the upload size limit.
 
-A console batch runs under your active API key; the page never creates one, but links to **API Keys** before you submit. Signing out does not stop a submitted batch, but revoking or regenerating the key fails its unfinished requests. If the key or the resolved model changes between check and submission, check again. Uploading and checking cost nothing; submitting needs quota left.
+A console batch runs under your active API key. The page never creates a key, but links to **API Keys** before you submit. Signing out doesn't stop a submitted batch, but revoking or regenerating the key fails its unfinished requests. If the key or the resolved model changes between check and submission, check again. Uploading and checking cost nothing; submitting needs quota left.
 
 Each submission keeps its `Idempotency-Key` in your browser until its outcome is known, so a timeout, a reload or a second tab finds the batch instead of creating another. When an answer never arrived and more than a day has passed, the page asks before submitting again, since that can create and bill a second batch.
 
-**Copy as new batch** reopens the create page with a batch's source file and settings, for console batches and for API file batches of the Chat or Embeddings target whose input file is still stored (otherwise you upload the file again). Direct-request, Messages and Responses batches cannot be copied yet. **Uploaded files** lists and deletes your uploads, which are kept for `BATCH_FILE_RETENTION_DAYS`; deleting one does not affect submitted batches. When your settings change what is stored, the batch keeps its own copy of the requests, which counts toward your storage. A finished Chat or Embeddings batch offers **Export unfinished requests**: its failed, expired and cancelled requests as a new input file.
+A few more tools on the page:
+
+- **Copy as new batch** reopens the create page with a batch's source file and settings. It works for console batches, and for API file batches of the Chat or Embeddings target whose input file is still stored (otherwise you upload the file again). Direct-request, Messages and Responses batches can't be copied yet.
+- **Uploaded files** lists and deletes your uploads, which are kept for as long as the operator's `BATCH_FILE_RETENTION_DAYS` says (see [Limits](#limits)); deleting one doesn't affect submitted batches. When your settings change what is stored, the batch keeps its own copy of the requests, which counts toward your storage.
+- A finished Chat or Embeddings batch offers **Export unfinished requests**: its failed, expired and cancelled requests as a new input file.
 
 ## Limits
 
-Defaults; the operator may change any of them on the admin **Settings** tab. Split a larger job into several batches.
+These are the defaults. Your gateway's operator can change each one with the setting named beside it (see [Running Batch Inference](../operator/batches.md)), so the limits on your gateway may differ. If a job is too large, split it into several batches.
 
-| Limit | Default | Setting |
+| Limit | Default | Operator's setting |
 |---|---|---|
 | Size of a create request's body, and of an uploaded input file | 32 MiB (`413` above it) | `BATCH_MAX_BODY_MB` |
 | Requests per batch | 50,000 | `BATCH_MAX_REQUESTS` |
@@ -478,7 +531,7 @@ Defaults; the operator may change any of them on the admin **Settings** tab. Spl
 | Response one request may store | 4 MiB | `BATCH_MAX_RESULT_KB` |
 | Responses one batch may store (counted in each gateway process; `0` means no limit) | 8 GiB | `BATCH_MAX_RESULTS_MB_PER_BATCH` |
 
-A batch keeps the window and retention it was created with.
+A batch keeps the window and retention it was created with, even if the operator changes them later.
 
 ## Errors from the create call
 
@@ -493,12 +546,12 @@ A batch keeps the window and retention it was created with.
 | `413` | The body is larger than the size limit, or holds more JSON values than an interactive request body may: split the requests into several batches, or upload them as an input file |
 | `429` | You have the most unfinished batches allowed, you created the most batches allowed in the last hour (`Retry-After` then gives the seconds until you may create another), the batch would take your unfinished requests over their limit, your daily or monthly quota is used up, or the key has spent its own budget |
 
-A file batch is counted against the limit on unfinished requests while its file is read, after the create call has answered; over the limit, it is `failed` with `queued_request_limit` in `errors`.
+A file batch is counted against the limit on unfinished requests while its file is read, after the create call has answered. If it goes over the limit, it's `failed` with `queued_request_limit` in `errors`.
 
 ## Compared with OpenAI's batch API
 
 - Batch requests cost the same as interactive ones. There is no batch discount: the gateway runs each request itself instead of using a provider's batch service.
-- The limits are the deployment's (see [Limits](#limits)) and lower than the providers' own.
+- The limits are your gateway's (see [Limits](#limits)) and lower than the providers' own.
 - The 24-hour window of a file batch is when the gateway stops starting requests. Running requests finish, so a batch may end after `expires_at`. If the operator removed the window, a file batch still reports `completion_window` `24h`, with a `null` `expires_at`.
 - Direct requests, `GET /v1/batches/{id}/results`, the JSONL export, `POST /v1/batches/{id}/retry-failed`, `DELETE /v1/batches/{id}`, `Idempotency-Key`, the Messages target and the cost fields are this gateway's own.
 - Only `purpose=batch` files exist, and they serve batches only.

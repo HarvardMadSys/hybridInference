@@ -1,15 +1,24 @@
 # The Public Path Table
 
+Read this page before you add a path to the console, or change how the
+console forwards one. It explains which paths the public can reach, what serves
+each of them, and the tests that keep the pieces in step. If you only need the
+steps, skip to [Adding a public path](#adding-a-public-path).
+
 HybridInference runs two HTTP services: the FastAPI gateway (`apps/backend`)
 and the Next.js console (`apps/frontend`). Only the console needs to be
 reachable from the internet.
 
 `deploy/public-paths.json` is the public path table. It lists every public path
-that is not one of the console's own pages, and what serves it. The console
-implements it: route handlers forward the gateway's paths, static rewrites in
-`apps/frontend/next.config.js` forward a few that only answer `GET`, and the
-cloud agent and pgAdmin have route handlers of their own. Every other path is
-one of the console's pages.
+that isn't one of the console's own pages, and what serves it. The console
+implements the table:
+
+- route handlers forward the gateway's paths;
+- static rewrites in `apps/frontend/next.config.js` forward a few that only
+  answer `GET`;
+- the cloud agent and pgAdmin have route handlers of their own.
+
+Every other path is one of the console's pages.
 
 ```text
 client ──▶ (your edge: CDN / tunnel / reverse proxy)
@@ -21,23 +30,26 @@ client ──▶ (your edge: CDN / tunnel / reverse proxy)
                           └──▶ its own pages     (everything else)
 ```
 
-Exposing the console's port therefore exposes every gateway path in the table.
-To publish a new path, add it to the manifest and to the console; the reverse
-proxy or tunnel in front does not change. A path missing from the console gets
-its HTML 404 page, which an API client reads as "the gateway is down".
+So exposing the console's port exposes every gateway path in the table. To
+publish a new path, you add it to the manifest and to the console; the reverse
+proxy or tunnel in front doesn't change. A path missing from the console gets
+the console's HTML 404 page, which an API client reads as "the gateway is
+down".
 
 A deployment's entry (its CDN, tunnel or load balancer) may send the paths
 marked `entry_split`, `/v1` and `/anthropic`, straight to the gateway, so that a
-console release or restart does not interrupt inference. That choice belongs to
+console release or restart doesn't interrupt inference. That choice belongs to
 the deployment's entry; this repository ships no entry configuration.
 [Splitting inference traffic at the entry](../operator/deployment.md#splitting-inference-traffic-at-the-entry)
 lists the conditions an entry must meet.
 
-The console keeps forwarding those prefixes either way, so removing the entry's
-rules sends the traffic back through it, and a new route under a split prefix
-needs no entry change. Adding or moving a split prefix does change the entry,
-and the [probe](../operator/deployment.md#checking-an-entry-split-with-the-probe) must run
-again.
+The console keeps forwarding those prefixes either way. Two things follow:
+
+- Removing the entry's rules sends the traffic back through the console.
+- A new route under a split prefix needs no entry change. Adding or moving a
+  split prefix does change the entry, and the
+  [probe](../operator/deployment.md#checking-an-entry-split-with-the-probe)
+  must run again.
 
 ## The manifest
 
@@ -50,16 +62,16 @@ Each entry of `deploy/public-paths.json` has four fields:
 | `owner` | What serves it: `gateway`, `console` (a route handler of the console's own, such as `/healthz` and `/site-assets`), `cloud-agent` or `pgadmin` |
 | `entry_split` | `true` when a deployment's entry may send the path straight to the gateway. Only `/v1` and `/anthropic` are |
 
-A gateway path that is not in the manifest must not be reachable from the
+A gateway path that isn't in the manifest must never be reachable from the
 internet: FastAPI's `/docs`, `/redoc` and `/openapi.json`, `/health/deep`,
 `/health/ready`, `/health/model-activity`, and every `/internal` route not
 listed. The console forwards none of them, and an entry that splits off a
 prefix must keep them out too (rules E1 and E7 in the deployment guide).
 
-The console's routing cannot read the manifest: route handlers are files,
+The console's routing can't read the manifest: route handlers are files,
 `rewrites()` and `redirects()` are compiled at build time, and the middleware's
-`matcher` must be a literal. Tests hold each of them to the manifest and fail
-when one changes without the others:
+`matcher` must be a literal. Instead, tests hold each of them to the manifest,
+and fail when you change one without the others:
 
 - `apps/frontend/next.config.public-paths.test.ts` checks that each gateway
   entry is served by one route handler or one rewrite, that the middleware's
@@ -78,10 +90,12 @@ decide which `/internal` paths are published.
 ## The path table
 
 Two manifest paths are the console's own and reach nothing behind it:
-`/healthz`, the container health check (`src/app/healthz/route.ts`), which
-answers `200 ok` without asking the gateway, and `/site-assets`, the Site UI
-module's images (`src/app/site-assets/[[...path]]/route.ts`). `/health` is the
-gateway's check, forwarded.
+
+- `/healthz`, the container health check (`src/app/healthz/route.ts`), answers
+  `200 ok` without asking the gateway. `/health` is the gateway's check,
+  forwarded.
+- `/site-assets` serves the Site UI module's images
+  (`src/app/site-assets/[[...path]]/route.ts`).
 
 `apps/frontend/next.config.js` is the source of truth for rewrites, and each
 `route.ts` for its handler. Next resolves rewrites at build time, into
@@ -99,9 +113,9 @@ new image.
 `BACKEND_INTERNAL_URL` is fixed when the console image is built. The same value
 goes into the rewrites and into the server-only `BUILT_BACKEND_INTERNAL_URL`
 that the gateway's route handlers, `/site-config` and pgAdmin's admin check
-use, so a runtime override cannot send only some backend requests elsewhere.
-The published image uses `http://backend:8080`, so the backend must have that
-network name; another address means rebuilding the console.
+use. That way a runtime override can't send only some backend requests
+elsewhere. The published image uses `http://backend:8080`, so the backend must
+have that network name; another address means rebuilding the console.
 
 ### The cloud agent proxy
 
@@ -109,19 +123,19 @@ network name; another address means rebuilding the console.
 every request. With either one unset, `/agents` answers 404; an invalid target
 or an unreachable service answers 502.
 
+The recommended setup serves the agent on its own hostname, points
+`AGENT_PUBLIC_URL` at it and leaves both proxy targets unset. Here's why: under
+`/agents` the agent shares the console's origin, so any script it serves, in a
+page or in a file it stores, can act as the console user signed in to that
+browser. It could mint their access tokens and create API keys. The proxy
+narrows what the agent's responses can do (below), but only a separate origin
+removes that shared authority.
+
 For an agent on its own hostname, set `AGENT_PUBLIC_URL` to its public HTTPS URL
 (without credentials). The dashboard's Agents tile, shown only to internal
 users, then links there, whatever the proxy targets are. Without it, the tile
 links to `/agents` only when both proxy targets are set. Unlike the private
 targets, the public URL is sent to the browser in the site configuration.
-
-The recommended setup serves the agent on its own hostname, points
-`AGENT_PUBLIC_URL` at it and leaves both proxy targets unset. Under `/agents`
-the agent shares the console's origin, so any script it serves, in a page or in
-a file it stores, can act as the console user signed in to that browser: mint
-their access tokens and create API keys. The proxy narrows what the agent's
-responses can do (below), but only a separate origin removes that shared
-authority.
 
 | Source | Destination | Note |
 |---|---|---|
@@ -163,11 +177,11 @@ authority.
 ### Gateway route handlers
 
 Every gateway path that takes a request body is forwarded by a route handler,
-not a rewrite. Next keeps a copy of every rewritten request body in memory until
-the request ends, and stops copying at `middlewareClientMaxBodySize`, so a
-rewrite either cuts a large body short or lets any caller pin that much console
-memory per request. A route handler streams the body to the gateway and holds
-none of it.
+not a rewrite. The reason is memory: Next keeps a copy of every rewritten
+request body in memory until the request ends, and stops copying at
+`middlewareClientMaxBodySize`. So a rewrite either cuts a large body short or
+lets any caller pin that much console memory per request. A route handler
+streams the body to the gateway and holds none of it.
 
 | Source | Handler | Serves |
 |---|---|---|
@@ -189,15 +203,15 @@ none of it.
 
 Each published `/internal` path has a route file of its own. The prefix is
 shared with `/internal/verify-admin`, which authenticates a browser session by
-cookie, so a catch-all would publish whatever route lands under `/internal`
-next without anyone deciding it should be public. `/internal/agent-grants` and
-`/internal/research` are the sub-prefixes published whole, because every route
-on each router requires a credential: the dispatch token, and the research
-platform's credential.
+cookie. A catch-all would publish whatever route lands under `/internal` next,
+without anyone deciding it should be public. Only two sub-prefixes are
+published whole, `/internal/agent-grants` and `/internal/research`, because
+every route on each router requires a credential: the dispatch token, and the
+research platform's credential.
 
-Each handler forwards to `${BACKEND_INTERNAL_URL}` plus the same path, if that
-path, with its dot segments resolved, is still under the handler's prefix;
-anything else gets a 404. The forwarding code is
+Each handler forwards to `${BACKEND_INTERNAL_URL}` plus the same path, as long
+as that path, with its dot segments resolved, is still under the handler's
+prefix. Anything else gets a 404. The forwarding code is
 `src/lib/server/gatewayProxy.ts`. Unlike a rewrite, the handler:
 
 - ends the caller's response when the gateway drops the connection after the
@@ -211,12 +225,14 @@ anything else gets a 404. The forwarding code is
 
 The gateway receives every request header except the hop-by-hop ones, with
 `Host` set to the gateway and the caller's host in `X-Forwarded-Host`; the
-handler frames the body itself. The caller's own `X-Forwarded-For` reaches the
-gateway unchanged, with no address added; Next fills in `X-Forwarded-For`,
-`-Proto` and `-Port` from the connection only when the caller sent none. Read
+handler frames the body itself. When the caller hangs up, the gateway's request
+is cancelled at once.
+
+The caller's own `X-Forwarded-For` reaches the gateway unchanged, with no
+address added. Next fills in `X-Forwarded-For`, `-Proto` and `-Port` from the
+connection only when the caller sent none. Read
 [Behind the console](../operator/trusted-proxies-and-client-ips.md#behind-the-console)
-before trusting them. When the caller hangs up, the gateway's request is
-cancelled at once.
+before trusting them.
 
 ### Gateway rewrites (`afterFiles`)
 
@@ -236,11 +252,12 @@ Each destination is `${BACKEND_INTERNAL_URL}` plus the same path.
 
 ## Why `/pgadmin` is a route handler and not a rewrite
 
-pgAdmin must be reachable by admins only, and a rewrite cannot authenticate: it
-is a static mapping applied before any of your code runs. So `/pgadmin` is an
-app route, `apps/frontend/src/app/pgadmin/[[...path]]/route.ts`, which wins over
-`afterFiles` rewrites and proxies to pgAdmin after checking the caller. Its
-choices apply to any authenticated proxy written as a route handler:
+pgAdmin must be reachable by admins only, and a rewrite can't authenticate:
+it's a static mapping applied before any of your code runs. So `/pgadmin` is an
+app route, `apps/frontend/src/app/pgadmin/[[...path]]/route.ts`, which wins
+over `afterFiles` rewrites and proxies to pgAdmin after checking the caller. If
+you write another authenticated proxy as a route handler, make the same
+choices:
 
 - **Fail closed.** `verifyAdmin()` calls `GET /internal/verify-admin` with the
   caller's cookie and a 5-second timeout, and only an explicit `200` admits.
@@ -287,28 +304,31 @@ choices apply to any authenticated proxy written as a route handler:
 ### The trailing-slash interaction
 
 `next.config.js` sets `skipTrailingSlashRedirect: true`, because proxied
-applications own their path semantics. Next removes a trailing slash, pgAdmin
-(Flask) or the agent web app may add it back, and the two would bounce a
-browser between them forever. `apps/frontend/src/middleware.ts` redoes the
+applications own their path semantics. Otherwise Next would remove a trailing
+slash, pgAdmin (Flask) or the agent web app might add it back, and the two
+would bounce a browser between them forever. `apps/frontend/src/middleware.ts` redoes the
 redirect for every path except the `/pgadmin` and `/agents` prefixes: a 308 to
 the path without the slash, built from `new URL(request.url)`. It avoids
 `nextUrl.clone()`, which remembers the incoming slash and redirects the request
 to where it already is.
 
-Gateway paths skip the middleware, which would copy their bodies, so
+Gateway paths skip the middleware, which would copy their bodies. Instead,
 `redirects()` in `next.config.js` gives a gateway path that ends in a slash the
-same `308`, as a bare path. Under the `entry_split` prefixes the gateway gives
-that answer itself, because a request may reach it without passing the
-console. Left to Starlette, it would answer `307` with an absolute `Location`
-built from the `Host` and scheme it saw, which behind a TLS-terminating entry
-is `http`.
+same `308`, as a bare path.
+
+Under the `entry_split` prefixes the gateway gives that answer itself, because
+a request may reach it without passing the console. Left to Starlette, it would
+answer `307` with an absolute `Location` built from the `Host` and scheme it
+saw, which behind a TLS-terminating entry is `http`.
 
 ## Adding a public path
 
+To publish a new path:
+
 1. Add the path to `deploy/public-paths.json`. Mark it `entry_split` only if
    the deployments that split their entry should send it straight to the
-   gateway; that makes it a new split prefix, and each of them reruns the
-   probe.
+   gateway. That makes it a new split prefix, and each of those deployments
+   reruns the probe.
 2. Choose the mechanism. A gateway path that takes a request body needs a route
    handler: a `route.ts` that exports `gatewayRoute('<its prefix>')`, from
    `src/lib/server/gatewayProxy.ts`, for every method. A path that only answers

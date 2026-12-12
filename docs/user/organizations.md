@@ -1,17 +1,27 @@
 # Managing Your Organization
 
-This page is for organization administrators: members your gateway's operator has given that role. It explains what you see and what you can change. Operators set organizations up as [Organizations](../operator/organizations.md) describes.
+If you're an administrator of an organization on a gateway, this page shows you
+what the organization console lets you see, what you can change for your
+members, and how the spending limits fit together.
+
+An organization groups the accounts of one university or company. Its members
+sign in to the console through the organization's own single sign-on, and its
+administrators, such as you, see their usage and manage them. Being an
+organization administrator is a role inside the organization: it doesn't give
+you access to the gateway's **Admin** console. The gateway's operator creates
+the organization, names its administrators and sets its monthly limit, as
+[Organizations](../operator/organizations.md) describes.
 
 ## What an organization administrator sees
 
-An organization administrator has an entry in the navigation of the console,
-under **Organization**, with the name of the organization. The entry opens
-the organization console. No other account sees the entry.
+In the console's navigation you have an entry under **Organization** with your
+organization's name. It opens the organization console. No other account sees
+the entry.
 
-The pages of the organization console read the routes below
-`/user/organization`. A script can call the same routes with the access token
-of the administrator's console session. The organization is always the one of
-the caller's membership: no call names it. Every other caller gets a 403.
+Each page of the organization console reads a route below
+`/user/organization`, and a script can call the same routes with the access
+token of your console session. You never name the organization in a call: it's
+always the one you're a member of. Every other caller gets a 403.
 
 | Page | Route | Shows |
 |---|---|---|
@@ -26,32 +36,48 @@ the caller's membership: no call names it. Every other caller gets a 403.
 | **Usage → By member** | `GET /user/organization/usage/members` | Requests, tokens and spend of each member |
 | **Audit log** | `GET /user/organization/audit-log` | The management actions of this organization, each with its details: for a change, the old value and the new value. Takes `category`, `member`, `search`, `limit` and `offset` |
 
-The routes that show figures take `period`: `1d`, `7d` or `30d`, the last 1, 7
-or 30 days in UTC, with today. The audit log takes it too, and shows every row
-without it. "This month" is the calendar month in UTC, the month that an
-account's monthly quota uses.
+### Periods, filters and money
 
-The four spend columns of a member do not follow the period. They are the
-columns of **Admin → Users**: today, the last 7 days, this month and all time.
-`limit_state=near` keeps the members whose spend of this month is 80% or more
-of their monthly limit, and `limit_state=over` those at 100% or more.
-`spent_today=true` keeps the members that spent anything today. The two cards
-count these two lists. `min_cost_today` and `min_cost_month` are amounts in
-USD, or in the ledger currency when the call names it with `currency`.
-The member list reads the requests, the tokens and the spend of a period only
-when the call names one with `period`. Without it these fields are `null`.
+The routes that show figures take `period`: `1d`, `7d` or `30d`, meaning the
+last 1, 7 or 30 days in UTC, including today. The audit log takes it too, and
+shows every row when you leave it out. "This month" is the calendar month in
+UTC, the same month an account's monthly quota uses.
 
-The figures of a member start when its account became a member. The pages do
-not show the requests that the account made before, nor their models, projects
-and API key names. Spend comes from a counter for each UTC day, so the day on
-which the account became a member counts as a whole day. One figure counts the
-whole calendar month: the spend of this month, which a row shows beside the
-monthly limit. The gateway compares the limit with the whole month.
+A member's four spend columns don't follow the period. They're always today,
+the last 7 days, this month and all time, the same columns the operator sees
+in **Admin → Users**. The member list fills in a period's requests, tokens and
+spend only when the call names one with `period`; without it those fields are
+`null`.
 
-Money fields follow [Accounting Currency](../operator/accounting.md): the `*_usd` fields,
-and the native amounts with `currency` on a ledger that is not in USD.
+To narrow the member list:
 
-No route shows these:
+- `limit_state=near` keeps the members whose spend this month is 80% or more of
+  their monthly limit, and `limit_state=over` those at 100% or more.
+- `spent_today=true` keeps the members who spent anything today.
+- `min_cost_today` and `min_cost_month` are amounts in USD, or in the ledger
+  currency when the call names it with `currency`.
+
+The two cards on **Members** count the `near`-or-`over` list and the
+`spent_today` list.
+
+Money fields follow [Accounting Currency](../operator/accounting.md): the
+`*_usd` fields, and the native amounts with `currency` on a ledger that isn't
+in USD.
+
+### Figures start when an account joins
+
+A member's figures start when the account became a member. The pages don't
+show the requests the account made before that, or their models, projects and
+API key names.
+
+Spend comes from a counter for each UTC day, so the day an account joined
+counts as a whole day. One figure always covers the whole calendar month: the
+spend of this month, which a row shows beside the monthly limit. That's the
+figure the gateway compares with the limit.
+
+### What the organization console never shows
+
+No route shows:
 
 - the content of a request: the prompt, the response, the tools or the error
   text;
@@ -64,11 +90,10 @@ No route shows these:
 
 ## What an organization administrator can change
 
-On **Members**, a click on a row opens a panel with the details of the member
-and the actions on that member: **Set monthly limit**, **Models**, **Revoke**
-for an API key, **Remove from organization** and **Restore member**.
-**Settings** has the default monthly limit for a member. The actions call
-these routes:
+On **Members**, click a row to open a panel with the member's details and the
+actions you can take: **Set monthly limit**, **Models**, **Revoke** for an API
+key, **Remove from organization** and **Restore member**. **Settings** holds
+the default monthly limit for a member. Behind them are these routes:
 
 | Route | What it does |
 |---|---|
@@ -79,91 +104,91 @@ these routes:
 | `PUT /user/organization/members/{user_id}/models` | Sets the models that are off for a member. `{"disabled_models": []}` turns none off |
 | `POST /user/organization/members/{user_id}/keys/{key_id}/revoke` | Revokes one API key of a member |
 
-The routes that name a member do not apply to an organization
-administrator, to an account with the `admin` role, or to the caller. The
-answer is a 409. The row of such a member has `protected: true`, and the
-console shows no action in its panel. The default monthly limit does not apply
-to these accounts either.
+Some members are out of your reach: other organization administrators,
+accounts with the gateway's `admin` role, and yourself. A route that names one
+of them answers 409. Their row has `protected: true`, and the console shows no
+actions in their panel. The default monthly limit doesn't apply to them either.
 
 ### Turn a model off, and revoke a key
 
-An organization can only take away. It cannot give a member more than you
-allow.
+Your organization can only take away. It can't give a member more than the
+gateway's operator allows.
 
-- **Models.** An organization administrator turns a model off for one member.
-  The organization has a list of its own for this. The list that you set in
-  **Admin → Users** is a different list: the organization can read it and
-  cannot change it. The gateway refuses a model that is in either list. So an
-  organization cannot turn on a model that you turned off.
-  `GET /user/organization/members/{user_id}/models` returns the models that
-  you let the member use, and the two lists. The organization can turn off
-  only those models. Its list does not apply to an organization administrator
+- **Models.** You can turn a model off for one member. Your organization keeps
+  its own list of these. The operator keeps a separate list in
+  **Admin → Users**, which you can read but not change. The gateway refuses a
+  model that's on either list, so you can't turn on a model the operator
+  turned off. `GET /user/organization/members/{user_id}/models` returns the
+  models the operator lets the member use, and both lists; you can turn off
+  only those models. Your list doesn't apply to an organization administrator
   or to an account with the `admin` role, and for these accounts the `GET`
-  answers 409 as the change does.
-- **API keys.** An organization administrator revokes one API key of a member,
-  as the owner of the key does in the console. The key stays revoked, and the
-  member can make a new one. `key_id` is the `id` of the key in the panel of
-  the member. The panel shows the keys that the account had as a member. It
-  does not show a key that was revoked before the account became one.
+  answers 409, as the change does.
+- **API keys.** You can revoke one API key of a member, as the key's owner can
+  in the console. The key stays revoked, and the member can make a new one.
+  `key_id` is the `id` of the key in the member's panel. The panel shows the
+  keys the account had as a member, not a key that was revoked before the
+  account joined.
 
 ### Remove and restore a member
 
-To remove a member is to suspend its account, as **Admin → Users** does:
+Removing a member suspends their account, the same way the operator's
+**Admin → Users** does:
 
 - the account can no longer sign in, through single sign-on either;
 - its sessions end and its API keys are revoked;
 - its usage history stays.
 
-To restore a member makes the account active again. The revoked API keys stay
+Restoring a member makes the account active again. The revoked API keys stay
 revoked, and the member makes new ones.
 
-An organization administrator restores only a member that the organization
-removed. An account that you suspended in **Admin → Users** is yours to make
-active again. When you make a removed member active again there, the
+You can restore only a member that your organization removed. If the operator
+suspended the account in **Admin → Users**, only the operator can make it
+active again. And if the operator reactivates a member you removed, your
 organization sees the member as active too.
 
-An account cannot be suspended two times. To keep a removed member suspended
-on your own authority, write a suspension message for it in **Admin → Users**.
-The suspension is then yours, and the organization can no longer restore the
-member.
+An account can't be suspended twice. If the operator wants a member you
+removed to stay suspended on their own authority, they write a suspension
+message for it in **Admin → Users**. The suspension is then theirs, and you
+can no longer restore the member.
 
-The gateway is not told when the identity provider disables an account. The
-person can then no longer sign in, because a member has no password. Until an
-administrator removes the member, its open sessions and its API keys keep
-working.
+The gateway isn't told when your identity provider disables an account. The
+person can't sign in any more, because a member has no password, but their
+open sessions and API keys keep working until an administrator removes the
+member.
 
 ## Limits
 
-A request of a member must fit under the limits of its API key, its project
-and its account, as every request must, and then under the monthly limit of
-its organization.
+A member's request has to fit under the limits of its API key, its project and
+its account, like every request, and then under the monthly limit of the
+organization.
 
 | Limit | Who sets it | Applies to |
 |---|---|---|
-| The monthly limit of the organization | You, with `monthly_limit_usd` | What all members are charged in a calendar month in UTC |
-| The default monthly limit for a member | An organization administrator | Each member that the organization set no limit for. Not an organization administrator, and not an account with the `admin` role |
-| The monthly limit of a member | An organization administrator | That member |
-| The monthly quota of an account | You, in **Admin → Users** | That account, a member or not |
+| The monthly limit of the organization | The gateway's operator, with `monthly_limit_usd` | What all members are charged in a calendar month in UTC |
+| The default monthly limit for a member | You, an organization administrator | Each member that the organization set no limit for. Not an organization administrator, and not an account with the `admin` role |
+| The monthly limit of a member | You, an organization administrator | That member |
+| The monthly quota of an account | The gateway's operator, in **Admin → Users** | That account, a member or not |
 
-A member can thus have two monthly limits: the limit of its organization, and
-the monthly quota that you set in **Admin → Users**. The gateway applies the
-lower one. An organization administrator sees your quota in the row of the
-member and cannot change it. So an organization can bring down what a member
-may spend, and cannot raise it above your quota.
+So a member can have two monthly limits: the one your organization sets, and
+the monthly quota the operator sets in **Admin → Users**. The gateway applies
+the lower one. You see the operator's quota in the member's row but can't
+change it. That means you can bring down what a member may spend, but you
+can't raise it above the operator's quota.
 
-An organization administrator cannot set a limit of a member, or the default,
-above the limit of the organization. The daily quota of an account does not
-change: it comes from the role of the account or from **Admin → Users**.
+You can't set a member's limit, or the default, above the organization's limit.
+The daily quota of an account doesn't change: it comes from the account's role
+or from **Admin → Users**.
 
-When you lower the limit of the organization, the limits of its members and
-the default stay as they are, also when they are now above it. A request must
-be under each limit, so the lower limit decides.
+If the operator lowers the organization's limit, your member limits and the
+default stay as they are, even when they're now above it. A request must be
+under every limit, so the lower one decides.
 
-A request that the limit of the organization refuses gets a 429 with `scope`
-set to `organization`. The answer names the organization and says when the
-month starts again. It contains no amount: the limit and the spend of an
-organization are for its administrators to see, and each member can get this
-answer.
+### When a request is refused
+
+A request that the organization's limit refuses gets a 429 with `scope` set to
+`organization`. The answer names the organization and says when the month
+starts again. It contains no amount, because any member can get this answer,
+and the organization's limit and spend are for its administrators to see.
 
 ```json
 {
@@ -179,30 +204,29 @@ answer.
 }
 ```
 
-A member that reaches its own limit, the limit of its organization or your
-quota, gets the refusal of an account, with `scope` set to `account`.
+A member who reaches their own limit, the one your organization set for them,
+or the operator's quota gets the ordinary account refusal, with `scope` set to
+`account`.
 
-Things to know:
+### Things to know
 
-- **The spend of an organization starts at membership.** What an account was
-  charged before it became a member does not count against the limit of the
-  organization, and the usage pages do not show it.
-- **A change of a limit, of the role of a member or of its models applies
-  within 60 seconds.** A revoked key stops within 30 seconds.
-- **Requests that run at the same time** can take an organization a little
-  past its limit, as they can for the quota of an account. Each gateway
-  process counts the requests it has in flight and the costs it has not
-  written yet. It does not see those of the other processes. With N worker
-  processes, the requests in flight can go past the limit by up to about N
-  times what the organization has left. An organization adds up many members
-  across the processes, so this matters more than for one account.
-- **A batch** of a member waits while the organization is at its limit, as it
-  does for the monthly quota of the account. It continues when the limit is
-  raised or the next month starts.
+- **Your organization's spend starts at membership.** What an account was
+  charged before it joined doesn't count against the organization's limit, and
+  the usage pages don't show it.
+- **A change to a limit, to a member's role or to their models applies within
+  60 seconds.** A revoked key stops within 30 seconds.
+- **Requests that run at the same time** can take the organization a little
+  past its limit, as they can for an account's quota. Each gateway process
+  counts the requests it has in flight and the costs it hasn't written yet, but
+  can't see those of the other processes. With N worker processes, the
+  requests in flight can go past the limit by up to about N times what the
+  organization has left. An organization adds up many members across the
+  processes, so this matters more than for one account.
+- **A member's batch** waits while the organization is at its limit, as it
+  does for the account's monthly quota. It continues when the limit is raised
+  or the next month starts.
 - **A balance poll**, such as `GET /v1/usage`, reports the limits of the key,
-  the project and the account. It does not report the limit of the
-  organization.
-- **On a ledger that is not in USD**, send a limit in the ledger currency as
-  `monthly_limit` with `currency`. The offline currency migration converts the
-  limits of the organizations that exist.
-
+  the project and the account. It doesn't report the organization's limit.
+- **On a ledger that isn't in USD**, send a limit in the ledger currency as
+  `monthly_limit` with `currency`. The operator's offline currency migration
+  converts the limits of existing organizations.

@@ -1,18 +1,20 @@
 # Database
 
 The gateway keeps request logs, accounts, API keys, its settings and every
-runtime admin change in PostgreSQL (asyncpg). This page covers the connection,
-the schema, what is stored, backups and pgAdmin.
+runtime admin change in PostgreSQL (asyncpg). Read this page when you set up or
+look after a gateway's database: it covers the connection, the schema and its
+migrations, what is stored, backups and pgAdmin.
 
-A gateway started with `DB_ENABLED=false` still routes requests, but has no
-request history, accounts, API keys or stored settings, and reads every setting
-from the environment. How `/health` tells that apart from a database outage is
-in [Health checks](deployment.md#health-checks).
+You can run a gateway without a database, with `DB_ENABLED=false`. It still
+routes requests, but it has no request history, accounts, API keys or stored
+settings, and it reads every setting from the environment. [Health
+checks](deployment.md#health-checks) explains how `/health` tells that apart
+from a database outage.
 
 ## Connection settings
 
-The backend reads these from `.env` or the process environment, because it
-needs them before it can read anything from the database:
+The backend reads these from `.env` or the process environment, because it needs
+them before it can read anything from the database:
 
 | Variable | Default | Notes |
 |---|---|---|
@@ -23,8 +25,8 @@ needs them before it can read anything from the database:
 | `DB_USER` | `postgres` | Required by Compose |
 | `DB_PASSWORD` | *(empty)* | Required by Compose |
 
-Three settings that govern what is kept are stored in the database, under
-**Privacy** in **Admin → Settings → Logging & privacy** (the two
+Three settings that govern what is kept live in the database instead. You'll
+find them under **Privacy** in **Admin → Settings → Logging & privacy** (the two
 `ERASURE_FENCE_*` settings under **Advanced**):
 
 | Setting | Default | Notes |
@@ -33,37 +35,44 @@ Three settings that govern what is kept are stored in the database, under
 | `ERASURE_FENCE_SECRET` | *(empty)* | Key for the records that keep deleted accounts deleted; can never change once set. See [Secrets for deleting accounts](#secrets-for-deleting-accounts) |
 | `ERASURE_FENCE_PROTOCOL_READY` | `false` | Turns on permanent account deletion |
 
-Each gateway process holds at most 18 connections: a general pool of 10, a pool
-of 4 reserved for the lookups a request makes before it is served (key checks,
-sessions, quotas), and 4 for alert history. Size `max_connections` for 18 per
-gateway process, plus your other tools. A request that cannot get a
-request-pool connection within 3 seconds gets a 503 with `Retry-After`. The
-pool sizes and timeouts are in `apps/backend/serving/storage/pools.py`.
+Size PostgreSQL's `max_connections` for 18 per gateway process, plus your other
+tools. Each process holds at most 18 connections:
+
+- a general pool of 10;
+- a pool of 4 reserved for the lookups a request makes before it is served (key
+  checks, sessions, quotas);
+- 4 for alert history.
+
+A request that can't get a request-pool connection within 3 seconds gets a 503
+with `Retry-After`. The pool sizes and timeouts are in
+`apps/backend/serving/storage/pools.py`.
 
 The bundled stack runs `postgres:16.16` (`-E UTF8 --locale=C.UTF-8`) and
-publishes it on `127.0.0.1:${DB_PORT:-5432}` only. Use an SSH tunnel to reach it
-from another machine rather than widening the binding.
+publishes it on `127.0.0.1:${DB_PORT:-5432}` only. To reach it from another
+machine, use an SSH tunnel rather than widening the binding.
 
-PostgreSQL cannot store a NUL character (U+0000) in text, nor the `\u0000`
-escape it becomes in `jsonb`. On any route, a request whose text brings one to
-the database gets a 400 instead of a 500, saying that the text holds a
-character that cannot be stored. The log names the database error, never the
-text.
+PostgreSQL can't store two kinds of character, so the gateway refuses requests
+that carry them instead of failing with a 500.
 
-Nor can it store a lone surrogate (U+D800 to U+DFFF without the other half of
-its pair): UTF-8 cannot encode one, and `jsonb` refuses its escape. A request
-body that holds one, as a `\ud800` escape or as raw bytes, gets a 400 before
-its route has all of it, unless the route checks its body itself, as the batch
-routes and the alert-history ingest do; see
-[the middleware list](../developer/architecture.md#1-middleware). An escaped pair, the way
-JSON writes an emoji, is one character and is stored as before.
+The first is the NUL character (U+0000). PostgreSQL can't store it in text, nor
+the `\u0000` escape it becomes in `jsonb`. On any route, a request whose text
+brings one to the database gets a 400 saying that the text holds a character
+that can't be stored. The log names the database error, never the text.
+
+The second is a lone surrogate (U+D800 to U+DFFF without the other half of its
+pair): UTF-8 can't encode one, and `jsonb` refuses its escape. A request body
+that holds one, as a `\ud800` escape or as raw bytes, gets a 400 before its
+route has all of it, unless the route checks its body itself, as the batch
+routes and the alert-history ingest do; see [the middleware
+list](../developer/architecture.md#1-middleware). An escaped pair, the way JSON
+writes an emoji, is one character and is stored as usual.
 
 ## How the schema is created
 
 The migrations in `apps/backend/migrations/` create and change every table. A
-deploy runs them with the image it is about to start, before it restarts the
-gateway; [Applying schema migrations](deployment.md#applying-schema-migrations)
-lists the step for each deployment method.
+deploy runs them with the image it's about to start, before it restarts the
+gateway. [Applying schema migrations](deployment.md#applying-schema-migrations)
+lists the step for each deployment method. To run them yourself:
 
 ```bash
 make migrate                    # the bundled Compose stack
@@ -76,37 +85,42 @@ uv run python -m migrations upgrade   # a source checkout, from the repository r
 ```
 
 The command uses the gateway's `DB_*` settings and does nothing when
-`DB_ENABLED` is off. `python -m migrations status` shows the database's revision
-next to the code's.
+`DB_ENABLED` is off. To see where you stand, `python -m migrations status` shows
+the database's revision next to the code's.
 
-The gateway issues no DDL. At startup it compares the database's revision with
-its own: with no revision or an older one, it refuses to start and names the
-command above; with a newer one (after a deploy restored the previous image), it
-starts with a warning as long as that schema still supports its code.
-`0001_baseline` brings a database that predates versioning up to the current
-baseline without preparation.
+The gateway itself issues no DDL. At startup it compares the database's revision
+with its own:
 
-Each statement waits at most 3 seconds for a table lock. A long reader such as a
-nightly `pg_dump` makes the migration roll back and exit with status 75, listing
-the sessions holding locks; the running gateway keeps serving, and you can run
-the command again later. Avoid the backup window for a release that changes the
-schema. Only one migration runs at a time: a second run waits up to 60 seconds
-for the first, then fails.
+- With no revision or an older one, it refuses to start and names the command
+  above.
+- With a newer one (after a deploy restored the previous image), it starts with
+  a warning, as long as that schema still supports its code.
 
-To change the schema, add a revision in `apps/backend/migrations/versions/`. A
-revision must leave the previous release working, because that release keeps
+A database that predates versioning needs no preparation: `0001_baseline` brings
+it up to the current baseline.
+
+Each statement waits at most 3 seconds for a table lock. If a long reader such
+as a nightly `pg_dump` holds one, the migration rolls back and exits with status
+75, listing the sessions holding locks. The running gateway keeps serving, and
+you can run the command again later. So avoid the backup window for a release
+that changes the schema. Only one migration runs at a time: a second run waits
+up to 60 seconds for the first, then fails.
+
+If you change the schema, add a revision in `apps/backend/migrations/versions/`.
+A revision must leave the previous release working, because that release keeps
 serving while it runs and is what a failed deploy restores. Each revision
 declares `compatibility = "expand"` (earlier code still works) or `"contract"`
-(it does not, and it must raise the floor with `raise_compat_floor`). Never edit
-or revert a revision that has run on a shared database; add a new one. Large
-indexes on `api_logs` are built in the background instead
+(it doesn't, and it must raise the floor with `raise_compat_floor`). Never edit
+or revert a revision that has run on a shared database; add a new one.
+
+Large indexes on `api_logs` are the exception: they're built in the background
 (`apps/backend/serving/storage/perf_metrics_index.py`), because building them in
 a migration would block request logging. The design record is
 `docs/agents/specs/2026-11-02-versioned-schema-migrations-design.zh.md`.
 
 ## What the tables hold
 
-`\dt` in psql lists every table. By group:
+`\dt` in psql lists every table. Here they are by group:
 
 | Group | Tables | Holds |
 |---|---|---|
@@ -168,26 +182,32 @@ a migration would block request logging. The design record is
 
 ## Request logging and privacy
 
-With `DB_STORE_FULL_CONTENT` at its default, `false`, the text is never written:
-`api_logs.prompt`, `api_logs.response` and `api_logs.request_payload` are
-`NULL`, and `/v1/responses` state is not stored. Token counts, cost, latency,
-TTFT, the conversation's shape (`num_turns`, `num_user_turns`,
-`num_tool_calls`) and a fingerprint of the newest user message
-(`last_user_msg_chars`, `last_user_msg_entropy`, `last_user_msg_hash`) are
-recorded either way, for the dashboards.
+By default the gateway never writes the text of a request. With
+`DB_STORE_FULL_CONTENT` at its default, `false`, `api_logs.prompt`,
+`api_logs.response` and `api_logs.request_payload` are `NULL`, and
+`/v1/responses` state isn't stored. Token counts, cost, latency, TTFT, the
+conversation's shape (`num_turns`, `num_user_turns`, `num_tool_calls`) and a
+fingerprint of the newest user message (`last_user_msg_chars`,
+`last_user_msg_entropy`, `last_user_msg_hash`) are recorded either way, for the
+dashboards.
 
-Turning it on stores full prompts and responses; weigh that against your users'
-expectations. Rows stay bounded: a conversation is stored up to 4 Mi characters,
-the rest of the body shares 64 Ki characters (smallest fields first), and a
-refused request (a 4xx other than 499) keeps at most 64 Ki characters of each
-part. On the chat routes the conversation is the messages and tools, which they
-read; a field they do not read, such as `system` or `input`, is part of the
-rest. `metadata.payload_truncated` marks a row that was cut.
+Turning it on stores full prompts and responses, so weigh that against your
+users' expectations. Rows stay bounded:
+
+- A conversation is stored up to 4 Mi characters.
+- The rest of the body shares 64 Ki characters (smallest fields first).
+- A refused request (a 4xx other than 499) keeps at most 64 Ki characters of
+  each part.
+
+On the chat routes, the conversation is the messages and tools, which they read;
+a field they don't read, such as `system` or `input`, is part of the rest.
+`metadata.payload_truncated` marks a row that was cut.
 
 ### Which session a request belongs to
 
-`api_logs.session_id` groups one conversation's requests. The gateway reads the
-first session id the request carries:
+`api_logs.session_id` groups one conversation's requests, so you can follow a
+session in the logs. The gateway reads the first session id the request carries,
+in this order:
 
 | Read from | Sent by |
 |---|---|
@@ -200,29 +220,31 @@ first session id the request carries:
 
 Kilo Code sends no session id on its newer request path until it takes
 OpenCode's fix (`sst/opencode#43188`), so those requests have no session.
-`metadata.session_id_source` records which source was used. Session ids are
-client-supplied labels: nothing is authorized, billed or rate-limited by them, a
-value over 128 characters or with control characters is dropped, and they are
-recorded whatever `DB_STORE_FULL_CONTENT` says. Recent Requests in the admin
-console filters by session.
+`metadata.session_id_source` records which source was used. Recent Requests in
+the admin console filters by session.
+
+Session ids are client-supplied labels. Nothing is authorized, billed or
+rate-limited by them, a value over 128 characters or with control characters is
+dropped, and they're recorded whatever `DB_STORE_FULL_CONTENT` says.
 
 ## Secrets for deleting accounts
 
-When an admin permanently deletes a user, the gateway writes a keyed
-fingerprint of the account to `erasure_fence`, so a request-log write already in
-flight cannot bring the user's rows back.
+When an admin permanently deletes a user, the gateway writes a keyed fingerprint
+of the account to `erasure_fence`. That way a request-log write already in
+flight can't bring the user's rows back.
 
-`ERASURE_FENCE_SECRET` is the key. At its first start against a database the
-gateway records a fingerprint of the key, and from then on it refuses to start
-if the key differs. Left empty, the fence uses `API_KEY_SECRET`, which the
-backend generates at that first start unless the environment supplies one. To
-give the fence its own key, set `ERASURE_FENCE_SECRET` in `.env` before the
-first start. Neither secret can change afterwards, and Admin refuses both.
+`ERASURE_FENCE_SECRET` is the key, and you get one chance to choose it. At its
+first start against a database, the gateway records a fingerprint of the key,
+and from then on it refuses to start if the key differs. Left empty, the fence
+uses `API_KEY_SECRET`, which the backend generates at that first start unless
+the environment supplies one. To give the fence its own key, set
+`ERASURE_FENCE_SECRET` in `.env` before the first start. Neither secret can
+change afterwards, and Admin refuses both.
 
-An `ERASURE_FENCE_SECRET` added to the environment later is not imported, but
-while it is set the backend uses it and refuses to start, so remove it. After a
+An `ERASURE_FENCE_SECRET` added to the environment later isn't imported, but
+while it's set the backend uses it and refuses to start, so remove it. After a
 mismatch (say, a backup restored beside different secrets), restore the original
-value; never delete fence rows to get past it.
+value. Never delete fence rows to get past it.
 
 Leave `ERASURE_FENCE_PROTOCOL_READY` off until every process that writes
 `api_logs` runs a version that checks the fence.
@@ -235,12 +257,14 @@ make restore-check BACKUP=/private/path/gateway.dump
 ```
 
 Without `BACKUP`, the dump goes to `.ops/<distribution>/gateway.dump`, which
-neither Git nor a Docker build includes. `make restore-check` never touches the
-deployment's database server: it restores the dump into a throwaway PostgreSQL
-container of the same image, runs this release's migrations on the copy, and
-removes it. It adds a second server's CPU and I/O load while it runs, and refuses
-to start unless the disk where Docker keeps volumes has about twice the
-database's size plus 1 GiB free.
+neither Git nor a Docker build includes.
+
+`make restore-check` proves the dump restores, without touching the deployment's
+database server. It restores the dump into a throwaway PostgreSQL container of
+the same image, runs this release's migrations on the copy, and removes it.
+While it runs it adds a second server's CPU and I/O load, and it refuses to
+start unless the disk where Docker keeps volumes has about twice the database's
+size plus 1 GiB free.
 
 By hand, with `pg_dump` in custom format (never add `-t` to `docker exec`: a TTY
 corrupts the binary stream):
@@ -269,7 +293,7 @@ administrator tokens. Protect them as you would those credentials.
 
 To delete all data and start over, see
 [Resetting the stack](deployment.md#resetting-the-stack). The runnable example
-(`make demo-reset DISTRIBUTION=example`) uses its own volume and cannot delete
+(`make demo-reset DISTRIBUTION=example`) uses its own volume and can't delete
 `hybridinference_postgres_data`.
 
 ## Inspecting the database
@@ -278,16 +302,16 @@ To delete all data and start over, see
 docker exec -it hybridinference-postgres psql -U "$DB_USER" -d "$DB_NAME"
 ```
 
-`\dt` lists the tables and `\d api_logs` the request log's columns. In `make ps`,
-Postgres should show `127.0.0.1:...`; anything else means it listens beyond this
-host.
+`\dt` lists the tables and `\d api_logs` the request log's columns. In
+`make ps`, Postgres should show `127.0.0.1:...`; anything else means it listens
+beyond this host.
 
 ## Optional: pgAdmin
 
 The Compose file includes pgAdmin in the `admin` profile. Name the profile on
 every command, including `make down`, or set `COMPOSE_PROFILES=admin` in
-`.ops.env`: a plain `make up` skips pgAdmin, and a plain `make down` leaves it
-running.
+`.ops.env`. Otherwise a plain `make up` skips pgAdmin, and a plain `make down`
+leaves it running.
 
 ```bash
 make up   COMPOSE_PROFILES=admin
@@ -295,9 +319,9 @@ make down COMPOSE_PROFILES=admin
 ```
 
 The console serves pgAdmin at `/pgadmin/`. pgAdmin is on its own `pgadmin`
-network, shared only with the console and the database, so the backend cannot
+network, shared only with the console and the database, so the backend can't
 reach it. The Compose file pins `dpage/pgadmin4:9.19`; a volume that ran
-`dpage/pgadmin4:8` is upgraded on first start and cannot go back.
+`dpage/pgadmin4:8` is upgraded on first start and can't go back.
 
 ### Authentication
 
@@ -313,17 +337,20 @@ Two checks protect pgAdmin, both on by default:
   at all. Set the password before pgAdmin first starts: without one it refuses
   to set up its volume (see `docker logs hybridinference-pgadmin`).
 
-pgAdmin keeps the login it first started with and ignores later changes. A
-volume first started without a password signs in as `admin@local.dev` /
-`admin`: change that password in pgAdmin. A volume first started with server
-mode off has no login, so after turning server mode on, reset the volume (below).
-Its master password prompt never appears: Compose pins
+pgAdmin keeps the login it first started with and ignores later changes:
+
+- A volume first started without a password signs in as `admin@local.dev` /
+  `admin`. Change that password in pgAdmin.
+- A volume first started with server mode off has no login, so after turning
+  server mode on, reset the volume (below).
+
+You won't see pgAdmin's master password prompt: Compose pins
 `PGADMIN_CONFIG_MASTER_PASSWORD_REQUIRED` to `"False"`.
 
-For an SSH tunnel, `PGADMIN_PUBLISH=1` publishes pgAdmin on the host's loopback,
-port `PGADMIN_PORT` (5050 unless set). Pass it on every command, as with the
-profile. That port skips the console's check and is open to every account on the
-host, so never combine it with server mode off.
+To reach pgAdmin over an SSH tunnel, `PGADMIN_PUBLISH=1` publishes it on the
+host's loopback, port `PGADMIN_PORT` (5050 unless set). Pass it on every
+command, as with the profile. That port skips the console's check and is open to
+every account on the host, so never combine it with server mode off.
 
 ```bash
 make up COMPOSE_PROFILES=admin PGADMIN_PUBLISH=1
@@ -361,8 +388,8 @@ recommends.
 
 ### Resetting pgAdmin
 
-Its saved connections live in `hybridinference_pgadmin_data`, an ordinary
-project volume:
+pgAdmin's saved connections live in `hybridinference_pgadmin_data`, an ordinary
+project volume. To start over:
 
 ```bash
 make down COMPOSE_PROFILES=admin
@@ -372,10 +399,10 @@ make up   COMPOSE_PROFILES=admin
 
 ### pgAdmin over mutual TLS
 
-For a separately hosted pgAdmin behind a gateway that requires client
-certificates, set these in the console container's runtime environment (the
-Compose file does not pass them, so add them and the secret mounts in an
-override; the root `.env` is not enough):
+If you host pgAdmin separately, behind a gateway that requires client
+certificates, set these in the console container's runtime environment. The
+Compose file doesn't pass them, so add them and the secret mounts in an
+override; the root `.env` isn't enough:
 
 ```text
 PGADMIN_INTERNAL_URL=https://pgadmin-gateway.internal:8443
@@ -387,11 +414,14 @@ PGADMIN_MTLS_KEY_FILE=/run/pgadmin-tls/client.key
 
 `PGADMIN_INTERNAL_URL` defaults to `http://pgadmin:80`. With mTLS on, the URL
 must be HTTPS with a hostname matching the server certificate, and all three
-files are required; any problem makes `/pgadmin/` answer 502, never a fallback
-to HTTP. Values other than `true` or `false` fail closed. The files are paths in
-the container, read for each new request: mount them read-only, readable by uid
-1000 (the console does not run as root), for example group 1000 with mode
-`0440` or a Kubernetes `fsGroup: 1000`. Keep all three in one Secret projection
-so they change together, and coordinate certificate rotation with the gateway.
-The gateway must enforce mTLS and restrict access to pgAdmin itself; the
-console's check does not protect a pgAdmin exposed elsewhere.
+files are required. Any problem makes `/pgadmin/` answer 502, never a fallback
+to HTTP. Values other than `true` or `false` fail closed.
+
+The files are paths in the container, read for each new request. Mount them
+read-only, readable by uid 1000 (the console doesn't run as root), for example
+group 1000 with mode `0440` or a Kubernetes `fsGroup: 1000`. Keep all three in
+one Secret projection so they change together, and coordinate certificate
+rotation with the gateway.
+
+The gateway must enforce mTLS and restrict access to pgAdmin itself: the
+console's check doesn't protect a pgAdmin exposed elsewhere.

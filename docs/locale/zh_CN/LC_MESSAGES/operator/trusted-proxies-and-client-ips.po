@@ -9,7 +9,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: HybridInference \n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-12 03:41+0000\n"
+"POT-Creation-Date: 2026-12-12 04:03+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: zh_CN\n"
@@ -26,12 +26,19 @@ msgstr "可信代理与客户端 IP"
 
 #: ../operator/trusted-proxies-and-client-ips.md:3
 msgid ""
-"When something sits in front of the gateway (a CDN, a reverse proxy, a "
-"tunnel, a load balancer), the socket peer is the proxy, and the caller's "
-"address arrives only in a header that anyone can forge. The gateway "
-"therefore believes a forwarded address only from peers you authorize. "
-"Find your setup:"
-msgstr "网关前面一旦有东西（CDN、反向代理、隧道、负载均衡器），套接字对端就是代理，调用方的地址只出现在请求头里，而请求头谁都能伪造。因此网关只相信你授权过的对端转发来的地址。找到你的部署方式："
+"If anything sits in front of your gateway (a CDN, a reverse proxy, a "
+"tunnel, a load balancer), this page shows you how to make the gateway see"
+" each caller's real address, so that rate limits, sign-in protection and "
+"logs work per client."
+msgstr "如果你的网关前面有任何东西（CDN、反向代理、隧道、负载均衡器），这一页告诉你如何让网关看到每个调用方的真实地址，从而让限流、登录保护和日志都能按客户端区分。"
+
+#: ../operator/trusted-proxies-and-client-ips.md:8
+msgid ""
+"Here's the problem. Behind a proxy, the socket peer is the proxy, and the"
+" caller's address arrives only in a header that anyone can forge. So the "
+"gateway believes a forwarded address only from peers you authorize. Find "
+"your setup:"
+msgstr "问题在于：在代理之后，套接字对端是代理，调用方的地址只出现在请求头里，而请求头谁都能伪造。因此网关只相信你授权过的对端转发来的地址。找到你的部署方式："
 
 #: ../operator/trusted-proxies-and-client-ips.md
 msgid "In front of the gateway"
@@ -98,57 +105,61 @@ msgstr "仓库自带 Compose 文件里的控制台，以及它前面你的边缘
 msgid ""
 "Trust the console only for the header your edge sets; see [Behind the "
 "console](#behind-the-console)"
-msgstr "只信任控制台转发的、由你的边缘设置的那个请求头；见[控制台之后](#behind-the-console)"
+msgstr "只信任控制台转发的、由你的边缘设置的那个请求头；见[在控制台后面](#behind-the-console)"
 
-#: ../operator/trusted-proxies-and-client-ips.md:17
+#: ../operator/trusted-proxies-and-client-ips.md:21
 msgid ""
-"These are settings on the **Network** tab of **Admin → Settings**. A new "
+"You set these on the **Network** tab of **Admin → Settings**. A new "
 "deployment's first start copies them from the environment (the "
-"`NAME=value` forms on this page); after that the stored values win, so "
+"`NAME=value` forms on this page). After that the stored values win, so "
 "change them in Admin or with `python -m serving.config.manage set`, not "
-"in `.env`. The bundled Compose file passes `TRUST_PROXY_HEADERS` and "
-"`TRUST_CLOUDFLARE_HEADERS` as `0` unless `.env` sets them, and the first "
-"start stores that. If every client appears with your proxy's address, "
-"check these settings in Admin first."
+"in `.env`."
 msgstr ""
 "这些设置项位于 **Admin → Settings** 的 **Network** 标签页。新部署首次启动时从环境变量（即本页的 "
-"`NAME=value` 写法）复制它们；此后以存储的值为准，所以请在 Admin 中或用 `python -m "
-"serving.config.manage set` 修改，不要改 `.env`。除非 `.env` 中设置了，自带的 Compose 文件会把 "
-"`TRUST_PROXY_HEADERS` 和 `TRUST_CLOUDFLARE_HEADERS` 作为 `0` "
-"传入，首次启动会存下这个值。如果所有客户端都显示为代理的地址，先去 Admin 检查这些设置项。"
+"`NAME=value` 写法）复制它们。此后以存储的值为准，所以请在 Admin 中或用 `python -m "
+"serving.config.manage set` 修改，不要改 `.env`。"
 
-#: ../operator/trusted-proxies-and-client-ips.md:25
+#: ../operator/trusted-proxies-and-client-ips.md:26
 msgid ""
-"`apps/backend/serving/utils/request_ip.py` is the one place in the code "
-"that decides a client's address."
-msgstr "代码中只有 `apps/backend/serving/utils/request_ip.py` 一处决定客户端的地址。"
+"The bundled Compose file passes `TRUST_PROXY_HEADERS` and "
+"`TRUST_CLOUDFLARE_HEADERS` as `0` unless `.env` sets them, and the first "
+"start stores that. So if every client shows up with your proxy's address,"
+" check these settings in Admin first."
+msgstr ""
+"除非 `.env` 中设置了，自带的 Compose 文件会把 `TRUST_PROXY_HEADERS` 和 "
+"`TRUST_CLOUDFLARE_HEADERS` 作为 `0` 传入，首次启动会存下这个值。所以，如果所有客户端都显示为代理的地址，先去 "
+"Admin 检查这些设置项。"
 
-#: ../operator/trusted-proxies-and-client-ips.md:28
+#: ../operator/trusted-proxies-and-client-ips.md:31
 msgid "The server underneath"
 msgstr "底层服务器"
 
-#: ../operator/trusted-proxies-and-client-ips.md:30
+#: ../operator/trusted-proxies-and-client-ips.md:33
 msgid ""
-"uvicorn has its own proxy-header handling, on by default: it rewrites the"
-" socket peer and URL scheme from `X-Forwarded-For` and `X-Forwarded-"
-"Proto` for peers in `--forwarded-allow-ips` (default `127.0.0.1`, or "
-"`FORWARDED_ALLOW_IPS`), before the application sees the request. That "
-"would bypass every rule on this page. Every launch configuration in this "
-"repository passes `--no-proxy-headers` "
-"(`deploy/docker/Dockerfile.backend` and the systemd unit in "
-"`deploy/systemd/`), and a test fails if one stops. Under your own process"
-" manager, pass `--no-proxy-headers` too; leaving out `--proxy-headers` is"
-" not enough."
+"uvicorn has its own proxy-header handling, and it's on by default. For "
+"peers in `--forwarded-allow-ips` (default `127.0.0.1`, or "
+"`FORWARDED_ALLOW_IPS`), it rewrites the socket peer and URL scheme from "
+"`X-Forwarded-For` and `X-Forwarded-Proto` before the application sees the"
+" request. That would bypass every rule on this page."
 msgstr ""
-"uvicorn 自带代理请求头处理，而且默认开启：对于 `--forwarded-allow-ips`（默认 `127.0.0.1`，也可用 "
+"uvicorn 自带代理请求头处理，而且默认开启。对于 `--forwarded-allow-ips`（默认 `127.0.0.1`，也可用 "
 "`FORWARDED_ALLOW_IPS` 设置）中的对端，它会在应用看到请求之前，按 `X-Forwarded-For` 和 `X"
-"-Forwarded-Proto` 改写套接字对端和 URL "
-"scheme。这会绕过本页的所有规则。本仓库的每个启动配置（`deploy/docker/Dockerfile.backend` 和 "
-"`deploy/systemd/` 中的 systemd 单元）都传入了 `--no-proxy-"
-"headers`，少了它测试就会失败。用你自己的进程管理器运行时，也要传入 `--no-proxy-headers`；仅仅不写 `--proxy-"
-"headers` 是不够的。"
+"-Forwarded-Proto` 改写套接字对端和 URL scheme。这会绕过本页的所有规则。"
 
 #: ../operator/trusted-proxies-and-client-ips.md:39
+msgid ""
+"Every launch configuration in this repository passes `--no-proxy-headers`"
+" (`deploy/docker/Dockerfile.backend` and the systemd unit in "
+"`deploy/systemd/`), and a test fails if one stops. If you run the gateway"
+" under your own process manager, pass `--no-proxy-headers` too. Leaving "
+"out `--proxy-headers` isn't enough, because the handling is on by "
+"default."
+msgstr ""
+"本仓库的每个启动配置（`deploy/docker/Dockerfile.backend` 和 `deploy/systemd/` 中的 "
+"systemd 单元）都传入了 `--no-proxy-headers`，少了它测试就会失败。如果你用自己的进程管理器运行网关，也要传入 "
+"`--no-proxy-headers`。仅仅不写 `--proxy-headers` 是不够的，因为这项处理默认开启。"
+
+#: ../operator/trusted-proxies-and-client-ips.md:45
 msgid ""
 "Because the server never reads forwarded headers, `peer_ip` is always the"
 " real TCP peer, and `request.url.scheme` is `http` behind a TLS-"
@@ -160,20 +171,20 @@ msgstr ""
 "的代理之后，`request.url.scheme` 是 `http`。请设置 `BASE_URL`（位于 **Admin → "
 "Settings** 的 **General** 标签页），让注册和重置密码邮件中的链接使用正确的 scheme。"
 
-#: ../operator/trusted-proxies-and-client-ips.md:44
+#: ../operator/trusted-proxies-and-client-ips.md:50
 msgid "Behind the console"
 msgstr "在控制台后面"
 
-#: ../operator/trusted-proxies-and-client-ips.md:46
+#: ../operator/trusted-proxies-and-client-ips.md:52
 msgid ""
-"In the bundled Compose file every request through the console reaches the"
-" gateway from the console's address. The console relays the caller's `X"
-"-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP` and `CF-Connecting-IPv6`"
-" unchanged, and adds no address of its own: a Next.js route handler "
-"cannot see the connection's address once the caller has sent `X"
-"-Forwarded-For`. (When the caller sent none, Next fills it in on the "
-"gateway's API paths, but not on the rewritten `/health`, `/site-updates`,"
-" `/site-config` and `/public-stats`.)"
+"In the bundled Compose file, every request through the console reaches "
+"the gateway from the console's address. The console relays the caller's "
+"`X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP` and `CF-Connecting-"
+"IPv6` unchanged, and adds no address of its own: a Next.js route handler "
+"can't see the connection's address once the caller has sent `X-Forwarded-"
+"For`. (When the caller sent none, Next fills it in on the gateway's API "
+"paths, but not on the rewritten `/health`, `/site-updates`, `/site-"
+"config` and `/public-stats`.)"
 msgstr ""
 "在自带的 Compose 文件中，所有经过控制台的请求都从控制台的地址到达网关。控制台原样转发调用方的 `X-Forwarded-For`、`X"
 "-Real-IP`、`CF-Connecting-IP` 和 `CF-Connecting-IPv6`，不添加自己的地址：调用方一旦发送了 `X"
@@ -181,11 +192,11 @@ msgstr ""
 "路径上补上它，但重写的 `/health`、`/site-updates`、`/site-config` 和 `/public-stats` "
 "不会。）"
 
-#: ../operator/trusted-proxies-and-client-ips.md:54
+#: ../operator/trusted-proxies-and-client-ips.md:60
 msgid ""
-"So trusting the console trusts whatever reached it. That is safe only "
-"when every request reaches the console through one edge that sets the "
-"header the gateway reads:"
+"So trusting the console means trusting whatever reached it. That's safe "
+"only when every request reaches the console through one edge that sets "
+"the header the gateway reads:"
 msgstr "所以信任控制台就等于信任到达控制台的一切。只有当每个请求都经过同一个边缘到达控制台，并且由这个边缘设置网关读取的那个请求头时，这才安全："
 
 #: ../operator/trusted-proxies-and-client-ips.md
@@ -252,34 +263,44 @@ msgstr "什么都不信任"
 msgid "A client chooses every header the console relays"
 msgstr "控制台转发的每个请求头都由客户端决定"
 
-#: ../operator/trusted-proxies-and-client-ips.md:64
+#: ../operator/trusted-proxies-and-client-ips.md:70
 msgid ""
 "Keep the console's port reachable from that edge alone. Loopback "
-"publishing (`FRONTEND_HOST=127.0.0.1`) still lets every process on the "
-"host and every container on its network reach it and claim any address. "
-"Without such an edge, leave the console untrusted: every browser then "
-"resolves to `\"unknown\"` (see [The \"unknown\" outcome](#the-unknown-"
-"outcome)). An entry that sends `/v1` and `/anthropic` straight to the "
-"gateway is a second peer; trust it by its exact address, never a range "
-"(see [Splitting inference traffic at the entry](deployment.md#splitting-"
-"inference-traffic-at-the-entry))."
-msgstr ""
-"让控制台的端口只能从这个边缘访问。即使只发布在回环地址（`FRONTEND_HOST=127.0.0.1`），主机上的每个进程和同一网络中的每个容器仍能访问它，并声称任意地址。没有这样的边缘时，不要信任控制台：每个浏览器都会解析为"
-" `\"unknown\"`（见[\"unknown\" 结果](#the-unknown-outcome)）。把 `/v1` 和 "
-"`/anthropic` "
-"直接发给网关的入口是第二个对端；按它的确切地址信任它，不要用地址段（见[在入口处分流推理流量](deployment.md#splitting-"
-"inference-traffic-at-the-entry)）。"
+"publishing (`FRONTEND_HOST=127.0.0.1`) isn't enough: every process on the"
+" host and every container on its network can still reach the console and "
+"claim any address."
+msgstr "让控制台的端口只能从这个边缘访问。只在回环地址上发布（`FRONTEND_HOST=127.0.0.1`）是不够的：主机上的每个进程、主机网络上的每个容器仍然能访问控制台，并声称任意地址。"
 
-#: ../operator/trusted-proxies-and-client-ips.md:73
+#: ../operator/trusted-proxies-and-client-ips.md:74
+msgid ""
+"Without such an edge, leave the console untrusted. Every browser then "
+"resolves to `\"unknown\"` (see [The \"unknown\" outcome](#the-unknown-"
+"outcome))."
+msgstr ""
+"没有这样的边缘时，不要信任控制台。这时每个浏览器都会解析为 `\"unknown\"`（见[返回「unknown」的情况](#the-"
+"unknown-outcome)）。"
+
+#: ../operator/trusted-proxies-and-client-ips.md:77
+msgid ""
+"An entry that sends `/v1` and `/anthropic` straight to the gateway is a "
+"second peer. Trust it by its exact address, never a range (see [Splitting"
+" inference traffic at the entry](deployment.md#splitting-inference-"
+"traffic-at-the-entry))."
+msgstr ""
+"把 `/v1` 和 `/anthropic` "
+"直接发给网关的入口是第二个对端。按它的确切地址信任它，绝不要按地址段信任（见[在入口拆分推理流量](deployment.md"
+"#splitting-inference-traffic-at-the-entry)）。"
+
+#: ../operator/trusted-proxies-and-client-ips.md:81
 msgid "Trust configuration"
 msgstr "信任配置"
 
-#: ../operator/trusted-proxies-and-client-ips.md:75
+#: ../operator/trusted-proxies-and-client-ips.md:83
 msgid ""
-"Forwarding headers are attacker-controlled on every request that does not"
-" pass through a trusted proxy, so each source of them needs explicit "
-"authorization."
-msgstr "对于没有经过可信代理的请求，转发请求头完全由攻击者控制，所以每个来源都需要明确授权。"
+"On every request that doesn't pass through a trusted proxy, forwarding "
+"headers are whatever the caller chose to send. That's why each source of "
+"them needs your explicit authorization."
+msgstr "对于没有经过可信代理的请求，转发请求头的内容完全由调用方决定。正因如此，每个来源都需要你明确授权。"
 
 #: ../operator/trusted-proxies-and-client-ips.md
 msgid "Setting"
@@ -347,89 +368,122 @@ msgid ""
 "headers"
 msgstr "私有网络中的客户端地址段，这些套接字对端算作客户端；不授权任何请求头"
 
-#: ../operator/trusted-proxies-and-client-ips.md:87
+#: ../operator/trusted-proxies-and-client-ips.md:96
 msgid ""
 "A flag with an empty network list does nothing, so the default fails "
-"closed. Admin refuses a combination that breaks these rules, and an "
-"invalid CIDR. At startup, an environment value that conflicts with a "
-"stored one is set aside with a warning; a combination the environment "
-"breaks on its own, or an invalid CIDR with no valid stored value, stops "
-"the gateway."
-msgstr ""
-"网络列表为空时开关不起作用，所以默认是失败即关闭。Admin 会拒绝违反这些规则的组合以及无效的 "
-"CIDR。启动时，与已存储值冲突的环境变量值会被搁置并记录警告；环境变量本身就违反规则的组合，或者没有有效存储值可用的无效 "
-"CIDR，会让网关停止。"
+"closed."
+msgstr "网络列表为空的开关不起任何作用，所以默认是失败即关闭的。"
 
-#: ../operator/trusted-proxies-and-client-ips.md:93
+#: ../operator/trusted-proxies-and-client-ips.md:98
+msgid ""
+"Admin refuses a combination that breaks these rules, and an invalid CIDR."
+" At startup:"
+msgstr "Admin 会拒绝违反这些规则的组合，以及无效的 CIDR。启动时："
+
+#: ../operator/trusted-proxies-and-client-ips.md:101
+msgid ""
+"an environment value that conflicts with a stored one is set aside with a"
+" warning;"
+msgstr "与存储值冲突的环境变量值会被搁置，并发出警告；"
+
+#: ../operator/trusted-proxies-and-client-ips.md:103
+msgid ""
+"a combination the environment breaks on its own, or an invalid CIDR with "
+"no valid stored value, stops the gateway."
+msgstr "环境变量自身就违反规则的组合，或者没有有效存储值可用的无效 CIDR，会让网关停止。"
+
+#: ../operator/trusted-proxies-and-client-ips.md:106
 msgid ""
 "Trust the narrowest addresses: only the proxies that accept connections "
-"from the internet. A broad internal subnet would let any host on it claim"
-" any client address."
-msgstr "只信任范围最小的地址：只信任接收互联网连接的代理。宽泛的内部子网会让其中任何主机都能声称任意客户端地址。"
+"from the internet. If you trusted a broad internal subnet, any host on it"
+" could claim any client address."
+msgstr "只信任范围最小的地址：只信任接收互联网连接的代理。如果你信任了宽泛的内部子网，其中任何主机都能声称任意客户端地址。"
 
-#: ../operator/trusted-proxies-and-client-ips.md:102
+#: ../operator/trusted-proxies-and-client-ips.md:115
 msgid ""
 "`TRUSTED_CLOUDFLARE_NETWORKS` lists socket peers, not Cloudflare's ranges"
 " as such. With Cloudflare → nginx → gateway, list only nginx's exact "
 "address, and only when nginx is reachable from Cloudflare alone and "
-"overwrites the header. A generic trusted proxy never makes a client-"
-"supplied `CF-Connecting-IP` safe, which is why the two lists are "
-"separate."
+"overwrites the header. The two lists are separate because a generic "
+"trusted proxy never makes a client-supplied `CF-Connecting-IP` safe."
 msgstr ""
 "`TRUSTED_CLOUDFLARE_NETWORKS` 列出的是套接字对端，不一定是 Cloudflare 的地址段。对于 "
 "Cloudflare → nginx → 网关，只列出 nginx 的确切地址，而且前提是 nginx 只能从 Cloudflare "
-"访问并会覆盖该请求头。通用的可信代理永远不会让客户端提供的 `CF-Connecting-IP` 变得安全，所以两个列表是分开的。"
+"访问并会覆盖该请求头。两个列表之所以分开，是因为通用的可信代理永远不会让客户端提供的 `CF-Connecting-IP` 变得安全。"
 
-#: ../operator/trusted-proxies-and-client-ips.md:116
+#: ../operator/trusted-proxies-and-client-ips.md:129
 msgid ""
-"Private (RFC 1918, CGNAT, ULA) socket peers stay unresolved by default, "
-"because a container bridge or shared proxy is not a client. If clients "
-"really connect directly over such a network, list only their ranges, "
-"never a shared proxy network:"
+"By default, private (RFC 1918, CGNAT, ULA) socket peers stay unresolved, "
+"because a container bridge or shared proxy isn't a client. If your "
+"clients really do connect directly over such a network, list only their "
+"ranges, never a shared proxy network:"
 msgstr ""
-"私有（RFC "
-"1918、CGNAT、ULA）套接字对端默认不解析，因为容器网桥或共享代理不是客户端。如果客户端确实通过这样的网络直接连接，只列出它们的地址段，绝不要包括共享代理所在的网络："
+"默认情况下，私有（RFC "
+"1918、CGNAT、ULA）套接字对端不解析，因为容器网桥或共享代理不是客户端。如果你的客户端确实通过这样的网络直接连接，只列出它们的地址段，绝不要包括共享代理所在的网络："
 
-#: ../operator/trusted-proxies-and-client-ips.md:125
+#: ../operator/trusted-proxies-and-client-ips.md:138
 msgid "Kubernetes proxy discovery (optional)"
 msgstr "Kubernetes 代理发现（可选）"
 
-#: ../operator/trusted-proxies-and-client-ips.md:127
+#: ../operator/trusted-proxies-and-client-ips.md:140
 msgid ""
-"For a Kubernetes proxy whose Pod addresses change, set "
+"If your proxy runs in Kubernetes and its Pod addresses change, set "
 "`TRUST_KUBERNETES_PROXY_DISCOVERY=true`. This switch and the "
-"`KUBERNETES_PROXY_*` settings are environment-only, need a restart, and "
-"cannot be changed in Admin; `TRUST_PROXY_HEADERS` stays the master "
+"`KUBERNETES_PROXY_*` settings are environment-only: they need a restart "
+"and can't be changed in Admin. `TRUST_PROXY_HEADERS` stays the master "
 "switch."
 msgstr ""
-"对于 Pod 地址会变化的 Kubernetes 代理，设置 "
+"如果你的代理运行在 Kubernetes 中，且其 Pod 地址会变化，请设置 "
 "`TRUST_KUBERNETES_PROXY_DISCOVERY=true`。这个开关和 `KUBERNETES_PROXY_*` "
-"设置项只能通过环境变量配置，修改后需要重启，不能在 Admin 中更改；`TRUST_PROXY_HEADERS` 仍是总开关。"
+"设置项只能通过环境变量配置：修改后需要重启，不能在 Admin 中更改。`TRUST_PROXY_HEADERS` 仍是总开关。"
 
-#: ../operator/trusted-proxies-and-client-ips.md:132
+#: ../operator/trusted-proxies-and-client-ips.md:145
 msgid ""
 "Discovery pins a Service by UID, admits only the exact addresses of Pods "
-"owned by the pinned controller, and replaces the static proxy list. "
-"Anything else (stale or failed discovery, an unknown peer, the master "
-"switch off) resolves to `unknown`, with no fallback; Cloudflare trust is "
-"disabled in this mode. Each worker refreshes its own snapshot, valid one "
-"second by default (`KUBERNETES_PROXY_MAX_AGE_SECONDS`, at most five), "
-"with three API GETs per refresh. More than 500 matching Pods or a "
-"response over 2,000,000 bytes fails closed. With `TRUST_PROXY_HEADERS` "
-"on, `/health/ready` fails until a fresh, nonempty set exists. This mode "
-"cannot serve an entry split."
-msgstr ""
-"发现机制按 UID 固定一个 Service，只接纳由固定控制器拥有的 Pod "
-"的确切地址，并取代静态代理列表。其他情况（发现结果过期或失败、未知对端、总开关关闭）都解析为 `unknown`，没有回退；此模式下禁用 "
-"Cloudflare 信任。每个 worker "
-"各自刷新快照，默认有效期一秒（`KUBERNETES_PROXY_MAX_AGE_SECONDS`，最多五秒），每次刷新三次 API "
-"GET。匹配的 Pod 超过 500 个或响应超过 2,000,000 字节时失败即关闭。开启 `TRUST_PROXY_HEADERS` "
-"时，在拿到新鲜、非空的集合之前 `/health/ready` 一直失败。此模式不支持入口分流。"
+"owned by the pinned controller, and replaces the static proxy list. How "
+"it behaves:"
+msgstr "发现机制按 UID 锁定一个 Service，只接纳由被锁定控制器拥有的 Pod 的确切地址，并取代静态代理列表。它的行为如下："
 
-#: ../operator/trusted-proxies-and-client-ips.md:142
+#: ../operator/trusted-proxies-and-client-ips.md:148
+msgid ""
+"Anything else (stale or failed discovery, an unknown peer, the master "
+"switch off) resolves to `unknown`, with no fallback."
+msgstr "其他任何情况（发现结果过期或失败、未知对端、总开关关闭）都解析为 `unknown`，没有回退。"
+
+#: ../operator/trusted-proxies-and-client-ips.md:150
+msgid "Cloudflare trust is disabled in this mode."
+msgstr "这种模式下禁用 Cloudflare 信任。"
+
+#: ../operator/trusted-proxies-and-client-ips.md:151
+msgid ""
+"Each worker refreshes its own snapshot, valid one second by default "
+"(`KUBERNETES_PROXY_MAX_AGE_SECONDS`, at most five), with three API GETs "
+"per refresh."
+msgstr ""
+"每个 worker "
+"刷新自己的快照，默认有效期一秒（`KUBERNETES_PROXY_MAX_AGE_SECONDS`，最多五秒），每次刷新发出三个 API "
+"GET。"
+
+#: ../operator/trusted-proxies-and-client-ips.md:154
+msgid ""
+"More than 500 matching Pods, or a response over 2,000,000 bytes, fails "
+"closed."
+msgstr "匹配的 Pod 超过 500 个，或者响应超过 2,000,000 字节，都会失败即关闭。"
+
+#: ../operator/trusted-proxies-and-client-ips.md:156
+msgid ""
+"With `TRUST_PROXY_HEADERS` on, `/health/ready` fails until a fresh, "
+"nonempty set exists."
+msgstr "开启 `TRUST_PROXY_HEADERS` 时，在有一组新鲜且非空的地址之前，`/health/ready` 一直失败。"
+
+#: ../operator/trusted-proxies-and-client-ips.md:158
+msgid "This mode can't serve an entry split."
+msgstr "这种模式无法用于入口拆分。"
+
+#: ../operator/trusted-proxies-and-client-ips.md:160
 #, python-brace-format
 msgid ""
-"Before enabling it, check that the gateway sees the proxy Pods' real "
+"Before you enable it, check that the gateway sees the proxy Pods' real "
 "addresses, protect Service selectors and Pod ownership with RBAC, and "
 "isolate the network. Keep auth-failure blocking off during acceptance. "
 "The deployment guide {download}`README.md <../../deploy/kubernetes/proxy-"
@@ -443,26 +497,29 @@ msgstr ""
 "{download}`rbac.example.yaml <../../deploy/kubernetes/proxy-"
 "discovery/rbac.example.yaml>` 涵盖身份、TLS、令牌、限制和上线步骤。"
 
-#: ../operator/trusted-proxies-and-client-ips.md:150
+#: ../operator/trusted-proxies-and-client-ips.md:168
 msgid "Resolution order"
 msgstr "解析顺序"
 
-#: ../operator/trusted-proxies-and-client-ips.md:152
+#: ../operator/trusted-proxies-and-client-ips.md:170
 msgid ""
-"`get_client_ip_info()` returns a `ClientIpInfo` with the resolved "
-"`client_ip`, the `peer_ip`, a `source` naming the rule that won, and "
-"`resolved`. In static mode:"
+"`apps/backend/serving/utils/request_ip.py` is the one place in the code "
+"that decides a client's address. Its `get_client_ip_info()` returns a "
+"`ClientIpInfo` with the resolved `client_ip`, the `peer_ip`, a `source` "
+"naming the rule that won, and `resolved`. In static mode, it tries these "
+"rules in order:"
 msgstr ""
+"`apps/backend/serving/utils/request_ip.py` 是代码中唯一决定客户端地址的地方。它的 "
 "`get_client_ip_info()` 返回一个 `ClientIpInfo`，包含解析出的 "
-"`client_ip`、`peer_ip`、表示生效规则的 `source`，以及 `resolved`。静态模式下："
+"`client_ip`、`peer_ip`、表示生效规则的 `source`，以及 `resolved`。静态模式下，它按顺序尝试这些规则："
 
-#: ../operator/trusted-proxies-and-client-ips.md:156
+#: ../operator/trusted-proxies-and-client-ips.md:176
 msgid ""
 "Peer not authorized: forwarding headers are ignored. The socket peer is "
-"the client if it is routable; otherwise the result is `\"unknown\"`."
+"the client if it's routable; otherwise the result is `\"unknown\"`."
 msgstr "对端未授权：忽略转发请求头。套接字对端可路由时就是客户端，否则结果为 `\"unknown\"`。"
 
-#: ../operator/trusted-proxies-and-client-ips.md:158
+#: ../operator/trusted-proxies-and-client-ips.md:178
 msgid ""
 "`CF-Connecting-IP`, when the peer is in `TRUSTED_CLOUDFLARE_NETWORKS` and"
 " `TRUST_CLOUDFLARE_HEADERS=1` (see [Cloudflare Pseudo IPv4](#cloudflare-"
@@ -472,11 +529,11 @@ msgstr ""
 "`TRUST_CLOUDFLARE_HEADERS=1` 时（`CF-Connecting-IPv6` 见 [Cloudflare Pseudo "
 "IPv4](#cloudflare-pseudo-ipv4)）。"
 
-#: ../operator/trusted-proxies-and-client-ips.md:161
+#: ../operator/trusted-proxies-and-client-ips.md:181
 msgid ""
 "`X-Forwarded-For`, when the peer is in `TRUSTED_PROXIES` and "
 "`TRUST_PROXY_HEADERS=1`. The chain is read right to left, skipping "
-"trusted proxies. The first untrusted hop ends the walk: it is the client "
+"trusted proxies. The first untrusted hop ends the walk: it's the client "
 "if routable, and `\"unknown\"` otherwise. The walk never continues "
 "further left, where the values are the caller's."
 msgstr ""
@@ -484,7 +541,7 @@ msgstr ""
 "时。从右向左读取链条，跳过可信代理。遇到第一个不可信的跳就停止：可路由则它就是客户端，否则为 "
 "`\"unknown\"`。绝不继续向左读取，那里的值是调用方写的。"
 
-#: ../operator/trusted-proxies-and-client-ips.md:166
+#: ../operator/trusted-proxies-and-client-ips.md:186
 msgid ""
 "`X-Real-IP`, when `TRUST_X_REAL_IP=1` and no `X-Forwarded-For` is present"
 " at all. A malformed or overlong `X-Forwarded-For` never falls through to"
@@ -493,173 +550,217 @@ msgstr ""
 "`X-Real-IP`：当 `TRUST_X_REAL_IP=1` 且完全没有 `X-Forwarded-For` 时。格式错误或过长的 `X"
 "-Forwarded-For` 永远不会退而使用它。"
 
-#: ../operator/trusted-proxies-and-client-ips.md:168
+#: ../operator/trusted-proxies-and-client-ips.md:188
 msgid "The socket peer, if routable; otherwise `\"unknown\"`."
 msgstr "套接字对端，如果可路由；否则为 `\"unknown\"`。"
 
-#: ../operator/trusted-proxies-and-client-ips.md:170
+#: ../operator/trusted-proxies-and-client-ips.md:190
 msgid "For example, a caller who prepends fake addresses gains nothing:"
 msgstr "例如，在前面添加伪造地址的调用方什么也得不到："
 
-#: ../operator/trusted-proxies-and-client-ips.md:177
+#: ../operator/trusted-proxies-and-client-ips.md:197
 msgid ""
 "Reading from the right, `172.16.0.5` is trusted and skipped, and "
 "`8.8.4.4` is the client. `8.8.8.8` and `1.2.3.4` are never reached."
 msgstr "从右边读起，`172.16.0.5` 可信，跳过；`8.8.4.4` 就是客户端。`8.8.8.8` 和 `1.2.3.4` 根本不会被读到。"
 
-#: ../operator/trusted-proxies-and-client-ips.md:180
+#: ../operator/trusted-proxies-and-client-ips.md:200
+msgid "A few more rules guard against odd headers:"
+msgstr "还有几条规则用来防范异常的请求头："
+
+#: ../operator/trusted-proxies-and-client-ips.md:202
 msgid ""
 "Repeated `X-Forwarded-For` lines are joined in order; a repeated `X-Real-"
-"IP` or `CF-Connecting-*` header is rejected. At most 32 hops are "
-"inspected, and a chain that needs more fails closed. An unresolved "
-"request logs the `client_ip_resolution_unresolved` event, the signal to "
-"watch for malformed headers or missing trust settings."
-msgstr ""
-"重复的 `X-Forwarded-For` 行按顺序拼接；重复的 `X-Real-IP` 或 `CF-Connecting-*` "
-"请求头会被拒绝。最多检查 32 跳，需要更多跳的链条失败即关闭。未能解析的请求会记录 "
-"`client_ip_resolution_unresolved` 事件，可以据此发现格式错误的请求头或缺失的信任设置。"
+"IP` or `CF-Connecting-*` header is rejected."
+msgstr "重复的 `X-Forwarded-For` 行按顺序拼接；重复的 `X-Real-IP` 或 `CF-Connecting-*` 请求头会被拒绝。"
 
-#: ../operator/trusted-proxies-and-client-ips.md:186
+#: ../operator/trusted-proxies-and-client-ips.md:204
+msgid "At most 32 hops are inspected, and a chain that needs more fails closed."
+msgstr "最多检查 32 跳，需要更多跳的链条失败即关闭。"
+
+#: ../operator/trusted-proxies-and-client-ips.md:205
+msgid ""
+"An unresolved request logs the `client_ip_resolution_unresolved` event. "
+"Watch for it: it's the signal of malformed headers or missing trust "
+"settings."
+msgstr "未解析的请求会记录 `client_ip_resolution_unresolved` 事件。请留意它：它是请求头格式错误或缺少信任设置的信号。"
+
+#: ../operator/trusted-proxies-and-client-ips.md:209
 msgid "What counts as routable"
 msgstr "什么算可路由"
 
-#: ../operator/trusted-proxies-and-client-ips.md:188
+#: ../operator/trusted-proxies-and-client-ips.md:211
 msgid ""
 "The resolver rejects anything unparseable, loopback, link-local, "
 "multicast and unspecified addresses, and these networks:"
 msgstr "解析器拒绝任何无法解析的值、回环、链路本地、组播和未指定地址，以及以下网络："
 
-#: ../operator/trusted-proxies-and-client-ips.md:204
+#: ../operator/trusted-proxies-and-client-ips.md:227
 msgid ""
 "An IPv4-mapped IPv6 address is judged by its IPv4 address. The list is an"
 " explicit snapshot of the IANA registry, not Python's `is_private`, whose"
-" answer changes between releases; update it when the registry changes."
+" answer changes between releases. Update it when the registry changes."
 msgstr ""
 "IPv4 映射的 IPv6 地址按其中的 IPv4 地址判断。这份列表是 IANA 注册表的显式快照，而不是 Python 的 "
-"`is_private`，后者的结果会随版本变化；注册表变化时请更新它。"
+"`is_private`，后者的结果会随版本变化。注册表变化时请更新它。"
 
-#: ../operator/trusted-proxies-and-client-ips.md:208
+#: ../operator/trusted-proxies-and-client-ips.md:231
 msgid "The \"unknown\" outcome"
 msgstr "返回「unknown」的情况"
 
-#: ../operator/trusted-proxies-and-client-ips.md:210
+#: ../operator/trusted-proxies-and-client-ips.md:233
 msgid ""
 "When no trustworthy routable address exists, the result is `\"unknown\"` "
-"with `resolved=False`, not an internal address passed off as the client. "
-"Rate limits, the auth-failure blocklist and routing affinity must check "
-"`resolved`; never pass an unresolved result to `normalize_ip_bucket()`, "
-"which would merge unrelated callers into one key."
+"with `resolved=False`. The gateway doesn't pass off an internal address "
+"as the client. Rate limits, the auth-failure blocklist and routing "
+"affinity must check `resolved`. Never pass an unresolved result to "
+"`normalize_ip_bucket()`: it would merge unrelated callers into one key."
 msgstr ""
 "找不到可信、可路由的地址时，结果是 "
-"`\"unknown\"`，`resolved=False`，而不是把内部地址当成客户端。限流、认证失败封禁和路由亲和性都必须检查 "
-"`resolved`；绝不要把未解析的结果传给 `normalize_ip_bucket()`，否则会把不相关的调用方合并到同一个键上。"
+"`\"unknown\"`，`resolved=False`。网关不会把内部地址当成客户端。限流、认证失败封禁和路由亲和性都必须检查 "
+"`resolved`。绝不要把未解析的结果传给 `normalize_ip_bucket()`：它会把不相关的调用方合并到同一个键上。"
 
-#: ../operator/trusted-proxies-and-client-ips.md:216
+#: ../operator/trusted-proxies-and-client-ips.md:239
 msgid ""
-"Unresolved sign-ins have no address to count by, so they are limited per "
-"account only: five per username in 15 minutes from all unresolved "
-"browsers together, plus the account-wide limit. With no shared per-"
-"address window, one source's guesses cannot lock unresolved browsers out "
-"of other accounts; guessing across many accounts is bounded only per "
-"account and by the password-hashing capacity. A browser with the "
-"account's device cookie keeps its own attempts; see [The first admin "
-"account](deployment.md#the-first-admin-account). Phone codes to "
-"unresolved clients share their own budget "
-"(`SMS_OTP_SEND_UNRESOLVED_PER_HOUR`, 200, and "
-"`SMS_OTP_SEND_UNRESOLVED_PER_DAY`, 1000). This keeps users from locking "
-"each other out but cannot tell them apart; behind the bundled console, "
-"set up trust as described in [Behind the console](#behind-the-console)."
-msgstr ""
-"未解析的登录没有地址可供计数，所以只按账号限制：所有未解析的浏览器合计每个用户名 15 分钟 5 "
-"次，外加账号级限制。由于没有共享的按地址窗口，一个来源的猜测不会让未解析的浏览器无法登录其他账号；跨大量账号的猜测只受每个账号的限制和密码哈希能力约束。持有该账号设备"
-" cookie 的浏览器保有自己的尝试次数；见[第一个管理员账号](deployment.md#the-first-admin-"
-"account)。发往未解析客户端的手机验证码共享单独的额度（`SMS_OTP_SEND_UNRESOLVED_PER_HOUR` 为 "
-"200，`SMS_OTP_SEND_UNRESOLVED_PER_DAY` 为 "
-"1000）。这能防止用户互相锁定，但无法区分他们；在自带控制台之后，请按[控制台之后](#behind-the-console)的说明配置信任。"
+"Unresolved sign-ins have no address to count by, so they're limited per "
+"account only:"
+msgstr "未解析的登录没有可用于计数的地址，所以只按账户限制："
 
-#: ../operator/trusted-proxies-and-client-ips.md:229
+#: ../operator/trusted-proxies-and-client-ips.md:242
+msgid ""
+"Five attempts per username in 15 minutes, from all unresolved browsers "
+"together, plus the account-wide limit."
+msgstr "每个用户名 15 分钟内 5 次尝试，所有未解析的浏览器共用，另加账户级的限制。"
+
+#: ../operator/trusted-proxies-and-client-ips.md:244
+msgid ""
+"There's no shared per-address window, so one source's guesses can't lock "
+"unresolved browsers out of other accounts. Guessing across many accounts "
+"is bounded only per account and by the password-hashing capacity."
+msgstr "没有共享的按地址计数窗口，所以一个来源的猜测无法把未解析的浏览器挡在其他账户之外。跨多个账户的猜测只受每个账户的限制和密码哈希能力约束。"
+
+#: ../operator/trusted-proxies-and-client-ips.md:247
+msgid ""
+"A browser with the account's device cookie keeps its own attempts; see "
+"[The first admin account](deployment.md#the-first-admin-account)."
+msgstr ""
+"带有该账户设备 cookie 的浏览器有自己独立的尝试次数；见[第一个管理员账户](deployment.md#the-first-admin-"
+"account)。"
+
+#: ../operator/trusted-proxies-and-client-ips.md:249
+msgid ""
+"Phone codes to unresolved clients share their own budget "
+"(`SMS_OTP_SEND_UNRESOLVED_PER_HOUR`, 200, and "
+"`SMS_OTP_SEND_UNRESOLVED_PER_DAY`, 1000)."
+msgstr "发给未解析客户端的手机验证码共用单独的额度（`SMS_OTP_SEND_UNRESOLVED_PER_HOUR`，200；`SMS_OTP_SEND_UNRESOLVED_PER_DAY`，1000）。"
+
+#: ../operator/trusted-proxies-and-client-ips.md:253
+msgid ""
+"This keeps users from locking each other out, but it can't tell them "
+"apart. Behind the bundled console, set up trust as described in [Behind "
+"the console](#behind-the-console)."
+msgstr "这能避免用户互相锁定，但无法区分他们。在自带的控制台之后，请按[在控制台后面](#behind-the-console)所述设置信任。"
+
+#: ../operator/trusted-proxies-and-client-ips.md:257
 msgid "Cloudflare Pseudo IPv4"
 msgstr "Cloudflare Pseudo IPv4"
 
-#: ../operator/trusted-proxies-and-client-ips.md:231
+#: ../operator/trusted-proxies-and-client-ips.md:259
 msgid ""
 "With Cloudflare's [Pseudo IPv4](https://developers.cloudflare.com/network"
 "/pseudo-ipv4/) set to \"Overwrite headers\", `CF-Connecting-IP` holds a "
 "synthetic `240.0.0.0/4` address and the real one is in `CF-Connecting-"
 "IPv6`. The gateway uses `CF-Connecting-IPv6` only when it parses as IPv6 "
-"and `CF-Connecting-IP` is an IPv4 address inside `240.0.0.0/4`. A caller "
-"cannot forge that pair, because no real client address comes from that "
-"range; otherwise `CF-Connecting-IP` wins."
+"and `CF-Connecting-IP` is an IPv4 address inside `240.0.0.0/4`. Otherwise"
+" `CF-Connecting-IP` wins. A caller can't forge that pair, because no real"
+" client address comes from that range."
 msgstr ""
 "Cloudflare 的 [Pseudo IPv4](https://developers.cloudflare.com/network"
 "/pseudo-ipv4/) 设为 \"Overwrite headers\" 时，`CF-Connecting-IP` 中是一个合成的 "
 "`240.0.0.0/4` 地址，真实地址在 `CF-Connecting-IPv6` 中。只有当 `CF-Connecting-IPv6` "
-"能解析为 IPv6、且 `CF-Connecting-IP` 是 `240.0.0.0/4` 内的 IPv4 "
-"地址时，网关才使用它。调用方无法伪造这一对值，因为真实客户端地址不会来自这个地址段；其他情况下以 `CF-Connecting-IP` 为准。"
+"能解析为 IPv6、且 `CF-Connecting-IP` 是 `240.0.0.0/4` 内的 IPv4 地址时，网关才使用它。其他情况下以 "
+"`CF-Connecting-IP` 为准。调用方无法伪造这一对值，因为真实客户端地址不会来自这个地址段。"
 
-#: ../operator/trusted-proxies-and-client-ips.md:238
+#: ../operator/trusted-proxies-and-client-ips.md:266
 msgid "Bucketing: why IPv6 folds to a /64"
 msgstr "分桶：为什么 IPv6 按 /64 归组"
 
-#: ../operator/trusted-proxies-and-client-ips.md:240
+#: ../operator/trusted-proxies-and-client-ips.md:268
 msgid ""
 "An IPv6 client usually holds at least a `/64` and rotates privacy "
-"addresses within it, so `normalize_ip_bucket()` groups IPv6 addresses by "
+"addresses within it. So `normalize_ip_bucket()` groups IPv6 addresses by "
 "their `/64` (`IPV6_BUCKET_PREFIXLEN = 64`). IPv4 addresses, and "
 "IPv4-mapped literals such as `::ffff:192.0.2.1`, stay whole; anything "
-"unparseable, including `\"unknown\"`, is returned unchanged. Signup and "
-"login rate limits, the auth-failure blocklist and routing affinity group "
-"callers this way; logs keep the full address. `derive_affinity_key()` "
-"keys sticky routing on the API key's hash, then an inference grant "
-"(`grant:<id>`), then `ip:<bucket>`."
+"unparseable, including `\"unknown\"`, is returned unchanged."
 msgstr ""
-"一个 IPv6 客户端通常至少拥有一个 `/64`，并在其中轮换隐私地址，所以 `normalize_ip_bucket()` 按 `/64` 对"
+"一个 IPv6 客户端通常至少拥有一个 `/64`，并在其中轮换隐私地址。所以 `normalize_ip_bucket()` 按 `/64` 对"
 " IPv6 地址分组（`IPV6_BUCKET_PREFIXLEN = 64`）。IPv4 地址以及 `::ffff:192.0.2.1` 这样的"
-" IPv4 映射地址保持完整；无法解析的值（包括 "
-"`\"unknown\"`）原样返回。注册和登录限流、认证失败封禁和路由亲和性都这样对调用方分组；日志保留完整地址。`derive_affinity_key()`"
-" 依次按 API key 的哈希、推理授权（`grant:<id>`）、`ip:<bucket>` 生成粘性路由的键。"
+" IPv4 映射地址保持完整；无法解析的值（包括 `\"unknown\"`）原样返回。"
 
-#: ../operator/trusted-proxies-and-client-ips.md:249
+#: ../operator/trusted-proxies-and-client-ips.md:274
+msgid ""
+"Signup and login rate limits, the auth-failure blocklist and routing "
+"affinity group callers this way; logs keep the full address. "
+"`derive_affinity_key()` keys sticky routing on the API key's hash, then "
+"an inference grant (`grant:<id>`), then `ip:<bucket>`."
+msgstr ""
+"注册和登录限流、认证失败封禁和路由亲和性都这样对调用方分组；日志保留完整地址。`derive_affinity_key()` 依次按 API "
+"key 的哈希、推理授权（`grant:<id>`）、`ip:<bucket>` 生成粘性路由的键。"
+
+#: ../operator/trusted-proxies-and-client-ips.md:279
 msgid ""
 "Seeing IPv6 clients on an IPv4-only origin is normal: a CDN accepts the "
 "client over IPv6 and connects to the origin over IPv4."
 msgstr "在只有 IPv4 的源站上看到 IPv6 客户端是正常的：CDN 通过 IPv6 接收客户端，再通过 IPv4 连接源站。"
 
-#: ../operator/trusted-proxies-and-client-ips.md:252
+#: ../operator/trusted-proxies-and-client-ips.md:282
 msgid "What is logged"
 msgstr "会写进日志的内容"
 
-#: ../operator/trusted-proxies-and-client-ips.md:254
+#: ../operator/trusted-proxies-and-client-ips.md:284
 msgid ""
 "`apps/backend/serving/servers/middleware/request_log.py` writes one "
 "`http_request` line per request with the verdict and its inputs: "
 "`remote_ip`, `peer_ip`, `ip_source`, `x_forwarded_for`, `x_real_ip`, "
 "`cf_connecting_ip`, `cf_connecting_ipv6`, `user_agent`, `host`, `origin`,"
-" `referer`, `request_id` and `session_id`. Each value is cut to 256 "
-"characters (the path to 512) with control characters escaped, and "
-"`origin` and `referer` lose their query strings. At `DEBUG`, an "
-"`http_request_headers` line lists every header, with credentials "
-"(`authorization`, `cookie`, `x-api-key` and any header naming a key, "
-"token, secret, password, session, signature or auth) replaced by `***`."
+" `referer`, `request_id` and `session_id`."
 msgstr ""
 "`apps/backend/serving/servers/middleware/request_log.py` 为每个请求写一行 "
 "`http_request`，包含判定结果及其依据：`remote_ip`、`peer_ip`、`ip_source`、`x_forwarded_for`、`x_real_ip`、`cf_connecting_ip`、`cf_connecting_ipv6`、`user_agent`、`host`、`origin`、`referer`、`request_id`"
-" 和 `session_id`。每个值截断到 256 个字符（路径为 512），控制字符会被转义，`origin` 和 `referer` "
-"去掉查询字符串。在 `DEBUG` 级别，还会有一行 `http_request_headers` "
-"列出所有请求头，其中的凭据（`authorization`、`cookie`、`x-api-key`，以及名字中含 "
-"key、token、secret、password、session、signature 或 auth 的请求头）替换为 `***`。"
+" 和 `session_id`。"
 
-#: ../operator/trusted-proxies-and-client-ips.md:264
+#: ../operator/trusted-proxies-and-client-ips.md:290
+msgid ""
+"Each value is cut to 256 characters (the path to 512), with control "
+"characters escaped."
+msgstr "每个值截断到 256 个字符（路径为 512），控制字符会被转义。"
+
+#: ../operator/trusted-proxies-and-client-ips.md:292
+msgid "`origin` and `referer` lose their query strings."
+msgstr "`origin` 和 `referer` 去掉查询字符串。"
+
+#: ../operator/trusted-proxies-and-client-ips.md:293
+msgid ""
+"At `DEBUG`, an `http_request_headers` line lists every header, with "
+"credentials replaced by `***`: `authorization`, `cookie`, `x-api-key` and"
+" any header naming a key, token, secret, password, session, signature or "
+"auth."
+msgstr ""
+"在 `DEBUG` 级别，还会有一行 `http_request_headers` 列出所有请求头，其中的凭据替换为 "
+"`***`：`authorization`、`cookie`、`x-api-key`，以及名字中含 "
+"key、token、secret、password、session、signature 或 auth 的请求头。"
+
+#: ../operator/trusted-proxies-and-client-ips.md:298
 msgid "What is persisted"
 msgstr "会存进数据库的内容"
 
-#: ../operator/trusted-proxies-and-client-ips.md:266
+#: ../operator/trusted-proxies-and-client-ips.md:300
 msgid ""
 "`api_logs.metadata` (written in "
-"`apps/backend/serving/storage/postgres_log.py`) stores per request:"
+"`apps/backend/serving/storage/postgres_log.py`) stores these per request:"
 msgstr ""
 "`api_logs.metadata`（在 `apps/backend/serving/storage/postgres_log.py` "
-"中写入）为每个请求保存："
+"中写入）为每个请求保存以下内容："
 
 #: ../operator/trusted-proxies-and-client-ips.md
 msgid "Surface"
@@ -723,7 +824,7 @@ msgstr ""
 msgid "`ip`"
 msgstr ""
 
-#: ../operator/trusted-proxies-and-client-ips.md:276
+#: ../operator/trusted-proxies-and-client-ips.md:310
 msgid ""
 "The `CF-Connecting-*` headers are logged but not stored. `login_events` "
 "(`apps/backend/serving/storage/postgres_operational.py`) stores `ip` and "
@@ -733,27 +834,27 @@ msgstr ""
 "请求头会写进日志，但不会存储。`login_events`（`apps/backend/serving/storage/postgres_operational.py`）为每次登录尝试保存"
 " `ip` 和 `user_agent`。"
 
-#: ../operator/trusted-proxies-and-client-ips.md:280
+#: ../operator/trusted-proxies-and-client-ips.md:314
 msgid "Retention is yours to set"
 msgstr "保留期由你自己定"
 
-#: ../operator/trusted-proxies-and-client-ips.md:282
+#: ../operator/trusted-proxies-and-client-ips.md:316
 msgid ""
 "Nothing expires these tables on a timer. The deletions that exist are run"
 " by an administrator:"
 msgstr "没有任何机制按时间自动清理这些表。现有的删除操作都由管理员执行："
 
-#: ../operator/trusted-proxies-and-client-ips.md:285
+#: ../operator/trusted-proxies-and-client-ips.md:319
 msgid ""
 "`DELETE /admin/login-events?older_than_days=N` purges `login_events` by "
 "age."
 msgstr "`DELETE /admin/login-events?older_than_days=N` 按时间清理 `login_events`。"
 
-#: ../operator/trusted-proxies-and-client-ips.md:286
+#: ../operator/trusted-proxies-and-client-ips.md:320
 msgid "`DELETE /admin/login-events?user_id=...` purges one user's login events."
 msgstr "`DELETE /admin/login-events?user_id=...` 清理某个用户的登录事件。"
 
-#: ../operator/trusted-proxies-and-client-ips.md:287
+#: ../operator/trusted-proxies-and-client-ips.md:321
 #, python-brace-format
 msgid ""
 "`POST /admin/users/{user_id}/hard-delete` deletes the user and their "
@@ -763,33 +864,36 @@ msgstr ""
 "`POST /admin/users/{user_id}/hard-delete` 删除用户及其 `api_logs` "
 "行，前提是已开启永久删除；见[删除账号所用的密钥](database.md#secrets-for-deleting-accounts)。"
 
-#: ../operator/trusted-proxies-and-client-ips.md:290
+#: ../operator/trusted-proxies-and-client-ips.md:324
 msgid "`POST /admin/recent-requests/clear-errors` drops recent error rows."
 msgstr "`POST /admin/recent-requests/clear-errors` 删除最近的错误行。"
 
-#: ../operator/trusted-proxies-and-client-ips.md:292
+#: ../operator/trusted-proxies-and-client-ips.md:326
 msgid ""
-"If you are subject to a data-protection regime, or do not want to keep "
-"client addresses indefinitely, set and run a retention policy yourself; "
-"the project ships none. Prompts and responses are stored only with "
+"The project ships no retention policy. If you're subject to a data-"
+"protection regime, or don't want to keep client addresses indefinitely, "
+"set one and run it yourself. Prompts and responses are stored only with "
 "`DB_STORE_FULL_CONTENT` on; see [Request logging and privacy](database.md"
 "#request-logging-and-privacy)."
 msgstr ""
-"如果你受数据保护法规约束，或者不想无限期保存客户端地址，请自行制定并执行保留策略；本项目不提供。只有开启 "
+"本项目不提供保留策略。如果你受数据保护法规约束，或者不想无限期保存客户端地址，请自行制定并执行。只有开启 "
 "`DB_STORE_FULL_CONTENT` 时才会存储提示词和响应；见[请求日志与隐私](database.md#request-"
 "logging-and-privacy)。"
 
-#: ../operator/trusted-proxies-and-client-ips.md:297
+#: ../operator/trusted-proxies-and-client-ips.md:332
 msgid "Testing your setup"
 msgstr "验证你的配置"
 
-#: ../operator/trusted-proxies-and-client-ips.md:303
+#: ../operator/trusted-proxies-and-client-ips.md:338
 msgid ""
 "These cover resolution, Pseudo IPv4, bucketing and spoofing cases; CIDR "
-"validation; and the log fields. On a live gateway, send a request with an"
-" absurd forwarded header and read `ip_source` in its log line to see "
-"which rule the gateway believed."
-msgstr ""
-"这些测试覆盖地址解析、Pseudo IPv4、分组和伪造场景，CIDR "
-"校验，以及日志字段。在运行中的网关上，发送一个带荒唐转发请求头的请求，再查看对应日志行中的 `ip_source`，就能知道网关采信了哪条规则。"
+"validation; and the log fields."
+msgstr "这些测试覆盖地址解析、Pseudo IPv4、分组和伪造场景，CIDR 校验，以及日志字段。"
+
+#: ../operator/trusted-proxies-and-client-ips.md:341
+msgid ""
+"On a live gateway, send a request with an absurd forwarded header and "
+"read `ip_source` in its log line. It tells you which rule the gateway "
+"believed."
+msgstr "在运行中的网关上，发送一个带荒唐转发请求头的请求，再查看对应日志行中的 `ip_source`。它会告诉你网关采信了哪条规则。"
 

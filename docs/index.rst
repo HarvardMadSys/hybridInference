@@ -81,6 +81,7 @@ on the `issue tracker <https://github.com/HarvardMadSys/hybridInference/issues>`
    :caption: User Guide
 
    user/index
+   user/api
    user/claude-code-setup
    user/batches
    user/api-key-authorization

@@ -9,7 +9,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: HybridInference \n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-12 03:41+0000\n"
+"POT-Creation-Date: 2026-12-12 04:03+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: zh_CN\n"
@@ -26,17 +26,24 @@ msgstr "单点登录（SSO）"
 
 #: ../operator/sso.md:3
 msgid ""
-"This page is for an operator who wants an organization's members to sign "
-"in to the console with the organization's own accounts. The gateway "
-"supports OpenID Connect identity providers; SAML and CAS are not "
-"supported."
-msgstr "本页面向这样的运维人员：希望组织成员用组织自己的账号登录控制台。网关支持 OpenID Connect 身份提供方；不支持 SAML 和 CAS。"
+"With single sign-on, the members of a university or a company sign in to "
+"the console with the accounts their organization already manages, instead"
+" of a password the gateway keeps. This page shows you how to connect "
+"their identity provider, what happens when someone signs in, and what to "
+"check when a sign-in fails. The gateway works with OpenID Connect "
+"identity providers; it doesn't support SAML or CAS. To let the "
+"organization see and manage its own members as well, set it up as an "
+"[organization](organizations.md) once the provider works."
+msgstr ""
+"有了单点登录，大学或公司的成员可以用机构已经在管理的账号登录控制台，而不必使用网关保存的密码。本页告诉你怎样接入他们的身份提供方、有人登录时会发生什么，以及登录失败时该检查什么。网关支持"
+" OpenID Connect 身份提供方，不支持 SAML 或 "
+"CAS。如果还想让这个机构查看和管理自己的成员，请在提供方能正常工作后，把它设置为一个[机构](organizations.md)。"
 
-#: ../operator/sso.md:7
+#: ../operator/sso.md:12
 msgid "Connect a provider"
 msgstr "对接一个身份提供方"
 
-#: ../operator/sso.md:9
+#: ../operator/sso.md:14
 msgid ""
 "**Register the gateway at the identity provider** as a confidential "
 "client using the authorization code flow, with the redirect URI "
@@ -47,7 +54,7 @@ msgstr ""
 "`<FRONTEND_URL>/auth/sso/<id>/callback`。`<id>` 是下一步中为该提供方起的短名称。记下 client "
 "id 和 secret。"
 
-#: ../operator/sso.md:13
+#: ../operator/sso.md:18
 msgid ""
 "**Describe the provider** in the `SSO_PROVIDERS` setting, under **Admin →"
 " Settings → Sign-in & security → Advanced settings**:"
@@ -55,11 +62,11 @@ msgstr ""
 "**描述这个身份提供方**：在 **Admin → Settings → Sign-in & security → Advanced "
 "settings** 中，填写 `SSO_PROVIDERS` 设置："
 
-#: ../operator/sso.md:30
-msgid "`client_secret` names a secret setting, never the secret itself."
-msgstr "`client_secret` 写的是一个秘密设置项的名字，而不是 secret 本身。"
+#: ../operator/sso.md:35
+msgid "`client_secret` names a secret setting; never put the secret itself here."
+msgstr "`client_secret` 写的是一个秘密设置项的名字；不要把 secret 本身写在这里。"
 
-#: ../operator/sso.md:31
+#: ../operator/sso.md:36
 msgid ""
 "**Store the client secret.** Saving the provider adds the setting it "
 "names, here `SSO_EXAMPLE_UNIV_CLIENT_SECRET`, under **Admin → Settings → "
@@ -70,71 +77,70 @@ msgstr ""
 "`SSO_EXAMPLE_UNIV_CLIENT_SECRET`）会出现在 **Admin → Settings → Sign-in & "
 "security** 的 **Security** 部分。在那里填入密钥。"
 
-#: ../operator/sso.md:35
+#: ../operator/sso.md:40
 msgid "**Restart the gateway.** It reads the secret at startup."
 msgstr "**重启网关。** 网关在启动时读取 secret。"
 
-#: ../operator/sso.md:36
+#: ../operator/sso.md:41
 msgid ""
 "**Check `FRONTEND_URL`.** It must be the address users open the console "
 "at: the redirect URI is built from it, and a sign-in completes only "
 "through that address."
 msgstr "**检查 `FRONTEND_URL`。** 它必须是用户打开控制台时使用的地址：回调地址由它生成，登录也只有经由这个地址才能完成。"
 
-#: ../operator/sso.md:39
+#: ../operator/sso.md:44
 msgid ""
 "**Check which host the console calls the gateway on.** The sign-in's "
 "cookies must reach both that host and the host of `FRONTEND_URL`. A "
 "console built with an empty `NEXT_PUBLIC_API_BASE` calls its own host, "
 "and nothing more is needed. When `NEXT_PUBLIC_API_BASE` names another "
 "host, set `COOKIE_DOMAIN` to a domain that covers both. Two ports on "
-"`localhost` are one host for cookies."
+"`localhost` count as one host for cookies."
 msgstr ""
-"**检查控制台在哪个主机上调用网关。** 登录过程中的 cookie 必须同时能到达该主机和 `FRONTEND_URL` 所在的主机。构建时 "
+"**检查控制台在哪个主机上调用网关**。登录过程中的 cookie 必须同时能到达该主机和 `FRONTEND_URL` 所在的主机。构建时 "
 "`NEXT_PUBLIC_API_BASE` 为空的控制台调用的是自己的主机，无需其他设置。若 `NEXT_PUBLIC_API_BASE` "
 "指向另一个主机，请把 `COOKIE_DOMAIN` 设为能同时覆盖两者的域。对 cookie 而言，`localhost` "
-"上的两个端口是同一个主机。"
+"上的两个端口算作同一个主机。"
 
-#: ../operator/sso.md:46
+#: ../operator/sso.md:51
 msgid ""
-"No other host of the site may set these cookies: one that could would "
-"finish its own sign-in in someone else's browser. Behind HTTPS "
-"(`COOKIE_SECURE` on) their names take the `__Host-` prefix, which a "
-"browser accepts only from the host itself. With `COOKIE_DOMAIN` they take"
-" `__Secure-`, which every host under that domain can set, so name a "
-"domain whose every host you trust. A callback that carries one of these "
-"cookies more than once completes nothing and ends as **The sign-in took "
-"too long**. So, once, does a sign-in still in progress when the gateway "
-"is upgraded to these names."
+"No other host of the site may be able to set these cookies, because a "
+"host that could would finish its own sign-in in someone else's browser. "
+"Behind HTTPS (`COOKIE_SECURE` on) their names take the `__Host-` prefix, "
+"which a browser accepts only from the host itself. With `COOKIE_DOMAIN` "
+"they take `__Secure-`, which every host under that domain can set, so "
+"name a domain whose every host you trust. A callback that carries one of "
+"these cookies more than once completes nothing and ends as **The sign-in "
+"took too long**. The same happens, once, to a sign-in still in progress "
+"when the gateway is upgraded to these names."
 msgstr ""
-"站点的任何其他主机都不能设置这些 cookie：能设置它们的主机，就能在别人的浏览器里完成它自己发起的登录。在 HTTPS "
+"站点的任何其他主机都不能有能力设置这些 cookie，因为能设置它们的主机，就能在别人的浏览器里完成它自己发起的登录。在 HTTPS "
 "之后（`COOKIE_SECURE` 开启），它们的名字带 `__Host-` 前缀，浏览器只接受本主机设置的这种 cookie。设置了 "
 "`COOKIE_DOMAIN` 时，它们带 `__Secure-` "
 "前缀，该域下的每个主机都能设置，因此只应填写其下每个主机都可信的域。回调若携带其中某个 cookie 超过一份，就什么也不完成，并以 "
 "**登录已超时** 结束。网关升级到这些名字时仍在进行中的登录，也会这样结束一次。"
 
-#: ../operator/sso.md:56
+#: ../operator/sso.md:61
 msgid ""
-"The sign-in page shows **Log in with SSO** once the provider is saved; "
-"until the secret is stored and the gateway restarted, it reports that "
-"single sign-on is unavailable. A user enters their work or school email "
-"and is sent to the provider whose `domains` cover it. The page does not "
-"list connected organizations."
+"Once the provider is saved, the sign-in page shows **Log in with SSO**. "
+"Until you've stored the secret and restarted the gateway, it reports that"
+" single sign-on is unavailable. A user enters their work or school email "
+"and is sent to the provider whose `domains` cover it. The page doesn't "
+"list the connected organizations."
 msgstr ""
-"提供方保存后，登录页就会显示 **Log in with SSO**；在 secret 存好并重启网关之前，它会提示 SSO "
-"登录不可用。用户输入工作或学校邮箱后，会被转到 `domains` 覆盖该邮箱的提供方。登录页不会列出已接入的组织。"
+"提供方保存后，登录页就会显示 **Log in with SSO**。在你存好 secret 并重启网关之前，它会提示 SSO "
+"登录不可用。用户输入工作或学校邮箱后，会被转到 `domains` 覆盖该邮箱的提供方。登录页不会列出已接入的机构。"
 
-#: ../operator/sso.md:62
+#: ../operator/sso.md:67
 msgid ""
 "Later changes to `SSO_PROVIDERS` apply without a restart; a changed "
-"client secret needs one. Saving either asks the administrator to confirm "
-"who they are (see [Confirming sensitive actions](#confirming-sensitive-"
-"actions))."
+"client secret needs one. Saving either asks you to confirm who you are "
+"(see [Confirming sensitive actions](#confirming-sensitive-actions))."
 msgstr ""
 "之后修改 `SSO_PROVIDERS` 无需重启；修改 client secret "
-"需要重启。保存这两个设置项时，都会要求管理员确认身份（见[确认敏感操作](#confirming-sensitive-actions)）。"
+"需要重启。保存这两个设置项时，都会要求你确认身份（见[确认敏感操作](#confirming-sensitive-actions)）。"
 
-#: ../operator/sso.md:66
+#: ../operator/sso.md:71
 msgid "Provider fields"
 msgstr "身份提供方的字段"
 
@@ -326,28 +332,28 @@ msgstr "`free`"
 msgid "Role of an account created at first sign-in: `free`, `pro` or `internal`"
 msgstr "第一次登录时创建的账号的角色：`free`、`pro` 或 `internal`"
 
-#: ../operator/sso.md:86
+#: ../operator/sso.md:91
 msgid "Where the gateway connects"
 msgstr "网关连接到哪里"
 
-#: ../operator/sso.md:88
+#: ../operator/sso.md:93
 msgid ""
-"The gateway calls the provider itself: it reads the discovery document at"
+"The gateway calls the provider itself. It reads the discovery document at"
 " the issuer, exchanges the sign-in code at the token endpoint, fetches "
 "the signing keys from `jwks_uri`, and may ask the UserInfo endpoint for "
 "the email. These requests connect directly, never through `HTTP_PROXY` or"
-" `HTTPS_PROXY`, follow no redirect, and are checked against the address "
-"each connection reaches, after the name is resolved:"
+" `HTTPS_PROXY`, and follow no redirect. Each one is checked against the "
+"address the connection actually reaches, after the name is resolved:"
 msgstr ""
-"网关会自己调用身份提供方：从 issuer 读取 discovery 文档，在 token 接口用登录码换取 token，从 `jwks_uri`"
-" 获取签名密钥，还可能向 UserInfo 接口查询邮箱。这些请求直接建立连接，从不经过 `HTTP_PROXY` 或 "
-"`HTTPS_PROXY`，不跟随重定向，并且在域名解析之后，按每个连接实际到达的地址进行检查："
+"网关会自己调用身份提供方。它从 issuer 读取 discovery 文档，在 token 接口用登录码换取 token，从 "
+"`jwks_uri` 获取签名密钥，还可能向 UserInfo 接口查询邮箱。这些请求直接建立连接，从不经过 `HTTP_PROXY` 或 "
+"`HTTPS_PROXY`，也不跟随重定向。每个请求都在域名解析之后，按连接实际到达的地址进行检查："
 
-#: ../operator/sso.md:95
+#: ../operator/sso.md:100
 msgid "A cloud metadata address is always refused."
 msgstr "云实例元数据地址一律拒绝。"
 
-#: ../operator/sso.md:96
+#: ../operator/sso.md:101
 msgid ""
 "The issuer may be on a private or loopback address, such as a provider on"
 " the organization's own network, while "
@@ -359,7 +365,7 @@ msgstr ""
 "loopback 地址，例如机构自己网络中的身份提供方。关闭后，issuer 必须位于公网地址：见 [Routing "
 "标签页](configuration.md#routing-tab)。"
 
-#: ../operator/sso.md:100
+#: ../operator/sso.md:105
 msgid ""
 "The token, JWKS and UserInfo endpoints may be on a private or loopback "
 "address only when the issuer answered from one. A discovery document "
@@ -369,7 +375,7 @@ msgstr ""
 "只有当 issuer 本身是从私有地址或 loopback 地址应答的，token、JWKS 和 UserInfo "
 "接口才可以位于这类地址。从公网地址提供的 discovery 文档无法把网关连同 client secret 一起引向网关自己所在的网络。"
 
-#: ../operator/sso.md:104
+#: ../operator/sso.md:109
 msgid ""
 "Those endpoints must use `https`. `http` on `localhost` is accepted only "
 "when the issuer itself is `http` on `localhost`."
@@ -377,37 +383,52 @@ msgstr ""
 "这些接口必须使用 `https`。只有当 issuer 本身是 `localhost` 上的 `http` 时，才接受 `localhost` "
 "上的 `http`。"
 
-#: ../operator/sso.md:107
+#: ../operator/sso.md:112
 msgid ""
-"The authorization endpoint is only where the browser is sent, and follows"
-" the issuer's rule. TLS trusts the public certificate authorities of the "
-"backend's `certifi` bundle; for a private authority, set `SSL_CERT_FILE` "
-"in the backend's environment to a bundle that includes it and the public "
-"authorities. A refused discovery, token or JWKS request makes the "
-"provider unavailable, a refused UserInfo request leaves the sign-in "
-"without an email, and the gateway's log names the refused address."
-msgstr ""
-"authorization 接口只是浏览器被转去的地方，遵循与 issuer 相同的规则。TLS 信任后端 `certifi` "
-"证书包中的公共证书颁发机构；使用私有证书颁发机构时，请在后端环境中把 `SSL_CERT_FILE` "
-"设为一个同时包含该机构和这些公共机构的证书包。discovery、token 或 JWKS 请求被拒绝时，该身份提供方不可用；UserInfo "
-"请求被拒绝时，这次登录不带邮箱继续；网关日志会写明被拒绝的地址。"
+"The authorization endpoint is only where the browser is sent, so it "
+"follows the issuer's rule."
+msgstr "授权接口只是浏览器被转去的地方，所以它遵循 issuer 的规则。"
 
 #: ../operator/sso.md:115
+msgid ""
+"TLS trusts the public certificate authorities of the backend's `certifi` "
+"bundle. If the provider uses a private authority, set `SSL_CERT_FILE` in "
+"the backend's environment to a bundle that includes it and the public "
+"authorities."
+msgstr ""
+"TLS 信任后端 `certifi` 证书包中的公共证书颁发机构。如果提供方使用私有证书颁发机构，请在后端的环境中把 "
+"`SSL_CERT_FILE` 设为一个既包含它、也包含公共证书颁发机构的证书包。"
+
+#: ../operator/sso.md:119
+msgid ""
+"When a request is refused, the gateway's log names the refused address. A"
+" refused discovery, token or JWKS request makes the provider unavailable;"
+" a refused UserInfo request leaves the sign-in without an email."
+msgstr ""
+"请求被拒绝时，网关日志会写明被拒绝的地址。discovery、token 或 JWKS 请求被拒绝，会让这个提供方不可用；UserInfo "
+"请求被拒绝，则这次登录拿不到邮箱。"
+
+#: ../operator/sso.md:123
 msgid "What a sign-in does"
 msgstr "一次登录会发生什么"
 
-#: ../operator/sso.md:117
+#: ../operator/sso.md:125
 msgid ""
-"The gateway identifies a member by the provider's identifier for them, "
+"The gateway recognizes a member by the provider's identifier for them, "
 "not by email. Once that identifier is linked to an account, the member "
-"signs in to it whatever email the provider reports later. For an "
-"identifier not linked yet, the gateway trusts the email only if it is in "
-"one of the provider's `domains` and the provider reports it verified (or "
-"`assume_email_verified` is on); otherwise the sign-in is refused. Then:"
+"signs in to it whatever email the provider reports later."
+msgstr "网关按提供方给成员的标识符来识别成员，而不是按邮箱。该标识符一旦关联到某个账号，无论提供方之后报告什么邮箱，成员都登录到这个账号。"
+
+#: ../operator/sso.md:129
+msgid ""
+"For an identifier that isn't linked yet, the gateway trusts the email "
+"only if it's in one of the provider's `domains` and the provider reports "
+"it verified (or `assume_email_verified` is on). Otherwise the sign-in is "
+"refused. If the email is trusted, what happens depends on the account "
+"that has it:"
 msgstr ""
-"网关按提供方给成员的标识符来识别成员，而不是按邮箱。该标识符一旦关联到某个账号，无论提供方之后报告什么邮箱，成员都登录到这个账号。对于尚未关联的标识符，只有当邮箱属于提供方的某个"
-" `domains`，且提供方报告该邮箱已验证（或开启了 "
-"`assume_email_verified`）时，网关才信任这个邮箱；否则拒绝登录。之后："
+"对于尚未关联的标识符，只有当邮箱属于提供方的某个 `domains`，且提供方报告该邮箱已验证（或开启了 "
+"`assume_email_verified`）时，网关才信任这个邮箱；否则拒绝登录。邮箱可信时，结果取决于拥有这个邮箱的账号："
 
 #: ../operator/sso.md
 msgid "Account with that email"
@@ -455,69 +476,102 @@ msgid ""
 "signup"
 msgstr "拒绝登录。已删除账号的邮箱仍然被占用，与注册时相同"
 
-#: ../operator/sso.md:131
+#: ../operator/sso.md:141
 msgid ""
-"Creating accounts this way ignores the public signup switch and the "
-"signup allowlist, but never creates an account for an address on "
-"`ADMIN_EMAILS`. To let every member in at their first sign-in, set "
-"`\"auto_create\": true` and `\"require_approval\": false`."
+"To let every member in at their first sign-in, set `\"auto_create\": "
+"true` and `\"require_approval\": false`. Creating accounts this way "
+"ignores the public signup switch and the signup allowlist, but it never "
+"creates an account for an address on `ADMIN_EMAILS`."
 msgstr ""
-"以这种方式创建账号不受公开注册开关和注册白名单的限制，但绝不会为 `ADMIN_EMAILS` "
-"中的地址创建账号。要让每位成员首次登录即可使用，请设置 `\"auto_create\": true` 和 "
-"`\"require_approval\": false`。"
-
-#: ../operator/sso.md:136
-msgid ""
-"The account's display name is the provider's `name` claim. Characters "
-"that [no display name may hold](database.md#settings-and-first-run-setup)"
-" are cleaned out rather than refused, so the member still signs in: a "
-"tab, a line break or another separator becomes a space, the others are "
-"dropped, as is a lone surrogate (U+D800 to U+DFFF), which the database "
-"cannot store, and the name is cut to 50 characters. Only the claim's "
-"first 1,000 characters are read, and a name shorter than 2 characters "
-"once cleaned is not kept."
-msgstr ""
-"账号的显示名称取自身份提供方的 `name` claim。其中[任何显示名称都不能含有的字符](database.md#settings-and-"
-"first-run-"
-"setup)会被清理掉而不是拒绝，成员照常登录：制表符、换行符或其他分隔符变成空格，其余的直接删除，数据库无法存储的孤立代理项（U+D800 到 "
-"U+DFFF）也一并删除，名称截断为 50 个字符。只读取该 claim 的前 1,000 个字符；清理后不足 2 个字符的名称不予保存。"
-
-#: ../operator/sso.md:144
-msgid "Link existing accounts without asking"
-msgstr "不询问就关联已有账号"
+"要让每个成员在第一次登录时就能进入，请设置 `\"auto_create\": true` 和 `\"require_approval\": "
+"false`。以这种方式创建账号会忽略公开注册开关和注册允许列表，但绝不会为 `ADMIN_EMAILS` 中的地址创建账号。"
 
 #: ../operator/sso.md:146
 msgid ""
-"With `auto_link` on, an active account with the same email is linked at "
-"once when the deployment requires email verification, the account's email"
-" is verified, and the account is not an administrator. Leave it off if "
-"the deployment ran without email verification on an earlier release "
-"(sign-up then marked every address verified without proof), or if the "
-"organization reassigns email addresses (a new member would get the "
-"previous holder's account)."
+"The account's display name is the provider's `name` claim. Characters "
+"that [no display name may hold](database.md#settings-and-first-run-setup)"
+" are cleaned out rather than refused, so the member still signs in:"
 msgstr ""
-"开启 `auto_link` "
-"后，当部署要求邮箱验证、账号邮箱已验证且账号不是管理员时，邮箱相同的活跃账号会被立即关联。以下两种情况请保持关闭：部署在早期版本上曾不要求邮箱验证运行过（那时注册会不经验证就把每个地址标记为已验证）；或者组织会把邮箱地址重新分配给别人（新成员会拿到前任持有者的账号）。"
+"账号的显示名称取自提供方的 `name` claim。[任何显示名称都不能包含](database.md#settings-and-first-"
+"run-setup)的字符会被清理掉，而不是导致拒绝，所以成员仍然可以登录："
+
+#: ../operator/sso.md:150
+msgid "a tab, a line break or another separator becomes a space;"
+msgstr "制表符、换行符或其他分隔符变成空格；"
+
+#: ../operator/sso.md:151
+msgid ""
+"other such characters are dropped, as is a lone surrogate (U+D800 to "
+"U+DFFF), which the database can't store;"
+msgstr "其他这类字符被删除，单独的代理码位（U+D800 到 U+DFFF）也被删除，因为数据库无法存储它；"
 
 #: ../operator/sso.md:153
+msgid "the name is cut to 50 characters."
+msgstr "名称被截断为 50 个字符。"
+
+#: ../operator/sso.md:155
+msgid ""
+"Only the claim's first 1,000 characters are read, and a name shorter than"
+" 2 characters once cleaned isn't kept."
+msgstr "只读取这个 claim 的前 1,000 个字符；清理后短于 2 个字符的名称不会保留。"
+
+#: ../operator/sso.md:158
+msgid "Link existing accounts without asking"
+msgstr "不询问就关联已有账号"
+
+#: ../operator/sso.md:160
+msgid ""
+"With `auto_link` on, an active account with the same email is linked at "
+"once when all of these hold:"
+msgstr "开启 `auto_link` 后，满足以下所有条件时，邮箱相同的可用账号会被立即关联："
+
+#: ../operator/sso.md:163
+msgid "the deployment requires email verification;"
+msgstr "部署要求验证邮箱；"
+
+#: ../operator/sso.md:164
+msgid "the account's email is verified;"
+msgstr "账号的邮箱已验证；"
+
+#: ../operator/sso.md:165
+msgid "the account isn't an administrator."
+msgstr "账号不是管理员。"
+
+#: ../operator/sso.md:167
+msgid "Leave it off in either of these cases:"
+msgstr "以下任一情况下，请保持关闭："
+
+#: ../operator/sso.md:169
+msgid ""
+"The deployment ran without email verification on an earlier release. "
+"Sign-up then marked every address verified without proof."
+msgstr "部署在早先的版本上运行时没有开启邮箱验证。那时注册会把每个地址都标记为已验证，而没有任何证明。"
+
+#: ../operator/sso.md:171
+msgid ""
+"The organization reassigns email addresses. A new member would get the "
+"previous holder's account."
+msgstr "机构会把邮箱地址重新分配给别人。新成员会得到前一位持有者的账号。"
+
+#: ../operator/sso.md:174
 msgid ""
 "An address added to an existing account in **Account Settings** counts as"
 " verified once that account, signed in, confirms the link mailed to it. "
 "Earlier releases added it as soon as anyone opened the link, a mail "
-"scanner included, so an address added then may not be its account "
-"owner's. If the deployment ran one of them, check the accounts that the "
-"`request_bind_email` entries of the audit log name before you turn "
-"`auto_link` on."
+"scanner included, so an address added then may not belong to the "
+"account's owner. If your deployment ran one of those releases, check the "
+"accounts named by the `request_bind_email` entries of the audit log "
+"before you turn `auto_link` on."
 msgstr ""
 "在 **Account Settings** "
-"中给已有账号添加的地址，要等该账号在登录状态下确认了发到这个地址的链接，才算已验证。早先的版本只要有人打开链接（包括邮件扫描程序）就会添加这个地址，所以那时添加的地址未必属于账号的主人。如果部署运行过这样的版本，请在开启"
+"中给已有账号添加的地址，要等该账号在登录状态下确认了发到这个地址的链接，才算已验证。早先的版本只要有人打开链接（包括邮件扫描程序）就会添加这个地址，所以那时添加的地址未必属于账号的主人。如果你的部署运行过这样的版本，请在开启"
 " `auto_link` 之前，先检查审计日志中 `request_bind_email` 条目所指的账号。"
 
-#: ../operator/sso.md:160
+#: ../operator/sso.md:181
 msgid "Providers that do not report a verified email"
 msgstr "不报告邮箱已验证的身份提供方"
 
-#: ../operator/sso.md:162
+#: ../operator/sso.md:183
 msgid ""
 "Some providers, Microsoft Entra ID among them, never send "
 "`email_verified`. If the organization manages its own addresses, set "
@@ -527,137 +581,149 @@ msgstr ""
 "有些提供方从不发送 `email_verified`，Microsoft Entra ID 就是其中之一。如果组织自己管理邮箱地址，请为该提供方把"
 " `assume_email_verified` 设为 `true`；否则没有成员能完成首次登录。"
 
-#: ../operator/sso.md:166
+#: ../operator/sso.md:187
 msgid "Issuers that several organizations share"
 msgstr "多个机构共用的 issuer"
 
-#: ../operator/sso.md:168
+#: ../operator/sso.md:189
 msgid ""
 "Some providers sign in every organization's accounts at one issuer. At "
 "Google, an organization account and a personal account both come from "
 "`https://accounts.google.com`, and a personal account can carry a "
 "verified email in your domain. Require the claim that names the "
-"organization, and a sign-in whose ID token lacks it is refused:"
+"organization; a sign-in whose ID token lacks it is then refused:"
 msgstr ""
 "有些提供方在同一个 issuer 下登录所有组织的账号。在 Google，组织账号和个人账号都来自 "
-"`https://accounts.google.com`，而个人账号也可能带有你所在域的已验证邮箱。请要求提供表明所属组织的 claim，ID "
-"token 中缺少它的登录会被拒绝："
+"`https://accounts.google.com`，而个人账号也可能带有你所在域的已验证邮箱。请要求提供表明所属组织的 "
+"claim；这样，ID token 中缺少它的登录就会被拒绝："
 
-#: ../operator/sso.md:178
+#: ../operator/sso.md:199
 msgid ""
 "For Google the claim is `hd`, the organization's primary domain. A member"
 " signs in only through the provider they were linked through, so a "
-"provider's `required_claims` and `enabled` switch hold for all of its "
-"members."
+"provider's `required_claims` and its `enabled` switch hold for all of its"
+" members."
 msgstr ""
 "对 Google 而言，这个 claim 是 `hd`，即组织的主域名。成员只能通过当初关联的提供方登录，因此提供方的 "
-"`required_claims` 和 `enabled` 开关对它的所有成员都生效。"
+"`required_claims` 和它的 `enabled` 开关对它的所有成员都生效。"
 
-#: ../operator/sso.md:182
+#: ../operator/sso.md:203
 msgid "Linking and unlinking"
 msgstr "关联与解除关联"
 
-#: ../operator/sso.md:184
+#: ../operator/sso.md:205
 msgid ""
 "Users connect and disconnect organization accounts under **Settings → "
-"Single sign-on**; both ask them to confirm, and the only way to sign in "
-"to an account cannot be disconnected. The organization account's email "
-"may differ from the account's, but it cannot be another account's email: "
-"the user signs in to that account and connects there."
+"Single sign-on**. Both ask them to confirm, and they can't disconnect the"
+" only way to sign in to an account. The organization account's email may "
+"differ from the account's, but it can't be another account's email: in "
+"that case the user signs in to that other account and connects there."
 msgstr ""
 "用户在 **Settings → Single sign-on** "
-"中连接和断开组织账号；两者都需要用户确认，而账号唯一的登录方式无法断开。组织账号的邮箱可以与本账号不同，但不能是另一个账号的邮箱：此时用户应登录那个账号并在那里连接。"
+"中连接和断开组织账号。两者都需要用户确认，而且用户不能断开账号唯一的登录方式。组织账号的邮箱可以与本账号不同，但不能是另一个账号的邮箱：这时用户应登录那个账号并在那里连接。"
 
-#: ../operator/sso.md:190
+#: ../operator/sso.md:211
 msgid ""
-"An account connects an organization account only when the account's own "
-"email is in the provider's `domains`; links made before this rule stay. A"
-" member of an [organization](organizations.md) cannot disconnect the "
-"organization account its membership rests on."
+"An account can connect an organization account only when the account's "
+"own email is in the provider's `domains`; links made before this rule "
+"stay. A member of an [organization](organizations.md) can't disconnect "
+"the organization account their membership rests on."
 msgstr ""
 "只有当账号自己的邮箱在提供方的 `domains` "
-"里时，账号才能关联机构账号；这条规则之前建立的关联保留不变。[机构](organizations.md)的成员不能断开它的成员身份所依赖的那个机构账号。"
+"里时，账号才能关联机构账号；这条规则之前建立的关联保留不变。[机构](organizations.md)的成员不能断开其成员身份所依赖的那个机构账号。"
 
-#: ../operator/sso.md:195
+#: ../operator/sso.md:216
 msgid ""
-"An administrator sees a user's links in the user's detail panel under "
-"**Admin → Users** and can unlink one, but cannot create one. Unlinking "
-"removes the link only; it does not end sessions or revoke API keys. A "
-"sign-in refused because the account is linked to a different identity "
-"from the same organization means the provider recreated the member or "
-"gave the address to someone else; confirm which, then unlink the old "
-"identity."
+"You see a user's links in their detail panel under **Admin → Users**, and"
+" you can unlink one, but you can't create one. Unlinking removes the link"
+" only; it doesn't end sessions or revoke API keys."
 msgstr ""
-"管理员可以在 **Admin → Users** "
-"的用户详情面板中看到用户的关联，并可以解除某个关联，但不能替用户创建关联。解除关联只删除关联本身，不会结束会话，也不会吊销 API "
-"key。如果登录因账号已关联到同一组织的另一个身份而被拒绝，说明提供方重建了该成员，或把这个地址给了别人；先确认是哪种情况，再解除旧身份的关联。"
+"你可以在 **Admin → Users** "
+"的用户详情面板中看到用户的关联，并可以解除某个关联，但不能创建关联。解除关联只删除关联本身，不会结束会话，也不会吊销 API key。"
 
-#: ../operator/sso.md:202
+#: ../operator/sso.md:220
+msgid ""
+"If a sign-in is refused because the account is linked to a different "
+"identity from the same organization, the provider either recreated the "
+"member or gave the address to someone else. Find out which, then unlink "
+"the old identity."
+msgstr "如果登录因账号已关联到同一组织的另一个身份而被拒绝，说明提供方要么重建了该成员，要么把这个地址给了别人。先弄清是哪种情况，再解除旧身份的关联。"
+
+#: ../operator/sso.md:224
 msgid "Confirming sensitive actions"
 msgstr "确认敏感操作"
 
-#: ../operator/sso.md:204
+#: ../operator/sso.md:226
 msgid ""
 "An account created by single sign-on has no password. When its owner "
 "deletes the account, sets a password or changes the sign-in email, the "
 "console sends them to the provider to sign in again."
 msgstr "通过 SSO 创建的账号没有密码。账号所有者删除账号、设置密码或修改登录邮箱时，控制台会把他们送到提供方重新登录。"
 
-#: ../operator/sso.md:208
+#: ../operator/sso.md:230
 msgid ""
-"An administrator confirms a security-relevant change in **Admin** with a "
-"code from the account's authenticator app, or with the account's "
-"password. An administrator who signs in only through a provider, with no "
-"password and no verified phone, signs in at the provider again instead; "
-"each sign-in confirms one change in the same session within five minutes."
-" An account with a verified phone but no password must set a password "
-"under **Settings** first, and adding an authenticator app also needs a "
-"password."
+"In **Admin**, you confirm a security-relevant change with a code from "
+"your authenticator app, or with your password. If you sign in only "
+"through a provider, with no password and no verified phone, you sign in "
+"at the provider again instead; each such sign-in confirms one change in "
+"the same session within five minutes. An account with a verified phone "
+"but no password must set a password under **Settings** first, and adding "
+"an authenticator app also needs a password."
 msgstr ""
-"管理员在 **Admin** "
-"中确认涉及安全的修改时，使用账号身份验证器应用中的验证码，或使用账号密码。只通过提供方登录、既没有密码也没有已验证手机号的管理员，改为在提供方重新登录；每次登录可在同一会话内、五分钟之内确认一项修改。有已验证手机号但没有密码的账号，必须先在"
+"在 **Admin** "
+"中，你用身份验证器应用中的验证码或你的密码来确认涉及安全的修改。如果你只通过提供方登录，既没有密码也没有已验证的手机号，就改为在提供方重新登录；每次这样的登录可在同一会话内、五分钟之内确认一项修改。有已验证手机号但没有密码的账号，必须先在"
 " **Settings** 中设置密码；添加身份验证器应用同样需要密码。"
 
-#: ../operator/sso.md:216
+#: ../operator/sso.md:238
 msgid "When a member leaves the organization"
 msgstr "成员离开机构时"
 
-#: ../operator/sso.md:218
+#: ../operator/sso.md:240
 msgid ""
-"The gateway is not told when a provider disables an account. The member "
-"can no longer sign in through the provider, but open sessions and API "
-"keys keep working. Suspend the account in **Admin → Users** to end both. "
-"An administrator of the member's [organization](organizations.md) can "
-"remove the member, which does the same."
+"The gateway isn't told when a provider disables an account. The member "
+"can no longer sign in through the provider, but their open sessions and "
+"API keys keep working. To end both, suspend the account in **Admin → "
+"Users**. An administrator of the member's "
+"[organization](organizations.md) can also remove the member, which does "
+"the same."
 msgstr ""
-"提供方停用一个账号时，网关不会收到通知。这个成员无法再通过提供方登录，但已打开的会话和 API key 仍然可用。在 **Admin → "
-"Users** 里停用这个账号，可以让两者都失效。成员所在[机构](organizations.md)的管理员也可以移除这个成员，效果相同。"
+"提供方停用一个账号时，网关不会收到通知。这个成员无法再通过提供方登录，但已打开的会话和 API key 仍然可用。要让两者都失效，请在 "
+"**Admin → Users** 里停用这个账号。成员所在[机构](organizations.md)的管理员也可以移除这个成员，效果相同。"
 
-#: ../operator/sso.md:224
+#: ../operator/sso.md:246
 msgid "Stop offering a provider"
 msgstr "停止提供某个身份提供方"
 
-#: ../operator/sso.md:226
+#: ../operator/sso.md:248
 msgid ""
 "Set `enabled` to `false`. Accounts that sign in only through that "
 "provider can then set a password with **Forgot password**, which needs "
-"outgoing email; without it, set their passwords before you disable the "
-"provider. Removing the provider from `SSO_PROVIDERS` keeps its members "
-"out too, and their links stay. A provider with the same issuer takes over"
-" a link only when its `domains` cover the email the link was made with. "
+"outgoing email. If your deployment has none, set their passwords before "
+"you disable the provider."
+msgstr ""
+"把 `enabled` 设为 `false`。之后，只通过这个提供方登录的账号可以用 **Forgot password** "
+"设置密码，这需要部署能够发送邮件。如果你的部署不能发邮件，请在停用提供方之前为它们设置好密码。"
+
+#: ../operator/sso.md:252
+msgid ""
+"Removing the provider from `SSO_PROVIDERS` keeps its members out too, and"
+" their links stay. A provider with the same issuer takes over a link only"
+" when its `domains` cover the email the link was made with."
+msgstr ""
+"把提供方从 `SSO_PROVIDERS` 中删除，同样会把它的成员挡在外面，而他们的关联保留。issuer 相同的另一个提供方，只有在它的 "
+"`domains` 覆盖建立关联时所用的邮箱时，才会接管这个关联。"
+
+#: ../operator/sso.md:256
+msgid ""
 "Changing a provider's `issuer` breaks every existing link to it, because "
 "links are recorded against the issuer."
-msgstr ""
-"将 `enabled` 设为 `false`。只通过该提供方登录的账号此后可以用 **Forgot password** "
-"设置密码，这需要配置外发邮件；没有外发邮件时，请在停用提供方之前为这些账号设置密码。从 `SSO_PROVIDERS` "
-"中删除提供方同样会把它的成员挡在外面，但他们的关联会保留。只有当另一个 issuer 相同的提供方的 `domains` "
-"覆盖关联时所用的邮箱，它才会接管这个关联。修改提供方的 `issuer` 会使它现有的所有关联失效，因为关联是按 issuer 记录的。"
+msgstr "修改提供方的 `issuer` 会让它现有的所有关联失效，因为关联是按 issuer 记录的。"
 
-#: ../operator/sso.md:234
+#: ../operator/sso.md:259
 msgid "Try it with a local provider"
 msgstr "用本地的身份提供方试一试"
 
-#: ../operator/sso.md:236
+#: ../operator/sso.md:261
 msgid ""
 "Run the gateway from a [development checkout](installation.md"
 "#development-checkout-no-docker), so that `localhost` means the same "
@@ -667,7 +733,7 @@ msgstr ""
 "从[开发检出](installation.md#development-checkout-no-docker)运行网关，让 `localhost`"
 " 对浏览器和网关来说都指向同一台机器，然后在另一个端口上启动 [Keycloak](https://www.keycloak.org/)："
 
-#: ../operator/sso.md:247
+#: ../operator/sso.md:272
 msgid ""
 "In the Keycloak admin console at `http://localhost:8081`, create a realm,"
 " a user with a verified email and a password, and an OpenID Connect "
@@ -684,7 +750,7 @@ msgstr ""
 "`http://localhost:8081/realms/<realm>`，`domains` 覆盖该用户的邮箱；存好 client "
 "secret，重启网关，再用 **Log in with SSO** 登录。"
 
-#: ../operator/sso.md:255
+#: ../operator/sso.md:280
 msgid ""
 "The gateway reaches Keycloak on `localhost` only while "
 "`ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS` is on, as it is by default."
@@ -692,15 +758,16 @@ msgstr ""
 "只有在 `ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS` 开启时（默认开启），网关才能访问 `localhost` "
 "上的 Keycloak。"
 
-#: ../operator/sso.md:258
+#: ../operator/sso.md:283
 msgid "When a sign-in is refused"
 msgstr "登录被拒绝时"
 
-#: ../operator/sso.md:260
+#: ../operator/sso.md:285
 msgid ""
-"The sign-in page shows a short message. The gateway's log names the "
-"provider and the reason, and never contains a token or a secret."
-msgstr "登录页会显示一条简短的提示。网关日志会写明是哪个身份提供方以及原因，日志里不会出现 token 或密钥。"
+"The sign-in page shows the user a short message. For the details, look in"
+" the gateway's log: it names the provider and the reason, and never "
+"contains a token or a secret."
+msgstr "登录页会向用户显示一条简短的提示。详细信息请查看网关日志：它写明是哪个身份提供方以及原因，日志里不会出现 token 或密钥。"
 
 #: ../operator/sso.md
 msgid "Message says"

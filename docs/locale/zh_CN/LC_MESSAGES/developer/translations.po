@@ -9,7 +9,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: HybridInference \n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-12 03:41+0000\n"
+"POT-Creation-Date: 2026-12-12 04:03+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: zh_CN\n"
@@ -26,85 +26,129 @@ msgstr "翻译文档与控制台"
 
 #: ../developer/translations.md:3
 msgid ""
-"This page is for translators, and for anyone whose English edit changes "
-"translated text. The docs and the console are translated separately: the "
-"docs through Sphinx's gettext catalogs, the console through a JSON "
-"catalog. Both show English for anything untranslated, and both follow the"
-" [terminology tables](#chinese-terminology) at the end."
+"If you translate HybridInference, or your English edit changes text that "
+"has already been translated, this page shows you how to keep the two in "
+"step. The docs and the console are translated separately: the docs "
+"through Sphinx's gettext catalogs, the console through a JSON catalog. "
+"Both show English for anything that isn't translated yet, and both use "
+"the [terminology tables](#chinese-terminology) at the end of this page."
 msgstr ""
-"本页面向译者，以及所有在改英文时动到了已有译文的人。文档和控制台分开翻译：文档使用 Sphinx 的 gettext 目录，控制台使用一个 "
-"JSON 目录。两者对未翻译的内容都显示英文，并且都遵循文末的[术语表](#chinese-terminology)。"
+"如果你在翻译 HybridInference，或者你修改的英文已经有了译文，本页会告诉你如何让两者保持同步。文档和控制台分开翻译：文档使用 "
+"Sphinx 的 gettext 翻译目录，控制台使用一个 JSON 目录。两者对尚未翻译的内容都显示英文，并且都遵循本页末尾的[术语表"
+"](#chinese-terminology)。"
 
-#: ../developer/translations.md:9
+#: ../developer/translations.md:10
 msgid "Translating the docs"
 msgstr "翻译文档"
 
-#: ../developer/translations.md:11
+#: ../developer/translations.md:12
 msgid ""
 "Each translation is attached to one paragraph of English source, not to a"
-" whole file, so a partly translated page still builds complete."
-msgstr "每条译文挂在一个英文段落上，而不是整个文件上，因此只翻译了一部分的页面也能完整构建。"
+" whole file, so a partly translated page still builds complete. Every "
+"page has its own catalog, at "
+"`docs/locale/<language>/LC_MESSAGES/<guide>/<page>.po`. For example, the "
+"Chinese for `docs/operator/routing.md` is in "
+"`docs/locale/zh_CN/LC_MESSAGES/operator/routing.po`, and the root "
+"`docs/index.rst` and `docs/glossary.md` have `index.po` and `glossary.po`"
+" directly under `LC_MESSAGES/`."
+msgstr ""
+"每条译文挂在一个英文源段落上，而不是整个文件上，所以只翻译了一部分的页面仍能完整构建。每个页面有自己的翻译目录，位于 "
+"`docs/locale/<language>/LC_MESSAGES/<guide>/<page>.po`。例如，`docs/operator/routing.md`"
+" 的中文在 `docs/locale/zh_CN/LC_MESSAGES/operator/routing.po` 中；根目录的 "
+"`docs/index.rst` 和 `docs/glossary.md` 对应的 `index.po` 和 `glossary.po` 直接位于"
+" `LC_MESSAGES/` 下。"
 
-#: ../developer/translations.md:21
-msgid "A catalog entry pairs the English source with its translation:"
-msgstr "消息目录（catalog）里的每条记录，都由英文原文和对应的译文组成："
+#: ../developer/translations.md:20
+msgid "The workflow is four steps:"
+msgstr "整个流程分四步："
 
 #: ../developer/translations.md:29
 msgid ""
+"`make docs-gettext` extracts the English strings of every page into "
+"templates under `docs/gettext/`, mirroring the `user/`, `operator/` and "
+"`developer/` directories."
+msgstr ""
+"`make docs-gettext` 把每个页面的英文字符串提取到 `docs/gettext/` 下的模板中，目录结构与 "
+"`user/`、`operator/` 和 `developer/` 一致。"
+
+#: ../developer/translations.md:32
+msgid ""
+"`make docs-translate` runs `make docs-gettext` first, then merges the "
+"templates into every catalog of `DOCS_LANG` (default `zh_CN`) under "
+"`docs/locale/`. It creates the catalog of a new page and marks entries "
+"whose English changed."
+msgstr ""
+"`make docs-translate` 先运行 `make docs-gettext`，再把模板合并进 `docs/locale/` 下 "
+"`DOCS_LANG`（默认 `zh_CN`）的每个翻译目录。它会为新页面创建翻译目录，并标记英文有变化的条目。"
+
+#: ../developer/translations.md:36
+msgid ""
+"`make docs-lang` builds that one language into "
+"`docs/build/html-<language>/`, with warnings as errors, so you can read "
+"the result."
+msgstr "`make docs-lang` 以警告即错误的方式把这一种语言构建到 `docs/build/html-<language>/`，方便你阅读结果。"
+
+#: ../developer/translations.md:40
+msgid "A catalog entry pairs the English source with its translation:"
+msgstr "消息目录（catalog）里的每条记录，都由英文原文和对应的译文组成："
+
+#: ../developer/translations.md:48
+msgid ""
 "The English text is the lookup key. After you edit a paragraph, the next "
-"`make docs-translate` marks its entry `#, fuzzy`, the build stops using "
-"it, and the page shows the English until someone updates the translation."
-" Translators only revisit marked entries. Use catalogs, not parallel "
-"`.zh.md` files: those drift with no sign that they are out of date."
+"`make docs-translate` marks its entry `#, fuzzy`. The build stops using "
+"it, and the page shows the English until someone updates the translation,"
+" so translators only need to revisit the marked entries. Use catalogs, "
+"not parallel `.zh.md` files: a parallel file drifts with no sign that "
+"it's out of date."
 msgstr ""
 "英文原文就是查找键。你修改一个段落后，下一次 `make docs-translate` 会把对应条目标记为 `#, "
-"fuzzy`，构建不再使用它，页面会显示英文，直到有人更新译文。译者只需回头处理被标记的条目。请使用翻译目录，不要使用并行的 `.zh.md` "
-"文件：那样的文件会悄悄过时，读者也看不出来。"
+"fuzzy`。构建不再使用它，页面会显示英文，直到有人更新译文，所以译者只需回头处理被标记的条目。请使用翻译目录，不要使用并行的 `.zh.md`"
+" 文件：并行文件会悄悄过时，而且看不出任何迹象。"
 
-#: ../developer/translations.md:35
+#: ../developer/translations.md:54
 msgid ""
-"Commit the `.po` files; `docs/gettext/` is generated and ignored. You do "
-"not have to translate a whole page or keep a language complete."
-msgstr "提交 `.po` 文件；`docs/gettext/` 是生成的，已被忽略。你不必翻译整页，也不必让某种语言保持完整。"
+"Commit the `.po` files. `docs/gettext/` is generated and ignored by git. "
+"You don't have to translate a whole page, or keep a language complete."
+msgstr "提交 `.po` 文件。`docs/gettext/` 是生成的，已被 git 忽略。你不必翻译整页，也不必让某种语言保持完整。"
 
-#: ../developer/translations.md:38
+#: ../developer/translations.md:57
 msgid "Traps in Chinese, Japanese and Korean"
 msgstr "中文、日文和韩文中的陷阱"
 
-#: ../developer/translations.md:40
+#: ../developer/translations.md:59
 msgid "Each of these leaves the build green and the page wrong."
 msgstr "下面每一个陷阱都会让构建保持通过，而页面却是错的。"
 
-#: ../developer/translations.md:42
+#: ../developer/translations.md:61
 msgid ""
 "**A heading that starts with a number is dropped.** MyST re-parses a "
-"translated title and reads `1. ` as a list marker. The structure no "
-"longer matches the source, so Sphinx emits the English heading, with no "
+"translated title and reads `1. ` as a list marker. The structure then no "
+"longer matches the source, so Sphinx shows the English heading, with no "
 "warning even under `-W`. Escape the period:"
 msgstr ""
-"**以数字开头的标题会被丢弃。** MyST 会重新解析翻译后的标题，并把 `1. ` 读成列表标记。结构与原文不再一致，于是 Sphinx "
-"输出英文标题，即使在 `-W` 下也没有任何警告。请转义句点："
+"**以数字开头的标题会被丢弃。** MyST 会重新解析翻译后的标题，并把 `1. ` 读成列表标记。这样结构就与原文不再一致，于是 Sphinx"
+" 显示英文标题，即使在 `-W` 下也没有任何警告。请转义句点："
 
-#: ../developer/translations.md:51
+#: ../developer/translations.md:70
 msgid ""
-"**In `index.rst`, inline markup that touches a CJK character does not "
+"**In `index.rst`, inline markup that touches a CJK character doesn't "
 "parse.** reStructuredText needs whitespace or certain punctuation before "
 "an opening `*`, so `请求的*模型 id*` renders literal asterisks. Separate them "
 "with an escaped space, written `\\\\ ` in the catalog:"
 msgstr ""
 "**在 `index.rst` 中，紧挨 CJK 字符的行内标记无法解析。** reStructuredText 要求开头的 `*` "
-"前面是空白或特定的标点，所以 `请求的*模型 id*` 会显示出字面的星号。请用转义空格把它们隔开，在目录中写作 `\\\\ `："
+"前面是空白或特定的标点，所以 `请求的*模型 id*` 会显示出字面的星号。请用转义空格把它们隔开，在翻译目录中写作 `\\\\ `："
 
-#: ../developer/translations.md:60
+#: ../developer/translations.md:79
 msgid ""
-"Markdown pages need no such escaping: CommonMark treats a CJK character "
+"Markdown pages need no such escaping. CommonMark treats a CJK character "
 "as neither whitespace nor punctuation, so `**模型 id**` between Chinese "
 "characters works."
 msgstr ""
-"Markdown 页面不需要这种转义：CommonMark 把 CJK 字符既不当作空白也不当作标点，因此夹在中文字符之间的 `**模型 "
+"Markdown 页面不需要这种转义。CommonMark 把 CJK 字符既不当作空白也不当作标点，因此夹在中文字符之间的 `**模型 "
 "id**` 可以正常工作。"
 
-#: ../developer/translations.md:64
+#: ../developer/translations.md:83
 msgid ""
 "**In Markdown, a closing `**` after a CJK full stop breaks** when a CJK "
 "character follows it, so `**术语。**后文` leaves literal asterisks. Put the "
@@ -113,130 +157,134 @@ msgstr ""
 "**在 Markdown 中，CJK 句号后面的结束 `**` 会失效**，前提是它后面紧跟 CJK 字符，因此 `**术语。**后文` "
 "会留下字面的星号。请把句号放到加粗之外：`**术语**。后文`。"
 
-#: ../developer/translations.md:68
+#: ../developer/translations.md:87
 msgid ""
-"**A stale `.mo` hides your edits.** Sphinx does not recompile a `.mo` "
-"that is newer than its `.po`. Before any verification build, run:"
+"**A stale `.mo` hides your edits.** Sphinx doesn't recompile a `.mo` that"
+" is newer than its `.po`. Before any verification build, run:"
 msgstr "**过期的 `.mo` 会掩盖你的修改。** 如果 `.mo` 比对应的 `.po` 新，Sphinx 不会重新编译它。在做任何验证构建之前，运行："
-
-#: ../developer/translations.md:75
-msgid ""
-"A fifth problem fails loudly: `make docs-translate` can add `python-"
-"format` to an entry marked `no-python-format`, because a string such as "
-"`≥ 5%` looks like a format string, and `msgfmt -c` then rejects the pair."
-" Delete the added `python-format`."
-msgstr ""
-"第五个问题会明确报错：`make docs-translate` 可能给标记为 `no-python-format` 的条目加上 `python-"
-"format`，因为像 `≥ 5%` 这样的字符串看起来像格式字符串，随后 `msgfmt -c` 会拒绝这对矛盾的标记。删掉新加的 "
-"`python-format` 即可。"
-
-#: ../developer/translations.md:80
-msgid "Checking the docs"
-msgstr "检查文档"
-
-#: ../developer/translations.md:86
-msgid ""
-"The Docs Build CI job runs the same command. It builds every language "
-"with warnings as errors, extracts fresh catalog templates, checks local "
-"links, and runs `ops/ci/check_docs_translations.py`. That last step is "
-"needed because Sphinx falls back to English for any string it cannot "
-"translate, so a page that has quietly reverted still builds clean. It "
-"fails on:"
-msgstr ""
-"Docs Build CI 任务运行的是同一条命令。它以警告即错误的方式构建所有语言，提取新的目录模板，检查本地链接，然后运行 "
-"`ops/ci/check_docs_translations.py`。需要最后这一步，是因为 Sphinx "
-"对任何无法翻译的字符串都会退回英文原文，所以悄悄退回英文的页面照样能干净地构建。它在以下情况失败："
-
-#: ../developer/translations.md:92
-msgid "**fuzzy** entries, which Sphinx does not apply;"
-msgstr "**fuzzy** 条目，Sphinx 不会应用它们；"
-
-#: ../developer/translations.md:93
-msgid "**missing catalogs**, for a page added without `make docs-translate`;"
-msgstr "**缺少消息目录**，即新加了页面却没跑 `make docs-translate`；"
 
 #: ../developer/translations.md:94
 msgid ""
-"**stale catalogs**: an English edit whose `msgid` no longer matches any "
-"entry. This is the commonest case, and it has no `fuzzy` marker;"
-msgstr "**过期的目录**：英文修改后，其 `msgid` 不再匹配任何条目。这是最常见的情况，而且没有 `fuzzy` 标记；"
+"A fifth problem at least fails loudly. `make docs-translate` can add "
+"`python-format` to an entry marked `no-python-format`, because a string "
+"such as `≥ 5%` looks like a format string, and `msgfmt -c` then rejects "
+"the pair. Delete the added `python-format`."
+msgstr ""
+"第五个问题至少会明确报错。`make docs-translate` 可能给标记为 `no-python-format` 的条目加上 "
+"`python-format`，因为像 `≥ 5%` 这样的字符串看起来像格式字符串，随后 `msgfmt -c` "
+"会拒绝这对矛盾的标记。删掉新加的 `python-format` 即可。"
 
-#: ../developer/translations.md:96
+#: ../developer/translations.md:99
+msgid "Checking the docs"
+msgstr "检查文档"
+
+#: ../developer/translations.md:105
+msgid ""
+"The Docs Build CI job runs the same command. It builds every language "
+"with warnings as errors, extracts fresh catalog templates, checks local "
+"links, and runs `ops/ci/check_docs_translations.py`. That last step "
+"matters because Sphinx falls back to English for any string it can't "
+"translate, so a page that has quietly reverted still builds clean. The "
+"check fails on:"
+msgstr ""
+"Docs Build CI 任务运行的是同一条命令。它以警告即错误的方式构建所有语言，提取新的翻译目录模板，检查本地链接，然后运行 "
+"`ops/ci/check_docs_translations.py`。最后这一步很重要，因为 Sphinx "
+"对任何无法翻译的字符串都会退回英文原文，所以悄悄退回英文的页面照样能干净地构建。这项检查在以下情况失败："
+
+#: ../developer/translations.md:111
+msgid "**fuzzy** entries, which Sphinx doesn't apply;"
+msgstr "**fuzzy** 条目，Sphinx 不会应用它们；"
+
+#: ../developer/translations.md:112
+msgid ""
+"**missing catalogs**, for a page added without running `make docs-"
+"translate`;"
+msgstr "**缺少翻译目录**，即新加了页面却没有运行 `make docs-translate`；"
+
+#: ../developer/translations.md:113
+msgid ""
+"**stale catalogs**: an English edit whose `msgid` no longer matches any "
+"entry. This is the most common case, and it has no `fuzzy` marker;"
+msgstr "**过期的翻译目录**：英文修改后，其 `msgid` 不再匹配任何条目。这是最常见的情况，而且没有 `fuzzy` 标记；"
+
+#: ../developer/translations.md:115
 msgid ""
 "**block starts**: a translation that begins with `1. `, `- `, `# ` or `> "
 "`, which re-parses as a list or a heading and is dropped;"
 msgstr "**块级开头**：以 `1. `、`- `、`# ` 或 `> ` 开头的译文，会被重新解析成列表或标题而被丢弃；"
 
-#: ../developer/translations.md:98
+#: ../developer/translations.md:117
 msgid ""
-"**structural divergence**: different counts of `<code>`, `<strong>`, "
-"`<em>` and `<a>`, or different inline-code literals and link targets, "
-"between a translated page and the English one. This catches the markup "
-"traps above."
+"**structural divergence**: a translated page whose markup differs from "
+"the English page, in its counts of `<code>`, `<strong>`, `<em>`, `<a>`, "
+"list items, tables or headings, or in its inline-code literals and link "
+"targets. This catches the markup traps above, so keep the same code "
+"spans, bold text and links in each `msgstr` as in the English."
 msgstr ""
-"**结构不一致**：翻译页面与英文页面之间 `<code>`、`<strong>`、`<em>` 和 `<a>` "
-"的数量不同，或行内代码和链接目标不同。这能发现上面那些标记陷阱。"
+"**结构不一致**：翻译后的页面与英文页面的标记不同，包括 "
+"`<code>`、`<strong>`、`<em>`、`<a>`、列表项、表格或标题的数量，或者行内代码的字面内容和链接目标。它能发现上面那些标记陷阱，所以每条"
+" `msgstr` 都要保留与英文相同的代码片段、粗体和链接。"
 
-#: ../developer/translations.md:102
+#: ../developer/translations.md:123
 msgid "How the languages are published"
 msgstr "各语言如何发布"
 
-#: ../developer/translations.md:104
+#: ../developer/translations.md:125
 msgid ""
 "`make docs` builds every language in one `sphinx-build` run. "
-"`DOCS_LANGUAGES` in `conf.py` lists them (default "
+"`DOCS_LANGUAGES` in `docs/conf.py` lists them (default "
 "`en:English,zh_CN:简体中文`). The first is the root language, at the top of "
-"the output tree, so `/routing.html` keeps its URL and the translation is "
-"at `/zh_CN/routing.html`. A `build-finished` hook writes each other "
-"language to `docs/build/html/<code>/`. The list lives in `conf.py` "
-"because the published site is built by a command in the hosting project's"
-" settings, where no environment variable can be set."
+"the output tree, so `/operator/routing.html` keeps its URL and the "
+"translation is at `/zh_CN/operator/routing.html`. A `build-finished` hook"
+" writes each other language to `docs/build/html/<code>/`. The list lives "
+"in `conf.py` because the published site is built by a command in the "
+"hosting project's settings, where no environment variable can be set."
 msgstr ""
-"`make docs` 在一次 `sphinx-build` 中构建所有语言。`conf.py` 中的 `DOCS_LANGUAGES` "
-"列出这些语言（默认 `en:English,zh_CN:简体中文`）。第一种是根语言，位于输出目录的顶层，因此 `/routing.html` 的"
-" URL 保持不变，译文在 `/zh_CN/routing.html`。一个 `build-finished` 钩子把其他每种语言写到 "
-"`docs/build/html/<code>/`。语言列表放在 `conf.py` "
+"`make docs` 在一次 `sphinx-build` 中构建所有语言。`docs/conf.py` 中的 `DOCS_LANGUAGES`"
+" 列出这些语言（默认 `en:English,zh_CN:简体中文`）。第一种是根语言，位于输出目录的顶层，因此 "
+"`/operator/routing.html` 的 URL 保持不变，译文在 `/zh_CN/operator/routing.html`。一个"
+" `build-finished` 钩子把其他每种语言写到 `docs/build/html/<code>/`。语言列表放在 `conf.py` "
 "中，是因为发布站点由托管项目设置中的一条命令构建，那里无法设置环境变量。"
-
-#: ../developer/translations.md:112
-msgid ""
-"The sidebar switcher links to the same page in the other languages and is"
-" hidden when only one language is declared. "
-"`DOCS_LANGUAGES=\"en:English\"` builds English alone."
-msgstr "侧边栏的语言切换器链接到其他语言的同一页面，只声明了一种语言时会隐藏。`DOCS_LANGUAGES=\"en:English\"` 只构建英文。"
-
-#: ../developer/translations.md:116
-msgid "Translating the console"
-msgstr "翻译控制台"
-
-#: ../developer/translations.md:118
-msgid ""
-"The console can be read in English or Chinese. A signed-in reader chooses"
-" **Language** from the account menu or under **Account Settings**; the "
-"choice is kept in the browser and in the account, so it follows them to "
-"other browsers. A signed-out reader sees the language last chosen in that"
-" browser, or the one the browser asks for. The **Appearance** setting "
-"(**Light**, **Dark** or **System**) is saved per browser only."
-msgstr ""
-"控制台可以用英文或中文阅读。登录的读者在账户菜单或 **账户设置** 中选择 "
-"**语言**；这个选择保存在浏览器和账号中，因此会跟随他们到其他浏览器。未登录的读者看到的是该浏览器中最近一次选择的语言，或者浏览器请求的语言。**外观**"
-" 设置（**浅色**、**深色** 或 **跟随系统**）只按浏览器保存。"
-
-#: ../developer/translations.md:125
-msgid "Writing a console string"
-msgstr "编写控制台文案"
-
-#: ../developer/translations.md:127
-msgid "Every string a reader sees goes through `t(slot, English)`:"
-msgstr "读者看到的每一条文案都经过 `t(slot, English)`："
 
 #: ../developer/translations.md:134
 msgid ""
-"The English at the call site is the source text. Edit it there; there is "
+"The sidebar switcher links to the same page in the other languages, and "
+"it's hidden when only one language is declared. "
+"`DOCS_LANGUAGES=\"en:English\"` builds English alone."
+msgstr "侧边栏的语言切换器链接到其他语言的同一页面，只声明了一种语言时会隐藏。`DOCS_LANGUAGES=\"en:English\"` 只构建英文。"
+
+#: ../developer/translations.md:138
+msgid "Translating the console"
+msgstr "翻译控制台"
+
+#: ../developer/translations.md:140
+msgid ""
+"The console can be read in English or Chinese. Signed-in readers choose "
+"**Language** from the account menu or under **Account Settings**. The "
+"choice is kept in the browser and in the account, so it follows them to "
+"other browsers. Signed-out readers see the language last chosen in that "
+"browser, or the one their browser asks for. The **Appearance** setting "
+"(**Light**, **Dark** or **System**) is saved per browser only."
+msgstr ""
+"控制台可以用英文或中文阅读。已登录的读者在账户菜单或 **账户设置** 中选择 "
+"**语言**。这个选择保存在浏览器和账号中，因此会跟随他们到其他浏览器。未登录的读者看到的是该浏览器中最近一次选择的语言，或者其浏览器请求的语言。**外观**"
+" 设置（**浅色**、**深色** 或 **跟随系统**）只按浏览器保存。"
+
+#: ../developer/translations.md:147
+msgid "Writing a console string"
+msgstr "编写控制台文案"
+
+#: ../developer/translations.md:149
+msgid "Every string a reader sees goes through `t(slot, English)`:"
+msgstr "读者看到的每一条文案都经过 `t(slot, English)`："
+
+#: ../developer/translations.md:156
+msgid ""
+"The English at the call site is the source text. Edit it there; there's "
 "no English catalog."
 msgstr "调用处的英文就是源文本。直接在那里修改；没有英文目录。"
 
-#: ../developer/translations.md:136
+#: ../developer/translations.md:158
 msgid ""
 "Name the slot `<area>.<page or component>.<meaning>`, like "
 "`auth.login.title` and `chrome.header.dashboard`."
@@ -244,7 +292,7 @@ msgstr ""
 "slot 命名为 `<area>.<page or component>.<meaning>`，例如 `auth.login.title` 和 "
 "`chrome.header.dashboard`。"
 
-#: ../developer/translations.md:138
+#: ../developer/translations.md:160
 #, python-brace-format
 msgid ""
 "Translate whole sentences, and insert values with `fill()` from "
@@ -256,7 +304,7 @@ msgstr ""
 "插入变量，这样其他语言可以调整顺序：`fill(t('chrome.account_menu.switched', 'Switched to "
 "{name}'), { name })`。"
 
-#: ../developer/translations.md:141
+#: ../developer/translations.md:163
 msgid ""
 "In a server component, get the same function, in the request's language, "
 "from `await requestTranslator()` (`@/lib/i18n/request.server`)."
@@ -264,7 +312,7 @@ msgstr ""
 "在服务端组件中，用 `await "
 "requestTranslator()`（`@/lib/i18n/request.server`）获得同样的函数，语言与请求一致。"
 
-#: ../developer/translations.md:143
+#: ../developer/translations.md:165
 msgid ""
 "Format dates and numbers with `useFormatter()` "
 "(`@/lib/i18n/useFormatter`), not `toLocaleString()`. Amounts stay in US "
@@ -273,60 +321,60 @@ msgstr ""
 "日期和数字用 `useFormatter()`（`@/lib/i18n/useFormatter`）格式化，而不是 "
 "`toLocaleString()`。金额一律以美元显示。"
 
-#: ../developer/translations.md:145
+#: ../developer/translations.md:167
 msgid ""
 "Both arguments must be literals (or a `cond ? 'a' : 'b'` of literals), so"
 " the catalog check can read them."
 msgstr "两个参数都必须是字面量（或由字面量组成的 `cond ? 'a' : 'b'`），字典检查才能读出它们。"
 
-#: ../developer/translations.md:148
+#: ../developer/translations.md:170
 msgid "The catalog"
 msgstr "字典"
 
-#: ../developer/translations.md:150
+#: ../developer/translations.md:172
 msgid ""
 "`apps/frontend/src/lib/i18n/messages/zh-CN.json` maps each slot to the "
 "English it translates and the translation:"
 msgstr "`apps/frontend/src/lib/i18n/messages/zh-CN.json` 把每个 slot 映射到它所翻译的英文以及译文："
 
-#: ../developer/translations.md:157
+#: ../developer/translations.md:179
 msgid ""
 "An entry is used only while its `source` matches the English the call "
-"site passes, so a changed sentence shows the new English until it is "
-"translated again. A slot that passes different English in different "
+"site passes, so a changed sentence shows the new English until someone "
+"translates it again. A slot that passes different English in different "
 "places holds a list of entries, one per string. Only the active "
 "language's catalog is sent to the browser."
 msgstr ""
-"只有当条目的 `source` 与调用处传入的英文一致时，才会使用该条目，因此修改过的句子会显示新的英文，直到重新翻译。同一个 slot "
+"只有当条目的 `source` 与调用处传入的英文一致时，才会使用该条目，因此修改过的句子会显示新的英文，直到有人重新翻译。同一个 slot "
 "在不同位置传入不同英文时，它包含一个条目列表，每个字符串一条。只有当前语言的目录会发送到浏览器。"
 
-#: ../developer/translations.md:170
+#: ../developer/translations.md:192
 #, python-brace-format
 msgid ""
 "Missing and stale entries fall back to English. The test suite "
 "(`src/lib/i18n/catalog.test.ts`) fails on a malformed entry, on a "
 "translation whose `{placeholders}` differ from its source, and on stale "
-"or orphaned entries in a shipped catalog, so re-translate or prune in the"
+"or orphaned entries in a shipped catalog. So re-translate or prune in the"
 " same change that edits the English."
 msgstr ""
 "缺失和过期的条目会退回英文。测试套件（`src/lib/i18n/catalog.test.ts`）在以下情况失败：条目格式错误、译文的 "
-"`{placeholders}` 与源文本不同，以及已发布目录中存在过期或孤立的条目。因此请在修改英文的同一个改动中重新翻译或清理。"
+"`{placeholders}` 与源文本不同，以及已发布目录中存在过期或孤立的条目。所以请在修改英文的同一个改动中重新翻译或清理。"
 
-#: ../developer/translations.md:176
+#: ../developer/translations.md:198
 msgid ""
 "The Terms of Service and the research-consent statements at sign-up are "
-"translated in full and shown in Chinese alone. Because they are binding, "
-"an edit to their English must come with its translation in the same "
-"change."
-msgstr "服务条款和注册时的研究同意声明全文翻译，并且只显示中文。由于它们具有约束力，修改其英文时必须在同一个改动中附上译文。"
+"translated in full, and Chinese readers see only the Chinese. Because "
+"they are binding, an edit to their English must come with its translation"
+" in the same change."
+msgstr "服务条款和注册时的研究同意声明全文翻译，中文读者只会看到中文版本。由于它们具有约束力，修改其英文时必须在同一个改动中附上译文。"
 
-#: ../developer/translations.md:180
+#: ../developer/translations.md:203
 msgid "What stays in English"
 msgstr "保留英文的内容"
 
-#: ../developer/translations.md:182
+#: ../developer/translations.md:205
 msgid ""
-"Pages only the people running the deployment see: administration "
+"Pages that only the people running the deployment see: administration "
 "(`/dashboard/admin`), first-run setup (`/setup`), and the API Playground,"
 " which only internal accounts can open. The admin layout provides an "
 "English `LocaleProvider` with no catalog and marks its container "
@@ -336,30 +384,30 @@ msgstr ""
 "API Playground。管理后台的布局提供一个不带目录的英文 `LocaleProvider`，并把容器标记为 "
 "`lang=\"en\"`；管理后台的日期使用 `en-US` 区域设置。"
 
-#: ../developer/translations.md:187
+#: ../developer/translations.md:210
 msgid ""
 "The last-resort error screens (`global-error` and the boundary around the"
 " whole application), which render outside the language provider."
 msgstr "最后兜底的错误页（`global-error` 以及包住整个应用的错误边界），它们渲染在语言 provider 之外。"
 
-#: ../developer/translations.md:189
+#: ../developer/translations.md:212
 msgid ""
 "Error messages from the gateway, model names, and Markdown written by "
 "administrators (broadcasts, site updates)."
 msgstr "网关返回的错误信息、模型名称，以及管理员撰写的 Markdown 内容（广播、站点更新）。"
 
-#: ../developer/translations.md:192
+#: ../developer/translations.md:215
 msgid "Chinese terminology"
 msgstr "中文术语"
 
-#: ../developer/translations.md:194
+#: ../developer/translations.md:217
 msgid ""
 "Use the same Chinese for an English term everywhere, and define a new "
 "term in the [Glossary](../glossary.md) first. Terms that stay in English "
 "are written in English in the Chinese text too."
 msgstr "同一个英文术语在所有地方使用同一个中文译法；新术语请先在[术语表](../glossary.md)中定义。保留英文的术语，在中文文本中也写作英文。"
 
-#: ../developer/translations.md:198
+#: ../developer/translations.md:221
 msgid "In the docs:"
 msgstr "文档中："
 
@@ -507,7 +555,7 @@ msgstr "provider, kind, adapter, router, overlay, manifest"
 msgid "provider、kind、adapter、router、overlay、manifest"
 msgstr "provider、kind、adapter、router、overlay、manifest"
 
-#: ../developer/translations.md:220
+#: ../developer/translations.md:243
 msgid "In the console:"
 msgstr "控制台中："
 

@@ -1,17 +1,18 @@
 # Quickstart
 
-This quickstart takes a fresh clone of HybridInference through three stages on
-one local gateway:
+If you're new to HybridInference, start here. You'll take a fresh clone to a
+working gateway on your own machine, in three stages:
 
 1. Prove the routing chain with a deterministic fake provider.
 2. Add the Web and Admin Consoles, Postgres, accounts, API keys and request
    history to the same running Compose project.
 3. Replace the fake provider with a local vLLM, SGLang or Ollama server.
 
-The first two stages need no provider account, `.env` file, GPU, SMTP service
-or paid API key, and CI runs their commands on every change that touches them.
-To run the gateway from a source checkout against real models instead, see
-[Installation](installation.md).
+You don't need a provider account, `.env` file, GPU, SMTP service or paid API
+key for the first two stages. CI runs their commands on every change that
+touches them, so they should work as written. If you'd rather run the gateway
+from a source checkout against real models, go to
+[Installation](installation.md) instead.
 
 ## What you need
 
@@ -25,8 +26,8 @@ To run the gateway from a source checkout against real models instead, see
   (Postgres). Stage 1 uses only `18080`. To use other ports, see
   [Port already in use](#port-already-in-use).
 
-Node.js is not needed: the frontend is built in Docker. A GPU is needed only
-for a GPU-backed server in Stage 3.
+You don't need Node.js, because the frontend is built in Docker. You need a GPU
+only if you pick a GPU-backed server in Stage 3.
 
 ## Stage 1: prove the router works
 
@@ -39,12 +40,12 @@ cd hybridinference
 make up DISTRIBUTION=example
 ```
 
-This starts two containers: `example-provider`, a deterministic
+You now have two containers: `example-provider`, a deterministic
 OpenAI-compatible upstream, and `backend`, the gateway. Postgres and the
-frontend stay stopped, and accounts and authentication are off.
+frontend aren't running yet, and accounts and authentication are off.
 
-Run the automated check. It waits for startup and tests `/health`,
-`/site-config`, `/v1/models` and a routed completion:
+Run the automated check. It waits for the gateway to start, then tests
+`/health`, `/site-config`, `/v1/models` and a routed completion:
 
 ```bash
 make smoke DISTRIBUTION=example
@@ -64,7 +65,7 @@ curl -s localhost:18080/health
 {"status": "healthy"}
 ```
 
-An anonymous caller sees only the status; an administrator also sees the route
+Anonymous callers see only the status. An administrator also sees the route
 count and the state of the database (see
 [Health checks](deployment.md#health-checks)).
 
@@ -74,10 +75,10 @@ curl -s localhost:18080/v1/models
 
 The response lists the public model id `example-chat`. Stage 1 has no
 database, so the example hands the container its `MODEL_CATALOG` setting as an
-environment seed, read from `distributions/example/config/models.json`. Normal
-deployments configure the catalog in Admin. To try a change, edit the model's
-`name` in that file, run `make up DISTRIBUTION=example` again and list the
-models; restore the file before Stage 2.
+environment seed, read from `distributions/example/config/models.json`. (A
+normal deployment configures the catalog in Admin.) Want to see a change take
+effect? Edit the model's `name` in that file, run `make up DISTRIBUTION=example`
+again and list the models. Put the file back before Stage 2.
 
 Send a completion:
 
@@ -88,8 +89,8 @@ curl -s localhost:18080/v1/chat/completions \
 ```
 
 The assistant replies `RUNNABLE_EXAMPLE_OK`. Only the bundled fake provider
-sends that reply, so it proves the request went through the gateway's routing:
-the client asked for `example-chat`, and the route translated that into the
+sends that reply, so seeing it proves the request went through the gateway's
+routing: you asked for `example-chat`, and the route translated that into the
 provider's own model name.
 
 With `"stream":true`, the same answer arrives as `chat.completion.chunk` events
@@ -102,10 +103,10 @@ curl -sN localhost:18080/v1/chat/completions \
 ```
 
 `curl -s localhost:18080/routing` lists each model's routes with their provider
-label and weight. Only an administrator also sees each route's upstream URL;
+label and weight. Each route's upstream URL is shown to administrators only;
 see [API endpoints](routing.md#api-endpoints).
 
-Leave the stack running and do not run `make down`: Stage 2 extends this
+Leave the stack running and don't run `make down`: Stage 2 builds on this
 Compose project in place.
 
 ## Stage 2: continue into the Web and Admin Consoles
@@ -117,17 +118,17 @@ on:
 make demo DISTRIBUTION=example
 ```
 
-The bundled provider keeps running. Postgres starts with a volume of the
-example's own, the backend is recreated against it, and the frontend starts
-last. On its first start against the new database, the backend generates the
-secrets that sign sessions and protect API keys, stores the example's settings,
-and logs a one-time setup code:
+The bundled provider keeps running. Postgres starts with a volume that belongs
+to the example alone, the backend is recreated against it, and the frontend
+starts last. On its first start against the new database, the backend
+generates the secrets that sign sessions and protect API keys, stores the
+example's settings, and logs a one-time setup code:
 
 ```bash
 docker logs hybridinference-example-backend 2>&1 | grep 'setup code'
 ```
 
-The code stays the same until setup is done and is logged again at every
+The code doesn't change until setup is done, and it's logged again at every
 start. Open <http://localhost:13001/setup> (or your own `FRONTEND_PORT`):
 
 1. Enter the setup code, then create the administrator with the username
@@ -146,15 +147,16 @@ start. Open <http://localhost:13001/setup> (or your own `FRONTEND_PORT`):
 4. Open **Chat**, select `example-chat` and send a message. The reply is
    `RUNNABLE_EXAMPLE_OK`.
 
-Others can now sign up at <http://localhost:13001/signup> as ordinary users;
-email verification is off in this example. Your account is the administrator
-because first-run setup created it. The Admin Console's **Providers** and
-**Routing** tabs add providers, keys and models to a running gateway; see
+Other people can now sign up at <http://localhost:13001/signup> as ordinary
+users; email verification is off in this example. Your account is the
+administrator because first-run setup created it. To add providers, keys and
+models to a running gateway, use the Admin Console's **Providers** and
+**Routing** tabs; see
 [Runtime configuration from the admin console](configuration.md#runtime-configuration-from-the-admin-console).
 
 The console and the API share one origin: the frontend forwards `/v1`,
 `/auth`, `/user` and `/admin` on port `13001` to the backend
-(`apps/frontend/next.config.js`). Send an authenticated request with your key:
+(`apps/frontend/next.config.js`). Try an authenticated request with your key:
 
 ```bash
 export HYBRIDINFERENCE_API_KEY='<your copied key>'
@@ -165,11 +167,11 @@ curl -s localhost:13001/v1/chat/completions \
   -d '{"model":"example-chat","messages":[{"role":"user","content":"Say hello."}]}'
 ```
 
-The request appears on the console's **Requests** page after a moment. The
-**pgAdmin** link in the navigation is not part of this example and works only
-if you deploy pgAdmin separately.
+After a moment the request shows up on the console's **Requests** page. You
+can ignore the **pgAdmin** link in the navigation: it isn't part of this
+example and works only if you deploy pgAdmin separately.
 
-Run the full-stack check with your password:
+Now run the full-stack check with your password:
 
 ```bash
 EXAMPLE_DEMO_ADMIN_PASSWORD='<the same password>' \
@@ -180,22 +182,26 @@ make demo-smoke DISTRIBUTION=example
 EXAMPLE_FULL_SMOKE_OK
 ```
 
-The check signs in as `admin`, completing first-run setup itself if you skipped
-the browser steps. It sends normal and streaming requests through the console's
-address, exercises the chat playground and the Admin API, confirms that a
-non-admin user gets `403` from the Admin API, and checks the request history.
-It then recreates the backend and confirms that the account, its session and
-the API key still work, because their secrets live in the database. It prints
-no secrets and does not reset the database.
+The check signs in as `admin`, and completes first-run setup itself if you
+skipped the browser steps. It then:
+
+- sends normal and streaming requests through the console's address;
+- exercises the chat playground and the Admin API;
+- confirms that a non-admin user gets `403` from the Admin API;
+- checks the request history;
+- recreates the backend and confirms that the account, its session and the API
+  key still work, because their secrets live in the database.
+
+It prints no secrets and doesn't reset the database.
 
 ## Stage 3: replace the fake provider with local inference
 
 Start an OpenAI-compatible server (vLLM, SGLang, Ollama or similar) on the
-host, listening on an address the backend container can reach, such as
-`0.0.0.0:8000`; a server bound only to the host's `127.0.0.1` is not reachable.
-Binding to `0.0.0.0` can expose an unauthenticated model server to your LAN, so
-restrict the port with a host firewall, or bind a private interface Docker can
-reach.
+host. It must listen on an address the backend container can reach, such as
+`0.0.0.0:8000`; the container can't reach a server bound only to the host's
+`127.0.0.1`. Binding to `0.0.0.0` can expose an unauthenticated model server to
+your LAN, so restrict the port with a host firewall, or bind a private
+interface Docker can reach.
 
 In the Admin Console, open **Settings**, then **Providers**, and set
 these three settings under **Providers**:
@@ -209,19 +215,19 @@ these three settings under **Providers**:
 Select **Save changes**. The model registry reads these settings only at
 startup, so a **Restart pending** notice appears: select **Restart backend**
 and wait for the page to reload (`make demo DISTRIBUTION=example` also works).
-Clients still request `example-chat`; only the route behind it has changed, and
+Clients still request `example-chat`. Only the route behind it has changed, and
 the **Routing** tab shows its new base URL.
 
 Once Stage 2 has run, exporting `EXAMPLE_UPSTREAM_*` in your shell changes
-nothing: a stored setting wins over the environment, and the Settings tab marks
-such a variable **Environment ignored**. To return to the bundled provider,
-select **Reset** on the three settings and restart the backend again.
+nothing, because a stored setting wins over the environment. The Settings tab
+marks such a variable **Environment ignored**. To go back to the bundled
+provider, select **Reset** on the three settings and restart the backend again.
 
-`EXAMPLE_UPSTREAM_API_KEY` is the credential the gateway presents to the
-provider, not the `HYBRIDINFERENCE_API_KEY` that clients present to the
-gateway. Test the real model with **Chat** or the authenticated `curl` from
-Stage 2. Do not run the smoke checks against it: they expect the fake
-provider's fixed reply.
+Don't confuse the two keys: `EXAMPLE_UPSTREAM_API_KEY` is the credential the
+gateway presents to the provider, and `HYBRIDINFERENCE_API_KEY` is the one
+clients present to the gateway. Test the real model with **Chat** or the
+authenticated `curl` from Stage 2. Don't run the smoke checks against it: they
+expect the fake provider's fixed reply.
 
 ## What the example contains
 
@@ -243,17 +249,17 @@ distributions/example/
 └── full_smoke.py
 ```
 
-- `distribution.json` holds Stage 1's site settings, with public signup off;
-  the demo's, with signup on, are the `SITE_CONFIGURATION` in
+- `distribution.json` holds Stage 1's site settings, with public signup off.
+  The demo's settings, with signup on, are the `SITE_CONFIGURATION` in
   `deploy/docker-compose.demo.yml`. Both stages seed the model catalog and the
   routing file from `config/`.
 - `docker-compose.yml` adds the fake provider and starts the backend alone.
-  `docker-compose.demo.yml` adds Postgres, the console and a database volume of
-  the example's own; the first start copies the settings into that database,
-  where they change from then on. Nothing in the example touches the
-  `hybridinference_postgres_data` volume a real deployment uses.
+  `docker-compose.demo.yml` adds Postgres, the console and a database volume
+  that belongs to the example. The first start copies the settings into that
+  database, and from then on you change them there. Nothing in the example
+  touches the `hybridinference_postgres_data` volume a real deployment uses.
 - `EXAMPLE_OVERLAY` marks the directory as an example, so a plain `make up`
-  never picks it; select it with `DISTRIBUTION=example`.
+  never picks it; you select it with `DISTRIBUTION=example`.
 
 ## Where to go next
 
@@ -269,28 +275,28 @@ distributions/example/
 
 ## Stop, resume, and reset
 
-After Stage 2 or 3, stop all four services and keep the account, API key,
-settings and request history:
+After Stage 2 or 3, this stops all four services and keeps the account, API
+key, settings and request history:
 
 ```bash
 make demo-down DISTRIBUTION=example
 ```
 
-`make demo DISTRIBUTION=example` resumes whichever stage you stopped at. To
-stop the stack and delete the example's data, including the administrator, the
+`make demo DISTRIBUTION=example` picks up wherever you stopped. To stop the
+stack and delete the example's data, including the administrator, the
 generated secrets and every stored setting:
 
 ```bash
 make demo-reset DISTRIBUTION=example
 ```
 
-The next `make demo` then starts with first-run setup again. `demo-reset`
-cannot delete the production database volume. If you stop after Stage 1, use
-`make down DISTRIBUTION=example`.
+The next `make demo` then starts with first-run setup again. Don't worry about
+your real data: `demo-reset` can't delete the production database volume. If
+you stopped after Stage 1, use `make down DISTRIBUTION=example` instead.
 
-Once Stage 2 has started, do not use `make up DISTRIBUTION=example` to go back
-to Stage 1: it applies only the Stage 1 Compose files and can leave a mix of
-services. Run `make demo-reset DISTRIBUTION=example` and start again.
+Once Stage 2 has started, don't use `make up DISTRIBUTION=example` to go back
+to Stage 1. It applies only the Stage 1 Compose files and can leave you with a
+mix of services. Run `make demo-reset DISTRIBUTION=example` and start again.
 
 ## Troubleshooting
 
@@ -313,43 +319,45 @@ make demo-smoke DISTRIBUTION=example
 ```
 
 Then use backend port `28080` in Stage 1 and frontend port `23001` afterwards.
-The first `make demo` stores the site's links (`SITE_PUBLIC_BASE_URL`,
-`BASE_URL` and `FRONTEND_URL`, built from `FRONTEND_PORT` in
-`docker-compose.demo.yml`) in the example's database, so keep the same three
-ports on every later `make demo` or `make demo-smoke`. A different
-`FRONTEND_PORT` later does not change the stored links; edit them on the
-Settings tab, or reset the example.
+
+Keep the same three ports on every later `make demo` or `make demo-smoke`. The
+first `make demo` stores the site's links (`SITE_PUBLIC_BASE_URL`, `BASE_URL`
+and `FRONTEND_URL`, built from `FRONTEND_PORT` in `docker-compose.demo.yml`) in
+the example's database, and a different `FRONTEND_PORT` later doesn't change
+them. To fix stored links, edit them on the Settings tab, or reset the
+example.
 
 ### The setup page rejects the code
 
 Run the `docker logs` command from Stage 2 again and copy the code from the
-last line; an earlier line may belong to an example database you have since
+last line; an earlier line may belong to an example database you've since
 reset. Wrong codes are rate limited, but the right one is always accepted. If
-the log has no setup code, setup is complete: sign in instead.
+the log has no setup code, setup is already complete: sign in instead.
 
-The administrator has no email address, so a forgotten password cannot be
-reset by mail. Reset it from the command line:
+Forgot the password? The administrator has no email address, so you can't
+reset it by mail. Reset it from the command line:
 
 ```bash
 docker exec -it hybridinference-example-backend \
   python -m serving.auth.reset_password admin
 ```
 
-It asks for the new password twice and signs the account out everywhere;
-`--generate` prints a strong password instead.
+It asks for the new password twice and signs the account out everywhere.
+Add `--generate` to have it print a strong password instead.
 
 ### Cannot connect to the Docker daemon
 
-Start Docker Desktop or Colima. `docker info` must print a server section
-before `make up` can work.
+Start Docker Desktop or Colima. `make up` works only once `docker info` prints
+a server section.
 
 ### Empty `/v1/models`
 
 In Stage 1, check that you passed `DISTRIBUTION=example` and that the JSON
 seeds are valid, run `make up DISTRIBUTION=example` again, and read
-`make logs s=backend DISTRIBUTION=example`. In Stage 2, check the saved and
-applied configuration in Admin (**Settings** and **Routing**); stored values
-take precedence over the environment seeds.
+`make logs s=backend DISTRIBUTION=example`.
+
+In Stage 2, check the saved and applied configuration in Admin (**Settings**
+and **Routing**). Stored values take precedence over the environment seeds.
 
 ### `make up` chose another distribution
 
@@ -358,8 +366,9 @@ a real distribution if your checkout has one, never the example.
 
 ### Start over after a partial run
 
-Run `make demo-reset DISTRIBUTION=example` and begin again at Stage 1. Do not
-delete Docker volumes by broad name or prune unrelated projects.
+Run `make demo-reset DISTRIBUTION=example` and begin again at Stage 1. Don't
+delete Docker volumes by a broad name pattern or prune unrelated projects: you
+could lose data that has nothing to do with the example.
 
 ### Inspect a failed service
 

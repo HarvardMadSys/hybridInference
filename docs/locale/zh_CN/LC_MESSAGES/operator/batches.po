@@ -9,7 +9,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: HybridInference \n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-12 03:41+0000\n"
+"POT-Creation-Date: 2026-12-12 04:03+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: zh_CN\n"
@@ -26,21 +26,27 @@ msgstr "运行批量推理"
 
 #: ../operator/batches.md:3
 msgid ""
-"This page is for operators. It covers the settings that control batch "
-"inference on your gateway, and how to upgrade or roll back a deployment "
-"that runs it. To submit and manage batches, see [Batch "
-"Inference](../user/batches.md)."
-msgstr "本页面向运维人员。它介绍控制网关批量推理的设置项，以及如何升级或回滚运行批量推理的部署。要提交和管理批处理，请看[批量推理](../user/batches.md)。"
+"Batch inference lets your users submit many requests at once and collect "
+"the results later. [Batch Inference](../user/batches.md) covers their "
+"side: the API, the console page and the limits they see. This page covers"
+" yours: the settings that control batch work, how to watch it, which "
+"routes it may use, how to lend lab machines to it, and how to upgrade or "
+"roll back a deployment that runs it."
+msgstr "批量推理让你的用户一次提交大量请求，稍后再收取结果。[批量推理](../user/batches.md)介绍的是用户一侧：API、控制台页面以及他们看到的限制。本页介绍你这一侧：控制批处理的设置项、如何监看批处理、它可以使用哪些路由、如何把实验室机器借给它，以及如何升级或回滚运行批处理的部署。"
 
 #: ../operator/batches.md:5
+msgid "Settings"
+msgstr "设置项"
+
+#: ../operator/batches.md:7
 msgid ""
-"These settings, and those in [Limits](../user/batches.md#limits), are on "
-"the admin console's **Settings** tab, under **Batch**. None needs a "
-"restart: a change applies to the next request and to the worker's next "
-"round."
+"These settings, and the limits listed under "
+"[Limits](../user/batches.md#limits) on the user page, are on the admin "
+"console's **Settings** tab, under **Batch**. None needs a restart: a "
+"change applies to the next request and to the worker's next round."
 msgstr ""
-"这些设置以及[限制](../user/batches.md#limits)中的设置，都位于管理控制台 **Settings** 标签页的 "
-"**Batch** 下。它们都不需要重启：修改对下一个请求和 worker 的下一轮生效。"
+"这些设置以及用户页面[限制](../user/batches.md#limits)中列出的限额，都位于管理控制台 **Settings** "
+"标签页的 **Batch** 下。它们都不需要重启：修改对下一个请求和 worker 的下一轮生效。"
 
 #: ../operator/batches.md
 msgid "Setting"
@@ -166,9 +172,12 @@ msgstr ""
 
 #: ../operator/batches.md
 msgid ""
-"Hours a model may wait for capacity before one alert says so; it resolves"
-" when the model next serves a batch request. `0` never alerts"
-msgstr "模型等待容量多少小时后发出一条告警；模型再次处理批量请求时告警解除。`0` 表示从不告警"
+"Hours a model may wait for capacity before one alert, \"Batch model "
+"waiting for capacity\", says so; it resolves when the model next serves a"
+" batch request. `0` never alerts"
+msgstr ""
+"模型等待容量多少小时后发出一条告警“Batch model waiting for capacity”；模型再次处理批量请求时告警解除。`0` "
+"表示从不告警"
 
 #: ../operator/batches.md
 msgid "`BATCH_ANTHROPIC_VERSIONS`"
@@ -198,34 +207,35 @@ msgid ""
 "cloud metadata). For isolated test deployments only"
 msgstr "允许 webhook 访问私有、回环和链路本地地址（云元数据地址始终禁止）。仅用于隔离的测试部署"
 
-#: ../operator/batches.md:20
+#: ../operator/batches.md:22
 #, python-brace-format
 msgid ""
-"A model's own cap is set under **Batch Concurrency** on the same tab: "
-"empty takes `BATCH_MODEL_CONCURRENCY` and `0` pauses that model's batch "
-"work. The section shows each model's running and queued batch requests, "
-"and a change reaches every process within about ten seconds. Behind it "
-"are `GET /admin/batch/models` and `PATCH /admin/batch/models/{model_id}` "
-"with `{\"max_concurrency\": <n or null>}`. The cap counts every process's"
-" requests against one limit."
+"To give one model its own cap, use **Batch Concurrency** on the same tab:"
+" leave it empty to take `BATCH_MODEL_CONCURRENCY`, or set `0` to pause "
+"that model's batch work. The section shows each model's running and "
+"queued batch requests, and a change reaches every process within about "
+"ten seconds. The cap counts every process's requests against one limit. "
+"Behind it are `GET /admin/batch/models` and `PATCH "
+"/admin/batch/models/{model_id}` with `{\"max_concurrency\": <n or "
+"null>}`."
 msgstr ""
-"单个模型自己的上限在同一标签页的 **Batch Concurrency** 下设置：留空则采用 "
-"`BATCH_MODEL_CONCURRENCY`，`0` "
-"暂停该模型的批处理。该部分显示每个模型正在运行和排队的批量请求数，修改会在约十秒内传到所有进程。其背后是 `GET "
-"/admin/batch/models` 和 `PATCH /admin/batch/models/{model_id}`，请求体为 "
-"`{\"max_concurrency\": <n or null>}`。该上限把所有进程的请求合并计入同一个限额。"
+"要给某个模型单独设上限，请使用同一标签页的 **Batch Concurrency**：留空则采用 "
+"`BATCH_MODEL_CONCURRENCY`，设为 `0` "
+"则暂停该模型的批处理。该部分显示每个模型正在运行和排队的批量请求数，修改会在约十秒内传到所有进程。该上限把所有进程的请求合并计入同一个限额。其背后是"
+" `GET /admin/batch/models` 和 `PATCH /admin/batch/models/{model_id}`，请求体为 "
+"`{\"max_concurrency\": <n or null>}`。"
 
-#: ../operator/batches.md:22
+#: ../operator/batches.md:24
 msgid ""
 "Every gateway process runs a worker, and one batch's requests may run in "
-"several of them. A stopping process hands its unfinished requests back; a"
-" crashed one's are taken over when their lease runs out, a few minutes "
+"several of them. A process that stops hands its unfinished requests back;"
+" a crashed one's are taken over when their lease runs out, a few minutes "
 "later."
 msgstr ""
 "每个网关进程都运行一个 worker，同一批次的请求可能分布在多个 worker "
-"上运行。正在停止的进程会交回其未完成的请求；崩溃进程的请求在其租约到期后（几分钟内）由其他进程接管。"
+"上运行。停止的进程会交回其未完成的请求；崩溃进程的请求在其租约到期后（几分钟内）由其他进程接管。"
 
-#: ../operator/batches.md:24
+#: ../operator/batches.md:26
 msgid ""
 "Batches live in the operational database: `batch_jobs`, `batch_items`, "
 "`batch_attempts` (one row per attempt, with its charge), "
@@ -240,93 +250,217 @@ msgstr ""
 " 和 `batch_read_leases`。批次运行的每个请求都是 `api_logs` 中设置了 `batch_job_id` "
 "的一行。永久删除用户时，会一并删除其批次、文件、幂等记录和 webhook。"
 
-#: ../operator/batches.md:26
-#, python-brace-format
-msgid ""
-"The admin console's **Batches** tab lists every user's batches with per-"
-"user totals (`GET /admin/batch/summary`) and lets an administrator cancel"
-" one. Known cost leaves out attempts with unknown cost, and shows how "
-"many there are. **Prompts** opens a batch's stored requests and answers "
-"(`GET /admin/batch/jobs/{batch_id}/requests`) only where the request log "
-"keeps prompts (`db_store_full_content`), and answers `403` elsewhere; "
-"each page read is audited as `batch.requests.read` against the owner, and"
-" a page whose read cannot be audited is not returned. A page holds up to "
-"`limit` items (1–100, default 25) and also stops at about 8 MiB, so large"
-" requests and answers come a few to a page; when `has_more` is `true`, "
-"pass the page's `last_id` as `after`. The tab's **Requests** page lists "
-"the attempts the worker ran. **Recent Requests** leaves batch requests "
-"out, so a large batch does not bury direct traffic; the request-log "
-"endpoints take `source=batch` or `source=interactive`, and `batch_id` for"
-" one batch. Rows logged while a model was queued for capacity (`error` "
-"starting `UpstreamModelQueued:`) are left out of every request count."
-msgstr ""
-"管理控制台的 **Batches** 标签页列出所有用户的批次及按用户的合计（`GET "
-"/admin/batch/summary`），管理员可以取消其中任何批次。已知费用不包含费用未知的尝试，并显示这类尝试的数量。**Prompts**"
-" 打开批次保存的请求和回答（`GET "
-"/admin/batch/jobs/{batch_id}/requests`），仅在请求日志保存提示词（`db_store_full_content`）时可用，否则返回"
-" `403`；每读取一页都会以 `batch.requests.read` 针对所有者记入审计日志，无法记录审计的页面不会返回。每页最多 "
-"`limit` 项（1–100，默认 25），还会在约 8 MiB 处截止，因此较大的请求和回答每页只有几项；`has_more` 为 "
-"`true` 时，把该页的 `last_id` 作为 `after` 传入。该标签页的 **Requests** 页面列出 worker "
-"运行过的尝试。**Recent Requests** 不包含批量请求，以免大批次淹没直接流量；请求日志端点接受 `source=batch` 或 "
-"`source=interactive`，以及用于指定单个批次的 `batch_id`。模型排队等待容量期间记录的行（`error` 以 "
-"`UpstreamModelQueued:` 开头）不计入任何请求统计。"
-
 #: ../operator/batches.md:28
-#, python-brace-format
-msgid ""
-"At the top of the tab, **Batch processing now** (`GET "
-"/admin/batch/health`) shows what batch work is doing across every gateway"
-" process, refreshed every 15 seconds: for each model with open requests, "
-"those running against its cap, those whose lease ran out (their worker "
-"stopped without handing them back; the next claim takes them back), those"
-" ready and waiting only for capacity, those backing off before a retry, "
-"those in paused batches, and the interactive requests in flight that "
-"batch work yields to; each batch worker, with what it holds and when it "
-"was last seen; the paused batches by reason; and how the last hour's "
-"attempts of unfinished batches ended, by error code. It warns when batch "
-"processing is off, when no worker runs, when a lease has run out, when a "
-"model's cap is `0`, and when the worker of the process that answered "
-"holds a model back after failures in a row or while its upstream queues "
-"requests for capacity. **Diagnose** on a batch's row lists its requests "
-"without their content (`GET /admin/batch/jobs/{batch_id}/items`, "
-"optionally with `status`): each one's attempts, last error, next try or "
-"lease, tokens and cost, under a count of the requests by status and error"
-" code and of every attempt by outcome, retries of requests that succeeded"
-" in the end included. It needs no stored prompts and records no audit "
-"entry."
-msgstr ""
-"该标签页顶部的 **Batch processing now**（`GET /admin/batch/health`）每 15 "
-"秒刷新一次，显示所有网关进程中批量任务的当前状态：对每个有未完成请求的模型，列出按其上限运行中的请求、租约已过期的请求（其 worker "
-"停止时未交还它们，下一次认领会将其收回）、已就绪且只在等待容量的请求、重试前处于退避中的请求、位于已暂停批次中的请求，以及批量任务为之让行的进行中交互式请求；每个批量"
-" worker 持有的请求及其最近一次出现的时间；按原因列出的已暂停批次；以及过去一小时内未完成批次的尝试按错误码统计的结局。批量处理被关闭、没有"
-" worker 在运行、有租约过期、某个模型的上限为 `0`，或应答请求的进程的 worker "
-"因连续失败、或因上游正在为容量排队而暂缓某个模型时，它会发出警告。批次行上的 **Diagnose** 列出该批次的请求但不含其内容（`GET "
-"/admin/batch/jobs/{batch_id}/items`，可选 "
-"`status`）：每个请求的尝试次数、最近一次错误、下次尝试时间或租约、token "
-"数和费用，上方是按状态和错误码统计的请求数，以及按结局统计的所有尝试（包括最终成功的请求所经历的重试）。它不需要保存的提示词，也不会写入审计记录。"
+msgid "Watching batch work"
+msgstr "监看批处理"
 
 #: ../operator/batches.md:30
-msgid "Which routes batch work may use"
-msgstr "批处理可以使用哪些路由"
+msgid "The admin console's **Batches** tab shows every user's batches."
+msgstr "管理控制台的 **Batches** 标签页显示所有用户的批次。"
 
 #: ../operator/batches.md:32
 msgid ""
-"A batch is work nobody waits on, so by default it runs only on servers "
-"the gateway runs itself and never spends a cloud provider's quota or "
-"money. A route is local when its `deployment_type` is `self_hosted`; when"
-" `deployment_type` is omitted in the model catalog, boot infers "
-"`self_hosted` only when its host is `localhost`, `127.0.0.1`, `0.0.0.0` "
-"or `host.docker.internal`."
+"At the top, **Batch processing now** (`GET /admin/batch/health`) shows "
+"what batch work is doing across every gateway process, refreshed every 15"
+" seconds:"
 msgstr ""
-"批次是没人在等的工作，因此默认只在网关自己运行的服务器上执行，从不消耗云 provider 的额度或费用。当路由的 "
-"`deployment_type` 为 `self_hosted` 时，该路由是本地路由；在模型目录中省略 `deployment_type` "
-"时，启动仅在主机是 `localhost`、`127.0.0.1`、`0.0.0.0` 或 `host.docker.internal` "
-"时将其推断为 `self_hosted`。"
+"顶部的 **Batch processing now**（`GET "
+"/admin/batch/health`）显示所有网关进程中批处理的当前情况，每 15 秒刷新一次："
 
 #: ../operator/batches.md:34
+msgid ""
+"for each model with open requests: those running against its cap, those "
+"whose lease ran out (their worker stopped without handing them back; the "
+"next claim takes them back), those ready and waiting only for capacity, "
+"those backing off before a retry, those in paused batches, and the "
+"interactive requests in flight that batch work yields to;"
+msgstr ""
+"每个有未完成请求的模型：占用其上限正在运行的请求、租约已到期的请求（其 worker "
+"停止时没有交回；下一次认领会收回它们）、已就绪只等容量的请求、重试前正在退避的请求、属于已暂停批次的请求，以及批处理为之让路的正在运行的交互式请求；"
+
+#: ../operator/batches.md:35
+msgid "each batch worker, with what it holds and when it was last seen;"
+msgstr "每个批量 worker，及其持有的请求和最后一次出现的时间；"
+
+#: ../operator/batches.md:36
+msgid "the paused batches, by reason;"
+msgstr "已暂停的批次，按原因分类；"
+
+#: ../operator/batches.md:37
+msgid "how the last hour's attempts of unfinished batches ended, by error code."
+msgstr "过去一小时内未完成批次的尝试是如何结束的，按错误码分类。"
+
+#: ../operator/batches.md:39
+msgid ""
+"It warns when batch processing is off, when no worker runs, when a lease "
+"has run out, when a model's cap is `0`, and when the worker of the "
+"process that answered holds a model back after failures in a row or while"
+" its upstream queues requests for capacity."
+msgstr ""
+"以下情况会给出警告：批处理已关闭、没有 worker 在运行、有租约到期、某个模型的上限为 `0`，以及应答进程的 worker "
+"因连续失败或上游正在排队等待容量而暂缓某个模型。"
+
+#: ../operator/batches.md:41
+msgid ""
+"Below it, the tab lists every user's batches with per-user totals (`GET "
+"/admin/batch/summary`), and an administrator can cancel any of them. "
+"Known cost leaves out attempts with unknown cost, and shows how many "
+"there are. Each batch's row offers two views:"
+msgstr ""
+"其下方，该标签页列出所有用户的批次及按用户的合计（`GET "
+"/admin/batch/summary`），管理员可以取消其中任何批次。已知费用不包含费用未知的尝试，并显示这类尝试的数量。每个批次的行提供两种视图："
+
+#: ../operator/batches.md:43
 #, python-brace-format
 msgid ""
-"An administrator can allow or forbid batch work on any route with `PATCH "
+"**Diagnose** lists the batch's requests without their content (`GET "
+"/admin/batch/jobs/{batch_id}/items`, optionally with `status`): each "
+"one's attempts, last error, next try or lease, tokens and cost. Above "
+"them is a count of the requests by status and error code, and of every "
+"attempt by outcome, retries of requests that succeeded in the end "
+"included. It needs no stored prompts and records no audit entry. Start "
+"here when a batch looks stuck."
+msgstr ""
+"**Diagnose** 列出批次的请求，但不含其内容（`GET /admin/batch/jobs/{batch_id}/items`，可附带 "
+"`status`）：每个请求的尝试、最后一次错误、下次尝试时间或租约、token "
+"和费用。上方是按状态和错误码统计的请求数，以及按结果统计的所有尝试次数，包括最终成功的请求的重试。它不需要保存提示词，也不写审计记录。批次看起来卡住时，先从这里看起。"
+
+#: ../operator/batches.md:44
+#, python-brace-format
+msgid ""
+"**Prompts** opens the batch's stored requests and answers (`GET "
+"/admin/batch/jobs/{batch_id}/requests`), only where the request log keeps"
+" prompts (`db_store_full_content`); elsewhere it answers `403`. Each page"
+" read is audited as `batch.requests.read` against the owner, and a page "
+"whose read can't be audited isn't returned. A page holds up to `limit` "
+"items (1–100, default 25) and also stops at about 8 MiB, so large "
+"requests and answers come a few to a page; when `has_more` is `true`, "
+"pass the page's `last_id` as `after`."
+msgstr ""
+"**Prompts** 打开批次保存的请求和回答（`GET "
+"/admin/batch/jobs/{batch_id}/requests`），仅在请求日志保存提示词（`db_store_full_content`）时可用；否则返回"
+" `403`。每读取一页都会以 `batch.requests.read` 针对所有者记入审计日志，无法记录审计的页面不会返回。每页最多 "
+"`limit` 项（1–100，默认 25），还会在约 8 MiB 处截止，因此较大的请求和回答每页只有几项；`has_more` 为 "
+"`true` 时，把该页的 `last_id` 作为 `after` 传入。"
+
+#: ../operator/batches.md:46
+msgid ""
+"The tab's **Requests** page lists the attempts the worker ran. **Recent "
+"Requests** leaves batch requests out, so a large batch doesn't bury "
+"direct traffic; the request-log endpoints take `source=batch` or "
+"`source=interactive`, and `batch_id` for one batch. Rows logged while a "
+"model was queued for capacity (`error` starting `UpstreamModelQueued:`) "
+"are left out of every request count."
+msgstr ""
+"该标签页的 **Requests** 页面列出 worker 运行过的尝试。**Recent Requests** "
+"不包含批量请求，以免大批次淹没直接流量；请求日志端点接受 `source=batch` 或 "
+"`source=interactive`，以及用于指定单个批次的 `batch_id`。模型排队等待容量期间记录的行（`error` 以 "
+"`UpstreamModelQueued:` 开头）不计入任何请求统计。"
+
+#: ../operator/batches.md:48
+msgid "Other users' batches"
+msgstr "其他用户的批次"
+
+#: ../operator/batches.md:50
+msgid ""
+"Through `/v1`, an administrator's key can read, cancel and delete any "
+"user's batch, though it can't retry one. Each time it reads, cancels or "
+"deletes another user's batch or file, the audit log records it against "
+"that user, before anything is returned or changed:"
+msgstr ""
+"通过 "
+"`/v1`，管理员的密钥可以读取、取消和删除任何用户的批次，但不能重试。每当它读取、取消或删除其他用户的批次或文件时，审计日志都会在返回或修改任何内容之前，以该用户的名义记录下来："
+
+#: ../operator/batches.md
+msgid "Action"
+msgstr "操作"
+
+#: ../operator/batches.md
+msgid "Audit entries"
+msgstr "审计条目"
+
+#: ../operator/batches.md
+msgid "Reading, cancelling or deleting the batch"
+msgstr "读取、取消或删除批次"
+
+#: ../operator/batches.md
+msgid "`batch.jobs.read`, `batch.jobs.cancel`, `batch.jobs.delete`"
+msgstr ""
+
+#: ../operator/batches.md
+msgid "Reading its results"
+msgstr "读取其结果"
+
+#: ../operator/batches.md
+msgid ""
+"`batch.results.read` for each page of results that returns any, "
+"`batch.results.download` for `output.jsonl`"
+msgstr ""
+"每返回一页非空结果记一条 `batch.results.read`，下载 `output.jsonl` 记 "
+"`batch.results.download`"
+
+#: ../operator/batches.md
+msgid "Reading, downloading or deleting a file"
+msgstr "读取、下载或删除文件"
+
+#: ../operator/batches.md
+msgid "`batch.files.read`, `batch.files.download`, `batch.files.delete`"
+msgstr ""
+
+#: ../operator/batches.md:58
+msgid ""
+"A read whose audit row can't be written isn't answered, and a cancel or "
+"delete isn't made."
+msgstr "无法写入审计行的读取不会得到应答，取消或删除也不会执行。"
+
+#: ../operator/batches.md:59
+msgid ""
+"A batch's cancel and delete rows name the status it was in, so a cancel "
+"of a batch that had already finished shows as such."
+msgstr "批次的取消和删除记录会写明批次当时的状态，因此对已结束批次的取消会如实显示出来。"
+
+#: ../operator/batches.md:60
+msgid ""
+"A cancel or delete refused after its row was written (`409` while a "
+"request is still running, `404` when the batch or file has just gone) "
+"adds a second row with `success` false."
+msgstr ""
+"在写入记录之后被拒绝的取消或删除（仍有请求在运行时的 `409`，批次或文件刚刚消失时的 `404`）会再加一行，其 `success` 为 "
+"false。"
+
+#: ../operator/batches.md:62
+msgid ""
+"Another user's uploaded input file holds their prompts, so its content "
+"downloads only where the request log keeps prompts "
+"(`db_store_full_content`) and answers `403` elsewhere, as **Prompts** on "
+"the admin console does. Their results and output files download either "
+"way."
+msgstr ""
+"其他用户上传的输入文件包含其提示词，因此只有在请求日志保存提示词（`db_store_full_content`）时才能下载其内容，否则返回 "
+"`403`，与管理控制台上的 **Prompts** 相同。其结果和输出文件在两种情况下都可以下载。"
+
+#: ../operator/batches.md:64
+msgid "Which routes batch work may use"
+msgstr "批处理可以使用哪些路由"
+
+#: ../operator/batches.md:66
+msgid ""
+"A batch is work nobody waits on, so by default it runs only on servers "
+"the gateway runs itself and never spends a cloud provider's quota or "
+"money. A route is local when its `deployment_type` is `self_hosted`. When"
+" `deployment_type` is omitted in the model catalog, boot infers "
+"`self_hosted` only when the route's host is `localhost`, `127.0.0.1`, "
+"`0.0.0.0` or `host.docker.internal`."
+msgstr ""
+"批次是没人在等的工作，因此默认只在网关自己运行的服务器上执行，从不消耗云 provider 的额度或费用。当路由的 "
+"`deployment_type` 为 `self_hosted` 时，该路由是本地路由。在模型目录中省略 `deployment_type` "
+"时，启动仅在路由的主机是 `localhost`、`127.0.0.1`、`0.0.0.0` 或 `host.docker.internal` "
+"时将其推断为 `self_hosted`。"
+
+#: ../operator/batches.md:68
+#, python-brace-format
+msgid ""
+"You can allow or forbid batch work on any route with `PATCH "
 "/admin/routing/provider-route-batch/{model_id}/{route_id}` and "
 "`{\"batch_allowed\": true}` or `false`, or `null` to follow locality "
 "again. The choice is kept in `provider_route_batch_policies` by canonical"
@@ -334,56 +468,66 @@ msgid ""
 " route's `batch_allowed`, `batch_allowed_default` and "
 "`batch_allowed_choice`."
 msgstr ""
-"管理员可以用 `PATCH /admin/routing/provider-route-batch/{model_id}/{route_id}` "
-"加 `{\"batch_allowed\": true}` 或 `false` 允许或禁止任何路由承担批处理，或用 `null` "
+"你可以用 `PATCH /admin/routing/provider-route-batch/{model_id}/{route_id}` 加 "
+"`{\"batch_allowed\": true}` 或 `false` 允许或禁止任何路由承担批处理，或用 `null` "
 "让它重新按本地性决定。该选择按规范模型 id 和路由 id 保存在 `provider_route_batch_policies` 中；`GET "
 "/admin/routing/provider-routes` 报告每个路由的 "
 "`batch_allowed`、`batch_allowed_default` 和 `batch_allowed_choice`。"
 
-#: ../operator/batches.md:36
+#: ../operator/batches.md:70
 msgid ""
 "Batch requests stay on their model's batch-allowed routes through "
 "selection, retries, fallback, offload and hedging, and neither follow nor"
-" move the owner's routing affinity. A batch-allowed route that is "
-"disabled, has an open circuit or has weight 0 makes items wait. Embedding"
-" backends follow their locality, with no per-route choice. A batch for a "
-"model with no batch-allowed route is refused (`batch_route_unavailable`, "
-"`400`), and a queued item fails the same way when its turn comes, for "
-"example after an upgrade for a model with only cloud routes: allow one of"
-" its routes if its queued batches should finish."
-msgstr ""
-"批量请求在选路、重试、回退、分流和对冲过程中始终留在其模型允许批处理的路由上，既不遵循也不改变所有者的路由亲和性。被禁用、熔断器打开或权重为 0 "
-"的允许批处理路由会让请求等待。Embedding "
-"后端按其本地性决定，没有逐路由的选择。如果模型没有任何允许批处理的路由，其批次会被拒绝（`batch_route_unavailable`，`400`），已排队的请求轮到时也会以同样的错误失败，例如升级后某个模型只有云端路由时：如果希望其排队的批次完成，请允许它的某个路由承担批处理。"
+" move the owner's routing affinity. Some consequences:"
+msgstr "批量请求在选择、重试、回退、卸载和对冲过程中始终留在其模型允许批处理的路由上，既不跟随也不改变所有者的路由亲和性。由此带来几点结果："
 
-#: ../operator/batches.md:38
-msgid "Two cases to check:"
-msgstr "需要检查的两种情况："
+#: ../operator/batches.md:72
+msgid ""
+"A batch-allowed route that is disabled, has an open circuit or has weight"
+" 0 makes items wait."
+msgstr "允许批处理的路由如果被禁用、熔断器处于打开状态或权重为 0，请求项会等待。"
 
-#: ../operator/batches.md:40
+#: ../operator/batches.md:73
+msgid "Embedding backends follow their locality, with no per-route choice."
+msgstr "embedding 后端按其本地性决定，没有逐路由的选择。"
+
+#: ../operator/batches.md:74
+msgid ""
+"A batch for a model with no batch-allowed route is refused "
+"(`batch_route_unavailable`, `400`), and a queued item fails the same way "
+"when its turn comes. That can happen after an upgrade, for a model with "
+"only cloud routes: allow one of its routes if its queued batches should "
+"finish."
+msgstr "没有任何允许批处理路由的模型，其批次会被拒绝（`batch_route_unavailable`，`400`），排队中的请求项轮到时也会以同样方式失败。升级之后，只有云端路由的模型就可能出现这种情况：如果希望它排队中的批次完成，请允许它的某个路由承担批处理。"
+
+#: ../operator/batches.md:76
+msgid "Two cases to check, because locality is guessed from the address:"
+msgstr "有两种情况需要检查，因为本地性是根据地址推断的："
+
+#: ../operator/batches.md:78
 msgid ""
 "A self-hosted engine on a LAN or cluster address counts as cloud unless "
 "its route says `deployment_type: self_hosted`."
 msgstr "位于局域网或集群地址上的自托管引擎会被视为云端，除非其路由声明了 `deployment_type: self_hosted`。"
 
-#: ../operator/batches.md:41
+#: ../operator/batches.md:79
 msgid ""
 "A proxy on the gateway host that forwards to a cloud API counts as local "
 "unless its route says `deployment_type: provider_api`, or batch work is "
 "forbidden on it."
 msgstr "网关主机上转发到云端 API 的代理算作本地，除非其路由写明 `deployment_type: provider_api`，或者禁止它执行批处理。"
 
-#: ../operator/batches.md:43
+#: ../operator/batches.md:81
 msgid ""
 "A model whose only batch routes are lab routes that are switched off is "
 "the one exception to the refusal above, as the next section explains."
 msgstr "唯一的例外是批处理路由全部为已关闭实验室路由的模型，它不会按上述方式被拒绝，详见下一节。"
 
-#: ../operator/batches.md:45
+#: ../operator/batches.md:83
 msgid "Lab machines"
 msgstr "实验室机器"
 
-#: ../operator/batches.md:47
+#: ../operator/batches.md:85
 msgid ""
 "A lab machine is a GPU host whose owners lend it to batch work and take "
 "its GPUs back whenever they need them. Its routes serve batch work only. "
@@ -393,88 +537,126 @@ msgstr ""
 "实验室机器是所有者借给批处理使用的 GPU 主机，所有者需要时可以随时收回它的 GPU。它的路由只承担批处理。模型目录中的路由在其 "
 "`route_metadata` 中写明机器时，就成为实验室路由："
 
-#: ../operator/batches.md:54
+#: ../operator/batches.md:92
 msgid ""
 "A machine id is 1 to 32 lowercase letters, digits and dashes, starting "
-"with a letter or digit. The catalog check refuses any other value, and it"
-" refuses `lab_machine` on an embedding model, whose routes serve "
-"`/v1/embeddings` without going through the router. It also refuses "
+"with a letter or digit. The catalog check refuses:"
+msgstr "机器 id 由 1 到 32 个小写字母、数字和短横线组成，以字母或数字开头。模型目录检查会拒绝："
+
+#: ../operator/batches.md:94
+msgid "any other value;"
+msgstr "其他任何值；"
+
+#: ../operator/batches.md:95
+msgid ""
+"`lab_machine` on an embedding model, whose routes serve `/v1/embeddings` "
+"without going through the router;"
+msgstr "embedding 模型上的 `lab_machine`，因为这类模型的路由不经过 router 就直接服务 `/v1/embeddings`；"
+
+#: ../operator/batches.md:96
+msgid ""
 "`lab_machine` written on the model or the route instead of inside "
 "`route_metadata`, because registration ignores it there and the route "
-"would serve interactive traffic. Routing still treats any value that is "
-"not empty or false as a lab route, so a typo that reaches it makes the "
-"route serve nothing rather than interactive traffic. Only catalog routes "
-"can be lab routes, because a route added under **Routing** cannot carry "
-"`lab_machine`. A catalog route that an administrator retargets keeps its "
-"`lab_machine`."
+"would serve interactive traffic."
+msgstr "写在模型或路由上、而不是 `route_metadata` 里面的 `lab_machine`，因为注册时会忽略那里的值，该路由就会服务交互式流量。"
+
+#: ../operator/batches.md:98
+msgid ""
+"Routing still treats any value that isn't empty or false as a lab route, "
+"so a typo that gets past the check makes the route serve nothing rather "
+"than interactive traffic. Only catalog routes can be lab routes, because "
+"a route added under **Routing** can't carry `lab_machine`. A catalog "
+"route that an administrator retargets keeps its `lab_machine`."
 msgstr ""
-"机器 id 由 1 到 32 个小写字母、数字和连字符组成，以字母或数字开头。模型目录检查会拒绝其他任何值，也会拒绝 embedding 模型上的"
-" `lab_machine`，因为这类模型的路由不经过路由器直接提供 `/v1/embeddings`。写在模型或路由上、而不是 "
-"`route_metadata` 内的 `lab_machine` "
-"同样会被拒绝，因为注册时会忽略那里的值，该路由就会承担交互式流量。路由层仍把任何非空且不为 false "
-"的值视为实验室路由，因此即使拼写错误漏过了检查，该路由也只会什么都不承担，而不会承担交互式流量。只有模型目录中的路由可以是实验室路由，因为在 "
+"路由仍会把任何非空、非 false "
+"的值视为实验室路由，因此绕过检查的拼写错误只会让该路由什么都不服务，而不会让它服务交互式流量。只有模型目录中的路由可以是实验室路由，因为在 "
 "**Routing** 下添加的路由无法携带 `lab_machine`。管理员重新指向的模型目录路由会保留其 `lab_machine`。"
 
-#: ../operator/batches.md:56
+#: ../operator/batches.md:100
 msgid ""
 "A lab route needs an endpoint id that no other route of its model has. "
 "Batch work is narrowed to a model's batch-allowed routes by endpoint id, "
 "so a switched-off lab route that shared an id with an allowed route would"
-" still take batch work, and registration refuses such a catalog. The id "
-"comes from the route's host and port, and two addresses can give the same"
-" one. `sglang` routes at `192.0.2.7` and `192.0.2.9` both get "
-"`m:192-api`, and `localhost:19301` and `host.docker.internal:19301` both "
-"get `m:local-19301`. Reach the lab route at another host name or port. "
-"The **Routing** tab already refuses a shared id for the routes it adds or"
-" retargets."
+" still take batch work; registration refuses such a catalog. The id comes"
+" from the route's host and port, and two addresses can give the same one:"
+" `sglang` routes at `192.0.2.7` and `192.0.2.9` both get `m:192-api`, and"
+" `localhost:19301` and `host.docker.internal:19301` both get "
+"`m:local-19301`. Reach the lab route at another host name or port. The "
+"**Routing** tab already refuses a shared id for the routes it adds or "
+"retargets."
 msgstr ""
-"实验室路由的端点 ID 不能与其模型的其他任何路由相同。批处理按端点 ID 限定在模型允许批处理的路由上，因此与允许的路由共用 ID "
-"的已关闭实验室路由仍会承担批处理，注册时会拒绝这样的模型目录。ID 由路由的主机和端口生成，两个地址可能得到同一个 ID：位于 "
+"实验室路由的端点 id 不能与其模型的其他任何路由相同。批处理按端点 id 限定在模型允许批处理的路由上，因此与允许的路由共用 id "
+"的已关闭实验室路由仍会承担批处理；注册时会拒绝这样的模型目录。id 由路由的主机和端口生成，两个地址可能得到同一个 id：位于 "
 "`192.0.2.7` 和 `192.0.2.9` 的 `sglang` 路由都得到 `m:192-api`，`localhost:19301` "
-"和 `host.docker.internal:19301` 都得到 `m:local-19301`。请用另一个主机名或端口访问实验室路由。 "
-"**Routing** 标签页对它添加或重新指向的路由已经会拒绝共用的 ID。"
+"和 `host.docker.internal:19301` 都得到 "
+"`m:local-19301`。请用另一个主机名或端口访问实验室路由。**Routing** 标签页对它添加或重新指向的路由已经会拒绝共用的 "
+"id。"
 
-#: ../operator/batches.md:58
+#: ../operator/batches.md:102
 msgid ""
 "A lab route never serves an interactive request, whatever its weight and "
-"whatever its machine's state. The fixed router weighs it 0 for every "
-"dispatch except a batch item's, so interactive selection and fallback "
-"never reach it, `/health/deep` lists it among the route exclusions with "
-"the reason `batch_only`, and the console's guard against disabling a "
-"model's last route does not count it. A weight override that "
-"`/admin/routing/weights` sets or clears on an interactive route must "
-"leave the model's interactive routes a total weight above 0, whatever "
-"weight its lab routes have. For an interactive chat request, the check "
-"that refuses media no route accepts ignores lab routes, and `/v1/models` "
-"describes a model by its first route that is not a lab route. Only models"
-" routed by the fixed strategy run batch work on lab routes. Under "
-"RouteWise, the hybrid composition or the nimbus router, a lab route "
-"serves nothing at all."
-msgstr ""
-"无论权重多少、机器处于什么状态，实验室路由都不会承担交互式请求。固定路由器在除批量请求以外的每次分发中都把它的权重视为 "
-"0，因此交互式选路和回退都不会到达它，`/health/deep` 把它列在路由排除项中，原因为 "
-"`batch_only`，控制台防止禁用模型最后一个路由的保护也不把它计算在内。`/admin/routing/weights` "
-"在交互式路由上设置或清除的权重覆盖，必须让模型交互式路由的总权重保持在 0 "
-"以上，无论其实验室路由的权重是多少。对于交互式聊天请求，拒绝没有任何路由能接受的媒体的那项检查会忽略实验室路由，`/v1/models` "
-"用模型第一个非实验室路由来描述该模型。只有使用固定策略路由的模型才会在实验室路由上运行批处理。在 RouteWise、混合组合或 nimbus "
-"路由器下，实验室路由什么都不承担。"
+"whatever its machine's state:"
+msgstr "无论权重如何、所在机器处于什么状态，实验室路由都从不服务交互式请求："
 
-#: ../operator/batches.md:60
+#: ../operator/batches.md:104
+msgid ""
+"The fixed router weighs it 0 for every dispatch except a batch item's, so"
+" interactive selection and fallback never reach it."
+msgstr "除批量请求项外，fixed router 在每次分发时都把它的权重视为 0，因此交互式选择和回退永远不会落到它上面。"
+
+#: ../operator/batches.md:105
+msgid ""
+"`/health/deep` lists it among the route exclusions with the reason "
+"`batch_only`."
+msgstr "`/health/deep` 把它列在路由排除项中，原因为 `batch_only`。"
+
+#: ../operator/batches.md:106
+msgid ""
+"The console's guard against disabling a model's last route doesn't count "
+"it."
+msgstr "控制台防止禁用模型最后一条路由的保护不把它计算在内。"
+
+#: ../operator/batches.md:107
+msgid ""
+"A weight override that `/admin/routing/weights` sets or clears on an "
+"interactive route must leave the model's interactive routes a total "
+"weight above 0, whatever weight its lab routes have."
+msgstr ""
+"`/admin/routing/weights` 在交互式路由上设置或清除权重覆盖时，必须让模型的交互式路由总权重保持在 0 "
+"以上，与其实验室路由的权重无关。"
+
+#: ../operator/batches.md:108
+msgid ""
+"For an interactive chat request, the check that refuses media no route "
+"accepts ignores lab routes, and `/v1/models` describes a model by its "
+"first route that isn't a lab route."
+msgstr "对于交互式对话请求，拒绝没有路由接受的媒体的检查会忽略实验室路由，`/v1/models` 也按模型的第一条非实验室路由来描述该模型。"
+
+#: ../operator/batches.md:110
+msgid ""
+"Only models routed by the fixed strategy run batch work on lab routes. "
+"Under RouteWise, the hybrid composition or the nimbus router, a lab route"
+" serves nothing at all."
+msgstr ""
+"只有使用 fixed 策略路由的模型会在实验室路由上运行批处理。在 RouteWise、hybrid composition 或 nimbus "
+"router 下，实验室路由什么都不服务。"
+
+#: ../operator/batches.md:112
 msgid ""
 "Two switches decide whether lab routes take batch work: one for every lab"
 " machine and one per machine. Both are off by default. A lab route is "
 "batch-allowed only while both are on, and then by its per-route batch "
-"choice, which allows it when none is stored. Its locality is not asked. "
+"choice, which allows it when none is stored; its locality isn't asked. "
 "The switches are kept in one `site_settings` row, `batch_lab_machines`, "
 "which the gateway rereads every ten seconds. A missing or unreadable row,"
 " an invalid entry and a machine that routes name but the row lacks all "
 "count as off."
 msgstr ""
-"两个开关决定实验室路由是否承担批处理：一个作用于所有实验室机器，另一个按机器设置。两者默认都关闭。只有两个开关都打开时，实验室路由才允许批处理，此时再由其逐路由的批处理选择决定，没有保存选择时视为允许。不考虑它的本地性。开关保存在"
+"两个开关决定实验室路由是否承担批处理：一个作用于所有实验室机器，另一个按机器设置。两者默认都关闭。只有两个开关都打开时，实验室路由才允许批处理，此时再由其逐路由的批处理选择决定，没有保存选择时视为允许；不考虑它的本地性。开关保存在"
 " `site_settings` 的一行 `batch_lab_machines` "
 "中，网关每十秒重新读取一次。该行缺失或无法读取、条目无效，以及路由写明了但该行中没有的机器，都视为关闭。"
 
-#: ../operator/batches.md:62
+#: ../operator/batches.md:114
 msgid ""
 "The console sets them under **Batches → Lab machines**, through these "
 "endpoints:"
@@ -533,49 +715,78 @@ msgstr ""
 msgid "Removes a machine's entry, which switches it off"
 msgstr "删除一台机器的条目，即将其关闭"
 
-#: ../operator/batches.md:71
-#, python-brace-format
+#: ../operator/batches.md:123
 msgid ""
 "Each write is audited and takes effect at once in the process that served"
 " it, and in the others within ten seconds. A configuration restore that "
 "changes `batch_lab_machines` asks the administrator to confirm with the "
 "account's password, as it does for every setting that decides where the "
-"gateway sends requests or credentials. When a write turns a machine's "
-"batch work on or off, the gateway posts `{\"enabled\": ...}` to "
-"`/admin/preemptible` at the origin of the machine's `status_url`, signed "
-"with `LOCAL_API_KEY`, so its proxy starts or stops its batch engines "
-"right away. The response's `proxy_sync` says how each proxy answered. A "
-"proxy that cannot be reached does not undo the switch, because routing "
-"has already stopped sending it batch work and its idle timeout frees the "
-"GPUs later. Both proxy calls carry `LOCAL_API_KEY`, so the gateway makes "
-"them only where it already sends that key: to the scheme, host and port "
-"that the catalog gives one of the machine's lab routes, or that one of "
-"its lab routes points at while it sends `LOCAL_API_KEY` itself. Any "
-"administrator credential, the admin token included, can store a "
-"`status_url` without a confirmation, while a change to the catalog needs "
-"one, and so does a **Routing** edit that sends a route's keys to a new "
-"address. A lab route that **Routing** retargets onto another provider "
-"keeps its machine but not the proxy calls: it sends that provider's keys,"
-" and the edit needs no confirmation where those keys already go, such as "
-"a custom provider's base URL. A `status_url` elsewhere is not called at "
-"all, and `status_error` or `proxy_sync` says why. The calls follow no "
-"redirect and time out after ten seconds, and a failure appears as "
-"`status_error` or in `proxy_sync` rather than as an error response."
+"gateway sends requests or credentials."
 msgstr ""
-"每次写入都会记入审计日志，在处理该请求的进程中立即生效，在其他进程中十秒内生效。更改 `batch_lab_machines` "
-"的配置恢复会要求管理员用账户密码确认，与所有决定网关把请求或凭据发往何处的设置一样。当一次写入打开或关闭某台机器的批处理时，网关会向该机器 "
-"`status_url` 所在源的 `/admin/preemptible` 发送 `{\"enabled\": ...}`，并以 "
-"`LOCAL_API_KEY` 签名，使其代理立即启动或停止批处理引擎。响应中的 `proxy_sync` "
-"说明每个代理如何应答。无法连接的代理不会撤销开关，因为路由已经停止向它发送批处理，其空闲超时稍后会释放 GPU。两种代理调用都携带 "
-"`LOCAL_API_KEY`，因此网关只在本来就会发送该密钥的地方发出这些调用：模型目录为该机器某个实验室路由指定的协议、主机和端口，或该机器某个自身发送"
-" `LOCAL_API_KEY` 的实验室路由所指向的协议、主机和端口。任何管理员凭据，包括管理员令牌，都可以无需确认就保存 "
-"`status_url`，而更改模型目录需要确认，在 **Routing** 中把路由的密钥发往新地址的编辑同样需要确认。被 "
-"**Routing** 重新指向另一个 provider 的实验室路由会保留其机器，但代理调用不会跟随它：它发送的是那个 provider "
-"的密钥，而在这些密钥本来就会去的地方，例如自定义 provider 的 base URL，这样的编辑无需确认。指向其他地方的 "
-"`status_url` 根本不会被调用，`status_error` 或 `proxy_sync` "
-"会说明原因。这些调用不跟随重定向，十秒后超时，失败显示为 `status_error` 或出现在 `proxy_sync` 中，而不是错误响应。"
+"每次写入都会记入审计，并在处理它的进程中立即生效，在其他进程中十秒内生效。修改 `batch_lab_machines` "
+"的配置恢复会要求管理员用账号密码确认，所有决定网关把请求或凭据发往何处的设置项都是如此。"
 
-#: ../operator/batches.md:73
+#: ../operator/batches.md:125
+#, python-brace-format
+msgid ""
+"When a write turns a machine's batch work on or off, the gateway posts "
+"`{\"enabled\": ...}` to `/admin/preemptible` at the origin of the "
+"machine's `status_url`, signed with `LOCAL_API_KEY`, so its proxy starts "
+"or stops its batch engines right away. The response's `proxy_sync` says "
+"how each proxy answered. A proxy that can't be reached doesn't undo the "
+"switch: routing has already stopped sending it batch work, and its idle "
+"timeout frees the GPUs later."
+msgstr ""
+"当某次写入打开或关闭某台机器的批处理时，网关会向该机器 `status_url` 所在源的 `/admin/preemptible` 发送 "
+"`{\"enabled\": ...}`，并用 `LOCAL_API_KEY` 签名，使其代理立即启动或停止批量引擎。响应中的 "
+"`proxy_sync` 说明每个代理的应答情况。无法连接的代理不会撤销开关：路由已经不再向它发送批处理，它的空闲超时稍后会释放 GPU。"
+
+#: ../operator/batches.md:127
+msgid ""
+"Both proxy calls carry `LOCAL_API_KEY`, so the gateway makes them only "
+"where it already sends that key: to the scheme, host and port that the "
+"catalog gives one of the machine's lab routes, or that one of its lab "
+"routes points at while it sends `LOCAL_API_KEY` itself. That matters "
+"because the two paths are guarded differently:"
+msgstr ""
+"两种代理调用都携带 "
+"`LOCAL_API_KEY`，因此网关只在它本来就会发送该密钥的地方发起调用：模型目录为该机器某条实验室路由给出的协议、主机和端口，或该机器某条实验室路由在自身发送"
+" `LOCAL_API_KEY` 时所指向的协议、主机和端口。这一点很重要，因为两条途径受到的保护不同："
+
+#: ../operator/batches.md:129
+msgid ""
+"Any administrator credential, the admin token included, can store a "
+"`status_url` without a confirmation."
+msgstr "任何管理员凭据（包括 admin token）都可以不经确认保存 `status_url`。"
+
+#: ../operator/batches.md:130
+msgid ""
+"A change to the catalog needs one, and so does a **Routing** edit that "
+"sends a route's keys to a new address."
+msgstr "修改模型目录需要确认，把路由的密钥发往新地址的 **Routing** 编辑也需要确认。"
+
+#: ../operator/batches.md:131
+msgid ""
+"A lab route that **Routing** retargets onto another provider keeps its "
+"machine but not the proxy calls: it sends that provider's keys, and the "
+"edit needs no confirmation where those keys already go, such as a custom "
+"provider's base URL."
+msgstr ""
+"被 **Routing** 重新指向另一个 provider 的实验室路由会保留其机器，但不再有代理调用：它发送的是该 provider "
+"的密钥，并且在这些密钥原本就会发往的地方（例如自定义 provider 的 base URL），该编辑不需要确认。"
+
+#: ../operator/batches.md:133
+msgid ""
+"A `status_url` elsewhere isn't called at all, and `status_error` or "
+"`proxy_sync` says why. The calls follow no redirect and time out after "
+"ten seconds, and a failure appears as `status_error` or in `proxy_sync` "
+"rather than as an error response."
+msgstr ""
+"指向其他地方的 `status_url` 根本不会被调用，`status_error` 或 `proxy_sync` "
+"会说明原因。这些调用不跟随重定向，十秒后超时，失败会体现在 `status_error` 或 `proxy_sync` "
+"中，而不是作为错误响应返回。"
+
+#: ../operator/batches.md:135
 msgid ""
 "A model whose batch routes are all lab routes that are switched off is "
 "paused, not unavailable. A new batch for it is accepted, and its queued "
@@ -589,15 +800,15 @@ msgstr ""
 "批处理路由全部为已关闭实验室路由的模型处于暂停状态，而不是不可用。该模型的新批次会被接受，其排队的请求在某台机器打开之前不会被认领，一直等待。在开关关闭前刚被认领的请求会回到队列等待五分钟，其尝试会被退还，该模型既不会被暂缓，也不计为失败。只有当任何开关都无法给模型提供批处理路由时，例如其实验室路由的批处理选择禁止了它们，该模型才不可用，并像以前一样返回"
 " `batch_route_unavailable`。"
 
-#: ../operator/batches.md:75
+#: ../operator/batches.md:137
 msgid ""
 "The lab machine's proxy takes a GPU back by stopping the engine on it. It"
 " answers the requests that engine was serving, and new ones until it may "
 "start the engine again, with `503` and the error code `model_queued` plus"
-" a `Retry-After`, which batch work already treats as a wait, so the "
+" a `Retry-After`. Batch work already treats that as a wait, so the "
 "request goes back to the queue without spending an attempt. A connection "
 "the proxy drops without that answer is retried like any other upstream "
-"failure and spends an attempt. The gateway does not read a dropped "
+"failure and spends an attempt. The gateway doesn't read a dropped "
 "connection as a preemption, because an engine that crashes on one bad "
 "request would then retry that request forever."
 msgstr ""
@@ -605,28 +816,28 @@ msgstr ""
 "`503`、错误码 `model_queued` 和 `Retry-"
 "After`。批处理本来就把这种应答当作等待，因此请求会回到队列，不消耗尝试次数。代理未给出该应答就断开的连接会像其他上游故障一样重试，并消耗一次尝试。网关不把断开的连接视为抢占，否则一个因某个错误请求而崩溃的引擎会让该请求被无限重试。"
 
-#: ../operator/batches.md:77
+#: ../operator/batches.md:139
 msgid "Upgrading a deployment"
 msgstr "升级部署"
 
-#: ../operator/batches.md:79
+#: ../operator/batches.md:141
 msgid ""
 "A worker runs only the batch kinds it knows: claims, expiry, finalizing, "
 "validation, sealing and cleanup filter on a batch's surface, target and "
 "schema version in the database query. That filter exists from #1660 on, "
-"so a rolling upgrade is supported from a release that includes #1660. "
-"While both versions run:"
+"so you can upgrade with a rolling restart from any release that includes "
+"#1660. While both versions run:"
 msgstr ""
 "worker 只运行它认识的批次类型：认领、过期、收尾、校验、封存和清理都会在数据库查询中按批次的接口、目标和 schema 版本过滤。这个过滤从"
-" #1660 开始存在，因此从包含 #1660 的版本起支持滚动升级。两个版本同时运行期间："
+" #1660 开始存在，因此从任何包含 #1660 的版本都可以滚动重启升级。两个版本同时运行期间："
 
-#: ../operator/batches.md:81
+#: ../operator/batches.md:143
 msgid ""
 "an old process refuses a Messages-target create with `400`; retry it, or "
 "wait until every process runs the new version;"
 msgstr "旧进程会以 `400` 拒绝 Messages 目标的创建请求；请重试，或等到所有进程都运行新版本；"
 
-#: ../operator/batches.md:82
+#: ../operator/batches.md:144
 msgid ""
 "an old process ignores an `anthropic-version` header or "
 "`anthropic_version` field on a non-Messages batch, which the new version "
@@ -635,23 +846,23 @@ msgstr ""
 "旧进程会忽略非 Messages 批次上的 `anthropic-version` 请求头或 `anthropic_version` "
 "字段，而新版本会拒绝它们；"
 
-#: ../operator/batches.md:83
+#: ../operator/batches.md:145
 msgid ""
 "an old process still serves `/v1/messages/batches`, where the new version"
 " answers `410`; the new version drains the batches created there."
 msgstr "旧进程仍提供 `/v1/messages/batches`，而新版本对其返回 `410`；在那里创建的批次由新版本排空。"
 
-#: ../operator/batches.md:85
+#: ../operator/batches.md:147
 msgid ""
 "A release with a batch worker but without #1660 would run any batch it "
 "finds, Messages batches included, as chat completions, and nothing the "
 "new version does can stop or detect it. Upgrade from such a release, or "
-"from an unknown one, with every old process stopped:"
+"from one you can't identify, with every old process stopped:"
 msgstr ""
 "有批量 worker 但不含 #1660 的版本会把找到的任何批次（包括 Messages 批次）当作 Chat Completions "
-"运行，新版本既无法阻止也无法察觉。从这样的版本或未知版本升级时，必须先停掉所有旧进程："
+"运行，新版本既无法阻止也无法察觉。从这样的版本或你无法确定的版本升级时，必须先停掉所有旧进程："
 
-#: ../operator/batches.md:87
+#: ../operator/batches.md:149
 msgid ""
 "On the old version, turn `BATCH_ENABLED` off (Settings tab, or `python -m"
 " serving.config.manage set BATCH_ENABLED false`). Within about ten "
@@ -662,47 +873,47 @@ msgstr ""
 "set BATCH_ENABLED false`）。约十秒内，每个旧 worker 都会停止认领，并在日志中记录其批量 worker "
 "已禁用；正在运行的请求会完成或被交回。"
 
-#: ../operator/batches.md:88
+#: ../operator/batches.md:150
 msgid ""
 "Stop every old gateway process, replica and worker, and turn off whatever"
 " would restart one (restart policies, autoscaling, health-check "
 "replacement, deploy jobs)."
 msgstr "停止所有旧的网关进程、副本和 worker，并关闭任何会重新启动它们的机制（重启策略、自动扩缩容、健康检查替换、部署任务）。"
 
-#: ../operator/batches.md:89
+#: ../operator/batches.md:151
 msgid ""
 "Confirm none is left using your orchestrator's identity of each process "
 "(image, revision, release or deployment id). Neither a database client "
 "address nor the health endpoint shows the version."
 msgstr "用编排系统对每个进程的标识（镜像、修订、发布或部署 id）确认已没有残留。数据库客户端地址和健康检查端点都无法显示版本。"
 
-#: ../operator/batches.md:90
+#: ../operator/batches.md:152
 msgid ""
 "Wait until no session of the gateway's database user is left (the query "
 "in step 5 of [Rolling back](#rolling-back))."
 msgstr "等待网关数据库用户的会话全部结束（使用[回滚](#rolling-back)第 5 步中的查询）。"
 
-#: ../operator/batches.md:91
+#: ../operator/batches.md:153
 msgid "Start the new version. It keeps `BATCH_ENABLED` off."
 msgstr "启动新版本。它会保持 `BATCH_ENABLED` 关闭。"
 
-#: ../operator/batches.md:92
+#: ../operator/batches.md:154
 msgid ""
 "Once only the new version runs, confirmed as in step 3, turn "
 "`BATCH_ENABLED` on."
 msgstr "按第 3 步确认只有新版本在运行后，开启 `BATCH_ENABLED`。"
 
-#: ../operator/batches.md:94
+#: ../operator/batches.md:156
 msgid "Coming from a version without `BATCH_ROLE_CONCURRENCY_<ROLE>`:"
 msgstr "从没有 `BATCH_ROLE_CONCURRENCY_<ROLE>` 的版本升级时："
 
-#: ../operator/batches.md:96
+#: ../operator/batches.md:158
 msgid ""
 "`BATCH_MODEL_CONCURRENCY` now defaults to 64, but a stored value still "
 "applies: a deployment that saved the old default of 4 keeps 4."
 msgstr "`BATCH_MODEL_CONCURRENCY` 现在默认为 64，但已保存的值仍然有效：保存过旧默认值 4 的部署仍为 4。"
 
-#: ../operator/batches.md:97
+#: ../operator/batches.md:159
 msgid ""
 "`BATCH_USER_MAX_CONCURRENCY` is gone and ignored; "
 "`BATCH_ROLE_CONCURRENCY_<ROLE>` is the per-user batch limit."
@@ -710,13 +921,13 @@ msgstr ""
 "`BATCH_USER_MAX_CONCURRENCY` 已移除并会被忽略；`BATCH_ROLE_CONCURRENCY_<ROLE>` "
 "是单用户的批量限制。"
 
-#: ../operator/batches.md:98
+#: ../operator/batches.md:160
 msgid ""
 "`user_concurrency_<role>` and per-user concurrency overrides no longer "
 "limit batch requests."
 msgstr "`user_concurrency_<role>` 和单用户并发覆盖值不再限制批量请求。"
 
-#: ../operator/batches.md:100
+#: ../operator/batches.md:162
 msgid ""
 "`BATCH_EXPANSION_ENABLED` controls nothing. A leftover value is not shown"
 " on the Settings tab, cannot be set there and is warned about once at "
@@ -733,19 +944,20 @@ msgstr ""
 "/admin/config/BATCH_EXPANSION_ENABLED` 或 `python -m serving.config.manage"
 " reset BATCH_EXPANSION_ENABLED`），并取消设置该环境变量。"
 
-#: ../operator/batches.md:102
+#: ../operator/batches.md:164
 msgid "Rolling back"
 msgstr "回滚"
 
-#: ../operator/batches.md:104
+#: ../operator/batches.md:166
 msgid ""
-"Before starting an older version, drain with this version the batches the"
-" older one cannot run, and start the older one only once no process of "
-"this version is left. Which batches those are, and the query that lists "
-"them (the drain query), depends on the target version:"
-msgstr "启动旧版本之前，先用当前版本排空旧版本无法运行的批次，并且只在当前版本的进程全部消失后才启动旧版本。这些批次是哪些，以及列出它们的查询（排空查询），取决于目标版本："
+"An older version can't run every batch this one stores. Before you start "
+"it, let this version drain those batches, and start the older one only "
+"once no process of this version is left. Which batches need draining, and"
+" the query that lists them (the drain query), depends on the version you "
+"go back to:"
+msgstr "旧版本无法运行当前版本保存的所有批次。启动旧版本之前，先让当前版本排空这些批次，并且只在当前版本的进程全部消失后才启动旧版本。哪些批次需要排空，以及列出它们的查询（排空查询），取决于你要回退到的版本："
 
-#: ../operator/batches.md:106
+#: ../operator/batches.md:168
 msgid ""
 "To #1660 or later: Messages batches created through `/v1/batches`. That "
 "version neither runs nor expires them, though it can cancel and delete "
@@ -754,20 +966,20 @@ msgstr ""
 "回滚到 #1660 或之后的版本：通过 `/v1/batches` 创建的 Messages "
 "批次。该版本既不运行也不让它们过期，但可以取消和删除它们。"
 
-#: ../operator/batches.md:113
+#: ../operator/batches.md:175
 msgid ""
 "To a version before #1660: every batch that is not an inline chat batch, "
 "which it would run as chat completions."
 msgstr "回滚到 #1660 之前的版本：所有不是内联 Chat 批次的批次，该版本会把它们当作 Chat Completions 运行。"
 
-#: ../operator/batches.md:122
+#: ../operator/batches.md:184
 msgid ""
-"An empty result is not enough while this version still runs, because a "
+"An empty result isn't enough while this version still runs, because a "
 "create admitted a moment earlier can still store a batch. Follow every "
 "step:"
 msgstr "当前版本仍在运行时，查询结果为空还不够，因为片刻之前被接受的创建请求仍可能保存一个批次。请逐步执行："
 
-#: ../operator/batches.md:124
+#: ../operator/batches.md:186
 msgid ""
 "Set `BATCH_MIN_ROLE` to `admin` so no one else can create batches, and "
 "create none yourself. Other users' queued requests stop starting too, so "
@@ -778,7 +990,7 @@ msgstr ""
 "`admin`，让其他人无法创建批次，你自己也不要创建。其他用户排队的请求也会停止启动，所以要取消他们的批次，而不是等待。如果想让它们运行完，可以跳过这一步；第"
 " 6 步仍会发现期间新建的批次。"
 
-#: ../operator/batches.md:125
+#: ../operator/batches.md:187
 msgid ""
 "Cancel or let finish every batch the drain query lists (the admin "
 "**Batches** tab can cancel anyone's), and wait until it returns no rows; "
@@ -787,27 +999,27 @@ msgstr ""
 "取消或等待完成排空查询列出的每个批次（管理控制台的 **Batches** "
 "标签页可以取消任何人的批次），直到查询不再返回任何行；被取消的文件批次需要片刻才能封存。"
 
-#: ../operator/batches.md:126
+#: ../operator/batches.md:188
 msgid ""
 "Turn `BATCH_ENABLED` off. New batch requests now get `404`, but one "
 "already past its checks may still be reaching the database."
 msgstr "关闭 `BATCH_ENABLED`。新的批量请求现在会得到 `404`，但已经通过检查的请求可能仍在写入数据库的途中。"
 
-#: ../operator/batches.md:127
+#: ../operator/batches.md:189
 msgid ""
 "Stop every process of this version, every replica and worker, and keep "
 "them stopped (restart policies, autoscaling, health-check replacement, "
 "deploy jobs) until the final check. Don't start the older version yet."
 msgstr "停止当前版本的所有进程、副本和 worker，并在最后检查完成之前保持停止（重启策略、自动扩缩容、健康检查替换、部署任务）。此时还不要启动旧版本。"
 
-#: ../operator/batches.md:128
+#: ../operator/batches.md:190
 msgid ""
 "Confirm that no session of the gateway's database user is left, so every "
 "transaction has committed or rolled back. Run this as another user, or in"
 " your own session, which it leaves out; it must return no rows:"
 msgstr "确认网关数据库用户的会话已全部结束，即所有事务都已提交或回滚。请以另一个用户运行以下查询，或在你自己的会话中运行（查询会排除该会话）；它必须不返回任何行："
 
-#: ../operator/batches.md:138
+#: ../operator/batches.md:200
 msgid ""
 "A session can outlive its process while the server finishes a query or "
 "commit, or before it notices the connection is gone. Wait for it to end. "
@@ -817,7 +1029,7 @@ msgstr ""
 "会话可能比其进程活得更久：服务器可能还在完成某个查询或提交，或者尚未察觉连接已断开。请等待它结束。如果某个会话一直存在，而且你确定它的主机已经不运行网关，`pg_terminate_backend(pid)`"
 " 会结束它并回滚其事务。"
 
-#: ../operator/batches.md:139
+#: ../operator/batches.md:201
 msgid ""
 "Run the drain query again. Only if it returns no rows, start the older "
 "version. It keeps `BATCH_ENABLED` off; turn it on and restore "
@@ -826,7 +1038,7 @@ msgstr ""
 "再次运行排空查询。只有在它不返回任何行时，才启动旧版本。旧版本会保持 `BATCH_ENABLED` 关闭；确认只有旧版本在运行后，再开启它并恢复"
 " `BATCH_MIN_ROLE`。"
 
-#: ../operator/batches.md:141
+#: ../operator/batches.md:203
 msgid ""
 "The last check waits for a quiet database because each create is one "
 "transaction and only gateway processes write batches: once no gateway "
@@ -842,11 +1054,11 @@ msgstr ""
 "运行；之后的版本则会让它们永远得不到运行）。请重新启动当前版本，且只启动它，开启 `BATCH_ENABLED`，让其 worker "
 "运行或封存这些批次，取消它们或等待完成，然后重复第 3 到 6 步。"
 
-#: ../operator/batches.md:143
+#: ../operator/batches.md:205
 msgid "Once the older version runs:"
 msgstr "旧版本运行后："
 
-#: ../operator/batches.md:145
+#: ../operator/batches.md:207
 msgid ""
 "A release from #1660 up to, but not including, #1673 reads "
 "`BATCH_EXPANSION_ENABLED` again, off by default, so it refuses its newer "
@@ -855,13 +1067,13 @@ msgstr ""
 "从 #1660 到 #1673 之前的版本会重新读取 "
 "`BATCH_EXPANSION_ENABLED`，其默认关闭，因此在开启该设置之前会拒绝创建较新的批次类型；已接受的批次继续运行。"
 
-#: ../operator/batches.md:146
+#: ../operator/batches.md:208
 msgid ""
 "Any release from #1660 serves `/v1/messages/batches` again, showing only "
 "the batches stored through it."
 msgstr "从 #1660 起的任何版本都会重新提供 `/v1/messages/batches`，并且只显示通过它保存的批次。"
 
-#: ../operator/batches.md:147
+#: ../operator/batches.md:209
 msgid ""
 "A rollback rewrites no rows. A version before #1660 lists and purges "
 "batches of the newer kinds as if they were inline chat batches, and "

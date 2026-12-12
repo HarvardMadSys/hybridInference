@@ -39,7 +39,16 @@ LANG_PREFIXES = ("/zh_CN/",)
 
 # Directories under docs/ that hold no pages: conf.py's exclude_patterns, plus
 # the build's own inputs.
-NOT_PAGES = {"agents", "build", "gettext", "collaboration", "locale", "_extra", "_static", "_templates"}
+NOT_PAGES = {
+    "agents",
+    "build",
+    "gettext",
+    "collaboration",
+    "locale",
+    "_extra",
+    "_static",
+    "_templates",
+}
 
 
 def _pages() -> set[str]:

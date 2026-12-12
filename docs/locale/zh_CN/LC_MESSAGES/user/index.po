@@ -9,7 +9,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: HybridInference VERSION\n"
 "Report-Msgid-Bugs-To: EMAIL@ADDRESS\n"
-"POT-Creation-Date: 2026-12-12 03:41+0000\n"
+"POT-Creation-Date: 2026-12-12 04:03+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: zh_CN\n"
@@ -28,12 +28,11 @@ msgstr "用户指南"
 msgid ""
 "This guide is for you if someone has given you an account on a "
 "HybridInference gateway and you want to use it. You'll find out how to "
-"connect your tools, send batches of work, and build an application that "
-"creates API keys for its own users."
+"call its API, connect your tools, send batches of work, and build an "
+"application that creates API keys for its own users."
 msgstr ""
-"如果有人在某个 HybridInference "
-"网关上为你开了账号，而你想用起来，这份指南就是为你准备的。你会了解如何接入自己的工具、批量提交工作，以及如何构建一个能为它自己的用户创建 API "
-"key 的应用。"
+"如果有人在某个 HybridInference 网关上为你开了账号，而你想用起来，这份指南就是为你准备的。你会了解如何调用它的 "
+"API、接入自己的工具、批量提交工作，以及如何构建一个能为它自己的用户创建 API key 的应用。"
 
 #: ../user/index.md:8
 msgid ""
@@ -49,6 +48,14 @@ msgstr "如果你想"
 #: ../user/index.md
 msgid "Read"
 msgstr "请阅读"
+
+#: ../user/index.md
+msgid "Send your first request, and learn the endpoints, limits and errors"
+msgstr "发出第一个请求，并了解各个端点、限制和错误"
+
+#: ../user/index.md
+msgid "[Calling the API](api.md)"
+msgstr "[调用 API](api.md)"
 
 #: ../user/index.md
 msgid "Use the gateway from Claude Code"
@@ -76,9 +83,9 @@ msgstr "[为你的应用用户获取 API key](api-key-authorization.md)"
 
 #: ../user/index.md
 msgid "See and manage the members of your organization"
-msgstr "查看和管理你所在组织的成员"
+msgstr "查看和管理你所在机构的成员"
 
 #: ../user/index.md
 msgid "[Managing Your Organization](organizations.md)"
-msgstr "[管理你的组织](organizations.md)"
+msgstr "[管理你的机构](organizations.md)"
 

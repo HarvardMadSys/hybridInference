@@ -9,7 +9,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: HybridInference \n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-12 03:41+0000\n"
+"POT-Creation-Date: 2026-12-12 04:03+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: zh_CN\n"
@@ -26,36 +26,44 @@ msgstr "用户标签与 `unattended` 标签"
 
 #: ../operator/user-tags.md:3
 msgid ""
-"A user tag groups accounts and holds them to its own limits: a daily and "
-"a monthly cost quota, a model allowlist and a cap on concurrent requests."
-" Administrators add accounts by hand. A tag with an automatic rule also "
-"gains every account that sent requests in at least *K* of the last *N* "
-"hours. Manage tags under **Users → User tags** in the admin console, or "
-"through the [admin API](#admin-api)."
+"A user tag lets you hold a group of accounts to limits of its own: a "
+"daily and a monthly cost quota, a model allowlist and a cap on concurrent"
+" requests. This page shows administrators how those limits combine with "
+"an account's own, how automatic membership works, and which API manages "
+"tags."
 msgstr ""
-"用户标签把一组账户归在一起，并让它们遵守标签自己的限制：每日和每月费用额度、模型允许列表，以及并发请求上限。管理员可以手动添加账户。带自动规则的标签还会纳入在最近"
-" *N* 小时中至少有 *K* 小时发送过请求的每个账户。在管理控制台的 **Users → User tags** 下管理标签，或使用[管理 "
-"API](#admin-api)。"
+"用户标签让你给一组账户设定标签自己的限制：每日和每月费用额度、模型允许列表，以及并发请求上限。本页面向管理员，说明这些限制如何与账户自身的限制叠加、自动加入标签如何运作，以及用哪些"
+" API 管理标签。"
 
 #: ../operator/user-tags.md:5
 msgid ""
-"The gateway ships one tag with a rule, `unattended`. A person doesn't "
-"send requests every hour for twelve hours; a script, a cron job or a "
-"forgotten agent does. The tag has no limits until an administrator sets "
-"some, so at first it only labels accounts."
+"You add accounts to a tag by hand. A tag with an automatic rule also "
+"picks up every account that sent requests in at least *K* of the last *N*"
+" hours. Manage tags under **Users → User tags** in the admin console, or "
+"through the [admin API](#admin-api)."
 msgstr ""
-"网关自带一个带规则的标签：`unattended`。人不会连续十二个小时每小时都发请求；脚本、cron 任务或被遗忘的 agent "
-"才会。管理员设置限制之前，这个标签没有任何限制，因此起初它只是给账户打上标记。"
+"你可以手动把账户加入标签。带自动规则的标签还会纳入在最近 *N* 小时中至少有 *K* 小时发送过请求的每个账户。在管理控制台的 **Users "
+"→ User tags** 下管理标签，或使用[管理 API](#admin-api)。"
 
 #: ../operator/user-tags.md:7
+msgid ""
+"The gateway ships one tag with a rule, `unattended`. A person doesn't "
+"send requests every hour for twelve hours; a script, a cron job or a "
+"forgotten agent does. The tag has no limits until you set some, so at "
+"first it only labels accounts."
+msgstr ""
+"网关自带一个带规则的标签：`unattended`。人不会连续十二个小时每小时都发请求；脚本、cron 任务或被遗忘的 agent "
+"才会。在你设置限制之前，这个标签没有任何限制，因此起初它只是给账户打上标记。"
+
+#: ../operator/user-tags.md:9
 msgid "How limits combine"
 msgstr "限制如何组合"
 
-#: ../operator/user-tags.md:9
+#: ../operator/user-tags.md:11
 msgid ""
-"A tag's limits are ceilings. A member is held to the strictest of its own"
-" limit and the limits of every tag it carries:"
-msgstr "标签的限制是上限。成员受其自身限制与所带每个标签限制中最严格者的约束："
+"A tag's limits are ceilings. Each member is held to the strictest of its "
+"own limit and the limits of every tag it carries:"
+msgstr "标签的限制是上限。每个成员受其自身限制与所带每个标签限制中最严格者的约束："
 
 #: ../operator/user-tags.md
 msgid "Limit"
@@ -108,94 +116,131 @@ msgid ""
 "allowlists that share no model allow none."
 msgstr "只能使用每个标签允许列表中都有的模型，此外还要通过角色、已禁用模型、密钥和项目检查。没有允许列表的标签允许所有模型；彼此没有共同模型的允许列表则一个模型都不允许。"
 
-#: ../operator/user-tags.md:18
-msgid ""
-"A tag can only narrow what an account may do, so tags never conflict, and"
-" an automatic tag cannot loosen a limit an administrator set. To give a "
-"group more, raise the accounts' own limits."
-msgstr "标签只能收窄账户可做的事，因此标签之间不会冲突，自动标签也无法放宽管理员设置的限制。要给一组账户更多额度，请提高这些账户自身的限制。"
-
 #: ../operator/user-tags.md:20
 msgid ""
-"The limits apply to API keys, inference grants from the cloud agent, "
-"requests made on a user's behalf (`X-On-Behalf-Of`) and the console "
-"playground. Batch work obeys a tag's quotas and allowlist, but its "
-"concurrency is the batch scheduler's own per-role limit. `/v1/models` and"
-" the console's model pickers hide models a tag doesn't allow, and `GET "
-"/v1/key` and the usage dashboard report the tag's concurrency cap. A "
-"change applies at once in the process that made it and within 30 seconds "
-"in the others, when their cached auth lookups expire."
-msgstr ""
-"这些限制适用于 API 密钥、来自云端 agent 的推理授权、代表用户发出的请求（`X-On-Behalf-Of`）以及控制台 "
-"Playground。批量任务遵守标签的额度和允许列表，但其并发由批量调度器自己的按角色限制决定。`/v1/models` "
-"和控制台的模型选择器会隐藏标签不允许的模型，`GET /v1/key` "
-"和用量仪表盘会报告标签施加的并发上限。修改在发起修改的进程中立即生效，在其他进程中最迟 30 秒内生效，也就是其缓存的认证查询过期之时。"
+"A tag can only narrow what an account may do. That means tags never "
+"conflict, and an automatic tag can't loosen a limit an administrator set."
+" To give a group more, raise the accounts' own limits."
+msgstr "标签只能收窄账户可做的事。因此标签之间不会冲突，自动标签也无法放宽管理员设置的限制。要给一组账户更多额度，请提高这些账户自身的限制。"
 
 #: ../operator/user-tags.md:22
+msgid "Where the limits apply:"
+msgstr "这些限制适用于："
+
+#: ../operator/user-tags.md:24
+msgid ""
+"API keys, inference grants from the cloud agent, requests made on a "
+"user's behalf (`X-On-Behalf-Of`) and the console playground."
+msgstr "API 密钥、来自云端 agent 的推理授权、代表用户发出的请求（`X-On-Behalf-Of`）以及控制台 Playground。"
+
+#: ../operator/user-tags.md:25
+msgid ""
+"Batch work obeys a tag's quotas and allowlist, but its concurrency is the"
+" batch scheduler's own per-role limit."
+msgstr "批处理任务遵守标签的额度和允许列表，但其并发由批处理调度器自己的按角色限制决定。"
+
+#: ../operator/user-tags.md:26
+msgid ""
+"`/v1/models` and the console's model pickers hide models a tag doesn't "
+"allow, and `GET /v1/key` and the usage dashboard report the tag's "
+"concurrency cap."
+msgstr "`/v1/models` 和控制台的模型选择器会隐藏标签不允许的模型，`GET /v1/key` 和用量仪表盘会报告标签的并发上限。"
+
+#: ../operator/user-tags.md:28
+msgid ""
+"A change applies at once in the process that made it, and within 30 "
+"seconds in the others, when their cached auth lookups expire."
+msgstr "变更在做出变更的进程中立即生效，在其他进程中则在其缓存的认证查询过期时生效，最多 30 秒。"
+
+#: ../operator/user-tags.md:30
 msgid ""
 "Amounts are in the [ledger currency](accounting.md). A write names the "
-"currency it was read in and is refused (409) if the ledger currency has "
-"changed since. A quota stored in a currency the ledger has no rate for is"
-" enforced as 0 (no spend) until an administrator enters it again; the "
-"console flags such a tag."
+"currency it was read in, and it's refused (409) if the ledger currency "
+"has changed since. A quota stored in a currency the ledger has no rate "
+"for is enforced as 0 (no spend) until an administrator enters it again; "
+"the console flags such a tag."
 msgstr ""
 "金额以[账本币种](accounting.md)计。写入时须注明读取时的币种；如果账本币种此后已经改变，写入会被拒绝（409）。以账本没有汇率的币种保存的额度按"
 " 0（不允许支出）执行，直到管理员重新输入；控制台会标出这样的标签。"
 
-#: ../operator/user-tags.md:24
+#: ../operator/user-tags.md:32
 msgid "The automatic rule"
 msgstr "自动规则"
 
-#: ../operator/user-tags.md:26
+#: ../operator/user-tags.md:34
 msgid ""
 "A rule has a window of *N* hours (1–168) and a threshold of *K* active "
-"hours (1–*N*). Every ten minutes a job counts, for each account, the "
-"distinct rolling hours among the last *N* in which it has at least one "
-"row in `api_logs`, and gives the tag to every active account with at "
-"least *K*. Rows written by batch jobs don't count, because the gateway "
-"sends batch requests at its own pace. Service accounts are never matched,"
-" since they are unattended by design; to put a tag's limits on one, add "
-"the tag to it by hand. `unattended` defaults to 12 of 12."
-msgstr ""
-"规则有一个 *N* 小时的窗口（1–168）和 *K* 个活跃小时的阈值（1–*N*）。每十分钟，一个任务为每个账户统计最近 *N* "
-"个滚动小时中在 `api_logs` 里至少有一行记录的不同小时数，并把标签授予至少达到 *K* "
-"的每个活跃账户。批量任务写入的行不计入，因为批量请求由网关按自己的节奏发送。服务账户从不会被匹配，因为它们本来就是无人值守的；要让某个服务账户受标签限制，请手动给它添加该标签。`unattended`"
-" 默认为 12 中 12。"
+"hours (1–*N*). `unattended` defaults to 12 of 12."
+msgstr "规则有一个 *N* 小时的窗口（1–168）和一个 *K* 个活跃小时的阈值（1–*N*）。`unattended` 默认为 12 中取 12。"
 
-#: ../operator/user-tags.md:28
+#: ../operator/user-tags.md:36
 msgid ""
-"**Preview matches** in the editor shows whom another rule would match "
-"before you save it: *20 of 24* catches fewer heavy human users, and *1 of"
-" 6* catches anyone active in the last six hours. **Run rule now** runs a "
-"tag's rule at once. Only one run happens at a time across replicas: the "
-"job holds a PostgreSQL advisory lock, and a replica that can't take it "
+"Every ten minutes a job counts, for each account, the distinct rolling "
+"hours among the last *N* in which it has at least one row in `api_logs`. "
+"It gives the tag to every active account with at least *K*, with two "
+"exceptions:"
+msgstr ""
+"每十分钟，一个任务为每个账户统计：在最近 *N* 个滚动小时中，有多少个不同的小时在 `api_logs` 中至少有一行记录。它把标签赋给至少有 "
+"*K* 小时的每个活跃账户，但有两个例外："
+
+#: ../operator/user-tags.md:38
+msgid ""
+"Rows written by batch jobs don't count, because the gateway sends batch "
+"requests at its own pace."
+msgstr "批处理任务写入的行不计入，因为网关按自己的节奏发送批处理请求。"
+
+#: ../operator/user-tags.md:39
+msgid ""
+"Service accounts are never matched, since they're unattended by design. "
+"To put a tag's limits on one, add the tag to it by hand."
+msgstr "服务账户永远不会被匹配，因为它们本来就是无人值守的。要让标签的限制作用于服务账户，请手动为它添加标签。"
+
+#: ../operator/user-tags.md:41
+msgid ""
+"Before you save a different rule, **Preview matches** in the editor shows"
+" whom it would match: *20 of 24* catches fewer heavy human users, and *1 "
+"of 6* catches anyone active in the last six hours. **Run rule now** runs "
+"a tag's rule at once. Only one run happens at a time across replicas: the"
+" job holds a PostgreSQL advisory lock, and a replica that can't take it "
 "skips its turn."
 msgstr ""
-"编辑器中的 **Preview matches** 可在保存前显示另一条规则会匹配哪些账户：*20 of 24* 会少匹配一些重度人工用户，*1 "
-"of 6* 会匹配最近六小时内任何活跃过的账户。**Run rule now** "
+"在保存另一条规则之前，编辑器中的 **Preview matches** 会显示它将匹配哪些账户：*20 of 24* "
+"会少匹配一些重度人工用户，*1 of 6* 会匹配最近六小时内任何活跃过的账户。**Run rule now** "
 "会立即运行标签的规则。所有副本中同一时间只有一次运行：任务持有一个 PostgreSQL advisory lock，拿不到锁的副本跳过本轮。"
 
-#: ../operator/user-tags.md:30
+#: ../operator/user-tags.md:43
 msgid ""
-"The rule only adds members. Requests refused by the tag's own limits "
-"aren't logged, so a rule that also removed members would lift the limits "
-"from the very accounts they stopped. Removing a tag that has a rule keeps"
-" the membership as `dismissed`, which applies no limits; the rule gives "
-"the tag back only if the account's requests since the dismissal match "
-"again. Removing the dismissed marker as well (the × on a struck-through "
-"tag) forgets the dismissal, and adding the tag by hand makes any "
-"membership manual."
-msgstr ""
-"规则只会添加成员。被标签自身限制拒绝的请求不会记入日志，所以一条也会移除成员的规则，恰恰会解除那些被限制住的账户的限制。移除一个带规则的标签时，成员关系会保留为"
-" "
-"`dismissed`，它不施加任何限制；只有当账户在被移除之后的请求再次匹配时，规则才会把标签加回来。连同已移除标记一起删除（点击带删除线标签上的"
-" ×）会清除这次移除记录；手动添加该标签则会把任何成员关系变为手动。"
+"The rule only adds members, never removes them. Requests refused by the "
+"tag's own limits aren't logged, so a rule that also removed members would"
+" lift the limits from the very accounts they stopped."
+msgstr "规则只添加成员，从不移除成员。被标签自身限制拒绝的请求不会被记录，所以如果规则也移除成员，就会把限制从恰恰被它拦下的账户身上解除。"
 
-#: ../operator/user-tags.md:32
+#: ../operator/user-tags.md:45
+msgid "When you remove a tag that has a rule:"
+msgstr "当你移除一个带规则的标签时："
+
+#: ../operator/user-tags.md:47
+msgid ""
+"The membership is kept as `dismissed`, which applies no limits. The rule "
+"gives the tag back only if the account's requests since the dismissal "
+"match again."
+msgstr "成员关系会保留为 `dismissed`，不施加任何限制。只有当账户自移除以来的请求再次匹配时，规则才会把标签加回去。"
+
+#: ../operator/user-tags.md:48
+msgid ""
+"Removing the dismissed marker as well (the × on a struck-through tag) "
+"forgets the dismissal."
+msgstr "再移除 dismissed 标记（带删除线的标签上的 ×），就会忘掉这次移除。"
+
+#: ../operator/user-tags.md:50
+msgid "Adding the tag by hand makes any membership manual."
+msgstr "手动添加标签会让任何成员关系变为手动。"
+
+#: ../operator/user-tags.md:52
 msgid "Admin API"
 msgstr "管理 API"
 
-#: ../operator/user-tags.md:34
+#: ../operator/user-tags.md:54
 msgid ""
 "Every endpoint needs admin authentication (a console session or "
 "`ADMIN_TOKEN`), and every write is audited under a `user_tag.*` action."
@@ -302,7 +347,7 @@ msgstr "`POST /admin/user-tags/{name}/detect`"
 msgid "Run the rule now (409 when it is off)."
 msgstr "立即运行规则（规则关闭时返回 409）。"
 
-#: ../operator/user-tags.md:48
+#: ../operator/user-tags.md:68
 #, python-brace-format
 msgid ""
 "The tag fields are `quota_daily_cost` and `quota_monthly_cost` (with "
@@ -321,21 +366,21 @@ msgstr ""
 "`tags`。`GET /admin/users/{id}/detail` 返回账户的 `tag_memberships`（包括已移除的）和 "
 "`tag_limits`，即其生效标签合并后的限制。"
 
-#: ../operator/user-tags.md:50
+#: ../operator/user-tags.md:70
 msgid "Storage"
 msgstr "存储"
 
-#: ../operator/user-tags.md:52
+#: ../operator/user-tags.md:72
 msgid "Migration `0023_user_tags` adds two tables and seeds `unattended`:"
 msgstr "迁移 `0023_user_tags` 新增两张表，并预置 `unattended`："
 
-#: ../operator/user-tags.md:54
+#: ../operator/user-tags.md:74
 msgid ""
 "`user_tags`: one row per tag with its limits (`NULL` for none) and rule; "
 "`system` marks a built-in tag."
 msgstr "`user_tags`：每个标签一行，包含其限制（`NULL` 表示无）和规则；`system` 标记内置标签。"
 
-#: ../operator/user-tags.md:55
+#: ../operator/user-tags.md:75
 msgid ""
 "`user_tag_members`: `(user_id, tag)` with `source` (`manual`, `auto` or "
 "`dismissed`), `assigned_at` and `assigned_by` (the administrator's user "
@@ -346,13 +391,13 @@ msgstr ""
 "`dismissed`）、`assigned_at` 和 `assigned_by`（管理员的用户 id；由规则添加时为 "
 "`NULL`）。账户或标签被删除时，成员关系随之删除。"
 
-#: ../operator/user-tags.md:57
+#: ../operator/user-tags.md:77
 msgid ""
-"The auth lookups join an account's applied tags in the same query and "
-"fold their limits into the row "
+"Tags add little to request time. The auth lookups join an account's "
+"applied tags in the same query and fold their limits into the row "
 "([`serving.user_tags`](https://github.com/HarvardMadSys/hybridInference/blob/dev/apps/backend/serving/user_tags.py))."
 " For an account without tags this costs one primary-key probe."
 msgstr ""
-"认证查询在同一条 SQL "
-"中关联账号的生效标签，并把它们的限制合并进结果行（[`serving.user_tags`](https://github.com/HarvardMadSys/hybridInference/blob/dev/apps/backend/serving/user_tags.py)）。对没有标签的账号，代价是一次主键探查。"
+"标签几乎不增加请求耗时。认证查询在同一条 SQL "
+"中关联账户的生效标签，并把它们的限制合并进结果行（[`serving.user_tags`](https://github.com/HarvardMadSys/hybridInference/blob/dev/apps/backend/serving/user_tags.py)）。对没有标签的账户，代价是一次主键探查。"
 

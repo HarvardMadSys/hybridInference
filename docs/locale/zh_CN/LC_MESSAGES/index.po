@@ -3,7 +3,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version:  HybridInference\n"
 "Report-Msgid-Bugs-To: EMAIL@ADDRESS\n"
-"POT-Creation-Date: 2026-12-12 03:41+0000\n"
+"POT-Creation-Date: 2026-12-12 04:03+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: zh_CN\n"
@@ -18,31 +18,31 @@ msgstr ""
 msgid "User Guide"
 msgstr "用户指南"
 
-#: ../index.rst:89
+#: ../index.rst:90
 msgid "Operator Guide: Getting Started"
 msgstr "运维指南：入门"
 
-#: ../index.rst:98
+#: ../index.rst:99
 msgid "Operator Guide: Models and Routing"
 msgstr "运维指南：模型与路由"
 
-#: ../index.rst:108
+#: ../index.rst:109
 msgid "Operator Guide: Accounts and Access"
 msgstr "运维指南：账号与访问"
 
-#: ../index.rst:118
+#: ../index.rst:119
 msgid "Operator Guide: Running a Gateway"
 msgstr "运维指南：运行网关"
 
-#: ../index.rst:131
+#: ../index.rst:132
 msgid "Operator Guide: Understanding Your Users"
 msgstr "运维指南：了解你的用户"
 
-#: ../index.rst:141
+#: ../index.rst:142
 msgid "Developer Guide"
 msgstr "开发者指南"
 
-#: ../index.rst:155
+#: ../index.rst:156
 msgid "Reference"
 msgstr "参考"
 

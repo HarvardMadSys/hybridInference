@@ -1,16 +1,22 @@
 # OpenInfra
 
-OpenInfra is a public console page, `/openinfra`, with live metrics from the GPU
-hosts and inference engines a deployment runs itself: GPU utilization, memory,
-power, temperature and interconnect; host CPU and memory; and each SGLang or
-vLLM engine's queue, KV cache, prefix-cache hits, throughput and latencies.
-Metrics are sampled every second, with history from 15 minutes to 7 days.
-The page also shows the requests and tokens served in the last hour and day,
-and the token counts and latencies of recent requests, but never prompts,
-completions, addresses or request ids.
+If your deployment runs its own GPU hosts, OpenInfra lets you show the world how
+they're doing. It's a public console page, `/openinfra`, with live metrics from
+the GPU hosts and inference engines you run yourself:
 
-OpenInfra is off by default. Collecting and publishing are turned on
-separately, so a deployment can collect before it publishes.
+- GPU utilization, memory, power, temperature and interconnect;
+- host CPU and memory;
+- each SGLang or vLLM engine's queue, KV cache, prefix-cache hits, throughput
+  and latencies.
+
+Metrics are sampled every second, with history from 15 minutes to 7 days. The
+page also shows the requests and tokens served in the last hour and day, and the
+token counts and latencies of recent requests, but never prompts, completions,
+addresses or request ids. This page shows operators how to turn it on, run a
+reporter on each GPU host, and look after the data it keeps.
+
+OpenInfra is off by default. You turn on collecting and publishing separately,
+so you can collect for a while before you publish.
 
 ## How the data gets there
 
@@ -26,11 +32,12 @@ GPU host: reporter ──POST /internal/openinfra/ingest──▶ edge ──▶
 browser ──/openinfra──▶ console page ──GET /public-openinfra, /public-openinfra/history──▶ gateway
 ```
 
-The GPU hosts need only outbound HTTPS: the gateway never connects to them. A
-reporter can post to any address that reaches the gateway, the public site or
-the backend's address on a private network, since the console only relays the
-ingest route (see [The Public Path Table](../developer/public-path-table.md)). The routing
-engine does not read these metrics.
+The GPU hosts need only outbound HTTPS, because the gateway never connects to
+them. A reporter can post to any address that reaches the gateway, the public
+site or the backend's address on a private network, since the console only
+relays the ingest route (see [The Public Path
+Table](../developer/public-path-table.md)). The routing engine doesn't read
+these metrics.
 
 ## Turning it on
 
@@ -47,8 +54,8 @@ engine does not read these metrics.
    answer. Without the flag they answer `404` and the page says "OpenInfra is
    not published for this site".
 
-The OpenInfra settings are in **Admin → Settings → Integrations** and apply
-within seconds:
+You'll find the OpenInfra settings in **Admin → Settings → Integrations**. They
+apply within seconds:
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -59,26 +66,27 @@ within seconds:
 | `OPENINFRA_RETENTION_DAYS` | `7` | Days the per-second samples and request events stay in the database; `0` keeps everything. See [Retention and weekly archives](#retention-and-weekly-archives) |
 | `OPENINFRA_DELETE_UNARCHIVED` | off | Delete rows past the retention even without an archive directory |
 
-An engine that stops reporting stays on the page as offline until you retire
-its id. Both engine settings take the names and ids the reporters send, as the
-export lists them, not the alias the page may show in their place (see the
-node configuration below).
+An engine that stops reporting stays on the page as offline until you retire its
+id. Both engine settings take the names and ids the reporters send, as the
+export lists them, not the alias the page may show in their place (see the node
+configuration below).
 
 ### Pointing another deployment at this page
 
 A fleet reports to one gateway. Another deployment of the same fleet, such as a
 staging site, can link to that gateway's page instead of collecting its own
-copy: set `OPENINFRA_PUBLIC_URL` in its console (frontend container)
-environment to the page's HTTPS address, such as
-`https://gateway.example.org/openinfra`, and recreate the console. Its header
-and footer then link there in a new tab, and its `/openinfra` redirects there.
-It needs neither the `features.openinfra` flag nor an ingest token. A URL that
-is not HTTPS, or that contains credentials, is ignored with a warning.
+copy. Set `OPENINFRA_PUBLIC_URL` in its console (frontend container) environment
+to the page's HTTPS address, such as `https://gateway.example.org/openinfra`,
+and recreate the console. Its header and footer then link there in a new tab,
+and its `/openinfra` redirects there.
+
+That deployment needs neither the `features.openinfra` flag nor an ingest token.
+A URL that isn't HTTPS, or that contains credentials, is ignored with a warning.
 
 ## Running a reporter on a GPU host
 
 The reporter, `ops/openinfra/reporter.py`, uses only the Python standard
-library, so the host's system Python runs it. It needs `nvidia-smi`. Copy
+library, so the host's system Python can run it. It needs `nvidia-smi`. Copy
 `ops/openinfra/` to the host and write a node configuration, starting from
 `ops/openinfra/node.example.json`:
 
@@ -99,12 +107,13 @@ library, so the host's system Python runs it. It needs `nvidia-smi`. Copy
 | `sglang[].on_demand_url` | For an engine a proxy starts on demand: that proxy's model list, `GET /v1/models`. See "On-demand engines" below |
 | `sglang[].on_demand_model` | The engine's model id in that list, such as `BAAI/bge-m3` |
 
-An engine the reporter finds without the `sglang` key has no id of its own: a
+An engine the reporter finds without the `sglang` key has no id of its own. A
 local SGLang, or one that `SGLANG_METRICS_URL` names, is called by its scrape
-URL, and one that `--sglang-url` names by `<node_id>:<host>:<port>`. The page
-never shows an engine's id, name or model that looks like an address (a URL,
-user information, an IP address, or a port after a host): it shows the
-engine's alias in its place, `engine-` and 12 hex digits of a hash keyed by
+URL, and one that `--sglang-url` names by `<node_id>:<host>:<port>`.
+
+The page never shows an engine's id, name or model that looks like an address (a
+URL, user information, an IP address, or a port after a host). It shows the
+engine's alias in its place: `engine-` and 12 hex digits of a hash keyed by
 `API_KEY_SECRET`, the same in every process and after a restart. The database
 keeps what the reporter sent, so the engine's history goes on under the same
 alias. To show names of your choosing, list the host's engines in the node
@@ -117,11 +126,12 @@ OPENINFRA_URL=https://gateway.example.org OPENINFRA_TOKEN=... \
   python3 reporter.py --config node.json --once
 ```
 
-`ops/openinfra/openinfra-reporter.service` runs the reporter under systemd, and
-its header lists the install commands. The unit reads `OPENINFRA_URL`,
-`OPENINFRA_TOKEN` and `OPENINFRA_NODE_CONFIG` from `/etc/openinfra/reporter.env`
-(template: `ops/openinfra/reporter.env.example`). Keep that file readable only
-by root and the reporter's group, because it holds the token.
+Then install the service. `ops/openinfra/openinfra-reporter.service` runs the
+reporter under systemd, and its header lists the install commands. The unit
+reads `OPENINFRA_URL`, `OPENINFRA_TOKEN` and `OPENINFRA_NODE_CONFIG` from
+`/etc/openinfra/reporter.env` (template: `ops/openinfra/reporter.env.example`).
+Keep that file readable only by root and the reporter's group, because it holds
+the token.
 
 What each source needs:
 
@@ -192,19 +202,21 @@ What each source needs:
   model that failed to start, died or still holds its port reads as offline,
   as does one whose proxy does not answer.
 
-The reporter gives each engine figure the same meaning on SGLang and vLLM.
-Token rates come from counters that move as each step runs: vLLM's own, and
-SGLang's `realtime_tokens_total` and (from 0.5.20)
-`prefill_effective_tokens_total`, because SGLang's per-request counters move
-only when a request ends. Latencies, request shapes, the cache hit rate and
-retractions (vLLM's preemptions) cover each second alone; a second without any
-is blank, not the average since the engine started. The speculative accept
-length counts the bonus token on both.
+The reporter gives each engine figure the same meaning on SGLang and vLLM:
+
+- Token rates come from counters that move as each step runs: vLLM's own, and
+  SGLang's `realtime_tokens_total` and (from 0.5.20)
+  `prefill_effective_tokens_total`, because SGLang's per-request counters move
+  only when a request ends.
+- Latencies, request shapes, the cache hit rate and retractions (vLLM's
+  preemptions) cover each second alone. A second without any is blank, not the
+  average since the engine started.
+- The speculative accept length counts the bonus token on both.
 
 The reporter sends a `curl` User-Agent, because some edges refuse Python's
-default; `OPENINFRA_USER_AGENT` overrides it. Command-line flags can replace
-the configuration file: `--dashboard` (the gateway address), `--token`,
-`--node-id` and the others that `--help` lists.
+default; `OPENINFRA_USER_AGENT` overrides it. Command-line flags can replace the
+configuration file: `--dashboard` (the gateway address), `--token`, `--node-id`
+and the others that `--help` lists.
 
 ## The ingest API
 
@@ -267,15 +279,17 @@ the configuration file: `--dashboard` (the gateway address), `--token`,
 
 ## What the page reads
 
-The reads need no authentication, return only what the page shows, and answer
-`404` unless the deployment publishes OpenInfra. Of each host, GPU and engine
-they list named fields, never the stored row, so whatever else a reporter sends,
-such as a host's `metadata`, a GPU's `uuid` and `processes` or an engine's
-`endpoint`, stays in the database. An engine's `id`, `name` and model are
-listed, its alias in place of any that looks like an address (see the node
-configuration above). However many people ask, the gateway computes the
-dashboard at most once every 5 seconds and a history window at most once per
-point spacing (up to 30 seconds), and sends a matching `Cache-Control`.
+The page's reads need no authentication, return only what the page shows, and
+answer `404` unless the deployment publishes OpenInfra. Of each host, GPU and
+engine they list named fields, never the stored row. So whatever else a reporter
+sends, such as a host's `metadata`, a GPU's `uuid` and `processes` or an
+engine's `endpoint`, stays in the database. An engine's `id`, `name` and model
+are listed, with its alias in place of any that looks like an address (see the
+node configuration above).
+
+However many people ask, the gateway computes the dashboard at most once every 5
+seconds and a history window at most once per point spacing (up to 30 seconds),
+and sends a matching `Cache-Control`.
 
 - `GET /public-openinfra`: the fleet's state (`healthy`, `busy`, `degraded` or
   `offline`), fleet-wide figures, every host, GPU and engine (engines under
@@ -327,48 +341,56 @@ point spacing (up to 30 seconds), and sends a matching `Cache-Control`.
   sent as `Cache-Control: private`. To change the password, see
   [Changing a shared token](deployment.md#changing-a-shared-token).
 
-  The deployment's analytics counter never runs on this page. A page that runs
-  it asks for no password and sends or keeps none. It drops a kept one when it
-  loads, again when the browser shows it from its back-forward cache, and
-  again when Chrome activates it after prerendering it, when the tab's own
-  sessionStorage replaces the copy the prerendered page ran against. Each time
-  it does so before any handler the counter added on the page's window or
-  document for the `resume`, `visibilitychange`, `pageshow` or
-  `prerenderingchange` event runs, and so before `pagereveal`, which follows
-  them. It also keeps from the counter's handlers on the window the `storage`
-  events for the tab's sessionStorage, which Chrome delivers to a restored page
-  with what later pages in the tab kept there. None of this reaches past the
-  page's own window and document: a frame the counter creates gets its own
-  copies of those events. Nor does it hold back a timer the counter set before
-  the page was cached or activated, which runs when the browser chooses;
-  Chrome runs one set as the page was hidden or frozen only after `resume`,
-  `visibilitychange` and `pageshow`, once the password is gone. This is a
-  backstop against handlers the counter adds, not against a counter that
-  tampers with the page, which can undo all of it. By default Chrome restores
-  no page served `no-store`, as the console's are. And when this page keeps the
-  password, it posts a message that carries nothing on a BroadcastChannel that
-  every page running the counter holds open. Chrome evicts a page from its
-  back-forward cache when such a message reaches it there, so the tab loads
-  that page afresh when the visitor returns to it, and the load drops the
-  password before the counter can be added.
+The page keeps the password away from the deployment's analytics counter. The
+counter never runs on this page, and a page that runs it asks for no password
+and sends or keeps none. Such a page drops a kept password at three moments:
 
-Administrators can download the data with the **Export** button on the page, or
-with `GET /admin/openinfra/export?days=30&grain=60` (1 to 30 days): one JSON file
-with the identities, the served totals and the history, its engines under the
-ids and names the reporters sent rather than their aliases. `grain` takes the
-history's spacings in seconds; without it (or with `auto`) the points are an
-hour apart. The button starts from the granularity the charts are drawn at.
-An export has at most 86,400 points a series (400 past that) and needs no
-password. Points finer than 20 minutes come from the per-second samples, so
+- when it loads;
+- when the browser shows it from its back-forward cache;
+- when Chrome activates it after prerendering it, when the tab's own
+  sessionStorage replaces the copy the prerendered page ran against.
+
+Each time, it does so before any handler the counter added on the page's window
+or document for the `resume`, `visibilitychange`, `pageshow` or
+`prerenderingchange` event runs, and so before `pagereveal`, which follows them.
+It also keeps from the counter's handlers on the window the `storage` events for
+the tab's sessionStorage, which Chrome delivers to a restored page with what
+later pages in the tab kept there.
+
+These measures have limits. None of them reaches past the page's own window and
+document: a frame the counter creates gets its own copies of those events. Nor
+do they hold back a timer the counter set before the page was cached or
+activated, which runs when the browser chooses; Chrome runs one set as the page
+was hidden or frozen only after `resume`, `visibilitychange` and `pageshow`,
+once the password is gone. This is a backstop against handlers the counter adds,
+not against a counter that tampers with the page, which can undo all of it.
+
+Two more things keep the password out of a restored page. By default Chrome
+restores no page served `no-store`, as the console's are. And when this page
+keeps the password, it posts a message that carries nothing on a
+BroadcastChannel that every page running the counter holds open. Chrome evicts a
+page from its back-forward cache when such a message reaches it there, so the
+tab loads that page afresh when the visitor returns to it, and the load drops
+the password before the counter can be added.
+
+As an administrator, you can download the data with the **Export** button on the
+page, or with `GET /admin/openinfra/export?days=30&grain=60` (1 to 30 days). You
+get one JSON file with the identities, the served totals and the history, its
+engines under the ids and names the reporters sent rather than their aliases.
+
+`grain` takes the history's spacings in seconds; without it (or with `auto`) the
+points are an hour apart. The button starts from the granularity the charts are
+drawn at. An export has at most 86,400 points a series (400 past that) and needs
+no password. Points finer than 20 minutes come from the per-second samples, so
 they reach back only `OPENINFRA_RETENTION_DAYS`. The API answers whether or not
 the page is published.
 
-Administrators read the history at any of those spacings, one-second points
-included, with `GET /admin/openinfra/history?hours=24&grain=1&node=` as their
-session and without the password. The windows, `node`, the limit of 86,400
-points a series and the engines' aliases are the public read's. The page reads
-every granularity an administrator chooses there, and the API too answers
-whether or not the page is published.
+Administrators can also read the history at any of those spacings, one-second
+points included, with `GET /admin/openinfra/history?hours=24&grain=1&node=`,
+using their session and no password. The windows, `node`, the limit of 86,400
+points a series and the engines' aliases are the same as for the public read.
+The page uses this API for every granularity an administrator chooses there, and
+it too answers whether or not the page is published.
 
 ## Storage
 
@@ -388,39 +410,40 @@ The snapshots go to the `openinfra_*` tables:
   it. They are the page's recent requests, not a history, so a weekly archive
   holds only those still kept when it is written.
 
-A sample row takes about 200 bytes for a GPU and 400 for an engine, index
-included, so a host with eight GPUs and two engines adds about 200 MB a day, or
-1.5 GB over the default 7-day retention. Rollups add a few megabytes a year per
-host and are kept.
+Plan for the samples when you size the database. A sample row takes about 200
+bytes for a GPU and 400 for an engine, index included, so a host with eight GPUs
+and two engines adds about 200 MB a day, or 1.5 GB over the default 7-day
+retention. Rollups add a few megabytes a year per host and are kept.
 
 ## Retention and weekly archives
 
-The job that refreshes the rollups also deletes samples and request events
-older than `OPENINFRA_RETENTION_DAYS`, but only once their week is archived.
-Live rows and rollups are kept, so the 24-hour and 7-day views reach back past
-the retention.
+The job that refreshes the rollups also deletes samples and request events older
+than `OPENINFRA_RETENTION_DAYS`, but only once their week is archived. Live rows
+and rollups are kept, so the 24-hour and 7-day views reach back past the
+retention.
 
-The archives go to `OPENINFRA_ARCHIVE_DIR`, an environment variable rather than
-an Admin setting because it is a path on the gateway's own filesystem. Docker
-Compose sets it to `/app/var/data/openinfra-archive`, which is
-`var/data/openinfra-archive` in the deployment's checkout. Set it to an empty
-value in the overlay to turn archiving off; then nothing is deleted unless
-`OPENINFRA_DELETE_UNARCHIVED` is on. With more than one replica, point it at
-storage they all share, or run one gateway: the job runs on whichever replica
-holds its lock.
+The archives go to `OPENINFRA_ARCHIVE_DIR`. It's an environment variable rather
+than an Admin setting because it's a path on the gateway's own filesystem.
+Docker Compose sets it to `/app/var/data/openinfra-archive`, which is
+`var/data/openinfra-archive` in the deployment's checkout.
+
+- To turn archiving off, set it to an empty value in the overlay. Then nothing
+  is deleted unless `OPENINFRA_DELETE_UNARCHIVED` is on.
+- With more than one replica, point it at storage they all share, or run one
+  gateway: the job runs on whichever replica holds its lock.
 
 At seven minutes past every hour, the archive job writes each week that ended
 (Monday 00:00 UTC) more than an hour ago to a directory named for its Monday,
 such as `<OPENINFRA_ARCHIVE_DIR>/2026-11-16/`. The directory holds one
 gzip-compressed CSV per table, with a header row, and a `manifest.json` that
-lists each file's rows and bytes. It appears only when complete, because it is
-written under a hidden name first, and is then recorded in `openinfra_archives`.
-A week of a host with eight GPUs and two engines compresses to about 200 MB;
-move old weeks elsewhere as you would any backup.
+lists each file's rows and bytes. It's written under a hidden name first, so it
+appears only when complete, and is then recorded in `openinfra_archives`. A week
+of a host with eight GPUs and two engines compresses to about 200 MB; move old
+weeks elsewhere as you would any backup.
 
-`python -m serving.openinfra.archive` lists the weeks archived so far. With
-`--run`, it refreshes the rollups, archives and deletes once, as the jobs do.
-Run it where the gateway runs, with its `DB_*` settings and
+To see the weeks archived so far, run `python -m serving.openinfra.archive`.
+With `--run`, it refreshes the rollups, archives and deletes once, as the jobs
+do. Run it where the gateway runs, with its `DB_*` settings and
 `OPENINFRA_ARCHIVE_DIR`.
 
 The files are plain CSV. Times are milliseconds since the Unix epoch, and a

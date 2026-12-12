@@ -1,16 +1,17 @@
 # Organizations
 
-This page is for an operator whose gateway serves the members of a university
-or a company through [single sign-on](sso.md), and who wants that organization
-to see and manage its own members. After reading it you can make an
-organization, name its administrators and set its limits, and you know what
-its administrators see and can change. You can also suspend an organization,
-restore it and delete it.
+If your gateway serves the people of a university or a company through
+[single sign-on](sso.md), you can give that organization a place of its own,
+where its administrators see and manage their members. This page shows you how
+to create an organization, name its administrators and set its limits, and how
+to suspend, restore or delete it. What the organization's administrators see
+and can change is on [Managing Your Organization](../user/organizations.md),
+the page written for them.
 
-A deployment that has no organization behaves as it did before, with one
+A deployment without organizations behaves as it did before, with one
 exception: an account can connect an organization account under
-**Settings → Single sign-on** only when its own email is in the `domains` of
-the provider. [Single Sign-On](sso.md) describes this rule.
+**Settings → Single sign-on** only when its own email is in the provider's
+`domains`. [Single Sign-On](sso.md) describes this rule.
 
 ## What an organization is
 
@@ -18,82 +19,81 @@ An organization is a record of its own in the gateway. It owns one or more SSO
 connections and the accounts of its members. An SSO connection is one entry of
 `SSO_PROVIDERS`, the provider that [Single Sign-On](sso.md) describes.
 
-- **A member** is an account that has an email in the `domains` of an SSO
-  connection of the organization, and an organization account of that
+- **A member** is an account that has an email in the `domains` of one of the
+  organization's SSO connections, and an organization account of that
   connection linked to it. An account becomes a member at its first sign-in
   through the connection, when its owner connects the organization account
   under **Settings → Single sign-on**, or when you attach the connection to
   the organization.
-- **An organization administrator** is a member that you give that role. It
-  sees the usage of the members and manages them. The role gives no access to
-  **Admin**, and the `admin` role gives no role in an organization.
+- **An organization administrator** is a member you give that role. They see
+  the members' usage and manage them. The role gives no access to **Admin**,
+  and the `admin` role gives no role in an organization.
 - **An account is in one organization at most, and so is an SSO connection.**
   A person who also wants a personal account registers a second account with
   another email.
 
 A membership ends when the account is deleted permanently, or when you delete
-the organization. The members stay when you detach an SSO connection, and when
-the email of an account changes later.
+the organization. Members stay members when you detach an SSO connection, and
+when an account's email changes later.
 
 ### How a member signs in
 
 A member signs in through single sign-on only. The organization owns the
-account, so its identity provider decides who can sign in.
+account, so its identity provider decides who gets in.
 
 - When an account becomes a member, the gateway removes its password and its
-  password reset links. This includes the accounts that become members when
-  you attach a connection. They sign in through the connection from then on.
+  password reset links. That includes accounts that become members when you
+  attach a connection: from then on they sign in through the connection.
 - When you attach a connection, the sessions of the accounts that become
-  members end. A person whom the identity provider has disabled is not left
+  members end, so a person the identity provider has disabled isn't left
   signed in. An account that becomes a member at a sign-in or a link keeps
   that session.
-- A member signs in only through an SSO connection of its organization. An
-  organization account of another connection does not sign it in, also one
-  that the account linked before it became a member, and the account cannot
-  link one. The sign-in page then gets `sso_error=organization_connection`.
-  A member also confirms a sensitive action only at a connection of its
+- A member signs in only through an SSO connection of their organization. An
+  organization account of another connection doesn't sign them in, even one
+  the account linked before it became a member, and the account can't link
+  one. The sign-in page then gets `sso_error=organization_connection`. A
+  member also confirms a sensitive action only at a connection of their
   organization.
-- A member cannot set a password, in **Settings** or with a reset link, and a
-  phone code does not sign it in.
-- An account with the `admin` role is the exception. It keeps its password and
-  every way in, so that it can sign in when the identity provider is not
-  available. An address in `ADMIN_EMAILS` counts when the account has the
-  role. The account gets it at the next start of the gateway or at its next
-  sign-in or token refresh, while its role is still `free` and its address is
-  verified. With `ADMIN_TWO_FACTOR_REQUIRED` on it also needs an authenticator
-  first, which a member cannot add without a password: give a member the role
-  on the host with `ops/admin/create_admin.py`, after which it can set a
-  password and add one.
-- An API key is not a sign-in. The keys of a member work until the member is
-  removed or a key is revoked.
+- A member can't set a password, in **Settings** or with a reset link, and a
+  phone code doesn't sign them in.
+- An API key isn't a sign-in. A member's keys work until the member is removed
+  or a key is revoked.
 - `python -m serving.auth.reset_password` refuses a member too.
 
-A person who registered with a password and connected the organization account
-later is told about this:
+An account with the `admin` role is the exception. It keeps its password and
+every way in, so that it can still sign in when the identity provider is down.
+An address in `ADMIN_EMAILS` counts once the account has the role. The account
+gets it at the next start of the gateway, or at its next sign-in or token
+refresh, while its role is still `free` and its address is verified. With
+`ADMIN_TWO_FACTOR_REQUIRED` on, it also needs an authenticator first, which a
+member can't add without a password. So give a member the role on the host with
+`ops/admin/create_admin.py`; after that, they can set a password and add one.
+
+A person who registered with a password and connects the organization account
+later is told what's happening:
 
 - Before the connection, the console says that the account will sign in
-  through the organization only and that its password is removed.
+  through the organization only, and that its password is removed.
 - After a failed password sign-in with an address of the organization, the
-  sign-in page says that the accounts of the organization must sign in through
-  single sign-on, and offers that sign-in. The page says this for each address
-  of the domain, also for one that has no account.
-- A member who asks for a reset link gets an email that says how the account
-  signs in, in place of the link.
+  sign-in page says that the organization's accounts must sign in through
+  single sign-on, and offers that sign-in. It says this for every address in
+  the domain, even one that has no account.
+- A member who asks for a reset link gets an email that explains how the
+  account signs in, instead of the link.
 
-This is not undone. A member stays a member when you detach the connection,
-and its account stays without a password. Check the `domains` of a connection
+This can't be undone. A member stays a member when you detach the connection,
+and their account stays without a password. Check a connection's `domains`
 before you attach it.
 
-Attach each SSO connection that answers for the email domains of an
-organization. When you detach the last connection of an organization, its
-members cannot sign in to the console until you attach one again. Their API
-keys keep working.
+Attach every SSO connection that answers for the organization's email
+domains. If you detach an organization's last connection, its members can't
+sign in to the console until you attach one again. Their API keys keep working.
 
-### What a member can do with its own account
+### What a member can do with their own account
 
-The organization's identity provider decides who signs in to the account of a
-member, and the organization's administrators decide what happens to it. The
-gateway handles each action a member can take on its own account this way:
+The organization's identity provider decides who signs in to a member's
+account, and the organization's administrators decide what happens to it. Here
+is how the gateway handles each action members can take on their own account:
 
 | Action | For a member |
 |---|---|
@@ -112,20 +112,20 @@ gateway handles each action a member can take on its own account this way:
 | API keys, projects | Allowed. The organization sees the keys by name and can revoke one |
 | Sign out, switch accounts | Allowed |
 
-An account with the `admin` role is not held to these rules.
+None of these rules applies to an account with the `admin` role.
 
 ## Set an organization up
 
-Do these steps on the **Organizations** tab of the Admin console, or call
-the Admin API. Each call takes `Authorization: Bearer <token>`. The token is
-`ADMIN_TOKEN`, or the access token of an administrator's console session,
-which `POST /auth/login` returns as `access_token`.
+You can do each step on the **Organizations** tab of the Admin console, or with
+the Admin API. Every API call takes `Authorization: Bearer <token>`, where the
+token is `ADMIN_TOKEN` or the access token of an administrator's console
+session (`POST /auth/login` returns it as `access_token`).
 
 1. **Connect the identity provider** as [Single Sign-On](sso.md) describes,
    and note the `id` of its entry in `SSO_PROVIDERS`.
-2. **Make the organization** from that SSO connection. In the console, select
-   **New organization** and give a name, the connection and a monthly limit.
-   With the API:
+2. **Create the organization** from that SSO connection. In the console,
+   select **New organization** and give a name, the connection and a monthly
+   limit. With the API:
 
    ```bash
    curl -s https://your-gateway.example/admin/organizations \
@@ -134,14 +134,14 @@ which `POST /auth/login` returns as `access_token`.
      -d '{"name": "Example University", "provider_ids": ["example-univ"], "monthly_limit_usd": "1000"}'
    ```
 
-   The answer holds the `id` of the organization, and `members_added`: the
-   number of accounts that had signed in through the connection and are now
+   The answer holds the organization's `id`, and `members_added`: the number
+   of accounts that had already signed in through the connection and are now
    members. Leave `monthly_limit_usd` out for an organization without a limit.
-3. **Give the first administrator the role.** The person signs in through the
-   SSO connection once, which makes the account a member. In the console, open
+3. **Make the first administrator.** The person signs in through the SSO
+   connection once, which makes their account a member. In the console, open
    the organization, go to **Settings**, choose the member under
    **Organization administrators** and select **Add administrator**. With the
-   API, find the account in **Admin → Users** and copy its user id. Then:
+   API, find the account in **Admin → Users**, copy its user id, and call:
 
    ```bash
    curl -s -X PUT \
@@ -151,12 +151,12 @@ which `POST /auth/login` returns as `access_token`.
      -d '{"role": "admin", "password": "<your password>"}'
    ```
 
-   This call asks you to confirm who you are, as raising the role of an
-   account does in **Admin → Users**. Send it with the access token of your
-   own console session: `ADMIN_TOKEN` cannot give the role. An account with a
-   password sends it in `password`. An account with an authenticator app gives
-   a code in that session first, and needs no `password`. `{"role": "member"}`
-   takes the role back and asks for no confirmation.
+   This call asks you to confirm who you are, as raising an account's role in
+   **Admin → Users** does, so send it with the access token of your own console
+   session: `ADMIN_TOKEN` can't give the role. If your account has a password,
+   send it in `password`. If it has an authenticator app, enter a code in that
+   session first and leave out `password`. `{"role": "member"}` takes the role
+   back and asks for no confirmation.
 
 The other calls:
 
@@ -173,33 +173,31 @@ The other calls:
 | `DELETE /admin/organizations/{id}` | Deletes the organization. This cannot be undone |
 
 [Suspend, restore and delete an organization](#suspend-restore-and-delete-an-organization)
-describes the last three.
+covers the last three.
 
 An organization stores the `id` of each of its SSO connections. If you change
-the `id` of an entry in `SSO_PROVIDERS`, the organization loses that
-connection and shows it as not available. The members stay. Attach the new
-`id`.
+an entry's `id` in `SSO_PROVIDERS`, the organization loses that connection and
+shows it as not available. The members stay; attach the new `id`.
 
 ## The organization of an account in Admin
 
-**Admin → Users** shows the organization of each account. `GET /admin/users`
-has `organization` on each row: the id, the name and the status of the
-organization, and the role of the account there, or `null`.
-`organization_id=<id>` keeps the members of one organization, and
-`organization_id=none` the accounts that have none.
+**Admin → Users** shows each account's organization. In `GET /admin/users`,
+every row has `organization`: the organization's id, name and status, and the
+account's role there, or `null`. `organization_id=<id>` keeps the members of
+one organization, and `organization_id=none` the accounts that have none.
 `GET /admin/users/{user_id}/detail` has the same field.
 
-The account of a member of a suspended organization is `active` itself. The
-`status` of its organization shows the suspension. The **Organization**
+A member of a suspended organization has an account that is itself `active`;
+the suspension shows in its organization's `status`. The **Organization**
 column says "suspended" under the name of such an organization, and the
-details of the account say that the gateway refuses the account.
+account's details say that the gateway refuses the account.
 
 ## See each organization and its usage
 
-The **Organizations** tab of the Admin console shows the organizations with
+The **Organizations** tab of the Admin console lists the organizations with
 the usage of a period: the totals, a tab for each status, a search by name or
-domain, and a sort on each figure. Select a row to open the pages of its
-organization.
+domain, and a sort on each figure. Select a row to open that organization's
+pages.
 
 `GET /admin/organizations` gives the same list:
 
@@ -216,42 +214,44 @@ curl -s "https://your-gateway.example/admin/organizations?period=7d&sort_by=spen
 | `sort_by`, `order` | `name` (the default), `members`, `requests`, `spend` or `month_spend`; `asc` or `desc`. `requests` and `spend` need a `period` |
 | `limit`, `offset` | One page, of 200 organizations at most. Without `limit`, each organization |
 
-Each row has what `GET /admin/organizations/{id}` has, and `domains`: the
-email domains of its SSO connections. With `period`, a row also has:
+Each row has everything `GET /admin/organizations/{id}` has, plus `domains`:
+the email domains of its SSO connections. With `period`, a row also has:
 
 - `requests` and `cost_usd`: the requests and the spend of its members in the
   period. A request that failed or cost nothing is counted too;
 - `spend_share`: its part of the spend of all organizations in the period,
   from 0 to 1.
 
-Without `period` these are `null`, in each row and in `totals`, and the
-gateway does not read the usage.
+Without `period`, these are `null`, in each row and in `totals`, and the
+gateway doesn't read the usage at all.
 
-`totals` and `status_counts` are for all organizations. They do not change
-when `status` or `search` narrows the rows. `total` is the number of rows
-after the two. `available_connections` has the `SSO_PROVIDERS` entries that
+`totals` and `status_counts` cover all organizations: they don't change when
+`status` or `search` narrows the rows. `total` is the number of rows after
+both filters. `available_connections` lists the `SSO_PROVIDERS` entries that
 belong to no organization.
 
-The figures start on the day each account became a member, as on the pages
-of the organization: what an account did before it joined is not counted. The
-day of the joining counts whole, so on that day a row can count more requests
-than the Overview of the organization, which starts at the moment of the
-joining. `spent_month_usd` is the amount that the limit of the organization is
-compared with.
+As on the organization's own pages, the figures start on the day each account
+became a member: what an account did before it joined isn't counted. The
+joining day counts whole, so on that day a row can show more requests than the
+organization's Overview, which starts at the moment of joining.
+`spent_month_usd` is the amount the gateway compares with the organization's
+limit.
 
 ### The pages of one organization
 
 In the console, the pages of one organization are the five pages of the
 organization console, below `/dashboard/admin/organizations/{id}`. Its
-**Settings** page also has what only you change: the status, the SSO
-connections, the administrators and the monthly limit of the organization.
+**Settings** page also has what only you can change: the organization's
+status, SSO connections, administrators and monthly limit.
 
-Each route below `/user/organization` in
-[What an organization administrator sees](../user/organizations.md#what-an-organization-administrator-sees)
-and
-[What an organization administrator can change](../user/organizations.md#what-an-organization-administrator-can-change)
-also answers you below `/admin/organizations/{id}`, with the same parameters
-and the same answer. For example:
+Every route below `/user/organization` also answers you below
+`/admin/organizations/{id}`, with the same parameters and the same answer. The
+organization administrators' page lists them:
+
+- [What an organization administrator sees](../user/organizations.md#what-an-organization-administrator-sees)
+- [What an organization administrator can change](../user/organizations.md#what-an-organization-administrator-can-change)
+
+For example:
 
 ```bash
 curl -s "https://your-gateway.example/admin/organizations/$ORGANIZATION_ID/members?period=30d" \
@@ -260,24 +260,32 @@ curl -s "https://your-gateway.example/admin/organizations/$ORGANIZATION_ID/membe
 
 Things to know:
 
-- **The rules of the organization console apply.** A member action is not for
-  an organization administrator or for a platform administrator.
-- **What you do there is the action of the organization.** The audit log of
-  the organization records it with "Platform administrator" as the actor. The
-  organization can restore a member that you remove there, and the member is
-  told that a platform administrator removed it. To stop an account in a way
-  that the organization cannot undo, suspend it in **Admin → Users**.
+- **The organization console's rules apply.** A member action can't target an
+  organization administrator or a platform administrator.
+- **What you do there counts as the organization's action.** The
+  organization's audit log records it with "Platform administrator" as the
+  actor. The organization can restore a member you remove there, and the
+  member is told that a platform administrator removed them.
+- **To stop an account in a way the organization can't undo**, suspend it in
+  **Admin → Users**. Only you can make that account active again. When you
+  reactivate a member the organization removed, the organization sees the
+  member as active too. An account can't be suspended twice, so to keep a
+  member the organization removed suspended on your own authority, write a
+  suspension message for it in **Admin → Users**: the suspension is then
+  yours, and the organization can no longer restore the member.
 - **The audit log** at `/admin/organizations/{id}/audit-log` shows you the
-  account of a platform administrator. The organization does not see it.
-- **A suspended organization** can be read and changed through these routes.
+  account of a platform administrator. The organization doesn't see it.
+- **A suspended organization** can still be read and changed through these
+  routes.
 
 ## Suspend, restore and delete an organization
 
 ### Suspend and restore
 
-To suspend an organization is to stop its members and to change nothing else.
-In the console, select **Suspend organization** on its **Settings** page, and
-**Restore organization** to undo it. Each asks one time. With the API:
+Suspending an organization stops its members and changes nothing else. In the
+console, select **Suspend organization** on its **Settings** page, and
+**Restore organization** to undo it. Each asks you once to confirm. With the
+API:
 
 ```bash
 curl -s -X POST \
@@ -287,15 +295,15 @@ curl -s -X POST \
 
 While an organization is suspended, the gateway refuses each member:
 
-- a request with an API key, on each route. A list of models, a file upload
-  and a batch result cost nothing, and are refused too;
+- a request with an API key, on every route. Listing models, uploading a file
+  and fetching a batch result cost nothing, and are refused too;
 - a request that a service sends on behalf of a member, and a model call of
   the Cloud Agent for a member;
-- each page of the console. A member can still sign out;
-- a sign-in through single sign-on, which is the only way that a member
-  signs in. A person who signs in through an SSO connection of the
-  organization for the first time gets no account;
-- an application that asks for an API key on the account of a member, with
+- every page of the console. A member can still sign out;
+- a sign-in through single sign-on, which is the only way a member signs in.
+  A person who signs in through one of the organization's SSO connections for
+  the first time gets no account;
+- an application that asks for an API key on a member's account through
   [API key authorization](api-key-authorization.md). It gets `access_denied`
   and no key.
 
@@ -311,46 +319,46 @@ A request with an API key gets a 403 that names the organization:
 }
 ```
 
-On `/v1/messages` and the routes below `/anthropic`, the answer has the
-Anthropic error form, as each refusal there has. Its type is
+On `/v1/messages` and the routes below `/anthropic`, the answer takes the
+Anthropic error form, like every refusal there: its type is
 `permission_error` and its message is `Organization suspended`.
 
-The console and the sign-in page tell a member what they tell a suspended
-account.
+The console and the sign-in page tell a member the same as they tell a
+suspended account.
 
-A suspension applies to each member, an organization administrator too. It
-does not apply to a member that is a platform administrator: an account with
-the `admin` role. An address in `ADMIN_EMAILS` counts once the account has the
-role. That account is yours, and it must be able to sign in to restore the
-organization.
+A suspension applies to every member, organization administrators included.
+It doesn't apply to a member who is a platform administrator, that is, an
+account with the `admin` role (an address in `ADMIN_EMAILS` counts once the
+account has the role). That account is yours, and it has to be able to sign in
+so that you can restore the organization.
 
-Only the status of the organization changes. The accounts, the API keys and
-the sessions stay as they are. So `POST /admin/organizations/{id}/restore`
-brings everything back: the same API keys work, and a session that was open
-works again.
+Only the organization's status changes. Accounts, API keys and sessions stay
+as they are, so `POST /admin/organizations/{id}/restore` brings everything
+back: the same API keys work, and a session that was open works again.
 
 Things to know:
 
-- **A request that runs** when you suspend the organization finishes. The next
-  request is refused.
+- **A request already running** when you suspend the organization finishes.
+  The next one is refused.
 - **How fast.** The gateway process that handled your call refuses a member
-  from the next request. A different process of the same deployment refuses a
+  from the next request. Another process of the same deployment refuses a
   request with an API key from the next request too, but can take 30 seconds
   for `GET /v1/models` and 60 seconds for a session. A restore has the same
   delays.
-- **A batch** of a member waits while the organization is suspended, and is
-  not failed. It continues within 5 minutes after a restore. A batch whose
-  deadline passes while it waits expires, as each paused batch does.
-- **The status** of an organization is the field `status` of
+- **A member's batch** waits while the organization is suspended; it isn't
+  failed. It continues within 5 minutes after a restore. A batch whose
+  deadline passes while it waits expires, as every paused batch does.
+- **The status** of an organization is the `status` field of
   `GET /admin/organizations/{id}`: `active` or `suspended`.
 
 ### Delete
 
-A delete cannot be undone. To stop an organization for some time, suspend it.
+A delete can't be undone. To stop an organization for a while, suspend it
+instead.
 
-In the console, select **Delete organization** on the **Settings** page of
-the organization. Type its name and confirm who you are. The console always
-switches the SSO connections off. To keep them on, call the API with
+In the console, select **Delete organization** on the organization's
+**Settings** page, type its name and confirm who you are. The console always
+switches the SSO connections off; to keep them on, call the API with
 `"disable_connections": false`. With the API:
 
 ```bash
@@ -361,24 +369,24 @@ curl -s -X DELETE \
   -d '{"confirm_name": "Example University", "password": "<your password>"}'
 ```
 
-`confirm_name` is the name of the organization, exactly. The call asks you to
-confirm who you are, as the call that gives the administrator role does.
-`ADMIN_TOKEN` cannot delete an organization.
+`confirm_name` is the organization's exact name. The call asks you to confirm
+who you are, like the call that gives the administrator role, so
+`ADMIN_TOKEN` can't delete an organization.
 
-A delete does this:
+A delete:
 
-- It suspends the account of each member that is active. The sessions end, the
-  API keys are revoked, and the suspension message names the organization. It
-  does not suspend a platform administrator, or an account that waits for
-  approval.
-- It removes the organization with its memberships, its administrators, its
-  limits, and the models that it turned off for a member.
-- It switches the `SSO_PROVIDERS` entries of its SSO connections off
-  (`"enabled": false`). If such an entry stays on and has `auto_create`, each
-  person who signs in through it for the first time gets a personal account.
-  Send `"disable_connections": false` to keep the entries as they are.
+- suspends the account of every active member. Their sessions end, their API
+  keys are revoked, and the suspension message names the organization. It
+  doesn't suspend a platform administrator, or an account waiting for
+  approval;
+- removes the organization with its memberships, its administrators, its
+  limits, and the models it turned off for members;
+- switches the `SSO_PROVIDERS` entries of its SSO connections off
+  (`"enabled": false`). If such an entry stayed on and had `auto_create`,
+  everyone who signed in through it for the first time would get a personal
+  account. Send `"disable_connections": false` to keep the entries as they are.
 
-The accounts, their usage and the audit rows of the organization stay.
+The accounts, their usage and the organization's audit rows stay.
 
 The answer has the number of accounts that were suspended, and the `id` of
 each entry that was switched off. A refusal has a `code`:
@@ -396,33 +404,34 @@ each entry that was switched off. A refusal has a `code`:
 
 Things to know:
 
-- **The entries are switched off before the organization is deleted**, because
-  an entry can be switched on again and a delete cannot be undone. The two
-  steps are not one transaction. If the second step fails, the organization is
-  still there, and nobody can start a sign-in through its SSO connections.
-  Send the call again, or switch the entries on in **Admin → Settings**.
-- **An entry that is off stops each account that signs in through it**: an
-  account that is in no organization and an account with the `admin` role too.
-  An account that signed in only through it sets a password with **Forgot
+- **The entries are switched off before the organization is deleted**,
+  because an entry can be switched on again and a delete can't be undone. The
+  two steps aren't one transaction. If the second fails, the organization is
+  still there and nobody can start a sign-in through its SSO connections. Send
+  the call again, or switch the entries back on in **Admin → Settings**.
+- **An entry that's off stops every account that signs in through it**,
+  including accounts in no organization and accounts with the `admin` role. An
+  account that signed in only through it can set a password with **Forgot
   password**, which needs outgoing email.
-- **A different gateway process** applies the change of `SSO_PROVIDERS` within
-  10 seconds. Until then, a first sign-in on that process can still make a
+- **Other gateway processes** apply the change to `SSO_PROVIDERS` within 10
+  seconds. Until then, a first sign-in on one of them can still create a
   personal account.
 - **To make an account active again**, use **Admin → Users**. The account is
   then in no organization, and its API keys stay revoked. It has no password,
-  because a member has none. Its owner sets one with **Forgot password**,
+  because members have none; its owner sets one with **Forgot password**,
   which needs outgoing email.
 - **To use an SSO connection again**, attach it to an organization first, and
-  switch its entry on in **Admin → Settings** after that. In the other order,
-  an entry with `auto_create` makes personal accounts until it is attached.
+  only then switch its entry on in **Admin → Settings**. In the other order,
+  an entry with `auto_create` creates personal accounts until it's attached.
 
 ## The audit log
 
-Each action on this page writes a row to the audit log, with the organization
-it belongs to. You read the rows of one organization with
-`GET /admin/audit-log?organization_id=<id>`. An organization administrator
-reads the rows of its own organization. There a row of yours names its actor
-`platform_administrator`, without an account id or an email.
+Every action on this page, and every action of an organization administrator,
+writes a row to the audit log, tagged with the organization it belongs to. You
+read one organization's rows with `GET /admin/audit-log?organization_id=<id>`.
+An organization administrator reads the rows of their own organization; there,
+a row of yours names its actor `platform_administrator`, with no account id or
+email.
 
 | Action | Written when |
 |---|---|
@@ -438,31 +447,32 @@ reads the rows of its own organization. There a row of yours names its actor
 | `organization.suspend`, `organization.restore` | You suspend or restore an organization. A call that changes nothing writes no row |
 | `organization.delete` | You delete an organization. The row has the number of members, the number of accounts that were suspended, and the SSO connections |
 
-You can do the actions of an organization administrator too, through
-[the pages of one organization](#the-pages-of-one-organization). The row is
-the same, with you as the actor.
+You can take an organization administrator's actions too, through
+[the pages of one organization](#the-pages-of-one-organization). The row is the
+same, with you as the actor.
 
 A delete that switches `SSO_PROVIDERS` entries off also writes a
 `config.update` row, as a save in **Admin → Settings** does. That row belongs
-to no organization. A delete that answered `delete_incomplete` can have
-switched the entries off without this row. The setting then still shows who
-changed it last.
+to no organization. A delete that answered `delete_incomplete` may have
+switched the entries off without writing this row; the setting then still
+shows who changed it last.
 
 ## Stop using an organization
 
-Take the administrator role back from each of its administrators and clear its
-monthly limit. The members keep their accounts and sign in through single
-sign-on as before. They stay members: their accounts have no password. To
-stop the members too, suspend the organization or delete it.
+Take the administrator role back from each of its administrators and clear
+its monthly limit. The members keep their accounts and sign in through single
+sign-on as before. They stay members, because their accounts have no password.
+To stop the members too, suspend the organization or delete it.
 
 ## Turn organizations off
 
-Organizations are on unless you turn them off. A deployment that does not use
-them can drop them from the console: in **Admin → Settings → General → Site &
-features**, switch **Organizations** off and select **Save**. The switch sets
-`features.organizations` to `false` in the `SITE_CONFIGURATION` setting, as
+Organizations are on unless you turn them off. If your deployment doesn't use
+them, you can drop them from the console: in
+**Admin → Settings → General → Site & features**, switch **Organizations** off
+and select **Save**. The switch sets `features.organizations` to `false` in the
+`SITE_CONFIGURATION` setting, as
 [the distribution manifest](distribution-customization.md#the-distribution-manifest)
-describes; as JSON, the document is:
+describes. As JSON, the document is:
 
 ```json
 {
@@ -472,7 +482,7 @@ describes; as JSON, the document is:
 }
 ```
 
-While they are off:
+While they're off:
 
 - **Admin** has no **Organizations** tab, and **Admin → Users** has no
   **Organization** column or filter.
@@ -485,12 +495,13 @@ While they are off:
   working.
 
 Admin refuses to turn organizations off while one exists, with a 409 that
-names it, and so does a restore of a configuration backup. Delete each
-organization first, as [Delete](#delete) describes. Off closes only the pages
-and routes that manage organizations: it changes no rule of an account, so an
-organization that stayed would keep its members without a password, under its
-limit and its suspension, with no page to change them.
+names it, and so does restoring a configuration backup. Delete each
+organization first, as [Delete](#delete) describes. The reason: turning them
+off closes only the pages and routes that manage organizations. It changes no
+rule for accounts, so an organization left behind would keep its members
+without a password, under its limit and its suspension, with no page to
+change them.
 
 To turn organizations on again, switch **Organizations** on, which removes the
-key, or set `features.organizations` to `true`. Single sign-on works the same either way; see
-[Single Sign-On](sso.md).
+key, or set `features.organizations` to `true`. Single sign-on works the same
+either way; see [Single Sign-On](sso.md).

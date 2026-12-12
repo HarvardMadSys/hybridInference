@@ -9,7 +9,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: HybridInference VERSION\n"
 "Report-Msgid-Bugs-To: EMAIL@ADDRESS\n"
-"POT-Creation-Date: 2026-12-12 03:41+0000\n"
+"POT-Creation-Date: 2026-12-12 04:03+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: zh_CN\n"
@@ -103,7 +103,7 @@ msgstr "[路由](routing.md)"
 
 #: ../operator/index.md
 msgid "Let an organization's members sign in with their own accounts"
-msgstr "让某个组织的成员用他们自己的账号登录"
+msgstr "让某个机构的成员用他们自己的账号登录"
 
 #: ../operator/index.md
 msgid "[Single Sign-On](sso.md)"
@@ -111,11 +111,11 @@ msgstr "[单点登录](sso.md)"
 
 #: ../operator/index.md
 msgid "Let an organization see and manage its own members"
-msgstr "让组织查看和管理自己的成员"
+msgstr "让机构查看和管理自己的成员"
 
 #: ../operator/index.md
 msgid "[Organizations](organizations.md)"
-msgstr "[组织](organizations.md)"
+msgstr "[机构](organizations.md)"
 
 #: ../operator/index.md
 msgid "Let an application create API keys on your users' accounts"
