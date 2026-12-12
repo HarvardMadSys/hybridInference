@@ -37,7 +37,7 @@ the request lists, so no caller can make every request miss.
 
 **Fine histories.** A window and spacing of more than
 :data:`FREE_HISTORY_POINTS` points a series (five-second points over more
-than ten hours, one-minute ones over more than five days) is served only to a
+than ten hours, ten-second ones over more than twenty) is served only to a
 reader who presents ``OPENINFRA_HISTORY_PASSWORD`` in ``X-OpenInfra-Password``: 401
 without it or with another, 403 while the deployment has set none. A wrong one
 counts against the reader's source as a wrong API key does, and a blocked

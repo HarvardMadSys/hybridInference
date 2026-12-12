@@ -519,7 +519,10 @@ async def build_history(
     """The time series of the last *hours* (clamped), for every host or only *node*.
 
     One point per *grain* milliseconds when given, else at the window's own
-    spacing. An engine's points name it as the dashboard does (:class:`PublicNames`).
+    spacing, except that a window longer than a day is drawn 20 minutes apart
+    at the finest (:func:`~serving.openinfra.store.load_history`); ``grain_ms``
+    says which. An engine's points name it as the dashboard does
+    (:class:`PublicNames`).
     """
     now = now_ms() if now is None else now
     history = await store.load_history(
@@ -554,7 +557,10 @@ async def build_export(
     The history has one point per *grain* milliseconds when given (one of
     :data:`~serving.openinfra.store.HISTORY_GRAIN_CHOICES`), else the window's
     own spacing, as :func:`build_history` has it. An administrator's download:
-    engines keep their stored ids and names, aliases or not.
+    engines keep their stored ids and names, aliases or not, and points closer
+    than 20 minutes come from the samples over any number of days, where the
+    page's history reads them for a day at most
+    (:data:`~serving.openinfra.store.HISTORY_SAMPLE_HOURS`).
     """
     now = now_ms() if now is None else now
     whole_days = export_days(days)
@@ -562,7 +568,9 @@ async def build_export(
     nodes, gpus, engines = await store.load_snapshot(conn, retired=retired, now=now)
     served = await store.load_served(conn, retired=retired, now=now)
     engines = order_engines(engines, order, served_tokens(served))
-    history = await store.load_history(conn, hours, grain=grain, retired=retired, now=now)
+    history = await store.load_history(
+        conn, hours, grain=grain, retired=retired, now=now, sample_hours=None
+    )
     return {
         "exported_at": now,
         "days": whole_days,

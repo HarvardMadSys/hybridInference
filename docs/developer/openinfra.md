@@ -311,9 +311,15 @@ point spacing (up to 30 seconds), and sends a matching `Cache-Control`.
   them over any window, password or not, and the page offers them only to an
   administrator, who reads them through the admin API below. Otherwise a window
   and spacing of up to 7,200 points a series is anyone's to read: five-second
-  points over 6 hours, one-minute ones over 3 days. More than that is a fine
+  points over 6 hours, one-minute ones over a day. More than that is a fine
   history, served only with the password below, and more than 86,400 points a
   series (one-second points over a day) is never served (`400`).
+
+  A window longer than a day is drawn from the 20-minute and hourly rollups
+  rather than the per-second samples: a spacing finer than 20 minutes is served
+  20 minutes apart, and `grain_ms` says so. The page offers only those two
+  spacings there. While the rollups hold nothing yet, as in a deployment's
+  first minutes, such a window shows the samples of its last day.
 
   A fine history needs `OPENINFRA_HISTORY_PASSWORD` in the
   `X-OpenInfra-Password` header: `401` without it or with another, `403` while
@@ -359,16 +365,17 @@ ids and names the reporters sent rather than their aliases. `grain` takes the
 history's spacings in seconds; without it (or with `auto`) the points are an
 hour apart. The button starts from the granularity the charts are drawn at.
 An export has at most 86,400 points a series (400 past that) and needs no
-password. Points finer than 20 minutes come from the per-second samples, so
-they reach back only `OPENINFRA_RETENTION_DAYS`. The API answers whether or not
-the page is published.
+password. Points finer than 20 minutes come from the per-second samples of
+every day exported, so they reach back only `OPENINFRA_RETENTION_DAYS`. The API
+answers whether or not the page is published.
 
 Administrators read the history at any of those spacings, one-second points
 included, with `GET /admin/openinfra/history?hours=24&grain=1&node=` as their
 session and without the password. The windows, `node`, the limit of 86,400
-points a series and the engines' aliases are the public read's. The page reads
-every granularity an administrator chooses there, and the API too answers
-whether or not the page is published.
+points a series and the engines' aliases are the public read's, and so is the
+20-minute spacing of a window longer than a day. The page reads every
+granularity an administrator chooses there, and the API too answers whether or
+not the page is published.
 
 ## Storage
 
