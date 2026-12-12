@@ -1907,23 +1907,27 @@ def _validate_base_url_for_target(target: ProviderTarget, base_url: str) -> None
 
 
 def _refuse_openrouter_pin_elsewhere(target: ProviderTarget, base_url: str) -> None:
-    """Refuse an OpenRouter-pinned *target* whose *base_url* is not OpenRouter's API.
+    """Refuse a route read as an OpenRouter pin for want of a provider, if it goes elsewhere.
 
-    A pin (``openrouter[<slug>]``, ``deepinfra`` and ``parasail`` among them)
-    is a routing preference of OpenRouter's API and sends this deployment's
-    OpenRouter keys. A name no provider here has is read as one
-    (:func:`_target_for_provider`): a custom provider's route on a process that
-    has not loaded the definition, or whose definition is gone. So a pin goes
-    to OpenRouter's API host only (``https``, its own port), whatever the path,
-    and fails closed anywhere else: refused at save, Verify and edit, and left
-    out, with the reason logged, at boot and by the routing refresh. Plain
-    ``openrouter``, which an administrator names as such, is not a pin.
+    :func:`_target_for_provider` reads a name no provider here has as
+    ``openrouter[<name>]``, an OpenRouter route pinned to that name, which
+    sends this deployment's OpenRouter keys. So it reads a custom provider's
+    route on a process that has not loaded the definition, or once the
+    definition is gone. Such a route goes to OpenRouter's API host only
+    (``https``, its own port), whatever the path, and fails closed anywhere
+    else: refused at save, Verify and edit, and left out, with the reason
+    logged, at boot and by the routing refresh.
+
+    A pin named as one, ``openrouter[<slug>]`` or a built-in pin such as
+    ``deepinfra`` and ``parasail``, is not refused here: an administrator chose
+    OpenRouter, and its Base URL, an OpenRouter proxy say, passes the host
+    checks and the new-host confirmation any route's does.
 
     Raises:
-        HTTPException: 422 naming the pin and where *base_url* points.
+        HTTPException: 422 naming the provider and where *base_url* points.
     """
     pin = _openrouter_pin_for_target(target)
-    if pin is None:
+    if pin is None or target.provider != pin or pin in PROVIDER_TARGETS:
         return
     allowed = _url_origin(OPENROUTER_API_BASE_URL)
     origin = _url_origin(base_url)
@@ -1931,18 +1935,14 @@ def _refuse_openrouter_pin_elsewhere(target: ProviderTarget, base_url: str) -> N
         return
     where = _origin_text(origin) if origin is not None else repr(base_url)
     openrouter = _origin_text(allowed) if allowed is not None else OPENROUTER_API_BASE_URL
-    if target.provider == pin and pin not in PROVIDER_TARGETS:
-        detail = (
+    raise HTTPException(
+        status_code=422,
+        detail=(
             f"No provider named {pin!r} is defined here, so this route would be an OpenRouter "
             f"route pinned to {pin!r}, which sends this deployment's OpenRouter keys and goes "
             f"only to {openrouter}, not {where}. Create the provider first."
-        )
-    else:
-        detail = (
-            f"An OpenRouter route pinned to {pin!r} sends this deployment's OpenRouter keys, so "
-            f"its Base URL must be OpenRouter's API ({OPENROUTER_API_BASE_URL}), not {where}."
-        )
-    raise HTTPException(status_code=422, detail=detail)
+        ),
+    )
 
 
 # Fields that describe the *server behind* a route rather than the route's

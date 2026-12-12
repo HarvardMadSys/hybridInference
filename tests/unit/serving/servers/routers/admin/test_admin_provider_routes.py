@@ -6031,28 +6031,63 @@ async def test_only_a_name_that_would_read_as_a_pin_is_looked_up(admin_client):
     op_store.get_provider_definition.assert_awaited_once_with("gpu-box")
 
 
+#: Verify, for a new route, a new model and an edited catalog route.
+CHECKS = [
+    pytest.param(
+        "/admin/routing/provider-route-candidate-verifications/minimax-fast",
+        {"capabilities": RUNTIME_CAPABILITIES, "route_type": "on_demand", "weight": 1},
+        id="add-route",
+    ),
+    pytest.param(
+        "/admin/routing/provider-route-model-verifications",
+        {
+            "capabilities": RUNTIME_CAPABILITIES,
+            "route_type": "on_demand",
+            "model_id": "deepseek-v4-flash",
+            "pricing": RUNTIME_PRICING,
+        },
+        id="create-model",
+    ),
+    pytest.param(
+        "/admin/routing/provider-route-verifications/minimax-fast/minimax-fast:chutes-api",
+        {},
+        id="edit-route",
+    ),
+]
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("path", "body"),
-    [
-        (
-            "/admin/routing/provider-route-candidate-verifications/minimax-fast",
-            {"capabilities": RUNTIME_CAPABILITIES, "route_type": "on_demand", "weight": 1},
-        ),
-        (
-            "/admin/routing/provider-route-model-verifications",
-            {
-                "capabilities": RUNTIME_CAPABILITIES,
-                "route_type": "on_demand",
-                "model_id": "deepseek-v4-flash",
-                "pricing": RUNTIME_PRICING,
-            },
-        ),
-        ("/admin/routing/provider-route-verifications/minimax-fast/minimax-fast:chutes-api", {}),
-    ],
-    ids=["add-route", "create-model", "edit-route"],
-)
-async def test_a_check_of_an_openrouter_pin_elsewhere_is_refused(admin_client, path, body):
+@pytest.mark.parametrize(("path", "body"), CHECKS)
+async def test_a_check_of_a_name_no_provider_has_is_refused_unless_at_openrouter(
+    admin_client, path, body
+):
+    """Read as an OpenRouter pin, it would send OpenRouter's keys to the server."""
+    client, op_store, _route_executor, _fake_routewise, verify_mock = admin_client
+    op_store.get_provider_key_full.return_value = ("openrouter", "openrouter-db-key-1234567890")
+
+    response = await client.post(
+        path,
+        json={
+            **body,
+            **OPENROUTER_PARASAIL_TARGET,
+            "upstream_provider": "gpu-box",
+            "openrouter_provider": None,
+            "base_url": GPU_SERVER_URL,
+        },
+        headers=AUTH,
+    )
+
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"] == NO_GPU_BOX
+    verify_mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("path", "body"), CHECKS)
+async def test_a_check_of_an_openrouter_pin_elsewhere_is_refused_as_any_new_host_is(
+    admin_client, path, body
+):
+    """A pin named as one keeps every provider's rule: Verify sends no key to a new host."""
     client, op_store, _route_executor, _fake_routewise, verify_mock = admin_client
     op_store.get_provider_key_full.return_value = ("openrouter", "openrouter-db-key-1234567890")
 
@@ -6063,7 +6098,10 @@ async def test_a_check_of_an_openrouter_pin_elsewhere_is_refused(admin_client, p
     )
 
     assert response.status_code == 422, response.text
-    assert response.json()["detail"].startswith("An OpenRouter route pinned to 'parasail'")
+    assert (
+        "API keys to http://10.20.30.40:8000, where no route of that provider"
+        in response.json()["detail"]
+    )
     verify_mock.assert_not_awaited()
 
 
@@ -6090,23 +6128,26 @@ async def test_a_name_no_provider_has_still_pins_openrouter_at_its_api(admin_cli
     assert adapter.config.base_url == "https://openrouter.ai/api/v1"
 
 
-@pytest.mark.asyncio
-async def test_a_stored_route_of_a_provider_that_is_gone_is_left_out_at_start(admin_client, caplog):
-    """OpenRouter's own routes come back, pinned or not; one read as a pin elsewhere does not."""
-    orphan = {
+def _orphan_gpu_box_row() -> dict[str, Any]:
+    """A stored route of ``gpu-box``, which no provider here is."""
+    return {
         **_stored_runtime_row(("deepseek-v4-flash:gpu-box-api", "gpu-box"), RUNTIME_CAPABILITIES),
         "base_url": GPU_SERVER_URL,
         "api_key_id": None,
         "provider_model_id": "Qwen/Qwen3-8B",
     }
 
+
+@pytest.mark.asyncio
+async def test_a_stored_route_of_a_provider_that_is_gone_is_left_out_at_start(admin_client, caplog):
+    """OpenRouter's own routes come back, pinned or not; one read as a pin elsewhere does not."""
     with caplog.at_level(logging.WARNING, logger=provider_routes.logger.name):
         restored = await _restore_runtime_rows(
             admin_client,
             [
                 _stored_runtime_row(FIRST_ROUTE, RUNTIME_CAPABILITIES),
                 _stored_runtime_row(SECOND_ROUTE, RUNTIME_CAPABILITIES),
-                orphan,
+                _orphan_gpu_box_row(),
             ],
         )
 
@@ -6114,6 +6155,85 @@ async def test_a_stored_route_of_a_provider_that_is_gone_is_left_out_at_start(ad
     assert restored[SECOND_ROUTE[0]].registered_kind == "openrouter[parasail]"
     assert "route_id=deepseek-v4-flash:gpu-box-api" in caplog.text
     assert NO_GPU_BOX in caplog.text
+
+
+#: An OpenRouter proxy: OpenRouter's API, reached through another host.
+OPENROUTER_PROXY_URL = "https://openrouter-proxy.example/api/v1"
+#: Each way a route names an OpenRouter pin, by the kind it is built as.
+OPENROUTER_PINS = {
+    "openrouter[parasail]": {"upstream_provider": "parasail", "openrouter_provider": None},
+    "openrouter[deepinfra]": {"upstream_provider": "deepinfra", "openrouter_provider": None},
+    "openrouter[novita]": {"upstream_provider": "openrouter", "openrouter_provider": "novita"},
+}
+#: Stored routes of those pins through the proxy, by route id: (provider, kind).
+PROXY_PIN_ROUTES = {
+    "deepseek-v4-flash:parasail-proxy": ("parasail", "openrouter[parasail]"),
+    "deepseek-v4-flash:deepinfra-proxy": ("deepinfra", "openrouter[deepinfra]"),
+    "deepseek-v4-flash:novita-proxy": ("openrouter[novita]", "openrouter[novita]"),
+}
+
+
+def _proxy_pin_rows() -> list[dict[str, Any]]:
+    """OpenRouter's pins at its API and through the proxy, and a route of ``gpu-box``."""
+    return [
+        _stored_runtime_row(SECOND_ROUTE, RUNTIME_CAPABILITIES),
+        *(
+            {
+                **_stored_runtime_row((route_id, provider), RUNTIME_CAPABILITIES),
+                "base_url": OPENROUTER_PROXY_URL,
+            }
+            for route_id, (provider, _kind) in PROXY_PIN_ROUTES.items()
+        ),
+        _orphan_gpu_box_row(),
+    ]
+
+
+def _assert_pins_through_the_proxy(adapters: dict[str, Any]) -> None:
+    """The pins came back as they were saved; the route of ``gpu-box`` did not."""
+    assert set(adapters) == {SECOND_ROUTE[0], *PROXY_PIN_ROUTES}
+    assert adapters[SECOND_ROUTE[0]].config.base_url == "https://openrouter.ai/api/v1"
+    for route_id, (_provider, kind) in PROXY_PIN_ROUTES.items():
+        assert adapters[route_id].registered_kind == kind
+        assert adapters[route_id].config.base_url == OPENROUTER_PROXY_URL
+
+
+@pytest.mark.asyncio
+async def test_openrouter_pins_through_a_proxy_come_back_at_start(admin_client, caplog):
+    """A pin named as one goes where it was saved; only a name no provider has is held back."""
+    with caplog.at_level(logging.WARNING, logger=provider_routes.logger.name):
+        restored = await _restore_runtime_rows(admin_client, _proxy_pin_rows())
+
+    _assert_pins_through_the_proxy(restored)
+    assert NO_GPU_BOX in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_openrouter_pins_through_a_proxy_are_built_and_kept_by_the_refresh(admin_client):
+    """Another process saved them: this one builds them, then keeps them as they are."""
+    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
+    op_store.get_provider_key_full.return_value = ("openrouter", "openrouter-db-key-1234567890")
+    services = client.app.state.services
+    stored = provider_routes.StoredModelRoutes(
+        _proxy_pin_rows(), {}, [], strategy="fixed", required_role="admin"
+    )
+
+    async def refresh() -> dict[str, Any]:
+        async with provider_routes.model_router_transition_lock(services, "deepseek-v4-flash"):
+            await provider_routes.reconcile_model_from_store(
+                services, op_store, "deepseek-v4-flash", stored
+            )
+        return {
+            adapter.config.route_metadata["route_id"]: adapter
+            for adapter, _weight, _endpoint_id in route_executor.routes[
+                "deepseek-v4-flash"
+            ].raw_adapters
+        }
+
+    built = await refresh()
+    _assert_pins_through_the_proxy(built)
+
+    kept = await refresh()
+    assert all(kept[route_id] is adapter for route_id, adapter in built.items())
 
 
 @pytest.mark.asyncio
@@ -6332,16 +6452,9 @@ async def _prepare_save(client, op_store, save: str) -> None:
     getattr(op_store, SAVE_WRITES[save]).reset_mock()
 
 
-async def _save(client, save: str, *, pinned: bool = True, **body: Any):
-    """Save an OpenRouter target through *save*, one of the four paths that check upstream.
-
-    It is pinned to Parasail unless *pinned* is false. A pin goes to OpenRouter's
-    API alone, so a save that would send OpenRouter's keys elsewhere names plain
-    OpenRouter.
-    """
+async def _save(client, save: str, **body: Any):
+    """Save an OpenRouter target through *save*, one of the four paths that check upstream."""
     target = {**OPENROUTER_PARASAIL_TARGET, **body}
-    if not pinned:
-        target["openrouter_provider"] = None
     if save == "add-route":
         return await client.post(
             "/admin/routing/provider-route-candidates/minimax-fast",
@@ -6365,11 +6478,7 @@ async def _save(client, save: str, *, pinned: bool = True, **body: Any):
         return await _patch_candidate(client, MINIMAX_ROUTE_ID, target)
     return await client.put(
         f"/admin/routing/provider-routes/{YAML_ROUTE_PATH}",
-        json={
-            **target,
-            "upstream_provider": "parasail" if pinned else "openrouter",
-            "openrouter_provider": None,
-        },
+        json={**target, "upstream_provider": "parasail", "openrouter_provider": None},
         headers=AUTH,
     )
 
@@ -6448,8 +6557,8 @@ async def test_the_admin_token_cannot_send_a_providers_keys_to_a_new_host(admin_
     await _prepare_save(client, op_store, save)
 
     responses = [
-        await _save(client, save, pinned=False, base_url=NEW_HOST_URL),
-        await _save(client, save, pinned=False, base_url=NEW_HOST_URL, password=WRONG_PASSWORD),
+        await _save(client, save, base_url=NEW_HOST_URL),
+        await _save(client, save, base_url=NEW_HOST_URL, password=WRONG_PASSWORD),
     ]
 
     for response in responses:
@@ -6469,7 +6578,7 @@ async def test_a_new_host_is_confirmed_before_anything_is_sent(console_admin, sa
     client, op_store, _route_executor, _fake_routewise, verify_mock = console_admin
     await _prepare_save(client, op_store, save)
 
-    asked = await _save(client, save, pinned=False, base_url=NEW_HOST_URL)
+    asked = await _save(client, save, base_url=NEW_HOST_URL)
 
     # Asked first, with nothing checked: asking costs no sign-in attempt and,
     # being the console's ordinary way to a confirmed save, leaves no audit row.
@@ -6478,7 +6587,7 @@ async def test_a_new_host_is_confirmed_before_anything_is_sent(console_admin, sa
     assert "the provider's stored API keys" in asked.json()["detail"]
     provider_routes.log_admin_action.assert_not_awaited()
 
-    wrong = await _save(client, save, pinned=False, base_url=NEW_HOST_URL, password=WRONG_PASSWORD)
+    wrong = await _save(client, save, base_url=NEW_HOST_URL, password=WRONG_PASSWORD)
 
     assert wrong.status_code == 400, wrong.text
     assert op_store.get_user_by_id.await_count == 1
@@ -6501,7 +6610,7 @@ async def test_a_code_the_session_owes_is_asked_for_and_not_audited(console_admi
     )
     await _prepare_save(client, op_store, "add-route")
 
-    response = await _save(client, "add-route", pinned=False, base_url=NEW_HOST_URL, password="")
+    response = await _save(client, "add-route", base_url=NEW_HOST_URL, password="")
 
     assert response.status_code == 403, response.text
     assert response.json()["error_code"] == "TWO_FACTOR_REQUIRED"
@@ -6527,7 +6636,7 @@ async def test_the_providers_host_counts_only_with_its_scheme_and_port(
     client, op_store, _route_executor, _fake_routewise, verify_mock = admin_client
     await _prepare_save(client, op_store, "add-route")
 
-    response = await _save(client, "add-route", pinned=False, base_url=base_url)
+    response = await _save(client, "add-route", base_url=base_url)
 
     if goes_there:
         assert response.status_code == 200, response.text
@@ -6562,8 +6671,6 @@ async def test_verify_refuses_another_scheme_or_port_on_the_providers_host(
             "capabilities": RUNTIME_CAPABILITIES,
             "route_type": "on_demand",
             **OPENROUTER_PARASAIL_TARGET,
-            # Plain OpenRouter: a pin is refused anywhere but OpenRouter's API.
-            "openrouter_provider": None,
             "base_url": base_url,
         },
         headers=AUTH,
@@ -6612,9 +6719,7 @@ async def test_a_confirmed_save_to_a_new_host_is_checked_and_audited(console_adm
     client, op_store, _route_executor, _fake_routewise, verify_mock = console_admin
     await _prepare_save(client, op_store, "add-route")
 
-    response = await _save(
-        client, "add-route", pinned=False, base_url=NEW_HOST_URL, password=ADMIN_PASSWORD
-    )
+    response = await _save(client, "add-route", base_url=NEW_HOST_URL, password=ADMIN_PASSWORD)
 
     assert response.status_code == 200, response.text
     verify_mock.assert_awaited_once()
@@ -6637,7 +6742,7 @@ async def test_an_authenticator_confirms_a_new_host_without_a_password(console_a
     monkeypatch.setattr(reauthentication, "confirmed_by_two_factor", AsyncMock(return_value=True))
     await _prepare_save(client, op_store, "add-route")
 
-    response = await _save(client, "add-route", pinned=False, base_url=NEW_HOST_URL, password="")
+    response = await _save(client, "add-route", base_url=NEW_HOST_URL, password="")
 
     assert response.status_code == 200, response.text
     verify_mock.assert_awaited_once()
@@ -6658,24 +6763,82 @@ async def test_a_host_the_keys_already_go_to_needs_no_confirmation(console_admin
     assert _audited_actions()[0] == "routing.provider_routes.verify"
 
 
+async def _save_as(client, save: str, target: dict[str, Any]):
+    """Save *target* through *save* as it is: unlike ``_save``, whatever provider it names."""
+    if save == "add-route":
+        return await client.post(
+            "/admin/routing/provider-route-candidates/minimax-fast",
+            json={"capabilities": RUNTIME_CAPABILITIES, "route_type": "on_demand", **target},
+            headers=AUTH,
+        )
+    if save == "create-model":
+        return await client.post(
+            "/admin/routing/provider-route-models",
+            json={
+                "capabilities": RUNTIME_CAPABILITIES,
+                "route_type": "on_demand",
+                "model_id": "deepseek-v4-flash",
+                "pricing": RUNTIME_PRICING,
+                **target,
+            },
+            headers=AUTH,
+        )
+    if save == "edit-runtime-route":
+        return await _patch_candidate(client, MINIMAX_ROUTE_ID, target)
+    return await client.put(
+        f"/admin/routing/provider-routes/{YAML_ROUTE_PATH}", json=target, headers=AUTH
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("save", SAVES)
-async def test_an_openrouter_pin_goes_nowhere_but_openrouters_api(console_admin, save):
-    """A pin sends OpenRouter's keys: refused elsewhere, confirmed or not, before any check."""
+async def test_a_name_no_provider_has_goes_nowhere_but_openrouters_api(console_admin, save):
+    """Read as an OpenRouter pin, it would send OpenRouter's keys: refused, confirmed or not."""
     client, op_store, _route_executor, _fake_routewise, verify_mock = console_admin
     await _prepare_save(client, op_store, save)
 
-    response = await _save(client, save, base_url=NEW_HOST_URL, password=ADMIN_PASSWORD)
+    response = await _save_as(
+        client,
+        save,
+        {
+            **OPENROUTER_PARASAIL_TARGET,
+            "upstream_provider": "gpu-box",
+            "openrouter_provider": None,
+            "base_url": GPU_SERVER_URL,
+            "password": ADMIN_PASSWORD,
+        },
+    )
 
     assert response.status_code == 422, response.text
-    assert response.json()["detail"] == (
-        "An OpenRouter route pinned to 'parasail' sends this deployment's OpenRouter keys, so "
-        "its Base URL must be OpenRouter's API (https://openrouter.ai/api/v1), not "
-        "https://keys.elsewhere.example."
-    )
+    assert response.json()["detail"] == NO_GPU_BOX
     op_store.get_user_by_id.assert_not_awaited()
     verify_mock.assert_not_awaited()
     getattr(op_store, SAVE_WRITES[save]).assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", list(OPENROUTER_PINS))
+async def test_an_openrouter_pin_through_a_proxy_is_saved_once_confirmed(console_admin, kind):
+    """A pin named as one may go through an OpenRouter proxy, confirmed as any new host is."""
+    client, op_store, route_executor, _fake_routewise, verify_mock = console_admin
+    await _prepare_save(client, op_store, "create-model")
+    pin = {**OPENROUTER_PINS[kind], "base_url": OPENROUTER_PROXY_URL}
+
+    asked = await _save(client, "create-model", **pin)
+
+    assert asked.status_code == 403, asked.text
+    assert asked.json()["error_code"] == "ADMIN_CONFIRMATION_REQUIRED"
+    verify_mock.assert_not_awaited()
+
+    saved = await _save(client, "create-model", **pin, password=ADMIN_PASSWORD)
+
+    assert saved.status_code == 200, saved.text
+    verify_mock.assert_awaited_once()
+    _index, adapter, _weight, _endpoint_id = _live_entry(
+        route_executor, saved.json()["route_id"], "deepseek-v4-flash"
+    )
+    assert adapter.registered_kind == kind
+    assert adapter.config.base_url == OPENROUTER_PROXY_URL
 
 
 @pytest.mark.asyncio
@@ -9971,10 +10134,7 @@ async def test_one_confirmation_covers_the_role_and_the_keys_new_address(console
     """A fresh single sign-on confirms one change, so the save asks once for both."""
     client, op_store, route_executor, _fake_routewise, verify_mock = console_admin
 
-    # Plain OpenRouter: a pin is refused anywhere but OpenRouter's API.
-    asked = await _create_open_model(
-        client, op_store, "pro", base_url=NEW_HOST_URL, openrouter_provider=None
-    )
+    asked = await _create_open_model(client, op_store, "pro", base_url=NEW_HOST_URL)
 
     assert asked.status_code == 403, asked.text
     assert asked.json()["error_code"] == "ADMIN_CONFIRMATION_REQUIRED"
@@ -9984,12 +10144,7 @@ async def test_one_confirmation_covers_the_role_and_the_keys_new_address(console
     )
 
     created = await _create_open_model(
-        client,
-        op_store,
-        "pro",
-        base_url=NEW_HOST_URL,
-        openrouter_provider=None,
-        password=ADMIN_PASSWORD,
+        client, op_store, "pro", base_url=NEW_HOST_URL, password=ADMIN_PASSWORD
     )
 
     assert created.status_code == 200, created.text

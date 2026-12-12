@@ -101,8 +101,14 @@ class RoutingSynchronizer:
 
     async def refresh(self) -> None:
         """Apply a coherent database snapshot, one model at a time."""
+        from serving.adapters import dynamic_keys
+
         async with self._lock:
             try:
+                # Taken before the snapshot's first read: a key-less route
+                # registered after it may be of a provider the snapshot does not
+                # show yet, and is judged by the next refresh instead.
+                keyless_mark = dynamic_keys.keyless_registration_mark()
                 async with (
                     self.pool.acquire() as conn,
                     conn.transaction(isolation="repeatable_read"),
@@ -122,7 +128,9 @@ class RoutingSynchronizer:
                         return
                     self._report("applying")
                     store = self.services.operational_store.on_connection(conn)
-                    failed, deferred = await self._apply(store, observed, scope)
+                    failed, deferred = await self._apply(
+                        store, observed, scope, keyless_registered_by=keyless_mark
+                    )
             except Exception:
                 self._report("failed", error="routing_apply_failed")
                 logger.warning("Routing configuration refresh failed; retrying", exc_info=True)
@@ -140,9 +148,17 @@ class RoutingSynchronizer:
                 self._report("applying" if deferred else "applied")
 
     async def _apply(
-        self, store: Any, observed: dict[str, int], scope: set[str]
+        self,
+        store: Any,
+        observed: dict[str, int],
+        scope: set[str],
+        *,
+        keyless_registered_by: int | None = None,
     ) -> tuple[set[str], set[str]]:
         """Apply provider definitions, each model in *scope* on its own, then credentials.
+
+        *keyless_registered_by* is the key-less registration mark taken before
+        this snapshot (``dynamic_keys.keyless_registration_mark``).
 
         Returns the keys that failed, to retry, and the models left to the next
         refresh because they changed after this snapshot was taken.
@@ -204,7 +220,7 @@ class RoutingSynchronizer:
         # this snapshot cannot outlive a revocation in it, and no model that
         # cannot be applied holds a revocation back.
         try:
-            await dynamic_keys.reconcile_db_keys(store)
+            await dynamic_keys.reconcile_db_keys(store, keyless_registered_by=keyless_registered_by)
         except Exception:
             failed.add(PROVIDERS)
             logger.warning("Provider key refresh failed; retrying", exc_info=True)

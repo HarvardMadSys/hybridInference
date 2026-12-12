@@ -88,12 +88,13 @@ async def test_refresh_only_reconciles_changed_models_and_retries_failure(monkey
         applied={"one": 1, "two": 1},
         version=revisions.SourceVersion("same", 1),
     )
+    mark = dynamic_keys.keyless_registration_mark()
     await sync.refresh()
     assert sync.state == "failed" and sync.applied == {"one": 1, "two": 1}
     assert reporter.set_group.call_args.args[1]["error_keys"] == ["one"]
     reconcile.assert_awaited_once_with(services, "snapshot", "one", "rows")
     # A model that cannot be applied does not hold the credential state back.
-    keys.assert_awaited_once_with("snapshot")
+    keys.assert_awaited_once_with("snapshot", keyless_registered_by=mark)
     providers.assert_not_awaited()
     reconcile.side_effect = None
     await sync.refresh()
@@ -104,6 +105,41 @@ async def test_refresh_only_reconciles_changed_models_and_retries_failure(monkey
     assert reporter.set_group.call_args.args[1]["error_keys"] == []
     await sync.refresh()
     assert reconcile.await_count == 2
+
+
+async def test_credentials_judge_only_keyless_routes_registered_before_the_snapshot(monkeypatch):
+    """A key-less route saved as the snapshot is taken may be of a provider it does not show."""
+    conn = _snapshot_connection({"one": 2})
+    read_version = conn.fetchrow
+    saved_meanwhile = []
+
+    async def first_read(*args):
+        # The Connect GPU server dialog saves a model here as the snapshot is taken.
+        route = SimpleNamespace(_key_pool=None, config=SimpleNamespace(api_key=None))
+        dynamic_keys.register_adapter_for_provider("gpu-box", route, serves_without_key=True)
+        saved_meanwhile.append(dynamic_keys.keyless_registration_mark())
+        return await read_version(*args)
+
+    conn.fetchrow = AsyncMock(side_effect=first_read)
+    pool = SimpleNamespace(acquire=lambda: Context(conn))
+    services = SimpleNamespace(
+        operational_store=SimpleNamespace(on_connection=lambda _: "snapshot"),
+        model_router_transition_locks={},
+    )
+    monkeypatch.setattr(live.COORDINATOR, "reporter", Mock())
+    keys, _providers = _stub_steps(monkeypatch, AsyncMock())
+    sync = RoutingSynchronizer(
+        services, pool, applied={"one": 1}, version=revisions.SourceVersion("same", 1)
+    )
+    before = dynamic_keys.keyless_registration_mark()
+
+    try:
+        await sync.refresh()
+    finally:
+        dynamic_keys.reset()
+
+    keys.assert_awaited_once_with("snapshot", keyless_registered_by=before)
+    assert saved_meanwhile == [before + 1]
 
 
 async def test_new_epoch_reconciles_equal_counters_and_models_removed_by_restore(monkeypatch):
