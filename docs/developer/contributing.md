@@ -10,6 +10,11 @@ For security reasons, code changes in this repository are authored and reviewed
 by the maintainers and invited contributors. **Unsolicited pull requests are
 closed without review**; open an issue instead.
 
+Invitations go only to people who have already contributed to other
+open-source projects. [Development process](development-process.md) shows how a
+pull request is reviewed and merged, and the reviews that run every week and
+month.
+
 ## Reporting bugs and proposing features
 
 - **Bug reports**: open a

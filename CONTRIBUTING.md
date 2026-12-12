@@ -18,8 +18,22 @@ closed without review** — open an issue instead. If you have already tracked
 down the root cause, a minimal reproduction, or a concrete specification (or
 coding-agent prompt) for a change, include it in the issue.
 
+We invite new code contributors only if they have already contributed to other
+open-source projects.
+
 Report security vulnerabilities as [SECURITY.md](SECURITY.md) describes, not in
 a public issue.
+
+## How changes are reviewed
+
+[Development process](docs/developer/development-process.md) illustrates the
+whole flow. In short: one or more coding agents review every pull request, and
+most then merge; one that changes the architecture also waits for another core
+developer's review.
+Every week agents scan the system for security, efficiency and performance
+problems, and production measurements open pull requests to fix what they
+find. The team holds a lightweight human code review every week and a
+comprehensive one every month.
 
 ## Maintainers and invited contributors
 
