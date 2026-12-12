@@ -43,8 +43,14 @@ describe('the address', () => {
     expect(grainAccess(6, 5)).toBe('open');
     expect(grainAccess(24, 5)).toBe('password');
     expect(grainAccess(168, 5)).toBe('refused');
-    expect(grainAccess(168, 60)).toBe('password');
-    expect(grainAccess(168, 300)).toBe('open');
+    // Past a day the gateway draws only its 20-minute and hourly averages.
+    expect(grainAccess(24, 300)).toBe('open');
+    expect(grainAccess(168, 60)).toBe('refused');
+    expect(grainAccess(168, 60, true)).toBe('refused');
+    expect(grainAccess(168, 300)).toBe('refused');
+    expect(grainAccess(30, 300)).toBe('refused');
+    expect(grainAccess(48, 1200)).toBe('open');
+    expect(grainAccess(168, 3600)).toBe('open');
     expect(hoursFromSearch('')).toBe(2);
     expect(hoursFromSearch('?hours=24')).toBe(24);
     expect(hoursFromSearch('?hours=168')).toBe(168);

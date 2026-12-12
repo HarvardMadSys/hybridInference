@@ -456,6 +456,24 @@ describe('OpenInfraPage', () => {
     expect(within(picker).getByRole('option', { name: '5s' })).toBeDisabled();
   });
 
+  it('offers only the 20-minute and hourly spacings over more than a day', async () => {
+    window.history.replaceState(null, '', '/openinfra?grain=300');
+    render(<OpenInfraContent />);
+    await loaded();
+    expect(api.getOpenInfraHistory).toHaveBeenLastCalledWith(2, { grain: 300 });
+
+    // The gateway draws a longer range from its 20-minute and hourly averages alone.
+    fireEvent.click(screen.getByRole('button', { name: '7d' }));
+    await waitFor(() => expect(api.getOpenInfraHistory).toHaveBeenLastCalledWith(168));
+    expect(window.location.search).toBe('?hours=168');
+    const picker = screen.getByLabelText('Granularity');
+    expect(picker).toHaveValue('auto');
+    expect(within(picker).getByRole('option', { name: '1m' })).toBeDisabled();
+    expect(within(picker).getByRole('option', { name: '5m' })).toBeDisabled();
+    expect(within(picker).getByRole('option', { name: '20m' })).toBeEnabled();
+    expect(within(picker).getByRole('option', { name: '1h' })).toBeEnabled();
+  });
+
   it('offers one-second points to administrators only', async () => {
     window.history.replaceState(null, '', '/openinfra?grain=1');
     render(<OpenInfraContent />);
