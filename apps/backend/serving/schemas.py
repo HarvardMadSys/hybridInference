@@ -148,8 +148,10 @@ class ChatCompletionRequest(BaseModel):  # type: ignore[no-any-unimported]
     top_k: int | None = Field(default=None, ge=0)
     min_p: float | None = Field(default=None, ge=0.0, le=1.0)
 
-    # Limits and stopping
+    # Limits and stopping. ``max_completion_tokens`` is OpenAI's current name
+    # for ``max_tokens``; :meth:`_one_output_limit` folds it in.
     max_tokens: int | None = Field(default=None, ge=1)
+    max_completion_tokens: int | None = Field(default=None, ge=1)
     stop: str | list[str] | None = None
     seed: int | None = None
 
@@ -196,6 +198,23 @@ class ChatCompletionRequest(BaseModel):  # type: ignore[no-any-unimported]
     def _bounded_response_format(cls, value: Any) -> Any:
         """Refuse a ``response_format`` of more than ``MAX_RESPONSE_FORMAT_CHARS`` of JSON."""
         return _json_within(value, MAX_RESPONSE_FORMAT_CHARS)
+
+    @model_validator(mode="after")
+    def _one_output_limit(self) -> ChatCompletionRequest:
+        """Fold ``max_completion_tokens`` into ``max_tokens``: the smaller one when both are set.
+
+        OpenAI renamed the output limit ``max_completion_tokens``, and clients
+        that follow it send that name alone or beside ``max_tokens``. Dropped,
+        such a request ran with no limit of its own. Folded here, every reader of
+        the request -- the route's clamp to ``max_output_length``, auto-mode
+        selection, admission's estimate (``OUTPUT_LIMIT_FIELDS``) -- sees the one
+        limit the upstream is sent, as ``max_tokens``. ``max_completion_tokens``
+        keeps what the client sent.
+        """
+        limit = self.max_completion_tokens
+        if limit is not None and (self.max_tokens is None or limit < self.max_tokens):
+            self.max_tokens = limit
+        return self
 
     @model_validator(mode="after")
     def _fold_developer_messages(self) -> ChatCompletionRequest:

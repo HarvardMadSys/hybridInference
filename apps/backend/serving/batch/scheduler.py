@@ -1463,7 +1463,7 @@ class BatchScheduler:
         Estimated as an interactive request to its target's API is
         (:func:`~serving.servers.concurrency.request_cost_estimate`), from the
         body the attempt sends, JSON-encoded, and the model it is pinned to:
-        the output it allows is the field that API forwards and no other
+        the output it allows is read from the fields that API reads and no other
         (:data:`~serving.servers.concurrency.OUTPUT_LIMIT_FIELDS`, by the
         target's name). The flat minimum for a body that cannot be encoded.
         Reserved at the flat minimum alone, an owner's items that may each

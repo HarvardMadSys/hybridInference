@@ -128,6 +128,13 @@ class ModelConfig:
     output_modalities: list[str] = field(default_factory=lambda: ["text"])
     context_length: int = 8192
     max_output_length: int = 4096
+    # Whether this route's ``context_length`` and ``max_output_length`` were
+    # stated -- by its model's catalog entry, by the admin who created the route,
+    # or by an admin's capability override -- rather than left at the defaults
+    # above, which are no fact about any upstream. Only a declared output limit
+    # is sent upstream for a request that names none
+    # (``OpenAICompatAdapter._apply_default_output_limit``).
+    token_limits_declared: bool = False
     supports_tools: bool = False
     supports_structured_output: bool = False
     # The endpoint is a vLLM server, which takes ``structured_outputs`` beside
@@ -597,11 +604,22 @@ class BaseAdapter(ABC):
             yield ant
 
     def validate_params(self, params: dict[str, Any]) -> dict[str, Any]:
-        """Validate and clamp request parameters to provider limits."""
+        """Validate and clamp request parameters to provider limits.
+
+        The output limit goes on as ``max_tokens`` alone: the smaller of
+        ``max_tokens`` and its alias ``max_completion_tokens``, clamped to the
+        route's ``max_output_length``. Absent from both, it is absent here too;
+        an adapter that sends a limit of its own then picks it.
+        """
         validated = {}
 
-        if "max_tokens" in params:
-            validated["max_tokens"] = min(params["max_tokens"], self.config.max_output_length)
+        limits = [
+            params[name]
+            for name in ("max_tokens", "max_completion_tokens")
+            if params.get(name) is not None
+        ]
+        if limits:
+            validated["max_tokens"] = min(*limits, self.config.max_output_length)
 
         if "temperature" in params:
             validated["temperature"] = max(0.0, min(2.0, params["temperature"]))

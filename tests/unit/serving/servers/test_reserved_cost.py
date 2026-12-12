@@ -1,8 +1,8 @@
 """What a request reserves against its caller's limits while it runs (M19).
 
 The prompt (its body's size, within the model's context window) and the output
-it allows (the one output-limit field its API forwards, within the model's
-output limit), at the dearest of the model's routes, bounded by
+it allows (the output-limit fields its API reads, within the model's output
+limit), at the dearest of the model's routes, bounded by
 ``quota.estimate_request_cost``. An auto model's at the dearest of the models
 its tier may serve the caller; a batch item's from the body its attempt sends,
 by the same estimate.
@@ -174,9 +174,23 @@ _TINY = {"max_tokens": 1, "max_completion_tokens": 1, "max_output_tokens": 1}
 @pytest.mark.parametrize(
     ("surface", "payload", "output_tokens"),
     [
-        pytest.param("chat", {**_TINY, "max_tokens": 600}, 600, id="chat-max_tokens"),
         pytest.param(
-            "chat", {"max_completion_tokens": 1}, 8_000, id="chat-max_completion_tokens-alone"
+            "chat", {"max_output_tokens": 1, "max_tokens": 600}, 600, id="chat-max_tokens"
+        ),
+        pytest.param(
+            "chat", {"max_completion_tokens": 700}, 700, id="chat-max_completion_tokens-alone"
+        ),
+        pytest.param(
+            "chat",
+            {"max_tokens": 600, "max_completion_tokens": 500},
+            500,
+            id="chat-both-the-smaller",
+        ),
+        pytest.param(
+            "chat",
+            {"max_tokens": 500, "max_completion_tokens": 600},
+            500,
+            id="chat-both-the-smaller-first",
         ),
         pytest.param("chat", {"max_output_tokens": 1}, 8_000, id="chat-max_output_tokens-alone"),
         pytest.param("chat", {}, 8_000, id="chat-no-limit"),
@@ -197,14 +211,14 @@ _TINY = {"max_tokens": 1, "max_completion_tokens": 1, "max_output_tokens": 1}
         pytest.param(None, _TINY, 8_000, id="unknown-api"),
     ],
 )
-def test_the_output_is_the_one_field_the_api_forwards(surface, payload, output_tokens):
-    """A field its API ignores never shrinks the estimate; without the one it reads, the limit.
+def test_the_output_is_the_limit_the_api_reads(surface, payload, output_tokens):
+    """A field its API ignores never shrinks the estimate; without those it reads, the limit.
 
-    Chat Completions forwards ``max_tokens`` alone (``max_completion_tokens``
-    and ``max_output_tokens`` are dropped), Messages ``max_tokens``, and
-    Responses ``max_output_tokens`` alone. Trusting the first field present,
-    a body that set an ignored one to 1 was reserved at the flat minimum
-    while it ran with the limit it also sent, or with none at all.
+    Chat Completions reads ``max_tokens`` and its alias ``max_completion_tokens``
+    and runs with the smaller (``max_output_tokens`` is dropped), Messages
+    ``max_tokens``, and Responses ``max_output_tokens`` alone. Trusting the
+    first field present, a body that set an ignored one to 1 was reserved at
+    the flat minimum while it ran with the limit it also sent, or with none.
     """
     payload = {"model": "m", **payload}
     body = json.dumps(payload).encode() + b" " * 40_000
@@ -291,11 +305,15 @@ def test_a_body_that_is_not_bytes_is_estimated_at_the_flat_minimum():
 
 @pytest.mark.parametrize(
     ("surface", "output_tokens"),
-    [("chat", 600), ("messages", 600), ("responses", 500), (None, 8_000)],
+    [("chat", 1), ("messages", 600), ("responses", 500), (None, 8_000)],
     ids=["chat", "messages", "responses", "undeclared"],
 )
 def test_a_request_is_estimated_as_the_api_its_route_declares(surface, output_tokens):
-    """Admission runs before the route, so the route says which field its API reads."""
+    """Admission runs before the route, so the route says which fields its API reads.
+
+    Chat reads ``max_completion_tokens`` as ``max_tokens``, the smaller of the
+    two; Messages and Responses ignore it.
+    """
     request = _request(
         {"model": "m", "max_tokens": 600, "max_output_tokens": 500, "max_completion_tokens": 1},
         pad_to=40_000,
@@ -431,17 +449,31 @@ def test_an_auto_candidate_registered_under_an_id_the_alias_map_rewrites_counts(
 # -- the field each API forwards, as the APIs themselves read it -----------------------
 
 
-def test_the_chat_request_forwards_max_tokens_alone():
-    """``ChatCompletionRequest`` ignores the other output-limit fields: no provider sees them."""
-    chat = ChatCompletionRequest.model_validate(
-        {"model": "m", "messages": [], **_TINY, "max_tokens": 600}
-    )
+def _chat(**limits: Any) -> ChatCompletionRequest:
+    return ChatCompletionRequest.model_validate({"model": "m", "messages": [], **limits})
 
-    assert OUTPUT_LIMIT_FIELDS["chat"] == "max_tokens"
-    assert chat.max_tokens == 600
+
+def test_the_chat_request_forwards_the_smaller_of_its_two_limits_as_max_tokens():
+    """``ChatCompletionRequest`` reads ``max_completion_tokens`` as ``max_tokens``.
+
+    Its output-limit fields fold into the one ``max_tokens`` every reader of the
+    request sees and the route forwards; ``max_output_tokens`` is not one.
+    """
+    assert OUTPUT_LIMIT_FIELDS["chat"] == ("max_tokens", "max_completion_tokens")
+    assert _chat(**{**_TINY, "max_tokens": 600}).max_tokens == 1
+    assert _chat(max_completion_tokens=700).max_tokens == 700
+    assert _chat(max_tokens=600, max_completion_tokens=700).max_tokens == 600
+    assert _chat(max_tokens=600).max_tokens == 600
+    assert _chat(max_output_tokens=1).max_tokens is None
     for schema in (ChatCompletionRequest, PlaygroundChatRequest):
-        assert "max_tokens" in schema.model_fields
-        assert not {"max_completion_tokens", "max_output_tokens"} & set(schema.model_fields)
+        assert {"max_tokens", "max_completion_tokens"} <= set(schema.model_fields)
+        assert "max_output_tokens" not in schema.model_fields
+
+
+@pytest.mark.parametrize("limits", [{"max_completion_tokens": 0}, {"max_completion_tokens": -1}])
+def test_a_chat_alias_that_is_not_a_count_is_refused_as_max_tokens_is(limits):
+    with pytest.raises(ValueError, match="max_completion_tokens"):
+        _chat(**limits)
 
 
 def test_the_responses_translation_forwards_max_output_tokens_alone():
@@ -450,7 +482,7 @@ def test_the_responses_translation_forwards_max_output_tokens_alone():
         {"max_tokens": 9, "max_completion_tokens": 9}
     )
 
-    assert OUTPUT_LIMIT_FIELDS["responses"] == "max_output_tokens"
+    assert OUTPUT_LIMIT_FIELDS["responses"] == ("max_output_tokens",)
     assert params == {"max_tokens": 500}
     assert without == {}
 
@@ -460,7 +492,7 @@ def test_the_messages_translation_forwards_max_tokens_alone():
         {"model": "m", "messages": [{"role": "user", "content": "hi"}], **_TINY, "max_tokens": 600}
     )
 
-    assert OUTPUT_LIMIT_FIELDS["messages"] == "max_tokens"
+    assert OUTPUT_LIMIT_FIELDS["messages"] == ("max_tokens",)
     assert params == {"max_tokens": 600}
 
 

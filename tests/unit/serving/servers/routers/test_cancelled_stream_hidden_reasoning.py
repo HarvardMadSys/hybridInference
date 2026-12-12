@@ -93,6 +93,7 @@ MARKER = "====="
 
 
 def _config(model: str, provider: str, base_url: str, limit: int, **extra: Any) -> ModelConfig:
+    """A route whose window and output limit were declared, as its catalog entry would."""
     return ModelConfig(
         id=model,
         name=model,
@@ -101,6 +102,7 @@ def _config(model: str, provider: str, base_url: str, limit: int, **extra: Any) 
         api_key="upstream-key",
         context_length=200_000,
         max_output_length=limit,
+        token_limits_declared=True,
         supports_tools=True,
         pricing=dict(PRICING),
         **extra,
@@ -642,9 +644,9 @@ async def test_chat_cut_after_unseen_reasoning_bills_the_route_limit(gateway, mo
     charged = await gateway.charged()
 
     assert sent[0]["reasoning_effort"] == "high"
-    assert "max_tokens" not in sent[0]
+    # No limit asked: the route's own, sent upstream as max_tokens.
+    assert sent[0]["max_tokens"] == REASONER_LIMIT
     (row,) = gateway.rows
-    # No max_tokens sent: the route's own limit.
     assert row["usage"]["completion_tokens"] == REASONER_LIMIT
     assert row["metadata"]["usage_output_floor"] == REASONER_LIMIT
     assert row["metadata"]["usage_output_floor_bound"] == OUTPUT_CAP_BOUND
@@ -713,11 +715,11 @@ async def test_chat_cut_with_nothing_unseen_keeps_the_estimate(
                 "messages": QUESTION,
                 "stream": True,
                 "reasoning_effort": "high",
-                "max_completion_tokens": 1,
+                "max_completion_tokens": 3000,
             },
             "reasoner",
-            None,
-            REASONER_LIMIT,
+            3000,
+            3000,
         ),
         (
             "/v1/chat/completions",
@@ -726,11 +728,11 @@ async def test_chat_cut_with_nothing_unseen_keeps_the_estimate(
                 "messages": QUESTION,
                 "stream": True,
                 "max_tokens": 1500,
-                "max_completion_tokens": 1,
+                "max_completion_tokens": 1200,
             },
             "claude",
-            1500,
-            1500,
+            1200,
+            1200,
         ),
         (
             "/v1/chat/completions",
@@ -754,18 +756,20 @@ async def test_chat_cut_with_nothing_unseen_keeps_the_estimate(
     ],
     ids=[
         "chat-effort-max-completion-tokens",
-        "chat-claude-max-completion-tokens",
+        "chat-claude-max-completion-tokens-smaller",
         "chat-claude-max-output-tokens",
         "messages-translated-max-completion-tokens",
     ],
 )
-async def test_a_field_no_upstream_was_sent_does_not_lower_the_floor(
+async def test_the_floor_is_the_limit_the_upstream_was_sent(
     gateway, monkeypatch, path, body, upstream, sent_max_tokens, floor
 ):
-    """``max_completion_tokens: 1`` limits nothing the upstream does, so it bills nothing less.
+    """A stream is billed at least the ``max_tokens`` its upstream got, never a field it did not.
 
-    Neither it nor a stray ``max_output_tokens`` on chat is forwarded: the
-    upstream was let generate the ``max_tokens`` it got, or the route's limit.
+    Chat reads ``max_completion_tokens`` as ``max_tokens`` and sends the smaller
+    of the two, in that one field. A stray ``max_output_tokens`` on chat, or a
+    ``max_completion_tokens`` on Messages, is not forwarded and lowers nothing:
+    the upstream was let generate the ``max_tokens`` it got, or the route's limit.
     """
     if upstream == "claude":
         sent = _anthropic_upstream(monkeypatch, [MESSAGE_START, *OMITTED, *ANSWER_FRAMES])

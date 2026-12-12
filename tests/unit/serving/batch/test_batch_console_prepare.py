@@ -68,12 +68,14 @@ def test_only_undeclared_fields_are_unsupported_and_free_form_json_is_not_entere
             "strict": True,
         },
         "thinking": {"type": "enabled", "budget": 1},
+        # The chat request reads it as max_tokens.
         "max_completion_tokens": 5,
+        "max_output_tokens": 5,
         "n": 2,
     }
     paths = sorted(cp.unsupported_fields(body, ChatCompletionRequest, "body"))
     assert paths == [
-        "body.max_completion_tokens",
+        "body.max_output_tokens",
         "body.messages[1].audio",
         "body.messages[1].refusal",
         "body.n",

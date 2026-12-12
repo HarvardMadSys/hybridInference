@@ -113,9 +113,6 @@ _BOM = b"\xef\xbb\xbf"
 #: more to say than "remove it".
 _HINTS: dict[str, dict[str, str]] = {
     TARGET_CHAT: {
-        "max_completion_tokens": (
-            "not forwarded by the gateway and not converted: rename it to max_tokens in the file"
-        ),
         "input": "input belongs to Embeddings requests; a Chat request takes messages",
     },
     TARGET_EMBEDDINGS: {
@@ -1001,6 +998,10 @@ class ConsoleScan:
             for key in ("temperature", "max_tokens"):
                 if key in changes:
                     body[key] = changes[key]
+            if "max_tokens" in changes:
+                # The override is the row's output limit in either spelling: a
+                # max_completion_tokens left beside it would still cap the row.
+                body.pop("max_completion_tokens", None)
             if self._overrides.model is not None:
                 # Unresolved (already reported once): checked under its own name.
                 body["model"] = self.canonical or self._overrides.model
