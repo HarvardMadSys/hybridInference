@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import secrets
 import threading
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -63,6 +64,11 @@ class _AdapterKeySources:
 # config.api_keys too; treating every configured key as an environment source
 # would resurrect a revoked DB credential during a later refresh.
 _adapter_key_sources: dict[str, dict[int, _AdapterKeySources]] = {}
+# Adapters registered as sending no key: routes to a custom provider recorded as
+# taking none (``provider_definitions.serves_without_key``), by adapter id under
+# their provider. ``reconcile_db_keys`` gives each an empty pool, so it refuses
+# every request, once its provider no longer serves without a key.
+_keyless_adapter_ids: dict[str, set[int]] = {}
 _MAX_NUMBERED_ENV_KEYS = 20
 _PROVIDER_ENV_KEY_VARS: dict[str, tuple[str, str]] = {
     "chutes": ("CHUTES_API_KEY", "CHUTES_API_KEY"),
@@ -89,6 +95,7 @@ def reset() -> None:
         _env_key_min_roles.clear()
         _db_key_min_roles.clear()
         _adapter_key_sources.clear()
+        _keyless_adapter_ids.clear()
 
 
 def register_adapter_for_provider(
@@ -97,11 +104,19 @@ def register_adapter_for_provider(
     *,
     allow_db_key_injection: bool = True,
     api_key_id: str | None = None,
+    serves_without_key: bool = False,
 ) -> None:
     """Register an adapter under *provider* so its KeyPool can be located later.
 
     Adapters without a key pool (single-key configurations) may still be
     registered: the admin endpoint will skip them when no pool is present.
+
+    *serves_without_key* registers a route that holds no key because its
+    custom provider is recorded as taking none. A key added for the provider
+    joins it like any other; and ``reconcile_db_keys`` stops it sending
+    requests without a key once the provider no longer serves without one. A
+    key-less route of any other provider (a catalog route to a local engine,
+    say) is registered without it and left alone.
 
     Registration is where stored tier reservations are applied, because it is the
     one point every adapter passes through — the boot registry load and each
@@ -134,6 +149,11 @@ def register_adapter_for_provider(
             disabled.discard(id(adapter))
         else:
             disabled.add(id(adapter))
+        if serves_without_key and getattr(adapter, "_key_pool", None) is None:
+            # Kept through a later registration of the same adapter, which may
+            # find it holding a pool by then: a key added since, or the empty
+            # pool reconcile_db_keys gave it.
+            _keyless_adapter_ids.setdefault(provider, set()).add(id(adapter))
         # Route-bound adapters are excluded from global DB *key injection*, not
         # from tiering: the credential they hold is the same secret, and skipping
         # it would leave a reserved key spendable by anyone on that route.
@@ -160,6 +180,11 @@ def unregister_adapter_for_provider(provider: str, adapter: object) -> None:
             sources.pop(id(adapter), None)
             if not sources:
                 _adapter_key_sources.pop(provider, None)
+        keyless = _keyless_adapter_ids.get(provider)
+        if keyless is not None:
+            keyless.discard(id(adapter))
+            if not keyless:
+                _keyless_adapter_ids.pop(provider, None)
 
 
 def register_known_provider(provider: str) -> None:
@@ -189,6 +214,7 @@ def unregister_known_provider(provider: str) -> bool:
         _env_key_min_roles.pop(provider, None)
         _db_key_min_roles.pop(provider, None)
         _adapter_key_sources.pop(provider, None)
+        _keyless_adapter_ids.pop(provider, None)
         return before
 
 
@@ -1076,6 +1102,35 @@ async def apply_db_keys_at_boot(operational_store: OperationalStore) -> None:
             )
 
 
+async def _providers_recorded_without_key(operational_store: OperationalStore) -> set[str]:
+    """The custom providers recorded as serving without a key, and active."""
+    return {
+        row.provider
+        for row in await operational_store.list_provider_definitions()
+        if row.status == "active" and getattr(row, "serves_without_key", False) is True
+    }
+
+
+def _refuse_without_key_locked(adapter: object) -> bool:
+    """Give a key-less *adapter* an empty key pool, so it refuses every request; whether it could.
+
+    The adapter's own way to a pool seeds it with a key, so it is seeded with a
+    random stand-in that is taken out again at once: nothing awaits in between,
+    so no request can be sent with it. A key added later joins the pool.
+    """
+    attach = getattr(adapter, "add_runtime_key", None)
+    if not callable(attach):
+        return False
+    stand_in = f"unused-{secrets.token_hex(16)}"
+    if not attach(stand_in):
+        return False
+    pool = getattr(adapter, "_key_pool", None)
+    if pool is None:
+        return False
+    pool.remove_key(stand_in)
+    return True
+
+
 async def reconcile_db_keys(operational_store: OperationalStore) -> None:
     """Publish a strict database snapshot, including revocations and empty sets.
 
@@ -1083,6 +1138,19 @@ async def reconcile_db_keys(operational_store: OperationalStore) -> None:
     routing synchronizer so an incomplete read is never acknowledged. Only
     provider-wide DB keys enter unbound adapters; pinned DB keys stay with their
     owning adapters, and environment keys stay with their configured owners.
+
+    A route registered as sending no key (``serves_without_key``) goes on
+    sending none only while its provider is recorded as taking none, is active
+    and has no disabled or removed environment key. Otherwise, holding no key,
+    it gets an empty pool and refuses every request until a key is added for
+    its provider: another process may have added a key and deleted or disabled
+    it between two passes, or a configuration restore cleared the record
+    without adding a key. Should the provider be recorded as taking none again
+    (a configuration restore) while that pool is still empty, the route sends
+    none again. The record is read once a pass, and only while such a route is
+    registered. Should that read fail, no provider is taken to serve without a
+    key, and the failure propagates once the rest of the snapshot is applied, so
+    the pass is retried.
     """
     providers = get_known_providers()
     bound_ids = await _list_route_bound_db_key_ids(operational_store)
@@ -1096,6 +1164,16 @@ async def reconcile_db_keys(operational_store: OperationalStore) -> None:
         env_roles = await operational_store.list_provider_env_key_min_roles(provider)
         db_roles = await operational_store.list_provider_key_min_roles(provider)
         snapshots[provider] = (active, shared, disabled, env_roles, db_roles)
+    # Read last: a failed read can leave the store's transaction unusable.
+    with _lock:
+        judge_keyless = bool(_keyless_adapter_ids)
+    serving_without_key: set[str] = set()
+    unread: Exception | None = None
+    if judge_keyless:
+        try:
+            serving_without_key = await _providers_recorded_without_key(operational_store)
+        except Exception as exc:
+            unread = exc
 
     with _lock:
         for provider, (active, shared, disabled, env_roles, db_roles) in snapshots.items():
@@ -1105,6 +1183,10 @@ async def reconcile_db_keys(operational_store: OperationalStore) -> None:
                 key: role for key, role in db_roles.items() if role and role != DEFAULT_MIN_ROLE
             }
             injection_disabled = _db_injection_disabled_adapter_ids.get(provider, set())
+            # Judged only when the record was read for this pass: a route
+            # registered while it was being read waits for the next one.
+            keyless = _keyless_adapter_ids.get(provider, set()) if judge_keyless else set()
+            sends_none = provider in serving_without_key and not disabled
             for adapter in _adapters_by_provider.get(provider, []):
                 sources = _adapter_key_sources[provider][id(adapter)]
                 desired = {key for key in sources.env if env_key_hash(key) not in disabled}
@@ -1115,6 +1197,15 @@ async def reconcile_db_keys(operational_store: OperationalStore) -> None:
                 if pool is None:
                     current = set(_gather_static_keys(adapter))
                     if current == desired:
+                        if (
+                            not desired
+                            and id(adapter) in keyless
+                            and not sends_none
+                            and not _refuse_without_key_locked(adapter)
+                        ):
+                            raise RuntimeError(
+                                "Provider adapter cannot stop sending requests without a key"
+                            )
                         continue
                     ensure = getattr(adapter, "ensure_key_pool", None)
                     pool = ensure() if callable(ensure) else None
@@ -1129,5 +1220,14 @@ async def reconcile_db_keys(operational_store: OperationalStore) -> None:
                     pool.remove_key(key)
                 for key in sorted(desired - present):
                     pool.add_key(key)
+                if not desired and id(adapter) in keyless and sends_none:
+                    # Recorded as taking no key again, with none to hold: the
+                    # empty pool goes, and the route sends none again.
+                    adapter._key_pool = None
             _db_injected_keys[provider] = active
             _apply_min_roles_locked(provider)
+    if unread is not None:
+        raise RuntimeError(
+            "Could not read which providers serve without a key; their routes refuse "
+            "requests until it can be read"
+        ) from unread

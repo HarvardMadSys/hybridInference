@@ -37,16 +37,18 @@ msgid ""
 msgstr ""
 "在 **Admin → Routing → Create model** 中添加模型：选择它的 router、价格、上下文和输出上限、输入能力、所需角色和第一条 provider 路由，然后验证路由并保存。所需角色不是 admin 时，模型会向其他账户开放；`API_KEY_AUTHORIZATION_RESERVED_MODELS` 为某个应用保留的 id 也是如此，因为无论模型要求什么角色，该应用的用户都能用到它。保存这样的模型前会先请你确认：用验证码、密码或重新单点登录。路由的修改无需重启即可在所有后端进程生效。"
 
-#: ../developer/adding-models.md:8
+#: ../developer/adding-models.md:12
 msgid ""
 "A provider with its own protocol needs an adapter first; see [Writing a "
 "Provider Adapter](provider-adapters.md). Local inference servers use the "
-"OpenAI-compatible adapter; see [Adding a New Local Model](add-local-"
-"model.md)."
+"OpenAI-compatible adapter; **Connect GPU server**, in **Admin → Routing →"
+" Providers**, adds one and the models you choose from it in one step. See"
+" [Adding a New Local Model](add-local-model.md)."
 msgstr ""
 "使用自有协议的 provider 需要先写一个 adapter，见[编写 provider adapter](provider-"
-"adapters.md)。本地推理服务器使用兼容 OpenAI 的 adapter，见[添加新的本地模型](add-local-"
-"model.md)。"
+"adapters.md)。本地推理服务器使用兼容 OpenAI 的 adapter；**Connect GPU server**（在 "
+"**Admin → Routing → Providers** 中）一步就能添加一台这样的服务器，以及你从中选择的模型。见[添加新的本地模型"
+"](add-local-model.md)。"
 
 #: ../developer/adding-models.md:12
 msgid "Where your model registry lives"

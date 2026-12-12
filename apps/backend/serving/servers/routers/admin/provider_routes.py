@@ -8,7 +8,7 @@ import math
 import re
 import socket
 import time
-from collections.abc import Collection, Mapping, MutableMapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, MutableMapping, Sequence
 from dataclasses import asdict, dataclass, fields, is_dataclass, replace
 from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Any, TypeVar
@@ -1327,6 +1327,7 @@ def _provider_option_for_target(
 def _provider_option_for_custom(
     custom: provider_registry.RuntimeProviderDefinition,
     policy: dict[str, frozenset[str]],
+    serving_without_key: Collection[str] = (),
 ) -> ProviderRouteOption:
     return ProviderRouteOption(
         provider=custom.provider,
@@ -1335,6 +1336,7 @@ def _provider_option_for_custom(
         key_provider=custom.provider,
         default_base_url=custom.default_base_url,
         route_types=_allowed_route_types(custom.provider, policy),
+        serves_without_key=custom.provider in serving_without_key,
     )
 
 
@@ -1370,7 +1372,8 @@ def _built_in_target_in_use(
     return bool(dynamic_keys.configured_env_keys_for_provider(provider))
 
 
-def _provider_options() -> list[ProviderRouteOption]:
+def _provider_options(serving_without_key: Collection[str] = ()) -> list[ProviderRouteOption]:
+    """The route targets offered; the custom providers in *serving_without_key* marked so."""
     policy = _route_type_policy()
     custom_by_provider = {
         custom.provider: custom for custom in provider_registry.list_provider_definitions()
@@ -1380,7 +1383,11 @@ def _provider_options() -> list[ProviderRouteOption]:
     options: list[ProviderRouteOption] = []
     for target in PROVIDER_TARGETS.values():
         if target.provider in custom_by_provider:
-            options.append(_provider_option_for_custom(custom_by_provider[target.provider], policy))
+            options.append(
+                _provider_option_for_custom(
+                    custom_by_provider[target.provider], policy, serving_without_key
+                )
+            )
         elif _built_in_target_in_use(
             target,
             registry_providers=registry_providers,
@@ -1390,7 +1397,7 @@ def _provider_options() -> list[ProviderRouteOption]:
     for custom in custom_by_provider.values():
         if custom.provider in PROVIDER_TARGETS:
             continue
-        options.append(_provider_option_for_custom(custom, policy))
+        options.append(_provider_option_for_custom(custom, policy, serving_without_key))
     for provider in sorted(known_providers - set(PROVIDER_TARGETS) - set(custom_by_provider)):
         options.append(
             ProviderRouteOption(
@@ -1404,6 +1411,15 @@ def _provider_options() -> list[ProviderRouteOption]:
         )
     options.sort(key=lambda option: option.label.lower())
     return options
+
+
+async def _route_provider_options(op_store) -> list[ProviderRouteOption]:
+    """The route targets offered, each custom provider that serves without a key now marked so."""
+    serving_without_key = await _providers_serving_without_keys(
+        op_store,
+        [custom.provider for custom in provider_registry.list_provider_definitions()],
+    )
+    return _provider_options(serving_without_key)
 
 
 def _pinned_openrouter_provider(adapter) -> str | None:
@@ -1890,6 +1906,45 @@ def _validate_base_url_for_target(target: ProviderTarget, base_url: str) -> None
             )
 
 
+def _refuse_openrouter_pin_elsewhere(target: ProviderTarget, base_url: str) -> None:
+    """Refuse an OpenRouter-pinned *target* whose *base_url* is not OpenRouter's API.
+
+    A pin (``openrouter[<slug>]``, ``deepinfra`` and ``parasail`` among them)
+    is a routing preference of OpenRouter's API and sends this deployment's
+    OpenRouter keys. A name no provider here has is read as one
+    (:func:`_target_for_provider`): a custom provider's route on a process that
+    has not loaded the definition, or whose definition is gone. So a pin goes
+    to OpenRouter's API host only (``https``, its own port), whatever the path,
+    and fails closed anywhere else: refused at save, Verify and edit, and left
+    out, with the reason logged, at boot and by the routing refresh. Plain
+    ``openrouter``, which an administrator names as such, is not a pin.
+
+    Raises:
+        HTTPException: 422 naming the pin and where *base_url* points.
+    """
+    pin = _openrouter_pin_for_target(target)
+    if pin is None:
+        return
+    allowed = _url_origin(OPENROUTER_API_BASE_URL)
+    origin = _url_origin(base_url)
+    if allowed is not None and origin == allowed:
+        return
+    where = _origin_text(origin) if origin is not None else repr(base_url)
+    openrouter = _origin_text(allowed) if allowed is not None else OPENROUTER_API_BASE_URL
+    if target.provider == pin and pin not in PROVIDER_TARGETS:
+        detail = (
+            f"No provider named {pin!r} is defined here, so this route would be an OpenRouter "
+            f"route pinned to {pin!r}, which sends this deployment's OpenRouter keys and goes "
+            f"only to {openrouter}, not {where}. Create the provider first."
+        )
+    else:
+        detail = (
+            f"An OpenRouter route pinned to {pin!r} sends this deployment's OpenRouter keys, so "
+            f"its Base URL must be OpenRouter's API ({OPENROUTER_API_BASE_URL}), not {where}."
+        )
+    raise HTTPException(status_code=422, detail=detail)
+
+
 # Fields that describe the *server behind* a route rather than the route's
 # policy, and so must never ride a clone to a different endpoint. Both admin
 # paths build a new config by cloning an existing route's and overriding a fixed
@@ -2070,6 +2125,143 @@ async def _withhold_disabled_keys(
             pool.remove_key(key)
 
 
+async def _serves_without_keys(op_store, key_provider: str) -> bool:
+    """Whether *key_provider* is a custom provider recorded as taking no API key.
+
+    Such a provider is a server that takes none -- a vLLM or SGLang engine
+    started without ``--api-key``, Ollama -- which an administrator created
+    without a key (``POST /admin/provider-definitions``), so its routes send
+    no ``Authorization`` header. A key added later on the Keys tab joins every
+    such route's adapter, which promotes it to a key pool
+    (``dynamic_keys.add_key_to_provider``).
+
+    It is a recorded choice, never inferred from a provider having no key now,
+    which is also what a provider whose last key was deleted, or a backup
+    restored without its secrets, looks like. So all of these must hold:
+
+    - it is a custom provider registered here: a built-in one is an API that
+      needs its key;
+    - its definition row, read now rather than from this process's registry,
+      which another process may have left stale, is active and has
+      ``serves_without_key``. Adding a key row clears that for good
+      (the ``provider_key_added`` trigger);
+    - it has no key row, disabled ones included: disabling a provider's last
+      key stops its routes;
+    - no environment or catalog key pools under its name, and none has been
+      disabled or removed: once disabled, such a key is in no pool and no
+      adapter's candidates, only in ``disabled_provider_env_keys``.
+
+    Raises:
+        HTTPException: 503 when the provider's definition or keys cannot be read.
+    """
+    if provider_registry.get_provider_definition(key_provider) is None:
+        return False
+    if dynamic_keys.env_key_candidates(key_provider):
+        return False
+    try:
+        definition = await op_store.get_provider_definition(key_provider)
+        if (
+            definition is None
+            or definition.status != "active"
+            or getattr(definition, "serves_without_key", None) is not True
+        ):
+            return False
+        if await op_store.list_provider_keys(key_provider):
+            return False
+        disabled_env_keys = await op_store.list_disabled_provider_env_key_hashes(key_provider)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Failed to load provider keys for {key_provider}: {exc}",
+        ) from exc
+    return not disabled_env_keys
+
+
+async def _providers_serving_without_keys(op_store, providers: Iterable[str]) -> set[str]:
+    """The *providers* that serve without a key now, by :func:`_serves_without_keys`.
+
+    Only a custom provider registered here can, so no other is read. This is
+    shown to an administrator, never relied on: a route's key material is
+    resolved again when it is saved. So a provider whose records cannot be read
+    is left out, as needing a key, with a warning, and the response it is part
+    of still answers.
+    """
+    serving: set[str] = set()
+    if op_store is None:
+        return serving
+    for provider in sorted(set(providers)):
+        if provider_registry.get_provider_definition(provider) is None:
+            continue
+        try:
+            if await _serves_without_keys(op_store, provider):
+                serving.add(provider)
+        except HTTPException as exc:
+            logger.warning(
+                "Could not tell whether provider %s serves without a key: %s",
+                provider,
+                exc.detail,
+            )
+    return serving
+
+
+def _read_as_openrouter_pin(provider: str) -> bool:
+    """Whether :func:`_target_for_provider` reads *provider* as an OpenRouter pin.
+
+    It does for want of any provider by that name: no custom definition here,
+    no built-in target and no provider this process knows keys for.
+    """
+    return (
+        provider_registry.get_provider_definition(provider) is None
+        and provider not in PROVIDER_TARGETS
+        and provider not in dynamic_keys.get_known_providers()
+        and OPENROUTER_PROVIDER_RE.fullmatch(provider) is not None
+    )
+
+
+async def _load_unsynced_provider(op_store, provider: str) -> None:
+    """Register *provider*'s stored definition when this process has not loaded it yet.
+
+    A process loads a custom provider created on another one at its next
+    routing refresh (:mod:`serving.config.routing_sync`). A route save, edit
+    or Verify naming the provider can reach this process first: the Connect
+    GPU server dialog creates the provider and saves its models at once.
+    Until then :func:`_target_for_provider` would read the name as an
+    OpenRouter provider pin, so only such a name is looked up. The definition
+    is registered as the refresh registers it
+    (``provider_registry.apply_provider_definitions_at_boot``): never a
+    disabled one, nor one under a name the code or the model catalog manages,
+    except a route's provider label.
+
+    Raises:
+        HTTPException: 503 when the definition cannot be read.
+    """
+    if op_store is None or not provider or not _read_as_openrouter_pin(provider):
+        return
+    try:
+        row = await op_store.get_provider_definition(provider)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Failed to load the definition of provider {provider}: {exc}",
+        ) from exc
+    if row is None or getattr(row, "status", "active") != "active":
+        return
+    # Lazy: provider_definitions imports this module for the target table.
+    from serving.servers.routers.admin.provider_definitions import (
+        _config_managed_provider_names,
+        _configured_provider_specs,
+        config_route_provider_labels,
+    )
+
+    specs = _configured_provider_specs()
+    if provider in _config_managed_provider_names(specs) and provider not in (
+        config_route_provider_labels(specs)
+    ):
+        return
+    provider_registry.register_provider_definition(row)
+    logger.info("Loaded custom provider %s ahead of this process's routing refresh", provider)
+
+
 async def _resolve_key_material(
     op_store,
     *,
@@ -2099,6 +2291,8 @@ async def _resolve_key_material(
         keys.extend(db_keys)
         keys = _unique([key for key in keys if key.strip()])
         if not keys:
+            if await _serves_without_keys(op_store, key_provider):
+                return None, None
             raise HTTPException(
                 status_code=400,
                 detail=f"No API keys configured for provider {key_provider!r}",
@@ -2135,8 +2329,24 @@ async def _api_key_ref(
     *,
     key_provider: str,
     api_key_id: str | None,
+    sends_no_key: bool = False,
 ) -> ProviderRouteApiKeyRef:
+    """The key a route lists: the one it is bound to, or its provider's.
+
+    *sends_no_key* says the route's live adapter holds no key at all
+    (:func:`_sends_no_key`), as a route to a custom provider serving without
+    one does; a route bound to no key then lists ``No key``, which is what it
+    sends, rather than its provider's keys.
+    """
     if api_key_id is None:
+        if sends_no_key:
+            return ProviderRouteApiKeyRef(
+                id=None,
+                provider=key_provider,
+                label="No key",
+                key_prefix=None,
+                source="none",
+            )
         return ProviderRouteApiKeyRef(
             id=None,
             provider=key_provider,
@@ -2873,10 +3083,13 @@ def _runtime_route_ids_for_target(
 
 
 async def _target_base_url(target: ProviderTarget, base_url: str, *, validate_url: bool) -> str:
-    if not validate_url:
-        return base_url
-    cleaned = await _validate_base_url(base_url)
-    _validate_base_url_for_target(target, cleaned)
+    cleaned = base_url
+    if validate_url:
+        cleaned = await _validate_base_url(base_url)
+        _validate_base_url_for_target(target, cleaned)
+    # Whether or not the URL was validated again: a route that keeps its URL
+    # was built before this rule, or by a process that misread its provider.
+    _refuse_openrouter_pin_elsewhere(target, cleaned)
     return cleaned
 
 
@@ -3339,6 +3552,8 @@ async def _prepare_route_update(
     else:
         cleaned_base_url = await _validate_base_url(base_url)
         _validate_base_url_for_target(target, cleaned_base_url)
+    # Kept URL or not: see _target_base_url.
+    _refuse_openrouter_pin_elsewhere(target, cleaned_base_url)
 
     api_key, api_keys = await _resolve_key_material(
         op_store,
@@ -3511,8 +3726,51 @@ def _replace_route_entries(
         raise
 
 
+def _sends_no_key(adapter: Any) -> bool:
+    """Whether a route's *adapter* holds no key at all: no key pool and no configured key.
+
+    An adapter with a pool sends one of the pool's keys, or refuses while the
+    pool is empty; one with a configured key sends that.
+    """
+    return getattr(adapter, "_key_pool", None) is None and not _route_secrets(adapter)
+
+
+def _joins_provider_keys(adapter: Any) -> bool:
+    """Whether a runtime route's *adapter* registers for its provider's keys.
+
+    One with a key pool does, so the keys added, disabled and re-tiered on the
+    Keys tab reach it. So does one that holds no key at all: a route to a
+    custom provider added without one (``_serves_without_keys``), which the
+    first key added for that provider promotes to a pool
+    (``dynamic_keys.add_key_to_provider``) instead of it going on sending none.
+    """
+    if getattr(adapter, "_key_pool", None) is not None:
+        return True
+    return callable(getattr(adapter, "add_runtime_key", None)) and _sends_no_key(adapter)
+
+
+def _register_route_keys(item: PreparedRouteCandidate | PreparedRouteUpdate) -> bool:
+    """Register a route's adapter for its provider's keys, if it takes them; whether it did.
+
+    A route built with no key at all serves a custom provider recorded as
+    taking none (:func:`_resolve_key_material`), and is registered as such: the
+    routing refresh stops it sending requests without a key once its provider
+    no longer serves without one (``dynamic_keys.reconcile_db_keys``).
+    """
+    if not _joins_provider_keys(item.adapter):
+        return False
+    dynamic_keys.register_adapter_for_provider(
+        item.key_provider,
+        item.adapter,
+        allow_db_key_injection=item.api_key_id is None,
+        api_key_id=item.api_key_id,
+        serves_without_key=_sends_no_key(item.adapter),
+    )
+    return True
+
+
 def _unregister_dynamic_adapter(adapter: Any) -> None:
-    if getattr(adapter, "_key_pool", None) is None:
+    if not _joins_provider_keys(adapter):
         return
     try:
         key_provider = _target_for_provider(_upstream_provider(adapter)).key_provider
@@ -3537,15 +3795,7 @@ def _install_route_update(services, update: PreparedRouteUpdate) -> None:
     entries[index] = (update.adapter, float(raw_weight), update.endpoint_id)
 
     dynamic_keys.register_known_provider(update.key_provider)
-    registered = False
-    if getattr(update.adapter, "_key_pool", None) is not None:
-        dynamic_keys.register_adapter_for_provider(
-            update.key_provider,
-            update.adapter,
-            allow_db_key_injection=update.api_key_id is None,
-            api_key_id=update.api_key_id,
-        )
-        registered = True
+    registered = _register_route_keys(update)
 
     try:
         _replace_route_entries(services, update.route, entries)
@@ -3583,15 +3833,7 @@ def _install_route_candidate(services, candidate: PreparedRouteCandidate) -> Non
     entries.append((candidate.adapter, candidate.weight, candidate.endpoint_id))
 
     dynamic_keys.register_known_provider(candidate.key_provider)
-    registered = False
-    if getattr(candidate.adapter, "_key_pool", None) is not None:
-        dynamic_keys.register_adapter_for_provider(
-            candidate.key_provider,
-            candidate.adapter,
-            allow_db_key_injection=candidate.api_key_id is None,
-            api_key_id=candidate.api_key_id,
-        )
-        registered = True
+    registered = _register_route_keys(candidate)
 
     try:
         _replace_route_entries(services, candidate.route, entries)
@@ -3684,6 +3926,8 @@ async def _prepare_route_candidate_edit(
             detail="concurrency_limit is only valid for concurrency routes",
         )
 
+    if edit.target is not None:
+        await _load_unsynced_provider(op_store, edit.target.upstream_provider)
     current = _candidate_target(old_adapter)
     deployment_unchanged = edit.deployment_type is None or (
         edit.deployment_type == old_adapter.config.deployment_type
@@ -3877,10 +4121,31 @@ def _candidate_row_serves(row: Mapping[str, Any], entry: tuple[object, float, st
     return (
         _is_runtime_candidate(adapter)
         and _candidate_row_describes(dict(row), adapter, endpoint_id)
+        and _built_for_row_target(row, adapter)
         and str(row["route_type"]) == _route_type(adapter)
         and float(row["weight"]) == float(weight)
         and declared == _declared_capabilities(adapter)
     )
+
+
+def _built_for_row_target(row: Mapping[str, Any], adapter: Any) -> bool:
+    """Whether *adapter* is of the kind its row's provider names now, and may go where it points.
+
+    A process that read the provider before it had loaded the provider's
+    definition built another kind: an OpenRouter pin, which sends OpenRouter's
+    keys. Such a route is not kept but rebuilt from its row, and one whose
+    target refuses its Base URL (:func:`_refuse_openrouter_pin_elsewhere`) is
+    left out. So is a route whose custom provider's definition is gone. An
+    adapter built outside the registry, which records no kind, is judged by its
+    row alone.
+    """
+    try:
+        target = _target_for_provider(str(row["provider"]))
+        _refuse_openrouter_pin_elsewhere(target, str(row["base_url"]))
+    except HTTPException:
+        return False
+    registered_kind = getattr(adapter, "registered_kind", None)
+    return registered_kind is None or registered_kind == target.kind
 
 
 def _override_row_key(row: Mapping[str, Any]) -> tuple[Any, ...]:
@@ -4016,15 +4281,7 @@ def _install_route_candidate_edit(services, edit: PreparedRouteCandidateEdit) ->
     entries[index] = (candidate.adapter, float(raw_weight), candidate.endpoint_id)
 
     dynamic_keys.register_known_provider(candidate.key_provider)
-    registered = False
-    if getattr(candidate.adapter, "_key_pool", None) is not None:
-        dynamic_keys.register_adapter_for_provider(
-            candidate.key_provider,
-            candidate.adapter,
-            allow_db_key_injection=candidate.api_key_id is None,
-            api_key_id=candidate.api_key_id,
-        )
-        registered = True
+    registered = _register_route_keys(candidate)
 
     undo_weight = _stage_weight_override_move(
         services,
@@ -4072,13 +4329,7 @@ def _install_provider_route_model(
         candidate.route = route
 
         dynamic_keys.register_known_provider(candidate.key_provider)
-        if getattr(candidate.adapter, "_key_pool", None) is not None:
-            dynamic_keys.register_adapter_for_provider(
-                candidate.key_provider,
-                candidate.adapter,
-                allow_db_key_injection=candidate.api_key_id is None,
-                api_key_id=candidate.api_key_id,
-            )
+        _register_route_keys(candidate)
 
         if published:
             _rebuild_routewise_routers(services)
@@ -4390,12 +4641,24 @@ async def _verify_dry_run(
             error="the provider's keys do not go to this scheme, host and port",
         )
         origin = _url_origin(prepared.base_url)
+        where = _origin_text(origin) if origin else prepared.base_url
+        save_instead = (
+            "Save the route instead: saving asks you to confirm, checks it against the "
+            "upstream the same way, and the audit log records where it points."
+        )
+        if not _route_secrets(prepared.adapter):
+            # A route that holds no key sends none now, but a key added for its
+            # provider later joins it, so the rule is the same; the words differ.
+            raise HTTPException(
+                status_code=422,
+                detail=f"No route of {prepared.key_provider} goes to {where}. This route "
+                f"sends no API key, but a key added for {prepared.key_provider} later would be "
+                f"sent there. {save_instead}",
+            )
         raise HTTPException(
             status_code=422,
-            detail=f"Verify would send {prepared.key_provider}'s stored API keys to "
-            f"{_origin_text(origin) if origin else prepared.base_url}, where no route of that "
-            "provider sends them. Save the route instead: saving asks you to confirm, checks it "
-            "against the upstream the same way, and the audit log records where it points.",
+            detail=f"Verify would send {prepared.key_provider}'s stored API keys to {where}, "
+            f"where no route of that provider sends them. {save_instead}",
         )
     await _audited_check(op_store, actor, model_id=model_id, route_id=route_id, prepared=prepared)
 
@@ -4522,6 +4785,7 @@ async def _prepare_candidate_from_payload(
         payload.upstream_provider,
         payload.openrouter_sort,
     )
+    await _load_unsynced_provider(op_store, upstream_provider)
     candidate = await _prepare_route_candidate(
         services,
         op_store,
@@ -4567,6 +4831,7 @@ async def _prepare_model_candidate_from_payload(
         payload.upstream_provider,
         payload.openrouter_sort,
     )
+    await _load_unsynced_provider(op_store, upstream_provider)
     candidate = await _prepare_model_route_candidate(
         services,
         op_store,
@@ -4619,6 +4884,7 @@ async def _prepare_update_context_from_payload(
     if payload.provider_model_id is not None and not provider_model_id:
         raise HTTPException(status_code=422, detail="provider_model_id must not be blank")
 
+    await _load_unsynced_provider(op_store, upstream_provider)
     update = await _prepare_route_update(
         services,
         op_store,
@@ -4660,7 +4926,7 @@ async def _prepare_update_context_from_payload(
 def _discard_provider_route_model_install(services, candidate: PreparedRouteCandidate) -> None:
     """Best-effort cleanup for a runtime model installed only in memory."""
     model_id = candidate.adapter.config.id
-    if getattr(candidate.adapter, "_key_pool", None) is not None:
+    if _joins_provider_keys(candidate.adapter):
         unregister = getattr(dynamic_keys, "unregister_adapter_for_provider", None)
         if unregister is not None:
             unregister(candidate.key_provider, candidate.adapter)
@@ -5006,6 +5272,7 @@ async def _route_row(
         op_store,
         key_provider=target.key_provider,
         api_key_id=api_key_id,
+        sends_no_key=_sends_no_key(adapter),
     )
     base_url = (
         str(effective_override["base_url"]) if effective_override else str(adapter.config.base_url)
@@ -5217,7 +5484,7 @@ async def list_provider_routes(
         model_id=model_id,
         strategy=strategy,
         configured_strategy=_configured_strategy_for_model(services, model_id),
-        provider_options=_provider_options(),
+        provider_options=await _route_provider_options(op_store),
         openrouter_provider_options=_openrouter_provider_options(services),
         routes=await _build_routes_for_model(
             services,
@@ -5260,7 +5527,7 @@ async def list_all_provider_routes(
             )
         )
     return ListAllProviderRoutesResponse(
-        provider_options=_provider_options(),
+        provider_options=await _route_provider_options(op_store),
         openrouter_provider_options=_openrouter_provider_options(services),
         routes=all_rows,
     )
@@ -5403,7 +5670,7 @@ async def update_provider_route_strategy(
         model_id=canonical_model_id,
         strategy=_strategy_for_model(services, canonical_model_id),
         configured_strategy=_configured_strategy_for_model(services, canonical_model_id),
-        provider_options=_provider_options(),
+        provider_options=await _route_provider_options(op_store),
         openrouter_provider_options=_openrouter_provider_options(services),
         routes=await _build_routes_for_model(
             services,
@@ -6985,7 +7252,7 @@ async def delete_provider_route_candidate(
                     password=payload.password if payload is not None else None,
                 )
             )
-            return _gone_model_response(services, model_id)
+            return await _gone_model_response(services, op_store, model_id)
         if not deleting_model and _offload_route_id(services, model_id) == route_id:
             # Refused rather than cleared as a side effect: the admin chose this
             # route to take the model's overflow, and deleting it would quietly
@@ -7167,7 +7434,7 @@ async def delete_provider_route_candidate(
         return ListProviderRoutesResponse(
             model_id=model_id,
             strategy="fixed",
-            provider_options=_provider_options(),
+            provider_options=await _route_provider_options(op_store),
             openrouter_provider_options=_openrouter_provider_options(services),
             routes=[],
         )
@@ -7176,7 +7443,7 @@ async def delete_provider_route_candidate(
     return ListProviderRoutesResponse(
         model_id=model_id,
         strategy=_strategy_for_model(services, model_id),
-        provider_options=_provider_options(),
+        provider_options=await _route_provider_options(op_store),
         openrouter_provider_options=_openrouter_provider_options(services),
         routes=await _build_routes_for_model(
             services,
@@ -7193,7 +7460,7 @@ async def _list_model_routes_response(services, op_store, model_id: str, route):
     return ListProviderRoutesResponse(
         model_id=model_id,
         strategy=_strategy_for_model(services, model_id),
-        provider_options=_provider_options(),
+        provider_options=await _route_provider_options(op_store),
         openrouter_provider_options=_openrouter_provider_options(services),
         routes=await _build_routes_for_model(
             services,
@@ -7589,12 +7856,12 @@ def _drop_model_aliases(services, model_id: str, route) -> None:
     _mutate_router_routes(services, mutate)
 
 
-def _gone_model_response(services, model_id: str) -> ListProviderRoutesResponse:
+async def _gone_model_response(services, op_store, model_id: str) -> ListProviderRoutesResponse:
     """The route list of a model that was just removed."""
     return ListProviderRoutesResponse(
         model_id=model_id,
         strategy="fixed",
-        provider_options=_provider_options(),
+        provider_options=await _route_provider_options(op_store),
         openrouter_provider_options=_openrouter_provider_options(services),
         routes=[],
     )
@@ -7843,7 +8110,7 @@ async def remove_config_provider_route(
                 actor=actor,
                 password=payload.password if payload is not None else None,
             )
-            return _gone_model_response(services, model_id)
+            return await _gone_model_response(services, op_store, model_id)
         if _offload_route_id(services, model_id) == route_id:
             raise HTTPException(
                 status_code=409,
@@ -8060,6 +8327,7 @@ async def restore_config_provider_route(
         ).get(route_id)
         update: PreparedRouteUpdate | None = None
         if override_row is not None:
+            await _load_unsynced_provider(op_store, str(override_row["provider"]))
             _refuse_restore_onto_a_taken_endpoint(
                 model_id, route, route_id, baseline_entry[0], override_row
             )
@@ -8097,13 +8365,7 @@ async def restore_config_provider_route(
             try:
                 if update is not None:
                     dynamic_keys.register_known_provider(update.key_provider)
-                    if getattr(update.adapter, "_key_pool", None) is not None:
-                        dynamic_keys.register_adapter_for_provider(
-                            update.key_provider,
-                            update.adapter,
-                            allow_db_key_injection=update.api_key_id is None,
-                            api_key_id=update.api_key_id,
-                        )
+                    if _register_route_keys(update):
                         registered = update
                 # Published before the table, with no await between them, so
                 # the rebuild that adds the route reads it as restored; a
@@ -8822,13 +9084,7 @@ def _publish_reconciled_entries(
         if id(item.adapter) not in in_use:
             continue
         dynamic_keys.register_known_provider(item.key_provider)
-        if getattr(item.adapter, "_key_pool", None) is not None:
-            dynamic_keys.register_adapter_for_provider(
-                item.key_provider,
-                item.adapter,
-                allow_db_key_injection=item.api_key_id is None,
-                api_key_id=item.api_key_id,
-            )
+        if _register_route_keys(item):
             registered.append(item)
 
     def put_back() -> None:

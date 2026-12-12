@@ -573,6 +573,7 @@ async def _build_backup(
                 adapter_kind=defn.adapter_kind,
                 default_base_url=defn.default_base_url,
                 status="disabled" if defn.status == "disabled" else "active",
+                serves_without_key=getattr(defn, "serves_without_key", None) is True,
             )
         )
     provider_definitions.sort(key=lambda item: item.provider)
@@ -1015,6 +1016,21 @@ async def _restore_plan(
     return changes, not_restored, summary
 
 
+def _restored_without_key(payload: ConfigBackupPayload) -> set[str]:
+    """The providers a restore of *payload* leaves serving without a key.
+
+    Those it records as created without one and never given one since. A
+    provider the backup lists any key for, even one whose value it withholds,
+    was given a key, so it comes back needing one: never without its key.
+    """
+    with_keys = {k.provider.strip() for k in payload.provider_keys}
+    return {
+        d.provider.strip()
+        for d in payload.provider_definitions
+        if d.serves_without_key and d.provider.strip() not in with_keys
+    }
+
+
 async def _restore_labels(
     payload: ConfigBackupPayload, op_store: Any, summary: app_config.RestoreSummary
 ) -> tuple[list[str], list[str]]:
@@ -1078,12 +1094,19 @@ async def _restore_labels(
         defn.provider: defn
         for defn in await _call_store(op_store, "list_provider_definitions", default=[])
     }
+    keyless = _restored_without_key(payload)
     for d in payload.provider_definitions:
         current = current_defs.get(d.provider.strip())
         if (
             current is None
             or current.default_base_url != d.default_base_url.strip()
             or current.adapter_kind != (d.adapter_kind.strip() or "openai_compat")
+            # Its routes would start sending requests without a key, where they
+            # now refuse for want of one.
+            or (
+                d.provider.strip() in keyless
+                and getattr(current, "serves_without_key", None) is not True
+            )
         ):
             changes.add(f"provider_definitions:{d.provider.strip()}")
 
@@ -1247,7 +1270,8 @@ async def _apply_operational_and_batch_stores(
                 continue
             await _call_store(op_store, "set_setting", key, val, vtype, admin_id)
 
-        # 2. provider_definitions
+        # 2. provider_definitions. Each needs a key until step 3b: the keys
+        # this deployment has now are still there to be replaced.
         current_defs = await _call_store(op_store, "list_provider_definitions", default=[])
         target_defs = {d.provider.strip(): d for d in payload.provider_definitions}
         for defn in current_defs:
@@ -1263,6 +1287,7 @@ async def _apply_operational_and_batch_stores(
                 default_base_url=d.default_base_url.strip(),
                 created_by=admin_id,
                 status=d.status,
+                serves_without_key=False,
             )
 
         # 3. provider_api_keys. A key whose value the backup withholds keeps
@@ -1287,6 +1312,23 @@ async def _apply_operational_and_batch_stores(
             )
             if k.status == "disabled":
                 await _call_store(op_store, "set_provider_key_status", k.id.strip(), "disabled")
+
+        # 3b. The providers the backup records as serving without a key, now
+        # that the keys are what it leaves; the store marks one only while it
+        # has no key row.
+        for provider in sorted(_restored_without_key(payload)):
+            d = target_defs[provider]
+            await _call_store(
+                op_store,
+                "upsert_provider_definition",
+                provider=provider,
+                display_name=d.display_name.strip(),
+                adapter_kind=d.adapter_kind.strip() or "openai_compat",
+                default_base_url=d.default_base_url.strip(),
+                created_by=admin_id,
+                status=d.status,
+                serves_without_key=True,
+            )
 
         # 4. disabled_provider_env_keys
         current_disabled_env = await _call_store(

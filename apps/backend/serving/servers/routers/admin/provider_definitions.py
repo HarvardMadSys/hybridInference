@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import time
+import unicodedata
 from collections import defaultdict
 from dataclasses import dataclass, replace
 from typing import Any
@@ -13,6 +14,7 @@ import aiohttp
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
 
 from serving.adapters import dynamic_keys, provider_registry
+from serving.adapters.openai_compat import extract_reasoning_text
 from serving.audit import AuditActor, AuditTarget
 from serving.config.app_config import config_value
 from serving.config.provider_labels import (
@@ -21,10 +23,15 @@ from serving.config.provider_labels import (
     display_name_setting_key,
     humanize_provider,
 )
+from serving.http import read_at_most
 from serving.schemas_admin import (
+    RUNTIME_MODEL_MAX_TOKENS,
     CreateProviderDefinitionRequest,
     DeleteProviderDefinitionRequest,
     DeleteProviderDefinitionResponse,
+    DiscoveredProviderModel,
+    DiscoverProviderModelsRequest,
+    DiscoverProviderModelsResponse,
     ListProviderDefinitionsResponse,
     ProbeProviderDefinitionRequest,
     ProbeProviderDefinitionResponse,
@@ -45,6 +52,7 @@ from serving.servers.registry import (
 )
 from serving.servers.routers.admin.provider_routes import (
     PROVIDER_TARGETS,
+    _serves_without_keys,
     _validate_base_url,
 )
 from serving.servers.routers.admin.reauthentication import ask_then_confirm_administrator
@@ -64,6 +72,22 @@ router = APIRouter(prefix="/admin")
 PROVIDER_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 SELF_SERVE_ADAPTER_KINDS = {"openai_compat"}
 PROBE_TIMEOUT_SEC = 30.0
+#: How long finding a server's models may take: engines answer the list from memory.
+DISCOVER_TIMEOUT_SEC = 15.0
+#: Largest model list read. A server listing hundreds of models answers in kilobytes.
+MAX_MODEL_LIST_BYTES = 1024 * 1024
+#: Most models one discovery returns.
+MAX_DISCOVERED_MODELS = 200
+#: Longest id kept: the most a route's ``provider_model_id`` may hold.
+MAX_DISCOVERED_MODEL_ID_CHARS = 512
+MAX_OWNED_BY_CHARS = 64
+#: Where a model list may report a model's context window, in the order read.
+DISCOVERED_CONTEXT_FIELDS = ("max_model_len", "context_length", "context_window")
+#: Unicode categories a discovered id may not hold and its ``owned_by`` loses:
+#: controls (Cc: line breaks, escapes) and formats (Cf: a right-to-left
+#: override, a zero-width space), which can make one id look like another, and
+#: lone surrogates (Cs), which no UTF-8 answer can carry, so one would fail it.
+UNSAFE_CHARACTER_CATEGORIES = frozenset({"Cc", "Cf", "Cs"})
 
 ENV_TEMPLATE_RE = re.compile(r"^\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-(.*))?\}$")
 PROVIDER_DEFAULT_BASE_URLS = {
@@ -586,12 +610,33 @@ def _strip_chat_completions(base_url: str) -> None:
         )
 
 
+async def _validate_server_base_url(base_url: str) -> str:
+    """Check a provider's Base URL as :func:`_validate_base_url` does, refusing any ``?`` or ``#``.
+
+    ``_validate_base_url`` refuses a query or fragment only when it holds
+    something, so ``http://h/v1?`` passes it, and the path the gateway appends
+    would land in the query: discovery would ask for ``/v1?/models``, a
+    request for ``/v1``. After ``http://h/v1#`` the appended path would not be
+    sent at all. A server's Base URL needs neither character, so either one is
+    refused, with one message whether or not anything follows it, and before
+    the host is looked up.
+
+    Raises:
+        HTTPException: 422 for a Base URL that is refused.
+    """
+    if "?" in base_url or "#" in base_url:
+        raise HTTPException(status_code=422, detail="base_url must not include a query or fragment")
+    return await _validate_base_url(base_url)
+
+
 def _chat_completions_url(base_url: str) -> str:
     return f"{base_url.rstrip('/')}/chat/completions"
 
 
 def _safe_preview(value: str) -> str:
-    return one_line(value)
+    # A stream can send a lone surrogate as a JSON escape. No UTF-8 answer can
+    # carry one, so kept, it would turn the probe's whole answer into a 500.
+    return one_line("".join(ch for ch in value if unicodedata.category(ch) != "Cs"))
 
 
 def _route_adapters(route: Any) -> list[Any]:
@@ -777,23 +822,46 @@ async def _build_provider_item(
         status=status,
         keys_count=await _active_key_count(op_store, provider),
         models_count=len(models_by_provider.get(provider, set())),
+        # By the rule its routes are built by; only a custom row can be marked.
+        serves_without_key=bool(
+            custom_row is not None
+            and getattr(custom_row, "serves_without_key", None) is True
+            and await _serves_without_keys(op_store, provider)
+        ),
         created_at=created_at,
         updated_at=updated_at,
     )
 
 
+def _upstream_headers(key: str, *, accept: str) -> dict[str, str]:
+    """The headers of an admin request to an upstream: the key only when there is one.
+
+    A server started without a key (vLLM or SGLang without ``--api-key``,
+    Ollama) is asked without an ``Authorization`` header.
+    """
+    headers = {"Accept": accept}
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    return headers
+
+
+def _refused_key(key: str) -> str:
+    """What a 401 or 403 from the upstream says, by whether a key was sent."""
+    if key:
+        return "Authentication failed. Check the API key."
+    return "The server asks for an API key. Enter the key it was started with."
+
+
 async def _probe_openai_compat(
     *,
     default_base_url: str,
-    api_key: str,
+    api_key: str | None,
     probe_model_id: str,
 ) -> ProbeProviderDefinitionResponse:
-    cleaned_base_url = await _validate_base_url(default_base_url)
+    cleaned_base_url = await _validate_server_base_url(default_base_url)
     _strip_chat_completions(cleaned_base_url)
-    key = api_key.strip()
+    key = (api_key or "").strip()
     model_id = probe_model_id.strip()
-    if not key:
-        raise HTTPException(status_code=422, detail="api_key must not be blank")
     if not model_id:
         raise HTTPException(status_code=422, detail="probe_model_id must not be blank")
 
@@ -822,9 +890,8 @@ async def _probe_openai_compat(
             session.post(
                 _chat_completions_url(cleaned_base_url),
                 headers={
-                    "Authorization": f"Bearer {key}",
+                    **_upstream_headers(key, accept="text/event-stream"),
                     "Content-Type": "application/json",
-                    "Accept": "text/event-stream",
                 },
                 json=payload,
                 # A validated public host must not be able to 302 the probe to
@@ -845,9 +912,15 @@ async def _probe_openai_compat(
                     await response.content.read(MAX_ERROR_BODY_BYTES), secret=key
                 )
                 if response.status in {401, 403}:
-                    detail = "Authentication failed. Check the API key."
+                    detail = _refused_key(key)
                 elif response.status == 404:
-                    detail = "Endpoint not found. Check that Base URL excludes /chat/completions."
+                    # A Base URL naming /chat/completions was refused above, so a
+                    # 404 is an unknown model (vLLM and Ollama answer one with
+                    # it) or a Base URL without the chat endpoint.
+                    detail = (
+                        "The server does not serve this model, or has no chat endpoint at "
+                        "this Base URL (usually ending in /v1)."
+                    )
                 else:
                     detail = f"Provider probe failed with HTTP {response.status}."
                 if message:
@@ -881,11 +954,20 @@ async def _probe_openai_compat(
                     delta = choices[0].get("delta") if isinstance(choices[0], dict) else None
                     if not isinstance(delta, dict):
                         continue
-                    content = delta.get("content") or delta.get("reasoning_content") or ""
-                    if isinstance(content, str) and content:
+                    # The answer, else the reasoning, read as the adapter reads
+                    # them: engines send reasoning as reasoning_content (SGLang,
+                    # llama-server), reasoning (vLLM, Ollama) or thinking, and in
+                    # 64 tokens a thinking model may send nothing else.
+                    content = delta.get("content")
+                    text = (
+                        content
+                        if isinstance(content, str) and content
+                        else extract_reasoning_text(delta)
+                    )
+                    if text:
                         if first_content_ttft_ms is None:
                             first_content_ttft_ms = (time.perf_counter() - started) * 1000
-                        preview += content
+                        preview += text
                         if len(preview) >= 160:
                             return ProbeProviderDefinitionResponse(
                                 first_event_ttft_ms=first_event_ttft_ms,
@@ -911,6 +993,209 @@ async def _probe_openai_compat(
         raise HTTPException(
             status_code=400, detail=connection_failure(exc, prefix="Provider probe failed")
         ) from exc
+
+
+def _context_window(value: Any) -> int | None:
+    """*value* when it is a context window a route could declare, else None."""
+    # A bool is an int to Python, never a context window.
+    if (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and 1 <= value <= RUNTIME_MODEL_MAX_TOKENS
+    ):
+        return value
+    return None
+
+
+def _discovered_context_length(entry: dict[str, Any]) -> int | None:
+    """The context window a model list reports for one model, or None.
+
+    vLLM and SGLang report ``max_model_len``; other servers ``context_length``
+    or ``context_window``. llama-server reports only ``meta.n_ctx``, the
+    context of each of its slots, which is what one request gets, and
+    ``meta.n_ctx_train``, the model's trained context, which can be larger and
+    is not read. Only a whole number a route could declare counts.
+    """
+    for field in DISCOVERED_CONTEXT_FIELDS:
+        value = _context_window(entry.get(field))
+        if value is not None:
+            return value
+    meta = entry.get("meta")
+    return _context_window(meta.get("n_ctx")) if isinstance(meta, dict) else None
+
+
+def _has_unsafe_characters(value: str) -> bool:
+    """Whether *value* holds a character of :data:`UNSAFE_CHARACTER_CATEGORIES`."""
+    return any(unicodedata.category(ch) in UNSAFE_CHARACTER_CATEGORIES for ch in value)
+
+
+def _discovered_owner(value: Any) -> str | None:
+    """A model's ``owned_by`` on one line, without unsafe characters, or None.
+
+    A line break or other whitespace control becomes a space, as
+    :func:`one_line` makes it; any other character of
+    :data:`UNSAFE_CHARACTER_CATEGORIES` is removed.
+    """
+    if not isinstance(value, str):
+        return None
+    shown = "".join(
+        ch
+        for ch in value
+        if ch.isspace() or unicodedata.category(ch) not in UNSAFE_CHARACTER_CATEGORIES
+    )
+    return one_line(shown, MAX_OWNED_BY_CHARS) or None
+
+
+def _discovered_models(payload: Any) -> tuple[list[DiscoveredProviderModel], bool]:
+    """Read an OpenAI-style model list: ``{"data": [{"id": ...}, ...]}``.
+
+    Only each model's id, ``owned_by`` and context window are kept, never the
+    rest of the server's answer. An id is the name the server serves the model
+    under, the route's ``provider_model_id``: an entry without a usable one is
+    skipped, as is one whose id holds a character of
+    :data:`UNSAFE_CHARACTER_CATEGORIES`, and a repeated one listed once. At
+    most :data:`MAX_DISCOVERED_MODELS` are returned; the flag says there were
+    more.
+
+    A LoRA adapter on vLLM or SGLang reports no context window
+    (``max_model_len: null``) and names its base model as ``parent``. It runs
+    in its base model's context, so it takes the one the list reports for that
+    model.
+
+    Raises:
+        HTTPException: 400 when the answer is not a model list.
+    """
+    entries = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(entries, list):
+        raise HTTPException(
+            status_code=400,
+            detail="The server did not answer with a model list. Check that the Base URL "
+            "is its OpenAI-compatible API, usually ending in /v1.",
+        )
+    listed: dict[str, dict[str, Any]] = {}
+    truncated = False
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        raw_id = entry.get("id")
+        if not isinstance(raw_id, str):
+            continue
+        model_id = raw_id.strip()
+        if (
+            not model_id
+            or len(model_id) > MAX_DISCOVERED_MODEL_ID_CHARS
+            or _has_unsafe_characters(model_id)
+            or model_id in listed
+        ):
+            continue
+        if len(listed) == MAX_DISCOVERED_MODELS:
+            truncated = True
+            break
+        listed[model_id] = entry
+    context_lengths = {
+        model_id: _discovered_context_length(entry) for model_id, entry in listed.items()
+    }
+    models: list[DiscoveredProviderModel] = []
+    for model_id, entry in listed.items():
+        context_length = context_lengths[model_id]
+        parent = entry.get("parent")
+        if context_length is None and isinstance(parent, str):
+            context_length = context_lengths.get(parent.strip())
+        models.append(
+            DiscoveredProviderModel(
+                id=model_id,
+                owned_by=_discovered_owner(entry.get("owned_by")),
+                context_length=context_length,
+            )
+        )
+    return models, truncated
+
+
+async def _discover_openai_compat_models(
+    *,
+    default_base_url: str,
+    api_key: str | None,
+) -> DiscoverProviderModelsResponse:
+    """List the models an OpenAI-compatible server serves: ``GET <Base URL>/models``.
+
+    Like the probe, the request goes only to a Base URL that passes
+    :func:`_validate_server_base_url`, through :func:`admin_upstream_socket`,
+    so a name that now resolves to a refused address is refused when it
+    connects, and a redirect is reported, not followed. It carries only the
+    key the administrator typed, if any, never a stored one. It gives up after
+    :data:`DISCOVER_TIMEOUT_SEC` and reads at most
+    :data:`MAX_MODEL_LIST_BYTES`. Only the model list's ids, owners and context
+    windows are returned, and an error is told by its kind and the message of
+    the API's error envelope, with the key masked
+    (:mod:`serving.utils.upstream_errors`): the server's answer is otherwise
+    never shown.
+
+    Raises:
+        HTTPException: 422 for a Base URL that is refused; 400 when the server
+            cannot be reached, refuses the request or does not answer with a
+            model list.
+    """
+    cleaned_base_url = await _validate_server_base_url(default_base_url)
+    _strip_chat_completions(cleaned_base_url)
+    key = (api_key or "").strip()
+    try:
+        async with (
+            aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=DISCOVER_TIMEOUT_SEC),
+                connector=aiohttp.TCPConnector(socket_factory=admin_upstream_socket),
+            ) as session,
+            session.get(
+                f"{cleaned_base_url.rstrip('/')}/models",
+                headers=_upstream_headers(key, accept="application/json"),
+                allow_redirects=False,
+            ) as response,
+        ):
+            if 300 <= response.status < 400:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"The server answered with a redirect (HTTP {response.status}), "
+                    "which is not followed. Use the Base URL it redirects to.",
+                )
+            if response.status >= 400:
+                message = error_message(
+                    await response.content.read(MAX_ERROR_BODY_BYTES), secret=key
+                )
+                if response.status in {401, 403}:
+                    detail = _refused_key(key)
+                elif response.status == 404:
+                    detail = (
+                        "The server lists no models at this Base URL. Check that it is the "
+                        "server's OpenAI-compatible API, usually ending in /v1."
+                    )
+                else:
+                    detail = f"The server answered HTTP {response.status}."
+                if message:
+                    detail = f"{detail} Server said: {message}"
+                raise HTTPException(status_code=400, detail=detail)
+            body = await read_at_most(response, MAX_MODEL_LIST_BYTES)
+    except TimeoutError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=f"The server did not answer within {DISCOVER_TIMEOUT_SEC:.0f} s.",
+        ) from exc
+    except aiohttp.ClientError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=connection_failure(exc, prefix="Finding the server's models failed"),
+        ) from exc
+    if len(body) > MAX_MODEL_LIST_BYTES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"The server's model list is larger than {MAX_MODEL_LIST_BYTES // 1024} KiB.",
+        )
+    try:
+        payload = json.loads(body)
+    except (ValueError, RecursionError):
+        payload = None
+    models, truncated = _discovered_models(payload)
+    return DiscoverProviderModelsResponse(
+        base_url=cleaned_base_url, models=models, truncated=truncated
+    )
 
 
 async def _confirm_recording_refusal(
@@ -1021,6 +1306,25 @@ async def probe_provider_definition(
     )
 
 
+@router.post("/provider-definitions/discover", response_model=DiscoverProviderModelsResponse)
+async def discover_provider_models(
+    payload: DiscoverProviderModelsRequest,
+    _admin_id: str = Depends(verify_admin_access),
+) -> DiscoverProviderModelsResponse:
+    """List the models an OpenAI-compatible server serves, saving nothing.
+
+    What the console's **Connect GPU server** shows, for the administrator to
+    pick the models a new server serves. Like the probe
+    (``POST /provider-definitions/verify``) it sends only the key typed with
+    it, never a stored one, so it asks for no confirmation
+    (:func:`_discover_openai_compat_models`).
+    """
+    return await _discover_openai_compat_models(
+        default_base_url=payload.default_base_url,
+        api_key=payload.api_key,
+    )
+
+
 @router.post(
     "/provider-definitions",
     response_model=ProviderDefinitionItem,
@@ -1043,6 +1347,13 @@ async def create_provider_definition(
     sign-in attempt, and before the probe, so nothing is sent unconfirmed.
     ``ADMIN_TOKEN`` cannot confirm and is refused; a refused confirmation is
     audited as a failed ``provider_definition.create``.
+
+    Without a key, the provider is a server that takes none (a vLLM or SGLang
+    engine started without ``--api-key``, Ollama): it is probed, and its
+    routes serve, without an ``Authorization`` header until a key is added on
+    the Keys tab (``provider_routes._serves_without_keys``). Its definition
+    records that (``serves_without_key``), and the first key row added for it
+    clears it for good. The audit records ``provider_key_id`` as None.
     """
     if not op_store:
         raise HTTPException(status_code=500, detail="Database not configured")
@@ -1069,8 +1380,10 @@ async def create_provider_definition(
     display_name = payload.display_name.strip()
     if not display_name:
         raise HTTPException(status_code=422, detail="display_name must not be blank")
+    # Blank is no key: a server that takes none.
+    api_key = (payload.api_key or "").strip()
 
-    cleaned_base_url = await _validate_base_url(payload.default_base_url)
+    cleaned_base_url = await _validate_server_base_url(payload.default_base_url)
     _strip_chat_completions(cleaned_base_url)
     await _confirm_recording_refusal(
         request,
@@ -1089,27 +1402,35 @@ async def create_provider_definition(
     )
     await _probe_openai_compat(
         default_base_url=cleaned_base_url,
-        api_key=payload.api_key,
+        api_key=api_key,
         probe_model_id=payload.probe_model_id,
     )
 
+    # Created without a key is the one way a provider comes to serve without
+    # one: recorded here, and cleared for good by the first key row added for
+    # it (provider_routes._serves_without_keys).
     row = await op_store.upsert_provider_definition(
         provider=provider,
         display_name=display_name,
         adapter_kind=payload.adapter_kind,
         default_base_url=cleaned_base_url,
         created_by=admin_id,
+        serves_without_key=not api_key,
     )
-    try:
-        key_id = await op_store.add_provider_key(
-            provider=provider,
-            api_key=payload.api_key.strip(),
-            label=payload.api_key_label or "Initial key",
-            created_by=admin_id,
-        )
-    except Exception:
-        await op_store.delete_provider_definition(provider)
-        raise
+    key_id: str | None = None
+    if api_key:
+        try:
+            key_id = await op_store.add_provider_key(
+                provider=provider,
+                api_key=api_key,
+                label=payload.api_key_label or "Initial key",
+                created_by=admin_id,
+            )
+        except Exception:
+            # A provider created with a key is never kept without it: its
+            # routes would refuse every request for want of the key.
+            await op_store.delete_provider_definition(provider)
+            raise
     provider_registry.register_provider_definition(row)
     # Re-creating a slug a built-in deletion disabled must not leave it
     # silently off: a fresh definition is an explicit decision to serve it.
@@ -1126,7 +1447,8 @@ async def create_provider_definition(
     # reserved row for this slug (one that outlived an earlier definition) is
     # enforced from the start rather than after the next mutation or restart.
     await dynamic_keys.load_min_role_declarations_for_provider(op_store, provider)
-    dynamic_keys.add_key_to_provider(provider, payload.api_key.strip())
+    if api_key:
+        dynamic_keys.add_key_to_provider(provider, api_key)
 
     await log_admin_action(
         op_store,
@@ -1139,6 +1461,7 @@ async def create_provider_definition(
             "adapter_kind": row.adapter_kind,
             "default_base_url": row.default_base_url,
             "provider_key_id": key_id,
+            "serves_without_key": row.serves_without_key,
         },
     )
 
@@ -1297,7 +1620,7 @@ async def update_provider_definition(
     cleaned_base_url = row.default_base_url
     base_url_changed = False
     if payload.default_base_url is not None:
-        cleaned_base_url = await _validate_base_url(payload.default_base_url)
+        cleaned_base_url = await _validate_server_base_url(payload.default_base_url)
         _strip_chat_completions(cleaned_base_url)
         base_url_changed = cleaned_base_url != row.default_base_url
 
@@ -1314,10 +1637,12 @@ async def update_provider_definition(
                     "Update those routes in Routing before changing the provider Base URL."
                 ),
             )
-        if not payload.api_key or not payload.probe_model_id:
+        # The key is the one the new Base URL is probed with, and optional: a
+        # server that takes no key is probed without one.
+        if not payload.probe_model_id:
             raise HTTPException(
                 status_code=422,
-                detail="api_key and probe_model_id are required when changing Base URL",
+                detail="probe_model_id is required when changing Base URL",
             )
         # Last of the checks, so a request refused for another reason spends no
         # sign-in attempt; before the probe, so nothing is sent unconfirmed.

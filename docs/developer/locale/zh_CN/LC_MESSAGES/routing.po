@@ -1824,6 +1824,22 @@ msgstr ""
 "](#queue-wait-offload)。"
 
 #: ../developer/routing.md
+msgid "`/admin/provider-definitions`"
+msgstr ""
+
+#: ../developer/routing.md
+#, python-brace-format
+msgid ""
+"The provider registry: `GET` lists every provider, `POST` adds a custom "
+"one, its API key optional, and `PATCH` / `DELETE .../{provider}` edit or "
+"delete one. `POST .../verify` probes a server and `POST .../discover` "
+"lists its models; neither saves anything."
+msgstr ""
+"provider 注册表：`GET` 列出所有 provider，`POST` 添加一个自定义 provider（API key "
+"可选），`PATCH` / `DELETE .../{provider}` 编辑或删除一个 provider。`POST .../verify` "
+"探测一台服务器，`POST .../discover` 列出它的模型；两者都不保存任何内容。"
+
+#: ../developer/routing.md
 msgid "`/admin/experiments`"
 msgstr ""
 

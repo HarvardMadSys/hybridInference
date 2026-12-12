@@ -30,15 +30,8 @@ import { ProviderToggle } from '@/components/features/admin/ProviderToggle';
 import { useNarrow } from '@/components/features/admin/useNarrow';
 import { BUTTON_PRIMARY, BUTTON_SECONDARY } from '@/components/features/admin/adminStyles';
 import { ADMIN_ROUTING_PATH } from '@/components/features/configuration/paths';
-
-function slugify(value: string): string {
-  return value
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9_-]+/g, '_')
-    .replace(/^_+|_+$/g, '')
-    .slice(0, 64);
-}
+import { ConnectGpuServerModal } from './ConnectGpuServerModal';
+import { PROVIDER_SLUG_PATTERN, slugify, typedSlug } from './providerFields';
 
 function formatBaseUrl(value: string): string {
   if (!value) return '—';
@@ -60,11 +53,28 @@ function formatCount(value: number, singular: string): string {
   return `${value.toLocaleString()} ${value === 1 ? singular : `${singular}s`}`;
 }
 
-function ProviderUsageCell({ keys, models }: { keys: number; models: number }) {
+const KEYLESS_TITLE =
+  'Connected without a key: requests go without an Authorization header until a key is added.';
+
+function ProviderUsageCell({
+  keys,
+  models,
+  keyless = false,
+}: {
+  keys: number;
+  models: number;
+  /** Connected without a key and serving without one: not a provider missing its keys. */
+  keyless?: boolean;
+}) {
   return (
     <div className="flex justify-end gap-2">
-      <div className="min-w-[58px] rounded-md border border-gray-100 bg-gray-50 px-2 py-1 text-right">
-        <div className="text-[13px] font-semibold tabular-nums text-gray-900">{keys}</div>
+      <div
+        className="min-w-[58px] rounded-md border border-gray-100 bg-gray-50 px-2 py-1 text-right"
+        title={keyless ? KEYLESS_TITLE : undefined}
+      >
+        <div className="whitespace-nowrap text-[13px] font-semibold tabular-nums text-gray-900">
+          {keyless ? 'No key' : keys}
+        </div>
         <div className="text-[10px] font-medium uppercase tracking-wide text-gray-500">Keys</div>
       </div>
       <div className="min-w-[58px] rounded-md border border-gray-100 bg-gray-50 px-2 py-1 text-right">
@@ -153,7 +163,8 @@ function AddProviderModal({ open, onClose, onCreated }: AddProviderModalProps) {
     [baseUrl, apiKey, probeModelId],
   );
   const probeCurrent = probeResult != null && verifiedSignature === signature;
-  const canProbe = baseUrl.trim() && apiKey.trim() && probeModelId.trim();
+  // The key is optional: a server started without one is asked without one.
+  const canProbe = baseUrl.trim() && probeModelId.trim();
   const canSave =
     probeCurrent && displayName.trim() && provider.trim() && canProbe && !probing && !saving;
 
@@ -197,7 +208,7 @@ function AddProviderModal({ open, onClose, onCreated }: AddProviderModalProps) {
     try {
       const result = await probeProviderDefinition({
         default_base_url: baseUrl.trim(),
-        api_key: key,
+        api_key: key || null,
         probe_model_id: probeModelId.trim(),
       });
       setProbeResult(result);
@@ -225,8 +236,8 @@ function AddProviderModal({ open, onClose, onCreated }: AddProviderModalProps) {
       display_name: displayName.trim(),
       adapter_kind: 'openai_compat' as const,
       default_base_url: baseUrl.trim(),
-      api_key: apiKey.trim(),
-      api_key_label: apiKeyLabel.trim() || null,
+      api_key: apiKey.trim() || null,
+      api_key_label: (apiKey.trim() && apiKeyLabel.trim()) || null,
       probe_model_id: probeModelId.trim(),
       // Sent with the provider, so the gateway need not ask: '' when a code or a
       // fresh single sign-on confirms instead of the password.
@@ -238,7 +249,7 @@ function AddProviderModal({ open, onClose, onCreated }: AddProviderModalProps) {
         await spendSso(() => createProviderDefinition(payload)).catch((err: unknown) => {
           // A refused name says why in the gateway's own words.
           const reason = conflictMessage(err) ?? getErrorMessage(err);
-          throw new Error(withoutSecret(reason, payload.api_key));
+          throw new Error(withoutSecret(reason, payload.api_key ?? ''));
         });
         password.current = '';
         toast.success('Provider added');
@@ -286,10 +297,11 @@ function AddProviderModal({ open, onClose, onCreated }: AddProviderModalProps) {
                   value={provider}
                   onChange={(event) => {
                     setProviderTouched(true);
-                    setProvider(slugify(event.target.value));
+                    // Kept as typed, so a `_` or `-` the next keystroke continues stays.
+                    setProvider(typedSlug(event.target.value));
                   }}
                   disabled={saving}
-                  pattern="[a-z0-9][a-z0-9_-]{0,63}"
+                  pattern={PROVIDER_SLUG_PATTERN}
                   className="mt-1 w-full rounded-lg border border-gray-200 bg-white px-3 py-2 font-mono text-[13px] focus:border-gray-400 focus:outline-none"
                   required
                 />
@@ -361,9 +373,13 @@ function AddProviderModal({ open, onClose, onCreated }: AddProviderModalProps) {
                   disabled={saving}
                   autoComplete="off"
                   spellCheck={false}
+                  aria-describedby="provider-api-key-help"
                   className="mt-1 w-full rounded-lg border border-gray-200 bg-white px-3 py-2 font-mono text-[13px] focus:border-gray-400 focus:outline-none"
-                  required
                 />
+                <p id="provider-api-key-help" className="mt-1 text-[11px] leading-5 text-gray-500">
+                  Optional: leave it blank for a server that takes none. A key added later under
+                  Manage keys is used from then on.
+                </p>
               </div>
               <div>
                 <label
@@ -376,7 +392,7 @@ function AddProviderModal({ open, onClose, onCreated }: AddProviderModalProps) {
                   id="provider-key-label"
                   value={apiKeyLabel}
                   onChange={(event) => setApiKeyLabel(event.target.value)}
-                  disabled={saving}
+                  disabled={saving || !apiKey.trim()}
                   placeholder="Initial key"
                   className="mt-1 w-full rounded-lg border border-gray-200 bg-white px-3 py-2 text-[13px] focus:border-gray-400 focus:outline-none"
                 />
@@ -492,7 +508,7 @@ function EditProviderModal({ provider, onClose, onUpdated }: EditProviderModalPr
   const baseUrlChanged =
     customProvider && provider != null && baseUrl.trim() !== provider.default_base_url;
   const probeCurrent = probeResult != null && verifiedSignature === signature;
-  const canProbe = baseUrlChanged && baseUrl.trim() && apiKey.trim() && probeModelId.trim();
+  const canProbe = baseUrlChanged && baseUrl.trim() && probeModelId.trim();
 
   if (!provider) return null;
 
@@ -519,7 +535,7 @@ function EditProviderModal({ provider, onClose, onUpdated }: EditProviderModalPr
     try {
       const result = await probeProviderDefinition({
         default_base_url: baseUrl.trim(),
-        api_key: key,
+        api_key: key || null,
         probe_model_id: probeModelId.trim(),
       });
       setProbeResult(result);
@@ -545,7 +561,7 @@ function EditProviderModal({ provider, onClose, onUpdated }: EditProviderModalPr
       return;
     }
     if (baseUrlChanged && !probeCurrent) {
-      setSaveError('Probe the new Base URL with an API key and probe model before saving.');
+      setSaveError('Probe the new Base URL with a probe model before saving.');
       return;
     }
     const given = password.current;
@@ -559,7 +575,7 @@ function EditProviderModal({ provider, onClose, onUpdated }: EditProviderModalPr
     };
     if (baseUrlChanged) {
       payload.default_base_url = baseUrl.trim();
-      payload.api_key = apiKey.trim();
+      payload.api_key = apiKey.trim() || null;
       payload.probe_model_id = probeModelId.trim();
       // Sent with the change, so the gateway need not ask: '' when a code or a
       // fresh single sign-on confirms instead of the password.
@@ -695,7 +711,6 @@ function EditProviderModal({ provider, onClose, onUpdated }: EditProviderModalPr
                       autoComplete="off"
                       spellCheck={false}
                       className="mt-1 w-full rounded-lg border border-gray-200 bg-white px-3 py-2 font-mono text-[13px] focus:border-gray-400 focus:outline-none"
-                      required
                     />
                   </div>
                   <div>
@@ -719,7 +734,8 @@ function EditProviderModal({ provider, onClose, onUpdated }: EditProviderModalPr
                   </div>
                 </div>
                 <p className="text-[11px] leading-5 text-gray-500">
-                  The new Base URL is probed with this key and model; neither is stored.
+                  The new Base URL is probed with this model, and with this key if the server takes
+                  one; neither is stored.
                 </p>
                 <div className="space-y-1">
                   <p className="text-[12px] text-gray-700">
@@ -792,7 +808,10 @@ interface ProviderOverviewTabProps {
   routing?: ProviderRouting;
   /** A change reads the registry again: keys added or deleted below it change its counts. */
   refreshKey?: number;
-  /** A provider was added, edited or deleted: the keys below list providers too. */
+  /**
+   * A provider was added, edited or deleted: the keys below list providers and
+   * the routing table their routes, so the page reads both again.
+   */
   onRegistryChange?: () => void;
 }
 
@@ -814,6 +833,7 @@ export function ProviderOverviewTab({
   const [loaded, setLoaded] = useState(false);
   const [loading, setLoading] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
+  const [connectOpen, setConnectOpen] = useState(false);
   const [editTarget, setEditTarget] = useState<ProviderDefinitionItem | null>(null);
 
   const providerSummary = useMemo(
@@ -956,6 +976,13 @@ export function ProviderOverviewTab({
           </button>
           <button
             type="button"
+            onClick={() => setConnectOpen(true)}
+            className={`${BUTTON_SECONDARY} whitespace-nowrap`}
+          >
+            Connect GPU server
+          </button>
+          <button
+            type="button"
             onClick={() => setAddOpen(true)}
             className={`${BUTTON_PRIMARY} whitespace-nowrap`}
           >
@@ -1015,7 +1042,11 @@ export function ProviderOverviewTab({
                       : provider.adapter_kind}
                   </p>
                 </div>
-                <ProviderUsageCell keys={provider.keys_count} models={provider.models_count} />
+                <ProviderUsageCell
+                  keys={provider.keys_count}
+                  models={provider.models_count}
+                  keyless={provider.serves_without_key}
+                />
                 <div className="flex flex-wrap justify-end gap-2 border-t border-gray-100 pt-2">
                   <button
                     type="button"
@@ -1101,6 +1132,7 @@ export function ProviderOverviewTab({
                         <ProviderUsageCell
                           keys={provider.keys_count}
                           models={provider.models_count}
+                          keyless={provider.serves_without_key}
                         />
                       </td>
                       {routing && (
@@ -1194,6 +1226,15 @@ export function ProviderOverviewTab({
         open={addOpen}
         onClose={() => setAddOpen(false)}
         onCreated={registryChanged}
+      />
+      <ConnectGpuServerModal
+        open={connectOpen}
+        // So it can refuse a slug or Base URL that a listed provider already has.
+        providers={providers}
+        onClose={() => setConnectOpen(false)}
+        // The server's provider is in the registry and its models are routes:
+        // the page reads routing again with the registry, as for Add provider.
+        onConnected={registryChanged}
       />
       <EditProviderModal
         provider={editTarget}

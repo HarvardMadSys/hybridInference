@@ -11,7 +11,9 @@ across all backend processes without a restart.
 
 A provider with its own protocol needs an adapter first; see
 [Writing a Provider Adapter](provider-adapters.md). Local inference servers use
-the OpenAI-compatible adapter; see [Adding a New Local Model](add-local-model.md).
+the OpenAI-compatible adapter; **Connect GPU server**, in
+**Admin → Routing → Providers**, adds one and the models you choose from it in
+one step. See [Adding a New Local Model](add-local-model.md).
 
 ## Where your model registry lives
 

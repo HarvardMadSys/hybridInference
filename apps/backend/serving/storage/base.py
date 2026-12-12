@@ -39,7 +39,13 @@ class ProviderKeyRow:
 
 @dataclass
 class ProviderDefinitionRow:
-    """Persisted upstream provider definition, override, or disabled marker."""
+    """Persisted upstream provider definition, override, or disabled marker.
+
+    ``serves_without_key`` records that an administrator created the provider
+    without a key, as a server that takes none. Adding a key row for the
+    provider clears it (the ``provider_key_added`` trigger), so it never
+    describes a provider that was given a key.
+    """
 
     provider: str
     display_name: str
@@ -48,6 +54,7 @@ class ProviderDefinitionRow:
     status: str
     created_at: datetime
     updated_at: datetime
+    serves_without_key: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -2818,8 +2825,14 @@ class OperationalStore(ABC):
         default_base_url: str,
         created_by: str | None,
         status: str = "active",
+        serves_without_key: bool | None = None,
     ) -> ProviderDefinitionRow:
-        """Create or update a provider definition or override."""
+        """Create or update a provider definition or override.
+
+        ``serves_without_key``: True records that the provider serves without a
+        key, but only while it has no key row, in the same statement; False
+        clears it; None leaves an existing row's value (a new row gets False).
+        """
 
     @abstractmethod
     async def delete_provider_definition(self, provider: str) -> bool:
@@ -2847,6 +2860,10 @@ class OperationalStore(ABC):
         When ``key_id`` is supplied the caller-provided UUID is used instead
         of generating a new one. ``min_role`` reserves the key for that role and
         above (``"free"`` = shared by every tier). Returns the row id.
+
+        The insert clears the provider definition's ``serves_without_key`` in
+        the same transaction (the ``provider_key_added`` trigger): a provider
+        given a key needs one from then on.
         """
 
     @abstractmethod

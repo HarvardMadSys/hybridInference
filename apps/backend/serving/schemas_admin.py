@@ -2728,13 +2728,18 @@ class UpdateRouteWeightRequest(BaseModel):
 
 
 class ProviderRouteApiKeyRef(BaseModel):
-    """Masked API key reference used by provider route overrides."""
+    """Masked API key reference used by provider route overrides.
+
+    ``source`` is ``"none"`` for a route bound to no key whose adapter holds no
+    key at all, such as a route to a custom provider that serves without one:
+    it sends no ``Authorization`` header.
+    """
 
     id: str | None = None
     provider: str
     label: str | None = None
     key_prefix: str | None = None
-    source: Literal["default", "db", "env", "missing"]
+    source: Literal["default", "db", "env", "missing", "none"]
 
 
 class ProviderRouteOption(BaseModel):
@@ -2748,6 +2753,10 @@ class ProviderRouteOption(BaseModel):
     # Route types this deployment allows the target to be added as, in display
     # order; the deployment's PROVIDER_ROUTE_TYPES policy narrows the default.
     route_types: list[str] = Field(default_factory=lambda: list(ROUTE_TYPE_ORDER))
+    # A custom provider recorded as taking no API key, which has none now: a
+    # route to it is saved with no key and sends none. False for every other
+    # target, and for a custom provider once it has a key.
+    serves_without_key: bool = False
 
 
 class OpenRouterProviderOption(BaseModel):
@@ -4220,7 +4229,12 @@ PROVIDER_DISPLAY_NAME_MAX_LENGTH = 120
 
 
 class ProviderDefinitionItem(BaseModel):  # type: ignore[no-any-unimported]
-    """Provider registry row for the admin Providers overview."""
+    """Provider registry row for the admin Providers overview.
+
+    ``serves_without_key`` is true for a custom provider created without a key
+    and never given one since, whose routes are built without a key and send
+    no ``Authorization`` header.
+    """
 
     provider: str
     display_name: str
@@ -4230,6 +4244,7 @@ class ProviderDefinitionItem(BaseModel):  # type: ignore[no-any-unimported]
     status: str = "active"
     keys_count: int = 0
     models_count: int = 0
+    serves_without_key: bool = False
     created_at: datetime | None = None
     updated_at: datetime | None = None
 
@@ -4242,10 +4257,15 @@ class ListProviderDefinitionsResponse(BaseModel):  # type: ignore[no-any-unimpor
 
 
 class ProbeProviderDefinitionRequest(BaseModel):  # type: ignore[no-any-unimported]
-    """Request body for probing a custom OpenAI-compatible provider."""
+    """Request body for probing a custom OpenAI-compatible provider.
+
+    ``api_key`` is optional: a self-hosted engine started without one (vLLM or
+    SGLang without ``--api-key``, Ollama) is probed without an
+    ``Authorization`` header.
+    """
 
     default_base_url: str = Field(..., min_length=1, max_length=2048)
-    api_key: str = Field(..., min_length=1, max_length=4096)
+    api_key: str | None = Field(None, max_length=4096)
     probe_model_id: str = Field(..., min_length=1, max_length=512)
 
 
@@ -4259,14 +4279,56 @@ class ProbeProviderDefinitionResponse(BaseModel):  # type: ignore[no-any-unimpor
     preview: str | None = None
 
 
+class DiscoverProviderModelsRequest(BaseModel):  # type: ignore[no-any-unimported]
+    """Request body for ``POST /admin/provider-definitions/discover``.
+
+    The server's Base URL and the key the administrator typed for it, if it
+    takes one. No stored key is ever sent with it.
+    """
+
+    default_base_url: str = Field(..., min_length=1, max_length=2048)
+    api_key: str | None = Field(None, max_length=4096)
+
+
+class DiscoveredProviderModel(BaseModel):  # type: ignore[no-any-unimported]
+    """One model a server lists at ``GET <Base URL>/models``.
+
+    ``context_length`` is the context window the server reports for it (vLLM
+    and SGLang's ``max_model_len``, llama-server's ``meta.n_ctx``; a LoRA
+    adapter listed without one takes its base model's), or None when it
+    reports none.
+    """
+
+    id: str
+    owned_by: str | None = None
+    context_length: int | None = None
+
+
+class DiscoverProviderModelsResponse(BaseModel):  # type: ignore[no-any-unimported]
+    """The models a server serves, as its model list names them.
+
+    ``base_url`` is the Base URL as the gateway read it (a scheme added when it
+    had none). ``truncated`` says the list held more models than are returned.
+    """
+
+    base_url: str
+    models: list[DiscoveredProviderModel]
+    truncated: bool = False
+
+
 class CreateProviderDefinitionRequest(BaseModel):  # type: ignore[no-any-unimported]
-    """Request body for creating an admin-managed custom provider."""
+    """Request body for creating an admin-managed custom provider.
+
+    Without an ``api_key`` (absent, null or blank) the provider is stored with
+    no key: a server that takes none, whose routes send no ``Authorization``
+    header until a key is added on the Keys tab.
+    """
 
     provider: str = Field(..., min_length=1, max_length=64)
     display_name: str = Field(..., min_length=1, max_length=PROVIDER_DISPLAY_NAME_MAX_LENGTH)
     adapter_kind: Literal["openai_compat"] = "openai_compat"
     default_base_url: str = Field(..., min_length=1, max_length=2048)
-    api_key: str = Field(..., min_length=1, max_length=4096)
+    api_key: str | None = Field(None, max_length=4096)
     api_key_label: str | None = Field(None, max_length=255)
     probe_model_id: str = Field(..., min_length=1, max_length=512)
     #: The signed-in administrator's password, confirming the new provider: its
@@ -4283,6 +4345,8 @@ class UpdateProviderDefinitionRequest(BaseModel):  # type: ignore[no-any-unimpor
         None, min_length=1, max_length=PROVIDER_DISPLAY_NAME_MAX_LENGTH
     )
     default_base_url: str | None = Field(None, min_length=1, max_length=2048)
+    #: The key a new Base URL is probed with, and ``probe_model_id`` the model;
+    #: neither is stored. A server that takes no key is probed without one.
     api_key: str | None = Field(None, min_length=1, max_length=4096)
     probe_model_id: str | None = Field(None, min_length=1, max_length=512)
     #: The signed-in administrator's password, confirming a new Base URL; empty
@@ -4366,6 +4430,9 @@ class ListProviderApiKeyProvidersResponse(BaseModel):  # type: ignore[no-any-uni
     """Response for listing providers that can accept runtime API keys."""
 
     providers: list[str]
+    # Those of ``providers`` that serve without a key now: custom providers
+    # recorded as taking none, which have no key. Adding one ends that for good.
+    serves_without_key: list[str] = Field(default_factory=list)
 
 
 class AddProviderApiKeyRequest(BaseModel):  # type: ignore[no-any-unimported]
