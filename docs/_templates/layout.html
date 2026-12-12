@@ -4,9 +4,10 @@
    languages (see conf.py); a single-language build emits nothing at all.
 
    Publication layout: the first declared language is the root language and is
-   published at the site root (`/routing.html`); every other language lives in
-   a directory named for its code (`/zh_CN/routing.html`). Keeping the root
-   language at the root is what preserves every URL the English-only site had.
+   published at the site root (`/operator/routing.html`); every other language
+   lives in a directory named for its code (`/zh_CN/operator/routing.html`).
+   Keeping the root language at the root keeps its URLs free of a language
+   code; pages that moved keep their old URLs through `_extra/_redirects`.
 
    Every language builds from the same source tree, so the page set is
    identical across them and the same relative path always exists in the other

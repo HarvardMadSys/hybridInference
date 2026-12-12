@@ -66,9 +66,11 @@ gettext_compact = False
 
 # Languages the *published* site offers, as `code:endonym` pairs, in the order
 # they appear in the switcher. The **first** entry is the root language: it is
-# published at the site root (`/routing.html`) and every other language goes in
-# a subdirectory named for its code (`/zh_CN/routing.html`). That layout keeps
-# every URL the English site has ever had.
+# published at the site root (`/operator/routing.html`) and every other
+# language goes in a subdirectory named for its code
+# (`/zh_CN/operator/routing.html`), so a page's path is the same in every
+# language. Pages that moved keep their old URLs only through the 301 rules in
+# `_extra/_redirects`.
 #
 # The default is deliberately not empty. The published site is built by a
 # single `sphinx-build` whose command line lives in the hosting project's

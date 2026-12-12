@@ -1,6 +1,6 @@
 # Batch Inference
 
-A batch lets you send many inference requests in one call and collect the answers later, for work nobody is waiting on. This page shows you how to submit a batch, follow it and read its results, over the API or in the console.
+A batch lets you send many inference requests in one call and collect the answers later, for work nobody is waiting on. This page shows you how to submit a batch, follow it and read its results, over the API or in the console. If you run the gateway, [Running Batch Inference](../operator/batches.md) covers the settings, monitoring, routes and upgrades.
 
 You submit the job, poll it, then read the results. Meanwhile the gateway runs the requests in the background, a few at a time per model, beside its interactive traffic.
 

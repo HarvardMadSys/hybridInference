@@ -233,10 +233,13 @@ request in their logs.
 
 ## Errors
 
-On the OpenAI-compatible endpoints, an error is a JSON object whose `error`
-holds a `message` saying what went wrong and a `code` repeating the HTTP
-status. An error that came from the model's provider ends its message with
-`(request_id: …)`. The ones you're most likely to see:
+On the OpenAI-compatible endpoints, an error is usually a JSON object whose
+`error` holds a `message` saying what went wrong and a `code` repeating the
+HTTP status. A `429` for a spent quota or budget is the exception: there
+`error` is a short string, and `code`, `message` and the fields described
+below sit at the top level of the body. An error that came from the model's
+provider ends its message with `(request_id: …)`. The ones you're most likely
+to see:
 
 | Status | What it means | What to do |
 |---|---|---|

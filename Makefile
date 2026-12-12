@@ -96,7 +96,10 @@ docs:  ## Build the publishable docs site (every language) into docs/build/html
 	@# stopping at the first. conf.py emits each non-root language into
 	@# docs/build/html/<code>/ from this one invocation, so what this produces
 	@# is the whole published tree. DOCS_LANGUAGES="en:English" builds English
-	@# alone when you only care about the source language.
+	@# alone when you only care about the source language. The output starts
+	@# empty, like CI's, so a page that moved or was deleted leaves no stale
+	@# HTML behind for the translation check to count.
+	rm -rf docs/build/html
 	$(UV_RUN) sphinx-build -b html docs docs/build/html -W --keep-going
 	@echo "$(GREEN)OK Docs built: docs/build/html/index.html$(RESET)"
 
@@ -113,6 +116,7 @@ docs-verify: docs docs-gettext  ## Build the site and check every translation st
 
 docs-gettext:  ## Extract translatable strings from the docs into docs/gettext/
 	@echo "$(YELLOW)Extracting translatable strings...$(RESET)"
+	rm -rf docs/gettext
 	$(UV_RUN) sphinx-build -b gettext docs docs/gettext -q
 	@echo "$(GREEN)OK Catalog templates: docs/gettext/$(RESET)"
 

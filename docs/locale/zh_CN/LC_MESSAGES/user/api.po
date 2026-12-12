@@ -9,7 +9,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: HybridInference VERSION\n"
 "Report-Msgid-Bugs-To: EMAIL@ADDRESS\n"
-"POT-Creation-Date: 2026-12-12 16:37+0000\n"
+"POT-Creation-Date: 2026-12-12 16:58+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: zh_CN\n"
@@ -355,13 +355,18 @@ msgstr "错误"
 
 #: ../user/api.md:236
 msgid ""
-"On the OpenAI-compatible endpoints, an error is a JSON object whose "
-"`error` holds a `message` saying what went wrong and a `code` repeating "
-"the HTTP status. An error that came from the model's provider ends its "
-"message with `(request_id: …)`. The ones you're most likely to see:"
+"On the OpenAI-compatible endpoints, an error is usually a JSON object "
+"whose `error` holds a `message` saying what went wrong and a `code` "
+"repeating the HTTP status. A `429` for a spent quota or budget is the "
+"exception: there `error` is a short string, and `code`, `message` and the"
+" fields described below sit at the top level of the body. An error that "
+"came from the model's provider ends its message with `(request_id: …)`. "
+"The ones you're most likely to see:"
 msgstr ""
-"在兼容 OpenAI 的端点上，错误是一个 JSON 对象，其中 `error` 包含说明出错原因的 `message`，以及与 HTTP "
-"状态码相同的 `code`。来自模型 provider 的错误，其信息末尾带有 `(request_id: …)`。你最可能遇到的错误如下："
+"在兼容 OpenAI 的端点上，错误通常是一个 JSON 对象，其中 `error` 包含说明出错原因的 `message`，以及与 HTTP "
+"状态码相同的 `code`。配额或预算用尽时返回的 `429` 是例外：其中 `error` 是一个简短的字符串，`code`、`message`"
+" 以及下文介绍的字段都位于响应体的顶层。来自模型 provider 的错误，其信息末尾带有 `(request_id: "
+"…)`。你最可能遇到的错误如下："
 
 #: ../user/api.md
 msgid "Status"
@@ -481,11 +486,11 @@ msgstr "非流式请求超出了网关的时间限制"
 msgid "Stream it, or ask for less output"
 msgstr "改用流式，或减少要求的输出"
 
-#: ../user/api.md:252
+#: ../user/api.md:255
 msgid "A `429` has a `Retry-After` header saying how many seconds to wait:"
 msgstr "`429` 带有 `Retry-After` 响应头，告诉你需要等待多少秒："
 
-#: ../user/api.md:254
+#: ../user/api.md:257
 msgid ""
 "**A spent quota or budget** has `code` `budget_exceeded`, with `scope`, "
 "`window`, `reset_at` and a `message` that says which limit it was and how"
@@ -497,7 +502,7 @@ msgstr ""
 "以及说明是哪个限额、如何获得更多额度的 `message`。账号的每日额度在 00:00 UTC 重置，每月额度在每月 1 日重置。key "
 "或项目的预算在控制台中提高。"
 
-#: ../user/api.md:259
+#: ../user/api.md:262
 msgid ""
 "**Too many requests at once** has `error.code` "
 "`concurrency_limit_exceeded`. Wait for one of your requests to finish. A "
@@ -508,7 +513,7 @@ msgstr ""
 "`concurrency_limit_exceeded`。等你的某个请求完成后再试。项目的限制由该项目的所有 key 共享，所以一个 key "
 "即使没到自己的上限，也可能收到这个错误。"
 
-#: ../user/api.md:264
+#: ../user/api.md:267
 msgid "Where to go next"
 msgstr "接下来读什么"
 
@@ -552,7 +557,7 @@ msgstr "查看和管理你所在机构的成员"
 msgid "[Managing Your Organization](organizations.md)"
 msgstr "[管理你的机构](organizations.md)"
 
-#: ../user/api.md:273
+#: ../user/api.md:276
 msgid ""
 "The console's **Requests** page shows the requests you've sent, and the "
 "[Glossary](../glossary.md) explains the gateway's terms."
