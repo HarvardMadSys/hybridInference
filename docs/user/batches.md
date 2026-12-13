@@ -443,7 +443,7 @@ The console's **Batches** page lists your batches with name, target, model, inpu
 | **With issues** | `failed`, `expired`, or `completed` with any unsuccessful request |
 | **Cancelled** | `cancelled` |
 
-Results download only after a batch finishes. The page appears when batch inference is on (`BATCH_ENABLED`) and your role meets `BATCH_MIN_ROLE`, or when you already have batches or a webhook. Below that role you can manage existing batches but not create new ones.
+Results download only after a batch finishes. The page appears when batch inference is on (`BATCH_ENABLED`) and your role meets `BATCH_MIN_ROLE`, or when you already have batches or a webhook. Below that role you can manage existing batches but not create new ones. `GET /user/batch-capabilities` returns all of this.
 
 ### Creating a batch in the console
 

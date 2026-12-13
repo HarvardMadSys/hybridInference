@@ -135,7 +135,12 @@ What each source needs:
   goes stale on a reboot or key rotation.
 - **vLLM.** Point `url` at `/metrics` and set `"engine": "vllm"`. With KV
   offloading to host memory (`--kv-offloading-size`) it fills the HiCache
-  card in tokens, summed over a data-parallel server's engines. vLLM exports no
+  card in tokens, summed over a data-parallel server's engines: the pool's
+  size from `vllm:kv_offload_config_info`, backups from
+  `vllm:kv_offload_store_bytes_total` (or its deprecated twin
+  `vllm:kv_offload_total_bytes_total`) divided by the pool's bytes per token,
+  and load-backs from the `host` tier of
+  `vllm:prompt_tokens_cached_by_source_total`. vLLM exports no
   fill level, so the card shows tokens backed up since the engine started,
   capped at the pool's size, which is roughly what the pool holds; it reads
   high after a prefix-cache reset until a restart, is approximate on hybrid

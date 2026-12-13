@@ -708,6 +708,8 @@ An address is verified when its owner opens the mailed link and presses
 **Verify this address**, or confirms it in **Account Settings → Email Address**;
 merely opening the link (as a mail scanner does) verifies nothing, though
 `GET /auth/verify-email` still verifies sign-up links for clients that call it.
+The console describes a link with `POST /auth/verify-email/preview`, which
+changes nothing, and verifies it with `POST /auth/verify-email`.
 Accounts made by single sign-on or `ops/admin/create_admin.py` start verified;
 sign-up never marks an address verified. With
 `signup_require_email_verification` off, accounts sign in unverified and

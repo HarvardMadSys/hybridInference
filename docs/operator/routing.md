@@ -176,8 +176,9 @@ elephant limit, unless every endpoint is at it; selection never refuses.
 
 `FixedRouter` pins each (caller, model) to the endpoint it last used, for five
 minutes on a sliding TTL, so a conversation keeps a warm cache. The caller is
-the API key, the inference grant, or an anonymous client's IP address (IPv6 by
-`/64`); with no resolvable address there's no pin.
+the API key's hash, `grant:<grant_id>` for an inference grant, or
+`ip:<bucket>` for an anonymous client (IPv6 by `/64`); with no resolvable
+address there's no pin.
 
 - Any error from the endpoint, or the endpoint becoming inadmissible, drops the
   pin.
@@ -239,7 +240,8 @@ seconds, and optionally an [engine queue limit](#engine-queue-limit) and a
   offload; `GET /admin/routing/offload-routes` then shows `active: false` and
   an `inactive_reason`. Clear the offload before deleting its route.
 
-The request log records `queue_wait`, `engine_wait` or `last_resort` and
+An offloaded response carries `_routing.offload`: `queue_wait`,
+`engine_wait` or `last_resort`. The request log keeps it with
 `offload_endpoint_id`, and each dispatch logs `route_offload`. **Recent
 Requests → Offloaded requests** shows the last 24 hours
 (`GET /admin/recent-requests/offloads`, `days` defaults to `1`).
@@ -318,7 +320,9 @@ cheapest endpoint. It learns from live traffic, request logs replayed at
 startup (`db_bootstrap_enabled`, on by default) and its latency prober
 (`routewise_probe_enabled`, off by default), so turn the prober on for a new
 deployment. Models in one worker share the lowest
-`routewise_probe_max_concurrency` (default `1`) any of them sets.
+`routewise_probe_max_concurrency` (default `1`) any of them sets, and a
+database lease (`routewise_probe_leases`) keeps two workers from probing the
+same model.
 
 **Configuration.** Algorithm settings go in `router_params:` (the fields of
 `RouteWiseConfig` in `apps/backend/routing/routewise/config.py`). Resources go

@@ -222,13 +222,18 @@ msgstr "每个网关进程都运行一个 worker。崩溃进程的请求会在�
 
 #: ../operator/batches.md:26
 msgid ""
-"Batches live in the `batch_*` tables of the operational database, and "
-"each request a batch runs is an `api_logs` row with `batch_job_id`. "
+"Batches live in the operational database: `batch_jobs`, `batch_items`, "
+"`batch_attempts` (one row per attempt, with its charge), "
+"`batch_idempotency`, `batch_files`, `batch_file_chunks`, "
+"`batch_webhooks`, `batch_webhook_events`, `batch_model_limits`, "
+"`batch_user_state`, `batch_interactive_load` and `batch_read_leases`. "
+"Each request a batch runs is an `api_logs` row with `batch_job_id`. "
 "Permanently deleting a user deletes their batches, files, idempotency "
 "records and webhook."
 msgstr ""
-"批次存放在运营数据库的 `batch_*` 表中，批次运行的每个请求都是一条带 `batch_job_id` 的 `api_logs` "
-"行。永久删除用户会删除其批次、文件、幂等记录和 webhook。"
+"批次保存在运行数据存储中：`batch_jobs`、`batch_items`、`batch_attempts`（每次尝试一行，含其费用）、`batch_idempotency`、`batch_files`、`batch_file_chunks`、`batch_webhooks`、`batch_webhook_events`、`batch_model_limits`、`batch_user_state`、`batch_interactive_load`"
+" 和 `batch_read_leases`。批次运行的每个请求都是一条设置了 `batch_job_id` 的 `api_logs` "
+"记录。永久删除用户会删除其批次、文件、幂等记录和 webhook。"
 
 #: ../operator/batches.md:28
 msgid "Watching batch work"
