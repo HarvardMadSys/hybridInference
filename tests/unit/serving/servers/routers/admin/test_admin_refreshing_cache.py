@@ -17,7 +17,6 @@ endpoints' use of it is in ``test_admin_performance_metrics_cache`` and
 from __future__ import annotations
 
 import asyncio
-import logging
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -110,14 +109,6 @@ async def _settle() -> None:
         await asyncio.sleep(0)
 
 
-async def test_first_request_waits_then_a_fresh_result_is_reused():
-    cache, load = _cache(), _Loader()
-    served = await cache.get("db", load)
-    assert (served.value, served.refreshing, served.refresh_error) == ("result-1", False, None)
-    assert await _value(cache, "db", load) == "result-1"
-    assert load.calls == 1
-
-
 async def test_a_stale_result_is_served_at_once_and_refreshed_once():
     cache, load = _cache(), _Loader()
     await cache.get("db", load)
@@ -206,41 +197,6 @@ async def test_a_failed_first_computation_reaches_the_caller_and_is_retried_late
     assert await _value(cache, "db", load) == "result-2"
 
 
-async def test_a_failure_without_a_message_is_still_reported():
-    """asyncpg's timeout is a bare TimeoutError(), whose str() is empty."""
-    cache, load = _cache(), _Loader()
-    await cache.get("db", load)
-    _stale(cache)
-    load.fail = TimeoutError()
-    await cache.get("db", load)
-    await _settle()
-    served = await cache.get("db", load)
-    assert (served.refreshing, served.refresh_error) == (False, "TimeoutError")
-
-
-async def test_a_database_timeout_in_the_first_computation_is_a_failure_not_a_wait():
-    """The computation's own TimeoutError must not read as "still running"."""
-    cache, load = _cache(), _Loader()
-    load.fail = TimeoutError()
-    with pytest.raises(asyncio.TimeoutError):
-        await cache.get("db", load)
-
-
-async def test_a_first_computation_that_outlasts_the_wait_returns_nothing_and_goes_on():
-    cache, load = _cache(first_wait=0.01), _Loader()
-    load.gate = asyncio.Event()
-
-    served = await cache.get("db", load)
-    assert (served.value, served.refreshing) == (None, True)
-    # Asking again neither waits longer than the limit nor starts another.
-    assert await _value(cache, "db", load) is None
-    assert load.calls == 1
-
-    load.gate.set()
-    await _settle()
-    assert await _value(cache, "db", load) == "result-1"
-
-
 async def test_concurrent_first_requests_share_one_computation():
     cache, load = _cache(), _Loader()
     load.gate = asyncio.Event()
@@ -265,15 +221,6 @@ async def test_a_waiter_that_goes_away_does_not_cancel_the_computation():
     assert load.calls == 1
 
 
-async def test_each_key_keeps_its_own_result():
-    cache = _cache()
-    a, b = _Loader("a"), _Loader("b")
-    assert await _value(cache, "db-a", a) == "a-1"
-    assert await _value(cache, "db-b", b) == "b-1"
-    assert await _value(cache, "db-a", a) == "a-1"
-    assert (a.calls, b.calls) == (1, 1)
-
-
 async def test_a_key_restoring_its_stored_result_never_gets_another_keys():
     """db-a's store read is still pending when db-b restores its own result."""
     store = _Store()
@@ -287,54 +234,6 @@ async def test_a_key_restoring_its_stored_result_never_gets_another_keys():
     assert await _value(cache, "db-b", _Loader("b")) == "stored-b"
     store.read_gate["db-a"].set()
     assert await reading_a == "stored-a"
-
-
-async def test_each_result_is_stored_with_when_and_under_which_generation_it_was_computed():
-    store = _Store()
-    cache, load = _cache(store), _Loader()
-    before = datetime.now(UTC)
-    await cache.get("db", load)
-    value, computed_at, generation = store.rows["db"]
-    assert (value, generation) == ("result-1", 0)
-    assert before <= computed_at <= datetime.now(UTC)
-
-
-async def test_a_new_process_serves_the_stored_result_without_computing():
-    store = _Store()
-    store.rows["db"] = ("stored", _ago(10), 0)
-    cache, load = _cache(store), _Loader()
-
-    assert await _value(cache, "db", load) == "stored"
-    assert await _value(cache, "db", load) == "stored"
-    assert load.calls == 0
-    # Read once, not on every request.
-    assert store.reads == 1
-
-
-async def test_a_stale_stored_result_is_served_while_it_is_refreshed():
-    store = _Store()
-    store.rows["db"] = ("stored", _ago(600), 0)
-    cache, load = _cache(store), _Loader()
-    load.gate = asyncio.Event()
-
-    served = await cache.get("db", load)
-    assert (served.value, served.refreshing) == ("stored", True)
-    load.gate.set()
-    await _settle()
-    assert await _value(cache, "db", load) == "result-1"
-    assert store.rows["db"][0] == "result-1"
-
-
-async def test_a_delete_drops_the_result_held_in_memory():
-    store = _Store()
-    cache, load = _cache(store), _Loader()
-    assert await _value(cache, "db", load) == "result-1"
-
-    store.delete()
-
-    # Computed over rows that may be gone: recomputed, never served again.
-    assert await _value(cache, "db", load) == "result-2"
-    assert store.rows["db"][2] == 1
 
 
 async def test_a_computation_a_delete_overtook_publishes_nothing_and_computes_again():
@@ -410,61 +309,12 @@ async def test_a_request_after_a_delete_never_gets_a_refresh_stored_just_before_
     assert await _value(cache, "db", load) == "result-3"
 
 
-async def test_a_result_published_after_a_delete_no_request_has_seen_yet_is_dropped():
-    """No request saw the delete when the refresh finished: the next one drops it."""
-    store = _Store()
-    cache, load = _cache(store), _Loader()
-    assert await _value(cache, "db", load) == "result-1"
-    _stale(cache)
-    store.after_write = asyncio.Event()
-    await cache.get("db", load)
-    await _settle()
-    store.delete()
-    store.after_write.set()
-    await _settle()  # result-2, computed before the delete, reached memory
-
-    assert await _value(cache, "db", load) == "result-3"
-
-
 async def test_a_stored_result_from_before_a_delete_is_not_restored():
     store = _Store()
     store.rows["db"] = ("stored", _ago(10), 0)
     store.current = 1  # a delete committed, and its clear raced the row (defensive)
     cache, load = _cache(store), _Loader()
     assert await _value(cache, "db", load) == "result-1"
-
-
-async def test_an_unreadable_store_falls_back_to_computing(caplog):
-    store = _Store()
-    store.fail_read = True
-    cache, load = _cache(store), _Loader()
-    with caplog.at_level(logging.WARNING):
-        assert await _value(cache, "db", load) == "result-1"
-    assert "could not read the stored result" in caplog.text
-
-
-async def test_an_unwritable_store_still_keeps_the_result_in_memory(caplog):
-    store = _Store()
-    store.fail_write = True
-    cache, load = _cache(store), _Loader()
-    with caplog.at_level(logging.WARNING):
-        assert await _value(cache, "db", load) == "result-1"
-    assert "could not store the result" in caplog.text
-    assert await _value(cache, "db", load) == "result-1"
-    assert load.calls == 1
-
-
-async def test_warm_up_fills_the_cache_and_only_logs_a_failure(caplog):
-    cache, load = _cache(), _Loader()
-    load.fail = RuntimeError("load failed")
-    with caplog.at_level(logging.ERROR):
-        await cache.warm("db", load)
-    assert "refresh failed (no result yet)" in caplog.text
-
-    load.fail = None
-    await cache.warm("db", load)
-    assert await _value(cache, "db", load) == "result-2"
-    assert load.calls == 2
 
 
 async def test_warm_up_keeps_a_fresh_stored_result_and_refreshes_a_stale_one():

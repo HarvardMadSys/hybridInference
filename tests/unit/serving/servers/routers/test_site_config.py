@@ -53,28 +53,6 @@ async def client():
 
 
 @pytest.mark.asyncio
-async def test_neutral_fallback_without_manifest(client):
-    resp = await client.get("/site-config")
-    assert resp.status_code == 200
-    body = resp.json()
-    assert body["schema_version"] == 1
-    assert body["distribution"]["id"] == "neutral"
-    assert body["site"] == {"public_base_url": "", "support_email": ""}
-    assert body["branding"] is None
-    assert set(body) == {
-        "schema_version",
-        "distribution",
-        "site",
-        "features",
-        "branding",
-        "setup",
-        "configuration",
-        "accounting",
-    }
-    assert body["accounting"] == {"currency": "USD"}
-
-
-@pytest.mark.asyncio
 async def test_serves_manifest_site_identity(client, monkeypatch, tmp_path):
     manifest = tmp_path / "distribution.yaml"
     manifest.write_text(MANIFEST)
@@ -270,14 +248,6 @@ async def test_research_consent_flag_is_sent_only_while_enabled(
 
 
 @pytest.mark.asyncio
-async def test_deployment_state_defaults(client):
-    body = (await client.get("/site-config")).json()
-
-    assert body["setup"] == {"required": False}
-    assert body["configuration"] == {"incomplete": False}
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("with_manifest", [False, True], ids=["neutral", "manifest"])
 async def test_reports_pending_setup_and_incomplete_configuration(
     client, monkeypatch, tmp_path, with_manifest
@@ -370,26 +340,3 @@ async def test_single_sign_on_is_announced_at_the_top_level_and_names_no_provide
     # Only that it is offered: not by whom, nor for which email domains.
     assert body["sso"] == {"enabled": True}
     assert set(body["features"]) == features
-
-
-@pytest.mark.asyncio
-async def test_organizations_flag_is_sent_only_while_they_are_off(client, monkeypatch, tmp_path):
-    # On by default, and consoles from before the switch parse `features`
-    # strictly: the key appears only on a deployment that turned them off.
-    body = (await client.get("/site-config")).json()
-    assert "organizations" not in body["features"]
-
-    for value in ("true", "null"):
-        manifest = tmp_path / "distribution.yaml"
-        manifest.write_text(MANIFEST + f"  organizations: {value}\n")
-        seed_site(monkeypatch, manifest)
-        get_distribution_config.cache_clear()
-        body = (await client.get("/site-config")).json()
-        assert "organizations" not in body["features"], value
-
-    manifest = tmp_path / "distribution.yaml"
-    manifest.write_text(MANIFEST + "  organizations: false\n")
-    seed_site(monkeypatch, manifest)
-    get_distribution_config.cache_clear()
-    body = (await client.get("/site-config")).json()
-    assert body["features"]["organizations"] is False

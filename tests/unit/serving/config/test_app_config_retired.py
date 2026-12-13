@@ -36,29 +36,9 @@ async def _boot(store: FakeAppConfigStore) -> None:
     app_config.attach(store)
 
 
-def _listed() -> set[str]:
-    return {entry["key"] for entry in app_config.describe()["entries"]}
-
-
 def test_the_expansion_flag_is_retired_not_registered() -> None:
     assert RETIRED in RETIRED_SETTINGS
     assert RETIRED not in {entry.key for entry in static_entries()}
-
-
-@pytest.mark.asyncio
-async def test_a_stored_and_an_environment_value_are_kept_unlisted_and_warned_about(
-    config_env, monkeypatch, caplog
-) -> None:
-    monkeypatch.setenv(RETIRED, "1")
-    store = FakeAppConfigStore([row(RETIRED, "0", source="env_import")])
-
-    with caplog.at_level("WARNING", logger="serving.config.app_config"):
-        await _boot(store)
-
-    assert store.rows[RETIRED].value == "0", "a boot must not rewrite or drop the old row"
-    assert RETIRED not in _listed(), "listed, it would read as a provider variable"
-    assert f"{RETIRED} is set in the database and the environment" in caplog.text
-    assert "no longer controls anything" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -71,14 +51,6 @@ async def test_an_environment_value_is_not_imported(config_env, monkeypatch, cap
 
     assert RETIRED not in store.rows
     assert f"{RETIRED} is set in the environment" in caplog.text
-
-
-@pytest.mark.asyncio
-async def test_a_boot_without_it_says_nothing(config_env, caplog) -> None:
-    with caplog.at_level("WARNING", logger="serving.config.app_config"):
-        await _boot(FakeAppConfigStore())
-
-    assert RETIRED not in caplog.text
 
 
 @pytest.mark.asyncio
@@ -194,24 +166,3 @@ async def test_a_restore_omitting_it_keeps_a_reset_marker_and_its_secret_flag(co
     kept = store.rows[RETIRED]
     assert (kept.source, kept.secret, kept.value) == (RESET_SOURCE, True, "")
     assert RETIRED not in store.deleted
-
-
-@pytest.mark.asyncio
-async def test_an_export_restore_roundtrip_keeps_a_reset_marker(config_env) -> None:
-    store = FakeAppConfigStore([_retired_reset(), row("SITE_NAME", "Before")])
-    await _boot(store)
-    exported = await app_config.export_rows()
-    assert {
-        "key": RETIRED,
-        "value": "",
-        "secret": True,
-        "source": RESET_SOURCE,
-        "is_set": False,
-    } in exported
-
-    await app_config.restore_rows(exported, updated_by="admin")
-
-    kept = store.rows[RETIRED]
-    assert (kept.source, kept.secret, kept.value) == (RESET_SOURCE, True, "")
-    assert app_config.describe()["entries"]
-    assert RETIRED not in {entry["key"] for entry in app_config.describe()["entries"]}

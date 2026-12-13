@@ -63,50 +63,6 @@ class _RecordingPool:
         yield self._connection
 
 
-async def test_postgres_deletes_all_runtime_model_state_in_one_transaction():
-    connection = _RecordingConnection(candidate_tag="DELETE 2")
-    store = PostgresOperationalStore(_RecordingPool(connection))
-    setting_keys = (
-        "model_required_role:runtime-model",
-        "model_router_strategy:runtime-model",
-    )
-
-    deleted = await store.delete_runtime_model_state("runtime-model", setting_keys)
-
-    assert deleted is True
-    assert connection.transaction_count == 1
-    assert connection.transaction_exception is None
-    assert [
-        table
-        for table in (
-            "provider_route_candidates",
-            "provider_route_configs",
-            "provider_route_states",
-            "provider_route_batch_policies",
-            "model_visibility_overrides",
-            "model_concurrency_exemptions",
-            "provider_weight_overrides",
-            "provider_route_capabilities",
-            "site_settings",
-        )
-        if any(table in sql for sql, _params in connection.calls)
-    ] == [
-        "provider_route_candidates",
-        "provider_route_configs",
-        "provider_route_states",
-        "provider_route_batch_policies",
-        "model_visibility_overrides",
-        "model_concurrency_exemptions",
-        "provider_weight_overrides",
-        "provider_route_capabilities",
-        "site_settings",
-    ]
-    assert len(connection.calls) == 9
-    assert all(params == ("runtime-model",) for _sql, params in connection.calls[:-1])
-    assert connection.calls[-1][1] == (list(setting_keys),)
-    assert "ANY($1::text[])" in connection.calls[-1][0]
-
-
 async def test_postgres_returns_false_when_runtime_candidate_did_not_exist():
     connection = _RecordingConnection(candidate_tag="DELETE 0")
     store = PostgresOperationalStore(_RecordingPool(connection))

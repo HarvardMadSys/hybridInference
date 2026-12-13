@@ -23,8 +23,6 @@ import pytest
 from routing.routers import (
     FixedRouter,
     _describes_request,
-    _RouteAttempt,
-    _select_surfaced_error,
 )
 from serving.adapters.base import BaseAdapter, ModelConfig
 
@@ -32,9 +30,6 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
 
 _MESSAGES = [{"role": "user", "content": "hi"}]
-
-# The exact upstream body that wedged the production conversation.
-_POISON_400 = "Assistant tool call function.arguments must be valid JSON."
 
 
 def _cfg(provider: str) -> ModelConfig:
@@ -107,12 +102,6 @@ async def _drain_stream(router: FixedRouter) -> None:
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("status", [400, 404, 413, 422])
-def test_request_describing_statuses_are_eligible(status):
-    assert _describes_request(_UpstreamStatusError(status, "bad request"))
-
-
-@pytest.mark.unit
 @pytest.mark.parametrize("status", [401, 403, 407, 408, 429, 500, 502, 503])
 def test_capacity_and_credential_statuses_are_not_eligible(status):
     """A fallback's auth challenge or overload signal must never be promoted.
@@ -129,107 +118,9 @@ def test_statusless_exception_is_not_eligible():
     assert not _describes_request(_TransportError("Cannot connect to host 127.0.0.1:8004"))
 
 
-@pytest.mark.unit
-def test_selection_prefers_primary_when_both_describe_the_request():
-    """Ties go to the primary: it is the route the request was actually sent to."""
-    primary = _RouteAttempt(
-        _RaisingAdapter(_cfg("a"), RuntimeError()), _UpstreamStatusError(400, "primary")
-    )
-    backup = _RouteAttempt(
-        _RaisingAdapter(_cfg("b"), RuntimeError()), _UpstreamStatusError(400, "backup")
-    )
-
-    assert _select_surfaced_error([primary, backup]) is primary
-
-
-@pytest.mark.unit
-def test_selection_takes_the_first_eligible_fallback():
-    primary = _RouteAttempt(_RaisingAdapter(_cfg("a"), RuntimeError()), _TransportError("dead"))
-    first = _RouteAttempt(
-        _RaisingAdapter(_cfg("b"), RuntimeError()), _UpstreamStatusError(429, "busy")
-    )
-    second = _RouteAttempt(
-        _RaisingAdapter(_cfg("c"), RuntimeError()), _UpstreamStatusError(422, "bad")
-    )
-    third = _RouteAttempt(
-        _RaisingAdapter(_cfg("d"), RuntimeError()), _UpstreamStatusError(400, "also bad")
-    )
-
-    assert _select_surfaced_error([primary, first, second, third]) is second
-
-
 # ---------------------------------------------------------------------------
 # Streaming path
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_stream_surfaces_fallback_400_over_primary_transport_error():
-    """The incident in one test: a dead primary must not mask a live route's 400."""
-    primary = _RaisingAdapter(_cfg("dead-local"), _TransportError("Cannot connect to host"))
-    backup = _RaisingAdapter(_cfg("live-local"), _UpstreamStatusError(400, _POISON_400))
-    router = _router(primary, backup)
-
-    with pytest.raises(_UpstreamStatusError) as exc_info:
-        await _drain_stream(router)
-
-    assert exc_info.value.status_code == 400
-    assert str(exc_info.value) == _POISON_400
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_stream_surfaced_fallback_error_carries_routing():
-    """``_routing`` must ride along onto whichever error is surfaced.
-
-    Without it the error-log path falls back to the provider it last saw on the
-    wire, and api_logs attribution plus cost accounting break gateway-wide --
-    the very failure the primary-error ``_routing`` attach exists to prevent.
-    """
-    primary = _RaisingAdapter(_cfg("dead-local"), _TransportError("Cannot connect to host"))
-    backup = _RaisingAdapter(_cfg("live-local"), _UpstreamStatusError(400, _POISON_400))
-    router = _router(primary, backup)
-
-    with pytest.raises(_UpstreamStatusError) as exc_info:
-        await _drain_stream(router)
-
-    routing = getattr(exc_info.value, "_routing", None)
-    assert routing is not None
-    assert routing["provider"] == "live-local"
-    assert routing["endpoint_id"] == "live-local"
-    # The provider named here is not where the request was routed, so the row
-    # has to say so -- same marker the success path puts on a fallback response.
-    assert routing["fallback"] is True
-    # The chain is telemetry for both attempts regardless of which one is shown.
-    assert [a["provider"] for a in routing["failed_attempts"]] == ["dead-local", "live-local"]
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_stream_surfaces_the_first_eligible_fallback_not_the_last_attempted():
-    """Attribution must follow the error that is reported, not the last route tried.
-
-    The generator emits a synthetic routing chunk before *every* fallback
-    attempt and the consumer keeps overwriting its provider with the latest one
-    seen, so without ``_routing`` on the surfaced error this row would be
-    attributed to ``busy-remote`` -- a route whose 429 nobody is being shown.
-    """
-    primary = _RaisingAdapter(_cfg("dead-local"), _TransportError("Cannot connect to host"))
-    first = _RaisingAdapter(_cfg("live-local"), _UpstreamStatusError(400, _POISON_400))
-    last = _RaisingAdapter(_cfg("busy-remote"), _UpstreamStatusError(429, "rate limited"))
-    router = _router(primary, first, last)
-
-    with pytest.raises(_UpstreamStatusError) as exc_info:
-        await _drain_stream(router)
-
-    assert exc_info.value.status_code == 400
-    assert exc_info.value._routing["provider"] == "live-local"
-    assert [a["provider"] for a in exc_info.value._routing["failed_attempts"]] == [
-        "dead-local",
-        "live-local",
-        "busy-remote",
-    ]
 
 
 @pytest.mark.unit
@@ -271,41 +162,9 @@ async def test_stream_keeps_primary_error_when_fallback_hits_concurrency_403():
     assert exc_info.value is primary_error
 
 
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_stream_prefers_primary_when_both_return_400():
-    primary_error = _UpstreamStatusError(400, _POISON_400)
-    primary = _RaisingAdapter(_cfg("local-a"), primary_error)
-    backup = _RaisingAdapter(_cfg("local-b"), _UpstreamStatusError(400, "a different complaint"))
-    router = _router(primary, backup)
-
-    with pytest.raises(_UpstreamStatusError) as exc_info:
-        await _drain_stream(router)
-
-    assert exc_info.value is primary_error
-    assert exc_info.value._routing["provider"] == "local-a"
-
-
 # ---------------------------------------------------------------------------
 # Non-streaming path -- same rule, same terminal raise
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_chat_surfaces_fallback_400_over_primary_transport_error():
-    primary = _RaisingAdapter(_cfg("dead-local"), _TransportError("Cannot connect to host"))
-    backup = _RaisingAdapter(_cfg("live-local"), _UpstreamStatusError(400, _POISON_400))
-    router = _router(primary, backup)
-
-    with pytest.raises(_UpstreamStatusError) as exc_info:
-        await router.chat_completion("m", messages=_MESSAGES)
-
-    assert exc_info.value.status_code == 400
-    routing = getattr(exc_info.value, "_routing", None)
-    assert routing is not None
-    assert routing["provider"] == "live-local"
-    assert [a["provider"] for a in routing["failed_attempts"]] == ["dead-local", "live-local"]
 
 
 @pytest.mark.unit

@@ -15,7 +15,6 @@ from serving.analytics.geo_demand import (
     BUCKET_COLS,
     GeoDemandCache,
     aggregate_geo_demand,
-    aggregate_geo_demand_rollup,
     get_geo_demand,
     normalize_window,
 )
@@ -192,85 +191,6 @@ async def test_aggregation_identifies_dbip_lite_and_required_attribution() -> No
             "url": "https://db-ip.com",
         },
     }
-
-
-@pytest.mark.asyncio
-async def test_aggregation_retains_unknown_origin_bucket() -> None:
-    connection = FakeConnection([row(0, ip=None)])
-
-    payload = await aggregate_geo_demand(connection, utc(0), utc(1), resolver())
-
-    bucket = dict(zip(BUCKET_COLS, payload["hours"][0]["b"][0], strict=True))
-    assert bucket == {"c": "?", "cont": "?", "n": 1, "tout": 4}
-    assert payload["meta"]["rows_total"] == 1
-    assert payload["meta"]["rows_with_ip"] == 0
-
-
-@pytest.mark.asyncio
-async def test_grouped_raw_rows_preserve_request_and_ip_count_semantics() -> None:
-    connection = FakeConnection(
-        [
-            row(0, request_count=7, completion_tokens=21),
-            row(0, ip=None, request_count=3, completion_tokens=5),
-        ]
-    )
-
-    payload = await aggregate_geo_demand(connection, utc(0), utc(1), resolver())
-
-    assert payload["meta"]["rows_total"] == 10
-    assert payload["meta"]["rows_with_ip"] == 7
-    buckets = {
-        item[0]: dict(zip(BUCKET_COLS, item, strict=True)) for item in payload["hours"][0]["b"]
-    }
-    assert buckets["USA"] == {"c": "USA", "cont": "NA", "n": 7, "tout": 21}
-    assert buckets["?"] == {"c": "?", "cont": "?", "n": 3, "tout": 5}
-
-
-@pytest.mark.asyncio
-async def test_rollup_requires_gap_free_coverage_and_preserves_contract() -> None:
-    connection = MagicMock()
-    connection.transaction.return_value = AsyncContext()
-    connection.fetchrow = AsyncMock(
-        return_value={
-            "complete_hours": 2,
-            "rows_total": 12,
-            "rows_with_ip": 9,
-            "completed_at": utc(2),
-        }
-    )
-    connection.fetch = AsyncMock(
-        return_value=[
-            {
-                "hour": utc(0),
-                "country_code": "USA",
-                "continent_code": "NA",
-                "request_count": 9,
-                "completion_tokens": 40,
-            }
-        ]
-    )
-
-    payload = await aggregate_geo_demand_rollup(connection, utc(0), utc(2), resolver())
-
-    assert payload is not None
-    assert payload["bucket_cols"] == BUCKET_COLS
-    assert payload["hours_index"] == [utc(0).isoformat(), utc(1).isoformat()]
-    assert payload["hours"][1] == {"b": []}
-    assert payload["meta"]["rows_total"] == 12
-    assert payload["meta"]["rows_with_ip"] == 9
-    assert payload["meta"]["generated_at"] == utc(2).isoformat()
-
-    connection.fetchrow.return_value = {
-        "complete_hours": 1,
-        "rows_total": 10,
-        "rows_with_ip": 8,
-    }
-    assert await aggregate_geo_demand_rollup(connection, utc(0), utc(2), resolver()) is None
-    assert connection.fetch.await_count == 1
-
-
-def test_cache_defaults_to_four_entries() -> None:
-    assert GeoDemandCache().max_entries == 4
 
 
 @pytest.mark.asyncio

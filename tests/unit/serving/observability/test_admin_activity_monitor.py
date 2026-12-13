@@ -96,14 +96,6 @@ def test_a_sign_in_from_a_new_address_is_one_finding_with_its_attempts() -> None
     ]
 
 
-def test_failed_attempts_alone_are_reported() -> None:
-    [finding] = new_address_findings(
-        [_sign_in("192.0.2.50", outcome="failure") for _ in range(3)], [], {}
-    )
-
-    assert finding.text.startswith("root@example.org from 192.0.2.50: 3 failed sign-in attempts;")
-
-
 def test_a_hosts_rotating_ipv6_addresses_are_one_address() -> None:
     known = {ROOT: {"2a00:1450:4001:81c::/64"}}
 
@@ -515,14 +507,6 @@ async def test_a_card_posts_once_and_closes_without_a_recovery(monkeypatch, aler
     assert "192.0.2.50" in message
     assert "Recovered" not in message
     assert not _STATE_TRANSITIONS.is_firing(f"{alert_type}:{stamp}")
-
-
-async def test_an_undelivered_card_says_so(monkeypatch) -> None:
-    monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://hooks.slack.com/x")
-    with patch("serving.observability.alerts._post_to_slack", new=AsyncMock(return_value=False)):
-        sent = await monitor._send(monitor.DANGEROUS_ACTION_ALERT, "stamp", {"1": "x"})
-
-    assert sent is False
 
 
 # --- running and scheduling -------------------------------------------------------

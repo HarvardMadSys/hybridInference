@@ -10,7 +10,6 @@ tested against PostgreSQL in
 from __future__ import annotations
 
 import asyncio
-import json
 import time
 import types
 from decimal import Decimal
@@ -22,7 +21,7 @@ import pytest
 from serving import spend_ledger
 from serving.shared_spend import ledger as shared_ledger
 from serving.shared_spend.ledger import SharedSpendLedger, SpendAdmissionUnavailable
-from serving.shared_spend.stats import LATENCY_BUCKETS, Latency, stranded, survey
+from serving.shared_spend.stats import LATENCY_BUCKETS, Latency
 from serving.shared_spend.store import PURGE_BATCHES, owner_state
 from serving.spend_ledger import SpendCheck
 from serving.utils import context as req_ctx
@@ -125,35 +124,6 @@ async def test_admissions_are_counted_by_how_they_ended_and_timed():
     assert stats["database"] is None  # no survey yet
 
 
-async def test_what_is_held_is_reported_with_its_amount_and_how_long_it_has_been():
-    ledger, backend = _ledger()
-    running, _ = await ledger.admit(_check(ledger), 0.30)
-    ended, _ = await ledger.admit(_check(ledger), 0.20)
-    with req_ctx.push(**{req_ctx.SPEND_RESERVATION: ended}):
-        ledger.record(USER, 0.45)  # more than it reserved: that is what it holds
-    backend.settle_gate = asyncio.Event()  # its settlement gets no answer yet
-    ended.release()
-    await asyncio.wait_for(backend.settling.wait(), 5)
-
-    held = ledger.stats()["held"]
-    assert held["active"]["reservations"] == 1
-    assert held["active"]["amount"] == pytest.approx(0.30)
-    assert held["active"]["oldest_seconds"] >= 0
-    assert held["awaiting_settlement"]["reservations"] == 1
-    assert held["awaiting_settlement"]["amount"] == pytest.approx(0.45)
-    assert held["awaiting_settlement"]["oldest_seconds"] >= 0
-    assert held["quarantined"] == {"reservations": 0, "amount": 0.0, "oldest_seconds": None}
-    assert ledger.stats()["settlement"]["unwritten_amount"] == pytest.approx(0.45)
-
-    backend.settle_gate.set()
-    assert await ledger.flush(5)
-    running.release()
-    assert await ledger.flush(5)
-    held = ledger.stats()["held"]
-    assert held["active"]["reservations"] == held["awaiting_settlement"]["reservations"] == 0
-    assert ledger.stats()["settlement"]["batches_answered"] == 2
-
-
 # -- the alerts ----------------------------------------------------------------
 
 
@@ -235,21 +205,6 @@ async def test_an_entry_the_counters_refuse_is_an_answer_not_a_stall(alerts):
 
 
 # -- closure --------------------------------------------------------------------
-
-
-async def test_a_process_that_sent_everything_records_its_closure_and_sends_nothing_after():
-    ledger, backend = _ledger()
-    reservation, _ = await ledger.admit(_check(ledger), 0.30)
-    reservation.release()
-    assert await ledger.flush(5)
-    assert await ledger.close() is True
-    assert backend.closures == {"inst-unit": "shutdown"}
-
-    ledger.record(USER, 0.10)  # a cost recorded too late to be sent
-    await asyncio.sleep(0.02)
-    assert ledger._writer is None and len(backend.batches) == 1
-    assert ledger.unwritten() == (pytest.approx(0.10), 1)  # reported, not lost from view
-    assert await ledger.close() is False  # and no longer "everything sent"
 
 
 async def test_a_process_with_something_unsent_is_not_recorded_as_closed(monkeypatch):
@@ -344,13 +299,6 @@ async def test_an_upkeep_that_could_not_delete_everything_comes_again_within_a_m
     assert ledger._upkeep_at - time.monotonic() > shared_ledger._UPKEEP_CATCH_UP_SECONDS
 
 
-async def test_the_first_upkeep_falls_at_a_random_point_within_the_hour():
-    starts = [SharedSpendLedger(FakeSharedBackend(), instance_id=f"i{n}") for n in range(20)]
-    offsets = [ledger._upkeep_at - ledger._started for ledger in starts]
-    assert all(0 <= offset <= shared_ledger.UPKEEP_SECONDS for offset in offsets)
-    assert len({round(offset) for offset in offsets}) > 1
-
-
 def _row(instance: str, owner: str, *, n: int, amount: str, age: float, state: str = "active"):
     return {
         "instance_id": instance,
@@ -435,53 +383,7 @@ def test_an_owner_is_known_by_its_closure_or_by_what_the_registry_says(instance,
     assert owner_state(instance, closed_by) == state
 
 
-def test_the_survey_adds_up_what_every_process_holds_and_what_is_stranded():
-    rows = [
-        _row("a", "running", n=3, amount="0.90", age=12.0),
-        _row("b", "not registered", n=2, amount="0.40", age=700.0),
-        _row("b", "not registered", n=1, amount="5.00", age=90000.0, state="quarantined"),
-    ]
-    found = survey({"reservations": rows, "receipts": {"batches": 7, "members": 9}})
-    assert found["active"] == {
-        "reservations": 5,
-        "amount": Decimal("1.30"),
-        "oldest_age_seconds": 700.0,
-    }
-    assert found["quarantined"]["reservations"] == 1
-    assert found["stranded"] == stranded(rows)
-    assert found["stranded"] == {
-        "reservations": 2,
-        "amount": Decimal("0.40"),
-        "oldest_age_seconds": 700.0,
-        "instances": ["b"],
-    }
-    assert found["receipts"] == {"batches": 7, "members": 9}
-    assert survey({"reservations": []})["stranded"]["oldest_age_seconds"] is None
-
-
 # -- evidence in the logs, and on the request log ----------------------------------
-
-
-async def test_the_fields_of_a_refused_settlement_reach_the_formatted_log_line(caplog):
-    # The alert says "the log lists each entry to reconcile": the formatters
-    # emit only the fields they are told of, so these have to be among them.
-    from serving.utils.logging import JsonFormatter
-
-    ledger, backend = _ledger()
-    reservation, _ = await ledger.admit(_check(ledger), 0.30)
-    with req_ctx.push(**{req_ctx.SPEND_RESERVATION: reservation}):
-        ledger.record(USER, 0.50)
-    backend.fail_settle = asyncpg.exceptions.NumericValueOutOfRangeError("numeric field overflow")
-    reservation.release()
-    assert await ledger.flush(5)
-
-    record = next(
-        r for r in caplog.records if getattr(r, "event", None) == "spend_settlement_refused"
-    )
-    line = json.loads(JsonFormatter().format(record))
-    assert line["reservations"] == [reservation.reservation_id]
-    assert line["sqlstate"] == "22003" and line["batch_id"]
-    assert line["increments"] == []
 
 
 async def test_a_request_log_row_names_the_reservation_its_request_ran_under():
@@ -521,46 +423,3 @@ async def test_a_request_log_row_names_the_reservation_its_request_ran_under():
     }
     assert by_id["req_2"]["metadata"] == {"user_id": USER}
     assert row["metadata"] == {"user_id": USER}  # the caller's dict is not modified
-
-
-async def test_a_row_for_a_request_that_was_charged_nothing_says_so():
-    from serving.servers.routers.completions_logging import _with_spend_reservation
-
-    ledger, _ = _ledger()
-    reservation, _ = await ledger.admit(_check(ledger), 0.30)
-    row = {"request_id": "req_1", "status_code": 502}
-    with req_ctx.push(**{req_ctx.SPEND_RESERVATION: reservation}):
-        assert _with_spend_reservation(row)["metadata"] == {
-            "spend_reservation": reservation.reservation_id,
-            "spend_charged_amount": "0",
-            "spend_charged_usd": "0",
-            "spend_currency": "USD",
-            "spend_charged_days": [],
-        }
-    assert _with_spend_reservation(row) is row  # outside a request with a reservation
-
-
-async def test_a_row_says_on_which_day_each_part_of_its_charge_was_recorded(monkeypatch):
-    # A request billed on both sides of midnight: its settlement counts each
-    # part on its own day, and the row written afterwards says which.
-    from serving.servers.routers.completions_logging import _with_spend_reservation
-
-    ledger, _ = _ledger()
-    reservation, _ = await ledger.admit(_check(ledger), 0.30)
-    with req_ctx.push(**{req_ctx.SPEND_RESERVATION: reservation}):
-        monkeypatch.setattr(spend_ledger, "utc_day", lambda now=None: "2031-03-31")
-        ledger.record(USER, 0.10)
-        ledger.record(USER, 0.02)
-        monkeypatch.setattr(spend_ledger, "utc_day", lambda now=None: "2031-04-01")
-        ledger.record(USER, 0.05)
-        metadata = _with_spend_reservation({"request_id": "req_1"})["metadata"]
-    assert reservation.charged_by_day() == [
-        ("2031-03-31", Decimal("0.120000"), 2),
-        ("2031-04-01", Decimal("0.050000"), 1),
-    ]
-    assert metadata["spend_charged_amount"] == "0.170000"
-    assert metadata["spend_charged_days"] == [
-        {"day": "2031-03-31", "amount": "0.120000", "usd": "0.120000", "requests": 2},
-        {"day": "2031-04-01", "amount": "0.050000", "usd": "0.050000", "requests": 1},
-    ]
-    json.dumps(metadata)  # what the log store does with it

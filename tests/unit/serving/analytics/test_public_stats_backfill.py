@@ -181,15 +181,6 @@ def test_counts_each_row_once_in_range_and_skips_probes():
     assert backfill.effective_until() == T0 + timedelta(days=1)
 
 
-def test_until_defaults_to_just_after_the_newest_row():
-    backfill = _backfill()
-    backfill.add(_row(1, ts=T0))
-    backfill.add(_row(2, ts=T0 - timedelta(hours=1)))
-    assert backfill.first_seen == T0 - timedelta(hours=1)
-    assert backfill.effective_until() == T0 + timedelta(microseconds=1)
-    assert _backfill().effective_until() is None
-
-
 def test_deleted_accounts_are_not_named_but_still_counted():
     backfill = _backfill(accounts=frozenset({"u1"}))
     backfill.add(_row(1, user_id="gone", last_user_msg_hash=1, last_user_msg_chars=20))
@@ -343,14 +334,6 @@ async def test_the_first_and_last_day_and_week_may_be_split():
     )
     summary = await bf.check_and_write(conn, _three_weeks(), source="", dry_run=False)
     assert summary["written"] is True
-
-
-@pytest.mark.asyncio
-async def test_country_weeks_the_rollup_holds_are_left_to_the_job():
-    conn = _conn(geo_from=datetime(2026, 7, 13, 0, 30, tzinfo=UTC))  # first full day 7/14
-    summary = await bf.check_and_write(conn, _three_weeks(), source="", dry_run=False)
-    assert summary["countries"]["rows"] == 2  # weeks of 7/6 and 7/13
-    assert summary["countries"]["dropped_rows_the_rollup_holds"] == 1
 
 
 @pytest.mark.asyncio

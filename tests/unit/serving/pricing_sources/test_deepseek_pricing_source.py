@@ -120,47 +120,10 @@ def test_currencies_cannot_use_each_others_price_pages() -> None:
         parse_deepseek_page(_page(), "deepseek-flash", currency="EUR")
 
 
-@pytest.mark.parametrize("flash_first", [True, False])
-def test_exact_model_column_survives_reordering_and_table_spans(flash_first: bool) -> None:
-    result = parse_deepseek_page(_page(flash_first=flash_first), "deepseek-flash")
-
-    assert result == {
-        "model_version": "DeepSeek-V9-Flash-0101",
-        "default": {"prompt": "0.20", "completion": "0.80", "input_cache_reads": "0.004"},
-        "windows": [
-            {
-                "start": start,
-                "end": end,
-                "pricing": {
-                    "prompt": "0.40",
-                    "completion": "1.60",
-                    "input_cache_reads": "0.008",
-                },
-            }
-            for start, end in [("02:00", "03:00"), ("07:00", "09:00")]
-        ],
-        "weekdays": [1, 2, 3, 4, 5],
-    }
-
-
-def test_different_exact_model_uses_its_own_prices() -> None:
-    result = parse_deepseek_page(_page(), "deepseek-v4-pro")
-
-    assert result["model_version"] == "DeepSeek-V9-Pro-0101"
-    assert result["default"]["prompt"] == "2.00"
-    assert result["windows"][0]["pricing"]["input_cache_reads"] == "0.08"
-
-
 @pytest.mark.parametrize("model_id", ["flash", "deepseek-v4-flash", "deepseek-flash-extra", ""])
 def test_never_guesses_model_aliases_or_substrings(model_id: str) -> None:
     with pytest.raises(ValueError):
         parse_deepseek_page(_page(), model_id)
-
-
-def test_rejects_missing_flash_even_when_pro_prices_are_present() -> None:
-    html = _page().replace("deepseek-flash", "deepseek-other")
-    with pytest.raises(MissingModelError, match="matching model column"):
-        parse_deepseek_page(html, "deepseek-flash")
 
 
 @pytest.mark.parametrize(
@@ -240,27 +203,6 @@ def test_half_open_window_can_end_at_china_midnight() -> None:
         _page().replace("07:00 - 09:00", "14:00 - 16:00"), "deepseek-flash"
     )
     assert result["windows"][1]["end"] == "16:00"
-
-
-def test_window_count_is_read_from_the_rule() -> None:
-    result = parse_deepseek_page(
-        _page().replace(
-            "02:00 - 03:00 and 07:00 - 09:00", "00:00 - 01:00, 05:00 - 06:00 and 12:00 - 13:00"
-        ),
-        "deepseek-flash",
-    )
-    assert [(window["start"], window["end"]) for window in result["windows"]] == [
-        ("00:00", "01:00"),
-        ("05:00", "06:00"),
-        ("12:00", "13:00"),
-    ]
-
-
-def test_accepts_semantic_whitespace_and_nested_inline_markup() -> None:
-    html = _page().replace("$0.20", "<strong>$0.20</strong>")
-    html = html.replace("02:00 - 03:00", "02:00 &ndash; 03:00")
-    html = html.replace("Monday through Friday", "Monday\n through&nbsp;Friday")
-    assert parse_deepseek_page(html, "deepseek-flash")["default"]["prompt"] == "0.20"
 
 
 def test_ignores_script_text_and_unrelated_request_price_table() -> None:

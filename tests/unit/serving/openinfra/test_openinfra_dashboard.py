@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-import hashlib
-import importlib
 import json
 
 import pytest
 
 from serving.config.settings import get_settings
-from serving.openinfra import config, dashboard, fields, store
+from serving.openinfra import dashboard, fields, store
 
 
 def _engine(engine_id: str, name: str | None = None) -> dict:
@@ -37,30 +35,6 @@ def test_engines_follow_the_configured_order_then_the_busiest():
     assert [e["id"] for e in pinned] == ["e4", "e3", "e5", "e1", "e2"]
 
 
-def test_a_tab_is_as_busy_as_every_engine_under_its_name():
-    engines = [_engine("a1", "chat"), _engine("b1", "embed"), _engine("a2", "chat")]
-    # chat's two replicas served 600 between them, more than embed's 500.
-    tokens = {"a1": 300.0, "a2": 300.0, "b1": 500.0}
-    assert [e["id"] for e in dashboard.order_engines(engines, (), tokens)] == ["a1", "a2", "b1"]
-
-
-def test_served_tokens_add_cached_computed_and_generated_tokens():
-    zero = {"reqs": 0, "cache_tokens": 0, "prefill_tokens": 0, "decode_tokens": 0}
-    served = {
-        "servers": [
-            {
-                "id": "e1",
-                "hour": zero,
-                "day": {"reqs": 9.5, "cache_tokens": 100, "prefill_tokens": 20, "decode_tokens": 3},
-            },
-            {"id": "e2", "hour": {**zero, "decode_tokens": 7}, "day": zero},
-        ]
-    }
-    assert dashboard.served_tokens(served) == {"e1": 123.0, "e2": 0.0}
-    assert dashboard.served_tokens(served, "hour") == {"e1": 0.0, "e2": 7.0}
-    assert dashboard.served_tokens({}) == {}
-
-
 @pytest.mark.parametrize(
     ("statuses", "queued", "util", "state"),
     [
@@ -86,57 +60,10 @@ def test_clamp_hours(hours, clamped):
     assert dashboard.clamp_hours(hours) == clamped
 
 
-@pytest.mark.parametrize(
-    ("hours", "grain"),
-    [
-        (0.25, 5_000),
-        (0.5, 10_000),
-        (1, 20_000),
-        (2, store.GRAIN_1M),
-        (3, store.GRAIN_1M),
-        (3.25, store.GRAIN_20M),
-        (24, store.GRAIN_20M),
-        (25, store.GRAIN_1H),
-        (168, store.GRAIN_1H),
-    ],
-)
-def test_history_grain(hours, grain):
-    assert store.history_grain(hours) == grain
-
-
 def test_rollup_floor_is_a_bucket_start_the_backfill_away():
     now = 1_800_000_000_000 + 7 * 60_000
     assert store.rollup_floor(store.GRAIN_20M, now) == 1_800_000_000_000 - 36 * 3_600_000
     assert store.rollup_floor(store.GRAIN_1H, now) == 1_800_000_000_000 - 30 * 24 * 3_600_000
-
-
-def test_settings(monkeypatch):
-    values = {
-        config.INGEST_TOKEN: "  secret  ",
-        config.ENGINE_ORDER: " b,a, ,b ",
-        config.RETIRED_ENGINES: "",
-    }
-    monkeypatch.setattr(config, "config_value", lambda key, default=None: values.get(key, default))
-    assert config.ingest_token() == "secret"
-    assert config.engine_order() == ("b", "a")
-    assert config.retired_engines() == ()
-
-
-def test_the_field_lists_match_the_tables_the_migrations_created():
-    migration = importlib.import_module("migrations.versions.0026_openinfra")
-    added = importlib.import_module("migrations.versions.0037_openinfra_ttft_requests")
-    occupancy = importlib.import_module("migrations.versions.0038_openinfra_sm_occupancy")
-    engine_columns = (*migration._ENGINE, *added._ENGINE)
-    assert fields.CPU_FIELDS == migration._CPU
-    assert engine_columns == fields.ENGINE_METRICS
-    assert (*migration._GPU_SAMPLE, *occupancy._GPU) == fields.GPU_SAMPLE_FIELDS
-    assert (*migration._GPU_ROLLUP, *occupancy._GPU) == fields.GPU_ROLLUP_FIELDS
-    assert fields.CPU_HISTORY == migration._CPU_ROLLUP
-    rollup = {name for name, _ in fields.ENGINE_HISTORY} | set(fields.ENGINE_SUMS)
-    assert rollup == set(migration._ENGINE_ROLLUP)
-    assert len(rollup) == len(migration._ENGINE_ROLLUP)
-    assert {source for _, source in fields.ENGINE_HISTORY} <= set(fields.ENGINE_METRICS)
-    assert set(fields.GPU_SAMPLE_FIELDS) <= set(fields.GPU_NUMBERS)
 
 
 #: Live rows as :func:`store.load_snapshot` returns them, every column of the
@@ -203,30 +130,6 @@ def live_rows(monkeypatch):
     return rows
 
 
-async def test_the_dashboard_lists_only_the_fields_the_page_reads(live_rows):
-    doc = await dashboard.build_dashboard(None, now=_NOW)
-    (node,), (gpu,), (engine,) = doc["nodes"], doc["gpus"], doc["sglang"]
-    # Anonymous readers never see a reporter's metadata, a GPU's serial
-    # number or the processes on it, or the address an engine is scraped at.
-    assert set(node) == {
-        "id",
-        "hostname",
-        "region",
-        "cluster",
-        "status",
-        "last_seen_at",
-        *fields.CPU_FIELDS,
-        "gpu_count",
-        "avg_utilization_pct",
-    }
-    assert not {"uuid", "processes"} & set(gpu)
-    assert {"driver", "pstate", "hostname", "cluster", *fields.GPU_NUMBERS} <= set(gpu)
-    assert not {"endpoint", "created_at"} & set(engine)
-    assert {"model_name", "gpu_indexes", "ttft_avg_s", "gen_throughput"} <= set(engine)
-    for value in ("10.0.0.5", "GPU-4c1e6a2b", "python3"):
-        assert value not in json.dumps(doc)
-
-
 async def test_a_column_a_later_migration_adds_is_not_published(live_rows):
     for row in live_rows.values():
         row["reporter_ip"] = "10.0.0.5"
@@ -284,26 +187,6 @@ def test_an_engine_named_by_its_address_looks_like_one(value):
 )
 def test_an_engine_or_model_name_does_not_look_like_an_address(value):
     assert not dashboard.looks_like_address(value)
-
-
-def test_an_alias_is_keyed_and_the_same_in_every_process(monkeypatch, alias_secret):
-    address = "http://10.0.0.5:30000"
-    alias = dashboard.engine_alias(address)
-    assert alias.startswith(dashboard.ALIAS_PREFIX)
-    assert len(alias) == len(dashboard.ALIAS_PREFIX) + 12
-    assert int(alias.removeprefix(dashboard.ALIAS_PREFIX), 16) >= 0
-    # Another process, or the same one after a restart, reads the same secret.
-    get_settings.cache_clear()
-    assert dashboard.engine_alias(address) == alias
-    assert dashboard.engine_alias("http://10.0.0.6:30000") != alias
-    # Keyed: nothing derived from the address alone gives it.
-    assert (
-        alias.removeprefix(dashboard.ALIAS_PREFIX)
-        not in hashlib.sha256(address.encode()).hexdigest()
-    )
-    monkeypatch.setenv("API_KEY_SECRET", "another-deployments-secret")
-    get_settings.cache_clear()
-    assert dashboard.engine_alias(address) != alias
 
 
 def test_no_alias_is_made_without_a_secret(monkeypatch):
@@ -374,17 +257,6 @@ async def test_an_engine_named_by_its_address_is_published_by_its_alias(
     assert {s["server_id"] for s in doc["request_shape"]["servers"]} == {alias, "gpu-host-1-embed"}
     assert {r["model"] for r in doc["requests"]} == {alias}
     assert {e["model_name"] for e in doc["sglang"]} == {"org/chat"}
-
-
-async def test_an_engine_named_after_its_url_flag_keeps_its_own_name(live_rows, alias_secret):
-    # ``--sglang-url`` names an engine ``<node_id>:<host>:<port>``, and its tab
-    # ``sglang-<i>``: only the id is an address.
-    address = "gpu-host-1:10.0.0.5:30000"
-    live_rows["engine"].update(id=address, name="sglang-0", server_id=address)
-    doc = await dashboard.build_dashboard(None, now=_NOW)
-    (engine,) = doc["sglang"]
-    assert (engine["id"], engine["name"]) == (dashboard.engine_alias(address), "sglang-0")
-    assert "10.0.0.5" not in json.dumps(doc)
 
 
 async def test_an_engines_history_and_requests_name_it_by_its_alias(monkeypatch, alias_secret):

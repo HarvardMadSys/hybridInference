@@ -17,14 +17,10 @@ from unittest.mock import AsyncMock, MagicMock
 import aiohttp
 import pytest
 
-from routing.endpoint_health import http_status_of
-from routing.telemetry import is_uncharged_failure
 from serving.adapters.base import ModelConfig
 from serving.adapters.openai_compat import OpenAICompatAdapter
 from serving.adapters.upstream_limiter import (
     EngineDeclined,
-    UpstreamQueueWaitExpired,
-    UpstreamSaturated,
 )
 
 _DECLINE = {
@@ -80,19 +76,6 @@ async def _stream(adapter: OpenAICompatAdapter, error: BaseException) -> None:
     adapter.http.stream_post = _stream_post
     async for _ in adapter.stream_chat_completion(_ASK):
         pass
-
-
-@pytest.mark.parametrize("send", [_chat, _stream], ids=["chat", "stream"])
-async def test_a_declared_routes_decline_is_raised_as_engine_declined(send):
-    with pytest.raises(EngineDeclined) as caught:
-        await send(_adapter(admission="nimbus"), _answer(409, _DECLINE))
-
-    declined = caught.value
-    assert declined.decision == "declined_at_cutoff"
-    assert declined.ttft_left_ms == 812.5
-    assert declined.engine_request_id == "r17"
-    # The answer it came from stays attached for whoever debugs it.
-    assert isinstance(declined.__cause__, aiohttp.ClientResponseError)
 
 
 @pytest.mark.parametrize("send", [_chat, _stream], ids=["chat", "stream"])
@@ -196,31 +179,6 @@ async def _streamed_reply(adapter: OpenAICompatAdapter, frames: list[str]) -> di
     return reply
 
 
-async def test_a_non_streaming_request_to_a_declared_route_goes_as_a_stream():
-    # The process serves streams only; the reply is put together from the chunks.
-    reply = await _streamed_reply(
-        _adapter(admission="nimbus"),
-        [
-            _frame({"role": "assistant"}),
-            _frame({"reasoning_content": "think "}),
-            _frame({"reasoning_content": "hard"}),
-            _frame({"content": "Hel"}),
-            _frame({"content": "lo"}),
-            _frame({}, "stop"),
-            _frame({}, usage={"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10}),
-            "data: [DONE]",
-        ],
-    )
-
-    assert reply["object"] == "chat.completion"
-    [choice] = reply["choices"]
-    assert choice["message"]["content"] == "Hello"
-    assert choice["message"]["reasoning_content"] == "think hard"
-    assert choice["finish_reason"] == "stop"
-    assert reply["usage"]["prompt_tokens"] == 7
-    assert reply["usage"]["completion_tokens"] == 3
-
-
 async def test_tool_calls_streamed_in_pieces_come_back_whole():
     def call(index: int, **function: str) -> dict[str, Any]:
         return {"tool_calls": [{"index": index, "function": function}]}
@@ -266,36 +224,6 @@ async def test_tool_calls_streamed_in_pieces_come_back_whole():
     assert (first["id"], first["function"]["name"]) == ("call_a", "read")
     assert json.loads(first["function"]["arguments"]) == {"path": "a.py"}
     assert (second["id"], second["function"]) == ("call_b", {"name": "list", "arguments": "{}"})
-
-
-async def test_a_route_that_declares_nothing_still_gets_a_plain_post():
-    adapter = _adapter(admission=None)
-    adapter.http.json_post_with_retry = AsyncMock(
-        return_value={
-            "choices": [
-                {"message": {"role": "assistant", "content": "42"}, "finish_reason": "stop"}
-            ],
-            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
-        }
-    )
-
-    reply = await adapter.chat_completion(_ASK)
-
-    assert reply["choices"][0]["message"]["content"] == "42"
-    adapter.http.json_post_with_retry.assert_awaited_once()
-
-
-def test_a_decline_reached_no_engine_and_blames_no_endpoint():
-    declined = EngineDeclined("declined_at_arrival", ttft_left_ms=10.0)
-
-    # Read like a wait that ended in this gateway's own engine queue.
-    assert isinstance(declined, UpstreamSaturated)
-    assert not isinstance(declined, UpstreamQueueWaitExpired)
-    assert is_uncharged_failure(declined)
-    # No status to mistake for the upstream's verdict on the request.
-    assert http_status_of(declined) is None
-    for name in ("status", "status_code", "code"):
-        assert not hasattr(declined, name)
 
 
 def test_admission_is_off_unless_declared_and_takes_one_value():

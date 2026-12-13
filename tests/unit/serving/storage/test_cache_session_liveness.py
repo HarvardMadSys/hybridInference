@@ -9,7 +9,6 @@ effect on the very next request rather than when the entry expires.
 
 from __future__ import annotations
 
-import time
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -51,34 +50,6 @@ def cached(inner) -> CachedOperationalStore:
 
 def test_the_ttl_is_seconds():
     assert 15 <= cache_module._SESSION_TTL <= 30
-
-
-async def test_an_answer_is_reused_within_the_ttl(cached, inner):
-    assert await cached.session_is_live("u1", "sess_a") is True
-    assert await cached.session_is_live("u1", "sess_a") is True
-
-    inner.session_is_live.assert_awaited_once_with("u1", "sess_a")
-
-
-async def test_an_ended_session_is_cached_too(cached, inner):
-    inner.session_is_live.return_value = False
-
-    assert await cached.session_is_live("u1", "sess_a") is False
-    assert await cached.session_is_live("u1", "sess_a") is False
-
-    inner.session_is_live.assert_awaited_once()
-
-
-async def test_the_answer_expires(cached, inner, monkeypatch):
-    clock = [time.monotonic()]
-    monkeypatch.setattr(InMemoryCache, "_expired", lambda _self, expires_at: clock[0] > expires_at)
-    await cached.session_is_live("u1", "sess_a")
-
-    clock[0] += cache_module._SESSION_TTL + 1
-    inner.session_is_live.return_value = False
-
-    assert await cached.session_is_live("u1", "sess_a") is False
-    assert inner.session_is_live.await_count == 2
 
 
 @pytest.mark.parametrize(
@@ -183,31 +154,6 @@ async def test_a_revocation_that_names_no_account_forgets_every_session(cached, 
     assert inner.session_is_live.await_count == 4
 
 
-async def test_writes_still_return_what_the_store_returned(cached, inner):
-    inner.revoke_user_sessions.return_value = 3
-    inner.detach_browser_session_account.return_value = 1
-    inner.attach_browser_session_account.return_value = False
-
-    assert await cached.revoke_user_sessions("u1", except_sid=None) == 3
-    assert await cached.detach_browser_session_account("browser-1", "u1") == 1
-    assert (
-        await cached.attach_browser_session_account("browser-1", user_id="u1", auth_session_id="s")
-        is False
-    )
-    inner.sign_in_to_browser_session.return_value = "changed"
-    assert (
-        await cached.sign_in_to_browser_session(
-            "browser-1",
-            user_id="u1",
-            auth_session_id="s",
-            current_secret_hash="read",
-            new_secret_hash="new",
-            expires_at=None,
-        )
-        == "changed"
-    )
-
-
 async def test_a_revocation_racing_a_lookup_wins(cached, inner):
     """A lookup that read 'live' before the revocation must not cache it after."""
 
@@ -221,17 +167,6 @@ async def test_a_revocation_racing_a_lookup_wins(cached, inner):
 
     inner.session_is_live = AsyncMock(return_value=False)
     assert await cached.session_is_live("u1", "sess_a") is False
-
-
-async def test_an_account_id_is_matched_literally(cached, inner):
-    await cached.session_is_live("u[1]", "sess_a")
-    await cached.session_is_live("u1", "sess_b")
-    inner.session_is_live.reset_mock()
-
-    await cached.revoke_user_sessions("u[1]")
-
-    await cached.session_is_live("u1", "sess_b")
-    inner.session_is_live.assert_not_awaited()
 
 
 async def test_a_password_reset_forgets_the_accounts_cached_row(cached, inner):

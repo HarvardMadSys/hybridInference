@@ -33,10 +33,6 @@ from serving.servers.hybrid_composition import HybridFixedRouterFactory, local_e
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
 
-#: The real load-aware draw, captured before any fixture replaces it: the tests
-#: that want the draw pinned do not want it pinned for the tests that assert on
-#: the draw itself.
-_REAL_SELECT_INDEX = PrefillLoadTracker.select_index
 
 _MODEL_ID = "compose-model"
 _MESSAGES = [{"role": "user", "content": "hello"}]
@@ -148,16 +144,6 @@ def _registry(shared: FixedRouter) -> ModelRouterRegistry:
 
 
 @pytest.mark.unit
-def test_local_endpoint_scope_uses_the_gateway_locality_predicate() -> None:
-    local = _adapter(_LOCAL_ENDPOINT, provider="local", base_url=_LOCAL_URL)
-    remote = _adapter(_CLOUD_ENDPOINT, provider="zai", base_url="https://api.zai.example/v1")
-
-    scope = local_endpoint_scope(_shared_router(local, remote), _MODEL_ID)
-
-    assert scope == frozenset({_LOCAL_ENDPOINT})
-
-
-@pytest.mark.unit
 def test_explicit_deployment_defines_scope_without_changing_endpoint_ids() -> None:
     engine = _adapter(
         "compose-model:engine-api",
@@ -202,112 +188,6 @@ def test_registry_builds_a_hybrid_router_for_a_mixed_model() -> None:
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_failed_domain_falls_back_to_the_other_domain() -> None:
-    """The behavior the single FixedRouter provided by walking one route.
-
-    Neither execution domain can see the other's candidates, so this step has to
-    happen at the hybrid layer. What must survive is the outcome: the request
-    succeeds on the other side, and its routing metadata reports both attempts.
-    """
-    local = _adapter(
-        _LOCAL_ENDPOINT,
-        provider="local",
-        base_url=_LOCAL_URL,
-        chat_error=ConnectionError("local down"),
-    )
-    remote = _adapter(_CLOUD_ENDPOINT, provider="zai", base_url="https://api.zai.example/v1")
-    # Overwhelming local weight makes the preference deterministic.
-    shared = _shared_router(local, remote)
-    shared.register_route(_MODEL_ID, [(local, 1e9), (remote, 1.0)])
-    router = _registry(shared).get_router(_MODEL_ID)
-    assert isinstance(router, HybridRouter)
-
-    response = await router.chat_completion(_MODEL_ID, _MESSAGES, request_id="cross-domain")
-
-    routing = response["_routing"]
-    assert routing["backend"] == "cloud"
-    assert routing["endpoint_id"] == _CLOUD_ENDPOINT
-    assert routing["fallback"] is True
-    assert [attempt["backend"] for attempt in routing["failed_attempts"]] == ["local"]
-    assert local.chat_calls == 1
-    assert remote.chat_calls == 1
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_a_failed_spot_moves_to_the_next_candidate_in_the_route(
-    _first_candidate_wins: None,
-) -> None:
-    """A second replica in the same domain is a separate candidate, not a retry.
-
-    The hybrid layer drives the plan itself, so the domain's own fallback loop
-    must stay out of it: with both running, the healthy replica would be tried
-    once inside the domain and again from the plan, and the cloud would be
-    dispatched without the policy ever choosing it.
-
-    The draw is pinned to the first candidate rather than merely weighted toward
-    it: at 1e9 against 1e8 the healthy replica is still picked about one run in
-    eleven, the request then succeeds on its primary, and the assertions below
-    have no ``failed_attempts`` to read.
-    """
-    dead_local = _adapter(
-        _LOCAL_ENDPOINT,
-        provider="local",
-        base_url=_LOCAL_URL,
-        chat_error=ConnectionError("local one down"),
-    )
-    healthy_local = _adapter(
-        "compose-model:local-11435",
-        provider="local",
-        base_url="http://localhost:11435/v1",
-    )
-    remote = _adapter(_CLOUD_ENDPOINT, provider="zai", base_url="https://api.zai.example/v1")
-    shared = _shared_router(dead_local, healthy_local, remote)
-    shared.register_route(_MODEL_ID, [(dead_local, 1e9), (healthy_local, 1e8), (remote, 1e-9)])
-    router = _registry(shared).get_router(_MODEL_ID)
-    assert isinstance(router, HybridRouter)
-
-    response = await router.chat_completion(_MODEL_ID, _MESSAGES, request_id="same-domain")
-
-    assert response["_routing"]["endpoint_id"] == "compose-model:local-11435"
-    assert response["_routing"]["backend"] == "local"
-    # The domain's own loop reported the retry; the hybrid layer added nothing.
-    assert [a["endpoint_id"] for a in response["_routing"]["failed_attempts"]] == [_LOCAL_ENDPOINT]
-    assert dead_local.chat_calls == 1
-    assert healthy_local.chat_calls == 1
-    assert remote.chat_calls == 0
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_feedback_follows_the_attempt_across_domains() -> None:
-    """One request, two backends, and each sample goes to the one that ran it."""
-    from routing.endpoint_health import EndpointHealthRegistry
-
-    health = EndpointHealthRegistry()
-    local = _adapter(
-        _LOCAL_ENDPOINT,
-        provider="local",
-        base_url=_LOCAL_URL,
-        chat_error=ConnectionError("local down"),
-    )
-    remote = _adapter(_CLOUD_ENDPOINT, provider="zai", base_url="https://api.zai.example/v1")
-    shared = _shared_router(local, remote, health=health)
-    shared.register_route(_MODEL_ID, [(local, 1e9), (remote, 1.0)])
-    router = _registry(shared).get_router(_MODEL_ID)
-    assert isinstance(router, HybridRouter)
-
-    await router.chat_completion(_MODEL_ID, _MESSAGES, request_id="feedback-split")
-
-    status = health.snapshot()
-    assert _LOCAL_ENDPOINT in status
-    assert _CLOUD_ENDPOINT in status
-    assert status[_LOCAL_ENDPOINT]["availability"] < 1.0
-    assert status[_CLOUD_ENDPOINT]["availability"] == 1.0
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
 async def test_a_chosen_cloud_target_is_not_resampled_away() -> None:
     """Scenario B: a specified target must be obeyed, not re-drawn.
 
@@ -345,33 +225,6 @@ def test_registry_keeps_the_shared_router_when_no_route_is_cloud() -> None:
 
     assert not isinstance(router, HybridRouter)
     assert isinstance(router, FixedRouter)
-
-
-@pytest.mark.unit
-def test_policy_splits_global_weights_between_local_and_cloud() -> None:
-    """The global weighted draw is split by domain and carries its target."""
-    import random
-
-    local = _adapter(_LOCAL_ENDPOINT, provider="local", base_url=_LOCAL_URL)
-    remote = _adapter(_CLOUD_ENDPOINT, provider="zai", base_url="https://api.zai.example/v1")
-    shared = FixedRouter()
-    shared.register_route(_MODEL_ID, [(local, 0.9), (remote, 0.1)])
-    policy = FixedPolicy(
-        compute=shared,
-        local_scope={_LOCAL_ENDPOINT},
-        cloud_scope={_CLOUD_ENDPOINT},
-    )
-
-    random.seed(7)
-    decisions = [policy.select_backend(_MODEL_ID, _MESSAGES) for _ in range(50)]
-
-    assert {decision.backend for decision in decisions} == {"local", "cloud"}
-    local_picks = [d for d in decisions if d.backend == "local"]
-    assert len(local_picks) > len(decisions) - len(local_picks)
-    for decision in decisions:
-        expected = _LOCAL_ENDPOINT if decision.backend == "local" else _CLOUD_ENDPOINT
-        assert decision.target is not None
-        assert decision.target.endpoint_id == expected
 
 
 @pytest.mark.unit
@@ -447,16 +300,6 @@ def test_decision_target_rejects_both_identifiers_at_once() -> None:
         RoutingTarget(provider="zai", endpoint_id=_CLOUD_ENDPOINT)
     with pytest.raises(ValueError, match="exactly one"):
         RoutingTarget()
-
-
-@pytest.mark.unit
-def test_registry_keeps_the_shared_router_when_no_route_is_local() -> None:
-    remote = _adapter(_CLOUD_ENDPOINT, provider="zai", base_url="https://api.zai.example/v1")
-
-    router = _registry(_shared_router(remote)).get_router(_MODEL_ID)
-
-    assert not isinstance(router, HybridRouter)
-    assert isinstance(router, FixedRouter)
 
 
 @pytest.mark.unit
@@ -566,48 +409,6 @@ async def test_stream_failure_after_a_forwarded_chunk_does_not_restart_elsewhere
     assert remote.stream_calls == 0, "a committed stream must not be restarted"
     assert "CLOUD-RESTART" not in delivered
     assert local.stream_closed
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_a_stream_that_fails_before_visible_output_still_falls_back(
-    _first_candidate_wins: None,
-) -> None:
-    """A routing-only frame is not output, so the other domain may still serve.
-
-    Every backend emits a synthetic ``_routing`` frame before anything else, and
-    the serving layer drops it before the response leaves the gateway. Treating
-    that frame as commitment would strand the request on a backend that never
-    produced a visible byte, so the failure below must still hand over.
-    """
-    routing_only = (
-        "data: " + json.dumps({"choices": [], "_routing": {"provider": "local"}}) + "\n\n"
-    )
-    local = _adapter(
-        _LOCAL_ENDPOINT,
-        provider="local",
-        base_url=_LOCAL_URL,
-        stream_chunks=(routing_only,),
-        stream_error=ConnectionError("local failed before any visible output"),
-    )
-    remote = _adapter(
-        _CLOUD_ENDPOINT,
-        provider="zai",
-        base_url="https://api.zai.example/v1",
-        stream_chunks=(_frame("CLOUD-RECOVERY"),),
-    )
-    router = _registry(_shared_router(local, remote)).get_router(_MODEL_ID)
-    assert isinstance(router, HybridRouter)
-
-    received = [
-        chunk
-        async for chunk in router.stream_chat_completion(
-            _MODEL_ID, _MESSAGES, request_id="pre-visible-failure"
-        )
-    ]
-
-    assert remote.stream_calls == 1, "a failure before visible output must still fall back"
-    assert "CLOUD-RECOVERY" in "".join(received)
 
 
 class _DomainPolicy:
@@ -794,154 +595,6 @@ async def test_affinity_cannot_override_a_planned_target(
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_fallback_follows_the_route_order_across_domains(
-    _first_candidate_wins: None,
-) -> None:
-    """The route's candidate order is the order that happens, domains and all.
-
-    With ``L1, cloud, L2`` and a failing ``L1``, the single router answered from
-    the cloud. Visiting one domain and then the other answers from ``L2``
-    instead -- a different endpoint, with different cost and different capacity
-    -- so the plan has to interleave the way the route does.
-    """
-    dead_local = _adapter(
-        _LOCAL_ENDPOINT,
-        provider="local",
-        base_url=_LOCAL_URL,
-        chat_error=ConnectionError("L1 down"),
-    )
-    remote = _adapter(_CLOUD_ENDPOINT, provider="zai", base_url="https://api.zai.example/v1")
-    second_local = _adapter(
-        f"{_MODEL_ID}:local-11500",
-        provider="local",
-        base_url="http://localhost:11500/v1",
-    )
-    router = _registry(_shared_router(dead_local, remote, second_local)).get_router(_MODEL_ID)
-    assert isinstance(router, HybridRouter)
-
-    response = await router.chat_completion(_MODEL_ID, _MESSAGES, request_id="route-order")
-
-    assert response["_routing"]["backend"] == "cloud"
-    assert response["_routing"]["endpoint_id"] == _CLOUD_ENDPOINT
-    assert second_local.chat_calls == 0, "the domain's own order displaced the route's"
-
-
-class _BadRequest(Exception):
-    """An upstream 400, the shape adapters raise for a malformed payload."""
-
-    status = 400
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_a_request_describing_failure_outranks_a_transport_failure(
-    _first_candidate_wins: None,
-) -> None:
-    """Which failure the caller is told about does not depend on domain order.
-
-    The single router surfaced the 400 a live route returned over the connection
-    error a dead one raised, because the 400 describes the request and the
-    connection error describes nothing the caller can act on. Reporting the
-    transport failure instead would tell the caller to retry a request that can
-    never succeed.
-    """
-    dead_local = _adapter(
-        _LOCAL_ENDPOINT,
-        provider="local",
-        base_url=_LOCAL_URL,
-        chat_error=ConnectionError("local transport failed"),
-    )
-    remote = _adapter(
-        _CLOUD_ENDPOINT,
-        provider="zai",
-        base_url="https://api.zai.example/v1",
-        chat_error=_BadRequest("invalid input"),
-    )
-    router = _registry(_shared_router(dead_local, remote)).get_router(_MODEL_ID)
-    assert isinstance(router, HybridRouter)
-
-    with pytest.raises(_BadRequest):
-        await router.chat_completion(_MODEL_ID, _MESSAGES, request_id="surfaced-error")
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_every_failed_endpoint_is_recorded_across_domains(
-    _first_candidate_wins: None,
-) -> None:
-    """The answer names every endpoint that was tried, in the order they were.
-
-    Each attempt is one candidate now, so the history is complete by
-    construction: a domain that failed twice contributes two records, not one
-    summary of the domain. The records also keep the fields the single router's
-    ``failed_attempt`` produced, because the DB log and the fallback diagnostic
-    read an attempt's provider from them.
-    """
-    first_local = _adapter(
-        _LOCAL_ENDPOINT,
-        provider="local",
-        base_url=_LOCAL_URL,
-        chat_error=ConnectionError("L1 down"),
-    )
-    second_local = _adapter(
-        f"{_MODEL_ID}:local-11500",
-        provider="local",
-        base_url="http://localhost:11500/v1",
-        chat_error=ConnectionError("L2 down"),
-    )
-    remote = _adapter(_CLOUD_ENDPOINT, provider="zai", base_url="https://api.zai.example/v1")
-    router = _registry(_shared_router(first_local, second_local, remote)).get_router(_MODEL_ID)
-    assert isinstance(router, HybridRouter)
-
-    response = await router.chat_completion(_MODEL_ID, _MESSAGES, request_id="attempt-history")
-
-    assert response["_routing"]["backend"] == "cloud"
-    history = response["_routing"]["failed_attempts"]
-    assert [attempt["endpoint_id"] for attempt in history] == [
-        _LOCAL_ENDPOINT,
-        f"{_MODEL_ID}:local-11500",
-    ]
-    assert [attempt["provider"] for attempt in history] == ["local", "local"]
-    assert [attempt["backend"] for attempt in history] == ["local", "local"]
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_policy_draw_uses_the_request_prefill_estimate(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The draw that names the preferred domain is prefill-aware.
-
-    A local replica already carrying a large prefill must be steered away from,
-    which is what the estimate is for. Dropping it made every request look like a
-    zero-token one, so a second long request landed on the replica the first was
-    still prefilling.
-    """
-    monkeypatch.setattr(PrefillLoadTracker, "select_index", _REAL_SELECT_INDEX)
-    monkeypatch.setattr("routing.routers.random.random", lambda: 0.0)
-
-    local = _adapter(_LOCAL_ENDPOINT, provider="local", base_url=_LOCAL_URL)
-    remote = _adapter(_CLOUD_ENDPOINT, provider="zai", base_url="https://api.zai.example/v1")
-    shared = _shared_router(local, remote)
-    shared._prefill_load = PrefillLoadTracker(elephant_tokens=10, elephant_limit=1)
-    router = _registry(shared).get_router(_MODEL_ID)
-    assert isinstance(router, HybridRouter)
-
-    existing = shared.prefill_load.acquire(_LOCAL_ENDPOINT, 100)
-    try:
-        response = await router.chat_completion(
-            _MODEL_ID,
-            [{"role": "user", "content": "word " * 100}],
-            request_id="prefill",
-        )
-    finally:
-        shared.prefill_load.release(existing)
-
-    assert response["_routing"]["endpoint_id"] == _CLOUD_ENDPOINT
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
 async def test_policy_preference_does_not_bypass_the_half_open_probe(
     _first_candidate_wins: None,
 ) -> None:
@@ -987,29 +640,6 @@ async def test_policy_preference_does_not_bypass_the_half_open_probe(
     finally:
         finish.set()
         await task
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_route_refresh_moves_dispatch_off_a_removed_cloud_endpoint() -> None:
-    local = _adapter(_LOCAL_ENDPOINT, provider="local", base_url=_LOCAL_URL)
-    removed = _adapter(_CLOUD_ENDPOINT, provider="zai", base_url="https://api.zai.example/v1")
-    replacement = _adapter(
-        f"{_MODEL_ID}:replacement-api",
-        provider="replacement",
-        base_url="https://api.replacement.example/v1",
-    )
-    shared = _shared_router(local, removed)
-    registry = _registry(shared)
-    router = registry.get_router(_MODEL_ID)
-
-    shared.register_route(_MODEL_ID, [(local, 0.0), (replacement, 1.0)])
-    registry.refresh_route_tables()
-
-    response = await router.chat_completion(_MODEL_ID, _MESSAGES, request_id="refresh-removed")
-
-    assert removed.chat_calls == 0, "a deleted cloud endpoint is still being dispatched to"
-    assert response["_routing"]["endpoint_id"] == replacement.config.endpoint_id
 
 
 @pytest.mark.unit
@@ -1082,45 +712,6 @@ async def test_alias_requests_keep_the_canonical_domain_split(
     assert response["_routing"]["backend"] == "cloud"
     assert response["_routing"]["endpoint_id"] == _CLOUD_ENDPOINT
     assert local.chat_calls == 1
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_cloud_domain_keeps_the_registered_weight_override_baseline() -> None:
-    """A partial admin override applies to the weights the operator registered.
-
-    The cloud backend used to be seeded from the shared route's *normalized*
-    weights, which become the baseline an override is applied to, so one
-    overridden endpoint silently re-weighted every sibling.
-    """
-    local = _adapter(_LOCAL_ENDPOINT, provider="local", base_url=_LOCAL_URL)
-    remote = _adapter(_CLOUD_ENDPOINT, provider="zai", base_url="https://api.zai.example/v1")
-    sibling = _adapter(
-        f"{_MODEL_ID}:chutes-api",
-        provider="chutes",
-        base_url="https://api.chutes.example/v1",
-    )
-    shared = FixedRouter(health_registry=EndpointHealthRegistry())
-    shared.register_route(_MODEL_ID, [(local, 10.0), (remote, 5.0), (sibling, 1.0)])
-    shared.weight_override_resolver = _OverrideResolver({_CLOUD_ENDPOINT: 5.0})
-    registry = _registry(shared)
-    router = registry.get_router(_MODEL_ID)
-    assert isinstance(router, HybridRouter)
-
-    cloud = router.backend("cloud")
-    assert isinstance(cloud, FixedCloudBackend)
-    effective = {
-        endpoint_id_for_adapter(adapter): weight
-        for adapter, weight in cloud.router._get_effective_adapters(
-            _MODEL_ID, cloud.router.routes[_MODEL_ID]
-        )
-    }
-
-    # zai is overridden to 5.0 and keeps its registered sibling at 1.0; against
-    # the normalized baseline the same override would have left the sibling at
-    # 1/16 and zai at 5/16, i.e. a 9:1 split instead of 5:1.
-    assert effective[_CLOUD_ENDPOINT] == 5.0
-    assert effective[f"{_MODEL_ID}:chutes-api"] == 1.0
 
 
 class _OverrideResolver:

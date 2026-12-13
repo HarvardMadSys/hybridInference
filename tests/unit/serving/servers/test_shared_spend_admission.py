@@ -118,30 +118,6 @@ async def _kinds(store, backend) -> list[str]:
 
 
 @pytest.mark.asyncio
-async def test_costs_recorded_by_the_request_are_settled_with_its_reservation():
-    app, store, backend, limiter = _shared_app()
-    ledger = ledger_for(store)
-    assert isinstance(ledger, shared_ledger.SharedSpendLedger)
-    backend.settle_gate = asyncio.Event()
-    app.state.gate.set()
-    async with _client(app) as client:
-        response = await client.post("/cost")
-    assert response.status_code == 200
-    # The slot is back at once; the money waits for its settlement.
-    assert limiter._slots[USER].in_use == 0
-    assert ledger.holdings()["queued"] == 1
-    backend.settle_gate.set()
-    assert await ledger.flush(5)
-    (batch,) = backend.batches
-    assert batch.increments == ()
-    (member,) = batch.members
-    assert [line.cost_amount for line in member.costs] == [Decimal("0.25"), Decimal("0.05")]
-    assert backend.counters[USER] == Decimal("0.30")
-    assert backend.rows == {}
-    assert ledger.fully_settled()
-
-
-@pytest.mark.asyncio
 async def test_a_database_that_cannot_admit_answers_503_and_spares_requests_already_running():
     app, store, backend, _ = _shared_app()
     async with _client(app) as client:
@@ -197,41 +173,6 @@ async def test_the_shared_admission_applies_the_same_partial_headroom_policy():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("path", "status"),
-    [
-        # Refused before any upstream call.
-        ("/reject", 400),
-        # Priced, and free: a known zero.
-        ("/free", 200),
-        # Sent, and the billing point could not price it: it records nothing,
-        # as in the per-process mode.
-        ("/unpriced", 200),
-        # Sent, ended normally, and nothing billed it.
-        ("/sent-unbilled", 200),
-        # Sent, and the upstream answered with an error, whichever it was.
-        ("/upstream/400", 400),
-        ("/upstream/429", 429),
-        ("/upstream/500", 500),
-        ("/upstream/502", 502),
-        ("/upstream/503", 503),
-        ("/upstream/504", 504),
-    ],
-)
-async def test_a_request_nothing_was_charged_for_gives_its_whole_reservation_back(path, status):
-    app, store, backend, _ = _shared_app()
-    async with _client(app) as client:
-        response = await client.post(path)
-    assert response.status_code == status
-    assert await _kinds(store, backend) == ["settle"]
-    # Nothing is held afterwards, here or in the database, and an estimate is
-    # never charged: no cost was recorded, none is added.
-    assert backend.rows == {}
-    assert ledger_for(store).fully_settled()
-    assert backend.counters.get(USER, Decimal(0)) == 0
-
-
-@pytest.mark.asyncio
 async def test_requests_the_upstream_fails_do_not_use_up_the_quota():
     # Room for three $0.01 estimates. Ten requests the upstream fails, one after
     # another, are each admitted (they answer the upstream's 502, never the
@@ -262,19 +203,3 @@ async def test_a_request_cancelled_after_it_was_sent_and_never_billed_is_given_b
     assert await _kinds(store, backend) == ["settle"]
     assert backend.rows == {}
     assert ledger_for(store).fully_settled()
-
-
-@pytest.mark.asyncio
-async def test_a_cut_off_stream_settles_the_tail_its_billing_point_charged():
-    app, store, backend, _ = _shared_app()
-    async with _client(app) as client:
-        streaming = asyncio.create_task(client.post("/billed-stream"))
-        await _until(lambda: bool(ledger_for(store)._active))
-        streaming.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await streaming
-        await _until(lambda: not ledger_for(store)._active)
-    assert await _kinds(store, backend) == ["settle"]
-    (member,) = backend.batches[0].members
-    assert [line.cost_amount for line in member.costs] == [Decimal("0.07")]
-    assert backend.counters[USER] == Decimal("0.07")

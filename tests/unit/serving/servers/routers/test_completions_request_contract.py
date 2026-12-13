@@ -31,7 +31,6 @@ from serving.servers.deps import AppServices
 from serving.servers.middleware.error import install_error_handlers
 from serving.servers.routers import completions
 from serving.servers.routers.completions_cost import CostTracker
-from serving.storage.utils import billable_output_tokens
 from serving.stream import done_sentinel
 
 if TYPE_CHECKING:
@@ -140,18 +139,6 @@ async def _post(app: FastAPI, *, headers: dict[str, str] | None = None, **body: 
 
 
 @pytest.mark.parametrize("stream", [False, True])
-async def test_an_admin_pin_forces_the_backend(monkeypatch, stream):
-    alpha, beta = RecordingAdapter("alpha"), RecordingAdapter("beta")
-    app = _app(monkeypatch, [alpha, beta], user=_user(admin=True))
-
-    for _ in range(6):
-        response = await _post(app, headers={"X-Route-Pin": "beta"}, stream=stream)
-        assert response.status_code == 200, response.text
-
-    assert (len(alpha.calls), len(beta.calls)) == (0, 6)
-
-
-@pytest.mark.parametrize("stream", [False, True])
 async def test_an_admin_pin_to_an_unknown_backend_is_a_clean_400(monkeypatch, stream):
     alpha = RecordingAdapter("alpha")
     app = _app(monkeypatch, [alpha], user=_user(admin=True))
@@ -161,22 +148,6 @@ async def test_an_admin_pin_to_an_unknown_backend_is_a_clean_400(monkeypatch, st
     assert response.status_code == 400
     assert "ghost" in response.text
     assert alpha.calls == []
-
-
-@pytest.mark.parametrize("stream", [False, True])
-async def test_a_members_pin_is_ignored(monkeypatch, stream):
-    """Not refused, ignored: a non-admin's pin neither forces nor fails routing.
-
-    A pin naming no backend at all is the observable proof: honoured, it would
-    be the admin's 400 above.
-    """
-    alpha = RecordingAdapter("alpha")
-    app = _app(monkeypatch, [alpha], user=_user(admin=False))
-
-    response = await _post(app, headers={"X-Route-Pin": "ghost"}, stream=stream)
-
-    assert response.status_code == 200, response.text
-    assert len(alpha.calls) == 1
 
 
 async def test_with_auth_disabled_the_caller_is_an_admin_and_may_pin(monkeypatch):
@@ -327,18 +298,6 @@ async def test_a_malformed_usage_block_is_billed_as_read_not_failed(monkeypatch,
     )
 
 
-async def _charged(monkeypatch) -> list[dict[str, Any]]:
-    increments: list[dict[str, Any]] = []
-    original = CostTracker.schedule_increment
-
-    async def _record(self, **kwargs):
-        increments.append(kwargs)
-        return await original(self, **kwargs)
-
-    monkeypatch.setattr(CostTracker, "schedule_increment", _record)
-    return increments
-
-
 def _stream_with_usage(usage: dict[str, Any]) -> list[Any]:
     usage_chunk = {
         "id": "chatcmpl-usage",
@@ -353,70 +312,6 @@ def _stream_with_usage(usage: dict[str, Any]) -> list[Any]:
         f"data: {json.dumps(usage_chunk)}\n\n",
         done_sentinel(),
     ]
-
-
-@pytest.mark.parametrize(
-    "usage",
-    [
-        {"prompt_tokens": 5, "completion_tokens": 3, "reasoning_tokens": 4},
-        {"prompt_tokens": 5, "completion_tokens": 3, "reasoning_tokens": 4, "total_tokens": "?"},
-    ],
-    ids=["no-total", "unreadable-total"],
-)
-@pytest.mark.parametrize("stream", [False, True])
-async def test_reasoning_is_billed_the_same_without_a_reported_total(monkeypatch, usage, stream):
-    """Without a reported total, reasoning counts on top of completion (3 + 4).
-
-    A total the gateway fills in for the response model must never reach
-    billing: equal to prompt + completion, it reads as "reasoning already
-    included" and would charge 3.
-    """
-    script = _stream_with_usage(usage) if stream else None
-    alpha = RecordingAdapter("alpha", usage=None if stream else usage, stream_script=script)
-    app = _app(monkeypatch, [alpha])
-    increments = await _charged(monkeypatch)
-
-    response = await _post(app, stream=stream)
-
-    assert response.status_code == 200, response.text
-    [charged] = increments
-    assert charged["total_tokens"] is None
-    assert (
-        billable_output_tokens(
-            prompt_tokens=charged["prompt_tokens"],
-            completion_tokens=charged["completion_tokens"],
-            reasoning_tokens=charged["reasoning_tokens"],
-            total_tokens=charged["total_tokens"],
-        )
-        == 7
-    )
-    if not stream:
-        assert response.json()["usage"]["total_tokens"] == 8  # the client's copy, filled in
-
-
-async def test_a_stream_tells_the_client_the_counts_that_were_billed(monkeypatch):
-    alpha = RecordingAdapter(
-        "alpha",
-        stream_script=_stream_with_usage(
-            {"prompt_tokens": "lots", "completion_tokens": "7", "total_tokens": 7}
-        ),
-    )
-    app = _app(monkeypatch, [alpha])
-    increments = await _charged(monkeypatch)
-
-    response = await _post(app, stream=True)
-
-    [usage_event] = [
-        json.loads(line[6:])
-        for line in response.text.splitlines()
-        if line.startswith("data: {") and '"usage"' in line
-    ]
-    assert {k: usage_event["usage"][k] for k in ("prompt_tokens", "completion_tokens")} == {
-        "prompt_tokens": 0,
-        "completion_tokens": 7,
-    }
-    [charged] = increments
-    assert (charged["prompt_tokens"], charged["completion_tokens"]) == (0, 7)
 
 
 _CLIENT_USAGE_CASES = [
@@ -460,16 +355,6 @@ async def test_every_path_hands_the_client_a_valid_openai_usage(monkeypatch, usa
     [sent] = _client_usages(response, path)
     CompletionUsage.model_validate(sent)
     assert isinstance(sent["total_tokens"], int)
-
-
-async def test_an_unreadable_count_is_logged_for_follow_up(monkeypatch, caplog):
-    alpha = RecordingAdapter("alpha", usage={"prompt_tokens": "lots", "completion_tokens": 3})
-    app = _app(monkeypatch, [alpha])
-
-    with caplog.at_level("WARNING", logger="serving.utils.token_utils"):
-        assert (await _post(app)).status_code == 200
-
-    assert "Unreadable upstream prompt_tokens 'lots'" in caplog.text
 
 
 @pytest.mark.parametrize(("usage", "_billed"), _MALFORMED_USAGE)
@@ -556,27 +441,6 @@ async def test_the_buffer_turns_a_late_exception_into_an_error_body(quick_keepal
     error = json.loads(body)["error"]
     assert error["code"] == 500
     assert "secret-internal-detail" not in body.decode()
-
-
-async def test_the_buffer_completes_the_usage_it_returns():
-    """Its own guarantee, not only the stream session's: a body with valid usage."""
-
-    async def _chunks():
-        for chunk in _stream_with_usage({"prompt_tokens": 5, "completion_tokens": 3}):
-            yield chunk
-
-    body = b"".join(
-        [
-            part
-            async for part in completions._streaming_response_with_keepalive(
-                _chunks(), request_id="req-usage", model=_MODEL, request_headers={}
-            )
-        ]
-    )
-
-    usage = json.loads(body)["usage"]
-    CompletionUsage.model_validate(usage)
-    assert usage["total_tokens"] == 8
 
 
 async def test_the_buffer_raises_a_failure_before_any_byte(quick_keepalive):

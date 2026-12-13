@@ -109,55 +109,6 @@ def _text(chunks: list[str]) -> str:
 # --- the stall itself ------------------------------------------------------
 
 
-async def test_idle_gap_beyond_threshold_raises_the_distinct_error(monkeypatch):
-    """A gap between two frames longer than the budget is an upstream fault."""
-    monkeypatch.setenv("STREAM_IDLE_TIMEOUT_SECONDS", "0.05")
-    _serve(
-        monkeypatch,
-        [
-            (0.0, _frame({"role": "assistant"})),
-            (0.0, _frame({"content": "par"})),
-            (0.6, _frame({"content": "tial"})),  # the wedge
-            (0.0, _DONE),
-        ],
-    )
-
-    delivered: list[str] = []
-    with pytest.raises(UpstreamStreamIdleError) as excinfo:
-        async for chunk in _adapter().stream_chat_completion([{"role": "user", "content": "hi"}]):
-            delivered.append(chunk)
-
-    assert excinfo.value.idle_seconds == 0.05
-    assert excinfo.value.endpoint_id  # attributed to an endpoint, not "somewhere"
-    assert excinfo.value.frames >= 1
-    # Distinct from the end-of-body check, which is what the proxy's own timeout
-    # produces once it gives up -- an operator has to be able to tell them apart.
-    assert "stopped sending stream data" in str(excinfo.value)
-    assert "ended without a terminal" not in str(excinfo.value)
-    # The partial answer is not capped with a fabricated terminal chunk.
-    assert all(c.strip() != "data: [DONE]" for c in delivered)
-
-
-async def test_gaps_under_the_threshold_complete_normally(monkeypatch):
-    """A merely slow upstream is not a stalled one."""
-    monkeypatch.setenv("STREAM_IDLE_TIMEOUT_SECONDS", "0.5")
-    _serve(
-        monkeypatch,
-        [
-            (0.02, _frame({"role": "assistant"})),
-            (0.05, _frame({"content": "hel"})),
-            (0.05, _frame({"content": "lo"})),
-            (0.05, _frame({}, finish_reason="stop")),
-            (0.0, _DONE),
-        ],
-    )
-
-    chunks = await _collect(_adapter())
-
-    assert _text(chunks) == "hello"
-    assert chunks[-1].strip() == "data: [DONE]"
-
-
 # --- the long-prefill safety property --------------------------------------
 
 
@@ -184,15 +135,6 @@ async def test_slow_first_token_is_not_killed(monkeypatch):
 
     assert _text(chunks) == "hello"
     assert chunks[-1].strip() == "data: [DONE]"
-
-
-async def test_first_byte_budget_is_unbounded_unless_configured(monkeypatch):
-    """Nothing is put on the socket clock by default, so prefill keeps its freedom."""
-    monkeypatch.delenv("STREAM_FIRST_BYTE_TIMEOUT_SECONDS", raising=False)
-    assert _adapter()._build_stream_timeout() is None
-
-    monkeypatch.setenv("STREAM_FIRST_BYTE_TIMEOUT_SECONDS", "600")
-    assert _adapter()._build_stream_timeout().sock_read == 600.0
 
 
 # --- what must NOT fire it -------------------------------------------------

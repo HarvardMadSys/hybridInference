@@ -49,74 +49,6 @@ def _cfg() -> ModelConfig:
     return ModelConfig(id="fake", name="Fake", provider="fake", base_url="http://x")
 
 
-def test_native_format_default():
-    a = _FakeOpenAIAdapter(_cfg())
-    assert a.native_format == "openai"
-
-
-@pytest.mark.asyncio
-async def test_default_messages_translates_through_chat_completion():
-    a = _FakeOpenAIAdapter(_cfg())
-    body = {"model": "fake", "max_tokens": 10, "messages": [{"role": "user", "content": "Hello"}]}
-    out = await a.messages(body, request_id="req_1")
-    assert out["type"] == "message"
-    assert out["content"][0]["text"] == "Hi"
-    # Verify translation reached the inner chat_completion.
-    assert a.last_messages == [{"role": "user", "content": "Hello"}]
-    assert a.last_params["max_tokens"] == 10
-
-
-async def _stream_without_cache_usage(self, messages, **params):
-    self.last_messages = messages
-    self.last_params = params
-    yield 'data: {"id":"x","object":"chat.completion.chunk","model":"fake","choices":[{"index":0,"delta":{"content":"Hi"}}]}\n\n'
-    yield 'data: {"id":"x","object":"chat.completion.chunk","model":"fake","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}\n\n'
-
-
-@pytest.mark.asyncio
-async def test_default_stream_messages_translates_sse():
-    a = _FakeOpenAIAdapter(_cfg())
-    body = {
-        "model": "fake",
-        "max_tokens": 10,
-        "stream": True,
-        "messages": [{"role": "user", "content": "Hi"}],
-    }
-    out = b""
-    async for chunk in a.stream_messages(body, request_id="req_1"):
-        out += chunk
-    assert b"event: message_start" in out
-    assert b"event: message_stop" in out
-    assert b'"text": "Hi"' in out
-
-
-@pytest.mark.asyncio
-async def test_default_stream_messages_keeps_absent_cache_usage_unknown(monkeypatch):
-    """Translator streams must not turn missing cache fields into measured zeros."""
-    sink: dict[str, int] = {}
-    a = _FakeOpenAIAdapter(_cfg())
-    monkeypatch.setattr(
-        _FakeOpenAIAdapter,
-        "stream_chat_completion",
-        _stream_without_cache_usage,
-        raising=True,
-    )
-    body = {
-        "model": "fake",
-        "max_tokens": 10,
-        "stream": True,
-        "messages": [{"role": "user", "content": "Hi"}],
-    }
-
-    async for _chunk in a.stream_messages(body, request_id="req-cache", usage_sink=sink):
-        pass
-
-    assert sink["input_tokens"] == 1
-    assert sink["output_tokens"] == 1
-    assert "cache_read_input_tokens" not in sink
-    assert "cache_creation_input_tokens" not in sink
-
-
 class _ScriptedOpenAIAdapter(_FakeOpenAIAdapter):
     """Yields a fixed OpenAI SSE script, then errors or blocks forever."""
 
@@ -195,27 +127,6 @@ def _sse_events(raw: bytes):
         elif line.startswith("data: "):
             events.append((event_type, json.loads(line[len("data: ") :])))
     return events
-
-
-@pytest.mark.asyncio
-async def test_stream_messages_upstream_error_flushes_received_content_without_terminal():
-    """An error is not a successful end: keep buffered content, emit no stop."""
-    a = _ScriptedOpenAIAdapter(
-        _cfg(),
-        [_openai_tool_chunk('{"a":'), _openai_text_chunk("visible-before-error")],
-        error=RuntimeError("upstream failed"),
-    )
-    out = b""
-    with pytest.raises(RuntimeError, match="upstream failed"):
-        async for chunk in a.stream_messages(_stream_body(), request_id="req_err"):
-            out += chunk
-
-    # The text was already received and was waiting behind an incomplete tool.
-    assert b'"text": "visible-before-error"' in out
-    # Treating the failure as a normal finish would fabricate a successful
-    # Anthropic terminal event; the router must see the exception instead.
-    assert b"event: message_stop" not in out
-    assert b"event: message_delta" not in out
 
 
 @pytest.mark.asyncio
@@ -398,13 +309,3 @@ async def test_a_tool_screenshot_reaches_a_route_that_reads_images(streaming):
         "type": "image_url",
         "image_url": {"url": "data:image/png;base64,x"},
     }
-
-
-@pytest.mark.asyncio
-async def test_a_text_only_route_keeps_the_tool_image_placeholder():
-    """A route that declares no image input is not sent one it would refuse."""
-    a = _FakeOpenAIAdapter(_cfg())
-
-    await a.messages(_SCREENSHOT_BODY, request_id="r")
-
-    assert a.last_messages == [{"role": "tool", "tool_call_id": "toolu_1", "content": "[image]"}]

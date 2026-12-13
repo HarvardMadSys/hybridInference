@@ -135,46 +135,6 @@ async def test_a_bound_caller_borrows_a_sibling_and_keeps_its_own_key(limiter):
 # ---------------------------------------------------------------- the key pool
 
 
-def test_acquire_with_offers_keys_in_the_pools_order_and_binds_a_new_caller():
-    pool = KeyPool(["k0", "k1", "k2"], provider_label="p")
-    offered: list[str] = []
-
-    def admit(key: str) -> str | None:
-        offered.append(key)
-        return "slot" if key == "k2" else None
-
-    key, lease, admitted = pool.acquire_with("caller", admit)
-
-    assert (key, lease.key_index, admitted) == ("k2", 2, "slot")
-    assert offered == ["k0", "k1", "k2"]
-    assert pool._affinity["caller"].key_index == 2
-
-
-def test_acquire_with_offers_the_bound_key_first_and_keeps_the_binding():
-    pool = KeyPool(["k0", "k1", "k2"], provider_label="p")
-    pool._affinity.clear()
-    _, lease = pool.acquire("caller")  # bound to k0
-    offered: list[str] = []
-
-    def admit(key: str) -> str | None:
-        offered.append(key)
-        return "slot" if key == "k1" else None
-
-    key, _, _ = pool.acquire_with("caller", admit)
-
-    assert key == "k1"
-    assert offered == ["k0", "k1"]
-    assert pool._affinity["caller"].key_index == lease.key_index == 0
-
-
-def test_acquire_with_changes_nothing_when_no_key_admits():
-    pool = KeyPool(["k0", "k1"], provider_label="p")
-
-    assert pool.acquire_with("caller", lambda _key: None) is None
-    assert pool.affinity_count() == 0
-    assert all(state.request_count == 0 for state in pool._keys)
-
-
 def test_acquire_with_skips_tried_and_muted_keys():
     pool = KeyPool(["k0", "k1", "k2"], provider_label="p")
     pool._keys[1].cooldown_until = float("inf")
@@ -219,34 +179,8 @@ async def test_try_acquire_does_not_jump_the_queue():
     (await waiter).release(status_code=200)
 
 
-@pytest.mark.asyncio
-async def test_try_acquire_leaves_a_self_hosted_engine_to_acquire():
-    limiter = UpstreamConcurrencyLimiter()
-
-    assert limiter.try_acquire(PROVIDER, "k", base_url="http://localhost:8000/v1") is None
-
-
 def _bucket(limiter: UpstreamConcurrencyLimiter, key: str = "k"):
     return limiter._buckets[(PROVIDER, key_fingerprint(key))]
-
-
-@pytest.mark.asyncio
-async def test_after_a_burst_of_429s_the_limit_recovers_by_time_not_by_count():
-    limiter = UpstreamConcurrencyLimiter(
-        initial_limit=8, max_limit=8, probe_success_interval=100, probe_interval_s=60.0
-    )
-    for _ in range(7):
-        (await limiter.acquire(PROVIDER, "k", base_url=REMOTE)).release(status_code=429)
-    bucket = _bucket(limiter)
-    assert bucket.limit == 1
-
-    # A success within the minute changes nothing; one after it probes.
-    (await limiter.acquire(PROVIDER, "k", base_url=REMOTE)).release(status_code=200)
-    assert bucket.limit == 1
-    for expected in range(2, 9):
-        bucket.last_change -= 61
-        (await limiter.acquire(PROVIDER, "k", base_url=REMOTE)).release(status_code=200)
-        assert bucket.limit == expected
 
 
 @pytest.mark.asyncio

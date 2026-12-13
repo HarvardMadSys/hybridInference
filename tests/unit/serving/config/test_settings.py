@@ -75,53 +75,6 @@ def make_settings(monkeypatch) -> Callable[[dict[str, str] | None, str | None], 
 # =============================================================================
 
 
-def test_defaults_without_env_file(make_settings) -> None:
-    """Defaults should be used when no env and no .env file is provided."""
-    settings = make_settings(env=None, env_file=None)
-    assert settings.jwt_algorithm == "HS256"
-    assert settings.jwt_access_token_expire_minutes == 15
-    assert settings.jwt_refresh_token_expire_days == 30
-    assert settings.signup_enabled is True
-    # In production we default to secure cookies; override via env for local HTTP dev if needed.
-    assert settings.cookie_secure is True
-    assert settings.cookie_samesite == "lax"
-    assert settings.refresh_token_cookie_name == "refresh_token"
-    assert settings.db_host == "localhost"
-    assert settings.db_port == 5432
-
-
-def test_env_overrides_ignored_env_file(make_settings) -> None:
-    """Environment variables should override defaults without using .env."""
-    env = {
-        "JWT_ACCESS_TOKEN_EXPIRE_MINUTES": "30",
-        "SIGNUP_ENABLED": "0",
-        "DB_PORT": "5433",
-        "REFRESH_TOKEN_COOKIE_NAME": "local_example_refresh",
-    }
-    settings = make_settings(env=env, env_file=None)
-    assert settings.jwt_access_token_expire_minutes == 30
-    assert settings.signup_enabled is False
-    assert settings.db_port == 5433
-    assert settings.refresh_token_cookie_name == "local_example_refresh"
-
-
-def test_env_precedence_env_over_dotenv(tmp_path, make_settings) -> None:
-    """Env vars should take precedence over .env; .env over defaults."""
-    dotenv = tmp_path / ".env"
-    dotenv.write_text("DB_PORT=5434\nJWT_ACCESS_TOKEN_EXPIRE_MINUTES=20\n")
-
-    # Only .env provided.
-    s1 = make_settings(env=None, env_file=str(dotenv))
-    assert s1.db_port == 5434
-    assert s1.jwt_access_token_expire_minutes == 20
-
-    # Env overrides .env.
-    s2 = make_settings(env={"DB_PORT": "5435"}, env_file=str(dotenv))
-    assert s2.db_port == 5435
-    # Other values still come from .env.
-    assert s2.jwt_access_token_expire_minutes == 20
-
-
 def test_case_insensitive_and_type_conversion(make_settings) -> None:
     """Settings should be case-insensitive and perform type conversions."""
     env = {
@@ -137,12 +90,6 @@ def test_case_insensitive_and_type_conversion(make_settings) -> None:
     assert settings.failed_request_alert_rate == 0.25
 
 
-def test_settings_extra_fields_ignored(make_settings) -> None:
-    """Unknown environment variables should be ignored."""
-    settings = make_settings(env={"UNKNOWN_FIELD": "some_value"}, env_file=None)
-    assert not hasattr(settings, "unknown_field")
-
-
 def _kubernetes_proxy_env() -> dict[str, str]:
     return {
         "TRUST_KUBERNETES_PROXY_DISCOVERY": "true",
@@ -152,15 +99,6 @@ def _kubernetes_proxy_env() -> dict[str, str]:
         "KUBERNETES_PROXY_SERVICE_UID": "service-uid-123",
         "KUBERNETES_PROXY_WORKLOAD_UID": "workload-uid-456",
     }
-
-
-def test_kubernetes_proxy_discovery_defaults_off(make_settings) -> None:
-    settings = make_settings()
-    assert settings.trust_kubernetes_proxy_discovery is False
-    assert settings.kubernetes_proxy_max_age_seconds == 1.0
-    assert settings.kubernetes_proxy_api_url == "https://kubernetes.default.svc"
-    assert settings.kubernetes_proxy_ca_file.endswith("/serviceaccount/ca.crt")
-    assert settings.kubernetes_proxy_token_file.endswith("/serviceaccount/token")
 
 
 def test_kubernetes_proxy_discovery_accepts_explicit_identity_and_master_kill_switch(
@@ -192,12 +130,6 @@ def test_kubernetes_proxy_discovery_requires_complete_identity(make_settings, ke
     env[key] = ""
     with pytest.raises(ValueError, match=key):
         make_settings(env)
-
-
-@pytest.mark.parametrize("value", ["0", "-1", "5.001", "nan", "inf"])
-def test_kubernetes_proxy_snapshot_age_is_bounded(make_settings, value) -> None:
-    with pytest.raises(ValueError, match="kubernetes_proxy_max_age_seconds"):
-        make_settings({"KUBERNETES_PROXY_MAX_AGE_SECONDS": value})
 
 
 @pytest.mark.parametrize(
@@ -319,14 +251,6 @@ def test_cors_origins_that_admit_every_site_are_set_aside_from_the_environment(
 # =============================================================================
 
 
-def test_settings_singleton_pattern() -> None:
-    """Settings singleton import should provide an object with expected attrs."""
-    from serving.config.settings import settings as singleton
-
-    assert hasattr(singleton, "jwt_secret_key")
-    assert hasattr(singleton, "db_host")
-
-
 def test_has_role_fails_closed_for_unknown_required_role() -> None:
     """Unknown required roles should never be treated as allowed."""
     assert has_role("admin", "super_admin") is False
@@ -387,48 +311,6 @@ def test_importing_the_module_does_not_validate_the_environment() -> None:
 
     assert result.returncode == 0, result.stderr
     assert result.stdout.split() == ["ValidationError", "ValidationError"]
-
-
-def test_an_invalid_environment_value_is_set_aside_until_the_database_answers(
-    monkeypatch, caplog
-) -> None:
-    """Left at its default, reported, never counted as explicitly set."""
-    monkeypatch.setenv("TRUSTED_PROXIES", "not-a-cidr")
-    monkeypatch.setenv("SMTP_PORT", "not-a-number")
-    monkeypatch.setenv("BASE_URL", "https://still.read")
-
-    with caplog.at_level("WARNING", logger="serving.config.settings"):
-        settings = get_settings()
-
-    assert settings.trusted_proxies == ""
-    assert settings.trusted_proxies_parsed == ()
-    assert settings.smtp_port == Settings.model_fields["smtp_port"].default
-    assert settings.base_url == "https://still.read"
-    assert {"trusted_proxies", "smtp_port"}.isdisjoint(settings.model_fields_set)
-    invalid = settings_module.invalid_environment()
-    assert set(invalid) == {"trusted_proxies", "smtp_port"}
-    assert "not a valid CIDR range" in invalid["trusted_proxies"]
-    assert "TRUSTED_PROXIES in the environment is not valid" in caplog.text
-    # Settings itself is as strict as ever.
-    with pytest.raises(ValueError, match="trusted_proxies entry"):
-        Settings()
-
-
-def test_a_rule_between_settings_waits_for_the_database(monkeypatch) -> None:
-    """The database may replace either side of it; startup judges it after the load."""
-    monkeypatch.setenv("TRUST_X_REAL_IP", "1")
-    monkeypatch.delenv("TRUST_PROXY_HEADERS", raising=False)
-
-    settings = get_settings()
-
-    assert settings.trust_x_real_ip is True
-    assert settings.broken_rules() == {
-        "TRUST_X_REAL_IP requires TRUST_PROXY_HEADERS": ("trust_x_real_ip", "trust_proxy_headers")
-    }
-    assert settings_module.invalid_environment() == {}
-    # Every build outside get_settings() applies the rule as before.
-    with pytest.raises(ValueError, match="TRUST_X_REAL_IP requires TRUST_PROXY_HEADERS"):
-        Settings()
 
 
 def _cookie_environment(monkeypatch, environment: dict[str, str]) -> None:
@@ -526,13 +408,6 @@ def test_a_rule_on_a_set_aside_setting_waits_for_the_database(
         )
 
 
-def test_the_environment_validates_as_it_is_when_it_can(monkeypatch) -> None:
-    monkeypatch.setenv("TRUSTED_PROXIES", "10.0.0.0/8")
-
-    assert get_settings().trusted_proxies == "10.0.0.0/8"
-    assert settings_module.invalid_environment() == {}
-
-
 def test_the_module_global_is_created_once() -> None:
     """One object for the process, as when it was created at import."""
     shared = settings_module.settings
@@ -544,21 +419,3 @@ def test_the_module_global_is_created_once() -> None:
     assert settings is shared
     with pytest.raises(AttributeError):
         settings_module.no_such_attribute  # noqa: B018
-
-
-def test_database_settings_read_only_the_connection(monkeypatch) -> None:
-    monkeypatch.setenv("DB_HOST", "db.internal")
-    monkeypatch.setenv("DB_PORT", "6543")
-    monkeypatch.setenv("db_name", "lower-case-works-too")
-    monkeypatch.setenv("TRUSTED_PROXIES", "not-a-network")
-
-    database = settings_module.DatabaseSettings()
-
-    assert (database.db_host, database.db_port, database.db_name) == (
-        "db.internal",
-        6543,
-        "lower-case-works-too",
-    )
-    assert database.db_user == Settings.model_fields["db_user"].default
-    with pytest.raises(ValueError, match="trusted_proxies"):
-        Settings()

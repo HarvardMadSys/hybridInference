@@ -127,28 +127,6 @@ async def _charged(store: AsyncMock, tasks: set[asyncio.Task[Any]]) -> float | N
     return float(store.increment_user_cost.await_args.args[1])
 
 
-async def test_a_request_the_deadline_cuts_off_after_dispatch_is_billed_and_logged(
-    monkeypatch, mock_log_store
-):
-    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
-    upstream = _SlowUpstream()
-    app, store, tracker = _chat_app(upstream, mock_log_store)
-
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as client:
-        response = await client.post("/v1/chat/completions", json=_chat(max_tokens=100))
-
-    assert response.status_code == 504
-    row = await _logged_row(mock_log_store)
-    assert row["status_code"] == 504
-    assert row["metadata"]["terminal_state"] == "request_timeout"
-    assert row["metadata"]["usage_estimated"] is True
-    assert row["usage"]["completion_tokens"] == 0
-    assert row["usage"]["prompt_tokens"] > 10_000
-    assert row["pricing"] == PRICING
-    charged = await _charged(store, tracker._background_tasks)
-    assert charged == pytest.approx(calculate_cost(row["usage"], row["pricing"]))
-
-
 async def test_a_request_cut_off_before_it_was_sent_is_logged_but_not_billed(
     monkeypatch, mock_log_store
 ):

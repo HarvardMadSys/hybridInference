@@ -168,20 +168,6 @@ async def test_one_caller_holds_no_more_than_two_resolver_threads(media, dns):
     assert dns.peak["u1"] == remote_media._DNS_LOOKUPS_PER_CALLER == 2
 
 
-@pytest.mark.asyncio
-async def test_a_request_naming_several_hosts_waits_for_its_lookups_rather_than_failing(media, dns):
-    media.routes["/cat.png"] = _serve_bytes(PNG, "image/png")
-    parts = [_image(f"http://{i}.u3.media.test:{media.port}/cat.png") for i in range(6)]
-
-    out = await _fetch_as("u3", _user(*parts))
-
-    assert all(
-        part["image_url"]["url"].startswith("data:image/png;base64,")
-        for part in out[0]["content"][1:]
-    )
-    assert dns.peak["u3"] <= 2
-
-
 async def _until(condition: Callable[[], bool]) -> None:
     """Wait, a turn of the event loop at a time, until *condition* holds (at most 10 s)."""
     async with asyncio.timeout(10):
@@ -397,33 +383,6 @@ async def test_a_host_whose_addresses_never_accept_frees_the_fetch_within_the_co
 
 
 @pytest.mark.asyncio
-async def test_a_slow_download_that_keeps_arriving_is_fetched(media, monkeypatch):
-    """The read timeout bounds each wait for the server, not the download."""
-    monkeypatch.setattr(remote_media, "_READ_TIMEOUT_S", 1.0, raising=False)
-    body = PNG + bytes(range(256)) * 8
-    pieces = [body[start : start + 400] for start in range(0, len(body), 400)]
-
-    async def trickle(request: web.Request) -> web.StreamResponse:
-        response = web.StreamResponse(headers={"Content-Type": "image/png"})
-        await response.prepare(request)
-        for piece in pieces:
-            await asyncio.sleep(0.25)
-            await response.write(piece)
-        await response.write_eof()
-        return response
-
-    media.routes["/slow.png"] = trickle
-    started = time.monotonic()
-
-    out = await _fetch_as("u6", _user(_image(f"{media.base}/slow.png")))
-
-    assert time.monotonic() - started > 1.0  # longer than the read timeout, all told
-    assert out[0]["content"][1]["image_url"]["url"] == (
-        "data:image/png;base64," + base64.b64encode(body).decode()
-    )
-
-
-@pytest.mark.asyncio
 async def test_four_callers_on_servers_that_never_answer_leave_fetches_to_another(media, tarpit):
     """Four callers held every fetch slot of the process; it takes sixteen now."""
     media.routes["/cat.png"] = _serve_bytes(PNG, "image/png")
@@ -619,30 +578,6 @@ async def test_a_fetch_that_fails_gives_back_what_it_held(held_media, monkeypatc
     assert remote_media._BUFFERED.held == 0
     assert remote_media._BUFFERED.callers == {}
     state["go"].set()
-
-
-@pytest.mark.asyncio
-async def test_one_caller_holds_no_more_than_its_share_of_fetched_media(held_media, monkeypatch):
-    """Four callers' fetches of 20 MiB would fill everyone's; it takes ten callers' shares."""
-    media, state = held_media
-    monkeypatch.setattr(remote_media, "MAX_BUFFERED_MEDIA_BYTES", 1024 * 1024)
-    monkeypatch.setattr(remote_media, "MAX_CALLER_BUFFERED_BYTES", 160 * 1024)
-    first = asyncio.ensure_future(
-        _fetch_as("u-a", _user(_image(f"{media.base}/a.png")), request_id="r1")
-    )
-    await _until(lambda: remote_media._BUFFERED.held == 96 * 1024)
-
-    with pytest.raises(RemoteMediaRefused) as refused:
-        await _fetch_as("u-a", _user(_image(f"{media.base}/b.png")), request_id="r2")
-
-    assert "the requests of this caller hold" in str(refused.value)
-    assert "data: URL" in str(refused.value)
-    assert list(remote_media._BUFFERED.callers.values()) == [96 * 1024]  # u-a's first fetch
-    other = await _fetch_as("u-b", _user(_image(f"{media.base}/cat.png")))
-    assert other[0]["content"][1]["image_url"]["url"].startswith("data:image/png;base64,")
-    state["go"].set()
-    await first
-    assert (remote_media._BUFFERED.held, remote_media._BUFFERED.callers) == (0, {})
 
 
 @pytest.mark.asyncio

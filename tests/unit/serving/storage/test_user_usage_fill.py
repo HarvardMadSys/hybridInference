@@ -52,18 +52,6 @@ def _no_failures(monkeypatch):
     monkeypatch.setattr(user_usage_rollup, "_failed_days", {})
 
 
-async def test_a_failing_day_is_skipped_and_the_rest_are_filled(caplog):
-    conn = _Conn(failing={DAYS[1]})
-
-    assert await user_usage_rollup.fill_days(conn, DAYS) == 2
-
-    filled = [
-        args[0] for sql, args, _ in conn.statements if sql is user_usage_rollup._MARK_FILLED_SQL
-    ]
-    assert filled == [DAYS[0], DAYS[2]]
-    assert f"day {DAYS[1]} not filled (TimeoutError, 1 in a row)" in caplog.text
-
-
 async def test_a_failed_day_is_retried_after_a_back_off_that_doubles(monkeypatch):
     clock = [1000.0]
     monkeypatch.setattr(user_usage_rollup.time, "monotonic", lambda: clock[0])

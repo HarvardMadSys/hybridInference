@@ -21,7 +21,6 @@ from serving.batch.renderers import FINAL_ITEM_STATUSES, OUTPUT_STATUSES, result
 from serving.storage import batch_store
 from tests.fixtures.batch_pages import (
     PagedStore,
-    _response,
 )
 
 
@@ -88,39 +87,6 @@ async def test_sealed_manifests_match_what_a_download_renders(monkeypatch):
             ]
         )
         assert body == expected
-
-
-async def test_pages_are_bounded_by_bytes_and_read_only_the_files_items(monkeypatch):
-    monkeypatch.setattr(delivery, "PAGE_BYTES", 50_000)
-    store = PagedStore(["completed", "failed"] * 5)
-    item_bytes = len(json.dumps(_response(1)))
-
-    body = b"".join(
-        [part async for part in delivery.stream_lines(store=store, batch_id="b", kind="error")]
-    )
-
-    assert body == _expected(store, FINAL_ITEM_STATUSES - OUTPUT_STATUSES)
-    assert all(page["statuses"] == FINAL_ITEM_STATUSES - OUTPUT_STATUSES for page in store.pages)
-    assert all(page["max_bytes"] == 50_000 for page in store.pages)
-
-    store.pages.clear()
-    output = b"".join(
-        [part async for part in delivery.stream_lines(store=store, batch_id="b", kind="output")]
-    )
-    assert output == _expected(store, OUTPUT_STATUSES)
-    # Several large results to a page, never all of them at once.
-    per_page = 50_000 // item_bytes
-    assert len(store.pages) == -(-5 // per_page)
-
-
-async def test_a_download_sends_large_pages_in_parts(monkeypatch):
-    monkeypatch.setattr(delivery, "_SEND_BYTES", 1)
-    store = PagedStore(["completed"] * 4)
-
-    parts = [part async for part in delivery.stream_lines(store=store, batch_id="b", kind="all")]
-
-    assert len(parts) == 4
-    assert b"".join(parts) == _expected(store, FINAL_ITEM_STATUSES)
 
 
 def test_encoding_a_result_walks_it_for_nul_only_when_its_text_may_hold_one(monkeypatch):

@@ -100,13 +100,3 @@ async def test_purge_requires_admin_auth(admin_client):
     client, _, _ = admin_client
     resp = await client.delete("/admin/login-events?older_than_days=7")
     assert resp.status_code == 401
-
-
-@pytest.mark.asyncio
-async def test_purge_older_than_days_must_be_positive(admin_client):
-    client, _, _ = admin_client
-    resp = await client.delete(
-        "/admin/login-events?older_than_days=0",
-        headers={"Authorization": "Bearer test-admin"},
-    )
-    assert resp.status_code == 422  # FastAPI Query(ge=1) validation

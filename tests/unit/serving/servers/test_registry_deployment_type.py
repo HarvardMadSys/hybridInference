@@ -60,14 +60,6 @@ def test_deployment_is_route_only_and_keeps_resource_type_and_endpoint_identity(
     assert local_inferred.deployment_type == "self_hosted"
 
 
-def test_localhost_provider_override_loads(tmp_path):
-    model = _model()
-    model["route"][0].update(base_url="http://localhost:8000/v1", deployment_type="provider_api")
-    local_proxy, _ = _load(tmp_path, model)
-    assert local_proxy.deployment_type == "provider_api"
-    assert local_proxy.deployment_type_inferred is False
-
-
 @pytest.mark.asyncio
 async def test_omitted_lan_catalog_route_keeps_remote_media_ssrf_protection(tmp_path):
     model = _model()

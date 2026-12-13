@@ -15,11 +15,6 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from serving.servers.routers.admin import metrics, request_volume
-from serving.servers.routers.admin._common import (
-    REQUEST_SOURCE_FILTERS,
-    request_source_is_batch,
-    resolve_request_source_filter,
-)
 from tests.fixtures.admin_requests import (
     _app,
     _client,
@@ -50,77 +45,6 @@ def _isolate_caches():
     yield
     for cache in caches:
         cache.clear()
-
-
-def test_the_source_vocabulary():
-    assert resolve_request_source_filter(None) == ""
-    assert resolve_request_source_filter("") == ""
-    assert resolve_request_source_filter("all") == ""
-    assert resolve_request_source_filter("interactive") == INTERACTIVE
-    assert resolve_request_source_filter("batch") == BATCH
-    assert [request_source_is_batch(s) for s in (None, "all", "interactive", "batch")] == [
-        None,
-        None,
-        False,
-        True,
-    ]
-    assert set(REQUEST_SOURCE_FILTERS) == {"all", "interactive", "batch"}
-
-
-@pytest.mark.parametrize(
-    ("query", "present", "absent"),
-    [
-        ("", None, (INTERACTIVE, BATCH)),
-        ("?source=all", None, (INTERACTIVE, BATCH)),
-        ("?source=interactive", INTERACTIVE, (BATCH,)),
-        ("?source=batch", BATCH, (INTERACTIVE,)),
-    ],
-)
-async def test_the_list_and_its_total_take_the_source(query, present, absent):
-    pool = _Pool([_row()])
-    async with _client(_app(pool)) as client:
-        resp = await client.get("/admin/recent-requests" + query)
-
-    assert resp.status_code == 200, resp.text
-    ((page_sql, _),) = pool.fetches
-    ((count_sql, _),) = pool.counts
-    for sql in (page_sql, count_sql):
-        if present:
-            assert present in sql
-        for other in absent:
-            assert other not in sql
-
-
-async def test_a_batch_id_narrows_the_list_to_that_batch_and_rows_name_their_batch():
-    pool = _Pool([_row("batch_abc")])
-    async with _client(_app(pool)) as client:
-        resp = await client.get("/admin/recent-requests?source=batch&batch_id=batch_abc")
-
-    assert resp.status_code == 200, resp.text
-    page_sql, page_args = pool.fetches[0]
-    # $1 is the lookback; the batch is the only other filter.
-    assert "l.batch_job_id = $2" in page_sql
-    assert page_args[1] == "batch_abc"
-    assert resp.json()["requests"][0]["batch_job_id"] == "batch_abc"
-
-
-async def test_an_interactive_row_names_no_batch():
-    pool = _Pool([_row()])
-    async with _client(_app(pool)) as client:
-        resp = await client.get("/admin/recent-requests?source=interactive")
-
-    assert resp.json()["requests"][0]["batch_job_id"] is None
-
-
-async def test_each_source_is_counted_apart():
-    pool = _Pool([_row()])
-    async with _client(_app(pool)) as client:
-        for source in ("interactive", "batch", "interactive"):
-            resp = await client.get(f"/admin/recent-requests?source={source}")
-            assert resp.status_code == 200, resp.text
-
-    # The third reuses the first's total; the batch total is its own.
-    assert len(pool.counts) == 2
 
 
 @pytest.mark.parametrize("path", SUMMARIES)

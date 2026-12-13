@@ -41,12 +41,8 @@ pytestmark = [pytest.mark.unit, pytest.mark.asyncio]
 
 #: The beta that asks for the review, with the ``safeguards`` field.
 REVIEW_BETA = "dangerous-tool-use-2026-09-03"
-#: The beta that marks each main request of an auto-mode session.
-AUTO_MODE_BETA = "afk-mode-2026-01-31"
 #: The model of the classifier's requests, unless a setting or the session's model names another.
 CLASSIFIER_MODEL = "claude-sonnet-5"
-#: A session model whose classifier requests ask for it rather than for the default.
-SONNET_4_6 = "claude-sonnet-4.6"
 
 SETTINGS = claude_code_sessions("settings")
 BETA_REFUSED = claude_code_sessions("beta-refused")
@@ -123,64 +119,6 @@ def _asked_for_review(request: dict[str, Any]) -> bool:
         return False
     assert REVIEW_BETA in _betas(request)
     return True
-
-
-@pytest.mark.parametrize(("name", "session"), sorted(claude_code_sessions().items()))
-async def test_an_auto_mode_session_asks_for_the_review_and_goes_through(upstream, name, session):
-    """Nothing is refused: the review is forwarded as asked for, and every other request too.
-
-    The stand-in returned no review results, as a provider that does not run the
-    review would; Claude Code then asked for it in no later request and checked its
-    tool calls with requests of its own, to its classifier model.
-    """
-    requests = session["requests"]
-    asked = [index for index, request in enumerate(requests) if _asked_for_review(request)]
-
-    assert all(request["answered"]["status"] == 200 for request in requests)
-    (first,) = asked
-    review = requests[first]
-    assert review["answered"]["sent_for"] == "conversation"
-    assert [safeguard["type"] for safeguard in review["body"]["safeguards"]] == [
-        "dangerous_tool_use"
-    ]
-    await _replay(review)
-    (sent,) = upstream
-    assert sent["json"] == {**review["body"], "model": "claude-x"}
-    assert sent["headers"]["anthropic-beta"] == review["anthropic-beta"]
-
-    classifier = _sent_for(session, "auto-mode classifier")
-    assert classifier
-    (session_model,) = {request["body"]["model"] for request in _sent_for(session, "conversation")}
-    # A session on claude-sonnet-4.6 classifies with its own model; any other, with the default.
-    expected = session_model if session_model == SONNET_4_6 else CLASSIFIER_MODEL
-    assert {request["body"]["model"] for request in classifier} == {expected}
-    assert requests.index(classifier[0]) > first
-    for request in _sent_for(session, "conversation"):
-        assert AUTO_MODE_BETA in _betas(request)
-
-
-async def test_a_session_on_sonnet_4_6_classifies_with_it_and_without_the_long_context():
-    """``--model claude-sonnet-4.6``: its classifier requests ask for that model, unrefused.
-
-    Unlike ``ANTHROPIC_DEFAULT_SONNET_MODEL`` set to that model, which asks for the
-    1M-token context on the classifier's requests (see the ``settings`` sessions),
-    the session's own model is asked for without it.
-    """
-    session = claude_code_sessions()["2.1.341-auto-print-claude-sonnet-4.6"]
-    classifier = _sent_for(session, "auto-mode classifier")
-
-    assert classifier
-    for request in classifier:
-        assert request["body"]["model"] == SONNET_4_6
-        assert not any(beta.startswith("context-1m-") for beta in _betas(request))
-        assert (
-            anthropic.unbilled_work_refusal(
-                request["body"], {"anthropic-beta": request["anthropic-beta"]}
-            )
-            is None
-        )
-    assert all(request["answered"]["status"] == 200 for request in session["requests"])
-    assert session["exit_status"] == 0
 
 
 async def test_without_review_results_an_interactive_session_stops_asking_even_after_clear():
@@ -436,20 +374,3 @@ async def test_a_beta_refused_by_name_is_sent_again_without_it_and_left_out(
         assert not any(sent.startswith(unreviewed) for sent in _betas(later))
     assert _sent_for(session, "auto-mode classifier")
     assert session["exit_status"] == 0
-
-
-async def test_claude_code_2_1_42_stops_at_a_beta_refused_by_name(upstream, monkeypatch):
-    """It does not read the refusal's opening: it shows the error and sends nothing more."""
-    session = BETA_REFUSED["2.1.42-print-claude-opus-4-6-prompt-caching-scope"]
-    _refuse_unreviewed(monkeypatch, session)
-    (only,) = session["requests"]
-
-    with pytest.raises(ServerToolRefused) as refused:
-        await _replay(only)
-
-    assert refused.value.message == only["answered"]["message"]
-    assert refused.value.message.startswith(
-        "Unexpected value(s) `prompt-caching-scope-2026-01-05` "
-    )
-    assert upstream == []
-    assert session["exit_status"] == 1

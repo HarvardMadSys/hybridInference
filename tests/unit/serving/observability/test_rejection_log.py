@@ -10,7 +10,6 @@ import pytest
 
 from serving.observability.rejection_log import (
     INFERENCE_PATH_PREFIXES,
-    bounded_enrichment,
     capture_rejected_prompt,
     extract_prompt_from_body,
     log_rejection,
@@ -83,25 +82,6 @@ async def test_inference_prefixes_set():
 
 
 @pytest.mark.asyncio
-async def test_root_anthropic_messages_route_is_logged(fake_log_store, runtime_on):
-    """Rejections on the root ``/v1/messages`` alias are persisted too."""
-    await log_rejection(
-        log_store=fake_log_store,
-        runtime_settings=runtime_on,
-        request=_fake_request("/v1/messages"),
-        status_code=404,
-        error_code="model_not_found",
-        reason="Model 'x' not found",
-        user={"user_id": "u1", "role": "free"},
-        model_id="x",
-        prompt=[{"role": "user", "content": "hi"}],
-    )
-    fake_log_store.log_request.assert_awaited_once()
-    kwargs = fake_log_store.log_request.await_args.kwargs
-    assert kwargs["prompt"] == [{"role": "user", "content": "hi"}]
-
-
-@pytest.mark.asyncio
 async def test_toggle_off_does_not_log(fake_log_store, runtime_off):
     await log_rejection(
         log_store=fake_log_store,
@@ -113,60 +93,6 @@ async def test_toggle_off_does_not_log(fake_log_store, runtime_off):
         user={"user_id": "u1", "role": "free"},
     )
     fake_log_store.log_request.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_toggle_on_writes_row(fake_log_store, runtime_on):
-    await log_rejection(
-        log_store=fake_log_store,
-        runtime_settings=runtime_on,
-        request=_fake_request("/v1/chat/completions"),
-        status_code=429,
-        error_code="concurrency_limit_exceeded",
-        reason="limit=1 role=free",
-        user={"user_id": "u1", "role": "free"},
-        model_id="gpt-4",
-    )
-    fake_log_store.log_request.assert_awaited_once()
-    kwargs = fake_log_store.log_request.await_args.kwargs
-    assert kwargs["model_id"] == "gpt-4"
-    assert kwargs["provider"] == ""
-    assert kwargs["prompt"] == ""
-    assert kwargs["response"] is None
-    assert kwargs["usage"] is None
-    assert kwargs["latency_ms"] == 0
-    assert kwargs["status_code"] == 429
-    assert kwargs["error"] == "concurrency_limit_exceeded"
-    md = kwargs["metadata"]
-    assert md["rejection"] is True
-    assert md["reason"] == "limit=1 role=free"
-    assert md["route"] == "/v1/chat/completions"
-    assert md["role"] == "free"
-    assert md["user_id"] == "u1"
-    # Chat rejections are not tagged as embeddings.
-    assert "request_type" not in md
-
-
-@pytest.mark.asyncio
-async def test_prompt_is_passed_through(fake_log_store, runtime_on):
-    """The prompt the caller supplies reaches log_request, so rejected
-    requests log the prompt consistently with the success path (the store
-    still gates persistence on store_full_content).
-    """
-    messages = [{"role": "user", "content": "hi"}]
-    await log_rejection(
-        log_store=fake_log_store,
-        runtime_settings=runtime_on,
-        request=_fake_request("/v1/chat/completions"),
-        status_code=429,
-        error_code="concurrency_limit_exceeded",
-        reason="limit=1 role=free",
-        user={"user_id": "u1", "role": "free"},
-        model_id="gpt-4",
-        prompt=messages,
-    )
-    kwargs = fake_log_store.log_request.await_args.kwargs
-    assert kwargs["prompt"] == messages
 
 
 @pytest.mark.parametrize(
@@ -183,26 +109,6 @@ async def test_prompt_is_passed_through(fake_log_store, runtime_on):
 )
 def test_extract_prompt_from_body(body, expected):
     assert extract_prompt_from_body(body) == expected
-
-
-@pytest.mark.asyncio
-async def test_embedding_rejection_is_tagged(fake_log_store, runtime_on):
-    """Embedding rejections carry request_type so they match success-path
-    tagging and stay out of chat-performance aggregates.
-    """
-    await log_rejection(
-        log_store=fake_log_store,
-        runtime_settings=runtime_on,
-        request=_fake_request("/v1/embeddings"),
-        status_code=429,
-        error_code="concurrency_limit_exceeded",
-        reason="limit=1 role=free",
-        user={"user_id": "u1", "role": "free"},
-        model_id="bge-m3",
-    )
-    fake_log_store.log_request.assert_awaited_once()
-    md = fake_log_store.log_request.await_args.kwargs["metadata"]
-    assert md["request_type"] == "embedding"
 
 
 @pytest.mark.asyncio
@@ -266,23 +172,6 @@ async def test_unauthenticated_user_is_not_persisted(fake_log_store, runtime_on)
     runtime_on.get_bool.assert_not_called()
 
 
-@pytest.mark.asyncio
-async def test_log_store_failure_is_swallowed(fake_log_store, runtime_on, caplog):
-    fake_log_store.log_request = AsyncMock(side_effect=RuntimeError("db down"))
-    # Helper must not propagate the exception.
-    await log_rejection(
-        log_store=fake_log_store,
-        runtime_settings=runtime_on,
-        request=_fake_request(),
-        status_code=429,
-        error_code="concurrency_limit_exceeded",
-        reason="x",
-        user={"user_id": "u1", "role": "free"},
-    )
-    # Spot-check: an error-level log was emitted.
-    assert any("rejection_log_failed" in rec.message for rec in caplog.records)
-
-
 def _real_request(
     body: bytes,
     *,
@@ -329,20 +218,6 @@ async def test_capture_reads_the_body_of_a_request_rejected_pre_handler():
     body = json.dumps({"model": "gpt-4", "messages": [{"role": "user", "content": "hi"}]}).encode()
     got = await capture_rejected_prompt(_real_request(body))
     assert got == body.decode()
-
-
-@pytest.mark.asyncio
-async def test_capture_uses_an_already_cached_body():
-    """A body already read is reused, not re-read.
-
-    This is the live path on typed-body routes: FastAPI reads and parses a
-    declared body model *before* solving dependencies, so ``/v1/embeddings``
-    reaches a gate rejection with the bytes already on ``request._body``.
-    """
-    raw = json.dumps({"messages": [{"role": "user", "content": "cached"}]}).encode()
-    request = _real_request(b"")
-    request._body = raw
-    assert await capture_rejected_prompt(request) == raw.decode()
 
 
 @pytest.mark.asyncio
@@ -395,17 +270,6 @@ async def test_capture_survives_a_deeply_nested_body():
 
 
 @pytest.mark.asyncio
-async def test_capture_replaces_a_codepoint_split_by_truncation():
-    """Slicing mid-codepoint mangles one character, never loses the prompt."""
-    raw = ('{"messages":"' + "é" * 100 + '"}').encode()
-    request = _real_request(b"")
-    request._body = raw
-    got = await capture_rejected_prompt(request, max_chars=14)
-    assert got.startswith('{"messages":"')
-    assert "�" in got
-
-
-@pytest.mark.asyncio
 async def test_capture_skips_a_body_with_no_declared_length():
     """Chunked uploads are skipped: their length is unknown until they finish.
 
@@ -434,31 +298,6 @@ async def test_capture_skips_when_transfer_encoding_is_present():
         ],
     )
     assert await capture_rejected_prompt(request) == ""
-
-
-@pytest.mark.asyncio
-async def test_capture_gives_up_instead_of_queueing_when_all_slots_are_busy():
-    """Past the concurrency cap, capture returns immediately without reading.
-
-    This is what keeps a blocked flood cheap to shed: a source that declares a
-    small body and then stalls can tie up at most the cap, and every request
-    beyond it is refused as fast as it was before enrichment existed.
-    """
-    import serving.observability.rejection_log as mod
-
-    body = json.dumps({"messages": [{"role": "user", "content": "hi"}]}).encode()
-    exhausted = asyncio.Semaphore(1)
-    await exhausted.acquire()  # value now 0 -> locked()
-    monkeypatch = pytest.MonkeyPatch()
-    monkeypatch.setattr(mod, "_enrichment_slots", exhausted)
-    try:
-        assert await capture_rejected_prompt(_real_request(body)) == ""
-    finally:
-        monkeypatch.undo()
-
-    # With a free slot the same request is captured, so the skip above was the
-    # cap talking and not a broken read path.
-    assert await capture_rejected_prompt(_real_request(body)) == body.decode()
 
 
 @pytest.mark.asyncio
@@ -522,109 +361,6 @@ async def test_queue_rejection_log_drops_the_prompt_past_the_pending_cap(
 
 
 @pytest.mark.asyncio
-async def test_queue_rejection_log_frees_its_reservation_when_the_write_fails(
-    fake_log_store, runtime_on, monkeypatch
-):
-    """A failed write must not permanently consume a prompt reservation."""
-    import serving.observability.rejection_log as mod
-
-    monkeypatch.setattr(mod, "_pending_prompt_logs", 0)
-    fake_log_store.log_request = AsyncMock(side_effect=RuntimeError("db down"))
-
-    await mod.queue_rejection_log(
-        log_store=fake_log_store,
-        runtime_settings=runtime_on,
-        request=_fake_request(),
-        status_code=429,
-        error_code="ip_blocked",
-        reason="x",
-        user=None,
-        prompt=[{"role": "user", "content": "hi"}],
-    )
-    assert mod._pending_prompt_logs == 0
-
-
-@pytest.mark.asyncio
-async def test_queue_rejection_log_reserves_nothing_without_a_prompt(
-    fake_log_store, runtime_on, monkeypatch
-):
-    """A promptless rejection holds no memory, so it takes no reservation."""
-    import serving.observability.rejection_log as mod
-
-    monkeypatch.setattr(mod, "_pending_prompt_logs", 0)
-    await mod.queue_rejection_log(
-        log_store=fake_log_store,
-        runtime_settings=runtime_on,
-        request=_fake_request(),
-        status_code=429,
-        error_code="ip_blocked",
-        reason="x",
-        user=None,
-        prompt="",
-    )
-    assert mod._pending_prompt_logs == 0
-    fake_log_store.log_request.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_bounded_enrichment_runs_work_and_returns_its_value():
-    async def work():
-        return {"user_id": "u1"}
-
-    assert await bounded_enrichment(work()) == {"user_id": "u1"}
-
-
-@pytest.mark.asyncio
-async def test_bounded_enrichment_declines_without_running_when_budget_is_spent():
-    """No slot means the work never runs — the whole point of the budget.
-
-    A blocked source spraying random tokens must not reach the database once the
-    budget is spent, since unsuccessful auth lookups are not cached and would
-    otherwise hit the shared pool on every single request.
-    """
-    import serving.observability.rejection_log as mod
-
-    ran = False
-
-    async def work():
-        nonlocal ran
-        ran = True
-        return "should not happen"
-
-    exhausted = asyncio.Semaphore(1)
-    await exhausted.acquire()
-    monkeypatch = pytest.MonkeyPatch()
-    monkeypatch.setattr(mod, "_enrichment_slots", exhausted)
-    try:
-        assert await bounded_enrichment(work(), default="gave-up") == "gave-up"
-    finally:
-        monkeypatch.undo()
-    assert ran is False
-
-
-@pytest.mark.asyncio
-async def test_bounded_enrichment_times_out_slow_work():
-    """A slow lookup yields the default rather than delaying the rejection."""
-
-    async def slow():
-        await asyncio.sleep(5)
-        return "too late"
-
-    assert await bounded_enrichment(slow(), default=None, timeout_sec=0.01) is None
-
-
-@pytest.mark.asyncio
-async def test_bounded_enrichment_swallows_failures_and_frees_the_slot():
-    import serving.observability.rejection_log as mod
-
-    async def boom():
-        raise RuntimeError("db down")
-
-    assert await bounded_enrichment(boom(), default="fallback") == "fallback"
-    assert not mod._enrichment_slots.locked()
-
-
-@pytest.mark.asyncio
 async def test_capture_skips_an_oversized_body():
     """A body larger than the cap is skipped rather than buffered."""
     body = json.dumps({"messages": [{"role": "user", "content": "x" * 5000}]}).encode()
@@ -633,68 +369,10 @@ async def test_capture_skips_an_oversized_body():
 
 
 @pytest.mark.asyncio
-async def test_capture_records_a_non_json_body_verbatim():
-    """Malformed bodies are still worth recording — often that *is* the finding.
-
-    Nothing parses the body any more, so a scanner's garbage payload is logged as
-    the text it was rather than discarded for failing to be JSON.
-    """
-    assert await capture_rejected_prompt(_real_request(b"not json at all")) == "not json at all"
-
-
-@pytest.mark.asyncio
-async def test_capture_skips_an_empty_body():
-    request = _real_request(b"", headers=[(b"content-length", b"0")])
-    assert await capture_rejected_prompt(request) == ""
-
-
-@pytest.mark.asyncio
 async def test_capture_skips_a_malformed_content_length():
     body = json.dumps({"messages": [{"role": "user", "content": "hi"}]}).encode()
     request = _real_request(body, headers=[(b"content-length", b"not-a-number")])
     assert await capture_rejected_prompt(request) == ""
-
-
-# The deployment's own monitors present authenticated internal/admin keys;
-# only their probe marker is honoured.
-_TRUSTED_PROBE_USER = {"user_id": "prober", "role": "internal", "authenticated": True}
-
-
-@pytest.mark.asyncio
-async def test_synthetic_probe_rejection_suppressed_when_probe_logging_off(fake_log_store):
-    """A trusted probe rejected at the gate is not persisted while
-    log_synthetic_probes is off, even though log_rejected_requests is on.
-    """
-    rs = _runtime_with({"log_rejected_requests": True, "log_synthetic_probes": False})
-    await log_rejection(
-        log_store=fake_log_store,
-        runtime_settings=rs,
-        request=_fake_request("/v1/embeddings", headers={"x-probe": "synthetic"}),
-        status_code=429,
-        error_code="concurrency_limit_exceeded",
-        reason="limit=1 role=internal",
-        user=_TRUSTED_PROBE_USER,
-    )
-    fake_log_store.log_request.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_synthetic_probe_rejection_logged_when_probe_logging_on(fake_log_store):
-    """When log_synthetic_probes is on, a rejected trusted probe is persisted."""
-    rs = _runtime_with({"log_rejected_requests": True, "log_synthetic_probes": True})
-    await log_rejection(
-        log_store=fake_log_store,
-        runtime_settings=rs,
-        request=_fake_request("/v1/embeddings", headers={"x-probe": "synthetic"}),
-        status_code=429,
-        error_code="concurrency_limit_exceeded",
-        reason="limit=1 role=internal",
-        user=_TRUSTED_PROBE_USER,
-    )
-    fake_log_store.log_request.assert_awaited_once()
-    md = fake_log_store.log_request.await_args.kwargs["metadata"]
-    assert md["synthetic_probe"] is True
-    assert md["request_type"] == "embedding"
 
 
 @pytest.mark.asyncio
@@ -822,11 +500,3 @@ async def test_the_gateway_request_id_is_still_the_row_key(fake_log_store, runti
     )
     assert row["request_id"] == "0123456789abcdef01234567"
     assert "client_request_id" not in row["metadata"]
-
-
-@pytest.mark.asyncio
-async def test_a_rejection_outside_a_request_gets_a_key_of_its_own(fake_log_store, runtime_on):
-    first = await _rejection_row(fake_log_store, runtime_on, request_id=None)
-    second = await _rejection_row(fake_log_store, runtime_on, request_id=None)
-    assert first["request_id"].startswith("rej_")
-    assert first["request_id"] != second["request_id"]

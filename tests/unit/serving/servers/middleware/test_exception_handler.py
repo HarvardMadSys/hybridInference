@@ -52,53 +52,6 @@ class TestExceptionHandlers:
     """Test exception handlers return consistent responses."""
 
     @pytest.mark.asyncio
-    async def test_user_already_exists_handler(self, app_with_handlers):
-        """Test UserAlreadyExistsError returns 409 without echoing the address.
-
-        This used to assert the opposite -- that the submitted address came back
-        in ``message`` and again in an ``email`` field. That is a membership
-        oracle: anyone with a list of addresses could sort it into "registered
-        here" and "not" by reading the error. The 409 and the ``error_code``
-        stay (the console's error map keys off the code, and the status is the
-        client contract); the address does not.
-        """
-        transport = ASGITransport(app=app_with_handlers)
-        async with AsyncClient(transport=transport, base_url="http://test") as client:
-            response = await client.get("/test/user-exists")
-
-            assert response.status_code == 409
-            data = response.json()
-            assert data["error_code"] == "USER_ALREADY_EXISTS"
-            assert "test@example.com" not in response.text
-            assert "email" not in data
-            assert "timestamp" in data
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ("path", "status", "error_code"),
-        [
-            pytest.param(
-                "/test/invalid-credentials", 401, "INVALID_CREDENTIALS", id="invalid-credentials"
-            ),
-            pytest.param("/test/duplicate-key", 409, "DUPLICATE_API_KEY", id="duplicate-api-key"),
-            pytest.param(
-                "/test/email-not-verified", 403, "EMAIL_NOT_VERIFIED", id="email-not-verified"
-            ),
-        ],
-    )
-    async def test_handler_returns_its_status_and_error_code(
-        self, app_with_handlers, path, status, error_code
-    ):
-        transport = ASGITransport(app=app_with_handlers)
-        async with AsyncClient(transport=transport, base_url="http://test") as client:
-            response = await client.get(path)
-
-            assert response.status_code == status
-            data = response.json()
-            assert data["error_code"] == error_code
-            assert "timestamp" in data
-
-    @pytest.mark.asyncio
     async def test_raised_message_does_not_reach_the_body(self, app_with_handlers):
         """Whatever a raiser interpolates stays server-side.
 

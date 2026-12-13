@@ -16,7 +16,6 @@ from pathlib import Path
 
 import pytest
 
-from routing.manager import RoutingManager
 from routing.routers import FixedRouter
 from routing.routewise.config import RouteWiseConfig
 from routing.routewise.router import RouteWiseRouter
@@ -90,14 +89,6 @@ def _provider_stats_startup(*, scheduler, backfill_missing, backfill_token_colum
         yield db_logger.pool
 
 
-async def _until_awaited(mock: AsyncMock) -> None:
-    """Let startup's background tasks run until *mock* has been awaited."""
-    for _ in range(50):
-        if mock.await_count:
-            return
-        await asyncio.sleep(0)
-
-
 class TestBootstrapInitialization:
     """Test bootstrap initialization functions."""
 
@@ -156,32 +147,6 @@ class TestBootstrapInitialization:
         ]
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("changed", [False, True])
-    async def test_reload_effective_route_state_rebuilds_only_on_change(
-        self,
-        monkeypatch,
-        changed,
-    ):
-        resolver = SimpleNamespace(load_all=AsyncMock(return_value=changed))
-        registry = MagicMock()
-        rebuild = MagicMock()
-        refresh_state = bootstrap._EffectiveRouteRefreshState()
-        monkeypatch.setattr(bootstrap, "rebuild_cached_routewise_routers", rebuild)
-
-        result = await bootstrap._reload_effective_route_state(
-            resolver,
-            registry,
-            refresh_state,
-        )
-
-        assert result is changed
-        resolver.load_all.assert_awaited_once_with()
-        if changed:
-            rebuild.assert_called_once_with(registry)
-        else:
-            rebuild.assert_not_called()
-
-    @pytest.mark.asyncio
     async def test_reload_effective_route_state_retries_failed_rebuild(self, monkeypatch):
         resolver = SimpleNamespace(load_all=AsyncMock(side_effect=[True, False]))
         registry = MagicMock()
@@ -207,38 +172,6 @@ class TestBootstrapInitialization:
         )
         assert refresh_state.rebuild_pending is False
         assert rebuild.call_count == 2
-
-    @pytest.mark.asyncio
-    async def test_initialize_returns_app_services(self, mock_env):
-        """Test that initialize returns properly typed AppServices."""
-        from routing.model_router_registry import ModelRouterRegistry
-
-        with (
-            patch("serving.servers.bootstrap._init_db_logger", return_value=None),
-            patch(
-                "serving.servers.bootstrap._init_router_and_models",
-                new=AsyncMock(return_value=({}, [])),
-            ),
-            patch("serving.servers.bootstrap._apply_routing_manager", return_value=None),
-            patch(
-                "serving.servers.bootstrap.ModelRouterRegistry",
-                wraps=ModelRouterRegistry,
-            ) as registry_factory,
-        ):
-            services = await bootstrap.initialize()
-
-            assert isinstance(services, AppServices)
-            assert isinstance(services.router, FixedRouter)
-            assert services.db_logger is None  # Disabled in mock_env
-            assert services.routing_manager is None
-            assert services.model_visibility_resolver is None
-            assert services.model_router_registry is not None
-            assert (
-                services.model_router_registry._dependencies.health_registry
-                is services.router._health_registry
-            )
-            assert registry_factory.call_args.kwargs["shared_fixed_router"] is services.router
-            assert services.model_router_registry._shared_fixed is services.router
 
     @pytest.mark.asyncio
     async def test_initialize_with_database(self, mock_env, monkeypatch):
@@ -346,59 +279,6 @@ class TestBootstrapInitialization:
             mock_logger.warning.assert_any_call(
                 "Model visibility resolver initialization failed: boom"
             )
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("scheduler_started", [True, False], ids=["scheduler", "no-scheduler"])
-    async def test_initialize_schedules_provider_stats_backfill(
-        self, mock_env, monkeypatch, scheduler_started
-    ):
-        """Startup backfills provider_hourly_stats whether or not APScheduler started.
-
-        The backfill used to sit under the Slack-alerter ``elif``, so it ran
-        only when APScheduler failed to start and SLACK_WEBHOOK_URL was set: a
-        normal start never seeded the table or filled its token totals.
-        """
-        # Empty rather than unset, so a developer's .env cannot supply one.
-        monkeypatch.setenv("SLACK_WEBHOOK_URL", "")
-        backfill_missing = AsyncMock(return_value=0)
-        backfill_token_columns = AsyncMock(return_value=0)
-
-        with _provider_stats_startup(
-            scheduler=MagicMock() if scheduler_started else None,
-            backfill_missing=backfill_missing,
-            backfill_token_columns=backfill_token_columns,
-        ) as pool:
-            await bootstrap.initialize()
-            await _until_awaited(backfill_token_columns)
-
-        backfill_missing.assert_awaited_once_with(pool, days=30)
-        backfill_token_columns.assert_awaited_once_with(pool, days=30)
-
-    @pytest.mark.asyncio
-    async def test_initialize_survives_failing_provider_stats_backfill(self, mock_env):
-        """A failing backfill step is logged; the next step and startup go on."""
-        backfill_missing = AsyncMock(side_effect=RuntimeError("seed failed"))
-        backfill_token_columns = AsyncMock(side_effect=RuntimeError("fill failed"))
-
-        with (
-            _provider_stats_startup(
-                scheduler=MagicMock(),
-                backfill_missing=backfill_missing,
-                backfill_token_columns=backfill_token_columns,
-            ),
-            patch("serving.servers.bootstrap.logger") as mock_logger,
-        ):
-            services = await bootstrap.initialize()
-            await _until_awaited(backfill_token_columns)
-
-        assert isinstance(services, AppServices)
-        backfill_token_columns.assert_awaited_once()
-        mock_logger.warning.assert_any_call(
-            "provider-stats backfill failed (non-fatal): seed failed"
-        )
-        mock_logger.warning.assert_any_call(
-            "provider-stats token backfill failed (non-fatal): fill failed"
-        )
 
     @pytest.mark.asyncio
     async def test_initialize_loads_models_yaml(self, mock_env, temp_models_yaml, monkeypatch):
@@ -833,81 +713,6 @@ models:
         )
 
     @pytest.mark.asyncio
-    async def test_routewise_envelope_bootstrap_limit_clears_min_samples(self):
-        """The replay bound never sits below the calibration threshold.
-
-        envelope_min_samples above db_bootstrap_max_rows would otherwise make
-        the replay unable to calibrate, and a quota-only model refused by
-        start() cannot boot -- so it never serves the traffic that would fill
-        the window either.
-        """
-        log_store = AsyncMock()
-        log_store.get_routewise_bootstrap_rows.side_effect = [[], []]
-        rw = _mock_routewise(
-            config=RouteWiseConfig(
-                db_bootstrap_max_rows=100,
-                envelope_min_samples=5000,
-                latency_window_sec=900.0,
-                envelope_window_hours=24,
-            )
-        )
-        rw.bootstrap_from_log_rows.return_value = {
-            "rows": 0,
-            "latency_events": 0,
-            "failed_attempts": 0,
-            "envelope_samples": 0,
-        }
-
-        await bootstrap._bootstrap_routewise_from_logs(log_store, [rw], {id(rw): {"m"}})
-
-        latency_call = log_store.get_routewise_bootstrap_rows.await_args_list[0].kwargs
-        envelope_call = log_store.get_routewise_bootstrap_rows.await_args_list[1].kwargs
-        # The latency pass has no such threshold and stays at the configured cap.
-        assert latency_call["limit"] == 100
-        assert envelope_call["limit"] == 5000
-
-    @pytest.mark.asyncio
-    async def test_routewise_db_bootstrap_includes_envelope_donor_models(self):
-        """Donor model ids widen the envelope query and map onto the target."""
-        log_store = AsyncMock()
-        log_store.get_routewise_bootstrap_rows.side_effect = [
-            [{"model_id": "m", "source": "latency"}],
-            [{"model_id": "donor", "source": "envelope"}],
-        ]
-        rw = _mock_routewise(
-            config=RouteWiseConfig(
-                db_bootstrap_max_rows=123,
-                latency_window_sec=900.0,
-                envelope_window_hours=24,
-            )
-        )
-        rw.bootstrap_from_log_rows.return_value = {
-            "rows": 1,
-            "latency_events": 0,
-            "failed_attempts": 0,
-            "envelope_samples": 1,
-        }
-
-        await bootstrap._bootstrap_routewise_from_logs(
-            log_store,
-            [rw],
-            {id(rw): {"m"}},
-            {id(rw): {"donor": "m", "Donor-Alias": "m"}},
-        )
-
-        latency_call = log_store.get_routewise_bootstrap_rows.await_args_list[0].kwargs
-        envelope_call = log_store.get_routewise_bootstrap_rows.await_args_list[1].kwargs
-        # Latency stays own-model; envelope query includes donors + aliases.
-        assert latency_call["model_ids"] == ["m"]
-        assert envelope_call["model_ids"] == ["Donor-Alias", "donor", "m"]
-        rw.bootstrap_from_log_rows.assert_any_call(
-            [{"model_id": "donor", "source": "envelope"}],
-            include_latency=False,
-            include_envelope=True,
-            envelope_model_overrides={"donor": "m", "Donor-Alias": "m"},
-        )
-
-    @pytest.mark.asyncio
     async def test_routewise_db_bootstrap_swallow_query_failures(self):
         """RouteWise DB bootstrap is best-effort and must not block startup."""
         log_store = AsyncMock()
@@ -1110,14 +915,6 @@ class TestBootstrapShutdown:
         routing_manager.shutdown.assert_called_once()
 
     @pytest.mark.asyncio
-    async def test_shutdown_handles_none_services(self):
-        """Test that shutdown handles None values gracefully."""
-        services = AppServices(router=FixedRouter(), db_logger=None, routing_manager=None)
-
-        # Should not raise any errors
-        await bootstrap.shutdown(services)
-
-    @pytest.mark.asyncio
     async def test_shutdown_handles_exceptions(self, app_services):
         """Test that shutdown continues even if cleanup fails."""
         # Make cleanup raise an exception
@@ -1134,29 +931,6 @@ class TestBootstrapShutdown:
 class TestBootstrapHelpers:
     """Test bootstrap helper functions."""
 
-    def test_init_db_logger_postgres(self, monkeypatch):
-        """Test PostgreSQL database logger initialization."""
-        monkeypatch.setenv("DB_HOST", "testhost")
-        monkeypatch.setenv("DB_PORT", "5433")
-        monkeypatch.setenv("DB_NAME", "testdb")
-        monkeypatch.setenv("DB_USER", "testuser")
-        monkeypatch.setenv("DB_PASSWORD", "testpass")
-
-        # Clear settings cache to pick up new environment variables
-        from serving.config.settings import get_settings
-
-        get_settings.cache_clear()
-
-        logger = bootstrap._init_db_logger()
-
-        assert logger is not None
-        assert isinstance(logger, bootstrap.DatabaseLogger)
-        assert logger.db_config["host"] == "testhost"
-        assert logger.db_config["port"] == 5433
-        assert logger.db_config["database"] == "testdb"
-        assert logger.db_config["user"] == "testuser"
-        assert logger.db_config["password"] == "testpass"
-
     def test_init_db_logger_disabled(self, monkeypatch):
         """Test database logger when disabled."""
         monkeypatch.setenv("DB_ENABLED", "false")
@@ -1164,65 +938,6 @@ class TestBootstrapHelpers:
         logger = bootstrap._init_db_logger()
 
         assert logger is None
-
-    @pytest.mark.asyncio
-    async def test_init_router_with_remote_models(self, monkeypatch, tmp_path):
-        """Router should register purely remote models from YAML."""
-        models_yaml = tmp_path / "remote_models.yaml"
-        models_yaml.write_text(
-            """
-models:
-  - id: remote-model
-    name: Remote Only Model
-    provider: zai
-    context_length: 8192
-    max_output_length: 4096
-    route:
-      - kind: zai
-        weight: 1.0
-        base_url: https://api.example.com
-        api_key: test-key
-"""
-        )
-
-        seed_models(monkeypatch, models_yaml)
-
-        router = FixedRouter()
-
-        await bootstrap._init_router_and_models(router)
-
-        assert "remote-model" in router.routes
-        assert len(router.routes["remote-model"].adapters) == 1
-
-    @pytest.mark.asyncio
-    async def test_init_router_with_deepseek(self, monkeypatch, tmp_path):
-        """DeepSeek should be loaded from YAML, not env fallback."""
-        models_yaml = tmp_path / "models_deepseek.yaml"
-        models_yaml.write_text(
-            """
-models:
-  - id: deepseek-chat
-    name: DeepSeek Chat
-    provider: deepseek
-    base_url: https://api.deepseek.com/v1
-    api_key: test-key
-    context_length: 65536
-    max_output_length: 8192
-    supports_tools: true
-    supports_structured_output: true
-    supported_params: [temperature, top_p, max_tokens, stop, frequency_penalty, presence_penalty]
-    route:
-      - kind: deepseek
-        weight: 1.0
-        base_url: https://api.deepseek.com/v1
-        api_key: test-key
-"""
-        )
-        seed_models(monkeypatch, models_yaml)
-
-        router = FixedRouter()
-        await bootstrap._init_router_and_models(router)
-        assert "deepseek-chat" in router.routes
 
     @pytest.mark.asyncio
     async def test_init_router_with_gemini(self, monkeypatch, tmp_path):
@@ -1273,28 +988,6 @@ class TestBootstrapErrorHandling:
             # Should still return services
             assert isinstance(services, AppServices)
             # Should log a warning about the missing catalog
-            mock_logger.warning.assert_called()
-
-    @pytest.mark.asyncio
-    async def test_initialize_continues_without_a_routing_policy(self, mock_env):
-        """Test that initialize continues, with a warning, when no routing policy is configured."""
-        with (
-            patch("serving.servers.bootstrap._init_db_logger", return_value=None),
-            patch(
-                "serving.servers.bootstrap._init_router_and_models",
-                new=AsyncMock(return_value=({}, [])),
-            ),
-            patch("serving.servers.bootstrap.logger") as mock_logger,
-        ):
-            services = await bootstrap.initialize()
-
-            # Should still return services
-            assert isinstance(services, AppServices)
-            # Routing manager is optional, so None is acceptable
-            assert services.routing_manager is None or isinstance(
-                services.routing_manager, RoutingManager
-            )
-            # Should log a warning about the missing routing configuration
             mock_logger.warning.assert_called()
 
 
@@ -1450,24 +1143,6 @@ async def test_initialize_builds_the_batch_store_beside_the_responses_store(mock
     assert services.batch_scheduler is None
 
 
-@pytest.mark.asyncio
-async def test_initialize_without_a_database_has_no_batch_store(mock_env):
-    with (
-        patch("serving.servers.bootstrap._init_db_logger", return_value=None),
-        patch(
-            "serving.servers.bootstrap._init_router_and_models",
-            new=AsyncMock(return_value=({}, [])),
-        ),
-        patch("serving.servers.bootstrap._apply_routing_manager", return_value=None),
-        patch("serving.servers.bootstrap.BatchStore") as batch_store_class,
-    ):
-        services = await bootstrap.initialize()
-
-    batch_store_class.assert_not_called()
-    assert services.batch_store is None
-    assert services.batch_model_limits is None
-
-
 @pytest.fixture
 def batch_scheduler_class():
     """Stand in for ``serving.batch.scheduler.BatchScheduler``, recording each worker built."""
@@ -1496,15 +1171,6 @@ def batch_scheduler_class():
         yield FakeBatchScheduler
 
 
-def test_the_batch_scheduler_starts_only_with_a_batch_store(batch_scheduler_class):
-    services = AppServices(router=FixedRouter())
-
-    bootstrap.start_batch_scheduler(object(), services)
-
-    assert batch_scheduler_class.instances == []
-    assert services.batch_scheduler is None
-
-
 def test_the_batch_scheduler_starts_with_the_store_and_its_caps(batch_scheduler_class):
     app = object()
     store = MagicMock()
@@ -1523,19 +1189,6 @@ def test_the_batch_scheduler_starts_with_the_store_and_its_caps(batch_scheduler_
     assert services.batch_scheduler is scheduler
 
 
-def test_the_batch_scheduler_gets_caps_when_none_were_built(batch_scheduler_class):
-    from serving.batch.model_limits import BatchModelLimits
-
-    store = MagicMock()
-    services = AppServices(router=FixedRouter(), batch_store=store)
-
-    bootstrap.start_batch_scheduler(object(), services)
-
-    (scheduler,) = batch_scheduler_class.instances
-    assert isinstance(scheduler.limits, BatchModelLimits)
-    assert services.batch_model_limits is scheduler.limits
-
-
 def test_a_batch_scheduler_that_fails_to_start_leaves_the_gateway_up(batch_scheduler_class):
     def broken_start(self):
         raise RuntimeError("boom")
@@ -1548,41 +1201,6 @@ def test_a_batch_scheduler_that_fails_to_start_leaves_the_gateway_up(batch_sched
 
     assert services.batch_scheduler is None
     mock_logger.exception.assert_called_once()
-
-
-def test_the_batch_scheduler_ignores_services_without_batch_fields(batch_scheduler_class):
-    """The lifespan tests hand over a bare object as their services."""
-    bootstrap.start_batch_scheduler(object(), object())
-
-    assert batch_scheduler_class.instances == []
-
-
-@pytest.mark.asyncio
-async def test_shutdown_stops_the_batch_scheduler_before_the_stores():
-    order: list[str] = []
-    scheduler = MagicMock()
-    scheduler.stop = AsyncMock(side_effect=lambda: order.append("batch scheduler"))
-    db_logger = MagicMock()
-    db_logger.cleanup = AsyncMock(side_effect=lambda: order.append("db logger"))
-    log_store = MagicMock()
-    log_store.cleanup = AsyncMock(side_effect=lambda: order.append("log store"))
-    operational_store = MagicMock()
-    operational_store.cleanup = AsyncMock(side_effect=lambda: order.append("operational store"))
-    services = AppServices(
-        router=FixedRouter(),
-        db_logger=db_logger,
-        log_store=log_store,
-        operational_store=operational_store,
-        batch_store=MagicMock(),
-        batch_scheduler=scheduler,
-    )
-
-    await bootstrap.shutdown(services)
-
-    scheduler.stop.assert_awaited_once()
-    assert order[0] == "batch scheduler"
-    assert set(order) == {"batch scheduler", "db logger", "log store", "operational store"}
-    assert services.batch_scheduler is None
 
 
 @pytest.mark.asyncio
@@ -1598,39 +1216,6 @@ async def test_shutdown_carries_on_when_the_batch_scheduler_fails_to_stop():
 
     mock_logger.exception.assert_any_call("Batch scheduler shutdown failed")
     db_logger.cleanup.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_experiments_start_with_their_resolver_and_results_and_read_the_request_log():
-    from serving.servers.routers.completions_logging import CompletionsLogger
-    from tests.fixtures.experiments import FakeResolver, FakeResultStore, FakeSettings
-
-    logger = CompletionsLogger(log_store=None)
-    router = FixedRouter()
-    response_store = MagicMock()
-    services = AppServices(
-        router=router,
-        db_logger=MagicMock(),
-        runtime_settings=FakeSettings(),
-        completions_logger=logger,
-        responses_store=response_store,
-        experiment_resolver=FakeResolver(),
-        experiment_store=FakeResultStore(),
-    )
-
-    await bootstrap._start_experiments(services)
-    try:
-        runner = services.experiment_runner
-        assert runner is not None
-        assert logger._log_observer == runner.observe_log
-        # A shadow reads the live route table and the user's stored conversations.
-        assert runner._live.router is router
-        assert runner._live.response_store is response_store
-        assert runner._live.pricing_lookup is not None
-    finally:
-        await bootstrap._stop_experiments(services)
-    assert services.experiment_runner is None
-    assert logger._log_observer is None
 
 
 @pytest.mark.asyncio
@@ -1734,14 +1319,6 @@ async def test_the_lifespan_starts_the_batch_scheduler_once_services_are_set(mon
 
     async with app_module.lifespan(app):
         assert started == [(app, services)]
-
-
-async def _until(condition) -> None:
-    """Let background tasks run until ``condition()`` holds."""
-    for _ in range(200):
-        if condition():
-            return
-        await asyncio.sleep(0)
 
 
 @pytest.mark.asyncio

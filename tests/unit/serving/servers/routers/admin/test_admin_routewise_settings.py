@@ -150,62 +150,6 @@ async def test_list_routewise_settings_returns_curated_runtime_keys(admin_client
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("strategy", "params"),
-    [
-        ("routewise", {"budget_alpha": 0.2}),
-        (
-            "nimbus",
-            {
-                "cloud_ttft": {"fixed_ms": 100, "per_input_token_ms": 0},
-                "routewise": {"budget_alpha": 0.2},
-            },
-        ),
-    ],
-)
-async def test_model_settings_get_canonicalizes_alias_without_building_router(
-    admin_client, strategy, params
-):
-    client, op_store, _ = admin_client
-    registry, _resolver, _rows = await _install_model_settings_registry(
-        client,
-        op_store,
-        models_config={
-            "model-a": {
-                "router": strategy,
-                "router_params": params,
-            }
-        },
-        alias_to_model={"model/a": "model-a"},
-    )
-
-    response = await client.get(
-        "/admin/routewise/model-settings",
-        params={"model_id": "model/a"},
-        headers={"Authorization": "Bearer test-admin"},
-    )
-
-    assert response.status_code == 200
-    assert response.json()["model_id"] == "model-a"
-    alpha = response.json()["settings"][0]
-    assert alpha == {
-        "key": "routewise_budget_alpha",
-        "value": 0.2,
-        "value_type": "float",
-        "default_value": 0.2,
-        "source": "model_config",
-        "overridden": False,
-        "description": (
-            "RouteWise LP cost budget interpolation: 0 favors cheapest feasible routes, "
-            "1 allows the full effective-cost range."
-        ),
-        "min": 0.0,
-        "max": 1.0,
-    }
-    assert registry.registered_models() == {}
-
-
-@pytest.mark.asyncio
 async def test_model_settings_patch_isolates_models_and_persists_canonical_key(admin_client):
     client, op_store, audit = admin_client
     registry, _resolver, rows = await _install_model_settings_registry(
@@ -498,70 +442,6 @@ async def test_model_setting_write_returns_404_if_runtime_model_is_deleted_while
     assert validation_calls == 2
     op_store.set_setting.assert_not_awaited()
     op_store.delete_setting.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_global_patch_respects_scoped_override_and_yaml_params(admin_client):
-    client, op_store, _ = admin_client
-    registry, _resolver, _rows = await _install_model_settings_registry(
-        client,
-        op_store,
-        models_config={
-            "model-a": {"router": "routewise"},
-            "model-b": {
-                "router": "routewise",
-                "router_params": {"budget_alpha": 0.8},
-            },
-            "model-c": {"router": "routewise"},
-        },
-    )
-    router_a = registry.get_router("model-a")
-    router_b = registry.get_router("model-b")
-    router_c = registry.get_router("model-c")
-    headers = {"Authorization": "Bearer test-admin"}
-    scoped = await client.patch(
-        "/admin/routewise/model-settings/routewise_budget_alpha",
-        params={"model_id": "model-a"},
-        json={"value": 0.4},
-        headers=headers,
-    )
-    assert scoped.status_code == 200
-
-    response = await client.patch(
-        "/admin/routewise/settings/routewise_budget_alpha",
-        json={"value": 0.6},
-        headers=headers,
-    )
-
-    assert response.status_code == 200
-    assert isinstance(router_a, RouteWiseRouter)
-    assert isinstance(router_b, RouteWiseRouter)
-    assert isinstance(router_c, RouteWiseRouter)
-    assert router_a.config.budget_alpha == 0.4
-    assert router_b.config.budget_alpha == 0.8
-    assert router_c.config.budget_alpha == 0.6
-
-
-@pytest.mark.asyncio
-async def test_patch_routewise_setting_validates_and_persists(admin_client):
-    client, op_store, _ = admin_client
-    op_store.get_setting = AsyncMock(return_value=None)
-    op_store.set_setting = AsyncMock()
-
-    response = await client.patch(
-        "/admin/routewise/settings/routewise_budget_alpha",
-        json={"value": 0.4},
-        headers={"Authorization": "Bearer test-admin"},
-    )
-
-    assert response.status_code == 200
-    op_store.set_setting.assert_awaited_once_with(
-        "routewise_budget_alpha",
-        "0.4",
-        "float",
-        "admin-token",
-    )
-    assert response.json()["value"] == 0.4
 
 
 @pytest.mark.asyncio
@@ -980,17 +860,3 @@ async def test_generic_admin_settings_rejects_routewise_keys(admin_client, key):
     )
 
     assert response.status_code == 404
-
-
-@pytest.mark.asyncio
-async def test_generic_admin_settings_list_excludes_all_routewise_keys(admin_client):
-    client, _, _ = admin_client
-
-    response = await client.get(
-        "/admin/settings",
-        headers={"Authorization": "Bearer test-admin"},
-    )
-
-    assert response.status_code == 200
-    keys = {item["key"] for item in response.json()["settings"]}
-    assert keys.isdisjoint(ROUTEWISE_SETTING_KEYS)

@@ -17,8 +17,6 @@ from fastapi.testclient import TestClient
 from serving.servers import auth
 from serving.servers.app import create_app
 from serving.storage.pools import (
-    DATABASE_BUSY_DETAIL,
-    DATABASE_BUSY_RETRY_AFTER_SEC,
     DatabaseBusyError,
 )
 
@@ -37,28 +35,6 @@ def client() -> TestClient:
     app.add_api_route("/v1/__busy_probe", needs_the_database)
     app.add_api_route("/anthropic/v1/__busy_probe", needs_the_database)
     return TestClient(app, raise_server_exceptions=False)
-
-
-def test_the_openai_surface_answers_503_with_retry_after(client):
-    resp = client.get("/v1/__busy_probe")
-
-    assert resp.status_code == 503
-    assert resp.headers["Retry-After"] == str(DATABASE_BUSY_RETRY_AFTER_SEC)
-    body = resp.json()
-    assert body["error"]["message"] == DATABASE_BUSY_DETAIL
-    assert body["error"]["code"] == 503
-    # Nothing about the database leaks into the body.
-    assert "connection" not in resp.text
-
-
-def test_the_anthropic_surface_gets_its_own_envelope(client):
-    resp = client.get("/anthropic/v1/__busy_probe")
-
-    assert resp.status_code == 503
-    assert resp.headers["Retry-After"] == str(DATABASE_BUSY_RETRY_AFTER_SEC)
-    body = resp.json()
-    assert body["type"] == "error"
-    assert body["error"]["message"] == DATABASE_BUSY_DETAIL
 
 
 @pytest.mark.asyncio

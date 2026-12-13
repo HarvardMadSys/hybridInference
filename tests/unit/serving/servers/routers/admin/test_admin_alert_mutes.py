@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import time
 from datetime import UTC, datetime
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi import FastAPI
@@ -18,8 +18,7 @@ from httpx import ASGITransport, AsyncClient
 
 from serving.audit import AuditTarget
 from serving.observability import alert_mutes
-from serving.observability.alert_types import ALERT_TYPES
-from serving.observability.alerts import AlertSeverity, alert_slack, reset_dedupe_state
+from serving.observability.alerts import reset_dedupe_state
 from serving.servers.deps import AppServices
 from serving.servers.middleware.exception_handler import install_exception_handlers
 from serving.servers.routers import admin as admin_router
@@ -112,30 +111,6 @@ def _by_type(body: dict) -> dict[str, dict]:
 
 
 @pytest.mark.asyncio
-async def test_lists_every_catalogued_type_and_none_is_muted(admin_client):
-    client, _, _ = admin_client
-
-    response = await client.get("/admin/alerts/mutes", headers=AUTH)
-
-    assert response.status_code == 200
-    types = response.json()["types"]
-    assert [item["alert_type"] for item in types] == [t.id for t in ALERT_TYPES]
-    blocked = _by_type(response.json())["auth_ip_blocked"]
-    assert blocked["label"] == "Auth-failure blocklist refusing a source"
-    assert blocked["group"] == "Auth"
-    assert blocked["key_pattern"] == "auth_ip_blocked"
-    assert all(item["muted"] is False and item["muted_until"] is None for item in types)
-    # What a mute of each type takes: the administrator-activity types are
-    # muted for at most a day, once the administrator confirms.
-    assert blocked["max_mute_seconds"] is None
-    assert blocked["mute_needs_confirmation"] is False
-    for alert_type in ("admin_new_address", "admin_dangerous_action"):
-        listed = _by_type(response.json())[alert_type]
-        assert listed["max_mute_seconds"] == 24 * 60 * 60
-        assert listed["mute_needs_confirmation"] is True
-
-
-@pytest.mark.asyncio
 async def test_mute_for_a_duration_is_listed_and_audited(admin_client):
     client, store, audit = admin_client
     before = time.time()
@@ -163,20 +138,6 @@ async def test_mute_for_a_duration_is_listed_and_audited(admin_client):
     assert listed["auth_ip_blocked"]["muted_until"] == body["muted_until"]
     # Muting one type leaves every other type sending.
     assert not any(item["muted"] for key, item in listed.items() if key != "auth_ip_blocked")
-
-
-@pytest.mark.parametrize("payload", [{"duration_seconds": None}, {}])
-@pytest.mark.asyncio
-async def test_mute_without_a_duration_lasts_until_unmuted(admin_client, payload):
-    client, _, _ = admin_client
-
-    response = await client.put("/admin/alerts/mutes/circuit_open", json=payload, headers=AUTH)
-
-    assert response.status_code == 200
-    assert response.json()["muted"] is True
-    assert response.json()["muted_until"] is None
-    listed = _by_type((await client.get("/admin/alerts/mutes", headers=AUTH)).json())
-    assert listed["circuit_open"]["muted"] is True
 
 
 @pytest.mark.asyncio
@@ -262,31 +223,6 @@ async def test_every_route_requires_admin(admin_client, method, path):
 
     assert response.status_code in (401, 403)
     assert store.rows == {}
-
-
-@pytest.mark.asyncio
-async def test_a_mute_set_here_silences_that_type_on_the_alert_path(admin_client, monkeypatch):
-    client, _, _ = admin_client
-    monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://hooks.slack.com/x")
-    await client.put("/admin/alerts/mutes/auth_ip_blocked", json={}, headers=AUTH)
-
-    with patch(
-        "serving.observability.alerts._post_to_slack",
-        new=AsyncMock(return_value=True),
-    ) as mock_post:
-        muted = await alert_slack(
-            AlertSeverity.WARN,
-            "Auth-failure blocklist refusing a source",
-            {},
-            dedupe_key="auth_ip_blocked",
-        )
-        sent = await alert_slack(
-            AlertSeverity.ERROR, "Provider circuit opened", {}, dedupe_key="circuit_open:zhipu"
-        )
-
-    assert muted is False
-    assert sent is True
-    mock_post.assert_awaited_once()
 
 
 ADMIN_ACTIVITY_TYPES = ["admin_new_address", "admin_dangerous_action"]

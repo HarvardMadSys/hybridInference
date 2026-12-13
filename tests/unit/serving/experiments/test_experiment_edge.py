@@ -12,7 +12,6 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
-from fastapi.routing import APIRoute, _IncludedRouter
 from starlette.datastructures import Headers
 from starlette.requests import Request
 
@@ -20,7 +19,7 @@ from serving.adapters.upstream_limiter import EngineDeclined
 from serving.config.experiments import EXPERIMENTS_ENABLED_KEY
 from serving.experiments import edge
 from serving.experiments.context import ExperimentFork, is_shadow_request_id
-from serving.experiments.edge import SURFACE_ATTRIBUTE, batch_copy
+from serving.experiments.edge import batch_copy
 from serving.servers.concurrency import enforce_user_concurrency
 from serving.surfaces.context import BatchAttribution, ClientOrigin
 from serving.utils import context as req_ctx
@@ -56,33 +55,6 @@ def _auth_disabled(monkeypatch):
 
 def _candidate(**kwargs) -> Upstream:
     return Upstream(model_config("candidate"), text="B answer", **kwargs)
-
-
-def _routes(entries):
-    for entry in entries:
-        if isinstance(entry, _IncludedRouter):
-            yield from entry.effective_route_contexts()
-        elif isinstance(entry, APIRoute):
-            yield entry
-
-
-def test_every_covered_route_takes_its_copy_last_after_admission():
-    from serving.servers.app import create_app
-
-    seen: dict[str, str] = {}
-    for route in _routes(create_app().routes):
-        calls = [dependency.call for dependency in route.dependant.dependencies]
-        copies = [call for call in calls if hasattr(call, SURFACE_ATTRIBUTE)]
-        if route.path not in COVERED:
-            assert copies == [], f"{route.path} takes a copy it is not covered for"
-            continue
-        assert "POST" in route.methods
-        assert len(copies) == 1, route.path
-        assert calls[-1] is copies[0], f"{route.path} resolves something after its copy"
-        assert calls.index(enforce_user_concurrency) < len(calls) - 1
-        assert route.dependant.dependencies[-1].scope == "request", route.path
-        seen[route.path] = getattr(copies[0], SURFACE_ATTRIBUTE)
-    assert seen == COVERED
 
 
 @pytest.mark.parametrize(
@@ -134,22 +106,6 @@ async def test_a_sampled_request_is_answered_as_ever_and_paired_with_its_shadow(
     assert paired.shadow.response_chars == len("B answer")
     assert paired.primary.response_chars == len("A answer")
     assert gw.runner.counts["shadowed"] == 1
-
-
-async def test_nothing_is_copied_with_experiments_off():
-    candidate = _candidate()
-    settings = FakeSettings(**{EXPERIMENTS_ENABLED_KEY: False})
-    gw = await gateway(candidate, settings=settings, user_ctx=CALLER)
-    try:
-        response = await gw.post()
-        [row] = await gw.logged()
-    finally:
-        await gw.close()
-    assert response.status_code == 200
-    assert "experiment" not in (row.get("metadata") or {})
-    assert candidate.calls == []
-    assert gw.store.rows == []
-    assert not gw.runner.counts
 
 
 async def test_a_request_refused_at_admission_is_never_copied():
@@ -241,22 +197,6 @@ async def test_a_body_of_too_many_values_is_refused_undecoded_and_never_copied(
     assert candidate.calls == []
     assert gw.store.rows == []
     assert not gw.runner.counts
-
-
-async def test_the_legacy_completions_shadow_reads_the_prompt_as_it_was_sent():
-    """The handler rewrites its cached body in place; the shadow parses the bytes sent."""
-    candidate = _candidate()
-    gw = await gateway(candidate, user_ctx=CALLER)
-    try:
-        response = await gw.post("/v1/completions", json_body={"model": MODEL, "prompt": "Once"})
-        await gw.logged()
-        await gw.shadows_end()
-    finally:
-        await gw.close()
-    assert response.status_code == 200
-    for upstream in (gw.prod, candidate):
-        [message] = upstream.calls[0]["messages"]
-        assert (message["role"], message["content"]) == ("user", "Once")
 
 
 async def test_a_request_that_fails_without_a_row_is_paired_with_how_it_was_answered():

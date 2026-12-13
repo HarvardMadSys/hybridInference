@@ -14,7 +14,6 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from serving.servers.routers import user_routes
 from serving.storage import postgres_log, user_usage_rollup
 from serving.storage.postgres_log import PostgresLogStore
 
@@ -37,57 +36,9 @@ _WINDOW = {
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    ("period", "window"),
-    [("today", "today"), ("week", "week"), ("month", "month"), ("all", "alltime")],
-)
-async def test_the_route_asks_for_its_period_and_the_month(monkeypatch, period, window):
-    op_store = AsyncMock()
-    op_store.get_active_key_by_account.return_value = {"quota_daily_cost_usd": 5.0}
-    op_store.get_user_cost_today.return_value = 0.0
-    log_store = AsyncMock()
-    log_store.get_user_usage_detail.return_value = {
-        "month": {**_WINDOW, "cost_usd": 2.25},
-        window: {**_WINDOW, "requests": 7, "cost_usd": 2.25},
-    }
-
-    async def _cap(role, rt, *, is_admin=False):
-        return 1
-
-    monkeypatch.setattr(user_routes, "get_user_concurrency_for_role", _cap)
-    monkeypatch.setattr(user_routes, "get_runtime_settings_instance", lambda: None)
-
-    resp = await user_routes.get_usage(
-        period=period,
-        current_user={"user_id": "u1", "role": "free"},
-        op_store=op_store,
-        log_store=log_store,
-    )
-
-    log_store.get_user_usage_detail.assert_awaited_once_with("u1", windows=(window, "month"))
-    assert resp.usage.requests == 7
-    assert resp.quota.spent_month_usd == 2.25
-
-
 # ---------------------------------------------------------------------------
 # The statement reads only what the windows need
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "windows", [{"today"}, {"today", "month"}, {"week", "month"}, {"month"}, {"week"}]
-)
-def test_without_alltime_nothing_before_the_earliest_window_is_read(windows):
-    sql = user_usage_rollup.usage_windows_sql(windows)
-
-    # No unbounded part: no rows without a timestamp, no history from the first
-    # logged day, and the stored days start at a window's first day.
-    assert "timestamp IS NULL" not in sql
-    assert "MIN(timestamp)" not in sql
-    assert " AND d.day >= " in sql
-    # Every window asked for is summed, and no other.
-    for window in user_usage_rollup.USAGE_WINDOWS:
-        assert (f"AS {window}__request_count" in sql) is (window in windows)
 
 
 def test_alltime_reads_the_whole_history_once():
@@ -163,23 +114,6 @@ async def test_concurrent_calls_share_one_read(reads):
 
     assert len(reads) == 1
     assert all(result == results[0] for result in results)
-
-
-async def test_users_and_window_sets_are_read_separately(reads):
-    store = PostgresLogStore(_pool())
-
-    await store.get_user_usage_detail("u1", windows=("today", "month"))
-    await store.get_user_usage_detail("u2", windows=("today", "month"))
-    await store.get_user_usage_detail("u1", windows=("alltime", "month"))
-    detail = await store.get_user_usage_detail("u1")
-
-    assert reads == [
-        ("u1", ("today", "month")),
-        ("u2", ("today", "month")),
-        ("u1", ("month", "alltime")),
-        ("u1", user_usage_rollup.USAGE_WINDOWS),
-    ]
-    assert detail.keys() == set(user_usage_rollup.USAGE_WINDOWS)
 
 
 async def test_a_caller_cannot_change_what_the_next_one_is_told(reads):

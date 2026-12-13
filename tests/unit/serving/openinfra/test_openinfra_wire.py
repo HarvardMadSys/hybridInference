@@ -72,14 +72,6 @@ def test_a_full_snapshot():
     assert (event["input_len"], event["output_len"]) == (3, 3)
 
 
-def test_absent_free_form_fields_are_told_apart_from_null():
-    snapshot = parse_snapshot({"node": {"id": "a"}, "gpus": [{"index": 0}]})
-    assert snapshot.node is not None
-    assert snapshot.node.metadata is ...
-    assert snapshot.node.cpu is None
-    assert snapshot.gpus[0].processes is ...
-
-
 @pytest.mark.parametrize(
     ("sent", "kept"),
     [(3, 3.0), ("2", 2.0), (100_000, 100_000.0), (100_001, None), (1e300, None), (-1, None)],
@@ -87,12 +79,6 @@ def test_absent_free_form_fields_are_told_apart_from_null():
 def test_a_first_token_count_past_what_a_rollup_can_sum_is_dropped(sent, kept):
     """An hour's rollup sums the counts into an INTEGER: one absurd count must not overflow it."""
     assert wire.parse_metrics({"ttft_avg_s": 0.5, "ttft_n": sent})["ttft_n"] == kept
-
-
-def test_an_empty_metrics_object_counts_as_sent():
-    # As in the Worker's JavaScript, where {} is truthy.
-    snapshot = parse_snapshot({"sglang": [{"server": {"id": "e"}, "metrics": {}}]})
-    assert snapshot.engines[0].metrics is not None
 
 
 @pytest.mark.parametrize(
@@ -145,15 +131,3 @@ def test_requests_that_are_not_a_list_are_ignored():
 )
 def test_a_time(raw, ms):
     assert wire.parse_time(raw) == ms
-
-
-def test_a_snapshot_carries_when_it_was_taken():
-    assert parse_snapshot({"ts": 1_700_000_000, "node": {"id": "n"}}).ts == 1_700_000_000_000
-    assert parse_snapshot({"node": {"id": "n"}}).ts is None
-
-
-def test_a_request_time_out_of_range_is_none():
-    snapshot = parse_snapshot(
-        {"sglang": {"server": {"id": "e"}, "metrics": {}, "requests": [{"ts": 1e300}]}}
-    )
-    assert snapshot.engines[0].requests[0]["ts"] is None

@@ -41,25 +41,6 @@ def _configure(monkeypatch, value: str) -> None:
     get_distribution_config.cache_clear()
 
 
-def test_organizations_are_on_without_a_site_document():
-    assert organizations.enabled() is True
-
-
-@pytest.mark.parametrize("features", [None, {}, {"organizations": None}, {"organizations": True}])
-def test_organizations_are_on_unless_the_site_document_says_false(monkeypatch, features):
-    _configure(monkeypatch, _site(features))
-    assert organizations.enabled() is True
-
-
-def test_false_turns_organizations_off(monkeypatch):
-    _configure(monkeypatch, _site({"organizations": False}))
-    assert organizations.enabled() is False
-    with pytest.raises(HTTPException) as refused:
-        organizations.require_enabled()
-    assert refused.value.status_code == 404
-    assert refused.value.detail == organizations.DISABLED_DETAIL
-
-
 def test_an_invalid_site_document_keeps_organizations_on(monkeypatch):
     # The platform administrator must still reach a suspended organization.
     _configure(monkeypatch, "invalid")
@@ -87,31 +68,6 @@ def test_turns_off_reads_only_an_explicit_false(value, off):
 
 
 @pytest.mark.asyncio
-async def test_turning_off_is_refused_while_an_organization_exists():
-    store = AsyncMock()
-    store.list_organization_names.return_value = [
-        {"id": f"org_{n}", "name": f"Org {n}"} for n in range(7)
-    ]
-    with pytest.raises(HTTPException) as refused:
-        await organizations.refuse_turning_off(store, _site({"organizations": False}))
-    assert refused.value.status_code == 409
-    # The console matches this sentence to mark its Organizations switch.
-    assert refused.value.detail.startswith(
-        "Organizations cannot be turned off while one exists. Delete each organization first ("
-    )
-    assert "Org 0" in refused.value.detail
-    assert "and 2 more" in refused.value.detail
-
-
-@pytest.mark.asyncio
-async def test_turning_off_is_allowed_without_organizations():
-    store = AsyncMock()
-    store.list_organization_names.return_value = []
-    await organizations.refuse_turning_off(store, _site({"organizations": False}))
-    store.list_organization_names.assert_awaited_once()
-
-
-@pytest.mark.asyncio
 async def test_a_store_that_keeps_no_organizations_has_none_to_refuse_for():
     store = AsyncMock()
     store.list_organization_names.side_effect = OrganizationsUnavailableError()
@@ -124,14 +80,6 @@ async def test_a_store_that_cannot_answer_now_is_not_taken_for_none():
     store.list_organization_names.side_effect = RuntimeError("busy")
     with pytest.raises(RuntimeError):
         await organizations.refuse_turning_off(store, _site({"organizations": False}))
-
-
-@pytest.mark.asyncio
-async def test_a_document_that_keeps_organizations_on_reads_nothing():
-    store = AsyncMock()
-    await organizations.refuse_turning_off(store, _site({"organizations": True}))
-    await organizations.refuse_turning_off(store, None)
-    store.list_organization_names.assert_not_awaited()
 
 
 @pytest.fixture

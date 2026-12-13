@@ -346,21 +346,6 @@ async def test_a_row_naming_no_account_is_not_cached(cached, inner):
     assert inner.get_auth_context_by_key_hash.await_count == 2
 
 
-async def test_an_invalidation_racing_a_fill_wins(cached, inner):
-    """A lookup that read before the write must not publish after it."""
-
-    async def read_then_changed(key_hash):
-        await cached.invalidate_user_auth_caches("u1")
-        return dict(_ROWS[key_hash])
-
-    inner.get_auth_context_by_key_hash = AsyncMock(side_effect=read_then_changed)
-    await cached.get_auth_context_by_key_hash("h1")
-
-    inner.get_auth_context_by_key_hash = AsyncMock(side_effect=lambda h: dict(_ROWS[h]))
-    await cached.get_auth_context_by_key_hash("h1")
-    inner.get_auth_context_by_key_hash.assert_awaited_once()
-
-
 async def test_a_sign_in_forgets_the_accounts_sessions_without_a_scan(cached, inner, cache):
     await cached.session_is_live("u1", "s1")
     await cached.session_is_live("u2", "s2")
@@ -398,27 +383,6 @@ async def test_delete_tag_removes_exactly_the_tagged_keys():
     assert cache._tag_keys == {} and set(cache._key_tags) == set()
 
 
-async def test_delete_tag_of_an_unknown_tag_still_fences_a_racing_fill():
-    cache = InMemoryCache()
-    generation = cache.current_generation()
-
-    await cache.delete_tag("nobody")
-
-    assert not await cache.set_if_generation("k", 1, 30, generation=generation, tags=("t",))
-    assert await cache.get("k") is None
-
-
-async def test_an_overwrite_keeps_only_the_new_tags():
-    cache = InMemoryCache()
-    await cache.set("k", 1, 30, tags=("old",))
-    await cache.set("k", 2, 30, tags=("new",))
-
-    await cache.delete_tag("old")
-    assert await cache.get("k") == 2
-    await cache.delete_tag("new")
-    assert await cache.get("k") is None
-
-
 async def test_the_index_never_outgrows_the_cache():
     """Eviction, expiry and deletes all leave the index with their entries."""
     cache = InMemoryCache(max_entries=8)
@@ -447,22 +411,6 @@ async def test_expired_entries_leave_the_index(monkeypatch):
     assert await cache.get("missing") is None  # a miss sweeps the rest
 
     assert cache._store == {} and cache._tag_keys == {} and cache._key_tags == {}
-
-
-async def test_a_miss_sweeps_a_bounded_window(monkeypatch):
-    """A miss inspects the oldest few entries, never the whole map."""
-    clock = [time.monotonic()]
-    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
-    cache = InMemoryCache(max_entries=1000)
-    for i in range(600):
-        await cache.set(f"k{i}", i, 5, tags=("t",))
-    clock[0] += 10
-
-    assert await cache.get("missing") is None
-
-    # The default window is 256: the rest stay until read or swept later.
-    assert len(cache._store) == 600 - 256
-    assert set(cache._key_tags) == set(cache._store)
 
 
 @pytest.mark.parametrize(

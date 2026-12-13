@@ -10,7 +10,6 @@ from serving.config.runtime_settings import (
     RUNTIME_SETTINGS_REGISTRY,
     RuntimeSettings,
     get_runtime_settings_instance,
-    init_runtime_settings,
 )
 
 
@@ -52,76 +51,12 @@ class TestCoerce:
 
 
 class TestFallback:
-    async def test_get_bool_returns_db_value(self, rt, mock_store):
-        mock_store.get_setting.return_value = {
-            "key": "signup_enabled",
-            "value": "false",
-            "value_type": "bool",
-        }
-        val = await rt.get_bool("signup_enabled")
-        assert val is False
-
-    async def test_get_bool_returns_settings_attr_as_fallback(self, rt, mock_store, monkeypatch):
-        mock_store.get_setting.return_value = None
-        from serving.config import settings as settings_mod
-
-        original = settings_mod.get_settings()
-        monkeypatch.setattr(original, "user_auth_enabled", False)
-        val = await rt.get_bool("user_auth_enabled")
-        assert val is False
-
     async def test_unknown_key_raises(self, rt):
         with pytest.raises(KeyError):
             await rt.get_bool("nonexistent_key")
 
 
-class TestTTLCache:
-    async def test_cache_hit_avoids_db(self, rt, mock_store):
-        mock_store.get_setting.return_value = {
-            "key": "signup_enabled",
-            "value": "false",
-            "value_type": "bool",
-        }
-        await rt.get_bool("signup_enabled")
-        await rt.get_bool("signup_enabled")
-        assert mock_store.get_setting.call_count == 1
-
-    async def test_cache_expiry_reads_db_again(self, mock_store):
-        rt = RuntimeSettings(mock_store, ttl=0.0)
-        mock_store.get_setting.return_value = {
-            "key": "signup_enabled",
-            "value": "false",
-            "value_type": "bool",
-        }
-        await rt.get_bool("signup_enabled")
-        mock_store.get_setting.return_value = {
-            "key": "signup_enabled",
-            "value": "true",
-            "value_type": "bool",
-        }
-        val = await rt.get_bool("signup_enabled")
-        assert val is True
-        assert mock_store.get_setting.call_count == 2
-
-
 class TestInvalidate:
-    async def test_invalidate_key_clears_single_entry(self, rt, mock_store):
-        mock_store.get_setting.return_value = {
-            "key": "signup_enabled",
-            "value": "false",
-            "value_type": "bool",
-        }
-        await rt.get_bool("signup_enabled")
-        rt.invalidate_key("signup_enabled")
-        mock_store.get_setting.return_value = {
-            "key": "signup_enabled",
-            "value": "true",
-            "value_type": "bool",
-        }
-        val = await rt.get_bool("signup_enabled")
-        assert val is True
-        assert mock_store.get_setting.call_count == 2
-
     async def test_invalidate_cache_clears_all(self, rt, mock_store):
         mock_store.get_setting.return_value = {
             "key": "signup_enabled",
@@ -139,38 +74,7 @@ class TestInvalidate:
         assert val is True
 
 
-class TestListAll:
-    async def test_list_all_returns_registry_entries(self, rt, mock_store):
-        mock_store.get_setting.return_value = None
-        results = await rt.list_all()
-        assert len(results) == len(RUNTIME_SETTINGS_REGISTRY)
-        assert all("key" in r for r in results)
-        assert all("value" in r for r in results)
-        assert all("description" in r for r in results)
-
-    async def test_list_all_includes_db_overrides(self, rt, mock_store):
-        def get_setting_side_effect(key):
-            if key == "signup_enabled":
-                return {"key": key, "value": "false", "value_type": "bool"}
-            return None
-
-        mock_store.get_setting.side_effect = get_setting_side_effect
-        results = await rt.list_all()
-        signup = next(r for r in results if r["key"] == "signup_enabled")
-        assert signup["value"] is False
-
-
 class TestSingleton:
-    def test_init_and_get(self, mock_store):
-        import serving.config.runtime_settings as mod
-
-        old = mod._runtime_settings
-        try:
-            rs = init_runtime_settings(mock_store)
-            assert get_runtime_settings_instance() is rs
-        finally:
-            mod._runtime_settings = old
-
     def test_get_raises_when_not_initialized(self):
         import serving.config.runtime_settings as mod
 

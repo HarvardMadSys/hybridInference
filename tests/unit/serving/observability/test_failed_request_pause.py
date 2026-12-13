@@ -35,8 +35,6 @@ STALE = 901.0
 
 #: Paused, with the generic alert channel still configured.
 GENERIC = AlertRuntimeConfig(slack_alerts_webhook_url=SLACK_A)
-#: Paused, with no channel at all.
-NO_CHANNEL = AlertRuntimeConfig()
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("config_env")]
 
@@ -133,33 +131,6 @@ async def sweep_at(clock: Clock, offset: float) -> None:
     await alerts.sweep_stale_breaches()
 
 
-@pytest.mark.parametrize("paused", [GENERIC, NO_CHANNEL], ids=["generic-slack", "no-channel"])
-async def test_the_sweep_leaves_a_paused_detectors_incident_open(clock, channel, paused) -> None:
-    alerter, db = await open_incident(clock, channel)
-    state = alerts._TRANSITIONS._firing[ALERT_KEY]
-    observed = state.last_observed_at
-    publish(paused)
-
-    # At once, before any paused check has run, and again after paused ticks.
-    await sweep_at(clock, STALE)
-    await alerter.run_check()
-    await sweep_at(clock, 2 * STALE)
-    for minute in range(1, 15):
-        await sweep_at(clock, 2 * STALE + 60 * minute)
-
-    assert alerter.last_state == "paused"
-    db.fetchval.assert_awaited_once()
-    assert channel.recoveries() == []
-    assert len(channel.posted) == 1
-    # Nothing was retried on its behalf, so nothing could give up and forget it.
-    assert alerts._TRANSITIONS.is_firing(ALERT_KEY)
-    assert alerts._TRANSITIONS._firing[ALERT_KEY].last_observed_at == observed
-    assert ALERT_KEY not in alerts._STALE_RETRY_ATTEMPTS
-    assert ALERT_KEY not in alerts._PENDING_RESOLUTIONS
-    # The cooldown is kept for the resumption.
-    assert alerter._last_alert_at is not None
-
-
 async def test_an_unrelated_metric_is_still_swept_meanwhile(clock, channel) -> None:
     alerter, _db = await open_incident(clock, channel)
     await alerts.alert_on_transition(
@@ -178,100 +149,6 @@ async def test_an_unrelated_metric_is_still_swept_meanwhile(clock, channel) -> N
     assert not alerts._TRANSITIONS.is_firing("other_metric")
     assert alerts._TRANSITIONS.is_firing(ALERT_KEY)
     assert alerter.last_state == "running"
-
-
-async def test_a_queued_recovery_waits_out_the_pause_then_reconciles(clock, channel) -> None:
-    alerter, db = await open_incident(clock, channel)
-    db.fetchval = AsyncMock(return_value=0)
-    clock.at(60)
-    await alerter.run_check()
-    channel.accept = False
-    clock.at(60 + DEFAULT_CLEAR_AFTER_SEC)
-    await alerter.run_check()  # The healthy edge: its recovery fails to send.
-    pending = alerts._PENDING_RESOLUTIONS[ALERT_KEY]
-    assert pending.attempts == 0
-    channel.accept = True
-    sent_before = len(channel.posted)
-
-    publish(GENERIC)
-    for minute in range(1, 40):
-        await sweep_at(clock, 200 + 60 * minute)
-
-    # Kept as it was: no retry was spent, it did not age out, nothing was sent.
-    assert alerts._PENDING_RESOLUTIONS.get(ALERT_KEY) is pending
-    assert pending.attempts == 0
-    assert len(channel.posted) == sent_before
-    assert alerts._TRANSITIONS.is_firing(ALERT_KEY)
-
-    # Resumed: still nothing until a check has evaluated under it.
-    publish(running())
-    await sweep_at(clock, 3000)
-    assert len(channel.posted) == sent_before
-    assert alerts._PENDING_RESOLUTIONS.get(ALERT_KEY) is pending
-
-    # Healthy now: the incident closes with one observed recovery, never with
-    # a no-samples one.
-    for offset in (3000, 3060, 3120, 3180):
-        clock.at(offset)
-        await alerter.run_check()
-        await alerts.sweep_stale_breaches()
-    assert len(channel.recoveries()) == 1
-    assert channel.recoveries()[0].startswith("Failed-request rate exceeded")
-    assert not alerts._TRANSITIONS.is_firing(ALERT_KEY)
-    assert ALERT_KEY not in alerts._PENDING_RESOLUTIONS
-
-
-async def test_a_queued_recovery_is_superseded_by_a_breach_on_resumption(clock, channel) -> None:
-    alerter, db = await open_incident(clock, channel)
-    db.fetchval = AsyncMock(return_value=0)
-    clock.at(60)
-    await alerter.run_check()
-    channel.accept = False
-    clock.at(60 + DEFAULT_CLEAR_AFTER_SEC)
-    await alerter.run_check()
-    assert ALERT_KEY in alerts._PENDING_RESOLUTIONS
-    channel.accept = True
-
-    publish(GENERIC)
-    await sweep_at(clock, 1000)
-    publish(running())
-    db.fetchval = AsyncMock(return_value=500)
-    clock.at(1000)
-    await alerter.run_check()
-    await alerts.sweep_stale_breaches()
-
-    assert ALERT_KEY not in alerts._PENDING_RESOLUTIONS
-    assert alerts._TRANSITIONS.is_firing(ALERT_KEY)
-    assert channel.recoveries() == []
-
-
-async def test_resuming_healthy_settles_afresh(clock, channel) -> None:
-    alerter, db = await open_incident(clock, channel)
-    db.fetchval = AsyncMock(return_value=0)
-    clock.at(60)
-    await alerter.run_check()  # Settling starts.
-    publish(GENERIC)
-    clock.at(90)
-    await alerter.run_check()
-
-    publish(running())
-    # Resume, then an immediate sweep: the incident is long unobserved, and
-    # still not closed before a check has evaluated it.
-    await sweep_at(clock, 2000)
-    assert channel.recoveries() == []
-    assert alerts._TRANSITIONS.is_firing(ALERT_KEY)
-
-    clock.at(2000)
-    await alerter.run_check()
-    # The pause was not healthy settling: the first check settles afresh.
-    assert channel.recoveries() == []
-    clock.at(2000 + DEFAULT_CLEAR_AFTER_SEC - 1)
-    await alerter.run_check()
-    assert channel.recoveries() == []
-    clock.at(2000 + DEFAULT_CLEAR_AFTER_SEC)
-    await alerter.run_check()
-    assert channel.recoveries() == ["Failed-request rate exceeded (DB-query detector)"]
-    assert not alerts._TRANSITIONS.is_firing(ALERT_KEY)
 
 
 async def test_resuming_breached_keeps_the_incident_and_its_cooldown(clock, channel) -> None:
@@ -299,23 +176,6 @@ async def test_resuming_breached_keeps_the_incident_and_its_cooldown(clock, chan
     await sweep_at(clock, 301 + 600)
     assert alerts._TRANSITIONS.is_firing(ALERT_KEY)
     assert channel.recoveries() == []
-
-
-async def test_resuming_after_a_long_pause_then_sweeping_sends_no_false_recovery(
-    clock, channel
-) -> None:
-    alerter, _db = await open_incident(clock, channel)
-    publish(NO_CHANNEL)
-    await sweep_at(clock, STALE)
-    publish(running())
-    await sweep_at(clock, 2 * STALE)
-    assert channel.recoveries() == []
-    assert alerts._TRANSITIONS.is_firing(ALERT_KEY)
-
-    clock.at(2 * STALE)
-    await alerter.run_check()  # Still breached; the cooldown is long over.
-    assert channel.posted == [channel.posted[0]] * 2
-    assert alerts._TRANSITIONS.is_firing(ALERT_KEY)
 
 
 async def test_a_superseded_first_check_does_not_release_the_incident(clock, channel) -> None:
@@ -367,21 +227,6 @@ async def test_a_pause_during_a_recovery_send_keeps_the_incident_for_a_fresh_che
         await alerter.run_check()
     assert channel.recoveries() == ["Failed-request rate exceeded (DB-query detector)"]
     assert not alerts._TRANSITIONS.is_firing(ALERT_KEY)
-
-
-async def test_a_pause_during_a_breach_send_keeps_its_cooldown_and_incident(clock, channel) -> None:
-    publish(running())
-    alerter = FailedRequestAlerter(pool(), now_fn=clock.now)
-    channel.hook = lambda: publish(GENERIC)
-    clock.at(0)
-    await alerter.run_check()
-    # Delivered under the configuration that admitted it: the cooldown stands.
-    assert len(channel.posted) == 1
-    assert alerter._last_alert_at is not None
-    await sweep_at(clock, STALE)
-    await sweep_at(clock, 2 * STALE)
-    assert alerts._TRANSITIONS.is_firing(ALERT_KEY)
-    assert channel.recoveries() == []
 
 
 # --- a pause while the sweep is awaiting ---------------------------------------

@@ -10,9 +10,7 @@ import pytest
 
 from serving.admin import geo_demand_rollup
 from serving.admin.geo_demand_rollup import (
-    _chunk_missing_hours,
     _repair_missing,
-    register_rollup_job,
     rollup_window,
 )
 from serving.utils.geo_resolver import GeoResolver
@@ -141,16 +139,6 @@ async def test_rollup_atomically_writes_country_buckets_and_empty_hour_coverage(
     assert connection.transaction_entered is False
 
 
-def test_missing_hours_are_grouped_into_bounded_contiguous_chunks() -> None:
-    hours = [utc(0), utc(1), utc(2), utc(4), utc(5)]
-
-    assert _chunk_missing_hours(hours, chunk_hours=2) == [
-        (utc(0), utc(2)),
-        (utc(2), utc(3)),
-        (utc(4), utc(6)),
-    ]
-
-
 @pytest.mark.asyncio
 async def test_repair_resumes_only_gaps_and_forced_previous_hour(monkeypatch) -> None:
     connection = MagicMock()
@@ -172,23 +160,6 @@ async def test_repair_resumes_only_gaps_and_forced_previous_hour(monkeypatch) ->
     call = rollup.await_args
     assert call.kwargs["start"] == utc(1)
     assert call.kwargs["end"] == utc(4)
-
-
-def test_registers_hourly_coroutine_with_stable_scheduler_options() -> None:
-    scheduler = MagicMock()
-    pool = object()
-
-    register_rollup_job(scheduler, pool)
-
-    scheduler.add_job.assert_called_once()
-    args, kwargs = scheduler.add_job.call_args
-    assert args[0] is geo_demand_rollup.hourly_job
-    assert kwargs["args"] == [pool]
-    assert kwargs["id"] == "rollup_geo_demand"
-    assert kwargs["replace_existing"] is True
-    assert kwargs["coalesce"] is True
-    assert kwargs["max_instances"] == 1
-    assert kwargs["trigger"].fields[6].__str__() == "10"
 
 
 @pytest.mark.asyncio

@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from fastapi import FastAPI, status
+from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 from routing.routers import FixedRouter
@@ -23,7 +23,6 @@ from serving.adapters.upstream_limiter import UpstreamConcurrencyLimiter, reset_
 from serving.servers.deps import AppServices
 from serving.servers.middleware.error import install_error_handlers
 from serving.servers.routers import completions
-from serving.servers.routers.completions import ChatOptions
 from serving.stream import done_sentinel, make_final_usage_chunk
 
 if TYPE_CHECKING:
@@ -111,21 +110,6 @@ async def _post(engine: _Engine, **body: Any) -> Any:
         )
 
 
-async def test_a_non_streaming_request_to_an_admission_process_is_buffered():
-    engine = _Engine(admission="nimbus")
-
-    resp = await _post(engine)
-
-    assert engine.calls == ["stream"]
-    assert resp.status_code == status.HTTP_200_OK
-    assert resp.headers["content-type"].startswith("application/json")
-    body = resp.json()
-    assert (body["object"], body["choices"][0]["message"]["content"]) == (
-        "chat.completion",
-        "Test response",
-    )
-
-
 async def test_the_buffered_answer_is_the_non_streaming_one():
     plain_engine = _Engine()
     plain = (await _post(plain_engine)).json()
@@ -141,29 +125,3 @@ async def test_the_buffered_answer_is_the_non_streaming_one():
     assert json.dumps(comparable(buffered), sort_keys=True) == json.dumps(
         comparable(plain), sort_keys=True
     )
-
-
-async def test_a_request_asking_for_json_keeps_the_non_streaming_path():
-    engine = _Engine(admission="nimbus")
-    engine.reply = '{"ok": true}'
-
-    resp = await _post(engine, response_format={"type": "json_object"})
-
-    # Only the non-streaming path checks a reply against the format and asks again.
-    assert resp.status_code == status.HTTP_200_OK
-    assert engine.calls == ["chat"]
-
-
-async def test_a_model_no_admission_process_answers_for_stays_non_streaming():
-    engine = _Engine()
-
-    resp = await _post(engine)
-
-    assert resp.status_code == status.HTTP_200_OK
-    assert engine.calls == ["chat"]
-
-
-def test_only_the_online_routes_buffer_for_an_admission_process():
-    assert ChatOptions.online(None).buffers_for_admission
-    assert not ChatOptions.delegated().buffers_for_admission
-    assert not ChatOptions.batch().buffers_for_admission

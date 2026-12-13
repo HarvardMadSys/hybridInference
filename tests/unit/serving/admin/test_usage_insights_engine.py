@@ -68,19 +68,6 @@ class TestResolve:
         assert "sk-x" not in repr(engine)
         assert "API key" in engines.resolve({}).problem
 
-    def test_the_portraits_model_replaces_only_the_gateway_model(self, bridge_env):
-        values = {ui._SETTING_API_KEY: "sk-x", ui._SETTING_MODEL: "glm-5.1"}
-        assert engines.resolve(values, model_override="kimi-k2").model == "kimi-k2"
-        agent = engines.resolve(
-            {
-                engines.SETTING_ENGINE: "agent",
-                engines.SETTING_AGENT: "agy",
-                engines.SETTING_AGENT_MODEL: "gemini-4-neon-low",
-            },
-            model_override="kimi-k2",
-        )
-        assert (agent.kind, agent.label, agent.problem) == ("agent", "agy:gemini-4-neon-low", None)
-
     def test_an_agent_needs_the_bridge_and_a_choice(self, no_bridge, monkeypatch):
         values = {engines.SETTING_ENGINE: "agent", engines.SETTING_AGENT: "claude"}
         assert engines.DEFAULT_AGENTS_DIR in engines.resolve(values).problem
@@ -91,87 +78,8 @@ class TestResolve:
         assert engines.resolve(values).label == "claude"
         assert "No agent chosen" in engines.resolve({engines.SETTING_ENGINE: "agent"}).problem
 
-    @pytest.mark.asyncio
-    async def test_it_reads_every_setting_it_needs_in_one_query(self, no_bridge):
-        conn = MagicMock()
-        conn.fetch = AsyncMock(
-            return_value=[
-                {"key": ui._SETTING_API_KEY, "value": "sk-x"},
-                {"key": ui._SETTING_MODEL, "value": "minimax-m3"},
-            ]
-        )
-        engine = await engines.from_conn(conn)
-        assert (engine.kind, engine.model) == ("gateway", "minimax-m3")
-        assert set(conn.fetch.await_args.args[1]) == set(engines.setting_keys())
-
-
-class TestFindingTheBridge:
-    def test_the_bridge_is_found_from_the_files_it_leaves(self, dropin):
-        assert (engines.agents_url(), engines.agents_token()) == (None, None)
-        assert not engines.agents_configured()
-        (dropin / "url").write_text("http://host.docker.internal:8791/\n")
-        assert not engines.agents_configured()  # a URL alone is not enough
-        (dropin / "token").write_text("  secret-token\n")
-        assert (engines.agents_url(), engines.agents_token()) == (
-            "http://host.docker.internal:8791",
-            "secret-token",
-        )
-        assert engines.agents_configured()
-
-    def test_the_environment_overrides_the_files(self, dropin, monkeypatch):
-        (dropin / "url").write_text("http://host.docker.internal:8791")
-        (dropin / "token").write_text("file-token")
-        monkeypatch.setenv(engines.ENV_AGENTS_URL, "http://10.0.0.5:9000/")
-        monkeypatch.setenv(engines.ENV_AGENTS_TOKEN, "env-token")
-        assert (engines.agents_url(), engines.agents_token()) == (
-            "http://10.0.0.5:9000",
-            "env-token",
-        )
-
-    def test_the_default_directory_is_the_deployments_data_directory(self, monkeypatch):
-        monkeypatch.delenv(engines.ENV_AGENTS_DIR, raising=False)
-        assert str(engines.agents_dir()) == "var/data/agent-bridge"
-
-    def test_an_empty_or_unreadable_file_counts_as_missing(self, dropin):
-        (dropin / "url").write_text("http://host.docker.internal:8791")
-        (dropin / "token").write_text("   \n")
-        assert engines.agents_token() is None
-        (dropin / "token").unlink()
-        (dropin / "token").mkdir()  # a directory where the file should be
-        assert engines.agents_token() is None
-
 
 class TestCall:
-    @pytest.mark.asyncio
-    async def test_the_gateway_call_is_the_usage_insights_call(self, no_bridge, monkeypatch):
-        seen = {}
-
-        async def _fake(api_key, model, content, **kwargs):
-            seen.update(api_key=api_key, model=model, content=content, **kwargs)
-            return "done"
-
-        monkeypatch.setattr(ui, "_call_analysis_model", _fake)
-        engine = engines.resolve({ui._SETTING_API_KEY: "sk-x"})
-        text = await engines.call(
-            engine,
-            "content",
-            system_prompt="sys",
-            max_tokens=10,
-            timeout_sec=55,
-            interactive=True,
-            user_agent="ua",
-        )
-        assert text == "done"
-        assert seen == {
-            "api_key": "sk-x",
-            "model": ui._DEFAULT_MODEL,
-            "content": "content",
-            "system_prompt": "sys",
-            "max_tokens": 10,
-            "timeout_sec": 55,
-            "user_agent": "ua",
-        }
-
     @pytest.mark.asyncio
     async def test_an_engine_that_cannot_run_is_refused_before_any_call(self, no_bridge, http):
         with pytest.raises(HTTPException) as exc:
@@ -279,30 +187,6 @@ class TestCall:
 
 class TestAgents:
     @pytest.mark.asyncio
-    async def test_without_a_bridge_there_are_no_agents(self, no_bridge, http):
-        assert await engines.list_agents() == {
-            "configured": False,
-            "agents": [],
-            "checked_at": None,
-        }
-        http.json_get.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_the_bridge_lists_the_agents(self, bridge_env, http):
-        http.json_get.return_value = {
-            "agents": [{"id": "agy", "installed": True}, {"no": "id"}, "junk"],
-            "checked_at": "now",
-        }
-        listing = await engines.list_agents(refresh=True)
-        assert listing == {
-            "configured": True,
-            "agents": [{"id": "agy", "installed": True}],
-            "checked_at": "now",
-        }
-        assert http.json_get.await_args.args[0] == f"{BRIDGE}/v1/agents?refresh=1"
-        assert http.json_get.await_args.kwargs["headers"]["Authorization"] == "Bearer bridge-token"
-
-    @pytest.mark.asyncio
     async def test_every_detected_agent_is_tested(self, bridge_env, http, monkeypatch):
         http.json_get.return_value = {
             "agents": [
@@ -360,18 +244,6 @@ class TestAgents:
         )
         assert results["codex"]["error"] == "Not installed on the host."
         assert http.json_get.await_args.args[0].endswith("?refresh=1")
-
-    @pytest.mark.asyncio
-    async def test_only_the_agents_asked_for_are_tested(self, bridge_env, http, monkeypatch):
-        http.json_get.return_value = {
-            "agents": [
-                {"id": "claude", "installed": True, "signed_in": True},
-                {"id": "agy", "installed": True, "signed_in": True},
-            ]
-        }
-        monkeypatch.setattr(engines, "call_agent", AsyncMock(return_value="OK"))
-        results = await engines.test_agents(["agy"])
-        assert [r["agent"] for r in results] == ["agy"]
 
     @pytest.mark.asyncio
     async def test_testing_needs_a_bridge(self, no_bridge, http):

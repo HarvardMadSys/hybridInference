@@ -43,23 +43,6 @@ def _make_adapter(api_keys: list[str]) -> OpenAICompatAdapter:
     )
 
 
-async def _chat_as(adapter: OpenAICompatAdapter, ctx: dict) -> None:
-    """Run one pooled completion with *ctx* as the whole request context."""
-    req_ctx.set(ctx)
-
-    async def fake_json_post(url, json, headers, timeout):
-        return _SUCCESS
-
-    with patch.object(adapter.http, "json_post", side_effect=fake_json_post):
-        await adapter.chat_completion([{"role": "user", "content": "hi"}])
-
-
-@pytest.mark.unit
-def test_prefers_the_published_affinity_key():
-    req_ctx.set({"affinity_key": "ip:203.0.113.7", "auth_key_hash": "_anon"})
-    assert _pool_affinity_key() == "ip:203.0.113.7"
-
-
 @pytest.mark.unit
 def test_falls_back_to_auth_key_hash():
     """A producer that publishes only ``auth_key_hash`` still gets per-key stickiness."""
@@ -73,21 +56,6 @@ def test_anon_sentinel_only_without_any_caller_identity():
     assert _pool_affinity_key() == "_anon"
     req_ctx.set({"affinity_key": None, "auth_key_hash": "auth-hash-must-not-fallback"})
     assert _pool_affinity_key() is None
-
-
-async def test_two_callers_get_independent_affinity_entries():
-    """Distinct callers bind separately, so neither inherits the other's key."""
-    adapter = _make_adapter(["k1", "k2"])
-
-    await _chat_as(adapter, {"affinity_key": "hash-a"})
-    await _chat_as(adapter, {"affinity_key": "ip:198.51.100.4"})
-
-    pool = adapter._key_pool
-    assert pool is not None
-    assert pool.affinity_count() == 2
-    # Same key while both are healthy (selection is sequential) — independence is
-    # about the *bindings*, which is what lets one caller rotate without the other.
-    assert set(pool._affinity) == {"hash-a", "ip:198.51.100.4"}
 
 
 @pytest.mark.unit

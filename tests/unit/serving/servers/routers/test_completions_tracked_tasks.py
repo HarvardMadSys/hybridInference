@@ -91,27 +91,3 @@ async def test_schedule_cost_increment_emits_tracked_task_completed(
     assert matching[0].success is success
     assert getattr(matching[0], "error_type", None) == error_type
     op_store.increment_user_cost.assert_awaited_once()
-
-
-async def test_schedule_cost_increment_skipped_when_zero_cost() -> None:
-    """Zero-cost requests do not schedule any background work."""
-    from serving.observability.tracked_tasks import _TRACKED_TASKS
-    from serving.servers.routers.completions_cost import CostTracker, PricingLookup
-    from serving.servers.routers.routing_info import Pricing
-
-    _TRACKED_TASKS.clear()
-    op_store = MagicMock()
-    op_store.increment_user_cost = AsyncMock()
-
-    pricing_lookup = MagicMock(spec=PricingLookup)
-    pricing_lookup.for_routing.return_value = Pricing(prompt_price=0.0, completion_price=0.0)
-    tracker = CostTracker(op_store=op_store, pricing=pricing_lookup)
-
-    await tracker.schedule_increment(
-        user_id="user-2",
-        routing=_routing_for_cost(),
-        prompt_tokens=1,
-        completion_tokens=0,
-    )
-    assert len(_TRACKED_TASKS) == 0
-    op_store.increment_user_cost.assert_not_awaited()

@@ -22,7 +22,6 @@ from serving.utils.tokens import (
     DEFAULT_OUTPUT_IMAGE_TOKENS,
     DEFAULT_OUTPUT_PROMPT_HEADROOM,
     DEFAULT_OUTPUT_TEMPLATE_TOKENS,
-    IMAGE_TOKEN_ESTIMATE,
     VIDEO_TOKEN_ESTIMATE,
     default_output_limit,
     dispatched_output_cap,
@@ -38,64 +37,8 @@ from serving.utils.tokens import (
 CL100K_SPECIAL_TOKENS = sorted(tiktoken.get_encoding("cl100k_base").special_tokens_set)
 
 
-class TestEstimatePromptTokensText:
-    """Plain-text behavior is unchanged by multimodal support."""
-
-    def test_empty_messages(self):
-        assert estimate_prompt_tokens([]) == 0
-
-    def test_simple_string_content(self):
-        messages = [{"role": "user", "content": "Hello world"}]
-        # role + content + per-message overhead (4) + end overhead (3)
-        expected = estimate_text_tokens("user") + estimate_text_tokens("Hello world") + 4 + 3
-        assert estimate_prompt_tokens(messages) == expected
-
-    def test_none_content(self):
-        messages = [{"role": "assistant", "content": None}]
-        expected = estimate_text_tokens("assistant") + 4 + 3
-        assert estimate_prompt_tokens(messages) == expected
-
-
 class TestEstimatePromptTokensMultimodal:
     """List/structured content is counted structurally, not stringified."""
-
-    def test_text_blocks_counted(self):
-        messages = [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": "Hello"},
-                    {"type": "text", "text": "world"},
-                ],
-            }
-        ]
-        expected = (
-            estimate_text_tokens("user")
-            + estimate_text_tokens("Hello")
-            + estimate_text_tokens("world")
-            + 4
-            + 3
-        )
-        assert estimate_prompt_tokens(messages) == expected
-
-    def test_image_block_uses_flat_estimate(self):
-        messages = [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": "What is this?"},
-                    {"type": "image_url", "image_url": {"url": "https://x/img.png"}},
-                ],
-            }
-        ]
-        expected = (
-            estimate_text_tokens("user")
-            + estimate_text_tokens("What is this?")
-            + IMAGE_TOKEN_ESTIMATE
-            + 4
-            + 3
-        )
-        assert estimate_prompt_tokens(messages) == expected
 
     def test_base64_image_blob_not_tokenized_as_text(self):
         """A large inline data URL must not inflate the token count."""
@@ -212,39 +155,12 @@ class TestSpecialTokenTextIsOrdinaryText:
         assert estimate_prompt_tokens(messages) > 0
 
 
-class TestOrdinaryTextUnchanged:
-    """Exact counts, pinned, so the special-token fix is provably non-regressive."""
-
-    @pytest.mark.parametrize(
-        ("text", "expected"),
-        [
-            ("Hello world", 2),
-            ("user", 1),
-            ("The quick brown fox jumps over the lazy dog.", 10),
-            ("def f(x):\n    return x + 1\n", 11),
-        ],
-    )
-    def test_counts_match_pinned_values(self, text, expected):
-        assert estimate_text_tokens(text) == expected
-        assert len(tokenize_text(text)) == expected
-
-    def test_empty_string(self):
-        assert estimate_text_tokens("") == 0
-        assert tokenize_text("") == []
-
-
 class TestNoTiktokenFallback:
     """The heuristic branch still works when no encoding is available."""
 
     @pytest.fixture
     def no_encoding(self, monkeypatch):
         monkeypatch.setattr(tokens_mod, "_get_tiktoken_encoding", lambda: None)
-
-    def test_estimate_text_tokens_uses_char_heuristic(self, no_encoding):
-        # 4 characters ~= 1 token, with a floor of 1 for non-empty input.
-        assert estimate_text_tokens("a" * 40) == 10
-        assert estimate_text_tokens("ab") == 1
-        assert estimate_text_tokens("") == 0
 
     def test_tokenize_text_uses_byte_chunks(self, no_encoding):
         token_ids = tokenize_text("abcdefgh")

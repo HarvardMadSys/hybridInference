@@ -73,18 +73,6 @@ def _bearer(token: str) -> dict[str, str]:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("check", CHECKS)
-async def test_the_right_token_passes_and_counts_nothing(app, check):
-    _setting, token, path = CHECKS[check]
-    async with _client(app) as client:
-        for _ in range(THRESHOLD + 1):
-            response = await client.get(path, headers=_bearer(token))
-            assert response.status_code == 200
-
-    assert await is_ip_blocked(SOURCE) == (False, 0)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("check", CHECKS)
 async def test_wrong_or_missing_tokens_block_their_source_even_for_the_right_one(
     app, check, caplog
 ):

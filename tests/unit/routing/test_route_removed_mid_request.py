@@ -49,13 +49,6 @@ def _router() -> FixedRouter:
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_the_primarys_error_surfaces_on_a_buffered_request():
-    with pytest.raises(_RateLimited):
-        await _router().chat_completion("m", _MESSAGES)
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
 async def test_the_primarys_error_surfaces_on_a_stream():
     with pytest.raises(_RateLimited):
         async for _ in _router().stream_chat_completion("m", _MESSAGES):

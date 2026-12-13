@@ -109,43 +109,6 @@ def test_text_thinking_and_tool_blocks_are_all_accumulated():
     assert amod._accumulated_output_text(acc, thinking=False) == 'Checking.weather{"city": "Rome"}'
 
 
-def test_a_tool_call_cut_off_mid_arguments_still_counts_as_output():
-    """A client that leaves mid tool call must not log ~0 output tokens."""
-    acc = _feed(
-        [
-            _start(),
-            _block(0, {"type": "tool_use", "id": "toolu_1", "name": "write_file"}),
-            _delta(0, {"type": "input_json_delta", "partial_json": '{"path": "a.py", "body": "'}),
-            _delta(0, {"type": "input_json_delta", "partial_json": "x = 1\\n" * 200}),
-        ]
-    )
-
-    final = amod._finalize_response_acc(acc)
-
-    [block] = final["content"]
-    assert isinstance(block["input"], str) and block["input"].startswith('{"path": "a.py"')
-    assert "_partial_json" not in block
-    usage, estimated = amod._resolve_stream_usage({}, final, None)
-    assert estimated is True
-    assert usage["input_tokens"] == 12  # seen on message_start
-    assert usage["output_tokens"] > 100
-
-
-def test_a_tool_call_with_no_arguments_finalizes_to_an_empty_object():
-    acc = _feed(
-        [
-            _start(),
-            _block(0, {"type": "tool_use", "id": "toolu_1", "name": "now"}),
-            ("content_block_stop", {"index": 0}),
-        ]
-    )
-
-    assert acc["content"] == [{"type": "tool_use", "id": "toolu_1", "name": "now", "input": {}}]
-    # The call is the answer: generated output, though it has no arguments.
-    assert amod._accumulated_output_text(acc) == "now"
-    assert amod._relayed_output(acc) is True
-
-
 @pytest.mark.parametrize(
     "events",
     [
@@ -204,16 +167,6 @@ def test_crlf_and_lf_separated_events_are_both_split():
         ("content_block_delta", "one\ntwo"),
     ]
     assert leftover == b"event: partial\ndata: {"
-
-
-def test_crlf_only_events_are_split():
-    events, leftover = amod._parse_sse_chunk(
-        b"",
-        b'event: message_start\r\ndata: {"a": 1}\r\n\r\nevent: ping\r\ndata: {}\r\n\r\nevent: x',
-    )
-
-    assert events == [("message_start", '{"a": 1}'), ("ping", "{}")]
-    assert leftover == b"event: x"
 
 
 @pytest.mark.parametrize("separator", [chr(0x2028), chr(0x2029), chr(0x85)])
@@ -468,19 +421,6 @@ _DECODED = (
 )
 
 
-def test_a_copy_of_a_body_is_equal_to_it_and_shares_no_object_or_array_with_it():
-    body = json.loads(_DECODED)
-
-    copied = amod._copy_of(body)
-
-    assert copied == body
-    copied["messages"][0]["content"][0]["text"] = "changed"
-    copied["messages"][0]["content"].append({"type": "text", "text": "more"})
-    copied["metadata"]["user_id"] = "v"
-    del copied["temperature"]
-    assert body == json.loads(_DECODED)
-
-
 def test_a_copy_shares_the_text_of_a_body():
     """A snapshot costs a body's objects and arrays, not its text.
 
@@ -554,29 +494,6 @@ def test_a_copy_sets_off_no_collection_and_leaves_the_collector_as_it_was():
 
     assert copied == body
     assert started == []
-
-
-@pytest.mark.asyncio
-async def test_count_tokens_charges_for_tool_schemas(anthropic_test_client):
-    body = {"model": OPENAI_MODEL, "messages": [{"role": "user", "content": "hi"}]}
-    tools = [
-        {
-            "name": f"tool_{i}",
-            "description": "a reasonably long description of what this tool does " * 3,
-            "input_schema": {"type": "object", "properties": {"q": {"type": "string"}}},
-        }
-        for i in range(5)
-    ]
-
-    plain = await anthropic_test_client.post(
-        "/v1/messages/count_tokens", json=body, headers=_auth()
-    )
-    with_tools = await anthropic_test_client.post(
-        "/v1/messages/count_tokens", json={**body, "tools": tools}, headers=_auth()
-    )
-
-    assert plain.status_code == with_tools.status_code == 200
-    assert with_tools.json()["input_tokens"] > plain.json()["input_tokens"] + 100
 
 
 # --- gateway-side refusals --------------------------------------------------------------

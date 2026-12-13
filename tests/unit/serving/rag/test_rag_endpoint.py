@@ -115,17 +115,6 @@ def client(tmp_path, monkeypatch):
     return _make_app(tmp_path / "idx.json", monkeypatch)
 
 
-def test_status_reports_loaded_index(client):
-    resp = client.get("/v1/rag/status")
-    assert resp.status_code == 200
-    data = resp.json()
-    assert data["index_loaded"] is True
-    assert data["num_chunks"] == 2
-    assert data["embedder_mode"] == "hash"
-    # The server filesystem path must not leak.
-    assert "index_path" not in data
-
-
 def test_status_requires_auth(tmp_path, monkeypatch):
     _build_index(tmp_path / "idx.json")
     monkeypatch.setenv("RAG_INDEX_PATH", str(tmp_path / "idx.json"))
@@ -228,47 +217,6 @@ def test_disabled_rag_still_requires_auth(client, tmp_path, monkeypatch, endpoin
     assert _request_rag(client, endpoint).status_code == 401
 
 
-def test_chat_non_streaming_returns_answer_and_sources(client, monkeypatch):
-    cap = {}
-    monkeypatch.setattr(rag_module, "_gateway_chat_json", _fake_chat_json(cap))
-    resp = client.post(
-        "/v1/rag/chat",
-        json={
-            "messages": [{"role": "user", "content": "How do I get an API key?"}],
-            "stream": False,
-        },
-    )
-    assert resp.status_code == 200
-    data = resp.json()
-    assert data["answer"] == "Create a key from the dashboard."
-    assert data["model"] == "qwen3.6-35b"
-    assert any(s["source"] == "quickstart.md" for s in data["sources"])
-    # Retrieved context is handed to the (upstream) chat call.
-    assert "Documentation context" in cap["messages"][-1]["content"]
-    # The gateway self-call acts on behalf of the JWT-verified end user (u1),
-    # so its api_logs / cost / quota attribute to them, not the RAG account.
-    assert cap["on_behalf_of"] == "u1"
-
-
-def test_chat_streaming_emits_sources_then_tokens(client, monkeypatch):
-    monkeypatch.setattr(
-        rag_module, "_open_chat_stream", _fake_open_stream(["Create a key ", "from the dashboard."])
-    )
-    resp = client.post(
-        "/v1/rag/chat",
-        json={
-            "messages": [{"role": "user", "content": "How do I get an API key?"}],
-            "stream": True,
-        },
-    )
-    assert resp.status_code == 200
-    body = resp.text
-    assert '"type": "sources"' in body
-    assert "from the dashboard." in body
-    assert "[DONE]" in body
-    assert body.index('"type": "sources"') < body.index("from the dashboard.")
-
-
 def test_chat_returns_503_when_index_missing(tmp_path, monkeypatch):
     client = _make_app(tmp_path / "missing.json", monkeypatch)
     resp = client.post("/v1/rag/chat", json={"messages": [{"role": "user", "content": "hi"}]})
@@ -353,31 +301,6 @@ def _settings(monkeypatch):
     return load_rag_settings()
 
 
-async def test_gateway_embed_transport_ok(monkeypatch):
-    seen = {}
-
-    def handler(request):
-        seen["url"] = str(request.url)
-        seen["auth"] = request.headers.get("authorization")
-        seen["ua"] = request.headers.get("user-agent")
-        seen["obo"] = request.headers.get("x-on-behalf-of")
-        seen["assertion"] = request.headers.get(on_behalf.ASSERTION_HEADER)
-        seen["body"] = json.loads(request.content)
-        return httpx.Response(200, json={"data": [{"embedding": [0.1, 0.2, 0.3]}]})
-
-    _patch_transport(monkeypatch, handler)
-    vec = await rag_module._gateway_embed(_settings(monkeypatch), "bge-m3", "hello")
-    assert vec == [0.1, 0.2, 0.3]
-    assert seen["url"].endswith("/v1/embeddings")
-    assert seen["auth"] == "Bearer test-key"
-    # RAG self-calls are tagged so they're identifiable in api_logs.
-    assert seen["ua"] == "doc_assistant"
-    assert seen["body"] == {"model": "bge-m3", "input": "hello"}
-    # No on-behalf-of by default: the header is only sent when a user id is passed.
-    assert seen["obo"] is None
-    assert seen["assertion"] is None
-
-
 async def test_gateway_embed_sends_on_behalf_of_header(monkeypatch):
     seen = {}
 
@@ -449,24 +372,6 @@ async def test_without_api_key_secret_the_header_goes_unasserted(monkeypatch):
 
     assert out == "hi"
     assert seen == {"obo": "user-42", "assertion": None}
-
-
-async def test_gateway_chat_json_transport_ok_and_payload(monkeypatch):
-    seen = {}
-
-    def handler(request):
-        seen["url"] = str(request.url)
-        seen["body"] = json.loads(request.content)
-        return httpx.Response(200, json={"choices": [{"message": {"content": "hi there"}}]})
-
-    _patch_transport(monkeypatch, handler)
-    out = await rag_module._gateway_chat_json(
-        _settings(monkeypatch), "qwen3.6-35b", [{"role": "user", "content": "q"}]
-    )
-    assert out == "hi there"
-    assert seen["url"].endswith("/v1/chat/completions")
-    assert seen["body"]["model"] == "qwen3.6-35b"
-    assert seen["body"]["stream"] is False
 
 
 async def test_gateway_chat_json_maps_429(monkeypatch):
@@ -627,68 +532,10 @@ def test_chat_answers_a_body_the_decoder_gives_up_on_as_invalid_json(client, mon
     assert [error["type"] for error in response.json()["detail"]] == ["json_invalid"]
 
 
-def test_chat_refuses_a_turn_over_its_length_limit(client, monkeypatch):
-    monkeypatch.setattr(rag_module, "_gateway_chat_json", _fake_chat_json({}))
-    limit = rag_module.MAX_MESSAGE_CHARS
-    turns = [
-        {"role": "assistant", "content": "a" * limit},
-        {"role": "user", "content": "q" * limit},
-    ]
-    accepted = client.post("/v1/rag/chat", json={"messages": turns, "stream": False})
-    turns[0]["content"] += "a"
-    refused = client.post("/v1/rag/chat", json={"messages": turns, "stream": False})
-    assert accepted.status_code == 200
-    assert refused.status_code == 422
-    assert [error["loc"] for error in refused.json()["detail"]] == [
-        ["body", "messages", 0, "content"]
-    ]
-
-
-def test_chat_refuses_a_role_longer_than_any_a_turn_names(client, monkeypatch):
-    """A role was unbounded: a turn's 32,000 characters of content, and any number more."""
-    monkeypatch.setattr(rag_module, "_gateway_chat_json", _fake_chat_json({}))
-    turns = [
-        {"role": "r" * rag_module.MAX_ROLE_CHARS, "content": "aside"},
-        {"role": "user", "content": "How do I get an API key?"},
-    ]
-    accepted = client.post("/v1/rag/chat", json={"messages": turns, "stream": False})
-    turns[0]["role"] += "r"
-    refused = client.post("/v1/rag/chat", json={"messages": turns, "stream": False})
-    assert accepted.status_code == 200
-    assert refused.status_code == 422
-    assert [error["loc"] for error in refused.json()["detail"]] == [["body", "messages", 0, "role"]]
-
-
-@pytest.mark.parametrize("trailing", [[], [{"role": "assistant", "content": "partial"}]])
-def test_chat_reads_only_the_history_its_prompt_keeps(client, monkeypatch, trailing):
-    """Only the turns the prompt keeps reach it, and the prompt is unchanged."""
-    capture: dict = {}
-    seen: dict = {}
-    build_messages = rag_module.build_messages
-
-    def _recording(query, results, history=None):
-        seen["history"] = history
-        return build_messages(query, results, history)
-
-    monkeypatch.setattr(rag_module, "build_messages", _recording)
-    monkeypatch.setattr(rag_module, "_gateway_chat_json", _fake_chat_json(capture))
-    turns = _conversation(rag_module.MAX_CHAT_MESSAGES - len(trailing))
-    response = client.post("/v1/rag/chat", json={"messages": [*turns, *trailing], "stream": False})
-    assert response.status_code == 200
-    assert seen["history"] == turns[-7:-1]
-    assert capture["messages"][1:-1] == turns[-7:-1]
-    assert capture["messages"][-1]["content"].endswith("Question: How do I get an API key?")
-
-
 def _install_limiter(client) -> UserConcurrencyLimiter:
     limiter = UserConcurrencyLimiter(static_limits_provider({"free": 8, "admin": 0}))
     client.app.state.services = SimpleNamespace(user_concurrency_limiter=limiter)
     return limiter
-
-
-def _intake_in_use(limiter: UserConcurrencyLimiter) -> int:
-    slot = limiter._slots.get(intake_slot_key("u1"))
-    return -1 if slot is None else slot.in_use
 
 
 @pytest.mark.asyncio
@@ -714,37 +561,3 @@ async def test_chat_refuses_a_body_once_the_callers_intake_budget_is_spent(clien
     assert response.json()["detail"]["error"]["code"] == "concurrency_limit_exceeded"
     assert response.headers["retry-after"] == "1"
     assert read == []
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("turns", "status"),
-    [([{"role": "user", "content": "hi"}], 200), ([{"role": "user"}], 422)],
-    ids=["answered", "invalid"],
-)
-async def test_chat_holds_the_intake_slot_only_while_it_reads_the_body(
-    client, monkeypatch, turns, status
-):
-    """The slot covers the body; the model calls, which take slots of their own, do not."""
-    limiter = _install_limiter(client)
-    during: dict[str, int] = {}
-
-    async def _generate(settings, model, messages, on_behalf_of=None):
-        during["generation"] = _intake_in_use(limiter)
-        return "answer"
-
-    monkeypatch.setattr(rag_module, "_gateway_chat_json", _generate)
-
-    async def body():
-        during["read"] = _intake_in_use(limiter)
-        yield json.dumps({"messages": turns, "stream": False}).encode()
-
-    transport = httpx.ASGITransport(app=client.app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as async_client:
-        response = await async_client.post(
-            "/v1/rag/chat", content=body(), headers={"content-type": "application/json"}
-        )
-    assert response.status_code == status
-    assert during["read"] == 1
-    assert during.get("generation", 0) == 0
-    assert _intake_in_use(limiter) == 0

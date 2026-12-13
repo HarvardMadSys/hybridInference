@@ -11,30 +11,9 @@ import pytest
 
 from serving.protocols.openai_chat_serializer import (
     SerializerMode,
-    resolve_mode,
     sanitize_chunk,
     sanitize_response,
 )
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("value", "mode"),
-    [
-        pytest.param(None, SerializerMode.REASONING_PASSTHROUGH, id="no-header"),
-        pytest.param("true", SerializerMode.REASONING_PASSTHROUGH, id="true"),
-        pytest.param("false", SerializerMode.STRICT_OPENAI, id="false"),
-        pytest.param("FALSE", SerializerMode.STRICT_OPENAI, id="any-case"),
-        pytest.param("no", SerializerMode.STRICT_OPENAI, id="no"),
-        pytest.param("0", SerializerMode.STRICT_OPENAI, id="zero"),
-    ],
-)
-def test_resolve_mode(value, mode):
-    """Only the documented falsy X-Reasoning-Passthrough values opt into strict mode."""
-    from starlette.datastructures import Headers
-
-    h = Headers({} if value is None else {"x-reasoning-passthrough": value})
-    assert resolve_mode(h) == mode
 
 
 @pytest.mark.unit

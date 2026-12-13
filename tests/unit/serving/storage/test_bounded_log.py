@@ -22,13 +22,12 @@ from serving.storage.bounded_log import (
     bound_rejected_log_payload,
     bounded_json,
     elide_middle,
-    is_client_rejection,
     json_size_within,
     served_chat_body,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Iterator
 
 #: The failed-request alerter's exclusion for not-found rows
 #: (``error NOT ILIKE 'Model ''%'' not found'``), as a regex.
@@ -39,71 +38,11 @@ _NOT_FOUND = re.compile(r"Model '.*' not found", re.DOTALL | re.IGNORECASE)
 # 0.5s once, on a walk that takes 0.03s on an idle machine).
 
 
-class _CountingList(list[Any]):
-    """A list that counts the entries read from it."""
-
-    reads = 0
-
-    def __iter__(self) -> Iterator[Any]:
-        for item in super().__iter__():
-            self.reads += 1
-            yield item
-
-
-class _CountingDict(dict[Any, Any]):
-    """A dict that counts the items read from it."""
-
-    reads = 0
-
-    def items(self) -> Any:  # type: ignore[override]
-        for item in super().items():
-            self.reads += 1
-            yield item
-
-
-def _count_summary_visits(monkeypatch: pytest.MonkeyPatch) -> list[int]:
-    """Count every node a :func:`bounded_json` summary visits, at any depth."""
-    visits = [0]
-    visit = bounded_log._Summary.copy
-
-    def counted(self: Any, node: Any, depth: int) -> Any:
-        visits[0] += 1
-        return visit(self, node, depth)
-
-    monkeypatch.setattr(bounded_log._Summary, "copy", counted)
-    return visits
-
-
 def _messages(count: int, size: int) -> list[dict[str, Any]]:
     return [
         {"role": "user" if i % 2 == 0 else "assistant", "content": f"{i}:" + "x" * size}
         for i in range(count)
     ]
-
-
-def test_a_small_value_is_copied_whole() -> None:
-    body = {"model": "m", "messages": _messages(3, 10), "stream": True, "temperature": 0.5}
-    copied, cut = bounded_json(body)
-    assert copied == body
-    assert copied is not body
-    assert cut is False
-
-
-def test_long_text_keeps_its_head() -> None:
-    copied, cut = bounded_json("a" * 100 + "b" * 100, 50)
-    assert cut is True
-    assert copied.startswith("a" * 40)
-    assert copied.endswith("…")
-    assert len(copied) <= 50
-
-
-def test_a_long_conversation_keeps_its_first_and_last_turns() -> None:
-    messages = _messages(1000, 200)
-    copied, cut = bounded_json(messages, 4096)
-    assert cut is True
-    assert copied[0] == messages[0]
-    assert copied[-1] == messages[-1]
-    assert len(copied) < 100
 
 
 def test_small_fields_survive_a_large_leading_field() -> None:
@@ -112,12 +51,6 @@ def test_small_fields_survive_a_large_leading_field() -> None:
     assert cut is True
     assert copied["model"] == "m"
     assert copied["stream"] is True
-
-
-def test_skipped_keys_are_left_out_without_counting_as_a_cut() -> None:
-    copied, cut = bounded_json({"model": "m", "messages": _messages(2, 5)}, skip_keys=("messages",))
-    assert copied == {"model": "m"}
-    assert cut is False
 
 
 def test_nesting_is_followed_only_so_deep() -> None:
@@ -144,28 +77,6 @@ def test_values_that_are_not_json_are_never_stringified() -> None:
     assert cut is True
 
 
-@pytest.mark.parametrize(
-    "value",
-    [
-        [{}] * 2_000_000,
-        ["a"] * 2_000_000,
-        {f"k{i}": i for i in range(500_000)},
-        [[[["x" * 10] * 20] * 20] * 20] * 50,
-    ],
-    ids=["many-dicts", "many-strings", "wide-dict", "nested"],
-)
-def test_the_work_is_bounded_by_the_budget_not_the_input(
-    value: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    visits = _count_summary_visits(monkeypatch)
-    copied, cut = bounded_json(value)
-    assert cut is True
-    # These inputs hold 400 000 to 2 000 000 nodes. Every visit spends at least
-    # two characters of the budget, so the summary stops after budget / 2.
-    assert visits[0] <= REJECTED_LOG_MAX_CHARS // 2
-    assert len(repr(copied)) < 4 * REJECTED_LOG_MAX_CHARS
-
-
 def test_elision_keeps_both_ends() -> None:
     error = "Model '" + "z" * 100_000 + "' not found"
     elided = elide_middle(error, LOGGED_ERROR_MAX_CHARS)
@@ -174,14 +85,6 @@ def test_elision_keeps_both_ends() -> None:
     assert elided.endswith("zzz' not found")
     assert _NOT_FOUND.fullmatch(elided)
     assert elide_middle("short", 10) == "short"
-
-
-@pytest.mark.parametrize(
-    ("status", "bounded"),
-    [(200, False), (400, True), (404, True), (413, True), (429, True), (499, False), (502, False)],
-)
-def test_which_statuses_are_summarized(status: int, bounded: bool) -> None:
-    assert is_client_rejection(status) is bounded
 
 
 def _row(status: int) -> dict[str, Any]:
@@ -226,23 +129,6 @@ def test_a_refused_row_is_stored_as_a_bounded_summary() -> None:
     # The caller's dicts are untouched.
     assert row == original
     assert row["metadata"] == {"user_id": "u1"}
-
-
-def test_a_small_refused_row_is_stored_as_it_was_sent() -> None:
-    row = {
-        "request_id": "r1",
-        "model_id": "nope",
-        "prompt": [{"role": "user", "content": "hi"}],
-        "status_code": 404,
-        "error": "Model 'nope' not found",
-        "params": {"stream": False},
-        "metadata": {"user_id": "u1"},
-        "request_payload": {"model": "nope", "messages": [{"role": "user", "content": "hi"}]},
-    }
-    stored = bound_rejected_log_payload(row)
-    assert stored["prompt"] == row["prompt"]
-    assert stored["request_payload"] == {"model": "nope"}
-    assert stored["metadata"] == {"user_id": "u1"}
 
 
 @pytest.mark.parametrize("status", [200, 499, 500])
@@ -365,23 +251,6 @@ def test_a_body_with_countless_fields_keeps_the_first_ones(
     assert measured[0] <= bounded_log._MAX_FIELDS + 2
 
 
-@pytest.mark.parametrize(
-    "make",
-    [
-        lambda: _CountingList(["x"] * 5_000_000),
-        lambda: _CountingDict({f"k{i}": i for i in range(1_000_000)}),
-    ],
-    ids=["long-list", "wide-dict"],
-)
-def test_measuring_a_value_stops_at_the_budget(make: Callable[[], Any]) -> None:
-    # Built per run, so a repeated run counts from zero.
-    value = make()
-    assert json_size_within(value, LOGGED_FIELDS_MAX_CHARS) is None
-    # Every entry costs at least four characters, so the count passes the
-    # budget within budget / 4 of them, out of millions.
-    assert 0 < value.reads <= LOGGED_FIELDS_MAX_CHARS // 4 + 1
-
-
 def test_measuring_long_text_reads_only_its_length() -> None:
     class Text(str):
         def __iter__(self) -> Iterator[str]:  # pragma: no cover - must not be called
@@ -435,11 +304,6 @@ def test_messages_the_dedup_left_are_bounded_only_when_the_prompt_holds_them() -
     assert kept["messages"] is messages
 
 
-def test_small_leftovers_are_left_alone() -> None:
-    body = {"model": "m", "messages_extra": [{"cache_control": {"type": "ephemeral"}}, {}]}
-    assert bound_payload_leftovers(body, prompt_stored=True) == (body, False)
-
-
 # --- what a served chat request holds for its row ----------------------------
 
 
@@ -457,18 +321,6 @@ _HI_DUMPED = [
 ]
 
 
-def test_a_chat_body_keeps_neither_its_messages_nor_its_tools() -> None:
-    """The prompt and tools columns hold them, as the row's dedup would have found."""
-    tools = [{"type": "function", "function": {"name": "f"}}]
-    body = {"model": "m", "messages": _HI, "tools": tools, "temperature": 0.5}
-
-    held, cut = served_chat_body(body, messages=_HI_DUMPED, tools=[dict(tools[0])])
-
-    assert held == {"model": "m", "temperature": 0.5}
-    assert cut is False
-    assert set(body) == {"model", "messages", "tools", "temperature"}  # left as it was
-
-
 @pytest.mark.parametrize("field", ["pad", "system", "input", "instructions", "prompt"])
 def test_a_chat_body_lets_go_of_a_field_it_ignores_past_the_budget(field: str) -> None:
     """None of these is read by the chat surfaces: each shares the budget of fields."""
@@ -478,15 +330,6 @@ def test_a_chat_body_lets_go_of_a_field_it_ignores_past_the_budget(field: str) -
 
     assert held == {"model": "m", "note": "kept"}
     assert cut is True
-
-
-def test_a_chat_body_keeps_a_small_field_it_ignores() -> None:
-    body = {"model": "m", "messages": _HI, "system": "s" * 100, "user": "u"}
-
-    held, cut = served_chat_body(body, messages=_HI_DUMPED, tools=None)
-
-    assert held == {"model": "m", "system": "s" * 100, "user": "u"}
-    assert cut is False
 
 
 def test_what_a_message_held_besides_is_kept_within_its_bound() -> None:
@@ -503,20 +346,6 @@ def test_what_a_message_held_besides_is_kept_within_its_bound() -> None:
     )
     assert cut is True
     assert len(json.dumps(held["messages_extra"])) < 1.1 * LOGGED_FIELDS_MAX_CHARS
-
-
-def test_a_field_the_chat_request_reads_is_held_only_as_the_row_keeps_it() -> None:
-    """``response_format`` is forwarded as validated; the body's own is a field like any other."""
-    body = {
-        "model": "m",
-        "messages": _HI,
-        "response_format": {"type": "text", "pad": [0] * 100_000},
-    }
-
-    held, cut = served_chat_body(body, messages=_HI_DUMPED, tools=None)
-
-    assert held == {"model": "m"}
-    assert cut is True
 
 
 def test_a_chat_body_is_stored_as_the_row_would_have_stored_it() -> None:

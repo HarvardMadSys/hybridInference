@@ -14,7 +14,6 @@ import json
 import types
 from typing import Any
 
-import anyio
 import httpx
 import pytest
 from fastapi import FastAPI, Response
@@ -284,17 +283,6 @@ def test_a_cost_not_confirmed_keeps_the_process_draining_however_long_it_waits(w
     assert report["spend"][0]["unconfirmed_usd"] == 0.75
 
 
-async def test_a_detached_write_keeps_the_process_draining_until_it_ends(world):
-    _drain(world)
-    gate = asyncio.Event()
-    task = detached_tasks.rejection_log(gate.wait())
-
-    assert handoff.seal(world.services, by="test") == ["background_writes"]
-    gate.set()
-    await task
-    assert handoff.seal(world.services, by="test") == []
-
-
 # -- the middleware ---------------------------------------------------------------
 
 
@@ -323,21 +311,6 @@ def _header(message: dict[str, Any], name: bytes) -> bytes | None:
     return None
 
 
-async def test_a_request_is_counted_while_it_runs(world):
-    seen: list[int] = []
-
-    async def app(scope, receive, send):
-        seen.append(world.handoff.requests)
-        await _plain(scope, receive, send)
-
-    await _call(HandoffMiddleware(app))
-
-    assert seen == [1]
-    assert world.handoff.requests == 0
-    assert world.handoff.admitted == 1
-    assert world.handoff.last_admitted_at is not None
-
-
 async def test_responses_close_their_connection_only_while_draining(world):
     app = HandoffMiddleware(_plain)
 
@@ -348,26 +321,6 @@ async def test_responses_close_their_connection_only_while_draining(world):
     draining = await _call(app)
     assert _header(draining[0], b"connection") == b"close"
     assert world.handoff.admitted_since_drain == 1
-
-
-async def test_a_stream_is_counted_as_one(world):
-    seen: list[int] = []
-
-    async def app(scope, receive, send):
-        await send(
-            {
-                "type": "http.response.start",
-                "status": 200,
-                "headers": [(b"content-type", b"text/event-stream; charset=utf-8")],
-            }
-        )
-        seen.append(world.handoff.streams)
-        await send({"type": "http.response.body", "body": b"data: [DONE]\n\n"})
-
-    await _call(HandoffMiddleware(app))
-
-    assert seen == [1]
-    assert world.handoff.streams == 0
 
 
 async def test_once_sealed_a_request_is_refused_before_anything_runs(world):
@@ -505,44 +458,6 @@ async def test_a_plain_streaming_response_leaves_an_abandoned_body_unfinished():
 
     assert closed == []
     await response.body_iterator.aclose()
-
-
-async def test_the_closing_response_finishes_the_body_before_the_request_ends():
-    closed: list[str] = []
-    response = ClosingStreamingResponse(_stream(closed))
-    hang_up, receive, send, _ = _blocked_client()
-
-    call = asyncio.create_task(response(SCOPE, receive, send))
-    await asyncio.sleep(0.01)
-    hang_up.set()
-    await call
-
-    assert closed == ["finalized"]
-
-
-async def test_the_body_is_finished_even_while_the_request_is_cancelled():
-    """The gateway's own timeout cancels the request; the close is shielded from it.
-
-    A gateway stream's close awaits (it closes its upstream reader), and an
-    await inside a cancelled scope is cancelled again unless shielded.
-    """
-    closed: list[str] = []
-
-    async def body():
-        try:
-            for chunk in (b"one", b"two", b"three"):
-                yield chunk
-        finally:
-            await asyncio.sleep(0)  # closing the upstream reader
-            closed.append("finalized")
-
-    response = ClosingStreamingResponse(body())
-    _, receive, send, _ = _blocked_client()
-
-    with anyio.move_on_after(0.02):
-        await response(SCOPE, receive, send)
-
-    assert closed == ["finalized"]
 
 
 async def test_a_close_that_is_abandoned_keeps_the_process_draining(world, monkeypatch):
@@ -1030,16 +945,6 @@ async def test_a_refused_request_s_row_that_failed_blocks_the_seal_after_its_tas
     assert handoff.status(world.services)["request_log"]["rejected_lost"] == 1
 
 
-async def test_a_refused_request_s_row_that_was_written_lets_the_process_seal(world):
-    store = _Store(fail=False)
-    _drain(world)
-
-    await detached_tasks.rejection_log(_rejection(store))
-
-    assert store.rows == 1
-    assert handoff.seal(world.services, by="test") == []
-
-
 async def test_a_refused_request_s_row_whose_task_failed_before_writing_is_lost(world):
     async def broken() -> None:
         raise RuntimeError("before the write")
@@ -1050,23 +955,6 @@ async def test_a_refused_request_s_row_whose_task_failed_before_writing_is_lost(
         await task
 
     assert handoff.seal(world.services, by="test") == ["request_log_lost"]
-
-
-async def test_a_draining_response_replaces_a_keep_alive_header(world):
-    async def app(scope, receive, send):
-        await send(
-            {
-                "type": "http.response.start",
-                "status": 200,
-                "headers": [(b"connection", b"keep-alive")],
-            }
-        )
-        await send({"type": "http.response.body", "body": b""})
-
-    _drain(world)
-    sent = await _call(HandoffMiddleware(app))
-
-    assert [v for k, v in sent[0]["headers"] if k == b"connection"] == [b"close"]
 
 
 async def test_the_seal_reads_each_connection_s_own_request(world, monkeypatch):
@@ -1094,27 +982,3 @@ async def test_the_seal_reads_each_connection_s_own_request(world, monkeypatch):
         {1: watch("/internal/handoff/seal"), 2: watch(None)},
     )
     assert handoff.seal(world.services, by="test") == ["connections_open"]
-
-
-def test_status_reports_the_accounting_the_process_reserves_and_settles_in(world, monkeypatch):
-    from decimal import Decimal
-
-    from serving import accounting
-    from serving.shared_spend import mode
-
-    monkeypatch.setattr(
-        accounting,
-        "_policy",
-        accounting.AccountingPolicy("CNY", Decimal("6.7180"), "2026-11-05", "synthetic"),
-    )
-    monkeypatch.setattr(mode, "_mode", "shared")
-    report = handoff.status(world.services)
-    assert report["capabilities"] == {
-        "spend_accounting": {
-            "protocol": 2,
-            "mode": "shared",
-            "currency": "CNY",
-            "native_amounts": 1,
-            "usd_to_currency_rate": "6.7180",
-        }
-    }

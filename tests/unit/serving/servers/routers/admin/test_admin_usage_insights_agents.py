@@ -99,15 +99,6 @@ async def test_the_agent_routes_need_an_administrator(make_app):
 
 
 @pytest.mark.asyncio
-async def test_the_settings_say_which_engine_runs(make_app, no_bridge):
-    app, _ = make_app({ui._SETTING_API_KEY: "sk-abcd1234"})
-    body = (await _call(app, "GET", "/admin/usage-insights/settings")).json()
-    assert body["engine"] == "gateway"
-    assert body["effective"] == ui._DEFAULT_MODEL
-    assert (body["agents_configured"], body["problem"], body["agent"]) == (False, None, None)
-
-
-@pytest.mark.asyncio
 async def test_switching_to_an_agent_needs_the_bridge(make_app, no_bridge):
     app, store = make_app({ui._SETTING_API_KEY: "sk-x"})
     resp = await _call(

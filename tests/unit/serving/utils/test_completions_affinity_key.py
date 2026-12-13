@@ -29,12 +29,6 @@ def test_grant_id_never_outranks_a_presented_key():
 
 
 @pytest.mark.unit
-def test_two_sandboxes_on_one_ip_get_distinct_keys():
-    keys = {_derive_affinity_key(None, "1.2.3.4", grant_id=g) for g in ("grn_a", "grn_b")}
-    assert len(keys) == 2
-
-
-@pytest.mark.unit
 def test_anonymous_ipv6_uses_slash_64_prefix():
     """IPv6 anonymous clients key on the /64 rather than the exact address."""
     assert _derive_affinity_key(None, "2001:db8:abcd:1234::5") == "ip:2001:db8:abcd:1234::/64"

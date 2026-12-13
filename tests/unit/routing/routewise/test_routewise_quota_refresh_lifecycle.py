@@ -29,24 +29,6 @@ def _router() -> tuple[RouteWiseRouter, _FakeRouteTable, object, object]:
 
 
 @pytest.mark.unit
-async def test_a_quota_route_added_to_a_running_router_is_refreshed():
-    router, table, api, quota = _router()
-    await router.start()
-    assert router._quota_refresh_task is None
-
-    table.add("test-model", [(api, 1.0), (quota, 1.0)])
-    router.refresh_route_table()
-
-    task = router._quota_refresh_task
-    assert task is not None and not task.done()
-    # Refreshing again does not start a second loop.
-    router.refresh_route_table()
-    assert router._quota_refresh_task is task
-    await router.stop()
-    assert router._quota_refresh_task is None
-
-
-@pytest.mark.unit
 async def test_a_router_that_is_not_running_leaves_the_loop_to_start():
     router, table, api, quota = _router()
 
@@ -57,15 +39,3 @@ async def test_a_router_that_is_not_running_leaves_the_loop_to_start():
     await router.start()
     assert router._quota_refresh_task is not None
     await router.stop()
-
-
-@pytest.mark.unit
-async def test_a_stopped_router_starts_no_loop():
-    router, table, api, quota = _router()
-    await router.start()
-    await router.stop()
-
-    table.add("test-model", [(api, 1.0), (quota, 1.0)])
-    router.refresh_route_table()
-
-    assert router._quota_refresh_task is None

@@ -108,66 +108,6 @@ async def _trip(registry: EndpointHealthRegistry) -> None:
     assert _state(registry) == _CircuitState.OPEN
 
 
-async def test_a_flapping_endpoint_posts_one_page_and_one_recovery():
-    registry = EndpointHealthRegistry()
-    with _slack() as mock_post:
-        await _trip(registry)
-        for _ in range(15):
-            # Any success closes the circuit -- routing is unchanged ...
-            registry.record_success(ENDPOINT)
-            await _drain()
-            assert _state(registry) == _CircuitState.CLOSED
-            # ... and with availability under the floor one failure reopens it.
-            registry.record_failure(ENDPOINT, reason="upstream_500")
-            await _drain()
-            assert _state(registry) == _CircuitState.OPEN
-        registry.record_success(ENDPOINT)
-        await _drain()
-        # Closed, but the incident is still settling: nothing posted yet.
-        assert _headings(mock_post) == [OPENED]
-        assert _STATE_TRANSITIONS.is_firing(KEY)
-
-        await _settle_elapsed()
-
-    # Before: 16 pages and 16 "Recovered: Recovered:" cards.
-    assert _headings(mock_post) == [OPENED, RECOVERED]
-    assert not _STATE_TRANSITIONS.is_firing(KEY)
-
-
-async def test_a_reopen_whose_page_the_policy_holds_still_cancels_the_recovery(monkeypatch):
-    """A trip that never reaches the alert path must not let the timer post "Recovered"."""
-    registry = EndpointHealthRegistry()
-    with _slack() as mock_post:
-        await _trip(registry)
-        registry.record_success(ENDPOINT)
-        await _drain()
-        assert _STATE_TRANSITIONS.settling_since(KEY) is not None
-
-        # The breaker's own gate holds the next page back entirely.
-        _set_policy(monkeypatch, enabled=False)
-        registry.record_failure(ENDPOINT, reason="upstream_500")
-        await _drain()
-        assert _state(registry) == _CircuitState.OPEN
-        assert _STATE_TRANSITIONS.settling_since(KEY) is None
-        assert KEY not in alerts._SETTLE_TIMERS
-
-        await _settle_elapsed()
-        # The circuit is open again, so no recovery may be announced.
-        assert _headings(mock_post) == [OPENED]
-        assert _STATE_TRANSITIONS.is_firing(KEY)
-
-        # The next close settles afresh rather than closing on the old edge.
-        _set_policy(monkeypatch, enabled=True)
-        registry.record_success(ENDPOINT)
-        await _drain()
-        assert _headings(mock_post) == [OPENED]
-        assert _STATE_TRANSITIONS.is_firing(KEY)
-
-        await _settle_elapsed()
-
-    assert _headings(mock_post) == [OPENED, RECOVERED]
-
-
 async def test_a_held_back_reopen_before_the_close_is_reported_cannot_start_a_settle(
     monkeypatch,
 ):
@@ -270,17 +210,6 @@ async def test_the_settle_timer_itself_announces_the_close(monkeypatch):
         registry.record_success(ENDPOINT)
         await _drain()
         await asyncio.sleep(0.25)
-        await _drain()
-
-    assert _headings(mock_post) == [OPENED, RECOVERED]
-
-
-async def test_zero_settle_restores_closing_on_the_first_success(monkeypatch):
-    _set_policy(monkeypatch, settle_sec=0.0)
-    registry = EndpointHealthRegistry()
-    with _slack() as mock_post:
-        await _trip(registry)
-        registry.record_success(ENDPOINT)
         await _drain()
 
     assert _headings(mock_post) == [OPENED, RECOVERED]

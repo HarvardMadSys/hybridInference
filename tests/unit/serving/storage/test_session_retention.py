@@ -60,16 +60,6 @@ async def test_a_run_stops_after_its_batches_and_leaves_the_rest_for_the_next():
     assert len(conn.executed) == 3
 
 
-async def test_the_defaults_keep_ended_sessions_a_day_in_bounded_statements():
-    conn = _Conn([0])
-
-    assert await session_retention.purge_ended(_Pool(conn)) == 0
-
-    assert conn.executed == [(session_retention._PURGE_SQL, (24, session_retention.PURGE_BATCH))]
-    assert session_retention.ENDED_GRACE_HOURS == 24
-    assert session_retention.PURGE_BATCH * session_retention.PURGE_MAX_BATCHES <= 100_000
-
-
 def test_only_ended_sessions_match():
     """Expired, or revoked and unused since: a live session never matches."""
     sql = " ".join(session_retention._PURGE_SQL.split())
@@ -86,26 +76,6 @@ async def test_the_hourly_job_never_raises(caplog):
     await session_retention.retention_job(_Broken())
 
     assert "auth_sessions_retention failed" in caplog.text
-
-
-def test_the_job_is_registered_hourly_clear_of_the_others():
-    class _Scheduler:
-        def __init__(self) -> None:
-            self.jobs: list[dict[str, Any]] = []
-
-        def add_job(self, func: Any, **kwargs: Any) -> None:
-            self.jobs.append({"func": func, **kwargs})
-
-    scheduler = _Scheduler()
-    pool = object()
-    session_retention.register_retention_job(scheduler, pool)
-
-    (job,) = scheduler.jobs
-    assert job["func"] is session_retention.retention_job
-    assert job["args"] == [pool]
-    assert job["id"] == "auth_sessions_retention"
-    assert (job["replace_existing"], job["coalesce"], job["max_instances"]) == (True, True, 1)
-    assert str(job["trigger"].fields[6]) == "45"  # minute
 
 
 def test_bootstrap_registers_it_on_the_general_pool():

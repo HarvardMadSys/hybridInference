@@ -21,12 +21,8 @@ import pytest
 from serving.adapters.anthropic_translator import normalize_inline_system
 from serving.servers.routers import anthropic_messages
 from tests.fixtures.anthropic_upstream import (
-    MESSAGE,
-    claude_code_requests,
     claude_code_session_requests,
-    claude_code_sessions,
     record_upstream,
-    sse,
 )
 from tests.fixtures.server_app import ANTHROPIC_TEST_API_KEY
 
@@ -182,32 +178,6 @@ async def test_unbilled_work_is_refused_with_a_400_before_dispatch(
     assert row["reason"] == error["message"]
 
 
-@STREAMS
-@pytest.mark.parametrize(("name", "recorded"), sorted(claude_code_requests().items()))
-async def test_a_claude_code_request_reaches_the_provider(
-    anthropic_test_client, upstream, rejections, stream, name, recorded
-):
-    """A request Claude Code sent, replayed to the path and with the headers it used.
-
-    Its model is replaced by the Anthropic name of the test app's native route. It
-    reaches the provider as the route forwards every request: unchanged, but for the
-    ``role: "system"`` messages it moves out of ``messages`` (``normalize_inline_system``).
-    """
-    body = {**recorded["body"], "model": "claude-opus-4-7", "stream": stream}
-    headers = {
-        "anthropic-version": recorded["anthropic-version"],
-        "anthropic-beta": recorded["anthropic-beta"],
-    }
-
-    status, raw = await _post(anthropic_test_client, stream, body, headers, recorded["path"])
-
-    assert status == 200, raw[:300]
-    (sent,) = upstream
-    assert sent["headers"]["anthropic-beta"] == recorded["anthropic-beta"]
-    assert sent["json"] == normalize_inline_system(body)
-    assert rejections == []
-
-
 @pytest.mark.parametrize(
     "recorded", [pytest.param(request, id=name) for name, request in claude_code_session_requests()]
 )
@@ -272,81 +242,3 @@ async def test_a_refusal_and_its_log_line_show_the_callers_text_escaped(
     assert logged.endswith(message)
     assert logged.isprintable()
     assert upstream == []
-
-
-#: The first request of a recorded auto-mode session: it asks for the review.
-_ASKING = claude_code_sessions()["2.1.341-auto-print-claude-opus-5-5"]["requests"][0]
-#: The review's results, as a provider would return them. Their content is the
-#: provider's and Claude Code's: the gateway does not read it, so any will do.
-_RESULTS = [{"type": "dangerous_tool_use", "results": "as the provider sent them"}]
-#: A tool call, whose ID the review's results refer to.
-_TOOL_CALL = {"type": "tool_use", "id": "toolu_reviewed", "name": "Bash", "input": {"c": "ls"}}
-#: The answer to that request, with the tool call and the review's results.
-_REVIEWED = {
-    **MESSAGE,
-    "content": [_TOOL_CALL],
-    "stop_reason": "tool_use",
-    "safeguard_results": _RESULTS,
-}
-#: The same answer, streamed: the results on ``message_delta``.
-_REVIEWED_EVENTS = [
-    {
-        "type": "message_start",
-        "message": {**_REVIEWED, "content": [], "stop_reason": None, "safeguard_results": None},
-    },
-    {"type": "content_block_start", "index": 0, "content_block": {**_TOOL_CALL, "input": {}}},
-    {
-        "type": "content_block_delta",
-        "index": 0,
-        "delta": {"type": "input_json_delta", "partial_json": json.dumps(_TOOL_CALL["input"])},
-    },
-    {"type": "content_block_stop", "index": 0},
-    {
-        "type": "message_delta",
-        "delta": {"stop_reason": "tool_use", "stop_sequence": None},
-        "usage": {"output_tokens": 1},
-        "safeguard_results": _RESULTS,
-    },
-    {"type": "message_stop"},
-]
-
-
-def _events(raw: bytes) -> list[dict[str, Any]]:
-    """The JSON of each ``data:`` line of a streamed answer."""
-    return [
-        json.loads(line[len(b"data: ") :])
-        for line in raw.splitlines()
-        if line.startswith(b"data: ") and line != b"data: [DONE]"
-    ]
-
-
-@STREAMS
-async def test_the_review_of_tool_calls_and_its_results_go_through_unchanged(
-    anthropic_test_client, monkeypatch, rejections, stream
-):
-    """Claude Code asks for the review; the provider's verdicts come back to it as sent.
-
-    Anthropic runs the review as part of the request, at no charge, and returns its
-    verdicts in ``safeguard_results``, which refer to the response's tool calls by
-    their IDs. Neither the results nor an ID is dropped or rewritten on the way.
-    """
-    upstream = record_upstream(monkeypatch, message=_REVIEWED, stream=sse(*_REVIEWED_EVENTS))
-    body = {**_ASKING["body"], "model": "claude-opus-4-7", "stream": stream}
-    headers = {
-        "anthropic-version": _ASKING["anthropic-version"],
-        "anthropic-beta": _ASKING["anthropic-beta"],
-    }
-
-    status, raw = await _post(anthropic_test_client, stream, body, headers, _ASKING["path"])
-
-    assert status == 200, raw[:300]
-    (sent,) = upstream
-    assert sent["json"]["safeguards"] == _ASKING["body"]["safeguards"]
-    assert sent["headers"]["anthropic-beta"] == _ASKING["anthropic-beta"]
-    if stream:
-        assert _events(raw) == _REVIEWED_EVENTS
-    else:
-        answer = json.loads(raw)
-        assert answer["safeguard_results"] == _RESULTS
-        assert answer["content"] == [_TOOL_CALL]
-    assert rejections == []

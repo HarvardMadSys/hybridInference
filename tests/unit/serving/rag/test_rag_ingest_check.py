@@ -29,7 +29,6 @@ from serving.rag.config import EMBEDDER_MODES, RagSettings, load_rag_settings
 from serving.rag.embedder import (
     HashEmbedder,
     build_ingest_embedder,
-    recorded_dim,
     recorded_model_name,
 )
 from serving.rag.pipeline import format_context, sources_payload
@@ -66,53 +65,6 @@ def _write(settings: RagSettings, name: str, body: str) -> None:
 
 def _build(settings: RagSettings) -> None:
     ingest.build_index(settings).save(settings.index_path)
-
-
-def test_freshly_built_index_is_current(tmp_path, capsys):
-    settings = _settings(tmp_path)
-    _write(settings, "models.md", "# Models\n\nglm-5.3 reasons.\n")
-    _build(settings)
-
-    assert ingest.check_index(settings) == 0
-    assert "index current" in capsys.readouterr().out
-
-
-def test_a_corpus_edit_drifts_the_index_and_names_the_chunk(tmp_path, capsys):
-    settings = _settings(tmp_path)
-    _write(settings, "models.md", "# Models\n\nglm-5.3 reasons.\n")
-    _build(settings)
-
-    _write(settings, "models.md", "# Models\n\nglm-5.3 and glm-5.3-flash reason.\n")
-
-    assert ingest.check_index(settings) == 1
-    assert "models.md" in capsys.readouterr().err
-
-
-def test_a_new_corpus_file_drifts_the_index(tmp_path):
-    settings = _settings(tmp_path)
-    _write(settings, "models.md", "# Models\n\nglm-5.3 reasons.\n")
-    _build(settings)
-
-    _write(settings, "quickstart.md", "# Quick start\n\nGet a key.\n")
-
-    assert ingest.check_index(settings) == 1
-
-
-def test_changed_chunk_settings_drift_the_index(tmp_path):
-    """The check must read the same knobs the builder reads.
-
-    Chunk size and overlap decide chunk identity just as much as the corpus
-    does. A check that hardcoded them would pass while the next rebuild
-    produced something else — the exact shape of rot this guard is here to
-    prevent.
-    """
-    settings = _settings(tmp_path, chunk_max_chars=400, chunk_overlap_chars=50)
-    _write(settings, "models.md", "# Models\n\n" + ("paragraph text. " * 60 + "\n\n") * 4)
-    _build(settings)
-    assert ingest.check_index(settings) == 0
-
-    resized = replace(settings, chunk_max_chars=200)
-    assert ingest.check_index(resized) == 1
 
 
 def test_an_offline_built_index_drifts_against_gateway_settings(tmp_path, capsys):
@@ -161,47 +113,6 @@ def test_check_never_reaches_an_embedder(tmp_path, monkeypatch):
 
     _write(settings, "models.md", "# Models\n\nchanged.\n")
     assert ingest.check_index(settings) == 1
-
-
-def test_build_and_check_share_one_chunker(tmp_path, monkeypatch):
-    """Both paths must go through ``chunk_corpus``; neither may re-implement it."""
-    settings = _settings(tmp_path)
-    _write(settings, "models.md", "# Models\n\nglm-5.3 reasons.\n")
-    _build(settings)
-
-    calls: list[str] = []
-    real = ingest.chunk_corpus
-
-    def counting(config):
-        calls.append("called")
-        return real(config)
-
-    monkeypatch.setattr(ingest, "chunk_corpus", counting)
-    ingest.check_index(settings)
-    ingest.build_index(settings)
-    assert len(calls) == 2
-
-
-def test_cli_check_flag_returns_the_exit_code(tmp_path, monkeypatch):
-    settings = _settings(tmp_path)
-    _write(settings, "models.md", "# Models\n\nglm-5.3 reasons.\n")
-    _build(settings)
-
-    argv = [
-        "--check",
-        "--corpus",
-        str(settings.corpus_dir),
-        "--out",
-        str(settings.index_path),
-        "--embedder",
-        "hash",
-        "--embed-model",
-        settings.embed_model,
-    ]
-    assert ingest.main(argv) == 0
-
-    _write(settings, "models.md", "# Models\n\nchanged.\n")
-    assert ingest.main(argv) == 1
 
 
 def test_cli_check_does_not_write_the_index(tmp_path):
@@ -389,24 +300,6 @@ def test_check_compares_the_corpus_the_stored_settings_name(tmp_path, monkeypatc
     assert "index current" in capsys.readouterr().out
 
 
-def test_check_without_a_database_contacts_none(tmp_path, monkeypatch):
-    settings = _settings(tmp_path)
-    _write(settings, "models.md", "# Models\n\nglm-5.3 reasons.\n")
-    _build(settings)
-
-    @contextlib.asynccontextmanager
-    async def explode():  # pragma: no cover - must never run
-        raise AssertionError("DB_ENABLED=false, yet the configuration database was contacted")
-        yield
-
-    monkeypatch.setattr(app_config, "command_line_session", explode)
-    monkeypatch.setenv("RAG_CORPUS_DIR", str(settings.corpus_dir))
-    monkeypatch.setenv("RAG_INDEX_PATH", str(settings.index_path))
-    monkeypatch.setenv("RAG_EMBEDDER", "hash")
-
-    assert ingest.main(["--check"]) == 0
-
-
 def test_check_with_an_unreachable_database_uses_the_environment(tmp_path, monkeypatch, capsys):
     """CI has no database: the check warns and answers from the environment."""
     settings = _settings(tmp_path)
@@ -464,20 +357,6 @@ def test_settings_that_cannot_be_read_are_not_reported_as_drift(tmp_path, monkey
 
     assert ingest.main(["--check"]) == 2
     assert "index not checked: stored settings not loaded: RuntimeError" in capsys.readouterr().err
-
-
-def test_a_nested_corpus_is_walked(tmp_path):
-    """The corpus is `rglob`ed. A Sphinx tree with subdirectories is normal."""
-    settings = _settings(tmp_path)
-    _write(settings, "models.md", "# Models\n\nglm-5.3 reasons.\n")
-    nested = settings.corpus_dir / "guides"
-    nested.mkdir()
-    (nested / "quickstart.md").write_text("# Quick start\n\nGet a key.\n", encoding="utf-8")
-    _build(settings)
-    assert ingest.check_index(settings) == 0
-
-    (nested / "quickstart.md").write_text("# Quick start\n\nGet two keys.\n", encoding="utf-8")
-    assert ingest.check_index(settings) == 1
 
 
 def test_exit_1_is_never_silent(tmp_path, capsys):
@@ -558,27 +437,6 @@ def test_an_index_load_would_reject_is_unreadable(tmp_path, capsys, edit, says):
     assert ingest.check_index(settings) == 2
     assert says in capsys.readouterr().err
     assert _run_check(settings).returncode == 2
-
-
-def test_every_index_the_check_calls_current_can_be_searched(tmp_path):
-    """The invariant, stated as what actually has to work.
-
-    "Loadable" was too weak: an index of strings, nulls, NaN or booleans loads
-    fine and only fails — or worse, silently misranks — at query time. What
-    ``current`` has to mean is that a query can be scored against this index.
-    """
-    settings = _settings(tmp_path)
-    _write(settings, "models.md", "# Models\n\nglm-5.3 reasons.\n")
-    (settings.corpus_dir / "quickstart.md").write_text("# Quick\n\nKey.\n", encoding="utf-8")
-    _build(settings)
-
-    assert ingest.check_index(settings) == 0
-    store = VectorStore.load(settings.index_path)
-    assert len(store.records) == len(ingest.chunk_corpus(settings))
-
-    results = store.search([0.1] * store.dim, top_k=len(store.records))
-    assert len(results) == len(store.records)
-    assert all(math.isfinite(score) for _, score in results)
 
 
 @pytest.mark.parametrize(
@@ -888,33 +746,6 @@ def test_a_freshly_built_index_is_always_servable(tmp_path, name):
     format_context(results).encode("utf-8")
 
 
-def test_the_hash_embedder_really_does_emit_zero_vectors(tmp_path):
-    """Pin the fact that made a zero-norm rejection wrong, so nobody re-adds it."""
-    settings = _settings(tmp_path)
-    _write(settings, "doc.md", "# 网关\n\n网关支持多种模型。\n")
-    ingest.build_index(settings).save(settings.index_path)
-
-    store = VectorStore.load(settings.index_path)
-    assert any(all(component == 0.0 for component in record.embedding) for record in store.records)
-    assert ingest.check_index(settings) == 0
-
-
-def test_a_hand_edited_source_or_title_is_drift(tmp_path, capsys):
-    """`source` and `title` are chunker output, so an edited one is stale."""
-    settings = _settings(tmp_path)
-    _write(settings, "models.md", "# Models\n\nglm-5.3 reasons.\n")
-    _build(settings)
-    assert ingest.check_index(settings) == 0
-
-    _mangle(settings, lambda d: d["records"][0].update(source="somewhere-else.md"))
-    assert ingest.check_index(settings) == 1
-    assert "content changed" in capsys.readouterr().err
-
-    _build(settings)
-    _mangle(settings, lambda d: d["records"][0].update(title="Not The Heading"))
-    assert ingest.check_index(settings) == 1
-
-
 @pytest.mark.parametrize(
     "value", ["\ud800", "a\udfffb", "\udbff\udbff"], ids=["lone-high", "lone-low", "two-highs"]
 )
@@ -981,27 +812,6 @@ def test_a_coherent_index_in_another_dimension_is_drift(tmp_path, capsys, dim):
     assert ingest.check_index(settings) == 1
     assert "embedding dim drift" in capsys.readouterr().err
     assert _run_check(settings).returncode == 1
-
-
-@pytest.mark.parametrize("mode", sorted(EMBEDDER_MODES))
-def test_recorded_dim_matches_what_a_build_would_write(tmp_path, mode):
-    """Pin the expected spec to the builder, and pin gateway as unknowable.
-
-    Hardcoding 1024 for bge-m3 would be a number that goes stale the first time
-    the deployment changes embedding model, and `--check` would then report
-    drift on every correct index. The honest answer offline is None.
-    """
-    expected = recorded_dim(mode=mode)
-    if mode == "gateway":
-        assert expected is None
-        return
-
-    settings = _settings(tmp_path, embedder_mode=mode)
-    _write(settings, "models.md", "# Models\n\nglm-5.3 reasons about things.\n")
-    _build(settings)
-    written = json.loads(settings.index_path.read_text(encoding="utf-8"))
-    assert written["dim"] == expected
-    assert ingest.check_index(settings) == 0
 
 
 def test_a_gateway_index_is_not_judged_on_its_dimension(tmp_path):

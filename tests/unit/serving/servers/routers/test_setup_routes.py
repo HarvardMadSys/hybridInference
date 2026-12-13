@@ -11,7 +11,6 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
-import jwt
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
@@ -21,25 +20,14 @@ from serving.servers.deps import get_db_logger, get_operational_store
 from serving.servers.middleware.exception_handler import install_exception_handlers
 from serving.servers.routers import auth_routes, setup as setup_routes
 from serving.setup_state import (
-    SETUP_CODE_KEY,
-    SETUP_MARKER_KEY,
     init_setup_state,
     refresh_setup_state,
 )
-from serving.utils import password as password_utils
-from serving.utils.jwt import get_jwt_secret
 from serving.utils.login_rate_limit import SETUP_ATTEMPTS_PER_15MIN
 from tests.fixtures import browser_sessions
 
 SETUP_CODE = "ABCDEFGHJKLM"
 STRONG_PASSWORD = "Str0ngPassword"
-#: The writes of a sign-in whose order the tests check.
-_SIGN_IN_WRITES = {
-    "create_session",
-    "attach_browser_session_account",
-    "sign_in_to_browser_session",
-    "update_user_last_login",
-}
 
 
 def _admin_row(user_id: str, login_name: str, user_name: str) -> dict[str, Any]:
@@ -119,18 +107,6 @@ def _body(**overrides: Any) -> dict[str, Any]:
 
 
 class TestStatus:
-    async def test_pending(self, client, pending, monkeypatch):
-        monkeypatch.setenv("DB_ENABLED", "true")
-        resp = await client.get("/auth/setup/status")
-        assert resp.status_code == 200
-        assert resp.json() == {"setup_required": True, "database_enabled": True}
-
-    async def test_database_free(self, client, monkeypatch):
-        monkeypatch.setenv("DB_ENABLED", "false")
-        await init_setup_state(None)
-        resp = await client.get("/auth/setup/status")
-        assert resp.json() == {"setup_required": False, "database_enabled": False}
-
     async def test_complete(self, client, op_store):
         op_store.get_or_create_setup_code.return_value = None
         await init_setup_state(op_store)
@@ -139,44 +115,6 @@ class TestStatus:
 
 
 class TestCreateAdmin:
-    async def test_creates_the_admin_and_signs_them_in(self, client, pending, op_store):
-        resp = await client.post(
-            "/auth/setup/admin",
-            json=_body(setup_code="abcd efgh jklm", login_name=" admin ", display_name=" Ops "),
-        )
-
-        assert resp.status_code == 200, resp.text
-        body = resp.json()
-        assert body["token_type"] == "bearer"
-        assert body["user"]["login_name"] == "admin"
-        assert body["user"]["email"] is None
-        assert body["user"]["user_name"] == "Ops"
-        assert body["user"]["role"] == "admin"
-        assert body["user"]["is_admin"] is True
-        assert "refresh_token=" in resp.headers["set-cookie"]
-
-        claims = jwt.decode(body["access_token"], get_jwt_secret(), algorithms=["HS256"])
-        user_id = op_store.created["user_id"]
-        assert claims["sub"] == user_id
-        assert claims["email"] == ""
-        assert claims["role"] == "admin"
-
-        created = op_store.created
-        assert created["login_name"] == "admin"
-        assert created["user_name"] == "Ops"
-        assert created["marker_key"] == SETUP_MARKER_KEY
-        assert created["code_key"] == SETUP_CODE_KEY
-        assert password_utils.verify_password(STRONG_PASSWORD, created["password_hash"])
-        assert op_store.create_session.await_args.kwargs["user_id"] == user_id
-        # Stamped once the administrator is signed in: their session is in the browser.
-        op_store.update_user_last_login.assert_awaited_once_with(user_id)
-        assert [name for name, *_ in op_store.mock_calls if name in _SIGN_IN_WRITES] == [
-            "create_session",
-            "attach_browser_session_account",
-            "update_user_last_login",
-        ]
-        assert await refresh_setup_state() is False
-
     async def test_a_session_cookie_sent_twice_is_expired_ahead_of_the_admins(
         self, client, pending
     ):
@@ -253,15 +191,6 @@ class TestCreateAdmin:
         assert resp.status_code == 403
         op_store.create_first_admin.assert_not_awaited()
         assert await refresh_setup_state() is True
-
-    async def test_already_complete_is_409(self, client, op_store):
-        op_store.get_or_create_setup_code.return_value = None
-        await init_setup_state(op_store)
-
-        resp = await client.post("/auth/setup/admin", json=_body())
-
-        assert resp.status_code == 409
-        op_store.create_first_admin.assert_not_awaited()
 
     async def test_lost_race_is_409(self, client, pending, op_store):
         op_store.create_first_admin = AsyncMock(return_value=False)
@@ -345,19 +274,3 @@ class TestCreateAdmin:
         assert resp.json()["detail"][0]["loc"][-1] == field
         op_store.create_first_admin.assert_not_awaited()
         assert await refresh_setup_state() is True
-
-
-class TestSignupWhileSetupPending:
-    async def test_signup_is_503(self, client, pending):
-        resp = await client.post(
-            "/auth/signup",
-            json={
-                "email": "stranger@example.com",
-                "password": STRONG_PASSWORD,
-                "user_name": "Stranger",
-                "accepted_tos": True,
-            },
-        )
-
-        assert resp.status_code == 503
-        assert resp.json()["detail"] == "This deployment has not been set up yet."

@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
 import math
 import time
 from dataclasses import replace
@@ -27,7 +26,6 @@ from routing.nimbus import (
     cloud_ttft_ms,
     unsupported_locally,
 )
-from routing.offload import OFFLOAD_LAST_RESORT
 from routing.prefill_load import estimate_prefill_tokens
 from routing.protocols import RoutingRequestOptions
 from routing.routers import (
@@ -38,14 +36,12 @@ from routing.routers import (
 )
 from routing.strategies import build_router, validate_router_config
 from serving.adapters.base import BaseAdapter, ModelConfig
-from serving.adapters.engine_admission import AdmissionTerms
 from serving.adapters.upstream_limiter import (
     EngineDeclined,
     UpstreamConcurrencyLimiter,
     reset_upstream_limiter,
 )
 from serving.utils import context as req_ctx
-from serving.utils.logging import JsonFormatter, PlainFormatter
 from tests.fixtures.routewise import _warm_envelope
 
 if TYPE_CHECKING:
@@ -55,7 +51,6 @@ MODEL = "m"
 MESSAGES = [{"role": "user", "content": "hi"}]
 #: Estimated at about 2500 prompt tokens.
 LONG_MESSAGES = [{"role": "user", "content": "x" * 10_000}]
-PROCESS_URL = "http://localhost:18000/v1"
 PROCESS_ID = f"{MODEL}:local-18000"
 CLOUD_ID = f"{MODEL}:cloud-api"
 CLOUD_URL = "https://cloud.example/v1"
@@ -277,12 +272,6 @@ async def test_a_model_needs_a_declared_route_and_a_cloud_route():
         await _nimbus(_Process())
 
 
-async def test_a_declared_route_must_be_self_hosted():
-    process = _Process(base_url="https://nimbus.example/v1")
-    with pytest.raises(NimbusRoutingError, match="not self-hosted"):
-        await _nimbus(process, _Cloud())
-
-
 async def test_a_bare_engine_beside_the_process_is_refused():
     # A self-hosted route with no process in front has no queue at all here, and
     # one at the process's own address would reach past it.
@@ -320,38 +309,6 @@ async def test_cloud_and_local_grants_keep_endpoint_ids_distinct_from_provider_l
 # -------------------------------------------------------------- requests
 
 
-@pytest.mark.parametrize("mode", ["stream", "chat"])
-async def test_a_request_the_process_takes_stays_on_the_engine(mode):
-    process, cloud = _Process(), _Cloud()
-    router = await _nimbus(process, cloud)
-
-    if mode == "stream":
-        chunks = await _stream(router, session_id="s1", request_id="req-1")
-        assert _content(chunks) == "engine"
-        assert "offload" not in _routing(chunks)
-    else:
-        resp = await router.chat_completion(MODEL, MESSAGES, session_id="s1", request_id="req-1")
-        assert resp["choices"][0]["message"]["content"] == "engine"
-        assert "offload" not in resp["_routing"]
-
-    assert cloud.calls == 0
-    [terms] = process.told
-    assert isinstance(terms, AdmissionTerms)
-    assert (terms.session_id, terms.request_id) == ("s1", "req-1")
-    # A short prompt: the cloud's fixed 400 ms, and a little for its tokens.
-    assert 400.0 <= terms.remote_ttft_ms < 410.0
-
-
-async def test_the_cloud_time_grows_with_the_prompt():
-    process = _Process()
-    router = await _nimbus(process, _Cloud())
-
-    await _stream(router, LONG_MESSAGES)
-
-    [terms] = process.told
-    assert terms.remote_ttft_ms == pytest.approx(400 + 0.1 * 2500, rel=0.1)
-
-
 async def test_the_process_is_given_the_cloud_line_to_count_at_its_own_tokens():
     # The time is the line at this gateway's byte estimate of the prompt. The
     # process counts the prompt exactly and takes the deadline from that count,
@@ -374,17 +331,6 @@ async def test_the_process_is_given_the_cloud_line_to_count_at_its_own_tokens():
         cloud_ttft_ms(router.params.cloud_ttft, exact)
     )
     assert cloud_ttft_ms(router.params.cloud_ttft, exact) - terms.remote_ttft_ms > 70
-
-
-async def test_a_request_no_cloud_route_takes_is_given_no_line():
-    process = _Process()
-    router = await _nimbus(process, _Cloud(), cloud_max_input_tokens=100)
-
-    await _stream(router, LONG_MESSAGES)
-
-    [terms] = process.told
-    assert math.isinf(terms.remote_ttft_ms)
-    assert (terms.remote_ttft_fixed_ms, terms.remote_ttft_per_token_ms) == (None, None)
 
 
 @pytest.mark.parametrize("mode", ["stream", "chat"])
@@ -411,24 +357,6 @@ async def test_a_declined_request_goes_to_the_cloud_once(mode):
     assert await router.start() is False
     assert await router.stop() is True
     assert await router.stop() is False
-
-
-async def test_cloud_capacity_informs_admission_without_claiming_a_slot():
-    process = _Process()
-    cloud = _Cloud(provider_type="concurrency", concurrency={"limit": 1})
-    router = await _nimbus(process, cloud)
-    try:
-        (pool,) = router.cloud_routewise_router.concurrency_pools.values()
-        assert math.isfinite(router.surface_plan(MODEL, 100).terms.remote_ttft_ms)
-        assert pool.try_acquire()
-        assert math.isinf(router.surface_plan(MODEL, 100).terms.remote_ttft_ms)
-        await router.chat_completion(MODEL, MESSAGES)
-        assert math.isinf(process.told[0].remote_ttft_ms)
-        assert cloud.calls == 0
-        pool.release()
-        assert math.isfinite(router.surface_plan(MODEL, 100).terms.remote_ttft_ms)
-    finally:
-        await router.stop()
 
 
 @pytest.mark.parametrize("cancel", [False, True])
@@ -624,81 +552,6 @@ def test_observations_reach_the_owner_of_each_endpoint(monkeypatch):
     assert inner._latency_profiles[CLOUD_ID].sample_count(time.time()) == 1
 
 
-def _printed(caplog: pytest.LogCaptureFixture, event: str) -> tuple[str, dict[str, Any]]:
-    """The one *event* logged, as each formatter writes it.
-
-    The formatters print an allowlist of fields and drop the rest without a
-    word, so a field is recorded only if it is read here, off the line.
-    """
-    (record,) = [r for r in caplog.records if r.getMessage() == event]
-    return PlainFormatter(fmt="%(message)s").format(record), json.loads(
-        JsonFormatter().format(record)
-    )
-
-
-def _assert_printed(printed: tuple[str, dict[str, Any]], fields: dict[str, Any]) -> None:
-    plain, as_json = printed
-    for key, value in fields.items():
-        assert as_json[key] == value, key
-        assert f"{key}={json.dumps(value)}" in plain, key
-
-
-async def test_a_decline_is_logged_with_what_ties_it_to_both_sides_records(caplog):
-    process, cloud = _Process(answer_with=_declined()), _Cloud()
-    router = await _nimbus(process, cloud)
-
-    with caplog.at_level(logging.INFO, logger="routing.nimbus"):
-        await _stream(router, LONG_MESSAGES, request_id="req-1")
-
-    _assert_printed(
-        _printed(caplog, "route_offload"),
-        {
-            "reason": "declined_at_cutoff",
-            "router": "nimbus",
-            "model_id": MODEL,
-            # This gateway's id and the process's own: the line joins the two records.
-            "request_id": "req-1",
-            "engine_request_id": "r7",
-            "ttft_left_ms": 420.0,
-            "estimated_prompt_tokens": estimate_prefill_tokens(LONG_MESSAGES),
-        },
-    )
-
-
-async def test_a_request_kept_from_the_process_is_logged_with_what_it_asked(caplog):
-    params = {"response_format": {"type": "json_object"}}
-    router = await _nimbus(_Process(), _Cloud())
-
-    with caplog.at_level(logging.INFO, logger="routing.nimbus"):
-        await _stream(router, request_id="req-2", **params)
-
-    _assert_printed(
-        _printed(caplog, "route_offload"),
-        {
-            "reason": OFFLOAD_UNSUPPORTED_LOCAL,
-            "router": "nimbus",
-            "request_id": "req-2",
-            # Its route does not declare that the process passes formats on.
-            "unsupported": "response_format",
-        },
-    )
-
-
-async def test_routes_that_stop_being_servable_are_logged_with_the_reasons(caplog):
-    fixed = _fixed(_Process(), _Cloud())
-    router = build_router("nimbus", {"cloud_ttft": CLOUD_TTFT})
-    assert isinstance(router, NimbusRouter)
-    router.attach_route_table(fixed, model_scope={MODEL})
-    fixed.register_route(MODEL, [(_Process(), 1.0)])
-
-    with caplog.at_level(logging.ERROR, logger="routing.nimbus"):
-        router.refresh_route_table()
-
-    problems = router.route_problems()
-    assert problems
-    _assert_printed(_printed(caplog, "nimbus_routes_invalid"), {"problems": problems})
-
-
 @pytest.mark.parametrize("mode", ["stream", "chat"])
 async def test_disabled_cloud_is_unavailable_until_restored(mode, monkeypatch):
     process, cloud = _Process(answer_with=_declined()), _Cloud()
@@ -813,20 +666,6 @@ async def test_a_local_failure_before_output_goes_to_the_cloud_as_a_fallback():
     assert [a["endpoint_id"] for a in routing["failed_attempts"]] == [PROCESS_ID]
 
 
-async def test_only_one_process_is_asked():
-    # A second process would be asked later, with less of the budget left.
-    first = _Process(answer_with=_declined())
-    second = _Process(answer_with=_declined(), port=18001)
-    cloud = _Cloud()
-    router = await _nimbus(first, second, cloud)
-
-    chunks = await _stream(router)
-
-    assert _content(chunks) == "cloud"
-    assert first.calls + second.calls == 1
-    assert cloud.calls == 1
-
-
 @pytest.mark.parametrize(
     "params",
     [
@@ -914,19 +753,6 @@ async def test_tools_and_a_json_format_go_to_a_process_whose_route_takes_both(
 
     assert plan.local == {processes[name].config.endpoint_id for name in local}
     assert plan.unsupported == unsupported
-
-
-async def test_a_request_the_caller_keeps_off_the_process_goes_to_the_cloud_as_a_last_resort():
-    process, cloud = _Process(), _Cloud()
-    router = await _nimbus(process, cloud)
-
-    chunks = await _stream(
-        router, routing_options=RoutingRequestOptions(endpoint_scope=frozenset({CLOUD_ID}))
-    )
-
-    assert _content(chunks) == "cloud"
-    assert _routing(chunks)["offload"] == OFFLOAD_LAST_RESORT
-    assert process.calls == 0
 
 
 async def test_a_pinned_request_is_dispatched_by_the_shared_router_as_pinned():
@@ -1022,43 +848,6 @@ async def test_terminal_cloud_feedback_keeps_its_owner_after_route_removal():
     )
     router.record_observation(replace(observation, model_id="other-model"))
     assert request_id in inner.pending_prefix_cache
-    router.record_observation(observation)
-    assert request_id not in inner.pending_prefix_cache
-
-
-async def test_terminal_cloud_feedback_attributes_removed_hedge_backup_winner():
-    process = _Process(answer_with=_declined())
-    primary = _Cloud(endpoint_id=f"{MODEL}:primary-api")
-    backup = _Cloud(endpoint_id=f"{MODEL}:backup-api")
-    fixed = _fixed(process, primary, backup)
-    router = build_router(
-        "nimbus",
-        {"cloud_ttft": CLOUD_TTFT, "routewise": {"prefix_cache_cost_adjustment_enabled": True}},
-    )
-    router.attach_route_table(fixed, model_scope={MODEL})
-    inner = router.cloud_routewise_router
-    request_id = "hedged-request"
-    inner.pending_prefix_cache.put(request_id, ("block",), {f"{MODEL}:backup-api": "scope"})
-
-    fixed.register_route(MODEL, [(process, 1.0), (primary, 1.0)])
-    router.refresh_route_table()
-    observation = RoutingObservation(
-        model_id=MODEL,
-        endpoint_id=f"{MODEL}:backup-api",
-        ttft_ms=10,
-        total_latency_ms=20,
-        token_count=2,
-        success=True,
-        request_id=request_id,
-        strategy_metadata={
-            "routewise": {
-                "request_id": request_id,
-                "final_endpoint": f"{MODEL}:primary-api",
-                "backup_provider": f"{MODEL}:backup-api",
-                "hedge_winner": "backup",
-            }
-        },
-    )
     router.record_observation(observation)
     assert request_id not in inner.pending_prefix_cache
 

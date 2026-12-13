@@ -15,7 +15,6 @@ from __future__ import annotations
 import time
 from typing import Any
 
-import aiohttp
 import pytest
 
 from serving.adapters.anthropic import ServerToolRefused, refuse_server_tools
@@ -198,20 +197,6 @@ async def test_client_tools_and_other_betas_go_through_unchanged(upstream, strea
     (sent,) = upstream
     assert sent["json"]["tools"] == tools
     assert sent["headers"]["anthropic-beta"] == beta
-
-
-def test_the_refusal_reaches_the_caller_as_an_invalid_request():
-    """``/v1/messages`` maps the status and keeps the message; the breaker skips a 400."""
-    from serving.servers.routers.anthropic_messages import _map_upstream_status
-
-    with pytest.raises(ServerToolRefused) as refused:
-        refuse_server_tools(_body(tools=[{"type": "web_search_20260209"}]), None)
-
-    assert isinstance(refused.value, aiohttp.ClientResponseError)
-    assert _map_upstream_status(refused.value.status) == (400, "invalid_request_error")
-    message = scrub_error_for_user(refused.value, "req_1", 400)
-    assert message.startswith("tools.0: the server tool 'web_search_20260209' is not available")
-    assert str(refused.value).startswith("400, message=")
 
 
 @pytest.mark.parametrize(

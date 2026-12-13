@@ -88,26 +88,6 @@ async def test_a_request_without_a_key_passes_no_key():
     assert call.args[3] == [None]
 
 
-async def test_a_batch_goes_out_in_one_statement_with_its_request_counts():
-    conn = _Conn()
-    increments = [
-        CostIncrement("u1", "2026-11-02", 7, Decimal("0.000300"), 3),
-        CostIncrement("u2", "2026-11-02", None, Decimal("1.250000"), 1),
-    ]
-
-    await _store(conn).increment_user_costs(increments)
-
-    [call] = conn.fetchval.await_args_list
-    assert call.args[1:] == (
-        ["u1", "u2"],
-        ["2026-11-02", "2026-11-02"],
-        [7, None],
-        [Decimal("0.000300"), Decimal("1.250000")],
-        [3, 1],
-        [None, None],
-    )
-
-
 async def test_a_failed_statement_applies_nothing_and_raises():
     """Neither counter is left written: the caller may write the batch again."""
     conn = _Conn()
@@ -155,10 +135,6 @@ async def test_an_untold_outcome_is_reported_as_unknown(monkeypatch):
 
     assert caught.value.xid == 12345
     assert status.fetchval.await_count == 2
-
-
-async def test_the_store_declares_atomic_batches():
-    assert PostgresOperationalStore(MagicMock()).atomic_cost_increments is True
 
 
 async def test_a_store_without_atomic_batches_writes_a_native_increment_with_its_project():

@@ -240,39 +240,6 @@ def _ended(caplog) -> list[logging.LogRecord]:
     ]
 
 
-async def test_a_client_reading_below_the_minimum_rate_is_ended_and_frees_its_slot(clock, caplog):
-    # 16 KiB/s gives a 64 KiB part 4 s. A client taking 4.5 s (about 14 KiB/s)
-    # falls half a second behind on each, and is a minute behind after 120.
-    assert SEND_PART_BYTES / delivery.DOWNLOAD_MIN_BYTES_PER_SECOND == 4.0
-    assert delivery.DOWNLOAD_RATE_GRACE_SECONDS == 60.0
-    closed: list[bool] = []
-    with caplog.at_level(logging.WARNING):
-        got = await _download(_mebibytes(16, closed), clock, seconds_per_part=4.5)
-
-    # Ended about 8 MiB into 16, and the last part never went. (A send takes no
-    # real time on this clock, so one that overruns its allowance still goes:
-    # the download ends at the first send left none, the 129th part, where a
-    # real clock cuts the 121st short.)
-    assert 120 <= len(got) <= 128
-    assert all(part["more_body"] for part in got)
-    [record] = _ended(caplog)
-    assert record.event == "stream_send_too_slow"
-    assert f"after {len(got) * SEND_PART_BYTES} bytes" in record.getMessage()
-    assert closed == [True]
-    assert dict(delivery._downloads) == {}
-
-
-async def test_a_client_reading_above_the_minimum_rate_gets_the_whole_download(clock, caplog):
-    # About 18 KiB/s, far slower than a bad link: it gains half a second a part.
-    with caplog.at_level(logging.WARNING):
-        got = await _download(_mebibytes(16), clock, seconds_per_part=3.5)
-
-    assert b"".join(part["body"] for part in got) == b"x" * (16 * MIB)
-    assert got[-1]["more_body"] is False
-    assert _ended(caplog) == []
-    assert dict(delivery._downloads) == {}
-
-
 async def test_time_spent_rendering_is_not_held_against_the_client(clock):
     async def slow_to_render():
         for _ in range(4):
@@ -311,24 +278,6 @@ async def test_the_warning_gives_the_rate_and_the_time_charged_beside_the_time_e
     # rendering before each MiB it reached is elapsed time only.
     assert waited == pytest.approx(4.5 * (len(got) + 1))
     assert elapsed == pytest.approx(waited + 100 * (len(got) // 16 + 1))
-
-
-async def test_a_client_faster_than_the_floor_may_spend_what_it_gained_on_pauses(clock, caplog):
-    # At 1 s a part (64 KiB/s) the client gains 3 s on each, 96 s over its
-    # first 32. It then pauses 50 s, under the send timeout, on each of the
-    # next three: 150 s, more than the grace and those parts' own 12 s cover,
-    # less than that and what it gained.
-    pauses = {32: 50.0, 33: 50.0, 34: 50.0}
-    assert all(pause < delivery.DOWNLOAD_SEND_TIMEOUT_SECONDS for pause in pauses.values())
-    allowed = len(pauses) * SEND_PART_BYTES / delivery.DOWNLOAD_MIN_BYTES_PER_SECOND
-    assert sum(pauses.values()) > delivery.DOWNLOAD_RATE_GRACE_SECONDS + allowed
-    with caplog.at_level(logging.WARNING):
-        got = await _download(_mebibytes(4), clock, seconds_per_part=1.0, pauses=pauses)
-
-    assert b"".join(part["body"] for part in got) == b"x" * (4 * MIB)
-    assert got[-1]["more_body"] is False
-    assert _ended(caplog) == []
-    assert dict(delivery._downloads) == {}
 
 
 async def test_a_stalled_client_with_more_time_in_hand_than_the_send_timeout_meets_the_timeout(

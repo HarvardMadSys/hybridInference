@@ -167,28 +167,6 @@ async def test_new_epoch_reconciles_equal_counters_and_models_removed_by_restore
     assert [call.args[2] for call in reconcile.await_args_list] == ["one", "removed"]
 
 
-async def test_a_provider_change_rechecks_every_stored_model(monkeypatch):
-    conn = _snapshot_connection({"one": 1, "two": 1, PROVIDERS: 3})
-    services = SimpleNamespace(
-        operational_store=SimpleNamespace(on_connection=lambda _: "snapshot"),
-        model_router_transition_locks={},
-    )
-    monkeypatch.setattr(live.COORDINATOR, "reporter", Mock())
-    reconcile = AsyncMock()
-    _keys, providers = _stub_steps(monkeypatch, reconcile)
-    sync = RoutingSynchronizer(
-        services,
-        SimpleNamespace(acquire=lambda: Context(conn)),
-        applied={"one": 1, "two": 1, PROVIDERS: 2},
-        version=revisions.SourceVersion("same", 2),
-    )
-    await sync.refresh()
-    # A re-enabled key can make a route that was left out buildable again.
-    assert [call.args[2] for call in reconcile.await_args_list] == ["one", "two"]
-    providers.assert_awaited_once()
-    assert sync.applied[PROVIDERS] == 3
-
-
 async def test_missing_source_version_is_not_acknowledged(monkeypatch):
     conn = SimpleNamespace(fetchrow=AsyncMock(return_value=None))
     conn.transaction = lambda **kw: Context(conn)

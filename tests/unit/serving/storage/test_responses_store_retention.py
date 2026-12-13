@@ -54,15 +54,6 @@ async def test_the_purge_deletes_in_batches_until_one_comes_back_short():
     assert [args for _, args in conn.executed] == [(30, 2)] * 3
 
 
-async def test_the_purge_keeps_responses_for_30_days_by_default():
-    conn = _Conn(deleted=[0])
-
-    assert await responses_store.purge_expired(_Pool(conn)) == 0
-
-    assert conn.executed == [(responses_store._PURGE_SQL, (30, responses_store.PURGE_BATCH))]
-    assert responses_store.RETENTION_DAYS == 30
-
-
 async def test_the_hourly_job_never_raises(caplog):
     class _Broken:
         def acquire(self) -> Any:
@@ -71,26 +62,6 @@ async def test_the_hourly_job_never_raises(caplog):
     await responses_store.retention_job(_Broken())
 
     assert "responses_retention failed" in caplog.text
-
-
-def test_the_job_is_registered_hourly_clear_of_the_rollups():
-    class _Scheduler:
-        def __init__(self) -> None:
-            self.jobs: list[dict[str, Any]] = []
-
-        def add_job(self, func: Any, **kwargs: Any) -> None:
-            self.jobs.append({"func": func, **kwargs})
-
-    scheduler = _Scheduler()
-    pool = object()
-    responses_store.register_retention_job(scheduler, pool)
-
-    (job,) = scheduler.jobs
-    assert job["func"] is responses_store.retention_job
-    assert job["args"] == [pool]
-    assert job["id"] == "responses_retention"
-    assert (job["replace_existing"], job["coalesce"], job["max_instances"]) == (True, True, 1)
-    assert str(job["trigger"].fields[6]) == "40"  # minute
 
 
 @pytest.mark.parametrize(

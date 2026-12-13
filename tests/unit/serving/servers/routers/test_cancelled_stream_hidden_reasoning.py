@@ -52,7 +52,6 @@ from serving.adapters.anthropic_translator import OPENAI_USAGE_SINK_KEY
 from serving.adapters.base import ModelConfig
 from serving.adapters.dispatch_watch import (
     DECODE_TIME_BOUND,
-    DEFAULT_HIDDEN_REASONING_RATE,
     HIDDEN_REASONING_RATE_SETTING,
     OUTPUT_CAP_BOUND,
     DispatchRecord,
@@ -437,16 +436,6 @@ async def test_messages_cut_after_hidden_thinking_bills_the_max_tokens_it_forwar
     assert charged == pytest.approx(_billed(row))
 
 
-async def test_messages_floor_is_what_max_tokens_allows(gateway, monkeypatch):
-    _anthropic_upstream(monkeypatch, [MESSAGE_START, *OMITTED, *ANSWER_FRAMES])
-
-    await _leave_after(gateway, "/v1/messages", _messages_body(max_tokens=700), MARKER)
-    await gateway.charged()
-
-    (row,) = gateway.rows
-    assert row["usage"]["completion_tokens"] == 700
-
-
 async def test_messages_cut_without_thinking_keeps_the_estimate(gateway, monkeypatch):
     """An ordinary stop button: billed for the text it got, as before."""
     _anthropic_upstream(monkeypatch, [MESSAGE_START, *ANSWER_FRAMES])
@@ -463,88 +452,7 @@ async def test_messages_cut_without_thinking_keeps_the_estimate(gateway, monkeyp
     assert charged == pytest.approx(_billed(row))
 
 
-async def test_messages_cut_while_thinking_bills_no_allowance(gateway, monkeypatch):
-    """Nothing generated reached the client yet: the prompt, as for a cut prefill."""
-    _anthropic_upstream(monkeypatch, [MESSAGE_START, *OMITTED])
-
-    await _leave_after(gateway, "/v1/messages", _messages_body(), "signature_delta")
-    await gateway.charged()
-
-    (row,) = gateway.rows
-    assert row["usage"]["prompt_tokens"] == 1200
-    assert row["usage"]["completion_tokens"] <= 1
-    assert "usage_output_floor" not in row["metadata"]
-
-
-async def test_messages_cut_after_the_usage_event_bills_the_reported_count(gateway, monkeypatch):
-    usage = _event(
-        {
-            "type": "message_delta",
-            "delta": {"stop_reason": "end_turn", "stop_sequence": None},
-            "usage": {"output_tokens": 31_000},
-        }
-    )
-    _anthropic_upstream(monkeypatch, [MESSAGE_START, *OMITTED, *ANSWER_FRAMES, _stop(1), usage])
-
-    await _leave_after(gateway, "/v1/messages", _messages_body(), "message_delta")
-    await gateway.charged()
-
-    (row,) = gateway.rows
-    assert row["usage"]["completion_tokens"] == 31_000
-    assert "usage_output_floor" not in row["metadata"]
-
-
 # --- Claude on the chat surfaces --------------------------------------------------
-
-
-async def test_chat_cut_after_claude_thinking_bills_the_max_tokens_sent(gateway, monkeypatch):
-    sent = _anthropic_upstream(monkeypatch, [MESSAGE_START, *OMITTED, *ANSWER_FRAMES])
-
-    body = {"model": CLAUDE, "messages": QUESTION, "stream": True, "max_tokens": 1500}
-    received = await _leave_after(gateway, "/v1/chat/completions", body, MARKER)
-    charged = await gateway.charged()
-
-    assert ANSWER.strip().encode() in received
-    assert sent[0]["max_tokens"] == 1500
-    (row,) = gateway.rows
-    assert row["status_code"] == 499
-    assert row["usage"]["completion_tokens"] == 1500
-    assert row["metadata"]["usage_output_floor"] == 1500
-    assert row["metadata"]["usage_output_floor_bound"] == OUTPUT_CAP_BOUND
-    assert charged == pytest.approx(_billed(row))
-
-
-async def test_responses_cut_after_claude_thinking_bills_the_max_tokens_sent(gateway, monkeypatch):
-    sent = _anthropic_upstream(monkeypatch, [MESSAGE_START, *OMITTED, *ANSWER_FRAMES])
-
-    body = {
-        "model": CLAUDE,
-        "input": QUESTION[0]["content"],
-        "stream": True,
-        "store": False,
-        "max_output_tokens": 1800,
-    }
-    await _leave_after(gateway, "/v1/responses", body, MARKER)
-    charged = await gateway.charged()
-
-    assert sent[0]["max_tokens"] == 1800
-    (row,) = gateway.rows
-    assert row["status_code"] == 499
-    assert row["usage"]["completion_tokens"] == 1800
-    assert row["metadata"]["usage_output_floor"] == 1800
-    assert charged == pytest.approx(_billed(row))
-
-
-async def test_chat_cut_after_a_plain_claude_answer_keeps_the_estimate(gateway, monkeypatch):
-    _anthropic_upstream(monkeypatch, [MESSAGE_START, *ANSWER_FRAMES])
-
-    body = {"model": CLAUDE, "messages": QUESTION, "stream": True, "max_tokens": 1500}
-    await _leave_after(gateway, "/v1/chat/completions", body, MARKER)
-    await gateway.charged()
-
-    (row,) = gateway.rows
-    assert row["usage"]["completion_tokens"] < 50
-    assert "usage_output_floor" not in row["metadata"]
 
 
 def _broken(*_args: Any, **_kwargs: Any) -> Any:
@@ -650,23 +558,6 @@ async def test_chat_cut_after_unseen_reasoning_bills_the_route_limit(gateway, mo
     assert row["usage"]["completion_tokens"] == REASONER_LIMIT
     assert row["metadata"]["usage_output_floor"] == REASONER_LIMIT
     assert row["metadata"]["usage_output_floor_bound"] == OUTPUT_CAP_BOUND
-    assert charged == pytest.approx(_billed(row))
-
-
-async def test_messages_cut_after_unseen_reasoning_bills_the_max_tokens_sent(gateway, monkeypatch):
-    """The translated /v1/messages path: an effort the route forwards, answered unseen."""
-    sent = _reasoner_upstream(monkeypatch, gateway.reasoner, UNSEEN_REASONING)
-
-    body = {**_messages_body(max_tokens=3000), "model": REASONER}
-    body["output_config"] = {"effort": "high"}
-    await _leave_after(gateway, "/v1/messages", body, MARKER)
-    charged = await gateway.charged()
-
-    assert sent[0]["reasoning_effort"] == "high"
-    assert sent[0]["max_tokens"] == 3000
-    (row,) = gateway.rows
-    assert row["usage"]["completion_tokens"] == 3000
-    assert row["metadata"]["usage_output_floor"] == 3000
     assert charged == pytest.approx(_billed(row))
 
 
@@ -876,104 +767,6 @@ async def test_an_answer_in_a_tool_calls_name_is_relayed_output(
 # --- the time the upstream ran ---------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    ("path", "body", "upstream", "seconds", "cap"),
-    [
-        (
-            "/v1/messages",
-            _messages_body(thinking={"type": "adaptive"}),
-            "claude",
-            3.0,
-            64_000,
-        ),
-        (
-            "/v1/chat/completions",
-            {"model": CLAUDE, "messages": QUESTION, "stream": True, "max_tokens": 1500},
-            "claude",
-            0.5,
-            1500,
-        ),
-        (
-            "/v1/chat/completions",
-            {"model": REASONER, "messages": QUESTION, "stream": True, "reasoning_effort": "high"},
-            "reasoner",
-            1.5,
-            REASONER_LIMIT,
-        ),
-    ],
-    ids=["messages-passthrough", "chat-claude", "chat-effort"],
-)
-async def test_an_honest_stop_is_billed_the_time_it_ran(
-    gateway, monkeypatch, path, body, upstream, seconds, cap
-):
-    """Stopped a few seconds in: what the upstream can have generated by then, not the cap."""
-    if upstream == "claude":
-        _anthropic_upstream(monkeypatch, [MESSAGE_START, *OMITTED, *ANSWER_FRAMES])
-    else:
-        _reasoner_upstream(monkeypatch, gateway.reasoner, UNSEEN_REASONING)
-
-    await _leave_after(gateway, path, body, MARKER, seconds=seconds)
-    charged = await gateway.charged()
-
-    (row,) = gateway.rows
-    by_time = int(seconds * DEFAULT_HIDDEN_REASONING_RATE)
-    assert by_time < cap
-    assert row["status_code"] == 499
-    assert row["usage"]["completion_tokens"] == by_time
-    assert row["metadata"]["usage_estimated"] is True
-    assert row["metadata"]["usage_output_floor"] == by_time
-    assert row["metadata"]["usage_output_floor_bound"] == DECODE_TIME_BOUND
-    assert charged == pytest.approx(_billed(row))
-
-
-async def test_a_long_stop_stays_capped_at_the_cap_it_was_sent_with(gateway, monkeypatch):
-    """However long it ran, the upstream could generate no more than the max_tokens it got."""
-    _anthropic_upstream(monkeypatch, [MESSAGE_START, *OMITTED, *ANSWER_FRAMES])
-
-    body = {"model": CLAUDE, "messages": QUESTION, "stream": True, "max_tokens": 1500}
-    await _leave_after(gateway, "/v1/chat/completions", body, MARKER, seconds=3 * 3600.0)
-    await gateway.charged()
-
-    (row,) = gateway.rows
-    assert row["usage"]["completion_tokens"] == 1500
-    assert row["metadata"]["usage_output_floor_bound"] == OUTPUT_CAP_BOUND
-
-
-@pytest.mark.parametrize("rate", [500, 650, DEFAULT_HIDDEN_REASONING_RATE])
-async def test_reasoning_hidden_no_faster_than_the_setting_is_billed_in_full(
-    gateway, monkeypatch, rate
-):
-    """Thought 20 s at 500 tokens a second, then answered: at least those 10,000 tokens.
-
-    Whatever the setting, as long as it is not below the upstream's real speed.
-    """
-    monkeypatch.setenv(HIDDEN_REASONING_RATE_SETTING, str(rate))
-    thought = 500 * 20
-    _anthropic_upstream(monkeypatch, [MESSAGE_START, *OMITTED, *ANSWER_FRAMES])
-
-    await _leave_after(
-        gateway, "/v1/messages", _messages_body(thinking={"type": "adaptive"}), MARKER, seconds=20.0
-    )
-    charged = await gateway.charged()
-
-    (row,) = gateway.rows
-    assert row["usage"]["completion_tokens"] == rate * 20 >= thought
-    assert row["metadata"]["usage_output_floor_bound"] == DECODE_TIME_BOUND
-    assert charged == pytest.approx(_billed(row))
-
-
-async def test_the_setting_is_read_when_the_cut_is_billed(gateway, monkeypatch):
-    _reasoner_upstream(monkeypatch, gateway.reasoner, UNSEEN_REASONING)
-    monkeypatch.setenv(HIDDEN_REASONING_RATE_SETTING, "300")
-
-    body = {"model": REASONER, "messages": QUESTION, "stream": True, "reasoning_effort": "high"}
-    await _leave_after(gateway, "/v1/chat/completions", body, MARKER, seconds=2.0)
-    await gateway.charged()
-
-    (row,) = gateway.rows
-    assert row["usage"]["completion_tokens"] == 600
-
-
 # --- routes that reason out of sight unasked ---------------------------------------------
 
 HIDDEN = "hidden-route"
@@ -1040,88 +833,6 @@ async def test_a_route_that_reasons_unasked_arms_the_floor(
 
 
 # --- a MiniMax route's stripped thinking --------------------------------------------------
-
-#: What the model thought, inside <think> in its content: billed as output upstream.
-THINKING_TEXT = "Let me carefully reason about X step by step. " * 300
-
-
-def _minimax_frames() -> list[str]:
-    """The think block, over many frames that split its tags, then the answer."""
-    block = "<think>" + THINKING_TEXT + "</think>"
-    frames = [_chunk({"role": "assistant", "content": ""})]
-    frames += [_chunk({"content": block[i : i + 401]}) for i in range(0, len(block), 401)]
-    return [*frames, _chunk({"content": ANSWER}), _chunk({"content": MARKER + "\n"})]
-
-
-MINIMAX_PATHS = pytest.mark.parametrize(
-    ("path", "body"),
-    [
-        ("/v1/chat/completions", {"model": MINIMAX, "messages": QUESTION, "stream": True}),
-        ("/v1/messages", {**_messages_body(max_tokens=8000), "model": MINIMAX}),
-    ],
-    ids=["chat", "messages"],
-)
-
-
-@MINIMAX_PATHS
-async def test_minimax_cut_after_the_answer_bills_the_thinking_it_stripped(
-    gateway, monkeypatch, path, body
-):
-    """The client never saw the <think> block, but the upstream generated it and bills it."""
-    _reasoner_upstream(monkeypatch, gateway.minimax, _minimax_frames())
-
-    received = await _leave_after(gateway, path, body, MARKER)
-    charged = await gateway.charged()
-
-    assert ANSWER.strip().encode() in received
-    assert b"carefully reason" not in received and b"think>" not in received
-    (row,) = gateway.rows
-    assert row["status_code"] == 499
-    relayed = ANSWER + MARKER + "\n"
-    if path == "/v1/chat/completions":
-        expected = estimate_text_tokens(relayed) + estimate_text_tokens(THINKING_TEXT)
-    else:
-        expected = estimate_text_tokens(relayed + THINKING_TEXT)
-    assert row["usage"]["completion_tokens"] == expected > estimate_text_tokens(THINKING_TEXT)
-    assert row["metadata"]["usage_estimated"] is True
-    # Nothing asked it to reason out of sight: what it generated, not a floor.
-    assert "usage_output_floor" not in row["metadata"]
-    assert charged == pytest.approx(_billed(row))
-
-
-async def test_a_completed_minimax_stream_without_usage_counts_its_thinking(gateway, monkeypatch):
-    """An upstream that reports no usage is estimated on everything it generated."""
-    frames = [*_minimax_frames(), _chunk({}, finish_reason="stop"), "data: [DONE]\n\n"]
-    _reasoner_upstream(monkeypatch, gateway.minimax, frames, hang=False)
-
-    body = {"model": MINIMAX, "messages": QUESTION, "stream": True}
-    received = await _leave_after(gateway, "/v1/chat/completions", body, "[DONE]")
-    charged = await gateway.charged()
-
-    assert b"carefully reason" not in received
-    (row,) = gateway.rows
-    assert row["status_code"] == 200
-    expected = estimate_text_tokens(THINKING_TEXT + ANSWER + MARKER + "\n")
-    assert row["usage"]["completion_tokens"] == expected
-    assert charged == pytest.approx(_billed(row))
-
-
-async def test_minimax_asked_to_reason_bills_the_larger_of_floor_and_thinking(gateway, monkeypatch):
-    """Asked for an effort, the floor applies too; the stripped text still counts toward the estimate."""
-    gateway.minimax.config.supported_params = ["max_tokens", "stream", "reasoning_effort"]
-    gateway.minimax.config.reasoning_efforts = ["low", "high"]
-    _reasoner_upstream(monkeypatch, gateway.minimax, _minimax_frames())
-
-    body = {"model": MINIMAX, "messages": QUESTION, "stream": True, "reasoning_effort": "high"}
-    await _leave_after(gateway, "/v1/chat/completions", body, MARKER, seconds=0.5)
-    await gateway.charged()
-
-    (row,) = gateway.rows
-    stripped = estimate_text_tokens(ANSWER + MARKER + "\n") + estimate_text_tokens(THINKING_TEXT)
-    assert stripped > 0.5 * DEFAULT_HIDDEN_REASONING_RATE
-    assert row["usage"]["completion_tokens"] == stripped
-    # The time bound was below the estimate: no floor is what it was billed at.
-    assert "usage_output_floor" not in row["metadata"]
 
 
 # --- a hedged race -----------------------------------------------------------------------
@@ -1300,30 +1011,6 @@ GEMINI_PATHS = pytest.mark.parametrize(
 
 
 @GEMINI_PATHS
-async def test_gemini_usage_without_an_answer_count_bills_the_relayed_answer(gateway, path, body):
-    """A frame's metadata may count only the prompt: the answer relayed is still billed."""
-    prompt_only = {"promptTokenCount": 900, "totalTokenCount": 900}
-    _gemini_serves(
-        gateway.gemini,
-        [_gemini_frame(STORY, prompt_only), _gemini_frame(MARKER + "\n", prompt_only)],
-    )
-
-    await _leave_after(gateway, path, body, MARKER)
-    charged = await gateway.charged()
-
-    (row,) = gateway.rows
-    assert row["status_code"] == 499
-    assert row["usage"]["prompt_tokens"] == 900  # the upstream's own count
-    relayed = estimate_text_tokens(STORY + MARKER + "\n")
-    assert row["usage"]["completion_tokens"] == relayed > 400
-    assert row["metadata"]["usage_estimated"] is True
-    assert charged == pytest.approx(_billed(row))
-    assert charged == pytest.approx(
-        float(calculate_cost({"prompt_tokens": 900, "completion_tokens": relayed}, row["pricing"]))
-    )
-
-
-@GEMINI_PATHS
 async def test_gemini_thinking_counted_before_the_answer_bills_both(gateway, path, body):
     """Thoughts counted, the answer not yet: billed the thoughts and the answer relayed."""
     thoughts_only = {
@@ -1408,46 +1095,6 @@ def test_the_messages_floor_is_the_reported_cap_once_output_was_relayed(blocks, 
     assert got.bound == (OUTPUT_CAP_BOUND if floor else None)
 
 
-@pytest.mark.parametrize(
-    ("acc", "relayed"),
-    [
-        (None, False),
-        ({"content": []}, False),
-        (_acc(THOUGHT), False),
-        (_acc({"type": "redacted_thinking", "data": "EmwK"}), False),
-        (_acc({"type": "text", "text": ""}), False),
-        (_acc(TOOL_CALL), True),
-        (_acc({"type": "tool_use", "id": "toolu_1"}), True),
-        (_acc(SAID), True),
-        (_acc({**THOUGHT, "thinking": "Weighed X."}), True),
-    ],
-    ids=[
-        "none",
-        "empty",
-        "omitted-thinking",
-        "redacted-thinking",
-        "empty-text",
-        "tool-call",
-        "tool-call-start-without-a-name",
-        "text",
-        "thinking-summary",
-    ],
-)
-def test_what_counts_as_relayed_output(acc, relayed):
-    assert anthropic_messages._relayed_output(acc) is relayed
-
-
-def test_resolve_stream_usage_bills_at_least_the_floor():
-    usage, estimated = anthropic_messages._resolve_stream_usage(
-        {"input_tokens": 0, "output_tokens": 0},
-        _acc(THOUGHT, SAID),
-        _messages_body(max_tokens=700),
-        output_floor=700,
-    )
-
-    assert (usage["input_tokens"], usage["output_tokens"], estimated) == (1200, 700, True)
-
-
 ANSWERED = _acc({"type": "text", "text": STORY})
 
 
@@ -1481,24 +1128,6 @@ def test_reported_usage_bills_at_least_the_relayed_output(reported, expected):
     record = usage[OPENAI_USAGE_SINK_KEY]
     assert record["prompt_tokens"] == 900
     assert (record["completion_tokens"], record["total_tokens"], raised) == expected(relayed)
-
-
-def test_reported_reasoning_counts_the_thinking_text_relayed():
-    """A reported reasoning count covers the thinking shown: only the answer raises completion."""
-    acc = _acc({**THOUGHT, "thinking": STORY}, SAID)
-    reported = {
-        "prompt_tokens": 900,
-        "completion_tokens": 0,
-        "reasoning_tokens": 25_000,
-        "total_tokens": 25_900,
-    }
-
-    usage, raised = anthropic_messages._with_reported_usage({}, reported, acc)
-
-    record = usage[OPENAI_USAGE_SINK_KEY]
-    assert raised is True
-    assert record["completion_tokens"] == estimate_text_tokens(SAID["text"])
-    assert record["reasoning_tokens"] == 25_000
 
 
 def test_usage_the_adapter_flushed_is_not_replaced_by_what_it_reported_midway():

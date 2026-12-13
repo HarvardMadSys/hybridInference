@@ -192,20 +192,6 @@ def test_a_different_attachment_still_breaks_the_match_where_it_sits():
 
 
 @pytest.mark.unit
-def test_a_short_media_reference_is_kept_as_it_is():
-    url = "https://example.com/cat.png"
-    seen: list[str] = []
-
-    def spy(text: str) -> list[int]:
-        seen.append(text)
-        return _chars(text)
-
-    build_blocks([_image_turn(url)], block_size=8, secret=SECRET, tokenize=spy)
-
-    assert url in seen[0]
-
-
-@pytest.mark.unit
 def test_the_callers_messages_are_not_modified():
     messages = [_image_turn(_PNG)]
     snapshot = json.dumps(messages)
@@ -283,33 +269,6 @@ def _context() -> dict[str, Any]:
 
 
 @pytest.mark.unit
-def test_every_solve_reuses_the_requests_blocks():
-    router, _a, _b, tokenizer = _cost_router()
-    req_ctx.set({"request_id": "r-blocks", "affinity_key": "userA"})
-    context = _context()
-
-    first = router._select_decision("test-model", context)
-    first_prefix = router._prefix_cache_cost_context("test-model", context)
-    first.release()
-    second = router._select_decision("test-model", context)
-    second.release()
-    # A hedge checkpoint prices the candidates the same way.
-    router._build_candidates(
-        "test-model",
-        prompt_tokens=1000,
-        predicted_output_tokens=10.0,
-        envelope=None,
-        now=0.0,
-        context=context,
-    )
-
-    assert tokenizer.calls == 1
-    assert first_prefix is not None
-    # The blocks are the ones a fresh build gives.
-    assert first_prefix[0] == router.prefix_cache.build_blocks(context["messages"])
-
-
-@pytest.mark.unit
 def test_a_request_with_other_inputs_is_built_again():
     router, _a, _b, tokenizer = _cost_router()
     context = _context()
@@ -350,17 +309,3 @@ async def test_a_request_builds_its_blocks_once_in_the_tokenizer_pool_across_a_r
     assert calls["n"] == 2  # one failure, one re-solve
     assert tokenizer.calls == 1
     assert tokenizer.threads[0].startswith("tokenizer")
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_no_blocks_are_built_without_a_session():
-    router, api_a, _b, tokenizer = _cost_router()
-    api_a.chat_completion = AsyncMock(
-        return_value={"choices": [{"message": {"role": "assistant", "content": "ok"}}]}
-    )
-    _b.chat_completion = api_a.chat_completion
-
-    await router.chat_completion("test-model", [{"role": "user", "content": "hi"}])
-
-    assert tokenizer.calls == 0

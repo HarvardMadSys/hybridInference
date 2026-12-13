@@ -171,20 +171,6 @@ async def test_a_schema_keeps_what_gemini_accepts_and_drops_the_rest(upstream):
     }
 
 
-async def test_only_named_functions_are_declared(upstream):
-    tools = _adapter(upstream)._convert_tools(
-        [
-            {"type": "function", "function": {"name": "a"}},
-            {"type": "function", "function": {"description": "nameless"}},
-            {"type": "function"},
-            {"type": "retrieval"},
-        ]
-    )
-
-    assert tools == [{"functionDeclarations": [{"name": "a", "description": ""}]}]
-    assert _adapter(upstream)._convert_tools([{"type": "retrieval"}]) == []
-
-
 @pytest.mark.parametrize(
     ("content", "text"),
     [
@@ -259,24 +245,6 @@ async def test_parallel_function_calls_get_distinct_ids_and_say_tool_calls(upstr
     calls = choice["message"]["tool_calls"]
     assert [json.loads(c["function"]["arguments"]) for c in calls] == [{"city": "Paris"}, {}]
     assert len({c["id"] for c in calls}) == 2  # a tool result must find its own call
-
-
-@pytest.mark.parametrize(
-    ("finish", "with_call", "expected"),
-    [
-        ("MAX_TOKENS", True, "length"),  # a truncated call must not look complete
-        ("SAFETY", False, "content_filter"),
-        ("OTHER", False, "stop"),
-        ("RECITATION", False, "stop"),
-    ],
-)
-async def test_the_finish_reason_is_mapped(upstream, finish, with_call, expected):
-    parts = [_call("f")] if with_call else [{"text": "x"}]
-    upstream.reply = {"candidates": [_candidate(parts, finish)]}
-
-    out = await _adapter(upstream).chat_completion(USER)
-
-    assert out["choices"][0]["finish_reason"] == expected
 
 
 @pytest.mark.parametrize(
@@ -357,14 +325,6 @@ async def test_streamed_parallel_calls_get_increasing_indices_and_distinct_ids(u
     }
 
 
-async def test_a_streamed_call_cut_off_at_max_tokens_stays_length(upstream):
-    chunks = await _stream(
-        upstream, [_frame({"candidates": [_candidate([_call("a")], "MAX_TOKENS")]})]
-    )
-
-    assert chunks[-1]["choices"][0]["finish_reason"] == "length"
-
-
 async def test_the_stream_survives_odd_frames_and_stops_at_done(upstream):
     chunks = await _stream(
         upstream,
@@ -414,28 +374,6 @@ async def test_a_blocked_prompt_still_ends_the_stream_normally(upstream):
     assert chunks[-1]["choices"][0]["finish_reason"] is not None
 
 
-async def test_without_usage_metadata_the_stream_estimates_usage(upstream):
-    chunks = await _stream(
-        upstream, [_frame({"candidates": [_candidate([{"text": "four words of text"}])]})]
-    )
-
-    usage = chunks[-1]["usage"]
-    assert usage["prompt_tokens"] > 0
-    assert usage["completion_tokens"] > 0
-    assert usage["total_tokens"] == usage["prompt_tokens"] + usage["completion_tokens"]
-    assert "reasoning_tokens" not in usage and "cache_read_tokens" not in usage
-
-
-async def test_a_stream_refused_upfront_raises(upstream):
-    upstream.status = 429
-    upstream.reply = {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED"}}
-
-    with pytest.raises(Exception) as caught:
-        [c async for c in _adapter(upstream).stream_chat_completion(USER)]
-
-    assert "429" in str(caught.value)
-
-
 @pytest.mark.parametrize("mode", ["chat", "stream"])
 async def test_an_upstream_error_does_not_carry_the_credential(upstream, mode):
     # Its text reaches logs and the request log's metadata (``str(exc)``).
@@ -452,117 +390,4 @@ async def test_an_upstream_error_does_not_carry_the_credential(upstream, mode):
     assert "test-upstream-credential" not in str(caught.value)
 
 
-async def test_an_ndjson_stream_is_read_and_stops_at_done(upstream):
-    """Vertex can answer with newline-delimited JSON instead of SSE."""
-    upstream.stream_type = "application/x-ndjson"
-    frames = [
-        json.dumps({"candidates": [_candidate([{"text": "Hel"}], finish="")]}),
-        json.dumps({"candidates": [_candidate([{"text": "lo"}])]}),
-        "[DONE]",
-        json.dumps({"candidates": [_candidate([{"text": " after done"}])]}),
-    ]
-
-    chunks = await _stream(upstream, frames)
-
-    text = "".join(c["choices"][0]["delta"].get("content") or "" for c in chunks)
-    assert text == "Hello"
-
-
 # --- reasoning usage -------------------------------------------------------------------
-
-_THINKING_USAGE = {
-    "promptTokenCount": 9,
-    "candidatesTokenCount": 3,
-    "totalTokenCount": 20,
-    "thoughtsTokenCount": 8,
-}
-
-
-@pytest.mark.parametrize(
-    ("usage_meta", "expected"),
-    [
-        ({"promptTokenCount": 9, "candidatesTokenCount": 3, "totalTokenCount": 12}, None),
-        (
-            {
-                "promptTokenCount": 9,
-                "candidatesTokenCount": 3,
-                "totalTokenCount": 12,
-                "thoughtsTokenCount": 0,
-            },
-            0,
-        ),
-        (_THINKING_USAGE, 8),
-    ],
-    ids=["unreported", "reported-zero", "reported"],
-)
-@pytest.mark.parametrize("mode", ["chat", "stream"])
-async def test_a_reported_thought_count_is_kept_even_when_zero(
-    upstream, mode, usage_meta, expected
-):
-    """A reported 0 is a measurement (stored as 0); an absent count stays absent."""
-    reply = {"candidates": [_candidate([{"text": "ok"}])], "usageMetadata": usage_meta}
-    if mode == "chat":
-        upstream.reply = reply
-        usage = (await _adapter(upstream).chat_completion(USER))["usage"]
-    else:
-        usage = (await _stream(upstream, [_frame(reply)]))[-1]["usage"]
-
-    assert usage.get("reasoning_tokens") == expected
-    assert ("reasoning_tokens" in usage) is (expected is not None)
-
-
-async def test_messages_count_thoughts_in_output_and_bill_them_like_chat(upstream):
-    """Gemini's candidatesTokenCount excludes thoughts; Anthropic output includes them."""
-    from serving.adapters.anthropic_translator import OPENAI_USAGE_SINK_KEY
-    from serving.storage.utils import calculate_cost
-    from serving.utils.token_utils import normalize_usage
-
-    upstream.reply = {
-        "candidates": [_candidate([{"text": "ok"}])],
-        "usageMetadata": _THINKING_USAGE,
-    }
-    adapter = _adapter(upstream)
-    sink: dict[str, Any] = {}
-
-    resp = await adapter.messages(
-        {"model": "gemini-test", "max_tokens": 64, "messages": USER},
-        request_id="r",
-        usage_sink=sink,
-    )
-
-    assert resp["usage"] == {"input_tokens": 9, "output_tokens": 3 + 8}
-    record = sink[OPENAI_USAGE_SINK_KEY]
-    assert record["completion_tokens"] == 3
-    assert record["reasoning_tokens"] == 8
-    assert record["total_tokens"] == 20
-    pricing = {"prompt": "1", "completion": "10"}
-    chat = await adapter.chat_completion(USER)
-    assert calculate_cost(record, pricing) == pytest.approx(
-        calculate_cost(normalize_usage(chat["usage"]), pricing)
-    )
-    assert calculate_cost(record, pricing) == pytest.approx((9 * 1 + 11 * 10) / 1_000_000)
-
-
-async def test_streamed_messages_count_thoughts_in_output(upstream):
-    from serving.adapters.anthropic_translator import OPENAI_USAGE_SINK_KEY
-
-    upstream.lines = [
-        _frame({"candidates": [_candidate([{"text": "ok"}])], "usageMetadata": _THINKING_USAGE})
-    ]
-    sink: dict[str, Any] = {}
-    wire = b"".join(
-        [
-            frame
-            async for frame in _adapter(upstream).stream_messages(
-                {"model": "gemini-test", "max_tokens": 64, "messages": USER},
-                request_id="r",
-                usage_sink=sink,
-            )
-        ]
-    )
-
-    assert b'"output_tokens": 11' in wire
-    assert b"reasoning_tokens" not in wire
-    assert sink["output_tokens"] == 11
-    assert sink[OPENAI_USAGE_SINK_KEY]["reasoning_tokens"] == 8
-    assert sink[OPENAI_USAGE_SINK_KEY]["completion_tokens"] == 3

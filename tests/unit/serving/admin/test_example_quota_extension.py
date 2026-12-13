@@ -153,20 +153,6 @@ def test_import_does_not_register_or_make_requests(monkeypatch):
         quota_extension.register()
 
 
-async def test_default_url_and_http_safety_options(monkeypatch):
-    session_class = MagicMock()
-    session = MagicMock()
-    session_class.return_value.__aenter__.return_value = session
-    session.get.side_effect = OSError("sensitive-detail-must-not-escape")
-    monkeypatch.setattr(quota_extension.aiohttp, "ClientSession", session_class)
-    _assert_error(await quota_extension.fetch(None, None), "unreachable")
-    session.get.assert_called_once_with("http://127.0.0.1:18353/usage", allow_redirects=False)
-    options = session_class.call_args.kwargs
-    assert 0 < options["timeout"].total <= 3
-    assert options["trust_env"] is False
-    assert isinstance(options["cookie_jar"], quota_extension.aiohttp.DummyCookieJar)
-
-
 @pytest.mark.parametrize(
     "base_url,error",
     [

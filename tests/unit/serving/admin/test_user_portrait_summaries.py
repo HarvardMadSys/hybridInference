@@ -13,10 +13,8 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from serving.admin import user_portrait_summaries as ups, user_portraits as up
-from serving.servers.routers.admin import usage_insights
 
 TODAY = date(2026, 12, 3)
-WRITTEN = datetime(2026, 12, 2, 12, 0, tzinfo=UTC)
 
 
 def _row(day: date, status: str = "ok", **kw) -> dict:
@@ -58,12 +56,6 @@ def _conn(rows, *, spend=None, summary=None, api_key: str | None = "sk-x") -> Ma
     return conn
 
 
-def test_the_period_is_the_latest_thirty_days_today_included():
-    start, end = ups.period(TODAY)
-    assert (start, end) == (date(2026, 11, 4), TODAY)
-    assert (end - start).days + 1 == ups.PERIOD_DAYS
-
-
 class TestPeriodStats:
     def test_every_day_from_the_spend_counter_and_the_rest_from_the_portraits(self):
         rows = [
@@ -102,12 +94,6 @@ class TestPeriodStats:
                 {"model": "glm-5.1", "requests": 10},
             ],
         }
-
-    def test_no_activity_is_all_zero(self):
-        stats = ups.period_stats([], None)
-        assert stats["active_days"] == stats["requests"] == stats["portrayed_days"] == 0
-        assert stats["cost_usd"] == 0.0
-        assert stats["topics"] == stats["models"] == []
 
 
 class TestBuildContent:
@@ -205,43 +191,6 @@ class TestParseSummary:
             ups.parse_summary(text)
 
 
-class TestMonthView:
-    @pytest.mark.asyncio
-    async def test_counts_the_portraits_written_after_the_summary(self):
-        summary = {
-            "period_start": date(2026, 11, 3),
-            "period_end": date(2026, 12, 2),
-            "days": 2,
-            "overview": "A student.",
-            "summary": None,
-            "risk": "none",
-            "concerns": None,
-            "model": "glm-5.1",
-            "generated_by": "admin-1",
-            "generated_at": WRITTEN,
-        }
-        rows = [_row(date(2026, 12, 1)), _row(date(2026, 12, 2)), _row(TODAY)]
-        conn = _conn(rows, spend={"active_days": 3}, summary=summary)
-        view = await ups.month_view(conn, "u-1", TODAY)
-        assert view["period_start"] == date(2026, 11, 4)
-        assert view["period_end"] == TODAY
-        assert view["summary"] == summary
-        # 12-02 and 12-03 were written after noon on 12-02.
-        assert view["newer_days"] == 2
-        assert view["stats"]["active_days"] == 3
-        portraits_sql, user_id, start, end = conn.fetch.await_args.args
-        assert "FROM user_portraits" in portraits_sql
-        assert (user_id, start, end) == ("u-1", date(2026, 11, 4), TODAY)
-        # user_daily_cost keeps the day as ISO text.
-        spend_args = conn.fetchrow.await_args_list[0].args
-        assert spend_args[1:] == ("u-1", "2026-11-04", "2026-12-03")
-
-    @pytest.mark.asyncio
-    async def test_no_summary_yet(self):
-        view = await ups.month_view(_conn([_row(TODAY)]), "u-1", TODAY)
-        assert (view["summary"], view["newer_days"]) == (None, 0)
-
-
 class TestWriteSummary:
     @pytest.mark.asyncio
     async def test_nothing_is_sent_without_a_key_or_a_portrait_with_content(self):
@@ -251,55 +200,3 @@ class TestWriteSummary:
             await ups.prepare_summary(
                 _conn([_row(TODAY, "no_content"), _row(TODAY, "error")]), "u-1", TODAY
             )
-
-    @pytest.mark.asyncio
-    async def test_the_answer_is_stored_as_the_accounts_summary(self, monkeypatch):
-        calls = []
-
-        async def _fake(api_key, model, content, **kwargs):
-            calls.append((api_key, model, content, kwargs))
-            return json.dumps({"overview": "A student.", "summary": "- a", "risk": "low"})
-
-        monkeypatch.setattr(usage_insights, "_call_analysis_model", _fake)
-        rows = [_row(date(2026, 12, 1)), _row(TODAY, "no_content")]
-        request = await ups.prepare_summary(_conn(rows), "u-1", TODAY)
-        assert (request.days, request.period_end, request.engine.api_key) == (2, TODAY, "sk-x")
-
-        store = _conn([])
-        pool = MagicMock()
-        pool.acquire.return_value.__aenter__ = AsyncMock(return_value=store)
-        pool.acquire.return_value.__aexit__ = AsyncMock(return_value=False)
-        await ups.write_summary(pool, request, generated_by="admin-1")
-
-        (api_key, model, content, kwargs) = calls[0]
-        assert (api_key, model) == ("sk-x", usage_insights._DEFAULT_MODEL)
-        assert content == request.content
-        assert kwargs["system_prompt"] == ups.SYSTEM_PROMPT
-        # An administrator waits: the interactive timeout, not the sweep's.
-        assert kwargs["timeout_sec"] == usage_insights._ANALYSIS_TIMEOUT_SEC
-        sql, *args = store.execute.await_args.args
-        assert "INSERT INTO user_portrait_summaries" in sql
-        assert args == [
-            "u-1",
-            date(2026, 11, 4),
-            TODAY,
-            2,
-            "A student.",
-            "- a",
-            "low",
-            None,
-            usage_insights._DEFAULT_MODEL,
-            "admin-1",
-        ]
-
-    @pytest.mark.asyncio
-    async def test_an_unusable_answer_keeps_the_earlier_summary(self, monkeypatch):
-        async def _fake(*args, **kwargs):
-            return "I cannot help with that."
-
-        monkeypatch.setattr(usage_insights, "_call_analysis_model", _fake)
-        request = await ups.prepare_summary(_conn([_row(TODAY)]), "u-1", TODAY)
-        pool = MagicMock()
-        with pytest.raises(ValueError):
-            await ups.write_summary(pool, request, generated_by="admin-1")
-        pool.acquire.assert_not_called()

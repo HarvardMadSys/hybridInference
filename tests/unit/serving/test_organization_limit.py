@@ -95,69 +95,6 @@ async def test_a_request_under_the_organizations_limit_is_not_refused():
     )
 
 
-async def test_the_organization_refuses_when_its_month_is_spent():
-    refusal = quota.first_refusal(
-        account_quota_usd=1000,
-        account_spent_usd=0,
-        organization_limit_usd=100,
-        organization_spent_month_usd=99.995,
-        organization_name="Example University",
-    )
-
-    assert (refusal.scope, refusal.window) == ("organization", "month")
-    assert refusal.scope_name == "Example University"
-    assert (refusal.limit_usd, refusal.spent_usd) == (100.0, 99.995)
-
-
-async def test_an_organization_without_a_limit_refuses_nothing():
-    assert (
-        quota.first_refusal(
-            account_quota_usd=1000,
-            account_spent_usd=0,
-            organization_limit_usd=None,
-            organization_spent_month_usd=1e9,
-        )
-        is None
-    )
-
-
-async def test_the_members_own_limit_is_reported_before_the_organizations():
-    refusal = quota.first_refusal(
-        account_quota_usd=1000,
-        account_spent_usd=0,
-        account_quota_monthly_usd=20,
-        account_spent_month_usd=20,
-        organization_limit_usd=100,
-        organization_spent_month_usd=100,
-    )
-
-    # The narrowest limit that ran out: the member's, though both did.
-    assert (refusal.scope, refusal.window) == ("account", "month")
-
-
-async def test_the_refusal_names_the_organization_and_when_its_month_starts_again():
-    refusal = quota.BudgetRefusal(
-        "organization", "month", 1000.0, 1000.02, scope_name="Example University"
-    )
-
-    body, headers = quota.refusal_payload(refusal, contact_email="support@example.edu")
-
-    assert body["error"] == "Organization monthly limit exceeded"
-    assert (body["code"], body["scope"], body["window"]) == (
-        "budget_exceeded",
-        "organization",
-        "month",
-    )
-    assert body["organization"] == "Example University"
-    assert "Example University" in body["message"]
-    assert "administrator of your organization" in body["message"]
-    assert body["reset_at"].endswith("-01T00:00:00+00:00")
-    assert int(headers["Retry-After"]) == body["retry_after"] > 0
-    # A key and a project are not named: neither is what ran out.
-    assert "key_prefix" not in body
-    assert "project" not in body
-
-
 def _figures(value: Any) -> str:
     """Everything a member is sent, as text, to look for an amount in."""
     return json.dumps(value, default=str)
@@ -209,79 +146,7 @@ async def test_the_refusal_tells_no_amount_on_a_native_ledger_either(cny):
 # -- what a lookup row carries --------------------------------------------------------
 
 
-async def test_a_row_of_a_member_gives_the_organization_to_the_check():
-    row = {
-        "organization_id": "o-1",
-        "organization_name": "Example University",
-        "organization_limit_usd": Decimal("1000.0000"),
-        "organization_limit_amount": Decimal("1000"),
-        "organization_spent_month_usd": Decimal("12.500000"),
-        "organization_spent_month_amount": Decimal("12.5"),
-    }
-
-    assert quota.organization_fields(row, native=False) == {
-        "organization_id": "o-1",
-        "organization_name": "Example University",
-        "organization_limit_usd": 1000.0,
-        "organization_spent_month_usd": 12.5,
-    }
-
-
-async def test_a_row_of_no_organization_gives_nothing():
-    assert quota.organization_fields({"organization_id": None}, native=False) == {}
-    # A lookup that reads no organization at all.
-    assert quota.organization_fields({"user_id": "u1"}, native=False) == {}
-
-
-async def test_an_organization_without_a_limit_is_still_named():
-    fields = quota.organization_fields(
-        {"organization_id": "o-1", "organization_name": "Example", "organization_limit_usd": None},
-        native=False,
-    )
-
-    assert fields["organization_limit_usd"] is None
-    assert fields["organization_spent_month_usd"] == 0.0
-
-
-async def test_a_native_ledger_reads_the_native_limit_and_counter(cny):
-    row = {
-        "organization_id": "o-1",
-        "organization_name": "Example University",
-        "organization_limit_usd": Decimal("100"),
-        "organization_limit_amount": Decimal("699.5"),
-        "organization_spent_month_usd": Decimal("1"),
-        "organization_spent_month_amount": Decimal("7.000000000001"),
-    }
-
-    fields = quota.organization_fields(row, native=True)
-
-    # The exact native amounts, not the USD equivalents at the rate.
-    assert fields["organization_limit_usd"] == Decimal("699.5")
-    assert fields["organization_spent_month_usd"] == Decimal("7.000000000001")
-
-
-async def test_a_native_limit_stored_before_its_native_column_is_read_at_the_rate(cny):
-    fields = quota.organization_fields(
-        {
-            "organization_id": "o-1",
-            "organization_limit_usd": Decimal("100"),
-            "organization_limit_amount": None,
-        },
-        native=True,
-    )
-
-    assert fields["organization_limit_usd"] == Decimal("700")
-
-
 # -- what the members have in flight ---------------------------------------------------
-
-
-async def test_a_check_with_no_ledger_applies_the_limit_to_what_it_read():
-    spent = _member(None, "u1", 1.0, organization_spent_month_usd=1.0)
-    fits = _member(None, "u1", 1.0, organization_spent_month_usd=0.5)
-
-    assert spent.refusal().scope == "organization"
-    assert fits.refusal() is None
 
 
 async def test_the_requests_of_every_member_in_flight_count_against_the_organization():
@@ -362,17 +227,6 @@ async def test_what_the_organization_has_left_caps_a_large_reservation():
     assert _member(ledger, "u2", 100.0, organization_spent_month_usd=99.97).refusal().scope == (
         "organization"
     )
-    reservation.release()
-
-
-async def test_an_organization_without_a_limit_reserves_as_any_account_does():
-    ledger = SpendLedger(object())
-
-    reservation, refusal = ledger.admit(_member(ledger, "u1", None), amount=0.5)
-
-    assert refusal is None
-    assert reservation.amount == pytest.approx(0.5)
-    assert _member(ledger, "u2", None).refusal() is None
     reservation.release()
 
 

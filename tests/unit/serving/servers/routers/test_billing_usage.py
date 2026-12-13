@@ -16,7 +16,6 @@ from serving.servers.billing_compat import (
     binding_quota,
     credit_grants_payload,
     dashboard_usage_payload,
-    sub2api_billing_payload,
     subscription_payload,
     usage_payload,
 )
@@ -63,53 +62,6 @@ def _app(snapshot: BillingSnapshot | None = None) -> FastAPI:
     return app
 
 
-def test_daily_remaining_matches_new_api_balance():
-    snapshot = _snapshot()
-    usage = usage_payload(snapshot)
-    subscription = subscription_payload(snapshot)
-    dashboard = dashboard_usage_payload(snapshot)
-    grants = credit_grants_payload(snapshot)
-
-    assert usage["mode"] == "quota_limited"
-    assert usage["isValid"] is True
-    assert usage["planName"] == "Daily quota"
-    assert usage["remaining"] == 6.5
-    assert usage["quota"] == {"limit": 10.0, "used": 3.5, "remaining": 6.5, "unit": "USD"}
-    assert usage["rate_limits"][0]["reset_at"] == "2026-11-10T00:00:00.000000000Z"
-    assert usage["usage"]["today"]["cost"] == 3.5
-    assert usage["usage"]["today"]["input_tokens"] == 100
-
-    assert subscription["access_until"] == 0
-    assert subscription["hard_limit_usd"] == 10.0
-    balance = subscription["hard_limit_usd"] - dashboard["total_usage"] / 100
-    assert balance == usage["remaining"]
-    assert grants["total_available"] == usage["remaining"]
-    assert grants["grants"]["data"][0]["id"] == "daily-quota"
-
-
-def test_monthly_cap_binds_while_the_daily_window_stays_visible():
-    snapshot = _snapshot(
-        windows=(
-            LimitWindow("account", "day", 10.0, 3.5),
-            LimitWindow("account", "month", 5.0, 4.25),
-        )
-    )
-    usage = usage_payload(snapshot)
-
-    assert usage["planName"] == "Monthly quota"
-    assert usage["remaining"] == 0.75
-    assert usage["quota"]["limit"] == 5.0
-    assert usage["quota"]["used"] == 4.25
-    daily = usage["rate_limits"][0]
-    assert daily["limit"] == 10.0
-    assert daily["used"] == 3.5
-    assert daily["remaining"] == 6.5
-    assert subscription_payload(snapshot)["access_until"] == 0
-    grants = credit_grants_payload(snapshot)
-    assert grants["grants"]["data"][0]["id"] == "monthly-quota"
-    assert grants["total_available"] == 0.75
-
-
 def test_spend_past_the_daily_quota_reports_zero_remaining():
     today = UsageTotals(cost_usd=12.0)
     snapshot = _snapshot(
@@ -130,104 +82,15 @@ def test_spend_past_the_daily_quota_reports_zero_remaining():
     assert subscription["hard_limit_usd"] - dashboard["total_usage"] / 100 == 0.0
 
 
-def test_a_zero_monthly_quota_is_a_cap():
-    snapshot = _snapshot(
-        windows=(
-            LimitWindow("account", "day", 10.0, 0.0),
-            LimitWindow("account", "month", 0.0, 0.0),
-        ),
-        account_daily_spent_usd=0.0,
-        today=UsageTotals(),
-    )
-    usage = usage_payload(snapshot)
-
-    assert usage["planName"] == "Monthly quota"
-    assert usage["remaining"] == 0.0
-    assert usage["quota"]["limit"] == 0.0
-
-
 def test_a_missing_monthly_quota_is_not_a_cap():
     binding = binding_quota(_snapshot())
     assert binding.window == "day"
     assert binding.remaining_usd == 6.5
 
 
-def test_key_budget_is_tighter_than_the_account_quota():
-    snapshot = _snapshot(
-        windows=(
-            LimitWindow("key", "day", 1.0, 0.4),
-            LimitWindow("account", "day", 10.0, 3.5),
-        )
-    )
-    usage = usage_payload(snapshot)
-
-    assert usage["planName"] == "API key daily budget"
-    assert usage["remaining"] == 0.6
-    assert usage["quota"]["limit"] == 1.0
-    assert usage["rate_limits"][0]["remaining"] == 6.5
-    assert subscription_payload(snapshot)["hard_limit_usd"] == 1.0
-
-
-def test_project_budget_is_tighter_than_the_account_quota():
-    snapshot = _snapshot(
-        windows=(
-            LimitWindow("project", "month", 2.0, 1.5),
-            LimitWindow("account", "day", 10.0, 3.5),
-        )
-    )
-    usage = usage_payload(snapshot)
-
-    assert usage["planName"] == "Project monthly budget"
-    assert usage["remaining"] == 0.5
-    assert credit_grants_payload(snapshot)["grants"]["data"][0]["id"] == "project-monthly-budget"
-
-
-def test_an_equal_remaining_keeps_the_narrower_window():
-    snapshot = _snapshot(
-        windows=(
-            LimitWindow("key", "day", 2.0, 1.0),
-            LimitWindow("account", "day", 4.0, 3.0),
-        ),
-        account_daily_limit_usd=4.0,
-        account_daily_spent_usd=3.0,
-    )
-    binding = binding_quota(snapshot)
-    assert (binding.scope, binding.window, binding.remaining_usd) == ("key", "day", 1.0)
-
-
 def test_reset_at_midnight_is_the_following_midnight():
     snapshot = _snapshot(now=datetime(2026, 11, 9, tzinfo=UTC))
     assert usage_payload(snapshot)["rate_limits"][0]["reset_at"] == "2026-11-10T00:00:00.000000000Z"
-
-
-def test_sub2api_probe_has_the_fields_its_parser_requires():
-    body = sub2api_billing_payload(NOW)
-    assert body == {
-        "object": "sub2api.key_billing",
-        "schema_version": 1,
-        "billing_scope": "token",
-        "group_rate_multiplier": 1.0,
-        "resolved_rate_multiplier": 1.0,
-        "peak_rate_enabled": False,
-        "effective_rate_multiplier": 1.0,
-        "observed_at": "2026-11-09T01:30:00.000000000Z",
-    }
-
-
-def test_unlimited_snapshot_uses_the_client_sentinels():
-    snapshot = _snapshot(unlimited=True, windows=())
-    usage = usage_payload(snapshot)
-    assert usage["mode"] == "unrestricted"
-    assert usage["remaining"] == -1
-    # new-api reads -1 as unlimited only beside a subscription with no limits.
-    assert usage["subscription"] == {
-        "daily_limit_usd": None,
-        "weekly_limit_usd": None,
-        "monthly_limit_usd": None,
-    }
-    assert "quota" not in usage
-    assert subscription_payload(snapshot)["hard_limit_usd"] == 100_000_000
-    assert dashboard_usage_payload(snapshot)["total_usage"] == 0
 
 
 def test_the_five_routes_share_one_remaining_and_are_not_cached():

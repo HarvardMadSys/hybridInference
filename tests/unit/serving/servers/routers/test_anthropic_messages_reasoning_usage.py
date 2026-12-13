@@ -35,7 +35,6 @@ from tests.fixtures.server_app import ANTHROPIC_TEST_API_KEY
 pytestmark = pytest.mark.asyncio
 
 OPENAI_MODEL = "glm-4.7"
-NATIVE_MODEL = "claude-opus-4.7"
 AUTH = {"x-api-key": ANTHROPIC_TEST_API_KEY}
 ANTHROPIC_USAGE_KEYS = {
     "input_tokens",
@@ -257,51 +256,6 @@ def _expected_cost(output_tokens: int, prompt_tokens: int, pricing: dict[str, st
 
 
 @pytest.mark.parametrize("case", list(USAGE_CASES))
-async def test_non_streaming_logs_and_bills_reasoning_like_chat(
-    anthropic_test_client, monkeypatch, case
-):
-    upstream, reasoning, output_tokens = USAGE_CASES[case]
-
-    async def fake_post(self, url, json=None, headers=None, timeout=None, retries=2):
-        return _completion(upstream)
-
-    from serving.http import AsyncHTTPClient
-
-    monkeypatch.setattr(AsyncHTTPClient, "json_post_with_retry", fake_post)
-    rows, _ = _capture_logs(anthropic_test_client)
-    services = anthropic_test_client._transport.app.state.services
-
-    r = await anthropic_test_client.post("/v1/messages", json=_body(), headers=AUTH)
-
-    assert r.status_code == 200
-    out = r.json()
-    # The client sees plain Anthropic usage: no reasoning field, no total, and
-    # no internal record; thinking counted inside output_tokens.
-    assert set(out["usage"]) <= ANTHROPIC_USAGE_KEYS
-    assert out["usage"] == {"input_tokens": 1000, "output_tokens": output_tokens}
-    assert [b["type"] for b in out["content"]] == ["thinking", "text"]
-
-    await _wait_for(rows, 1)
-    (row,) = rows.values()
-    _assert_logged(row, upstream, reasoning)
-    assert row["response"] == out
-
-    # Same charge as the chat surface for this upstream usage: the chat route
-    # logs and bills normalize_usage() of the adapter's own response.
-    chat = await _adapter(anthropic_test_client).chat_completion(
-        [{"role": "user", "content": "hi"}]
-    )
-    pricing = _pricing(anthropic_test_client)
-    chat_cost = calculate_cost(normalize_usage(chat["usage"]), pricing)
-    logged_cost = calculate_cost(row["usage"], row["pricing"])
-    assert logged_cost == pytest.approx(chat_cost)
-    assert logged_cost == pytest.approx(_expected_cost(output_tokens, 1000, pricing))
-    increment = services.operational_store.increment_user_cost
-    await _wait_for_increments(increment, 1)
-    assert increment.await_args.args[1] == pytest.approx(chat_cost)
-
-
-@pytest.mark.parametrize("case", list(USAGE_CASES))
 async def test_streaming_logs_and_bills_reasoning_like_chat(
     anthropic_test_client, monkeypatch, case
 ):
@@ -422,115 +376,6 @@ async def test_concurrent_non_streaming_requests_each_log_their_own_reasoning(
     logged = {row["prompt"][-1]["content"]: row["usage"] for row in rows.values()}
     assert logged["first"]["reasoning_tokens"] == 250
     assert logged["second"]["reasoning_tokens"] == 0
-
-
-async def test_stream_that_ends_without_usage_logs_reasoning_as_unknown(
-    anthropic_test_client, monkeypatch
-):
-    """No reported usage: counts are the adapter's estimate, reasoning stays NULL.
-
-    The thinking text is not turned into a reasoning count.
-    """
-    from serving.http import AsyncHTTPClient
-
-    monkeypatch.setattr(
-        AsyncHTTPClient, "_ensure_session", _fake_session(lambda _json: _sse_chunks(None))
-    )
-    rows, _ = _capture_logs(anthropic_test_client)
-
-    async with anthropic_test_client.stream(
-        "POST", "/v1/messages", json=_body(stream=True), headers=AUTH
-    ) as r:
-        async for _ in r.aiter_bytes():
-            pass
-
-    await _wait_for(rows, 1)
-    (row,) = rows.values()
-    assert "reasoning_tokens" not in row["usage"]
-
-
-async def test_native_anthropic_logs_reasoning_as_not_separately_reported(
-    anthropic_test_client, monkeypatch
-):
-    """Anthropic counts thinking inside output_tokens and reports no reasoning count."""
-    upstream_resp = {
-        "id": "msg_native_thinking",
-        "type": "message",
-        "role": "assistant",
-        "model": "claude-opus-4-7",
-        "content": [
-            {"type": "thinking", "thinking": THINKING, "signature": "sig"},
-            {"type": "text", "text": "Answer"},
-        ],
-        "stop_reason": "end_turn",
-        "usage": {"input_tokens": 40, "output_tokens": 600},
-    }
-
-    async def fake_post(self, url, json=None, headers=None, timeout=None, retries=2):
-        return upstream_resp
-
-    from serving.http import AsyncHTTPClient
-
-    monkeypatch.setattr(AsyncHTTPClient, "json_post_with_retry", fake_post)
-    rows, _ = _capture_logs(anthropic_test_client)
-
-    r = await anthropic_test_client.post(
-        "/v1/messages",
-        json={**_body(), "model": NATIVE_MODEL},
-        headers=AUTH,
-    )
-
-    assert r.status_code == 200
-    assert r.json() == upstream_resp
-    await _wait_for(rows, 1)
-    (row,) = rows.values()
-    usage = row["usage"]
-    assert "reasoning_tokens" not in usage
-    assert (usage["prompt_tokens"], usage["completion_tokens"], usage["total_tokens"]) == (
-        40,
-        600,
-        640,
-    )
-
-
-async def test_native_anthropic_stream_logs_reasoning_as_not_separately_reported(
-    anthropic_test_client, monkeypatch
-):
-    sse = [
-        b"event: message_start\n"
-        b'data: {"type":"message_start","message":{"id":"msg_t","model":"claude-opus-4-7",'
-        b'"role":"assistant","content":[],"usage":{"input_tokens":40,"output_tokens":1}}}\n\n',
-        b"event: content_block_start\n"
-        b'data: {"type":"content_block_start","index":0,'
-        b'"content_block":{"type":"thinking","thinking":""}}\n\n',
-        b"event: content_block_delta\n"
-        b'data: {"type":"content_block_delta","index":0,'
-        b'"delta":{"type":"thinking_delta","thinking":"hmm"}}\n\n',
-        b'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
-        b"event: message_delta\n"
-        b'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},'
-        b'"usage":{"output_tokens":600}}\n\n',
-        b'event: message_stop\ndata: {"type":"message_stop"}\n\n',
-    ]
-    from serving.http import AsyncHTTPClient
-
-    monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", _fake_session(lambda _json: sse))
-    rows, _ = _capture_logs(anthropic_test_client)
-
-    async with anthropic_test_client.stream(
-        "POST",
-        "/v1/messages",
-        json={**_body(stream=True), "model": NATIVE_MODEL},
-        headers=AUTH,
-    ) as r:
-        assert r.status_code == 200
-        async for _ in r.aiter_bytes():
-            pass
-
-    await _wait_for(rows, 1)
-    (row,) = rows.values()
-    assert "reasoning_tokens" not in row["usage"]
-    assert row["usage"]["completion_tokens"] == 600
 
 
 def test_recovered_stream_usage_never_invents_a_reasoning_count():

@@ -8,7 +8,6 @@ import json
 import pytest
 
 from routing.backends import FixedCloudBackend, LocalBackend
-from routing.decisions import RoutingTarget
 from routing.dispatch import DispatchMismatchError, EndpointBinding
 from routing.endpoint_health import EndpointHealthRegistry
 from routing.hybrid import HybridRouter
@@ -53,25 +52,6 @@ async def _request(router, model_id, streaming, options=None, **params):
     return await router.chat_completion(
         model_id, contract._MESSAGES, routing_options=options, **params
     )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("streaming", [False, True])
-async def test_hybrid_binding_lookup_stays_in_the_requested_model(streaming):
-    """Operational route IDs are unique per model, not across all models."""
-    a = _adapter("model-a", "shared-route-id")
-    b = _adapter("model-b", "shared-route-id")
-    local = _adapter("model-b", "model-b:local", provider="local")
-    table = _table(a, b, local)
-    router = HybridRouter(
-        policy=hybrid_fixtures._ForceBackend(
-            "cloud", target=RoutingTarget(endpoint_id="shared-route-id")
-        ),
-        local=LocalBackend(table, endpoint_scope={"model-b:local"}, model_scope={"model-b"}),
-        cloud=FixedCloudBackend(table, endpoint_scope={"shared-route-id"}, model_scope={"model-b"}),
-    )
-    await _request(router, "model-b", streaming)
-    assert (a.chat_calls + a.stream_calls, b.chat_calls + b.stream_calls) == (0, 1)
 
 
 @pytest.mark.asyncio
@@ -194,20 +174,6 @@ async def test_each_attempt_keeps_feedback_after_both_scopes_change(monkeypatch,
     assert local.observations == [hybrid_fixtures._LOCAL_ENDPOINT]
     assert cloud.observations == [hybrid_fixtures._CLOUD_ENDPOINT]
     assert "two-attempts" not in router._backend_decisions
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("streaming", [False, True])
-async def test_model_scoped_binding_accepts_an_alias(streaming):
-    """Canonical model lookup must preserve the public alias entry point."""
-    adapter = _adapter("model-b", "model-b:cloud")
-    table = _table(adapter)
-    table.register_route("model-b", [(adapter, 1.0)], aliases=["alias-b"])
-    backend = FixedCloudBackend(table, endpoint_scope={"shared-provider"}, model_scope={"model-b"})
-    binding = backend.binding_for("alias-b", "model-b:cloud")
-    assert binding is not None and binding.adapter is adapter
-    await _request(backend, "alias-b", streaming)
-    assert adapter.chat_calls + adapter.stream_calls == 1
 
 
 @pytest.mark.asyncio

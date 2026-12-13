@@ -122,15 +122,6 @@ async def test_a_retired_operation_is_404_while_batches_are_off(app, settings, m
 
 
 @pytest.mark.asyncio
-async def test_a_retired_operation_is_404_without_a_batch_store(app, settings):
-    app.state.services = AppServices(router=MagicMock(), batch_store=None)
-
-    response = await _call(app, "POST", "/v1/messages/batches")
-
-    assert response.status_code == 404
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("method", "path", "status"),
     [

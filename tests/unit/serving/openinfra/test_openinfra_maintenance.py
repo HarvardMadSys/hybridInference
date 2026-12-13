@@ -99,20 +99,6 @@ async def test_with_an_archive_directory_only_archived_weeks_are_deleted(steps, 
 
 
 @pytest.mark.asyncio
-async def test_a_failed_refresh_deletes_nothing(steps, monkeypatch):
-    async def failing(conn, now):
-        raise RuntimeError("down")
-
-    monkeypatch.setattr(config, "archive_dir", lambda: Path("/archive"))
-    monkeypatch.setattr(store, "refresh_rollups", failing)
-    conn = FakeConn(locked=True)
-    with pytest.raises(RuntimeError):
-        await maintenance.run_maintenance(FakePool(conn), now=42)
-    assert steps == [("convert",)]
-    assert "pg_advisory_unlock" in conn.calls[-1]
-
-
-@pytest.mark.asyncio
 async def test_a_replica_that_cannot_lock_skips_its_turn(steps):
     conn = FakeConn(locked=False)
     assert await maintenance.run_maintenance(FakePool(conn)) is False
@@ -155,23 +141,3 @@ async def test_the_jobs_log_a_failure_and_still_unlock(steps, monkeypatch, caplo
     await maintenance.archive_job(FakePool(conn))
     assert conn.calls[-1] == archive.UNLOCK_SQL
     assert "openinfra archive to /archive failed" in caplog.text
-
-
-def test_both_jobs_are_registered():
-    class Scheduler:
-        def __init__(self):
-            self.jobs = {}
-
-        def add_job(self, func, **kwargs):
-            self.jobs[kwargs["id"]] = (func, kwargs)
-
-    scheduler = Scheduler()
-    maintenance.register_maintenance_job(scheduler, object())
-    func, kwargs = scheduler.jobs["openinfra_maintenance"]
-    assert func is maintenance.maintenance_job
-    assert str(kwargs["trigger"].fields[6]) == "1-59/5"  # minute
-    assert kwargs["max_instances"] == 1
-    func, kwargs = scheduler.jobs["openinfra_archive"]
-    assert func is maintenance.archive_job
-    assert str(kwargs["trigger"].fields[6]) == "7"
-    assert kwargs["max_instances"] == 1

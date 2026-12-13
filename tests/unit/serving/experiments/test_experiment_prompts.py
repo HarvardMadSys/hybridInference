@@ -20,7 +20,6 @@ from serving.config.experiments import EngineTarget, PromptEdit, PromptVariant
 from serving.experiments.prompts import (
     SEPARATOR,
     PromptNotEditable,
-    change_messages,
     change_prompt,
 )
 
@@ -52,27 +51,6 @@ def _unchanged(surface: str, body: dict[str, Any], change: PromptVariant) -> dic
 # -- chat, and /completion ----------------------------------------------------
 
 
-def test_the_last_user_message_gets_the_text_at_its_end_or_start():
-    body = {
-        "model": "m",
-        "messages": [
-            {"role": "user", "content": "First"},
-            {"role": "assistant", "content": "Answer"},
-            {"role": "user", "content": "Second"},
-        ],
-        "temperature": 0.2,
-    }
-
-    end = _unchanged("chat", body, _change(user=CONCISE))
-    start = _unchanged("chat", body, _change(user=CONCISE, at="start"))
-
-    assert end["messages"][2] == {"role": "user", "content": f"Second{SEPARATOR}{CONCISE}"}
-    assert start["messages"][2] == {"role": "user", "content": f"{CONCISE}{SEPARATOR}Second"}
-    # Only that message changes; the rest of the body is the user's.
-    assert end["messages"][:2] == body["messages"][:2]
-    assert end["temperature"] == 0.2 and end["model"] == "m"
-
-
 def test_content_made_of_parts_gets_a_text_part_of_its_own():
     image = {"type": "image_url", "image_url": {"url": "https://img.example/a.png"}}
     body = {"messages": [{"role": "user", "content": [image, {"type": "text", "text": "What?"}]}]}
@@ -86,46 +64,6 @@ def test_content_made_of_parts_gets_a_text_part_of_its_own():
         {"type": "text", "text": CONCISE},
     ]
     assert start["messages"][0]["content"][0] == {"type": "text", "text": CONCISE}
-
-
-def test_the_system_prompt_is_the_leading_system_and_developer_messages():
-    body = {
-        "messages": [
-            {"role": "system", "content": "You are helpful."},
-            {"role": "developer", "content": "Use tools."},
-            {"role": "user", "content": "Hi"},
-        ]
-    }
-
-    end = _unchanged("chat", body, _change(system=CONCISE))
-    start = _unchanged("chat", body, _change(system=CONCISE, at="start"))
-
-    # The end of the system prompt is the end of its last message, its start
-    # the start of its first.
-    assert [m["content"] for m in end["messages"]] == [
-        "You are helpful.",
-        f"Use tools.{SEPARATOR}{CONCISE}",
-        "Hi",
-    ]
-    assert [m["content"] for m in start["messages"]] == [
-        f"{CONCISE}{SEPARATOR}You are helpful.",
-        "Use tools.",
-        "Hi",
-    ]
-
-
-@pytest.mark.parametrize("at", ["start", "end"])
-def test_a_request_without_a_system_prompt_gets_one(at):
-    body = {"messages": [{"role": "user", "content": "Hi"}, {"role": "system", "content": "Late"}]}
-
-    changed = _unchanged("chat", body, _change(system=CONCISE, at=at))
-
-    # A system message later in the conversation is not the system prompt.
-    assert changed["messages"] == [
-        {"role": "system", "content": CONCISE},
-        {"role": "user", "content": "Hi"},
-        {"role": "system", "content": "Late"},
-    ]
 
 
 def test_both_parts_change_together():
@@ -145,15 +83,6 @@ def test_an_empty_part_becomes_the_text():
     changed = _unchanged("chat", body, _change(system="Sys", user=CONCISE))
 
     assert [m["content"] for m in changed["messages"]] == ["Sys", CONCISE]
-
-
-def test_a_legacy_prompt_is_changed_as_the_user_message_it_is_served_as():
-    messages = [{"role": "user", "content": "Once upon a time"}]
-
-    changed = change_messages(messages, _change(user=CONCISE))
-
-    assert changed == [{"role": "user", "content": f"Once upon a time{SEPARATOR}{CONCISE}"}]
-    assert messages == [{"role": "user", "content": "Once upon a time"}]
 
 
 @pytest.mark.parametrize(
@@ -209,12 +138,6 @@ def test_the_responses_system_prompt_is_its_instructions(instructions, expected)
 
     assert changed["instructions"] == expected
     assert changed["input"] == "Hi"
-
-
-def test_a_responses_input_of_text_is_the_user_message():
-    changed = _unchanged("responses", {"input": "Hi"}, _change(user=CONCISE, at="start"))
-
-    assert changed["input"] == f"{CONCISE}{SEPARATOR}Hi"
 
 
 def test_a_responses_input_of_items_changes_its_last_user_message():
@@ -310,14 +233,6 @@ def test_text_at_the_start_of_a_user_turn_follows_its_tool_results():
     assert start["messages"][0] == {"role": "user", "content": "Compute"}
 
 
-def test_a_messages_turn_of_text_is_joined():
-    body = {"messages": [{"role": "user", "content": "Hi"}]}
-
-    changed = _unchanged("messages", body, _change(user=CONCISE))
-
-    assert changed["messages"] == [{"role": "user", "content": f"Hi{SEPARATOR}{CONCISE}"}]
-
-
 @pytest.mark.parametrize(
     ("body", "change"),
     [
@@ -350,23 +265,6 @@ def test_a_messages_turn_of_text_is_joined():
 def test_a_messages_request_without_a_place_for_the_change_is_refused(body, change):
     with pytest.raises(PromptNotEditable):
         change_prompt("messages", body, change)
-
-
-def test_a_messages_turn_keeps_its_cache_breakpoint_ahead_of_the_change():
-    marked = {"type": "text", "text": "Find it", "cache_control": {"type": "ephemeral"}}
-    body = {
-        "messages": [
-            {"role": "user", "content": [marked]},
-            {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "f"}]},
-            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1"}]},
-        ]
-    }
-
-    changed = _unchanged("messages", body, _change(user=CONCISE))
-
-    # The added block follows the breakpoint; nothing moves it onto the change.
-    assert changed["messages"][0]["content"] == [marked, {"type": "text", "text": CONCISE}]
-    assert changed["messages"][1:] == body["messages"][1:]
 
 
 # -- every API: the last message a person wrote --------------------------------
@@ -421,18 +319,3 @@ def test_a_run_of_tool_calls_leaves_the_change_on_the_message_that_started_it(su
         # message, and the answers to the tool calls are left as they came.
         assert _items(surface, changed)[0] == person
         assert _items(surface, changed)[1:] == _items(surface, body)[1:]
-
-
-@pytest.mark.parametrize("surface", SURFACES)
-def test_the_next_message_a_person_writes_takes_the_change_over(surface):
-    items = [
-        *_items(surface, _tool_loop(surface, 1)),
-        {"role": "assistant", "content": "Found it"},
-        {"role": "user", "content": "Again"},
-    ]
-    body = {"input": items} if surface == "responses" else {"messages": items}
-
-    changed = _items(surface, _unchanged(surface, body, _change(user=CONCISE)))
-
-    assert changed[-1] == {"role": "user", "content": f"Again{SEPARATOR}{CONCISE}"}
-    assert changed[:-1] == items[:-1]

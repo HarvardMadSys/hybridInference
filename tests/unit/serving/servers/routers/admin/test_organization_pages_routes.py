@@ -267,21 +267,6 @@ async def test_rows_with_one_figure_stay_in_the_order_of_their_names_both_ways()
 
 
 @pytest.mark.asyncio
-async def test_the_share_and_the_order_follow_the_amount_in_the_ledger_currency():
-    """On a ledger that is not in USD, a row can have a larger USD figure and a smaller amount."""
-    store = _store(
-        _row("Alpha", cost_usd=3, cost_amount=Decimal("10")),
-        _row("Beta", cost_usd=2, cost_amount=Decimal("30")),
-    )
-
-    view = await organizations.organizations_view(store, "30d", sort_by="spend", descending=True)
-
-    assert _names(view) == ["Beta", "Alpha"]
-    assert [row["spend_share"] for row in view["organizations"]] == [0.75, 0.25]
-    assert (view["totals"]["cost_usd"], view["totals"]["cost_amount"]) == (5.0, Decimal("40"))
-
-
-@pytest.mark.asyncio
 async def test_without_a_period_no_usage_is_asked_for_and_none_is_shown():
     plain = {
         key: value

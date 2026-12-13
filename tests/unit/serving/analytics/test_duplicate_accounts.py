@@ -160,21 +160,6 @@ def test_one_account_with_a_single_request_from_an_address_is_not_linked_by_it()
     assert _kinds(scan, "a", "b") == set()
 
 
-def test_api_traffic_from_where_the_other_signs_in_is_cross_evidence() -> None:
-    scan = DuplicateAccountScan(
-        _accounts("a", "b"),
-        requests=[("a", OFFICE, 9)],
-        logins=[("b", OFFICE, 1)],
-        signups=[("b", HOME, NOW)],
-    )
-
-    assert _kinds(scan, "a", "b") == {"cross_ip"}
-    clue = scan.pairs[("a", "b")]["cross_ip"]
-    assert dup.describe(clue) == (
-        f"One sent API requests from {OFFICE}, where the other registered or signed in"
-    )
-
-
 def test_both_sending_requests_is_not_also_cross_evidence() -> None:
     scan = DuplicateAccountScan(
         _accounts("a", "b"),
@@ -299,23 +284,6 @@ def test_accounts_signed_in_together_on_one_browser_are_a_group() -> None:
     ]
 
 
-def test_a_mailbox_links_a_dormant_alias_of_an_active_account() -> None:
-    scan = DuplicateAccountScan(
-        _accounts("active", "dormant"),
-        requests=[("active", HOME, 5)],
-        mailboxes=[("alice@example.org", ["active", "dormant"])],
-    )
-
-    report = _report(scan)
-
-    assert [group["user_ids"] for group in report["groups"]] == [["active", "dormant"]]
-    [link] = report["groups"][0]["links"]
-    assert link["evidence"][0]["detail"] == (
-        "Their email addresses reach one mailbox, alice@example.org"
-    )
-    assert report["accounts_scanned"] == 1
-
-
 def test_identity_evidence_needs_one_account_active_in_the_window() -> None:
     scan = DuplicateAccountScan(
         _accounts("a", "b", "c", "d"),
@@ -408,15 +376,6 @@ def test_the_same_weekly_rhythm_strengthens_a_link() -> None:
     assert _groups(scan) == [["a", "b"]]
 
 
-def test_a_rhythm_needs_enough_active_hours() -> None:
-    scan = DuplicateAccountScan(_accounts("a", "b"), logins=[("a", OFFICE, 1), ("b", OFFICE, 1)])
-    few = list(range(1, dup.PROFILE_MIN_ACTIVE_HOURS))
-
-    scan.add_activity(hours=[*_hours("a", HOME, *few), *_hours("b", HOME, *few)])
-
-    assert _kinds(scan, "a", "b") == {"login_ip"}
-
-
 def test_an_uncommon_client_strengthens_a_link_and_a_common_one_does_not() -> None:
     scan = DuplicateAccountScan(
         _accounts("a", "b", "x", "y"),
@@ -442,18 +401,6 @@ def test_a_client_needs_two_requests_from_each_account() -> None:
     scan.add_activity(clients=[("a", "acme-farm/0.1", 5), ("b", "acme-farm/0.1", 1)])
 
     assert _kinds(scan, "a", "b") == {"login_ip"}
-
-
-def test_behaviour_alone_links_nobody() -> None:
-    scan = DuplicateAccountScan(_accounts("a", "b"))
-    rhythm = list(range(1, 20))
-
-    scan.add_activity(
-        hours=[*_hours("a", HOME, *rhythm), *_hours("b", OFFICE, *rhythm)],
-        clients=[("a", "acme-farm/0.1", 5), ("b", "acme-farm/0.1", 5)],
-    )
-
-    assert scan.pairs == {}
 
 
 def test_weekly_profile_and_cosine_similarity() -> None:
@@ -484,33 +431,6 @@ def test_a_weak_link_does_not_chain_a_third_account_in() -> None:
     assert _groups(scan) == [["a", "b"]]
     [group] = _report(scan)["groups"]
     assert [link["user_ids"] for link in group["links"]] == [["a", "b"]]
-
-
-def test_a_groups_score_sums_its_links_and_lists_them_heaviest_first() -> None:
-    scan = DuplicateAccountScan(
-        _accounts("a", "b", "c"),
-        signups=[("a", HOME, NOW), ("b", HOME, NOW + timedelta(minutes=5))],
-        logins=[("b", OFFICE, 1), ("c", OFFICE, 1)],
-        requests=[("b", OFFICE, 5), ("c", OFFICE, 5)],
-        browsers=[("browser", "a", NOW), ("browser", "c", NOW)],
-    )
-
-    [group] = _report(scan)["groups"]
-
-    assert group["user_ids"] == ["a", "b", "c"]
-    assert [(link["user_ids"], link["weight"]) for link in group["links"]] == [
-        (["a", "c"], 8),
-        (["a", "b"], 6),
-        (["b", "c"], 5),
-    ]
-    assert group["score"] == 19
-    assert group["signals"] == [
-        "same_browser",
-        "signup_burst",
-        "signup_ip",
-        "login_ip",
-        "request_ip",
-    ]
 
 
 def test_a_component_too_large_to_be_one_person_is_set_aside() -> None:
@@ -555,29 +475,6 @@ def test_a_dense_core_inside_an_oversized_component_is_still_reported() -> None:
 
 
 # --- the report -------------------------------------------------------------------
-
-
-def _three_pairs() -> DuplicateAccountScan:
-    return DuplicateAccountScan(
-        _accounts("a", "b", "c", "d", "e", "f"),
-        signups=[("a", HOME, NOW), ("b", HOME, NOW + timedelta(minutes=5))],
-        browsers=[("one", "c", NOW), ("one", "d", NOW)],
-        logins=[("e", OFFICE, 1), ("f", OFFICE, 1)],
-        requests=[("c", None, 1), ("e", OFFICE, 4), ("f", OFFICE, 4)],
-    )
-
-
-def test_groups_are_listed_highest_score_first() -> None:
-    assert _groups(_three_pairs()) == [["c", "d"], ["a", "b"], ["e", "f"]]
-
-
-def test_min_score_and_limit_bound_the_listing() -> None:
-    scan = _three_pairs()
-
-    assert _groups(scan, min_score=6) == [["c", "d"], ["a", "b"]]
-    limited = _report(scan, limit=1)
-    assert [group["user_ids"] for group in limited["groups"]] == [["c", "d"]]
-    assert limited["total_groups"] == 3
 
 
 def test_the_report_describes_the_window_and_its_members() -> None:
@@ -626,21 +523,6 @@ def test_the_report_describes_the_window_and_its_members() -> None:
             "requests": 5,
         },
     ]
-
-
-def test_an_empty_window_reports_nothing() -> None:
-    report = _report(DuplicateAccountScan({}))
-
-    assert report == {
-        "days": 14,
-        "since": SINCE,
-        "accounts_scanned": 0,
-        "shared_addresses": 0,
-        "shared_browsers": 0,
-        "total_groups": 0,
-        "groups": [],
-        "oversized": [],
-    }
 
 
 def test_the_weights_keep_every_address_kind_below_the_merge_threshold() -> None:

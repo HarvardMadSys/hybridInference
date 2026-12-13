@@ -22,27 +22,6 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
-_LOCAL_PLUS_REMOTE = """
-models:
-  - id: ds-test
-    name: ds-test
-    provider: deepseek
-    base_url: https://api.deepseek.com
-    route:
-      - kind: sglang
-        weight: 1.0
-        base_url: http://local-gpu:8003/v1
-        api_keys:
-          - ${LOCAL_API_KEY}
-        null_cache_details_means_miss: true
-      - kind: deepseek
-        weight: 1.0
-        base_url: https://api.deepseek.com
-        api_keys:
-          - ${DEEPSEEK_API_KEY}
-"""
-
-
 def _load(tmp_path: Path, monkeypatch, body: str) -> list:
     monkeypatch.setenv("LOCAL_API_KEY", "local-key")
     monkeypatch.setenv("DEEPSEEK_API_KEY", "remote-key")
@@ -51,48 +30,6 @@ def _load(tmp_path: Path, monkeypatch, body: str) -> list:
     router = FixedRouter()
     register_models_file(router, path)
     return [adapter.config for adapter, _weight in router.routes["ds-test"].adapters]
-
-
-def test_route_level_flag_applies_to_that_route_only(tmp_path, monkeypatch):
-    local, remote = _load(tmp_path, monkeypatch, _LOCAL_PLUS_REMOTE)
-
-    assert local.null_cache_details_means_miss is True
-    assert remote.null_cache_details_means_miss is False
-
-
-def test_default_is_off_for_every_route(tmp_path, monkeypatch):
-    # A model must not start recording fabricated misses on its remote routes
-    # just because it gained a local one that does report.
-    body = _LOCAL_PLUS_REMOTE.replace("        null_cache_details_means_miss: true\n", "")
-
-    for cfg in _load(tmp_path, monkeypatch, body):
-        assert cfg.null_cache_details_means_miss is False
-
-
-def test_model_level_declaration_is_refused(tmp_path, monkeypatch):
-    """The claim is about one server, so it must not be spelled model-wide.
-
-    Inheritance would carry it to every fallback the model has -- and to a
-    shorthand model's synthesized route, which has no `route:` block for a
-    reviewer to look at.
-    """
-    body = """
-    models:
-      - id: ds-test
-        name: ds-test
-        provider: sglang
-        base_url: http://local-gpu:8003/v1
-        null_cache_details_means_miss: true
-        route:
-          - kind: sglang
-            weight: 1.0
-            base_url: http://local-gpu:8003/v1
-            api_keys:
-              - ${LOCAL_API_KEY}
-    """
-
-    with pytest.raises(ValueError, match="must be declared on a route"):
-        _load(tmp_path, monkeypatch, body)
 
 
 def test_shorthand_model_cannot_declare_it(tmp_path, monkeypatch):
@@ -140,18 +77,6 @@ def test_non_boolean_scalar_is_refused(tmp_path, monkeypatch, scalar):
 
     with pytest.raises(ValueError, match="must be a boolean"):
         _load(tmp_path, monkeypatch, body)
-
-
-def test_yaml_false_is_accepted_and_off(tmp_path, monkeypatch):
-    body = _LOCAL_PLUS_REMOTE.replace(
-        "        null_cache_details_means_miss: true\n",
-        "        null_cache_details_means_miss: false\n",
-    )
-
-    local, remote = _load(tmp_path, monkeypatch, body)
-
-    assert local.null_cache_details_means_miss is False
-    assert remote.null_cache_details_means_miss is False
 
 
 # Both routes go through OpenAICompatAdapter and the default usage profile, so

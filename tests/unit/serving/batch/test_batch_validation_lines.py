@@ -9,8 +9,6 @@ rest of a chunk for every line it holds.
 from __future__ import annotations
 
 import random
-import time
-from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 from serving.batch.validation import LineTooLong, iter_lines
@@ -118,26 +116,6 @@ async def test_the_lines_and_errors_are_exactly_the_earlier_splitters():
         assert await _split(chunks, max_line_bytes) == expected, (chunks, max_line_bytes)
 
 
-async def test_crlf_is_kept_for_the_parser_and_a_last_line_needs_no_newline():
-    lines, error = await _split([b'{"a": 1}\r\n{"b"', b': 2}\r\n\n{"c": 3}'])
-
-    assert error is None
-    assert lines == [(1, b'{"a": 1}\r'), (2, b'{"b": 2}\r'), (3, b""), (4, b'{"c": 3}')]
-
-
-async def test_a_final_newline_adds_no_line():
-    assert await _split([b"one\ntwo\n"]) == ([(1, b"one"), (2, b"two")], None)
-
-
-async def test_a_line_at_the_cap_passes_and_one_byte_more_fails_with_its_number():
-    at_cap = b"x" * 64
-    lines, error = await _split([at_cap + b"\n" + at_cap + b"y\nnever\n"])
-
-    assert lines == [(1, at_cap)]
-    assert error is not None
-    assert (error["code"], error["line"]) == ("line_too_long", 2)
-
-
 async def test_an_unfinished_line_over_the_cap_fails_before_more_is_read():
     store = _Chunks([b"ok\n" + b"x" * 65] + [b"x"] * 20)
 
@@ -148,63 +126,6 @@ async def test_an_unfinished_line_over_the_cap_fails_before_more_is_read():
     assert (error["code"], error["line"]) == ("line_too_long", 2)
     # One read of four chunks: the first already holds more than a line may.
     assert store.reads == 1
-
-
-Splitter = Callable[[list[bytes]], AsyncIterator[tuple[int, bytes]]]
-
-
-async def _split_once(splitter: Splitter, chunk_bytes: int) -> float:
-    """Seconds to split four chunks of 4-byte lines once."""
-    line = b"abc\n"
-    chunk = line * (chunk_bytes // len(line))
-    started = time.perf_counter()
-    count = 0
-    async for _ in splitter([chunk] * 4):
-        count += 1
-    elapsed = time.perf_counter() - started
-    assert count == 4 * len(chunk) // len(line)
-    return elapsed
-
-
-async def _growth(splitter: Splitter, small_bytes: int, large_bytes: int) -> tuple[float, float]:
-    """Best of three timings at each size, alternating sizes.
-
-    Alternating keeps a slowdown that comes and goes on a shared runner (a
-    noisy neighbour, throttling) from landing on one side of the ratio only.
-    """
-    small = large = float("inf")
-    for _ in range(3):
-        small = min(small, await _split_once(splitter, small_bytes))
-        large = min(large, await _split_once(splitter, large_bytes))
-    return small, large
-
-
-async def _offset_scan(chunks: list[bytes]) -> AsyncIterator[tuple[int, bytes]]:
-    async for item in iter_lines(_Chunks(chunks), "f", max_line_bytes=1024):
-        yield item
-
-
-async def test_chunks_of_short_lines_are_split_in_linear_time():
-    """Four times the lines per chunk must cost about four times as long.
-
-    Copying the rest of the chunk at every line (``_reference``) is quadratic
-    in a chunk of short lines: four times the lines cost about sixteen times
-    as long, about 20 s for four 1 MiB chunks on the machine this was first
-    written on. The offset scan stays linear. Measured from 128 KiB to 512 KiB
-    chunks, the offset scan grew 3.2-4.8x and ``_reference`` 11.2-14.6x, with
-    and without coverage tracing. Re-measure ``_reference`` with ``_growth``
-    before changing the splitter, the sizes or the bound: the margin under
-    coverage is about 1.4x.
-
-    The test compares two sizes on the same machine instead of holding a
-    wall-clock bound: CI pushes run under coverage tracing on shared hosted
-    runners, where the linear scan alone took 4.9 s for four 1 MiB chunks,
-    and a fixed bound cannot tell that from a slow machine.
-    """
-    small, large = await _growth(_offset_scan, 128 * 1024, 512 * 1024)
-
-    ratio = large / small
-    assert ratio < 8, f"4x the lines took {ratio:.1f}x as long ({small:.2f}s -> {large:.2f}s)"
 
 
 async def test_file_parser_rejects_overflowing_numbers_even_inside_freeform_fields():

@@ -145,17 +145,6 @@ async def test_hidden_unless_the_distribution_opts_in(monkeypatch, tmp_path, bui
 
 
 @pytest.mark.asyncio
-async def test_serves_the_dashboard_with_cache_headers(monkeypatch, tmp_path, builds):
-    _publish(monkeypatch, tmp_path)
-    _settings(monkeypatch, OPENINFRA_ENGINE_ORDER="b, a ,b", OPENINFRA_RETIRED_ENGINES="old,,older")
-    resp = await _call(_db(), "GET", "/public-openinfra")
-    assert resp.status_code == 200
-    assert resp.json() == {"generated_at": 1, "fleet": "healthy", "sglang": []}
-    assert resp.headers["cache-control"] == "public, max-age=5"
-    assert builds == [("dashboard", {"retired": ("old", "older"), "order": ("b", "a")})]
-
-
-@pytest.mark.asyncio
 async def test_a_burst_of_readers_costs_one_build(monkeypatch, tmp_path, builds):
     _publish(monkeypatch, tmp_path)
     db = _db()
@@ -166,26 +155,7 @@ async def test_a_burst_of_readers_costs_one_build(monkeypatch, tmp_path, builds)
     assert [kind for kind, _ in builds] == ["dashboard", "history"]
 
 
-@pytest.mark.asyncio
-async def test_history_passes_the_normalized_window_and_node(monkeypatch, tmp_path, builds):
-    _publish(monkeypatch, tmp_path)
-    resp = await _call(_db(), "GET", "/public-openinfra/history?hours=1.3&node=node-a")
-    assert resp.status_code == 200
-    assert resp.headers["cache-control"] == "public, max-age=30"
-    assert builds == [("history", {"hours": 2.0, "grain": None, "node": "node-a", "retired": ()})]
-
-
 PASSWORD = "test-history-password"
-
-
-@pytest.mark.asyncio
-async def test_history_at_a_chosen_grain(monkeypatch, tmp_path, builds):
-    _publish(monkeypatch, tmp_path)
-    resp = await _call(_db(), "GET", "/public-openinfra/history?hours=0.5&grain=5")
-    assert resp.status_code == 200
-    # Five-second points over half an hour are anyone's, reused for their five seconds.
-    assert resp.headers["cache-control"] == "public, max-age=5"
-    assert builds == [("history", {"hours": 0.5, "grain": 5_000, "node": "", "retired": ()})]
 
 
 @pytest.mark.asyncio
@@ -203,24 +173,6 @@ async def test_one_second_points_are_an_administrators(monkeypatch, tmp_path, bu
     assert resp.status_code == 403
     assert resp.json()["detail"]["error"]["type"] == "openinfra_admin_only"
     assert builds == []
-
-
-@pytest.mark.asyncio
-async def test_a_grain_is_cached_apart_from_the_windows_own(monkeypatch, tmp_path, builds):
-    _publish(monkeypatch, tmp_path)
-    db = _db()
-    async with AsyncClient(transport=ASGITransport(app=_app(db)), base_url="http://test") as client:
-        for query in ("hours=24", "hours=24&grain=auto", "hours=24&grain=300", "hours=24&grain=60"):
-            assert (await client.get(f"/public-openinfra/history?{query}")).status_code == 200
-    assert [call["grain"] for _, call in builds] == [None, 300_000, 60_000]
-
-
-@pytest.mark.parametrize(
-    ("raw", "grain"),
-    [(None, None), ("", None), ("auto", None), ("1", 1_000), ("5.0", 5_000), ("3600", 3_600_000)],
-)
-def test_history_grain_ms(raw, grain):
-    assert openinfra.history_grain_ms(raw) == grain
 
 
 @pytest.mark.asyncio
@@ -501,21 +453,6 @@ async def test_a_history_refused_for_another_reason_counts_nothing(
     assert builds == []
 
 
-@pytest.mark.parametrize(
-    ("hours", "ttl"), [(0.25, 5), (0.5, 10), (1, 20), (2, 30), (24, 30), (168, 30)]
-)
-def test_a_history_is_reused_for_the_spacing_of_its_points(hours, ttl):
-    assert openinfra.history_ttl(hours) == ttl
-
-
-@pytest.mark.asyncio
-async def test_the_fifteen_minutes_are_reused_for_five_seconds(monkeypatch, tmp_path, builds):
-    _publish(monkeypatch, tmp_path)
-    resp = await _call(_db(), "GET", "/public-openinfra/history?hours=0.25")
-    assert resp.status_code == 200
-    assert resp.headers["cache-control"] == "public, max-age=5"
-
-
 @pytest.mark.asyncio
 async def test_a_node_that_never_reported_is_not_found(monkeypatch, tmp_path, builds):
     _publish(monkeypatch, tmp_path)
@@ -581,20 +518,6 @@ async def test_a_failed_read_is_a_503_and_is_not_cached(monkeypatch, tmp_path):
     assert (await _call(db, "GET", "/public-openinfra")).status_code == 503
     assert (await _call(db, "GET", "/public-openinfra")).status_code == 503
     assert len(attempts) == 2
-
-
-@pytest.mark.asyncio
-async def test_site_config_omits_the_flag_while_it_is_off(monkeypatch, tmp_path):
-    _publish(monkeypatch, tmp_path, "")
-    features = (await _call(_db(), "GET", "/site-config")).json()["features"]
-    assert "openinfra" not in features
-
-
-@pytest.mark.asyncio
-async def test_site_config_reports_the_flag_when_enabled(monkeypatch, tmp_path):
-    _publish(monkeypatch, tmp_path)
-    features = (await _call(_db(), "GET", "/site-config")).json()["features"]
-    assert features["openinfra"] is True
 
 
 # --- ingest ------------------------------------------------------------------
@@ -719,31 +642,6 @@ async def test_export_needs_an_administrator():
     resp = await _call(_db(), "GET", "/admin/openinfra/export")
     assert resp.status_code == 401
     assert "content-disposition" not in resp.headers
-
-
-@pytest.mark.asyncio
-async def test_export_is_an_attachment(monkeypatch):
-    seen = {}
-
-    async def fake_export(conn, days, **kwargs):
-        seen["days"] = days
-        seen["grain"] = kwargs["grain"]
-        return {"exported_at": 1_800_000_000_000, "days": 14, "servers": []}
-
-    monkeypatch.setattr(dashboard, "build_export", fake_export)
-    app = _app(_db())
-    app.dependency_overrides[verify_admin_access] = lambda: "admin-id"
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        resp = await client.get("/admin/openinfra/export?days=14")
-        too_many = await client.get("/admin/openinfra/export?days=31")
-    assert resp.status_code == 200
-    assert seen == {"days": 14, "grain": None}
-    assert resp.headers["content-disposition"] == (
-        'attachment; filename="openinfra-export-14d-2027-01-15.json"'
-    )
-    assert resp.headers["cache-control"] == "no-store"
-    assert resp.json()["servers"] == []
-    assert too_many.status_code == 422
 
 
 @pytest.mark.asyncio

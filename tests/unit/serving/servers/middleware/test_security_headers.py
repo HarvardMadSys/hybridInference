@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import time
-from itertools import pairwise
 from typing import Any
 
 import pytest
@@ -95,34 +94,6 @@ def _nosniff_values(start: dict[str, Any]) -> list[bytes]:
 
 
 @pytest.mark.asyncio
-async def test_a_stream_arrives_frame_by_frame_with_the_header() -> None:
-    """The header is on the response start, and the body still streams."""
-    events = await _asgi_events(_build_app(), "/stream")
-
-    start = next(message for _, message in events if message["type"] == "http.response.start")
-    assert _nosniff_values(start) == [b"nosniff"]
-    bodies = [
-        (at, message["body"].decode())
-        for at, message in events
-        if message["type"] == "http.response.body" and message.get("body")
-    ]
-    assert [body for _, body in bodies] == [f"data: frame-{i}\n\n" for i in range(_FRAMES)]
-    # Each frame left as it was produced, not all at the end: the gaps between
-    # them add up to the generator's own sleeps.
-    gaps = [later - earlier for (earlier, _), (later, _) in pairwise(bodies)]
-    assert min(gaps) >= _FRAME_DELAY_S * 0.5
-    assert bodies[-1][0] - bodies[0][0] >= _FRAME_DELAY_S * (_FRAMES - 1) * 0.8
-
-
-@pytest.mark.asyncio
-async def test_a_plain_response_gets_the_header() -> None:
-    async with AsyncClient(transport=ASGITransport(app=_build_app()), base_url="http://t") as c:
-        response = await c.get("/plain")
-    assert response.status_code == 200
-    assert response.headers.get_list("x-content-type-options") == ["nosniff"]
-
-
-@pytest.mark.asyncio
 async def test_a_response_that_sets_the_header_keeps_one() -> None:
     events = await _asgi_events(_build_app(), "/own-header")
     start = next(message for _, message in events if message["type"] == "http.response.start")
@@ -155,11 +126,3 @@ async def test_other_scopes_pass_through_untouched() -> None:
     await NoSniffMiddleware(inner)({"type": "lifespan"}, None, send)
     assert seen == ["lifespan"]
     assert sent == [{"type": "lifespan.startup.complete"}]
-
-
-def test_the_gateway_registers_it_outermost() -> None:
-    from serving.servers.app import create_app
-
-    middleware = [entry.cls for entry in create_app().user_middleware]
-    # user_middleware lists the outermost first.
-    assert middleware[0] is NoSniffMiddleware

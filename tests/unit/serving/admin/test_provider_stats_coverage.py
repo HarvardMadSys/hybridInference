@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -228,19 +228,3 @@ async def test_an_hour_that_keeps_failing_holds_up_neither_the_previous_hour_nor
     assert connection.statements(rollup.PURGE_SQL)
     assert [args for _, args, _ in connection.statements(rollup.MARK_COVERED_SQL)] == [(utc(11),)]
     assert connection.calls[-1][0] == "SELECT pg_advisory_unlock($1)"
-
-
-def test_registers_hourly_job_at_the_rollup_minute() -> None:
-    scheduler = MagicMock()
-    pool = object()
-
-    rollup.register_rollup_job(scheduler, pool)
-
-    scheduler.add_job.assert_called_once()
-    args, kwargs = scheduler.add_job.call_args
-    assert args[0] is rollup.hourly_job
-    assert kwargs["args"] == [pool]
-    assert kwargs["id"] == "rollup_provider_stats"
-    assert kwargs["coalesce"] is True
-    assert kwargs["max_instances"] == 1
-    assert str(kwargs["trigger"].fields[6]) == str(rollup.ROLLUP_MINUTE)

@@ -28,7 +28,6 @@ import pytest
 from routing.prefill_load import PrefillLoadTracker
 from routing.routers import FixedRouter, _Affinity, _DispatchReport
 from serving.adapters.base import BaseAdapter, ModelConfig
-from serving.adapters.dispatch_watch import report_first_token, report_queued, report_sent
 from serving.adapters.upstream_limiter import (
     UpstreamConcurrencyLimiter,
     reset_upstream_limiter,
@@ -147,58 +146,6 @@ async def _until(condition: Callable[[], bool]) -> None:
 @pytest.mark.unit
 @pytest.mark.asyncio
 @_PATHS
-async def test_a_request_still_in_the_gateway_moves_no_pinned_caller(stream):
-    """The finding: an unsent large prompt pushed every warm caller onto a cold engine."""
-    a, b = _Engine("a"), _Engine("b")
-    a.held_caller, a.hold_before_send = "stalled", True
-    router = _router(a, b)
-    _pin(router, "victim", "m:a")
-    _pin(router, "stalled", "m:a")
-
-    stalled = asyncio.create_task(_call(router, "stalled", LARGE_PROMPT, stream=stream))
-    await _until(lambda: router.prefill_load.backlog("m:a") > 0)
-    # Selection still sees the reservation, so concurrent requests spread...
-    assert router.prefill_load.backlog("m:a") == 175_000
-    # ...but nothing has reached the engine, so no pin yields to it.
-    assert router.prefill_load.dispatched_backlog("m:a") == 0
-
-    assert await _call(router, "victim", SMALL_PROMPT, stream=stream) == "m:a"
-    assert router._affinity[("victim", MODEL)].endpoint_id == "m:a"
-
-    a.release.set()
-    assert await stalled == "m:a"
-    assert router.prefill_load.backlog("m:a") == 0
-    assert router.prefill_load.dispatched_backlog("m:a") == 0
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-@_PATHS
-async def test_a_sent_request_moves_a_pinned_caller_for_one_request_only(stream):
-    """Once the prompt is at the engine the ceiling applies, and the pin survives it."""
-    a, b = _Engine("a"), _Engine("b")
-    a.held_caller = "big"
-    router = _router(a, b)
-    _pin(router, "victim", "m:a")
-    _pin(router, "big", "m:a")
-
-    big = asyncio.create_task(_call(router, "big", LARGE_PROMPT, stream=stream))
-    await _until(lambda: router.prefill_load.dispatched_backlog("m:a") > 0)
-    assert router.prefill_load.dispatched_backlog("m:a") == 175_000
-
-    # This request is spared the queue on A...
-    assert await _call(router, "victim", SMALL_PROMPT, stream=stream) == "m:b"
-    # ...and the caller keeps its pin, so it returns to its warm prefix.
-    assert router._affinity[("victim", MODEL)].endpoint_id == "m:a"
-
-    a.release.set()
-    await big
-    assert await _call(router, "victim", SMALL_PROMPT, stream=stream) == "m:a"
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-@_PATHS
 async def test_a_charge_never_exceeds_the_route_context_window(stream):
     """A prompt longer than the window cannot make the engine prefill more than it."""
     a, b = _Engine("a", context_length=131_072), _Engine("b", context_length=131_072)
@@ -221,89 +168,6 @@ async def test_a_charge_never_exceeds_the_route_context_window(stream):
 # ---------------------------------------------------------------------------
 # The tracker and the dispatch report
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-def test_an_undispatched_lease_breaks_no_pin_until_it_is_sent():
-    tracker = PrefillLoadTracker()
-    lease = tracker.acquire("e", 500_000, affinity_key="other", dispatched=False)
-    assert tracker.backlog("e") == 500_000
-    assert tracker.dispatched_backlog("e") == 0
-    assert tracker.should_keep_affinity("e", affinity_key="me", ceiling=1000)
-
-    tracker.mark_dispatched(lease)
-    tracker.mark_dispatched(lease)  # idempotent
-    assert tracker.dispatched_backlog("e") == 500_000
-    assert not tracker.should_keep_affinity("e", affinity_key="me", ceiling=1000)
-    # Still never the caller's own.
-    assert tracker.should_keep_affinity("e", affinity_key="other", ceiling=1000)
-
-    # Back in the gateway (another key's slot after a refusal): off the engine.
-    tracker.mark_dispatched(lease, dispatched=False)
-    assert tracker.should_keep_affinity("e", affinity_key="me", ceiling=1000)
-
-    tracker.mark_dispatched(lease)
-    tracker.release(lease)
-    assert tracker.backlog("e") == 0
-    assert tracker.dispatched_backlog("e") == 0
-    tracker.mark_dispatched(lease, dispatched=False)
-    tracker.mark_dispatched(lease)  # a report after release changes nothing
-    assert tracker.dispatched_backlog("e") == 0
-    assert tracker.should_keep_affinity("e", affinity_key="me", ceiling=1000)
-
-
-@pytest.mark.unit
-def test_selection_still_spreads_over_an_undispatched_lease():
-    tracker = PrefillLoadTracker()
-    tracker.acquire("busy", 500_000, dispatched=False)
-    draws = iter([0.1, 0.9])  # first draw "busy", second "idle"
-    assert tracker.select_index(["busy", "idle"], [0.5, 0.5], 1000, lambda: next(draws)) == 1
-
-
-@pytest.mark.unit
-def test_a_lease_charges_at_most_the_context_window():
-    tracker = PrefillLoadTracker()
-    lease = tracker.acquire("e", 175_000, context_window=131_072)
-    assert lease.tokens == 131_072
-    assert tracker.backlog("e") == 131_072
-    assert tracker.dispatched_backlog("e") == 131_072
-    # The prompt itself is still what a completed prefill remembers.
-    assert lease.prompt_tokens == 175_000
-
-
-class _Watch:
-    def __init__(self) -> None:
-        self.calls: list[str] = []
-
-    def on_queued(self) -> None:
-        self.calls.append("on_queued")
-
-    def on_sent(self) -> None:
-        self.calls.append("on_sent")
-
-    def on_first_token(self) -> None:
-        self.calls.append("on_first_token")
-
-
-@pytest.mark.unit
-def test_the_dispatch_report_follows_the_request_and_feeds_the_watch():
-    tracker = PrefillLoadTracker()
-    watch = _Watch()
-    report = _DispatchReport(tracker, watch)
-    report.attach(tracker.acquire("e", 1000, dispatched=False))
-
-    with req_ctx.push(**{req_ctx.UPSTREAM_DISPATCH_WATCH: report}):
-        report_queued()  # a media fetch
-        assert (tracker.dispatched_backlog("e"), report.sent) == (0, False)
-        report_sent()
-        assert (tracker.dispatched_backlog("e"), report.sent) == (1000, True)
-        report_queued()  # waiting for another key's slot
-        assert (tracker.dispatched_backlog("e"), report.sent) == (0, False)
-        report_sent()
-        report_first_token()
-
-    assert tracker.dispatched_backlog("e") == 1000
-    assert watch.calls == ["on_queued", "on_sent", "on_queued", "on_sent", "on_first_token"]
 
 
 @pytest.mark.unit

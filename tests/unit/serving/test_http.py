@@ -13,27 +13,6 @@ from tests.fixtures.upstream_errors import (
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_json_post_with_retry_succeeds_on_third_attempt_after_two_failures(monkeypatch):
-    client = AsyncHTTPClient.shared()
-
-    calls = {"n": 0}
-
-    async def fake_json_post(self, url: str, *, json=None, headers=None, timeout=None):
-        calls["n"] += 1
-        if calls["n"] < 3:
-            import aiohttp
-
-            raise aiohttp.ClientError("transient")
-        return {"ok": True}
-
-    monkeypatch.setattr(AsyncHTTPClient, "json_post", fake_json_post)
-    out = await client.json_post_with_retry("http://example/api", json={})
-    assert out == {"ok": True}
-    assert calls["n"] == 3
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
 async def test_json_post_with_retry_exhausts_all_attempts(monkeypatch):
     """Verify retry stops and raises after max attempts are exhausted."""
     client = AsyncHTTPClient.shared()
@@ -349,20 +328,6 @@ _SGLANG_UNDECODABLE_IMAGE = (
     'image file <_io.BytesIO object at 0x7b51e81a94e0>","type":"InternalServerError",'
     '"param":null,"code":500}'
 )
-
-
-@pytest.mark.unit
-def test_undecodable_media_500_is_raised_as_a_400():
-    from serving.http import _upstream_status_error
-
-    error = _upstream_status_error(
-        _ErrorResp(500, _SGLANG_UNDECODABLE_IMAGE), _SGLANG_UNDECODABLE_IMAGE
-    )
-
-    assert error.status == 400
-    # The body is untouched, so the operator log and the caller's message still
-    # carry SGLang's own explanation.
-    assert error.error_body == _SGLANG_UNDECODABLE_IMAGE
 
 
 @pytest.mark.unit

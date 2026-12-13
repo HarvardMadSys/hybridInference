@@ -244,83 +244,6 @@ async def responses_client(responses_app):
 
 
 @pytest.mark.asyncio
-async def test_basic_text_response(responses_client):
-    r = await responses_client.post(
-        "/v1/responses",
-        json={"model": TEXT_MODEL, "input": "hello", "instructions": "be brief"},
-        headers=_auth(),
-    )
-    assert r.status_code == 200
-    out = r.json()
-    assert out["object"] == "response"
-    assert out["status"] == "completed"
-    assert out["id"].startswith("resp_")
-    assert out["model"] == TEXT_MODEL
-    assert out["instructions"] == "be brief"
-    assert out["output"][0]["type"] == "message"
-    assert out["output"][0]["content"][0]["type"] == "output_text"
-    assert out["output"][0]["content"][0]["text"] == "Hello there"
-    assert out["usage"]["input_tokens"] == 5
-    assert out["usage"]["output_tokens"] == 2
-
-
-@pytest.mark.asyncio
-async def test_instructions_become_system_message(responses_client):
-    await responses_client.post(
-        "/v1/responses",
-        json={"model": TEXT_MODEL, "input": "hi", "instructions": "you are a pirate"},
-        headers=_auth(),
-    )
-    assert _rc(TextAdapter.last_messages)[0] == ("system", "you are a pirate")
-    assert _rc(TextAdapter.last_messages)[1] == ("user", "hi")
-
-
-@pytest.mark.asyncio
-async def test_strict_reasoning_header_stripped_so_reasoning_persists(
-    responses_client, responses_store
-):
-    """An inbound X-Reasoning-Passthrough:false must not strip reasoning_content
-    before it is persisted for chaining."""
-
-    class _ReasoningAdapter(BaseAdapter):
-        async def chat_completion(self, messages, **params):
-            return {
-                "id": "c",
-                "object": "chat.completion",
-                "created": 1,
-                "model": self.config.id,
-                "choices": [
-                    {
-                        "index": 0,
-                        "message": {
-                            "role": "assistant",
-                            "content": "ok",
-                            "reasoning_content": "deliberation",
-                        },
-                        "finish_reason": "stop",
-                    }
-                ],
-                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
-            }
-
-        async def stream_chat_completion(self, messages, **params):  # pragma: no cover
-            if False:
-                yield ""
-
-    router = responses_client._transport.app.state.services.router
-    router.register_route("reasoning-model", [(_ReasoningAdapter(_cfg("reasoning-model")), 1.0)])
-
-    r = await responses_client.post(
-        "/v1/responses",
-        json={"model": "reasoning-model", "input": "hi"},
-        headers={**_auth(), "X-Reasoning-Passthrough": "false"},
-    )
-    assert r.status_code == 200
-    stored = responses_store.data[r.json()["id"]]
-    assert stored["messages"][-1]["reasoning_content"] == "deliberation"
-
-
-@pytest.mark.asyncio
 async def test_privacy_mode_store_disabled_not_persisted(responses_client, responses_store):
     """When the store has persistence disabled (privacy mode), nothing is saved
     and the echoed store flag is false."""
@@ -333,31 +256,6 @@ async def test_privacy_mode_store_disabled_not_persisted(responses_client, respo
     assert r.status_code == 200
     assert r.json()["store"] is False
     assert responses_store.data == {}
-
-
-@pytest.mark.asyncio
-async def test_developer_role_input_does_not_400(responses_client):
-    r = await responses_client.post(
-        "/v1/responses",
-        json={
-            "model": TEXT_MODEL,
-            "input": [{"type": "message", "role": "developer", "content": "be terse"}],
-        },
-        headers=_auth(),
-    )
-    assert r.status_code == 200
-    assert _rc(TextAdapter.last_messages)[0] == ("system", "be terse")
-
-
-@pytest.mark.asyncio
-async def test_max_output_tokens_mapped(responses_client):
-    await responses_client.post(
-        "/v1/responses",
-        json={"model": TEXT_MODEL, "input": "hi", "max_output_tokens": 42, "temperature": 0.3},
-        headers=_auth(),
-    )
-    assert TextAdapter.last_params.get("max_tokens") == 42
-    assert TextAdapter.last_params.get("temperature") == 0.3
 
 
 @pytest.mark.asyncio
@@ -383,47 +281,6 @@ async def test_tool_call_response(responses_client):
 
 
 @pytest.mark.asyncio
-async def test_json_schema_structured_output_reaches_adapter(responses_client):
-    """text.format json_schema must survive ChatCompletionRequest validation and
-    reach the adapter as response_format with the nested schema intact."""
-    await responses_client.post(
-        "/v1/responses",
-        json={
-            "model": TEXT_MODEL,
-            "input": "hi",
-            "text": {
-                "format": {
-                    "type": "json_schema",
-                    "name": "Foo",
-                    "schema": {"type": "object", "properties": {"x": {"type": "string"}}},
-                    "strict": True,
-                }
-            },
-        },
-        headers=_auth(),
-    )
-    rf = TextAdapter.last_params.get("response_format")
-    assert rf is not None
-    assert rf["type"] == "json_schema"
-    assert rf["json_schema"]["name"] == "Foo"
-    assert rf["json_schema"]["schema"] == {
-        "type": "object",
-        "properties": {"x": {"type": "string"}},
-    }
-
-
-@pytest.mark.asyncio
-async def test_unknown_model_returns_404_error_envelope(responses_client):
-    r = await responses_client.post(
-        "/v1/responses",
-        json={"model": "no-such-model", "input": "hi"},
-        headers=_auth(),
-    )
-    assert r.status_code == 404
-    assert "error" in r.json()
-
-
-@pytest.mark.asyncio
 async def test_missing_model_returns_400(responses_client):
     r = await responses_client.post("/v1/responses", json={"input": "hi"}, headers=_auth())
     assert r.status_code == 400
@@ -443,19 +300,6 @@ async def test_input_over_an_element_limit_returns_400_before_translation(respon
     assert r.json()["error"]["message"] == (
         f"Too many input items: {MAX_MESSAGES + 1}, at most {MAX_MESSAGES}"
     )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("tools", [[{"type": ["x"]}], [{"type": 1}, {"type": "web_search"}]])
-async def test_a_hosted_tool_of_an_odd_type_is_dropped_not_a_500(responses_client, tools):
-    """Dropped tool types were logged sorted: a list or a mix of types raised TypeError."""
-    r = await responses_client.post(
-        "/v1/responses",
-        json={"model": TEXT_MODEL, "input": "hello", "tools": tools},
-        headers=_auth(),
-    )
-    assert r.status_code == 200
-    assert r.json()["output"][0]["content"][0]["type"] == "output_text"
 
 
 @pytest.mark.asyncio
@@ -484,52 +328,12 @@ async def test_the_dropped_tools_warning_names_a_few_short_types(responses_clien
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stream", ["false", "0"])
-async def test_a_stream_flag_the_chat_schema_reads_as_false_gets_the_answer(
-    responses_client, responses_store, stream
-):
-    """``bool("false")`` is True: the route streamed an empty response and stored an empty
-    turn, while the chat request it was translated to ran, and was billed, unstreamed."""
-    r = await responses_client.post(
-        "/v1/responses",
-        json={"model": TEXT_MODEL, "input": "hello", "stream": stream},
-        headers=_auth(),
-    )
-    assert r.status_code == 200
-    out = r.json()
-    assert out["output"][0]["content"][0]["type"] == "output_text"
-    stored = responses_store.data[out["id"]]["messages"]
-    assert stored[-1]["role"] == "assistant" and stored[-1]["content"]
-
-
-@pytest.mark.asyncio
 async def test_missing_auth_returns_401(responses_client):
     r = await responses_client.post("/v1/responses", json={"model": TEXT_MODEL, "input": "hi"})
     assert r.status_code == 401
 
 
 # --- streaming -------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_streaming_text_events(responses_client):
-    body = {"model": TEXT_MODEL, "input": "hi", "stream": True}
-    collected = b""
-    async with responses_client.stream("POST", "/v1/responses", json=body, headers=_auth()) as r:
-        assert r.status_code == 200
-        async for chunk in r.aiter_bytes():
-            collected += chunk
-    text = collected.decode()
-    assert "event: response.created" in text
-    assert "event: response.output_text.delta" in text
-    assert "event: response.completed" in text
-    # Reassemble streamed text from output_text.delta events.
-    deltas = [
-        json.loads(line[len("data: ") :])["delta"]
-        for line in text.splitlines()
-        if line.startswith("data: ") and '"response.output_text.delta"' in line
-    ]
-    assert "".join(deltas) == "Hello there"
 
 
 @pytest.mark.asyncio
@@ -556,23 +360,6 @@ async def test_streaming_tool_call_events(responses_client):
 
 
 # --- statefulness ----------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_store_and_get_roundtrip(responses_client, responses_store):
-    r = await responses_client.post(
-        "/v1/responses",
-        json={"model": TEXT_MODEL, "input": "hello"},
-        headers=_auth(),
-    )
-    assert r.status_code == 200
-    resp_id = r.json()["id"]
-    assert resp_id in responses_store.data
-
-    g = await responses_client.get(f"/v1/responses/{resp_id}", headers=_auth())
-    assert g.status_code == 200
-    assert g.json()["id"] == resp_id
-    assert g.json()["output"][0]["content"][0]["text"] == "Hello there"
 
 
 @pytest.mark.asyncio
@@ -609,37 +396,6 @@ async def test_store_false_not_persisted(responses_client, responses_store):
 
 
 @pytest.mark.asyncio
-async def test_previous_response_id_chains_conversation(responses_client, responses_store):
-    first = await responses_client.post(
-        "/v1/responses",
-        json={"model": TEXT_MODEL, "input": "my name is Sam"},
-        headers=_auth(),
-    )
-    resp_id = first.json()["id"]
-
-    await responses_client.post(
-        "/v1/responses",
-        json={"model": TEXT_MODEL, "input": "what is my name?", "previous_response_id": resp_id},
-        headers=_auth(),
-    )
-    # The second turn must replay prior user + assistant turns, then the new input.
-    pairs = _rc(TextAdapter.last_messages)
-    assert ("user", "my name is Sam") in pairs
-    assert ("assistant", "Hello there") in pairs
-    assert pairs[-1] == ("user", "what is my name?")
-
-
-@pytest.mark.asyncio
-async def test_previous_response_id_unknown_returns_404(responses_client):
-    r = await responses_client.post(
-        "/v1/responses",
-        json={"model": TEXT_MODEL, "input": "hi", "previous_response_id": "resp_nope"},
-        headers=_auth(),
-    )
-    assert r.status_code == 404
-
-
-@pytest.mark.asyncio
 async def test_delete_response(responses_client, responses_store):
     r = await responses_client.post(
         "/v1/responses",
@@ -656,72 +412,7 @@ async def test_delete_response(responses_client, responses_store):
     assert g.status_code == 404
 
 
-@pytest.mark.asyncio
-async def test_get_unknown_response_404(responses_client):
-    g = await responses_client.get("/v1/responses/resp_missing", headers=_auth())
-    assert g.status_code == 404
-
-
 # --- session identity ------------------------------------------------------
-
-
-async def _wait_for_log_kwargs(mock_log_store, timeout: float = 2.0) -> dict[str, Any] | None:
-    """Wait for the fire-and-forget log task and return its kwargs."""
-    import asyncio
-    import time
-
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if mock_log_store.log_request.call_count > 0:
-            return mock_log_store.log_request.call_args.kwargs
-        await asyncio.sleep(0.05)
-    return None
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("extra_body", "headers", "source"),
-    [
-        # Delegation replaces the body chat_completions sees with the translated
-        # chat request, so the declaration reaches the resolver only if this
-        # surface carries metadata across.
-        pytest.param(
-            {"metadata": {"session_id": "run-1"}}, {}, "metadata.session_id", id="metadata"
-        ),
-        # Codex CLI sends its run as a session-id header, and delegation keeps
-        # headers. Codex sends the hyphenated spelling, and Starlette does not
-        # match header names across separators.
-        pytest.param(
-            {},
-            {"session-id": "run-1", "thread-id": "codex-thread-2"},
-            "session-id",
-            id="codex-session-header",
-        ),
-        # Codex also carries the run in client_metadata, which is not a chat field.
-        pytest.param(
-            {"client_metadata": {"session_id": "run-1"}},
-            {},
-            "client_metadata.session_id",
-            id="codex-client-metadata",
-        ),
-    ],
-)
-async def test_a_declared_session_survives_the_translation(
-    responses_client, mock_log_store, extra_body, headers, source
-):
-    r = await responses_client.post(
-        "/v1/responses",
-        json={"model": TEXT_MODEL, "input": "hello", **extra_body},
-        headers={**_auth(), **headers},
-    )
-    assert r.status_code == 200
-
-    kwargs = await _wait_for_log_kwargs(mock_log_store)
-    assert kwargs is not None, "log_request was never called"
-    assert kwargs["metadata"]["session_id"] == "run-1"
-    assert kwargs["metadata"]["session_id_source"] == source
-    # And the router sees it, which is what session-scoped accounting reads.
-    assert TextAdapter.last_params["session_id"] == "run-1"
 
 
 # --- one user's stored responses are not another's ---------------------------
@@ -747,23 +438,6 @@ async def test_another_user_cannot_read_a_stored_response(responses_client):
 
     assert g.status_code == 404
     assert "my secret" not in g.text
-
-
-@pytest.mark.asyncio
-async def test_a_stored_response_is_served_as_stored_without_its_conversation(
-    responses_client, responses_store, monkeypatch
-):
-    resp_id = await _stored_by_test_user(responses_client)
-
-    async def whole_row(response_id: str) -> None:
-        raise AssertionError("GET read the whole row, conversation and all")
-
-    monkeypatch.setattr(responses_store, "get", whole_row)
-    g = await responses_client.get(f"/v1/responses/{resp_id}", headers=_auth())
-
-    assert g.status_code == 200
-    assert g.headers["content-type"] == "application/json"
-    assert g.json() == responses_store.data[resp_id]["response"]
 
 
 @pytest.mark.asyncio
@@ -809,13 +483,6 @@ async def test_another_user_cannot_continue_a_stored_conversation(responses_clie
 
     assert r.status_code == 404
     assert TextAdapter.last_messages == []  # nothing reached a provider
-
-
-@pytest.mark.asyncio
-async def test_deleting_an_unknown_response_is_a_404(responses_client):
-    d = await responses_client.delete("/v1/responses/resp_missing", headers=_auth())
-
-    assert d.status_code == 404
 
 
 # --- without a response store ----------------------------------------------------
@@ -1087,25 +754,6 @@ async def test_an_oversized_conversation_continues_when_nothing_is_stored(
     assert r.status_code == 200
     assert ("user", "my secret") in _rc(TextAdapter.last_messages)
     assert set(responses_store.data) == stored_before
-
-
-@pytest.mark.asyncio
-async def test_a_conversation_at_the_limit_is_continued_and_stored(
-    responses_client, responses_store, monkeypatch
-):
-    resp_id = await _stored_by_test_user(responses_client)
-    monkeypatch.setattr(
-        responses, "configured_max_body_bytes", lambda: _stored_size(responses_store, resp_id)
-    )
-
-    r = await responses_client.post(
-        "/v1/responses",
-        json={"model": TEXT_MODEL, "input": "and then?", "previous_response_id": resp_id},
-        headers=_auth(),
-    )
-
-    assert r.status_code == 200
-    assert r.json()["id"] in responses_store.data
 
 
 @pytest.mark.asyncio

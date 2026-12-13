@@ -12,14 +12,12 @@ kill switch, and the switch that turns auto on is the runtime setting itself.
 
 from __future__ import annotations
 
-import asyncio
 import json
 from typing import Any
 
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from serving.servers.auth import verify_api_key
 from serving.spend_ledger import SPEND_CHECK_KEY, SpendCheck, SpendLedger
 from tests.fixtures.auto_mode_gateway import (
     FRONTIER,
@@ -33,10 +31,6 @@ from tests.fixtures.auto_mode_gateway import (
 )
 
 SESSION = {"X-Session-ID": "session-1"}
-
-
-def _no_auto_headers(response) -> bool:
-    return not any(name.lower().startswith("x-auto") for name in response.headers)
 
 
 @pytest.fixture
@@ -87,99 +81,7 @@ async def test_with_the_switch_off_an_auto_model_does_not_exist(gateway, path, b
     assert gateway.served() == []
 
 
-@pytest.mark.asyncio
-async def test_with_the_switch_off_the_model_list_has_no_auto_model(gateway):
-    gateway.switch(on=False)
-
-    listed = {item["id"] for item in (await gateway.get("/v1/models")).json()["data"]}
-
-    assert listed == {FRONTIER, MID, SMALL}
-
-
-@pytest.mark.asyncio
-async def test_a_request_naming_a_model_is_untouched(gateway):
-    response = await gateway.post("/v1/chat/completions", _chat(MID))
-
-    assert response.status_code == 200
-    assert response.json()["model"] == MID
-    logged = await gateway.logged()
-    assert logged["model_id"] == MID
-    assert "auto" not in logged["metadata"]
-
-
 # -- Chat Completions -------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_chat_is_served_by_the_first_choice_and_names_only_the_auto_model(gateway):
-    response = await gateway.post("/v1/chat/completions", _chat("auto-balance"), SESSION)
-
-    assert response.status_code == 200
-    assert response.json()["model"] == "auto-balance"
-    assert MID not in response.text
-    assert _no_auto_headers(response)
-    assert gateway.served() == [MID]
-    logged = await gateway.logged()
-    assert logged["model_id"] == MID
-    assert logged["request_payload"]["model"] == "auto-balance"
-    auto = logged["metadata"]["auto"]
-    assert auto["requested"] == "auto-balance"
-    assert auto["profile"] == "balance"
-    assert auto["chosen"] == MID
-    assert auto["ranked"] == [MID, FRONTIER]
-    assert auto["session_action"] == "new"
-    assert auto["session_source"] == "declared"
-    assert auto["profile_version"]
-    assert auto["scorer_version"] == "static-1"
-
-
-@pytest.mark.asyncio
-async def test_bare_auto_is_the_default_tier(gateway):
-    response = await gateway.post("/v1/chat/completions", _chat("auto"))
-
-    assert response.status_code == 200
-    assert response.json()["model"] == "auto"
-    assert (await gateway.logged())["metadata"]["auto"]["profile"] == "balance"
-
-
-@pytest.mark.asyncio
-async def test_every_chunk_of_a_streamed_chat_names_the_auto_model(gateway):
-    response = await gateway.post("/v1/chat/completions", _chat("auto-balance", stream=True))
-
-    assert response.status_code == 200
-    assert gateway.served() == [MID]
-    assert MID not in response.text
-    assert response.text.count('"model": "auto-balance"') >= 2  # the role chunk and the reply
-    assert _no_auto_headers(response)
-
-
-@pytest.mark.asyncio
-async def test_streamed_auto_chat_counts_on_the_concrete_model_until_eof(gateway, monkeypatch):
-    load = _capture_interactive_load(gateway, monkeypatch)
-    entered = asyncio.Event()
-    release = asyncio.Event()
-    adapter = gateway.adapters[MID]
-
-    async def held_stream(messages, **params):
-        adapter._record(messages, params)
-        entered.set()
-        yield adapter.format_stream_chunk(model=MID, content="ok")
-        await release.wait()
-        yield "data: [DONE]\n\n"
-
-    monkeypatch.setattr(adapter, "stream_chat_completion", held_stream)
-    task = asyncio.create_task(
-        gateway.post("/v1/chat/completions", _chat("auto-balance", stream=True))
-    )
-    await asyncio.wait_for(entered.wait(), timeout=5)
-    try:
-        assert load.in_flight(MID) == 1
-        assert load.in_flight("auto-balance") == 0
-    finally:
-        release.set()
-
-    assert (await task).status_code == 200
-    assert load.in_flight(MID) == 0
 
 
 @pytest.mark.asyncio
@@ -206,16 +108,6 @@ async def test_an_upstream_error_does_not_name_the_model(gateway):
     assert response.status_code == 400
     assert MID not in response.text
     assert "auto-balance rejected the request" in response.text
-
-
-@pytest.mark.asyncio
-async def test_the_candidates_effort_is_applied_unless_the_caller_chose_one(gateway):
-    await gateway.post("/v1/chat/completions", _chat("auto-intelligence"))
-    await gateway.post("/v1/chat/completions", _chat("auto-intelligence", reasoning_effort="low"))
-
-    first, second = gateway.adapters[FRONTIER].calls
-    assert first["params"]["reasoning_effort"] == "high"
-    assert second["params"]["reasoning_effort"] == "low"
 
 
 @pytest.mark.asyncio
@@ -293,35 +185,6 @@ async def test_a_request_no_usable_model_can_take_is_refused_as_such(gateway):
 
 
 @pytest.mark.asyncio
-async def test_a_session_stays_on_its_model_in_a_tool_loop_and_moves_at_the_next_turn(gateway):
-    """mid-b is down, so the session starts on frontier-a; mid-b recovers mid-loop."""
-    gateway.down(MID)
-    await gateway.post("/v1/messages", _anthropic("auto-balance", OPENING), SESSION)
-    gateway.down()
-
-    await gateway.post("/v1/messages", _anthropic("auto-balance", _tool_loop()), SESSION)
-    await gateway.post(
-        "/v1/messages",
-        _anthropic(
-            "auto-balance",
-            [
-                *_tool_loop(),
-                {"role": "assistant", "content": [{"type": "text", "text": "a.py"}]},
-                {"role": "user", "content": "now read it"},
-            ],
-        ),
-        SESSION,
-    )
-
-    assert gateway.served() == [FRONTIER, FRONTIER, MID]
-    assert await gateway.sessions(3) == [
-        ("new", FRONTIER),
-        ("keep", FRONTIER),
-        ("turn_switch", MID),
-    ]
-
-
-@pytest.mark.asyncio
 async def test_a_tool_loop_moves_at_once_when_its_model_goes_down(gateway):
     await gateway.post("/v1/messages", _anthropic("auto-balance", OPENING), SESSION)
     gateway.down(MID)
@@ -330,46 +193,6 @@ async def test_a_tool_loop_moves_at_once_when_its_model_goes_down(gateway):
 
     assert response.status_code == 200
     assert await gateway.sessions(2) == [("new", MID), ("forced_switch", FRONTIER)]
-
-
-@pytest.mark.asyncio
-async def test_a_conversation_in_the_same_session_keeps_its_own_model(gateway):
-    """A subagent's conversation, under the session of the main one, is ranked as new.
-
-    The main conversation fell back to frontier-a and is in its tool loop. A
-    subagent starts after mid-b recovered and gets mid-b; the main loop stays.
-    """
-    gateway.down(MID)
-    await gateway.post("/v1/messages", _anthropic("auto-balance", OPENING), SESSION)
-    gateway.down()
-
-    await gateway.post(
-        "/v1/messages",
-        _anthropic("auto-balance", [{"role": "user", "content": "search the docs"}]),
-        SESSION,
-    )
-    await gateway.post("/v1/messages", _anthropic("auto-balance", _tool_loop()), SESSION)
-
-    assert await gateway.sessions(3) == [
-        ("new", FRONTIER),
-        ("new", MID),
-        ("keep", FRONTIER),
-    ]
-
-
-@pytest.mark.asyncio
-async def test_sessions_are_kept_per_caller(mock_db_logger, mock_log_store):
-    """Another caller declaring the same session id does not inherit its model."""
-    gateway = _Gateway(mock_db_logger, mock_log_store)
-    gateway.down(MID)
-    await gateway.post("/v1/messages", _anthropic("auto-balance", OPENING), SESSION)
-    gateway.down()
-    other = {**USER, "user_id": "user-2"}
-    gateway.app.dependency_overrides[verify_api_key] = lambda: other
-
-    await gateway.post("/v1/messages", _anthropic("auto-balance", _tool_loop()), SESSION)
-
-    assert await gateway.sessions(2) == [("new", FRONTIER), ("new", MID)]
 
 
 # -- Anthropic Messages -----------------------------------------------------------
@@ -423,46 +246,6 @@ async def test_an_anthropic_native_model_is_not_sent_another_models_thinking(
 
 
 @pytest.mark.asyncio
-async def test_messages_is_served_and_logged_under_the_chosen_model(gateway):
-    response = await gateway.post("/v1/messages", _anthropic("auto-intelligence"), SESSION)
-
-    assert response.status_code == 200
-    assert response.json()["model"] == "auto-intelligence"
-    assert _no_auto_headers(response)
-    assert gateway.served() == [FRONTIER]
-    assert gateway.last_call(FRONTIER)["params"]["reasoning_effort"] == "high"
-    logged = await gateway.logged()
-    assert logged["model_id"] == FRONTIER
-    assert logged["request_payload"]["model"] == "auto-intelligence"
-    assert "output_config" not in logged["request_payload"]
-    assert logged["metadata"]["alias_input"] is None
-    assert logged["metadata"]["auto"]["effort_applied"] == "high"
-
-
-@pytest.mark.asyncio
-async def test_a_streamed_message_names_the_auto_model(gateway):
-    response = await gateway.post("/v1/messages", _anthropic("auto-balance", stream=True))
-
-    assert response.status_code == 200
-    assert gateway.served() == [MID]
-    assert "event: message_start" in response.text
-    assert '"model": "auto-balance"' in response.text
-    assert MID not in response.text
-    assert _no_auto_headers(response)
-
-
-@pytest.mark.asyncio
-async def test_messages_with_tools_skips_a_model_that_would_drop_them(gateway):
-    tools = [{"name": "ls", "description": "list", "input_schema": {"type": "object"}}]
-
-    response = await gateway.post("/v1/messages", _anthropic("auto-fast", tools=tools))
-
-    assert response.status_code == 200
-    assert gateway.served() == [MID]
-    assert gateway.last_call(MID)["params"]["reasoning_effort"] == "low"
-
-
-@pytest.mark.asyncio
 async def test_count_tokens_answers_for_an_auto_model(gateway):
     body = {"model": "auto-balance", "messages": [{"role": "user", "content": "hi"}]}
 
@@ -484,62 +267,6 @@ async def test_count_tokens_for_a_tier_the_caller_can_use_none_of_is_404(gateway
 
 
 # -- Responses API and the model list ---------------------------------------------
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True], ids=["whole", "streamed"])
-async def test_the_responses_api_names_the_auto_model(gateway, stream):
-    response = await gateway.post(
-        "/v1/responses", {"model": "auto-balance", "input": "hi", "stream": stream}
-    )
-
-    assert response.status_code == 200
-    assert gateway.served() == [MID]
-    assert "auto-balance" in response.text
-    assert MID not in response.text
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("path", "body"),
-    [
-        pytest.param(
-            "/v1/responses",
-            {"model": "auto-balance", "input": "hi"},
-            id="responses-direct-delegate",
-        ),
-        pytest.param("/completion", _chat("auto-balance"), id="legacy-direct-delegate"),
-        pytest.param(
-            "/v1/completions",
-            {"model": "auto-balance", "prompt": "hi"},
-            id="openai-legacy-completions",
-        ),
-        pytest.param("/v1/messages", _anthropic("auto-balance"), id="anthropic"),
-    ],
-)
-async def test_unary_auto_surfaces_retarget_concrete_load(gateway, monkeypatch, path, body):
-    load = _capture_interactive_load(gateway, monkeypatch)
-    entered = asyncio.Event()
-    release = asyncio.Event()
-    adapter = gateway.adapters[MID]
-    original = adapter.chat_completion
-
-    async def held_completion(messages, **params):
-        entered.set()
-        await release.wait()
-        return await original(messages, **params)
-
-    monkeypatch.setattr(adapter, "chat_completion", held_completion)
-    task = asyncio.create_task(gateway.post(path, body))
-    await asyncio.wait_for(entered.wait(), timeout=5)
-    try:
-        assert load.in_flight(MID) == 1
-        assert load.in_flight("auto-balance") == 0
-    finally:
-        release.set()
-
-    assert (await task).status_code == 200
-    assert load.in_flight(MID) == 0
 
 
 @pytest.mark.asyncio

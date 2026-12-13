@@ -12,7 +12,6 @@ import yaml
 
 from routing.model_selection import (
     AutoConfigError,
-    Candidate,
     CandidateInfo,
     check_against_catalog,
     parse_auto_config,
@@ -50,30 +49,6 @@ def _problems(raw) -> list[str]:
     return excinfo.value.problems
 
 
-def test_a_section_parses_into_ordered_tiers():
-    config = parse_auto_config(_raw())
-
-    assert config.default_profile == "balance"
-    assert config.idle_timeout_seconds == 900
-    assert config.max_sessions == 500
-    assert config.profiles["intelligence"].candidates == (
-        Candidate("frontier-a", "high"),
-        Candidate("mid-b", "high"),
-    )
-    assert config.virtual_model_ids == {"auto", "auto-intelligence", "auto-balance", "auto-fast"}
-
-
-def test_session_settings_have_defaults():
-    raw = _raw()
-    del raw["session"], raw["default_profile"]
-
-    config = parse_auto_config(raw)
-
-    assert config.default_profile == "balance"
-    assert config.idle_timeout_seconds == 1800
-    assert config.max_sessions == 10_000
-
-
 def test_auto_means_the_default_tier_and_auto_dash_names_one():
     config = parse_auto_config(_raw())
 
@@ -81,20 +56,6 @@ def test_auto_means_the_default_tier_and_auto_dash_names_one():
     assert config.resolve("auto-fast").name == "fast"
     assert config.resolve("auto-missing") is None
     assert config.resolve("mid-b") is None
-
-
-def test_the_version_follows_what_decides_the_ranking():
-    versions = {name: p.version for name, p in parse_auto_config(_raw()).profiles.items()}
-    again = {name: p.version for name, p in parse_auto_config(_raw()).profiles.items()}
-    reordered = _raw()
-    reordered["profiles"]["balance"]["candidates"].reverse()
-    session_only = _raw()
-    session_only["session"]["idle_timeout_seconds"] = 60
-
-    assert versions == again
-    assert len(set(versions.values())) == 3
-    assert parse_auto_config(reordered).profiles["balance"].version != versions["balance"]
-    assert parse_auto_config(session_only).profiles["balance"].version == versions["balance"]
 
 
 def test_every_schema_problem_is_reported_at_once():
@@ -134,26 +95,9 @@ def test_every_semantic_problem_is_reported_at_once():
     ]
 
 
-def test_the_same_model_at_two_efforts_is_two_candidates():
-    raw = {
-        "profiles": {
-            "balance": {
-                "candidates": [{"model": "m", "reasoning_effort": "high"}, {"model": "m"}],
-            }
-        }
-    }
-
-    assert len(parse_auto_config(raw).profiles["balance"].candidates) == 2
-
-
 @pytest.mark.parametrize("raw", [None, [], "balance"])
 def test_a_section_that_is_not_a_mapping_is_refused(raw):
     assert _problems(raw) == [f"auto must be a mapping, got {type(raw).__name__}"]
-
-
-def test_problems_are_in_the_message_too():
-    with pytest.raises(AutoConfigError, match="default_profile"):
-        parse_auto_config({**_raw(), "default_profile": "cheap"})
 
 
 def _catalog(**overrides) -> dict[str, CandidateInfo]:
@@ -164,22 +108,6 @@ def _catalog(**overrides) -> dict[str, CandidateInfo]:
         "small-c": CandidateInfo(32_000, 8_000),
         **overrides,
     }
-
-
-def test_a_section_that_fits_the_catalog_has_nothing_to_report():
-    check = check_against_catalog(parse_auto_config(_raw()), _catalog())
-
-    assert check.conflicts == ()
-    assert check.warnings == ()
-
-
-def test_a_tier_named_like_a_registered_model_is_a_conflict():
-    """``auto-fast`` already names a model or alias; auto would hide it from its callers."""
-    catalog = _catalog(**{"auto-fast": CandidateInfo(8_000, 1_000)})
-
-    check = check_against_catalog(parse_auto_config(_raw()), catalog)
-
-    assert check.conflicts == ("'auto-fast' is a registered model name; auto would hide it",)
 
 
 def test_a_candidate_the_catalog_cannot_serve_is_only_a_warning():

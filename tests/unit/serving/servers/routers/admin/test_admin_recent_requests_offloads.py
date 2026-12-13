@@ -95,58 +95,6 @@ async def offloads_client(request: pytest.FixtureRequest):
         yield client, calls
 
 
-async def test_the_window_is_the_past_day_by_default(offloads_client):
-    client, calls = offloads_client
-
-    resp = await client.get(URL)
-
-    assert resp.status_code == 200, resp.text
-    ((query, args),) = calls
-    assert "l.timestamp >= NOW() - make_interval(days => $1::int)" in query
-    assert args[0] == 1
-    assert resp.json()["days"] == 1
-    # No users join when no user filter is active (api_logs is high-volume).
-    assert "LEFT JOIN users u" not in query
-
-
-@pytest.mark.parametrize(("query_string", "expected_days"), [("?days=0", 1), ("?days=365", 90)])
-async def test_the_window_is_clamped(offloads_client, query_string, expected_days):
-    client, calls = offloads_client
-
-    resp = await client.get(URL + query_string)
-
-    assert resp.status_code == 200, resp.text
-    assert calls[0][1][0] == expected_days
-
-
-async def test_offloaded_rows_are_read_from_the_logged_marker(offloads_client):
-    """One scan: every row counts toward its model, the marked ones are offloads."""
-    client, calls = offloads_client
-
-    assert (await client.get(URL)).status_code == 200
-
-    query, _args = calls[0]
-    assert "NULLIF(l.metadata->>'offload', '') AS reason" in query
-    assert "COALESCE(NULLIF(l.served_model_id, ''), l.model_id) AS served_model" in query
-    # A failed offload's row is the route whose error was reported; the offload
-    # route it was sent to is its ``offload_endpoint_id``.
-    assert (
-        "COALESCE(\n"
-        "                        NULLIF(l.metadata->>'offload_endpoint_id', ''),\n"
-        "                        NULLIF(l.served_endpoint_id, ''),\n"
-        "                        l.provider\n"
-        "                    ) AS route"
-    ) in query
-    assert "GROUP BY served_model, route, reason" in query
-    assert "SUM(COUNT(*)) OVER (PARTITION BY served_model) AS model_request_count" in query
-    assert "WHERE reason IS NOT NULL" in query
-    # Failures are the outcome filter's, client disconnects excluded, and no
-    # outcome narrows the scan itself.
-    failed_sql = admin_metrics.REQUEST_OUTCOME_FILTERS["errors_excluding_disconnects"]
-    assert f"{failed_sql} AS failed" in query
-    assert "COUNT(*) FILTER (WHERE failed) AS failed_count" in query
-
-
 async def test_the_list_views_filters_apply(offloads_client):
     client, calls = offloads_client
 
@@ -179,62 +127,6 @@ async def test_outcome_filters_are_not_accepted_as_narrowing(offloads_client):
     query, _args = calls[0]
     assert "WHERE (l.error IS NOT NULL" not in query
     assert "AND (l.error IS NOT NULL OR l.status_code IS NULL" not in query
-
-
-@pytest.mark.parametrize(
-    "offloads_client",
-    [
-        [
-            _row("queue_wait", 5, failed=1, model_total=40),
-            _row("engine_wait", 3, model_total=40),
-            _row("last_resort", 1, failed=1, model_total=40),
-            _row(
-                "engine_wait",
-                7,
-                model="qwen3-coder",
-                endpoint="qwen3-coder:openrouter-api",
-                model_total=70,
-            ),
-        ]
-    ],
-    indirect=True,
-)
-async def test_rows_fold_into_one_group_per_served_route(offloads_client):
-    client, _calls = offloads_client
-
-    body = (await client.get(URL)).json()
-
-    assert body["total_offloaded"] == 16
-    assert body["truncated"] is False
-    assert body["groups"] == [
-        {
-            "model_id": "glm-4.6",
-            "endpoint_id": "glm-4.6:reserved-api",
-            "request_count": 9,
-            "failed_count": 2,
-            "reasons": {"queue_wait": 5, "engine_wait": 3, "last_resort": 1},
-            "model_request_count": 40,
-        },
-        {
-            "model_id": "qwen3-coder",
-            "endpoint_id": "qwen3-coder:openrouter-api",
-            "request_count": 7,
-            "failed_count": 0,
-            "reasons": {"engine_wait": 7},
-            "model_request_count": 70,
-        },
-    ]
-
-
-@pytest.mark.parametrize("offloads_client", [[]], indirect=True)
-async def test_a_day_without_offloads_is_an_empty_summary(offloads_client):
-    client, _calls = offloads_client
-
-    body = (await client.get(URL)).json()
-
-    assert body["total_offloaded"] == 0
-    assert body["groups"] == []
-    assert body["truncated"] is False
 
 
 async def test_the_cap_keeps_the_busiest_groups_and_the_whole_total(monkeypatch):

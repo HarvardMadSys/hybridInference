@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import itertools
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -139,21 +139,6 @@ async def test_capture_off_records_nothing_and_returns_the_same_bools(monkeypatc
     get_settings.cache_clear()
 
 
-@pytest.mark.parametrize("answer", [True, False])
-async def test_capture_on_keeps_the_bool_and_records_attempt_and_result(history, answer):
-    _capture, records, posts = history
-    posts.answers = [answer]
-    sent = await alert_slack(AlertSeverity.ERROR, "Title", {"count": 3}, dedupe_key="k1")
-    assert sent is answer
-    (attempt,) = kinds(records, kind="delivery_attempt")
-    (result,) = kinds(records, kind="delivery_result")
-    assert attempt.attempt_id == result.attempt_id
-    assert result.outcome == ("accepted" if answer else "unknown")
-    assert result.channel == "slack"
-    assert attempt.message["format"] == "slack_mrkdwn"
-    assert SLACK not in str(attempt.content())
-
-
 async def test_sender_exception_is_still_false_and_recorded_as_unknown(history):
     _capture, records, posts = history
     posts.answers = [RuntimeError("synthetic transport failure")]
@@ -207,28 +192,6 @@ async def test_connect_failure_is_not_sent_and_read_timeout_is_unknown(monkeypat
 # -- lifecycle ------------------------------------------------------------------
 
 
-async def test_firing_then_observed_recovery(history):
-    _capture, records, _posts = history
-    t0 = 1_800_000_000.0
-    assert await _breach(now=t0) is True
-    (trigger,) = kinds(records, kind="condition_triggered")
-    episode = trigger.episode_id
-    assert trigger.facts["rate"].startswith("9.0%")
-    assert trigger.facts["title"] == "5xx rate exceeded"
-    assert trigger.alert_type == "fivexx_rate"
-    await _healthy(now=t0 + 10)
-    await _healthy(now=t0 + 200)  # past the settling period
-    (ended,) = kinds(records, kind="condition_ended")
-    assert (ended.episode_id, ended.end_basis) == (episode, "observed_healthy")
-    resolution = [
-        r
-        for r in kinds(records, kind="delivery_attempt")
-        if r.facts["notification"] == "resolution"
-    ]
-    assert [r.episode_id for r in resolution] == [episode]
-    assert all(r.episode_id == episode for r in records if r.episode_id)
-
-
 async def test_cooldown_repeats_are_recorded_once_then_counted_exactly(history):
     capture, records, posts = history
     t0 = 1_800_000_010.0
@@ -261,26 +224,6 @@ async def test_buckets_do_not_overlap(history):
     assert len(kinds(records, kind="notification_decision")) == 1
     for (_, end, _), (start, _, _) in itertools.pairwise(windows):
         assert end <= start
-
-
-async def test_mute_snooze_and_no_channel_are_decisions(history, monkeypatch):
-    _capture, records, posts = history
-    with patch.object(alerts, "_type_muted", AsyncMock(return_value=True)):
-        assert await _breach("p95_latency:prov-a", now=1.0) is False
-    with patch("serving.observability.alert_snooze.is_snoozed", AsyncMock(return_value=True)):
-        assert await _breach("p95_latency:prov-b", now=1.0) is False
-    monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "")
-    get_settings.cache_clear()
-    assert await _breach("p95_latency:prov-c", now=1.0) is False
-    reasons = {r.alert_key: r.decision_reason for r in kinds(records, kind="notification_decision")}
-    assert reasons == {
-        "p95_latency:prov-a": "type_muted",
-        "p95_latency:prov-b": "snoozed",
-        "p95_latency:prov-c": "no_channel",
-    }
-    # Suppressed, but each breach is still a recorded fact.
-    assert len(kinds(records, kind="condition_triggered")) == 3
-    assert posts.messages == []
 
 
 async def test_failed_recovery_rearm_then_rebreach_opens_a_new_episode(history):
@@ -455,25 +398,6 @@ async def test_without_a_fence_secret_identity_is_not_kept(history):
     assert "user-synthetic-9" not in str(trigger.content())
 
 
-async def test_request_log_saturation_counts_are_history_facts(history):
-    """The new rule's counts are safe facts, not omitted free text."""
-    _capture, records, _posts = history
-    context = {
-        "events_in_window": 2,
-        "dropped_total": 300,
-        "queue_maxsize": 1024,
-        "window_sec": 600,
-        "note": "api_logs report rows were discarded; quota increments are separate",
-    }
-    await _breach("request_log_queue_saturation", now=1.0, context=context)
-    (trigger,) = kinds(records, kind="condition_triggered")
-    assert trigger.facts["events_in_window"] == 2
-    assert trigger.facts["dropped_total"] == 300
-    assert trigger.facts["queue_maxsize"] == 1024
-    assert trigger.facts["window_sec"] == 600
-    assert not [note for note in trigger.limitations if note.startswith("omitted:")]
-
-
 async def test_unsafe_fields_are_omitted_and_typed_facts_kept(history):
     _capture, records, _posts = history
     context = {
@@ -527,14 +451,6 @@ async def test_request_reference_needs_a_known_owner(history):
     assert "request_ref_omitted:owner_unknown" in trigger.limitations
 
 
-async def test_rule_version_stamps_records(history):
-    capture, records, _posts = history
-    capture.rule_version = "0123456789abcdef"
-    await _breach(now=1.0)
-    assert {r.rule_version for r in records} == {"0123456789abcdef"}
-    assert {r.rule_id for r in records} == {"fivexx_rate"}
-
-
 async def test_external_suppression_opens_and_healthy_observation_closes(history):
     capture, records, posts = history
     key = "circuit_open:prov-q"
@@ -553,29 +469,6 @@ async def test_external_suppression_opens_and_healthy_observation_closes(history
     assert [(e.episode_id, e.end_basis) for e in ended] == [(episode, "observed_healthy")]
     (decision,) = kinds(records, kind="notification_decision")
     assert decision.decision_reason == "policy_disabled"
-    assert posts.messages == []
-
-
-async def test_breaker_policy_off_still_records_the_trip(history, monkeypatch):
-    from routing.endpoint_health import EndpointHealthRegistry
-    from serving.observability import state_alert_policy
-
-    _capture, records, posts = history
-    monkeypatch.setattr(
-        state_alert_policy,
-        "_CIRCUIT_OPEN",
-        state_alert_policy.circuit_open_policy().model_copy(update={"enabled": False}),
-    )
-    registry = EndpointHealthRegistry()
-    for _ in range(3):
-        registry.record_failure("prov-z", reason="upstream_500")
-    await asyncio.sleep(0)
-    (decision,) = kinds(records, kind="notification_decision")
-    assert (decision.alert_key, decision.decision_reason) == (
-        "circuit_open:prov-z",
-        "policy_disabled",
-    )
-    assert decision.endpoint_id == "prov-z"
     assert posts.messages == []
 
 

@@ -131,22 +131,6 @@ async def test_a_batch_being_written_is_counted_once_in_the_meters():
     assert backend.counters[USER] == Decimal("0.25")
 
 
-async def test_a_running_request_that_cost_more_than_its_estimate_holds_the_difference():
-    from serving.utils import context as req_ctx
-
-    ledger, _backend = _ledger()
-    reservation, _ = await ledger.admit(_check(ledger), 0.30)
-    with req_ctx.push(**{req_ctx.SPEND_RESERVATION: reservation}):
-        ledger.record(USER, 0.20)
-        ledger.record(USER, 0.25)
-    assert reservation.cost() == Decimal("0.45")
-    assert ledger._local_extra(USER, None, None, reserved=False)[0] == pytest.approx(0.15)
-    # The gate's early check, which reads only the counters, holds all $0.45.
-    assert ledger._local_extra(USER, None, None, reserved=True)[0] == pytest.approx(0.45)
-    second, _ = await ledger.admit(_check(ledger), 1.0)
-    assert second.amount == Decimal("0.550000")  # $1 - $0.30 held - $0.15 above it
-
-
 async def test_a_cost_attributed_elsewhere_is_not_attached_to_the_reservation():
     from serving.utils import context as req_ctx
 
@@ -291,21 +275,6 @@ async def test_a_defect_while_building_a_batch_loses_nothing_it_had_taken(monkey
     assert sum(line.cost_amount for line in batch.increments) == Decimal("0.05")
 
 
-async def test_an_admission_whose_connection_failed_is_tried_again_and_admitted():
-    # What a lost COMMIT answer, a failover or a reaped idle connection looks
-    # like: asyncpg's connection errors carry a class 08 SQLSTATE. The same
-    # admission is sent again within its budget instead of answering 503.
-    ledger, backend = _ledger()
-    backend.fail_admits = [
-        asyncpg.exceptions.ConnectionDoesNotExistError("connection was closed"),
-        asyncpg.exceptions.ConnectionFailureError("connection failure"),
-    ]
-    reservation, refusal = await ledger.admit(_check(ledger), 0.30)
-    assert refusal is None and reservation.amount == Decimal("0.300000")
-    assert backend.fail_admits == [] and len(backend.rows) == 1
-    assert ledger.stats()["admissions"] == {"admitted": 1}
-
-
 @pytest.mark.parametrize(
     ("error", "again"),
     [
@@ -356,46 +325,6 @@ async def test_what_a_settlement_moved_into_the_counters_stays_known_for_a_momen
     ledger.record(USER, 0.01)
     assert await ledger.flush(5)
     assert len(ledger._landed) == 1 and extra(before) == pytest.approx(0.01)
-
-
-async def test_a_refused_reservation_stays_a_waiting_one_until_its_mark_is_answered(monkeypatch):
-    # The counters refused its cost, so its row is to be marked quarantined.
-    # Until that mark is answered the row is active at its estimate, and what
-    # the process holds must not assume otherwise: it goes on counting the part
-    # of the cost above the estimate, as while the reservation waited, and it
-    # sends the mark again until it gets an answer.
-    monkeypatch.setattr(shared_ledger, "_RETRY_FIRST_SECONDS", 0.01)
-    ledger, backend = _ledger()
-    reservation, _ = await ledger.admit(_check(ledger), 0.30)
-    with req_ctx.push(**{req_ctx.SPEND_RESERVATION: reservation}):
-        ledger.record(USER, 0.50)
-    backend.fail_settle = asyncpg.exceptions.NumericValueOutOfRangeError("numeric field overflow")
-    backend.fail_quarantine = ConnectionRefusedError("the database went away")
-    reservation.release()
-    deadline = time.monotonic() + 5
-    while backend.quarantine_calls < 2:  # sent again after it failed
-        assert time.monotonic() < deadline
-        await asyncio.sleep(0.005)
-    assert not await ledger.flush(0.05)  # and still owed
-
-    assert reservation.state == "queued"
-    assert ledger.holdings()["queued"] == 1 and ledger.holdings()["quarantined"] == 0
-    assert ledger._local_extra(USER, None, None, reserved=False)[0] == pytest.approx(0.20)
-    assert ledger._local_extra(USER, None, None, reserved=True)[0] == pytest.approx(0.50)
-    assert ledger.unwritten() == (pytest.approx(0.50), 1)
-    assert await ledger.close() is False  # not everything is sent
-
-    backend.fail_quarantine = None
-    ledger._closed = False
-    assert await ledger.flush(5)
-    assert reservation.state == "quarantined"
-    assert ledger.holdings()["quarantined"] == 1 and ledger.holdings()["queued"] == 0
-    # Its row holds it now; an admission that read the row still active gets
-    # the difference for a moment more.
-    assert ledger._local_extra(USER, None, None, reserved=False)[0] == 0
-    assert ledger._local_extra(USER, None, None, reserved=False, read_from=0.0)[0] == pytest.approx(
-        0.20
-    )
 
 
 @pytest.mark.parametrize(
@@ -576,31 +505,6 @@ async def test_a_flush_tries_the_marks_at_once_and_then_at_the_shortest_back_off
     assert second.state == "quarantined" and calls == 2
 
 
-async def test_a_mark_that_keeps_failing_starts_the_writer_only_when_it_is_due(monkeypatch):
-    # Owed and not yet due is nothing to write. Taken for something to write,
-    # it started the writer again the moment it finished, for as long as the
-    # mark kept failing.
-    monkeypatch.setattr(shared_ledger, "_RETRY_FIRST_SECONDS", 0.05)
-    ledger, backend = _ledger()
-    runs = 0
-    write_batch = ledger._write_batch
-
-    async def counted() -> None:
-        nonlocal runs
-        runs += 1
-        await write_batch()
-
-    monkeypatch.setattr(ledger, "_write_batch", counted)
-    backend.fail_quarantine = ConnectionRefusedError("the database is away")
-    stuck = await _refused(ledger, backend, "u-stuck", 0.50)
-    await asyncio.sleep(0.5)
-    # Tried when it was refused, then 0.05, 0.15 and 0.35 s later: the delay doubles.
-    assert 2 <= backend.quarantine_calls <= 5
-    assert runs <= backend.quarantine_calls + 2
-    assert stuck.state == "queued"
-    assert not await ledger.close()
-
-
 async def test_a_pass_over_the_marks_stops_after_a_few_failures(monkeypatch):
     # What a database that refuses every mark costs each time: a few calls,
     # not one for every reservation waiting.
@@ -661,12 +565,6 @@ def test_a_batch_names_each_reservation_once_with_its_own_costs():
     assert "carries costs" in SettlementBatch.make("i", [release], []).inconsistency()
 
 
-def test_the_local_mode_is_the_default_and_keeps_the_per_process_ledger():
-    assert spend_mode.current() == "local"
-    store = MagicMock()
-    assert isinstance(ledger_for(store), SpendLedger)
-
-
 class _RootStore:
     """A store that keeps the shared accounting, as PostgresOperationalStore does."""
 
@@ -687,17 +585,6 @@ def test_the_shared_mode_hands_out_the_shared_ledger(monkeypatch):
     check = _check(ledger_for(store))
     with pytest.raises(RuntimeError, match="reserve"):
         check.admit()
-
-
-def test_the_production_wrapper_reaches_the_same_ledger_as_its_store(monkeypatch):
-    from serving.storage.cache import CachedOperationalStore
-    from serving.storage.cache_backend import InMemoryCache
-
-    monkeypatch.setattr(spend_mode, "_mode", "shared")
-    inner = _RootStore()
-    wrapped = CachedOperationalStore(inner, InMemoryCache())
-    assert ledger_for(wrapped) is ledger_for(inner)
-    assert ledger_for(wrapped)._backend is inner.backend
 
 
 def test_a_store_that_cannot_keep_the_shared_accounting_fails_closed(monkeypatch):

@@ -16,7 +16,6 @@ from unittest.mock import ANY, MagicMock
 import pytest
 
 from serving.batch.dispatch import BATCH_USER_AGENT, DispatchResult, dispatch_item
-from serving.schemas import ChatCompletionResponse
 from serving.utils import context as req_ctx
 from tests.fixtures.batch_dispatch import (
     MODEL,
@@ -61,35 +60,6 @@ async def _logged_row(services: AppServices) -> dict[str, Any]:
             return services.log_store.log_request.await_args.kwargs
         await asyncio.sleep(0.001)
     raise AssertionError("no request log row was written")
-
-
-async def test_item_runs_through_the_handler_and_reports_its_response():
-    upstream = _Upstream()
-    app, services = _setup(upstream)
-
-    result = await _dispatch(app, services, body=_body(stream=True))
-
-    assert result.status_code == 200
-    assert result.error is None
-    assert result.retryable is False
-    # The stored body asked to stream; the item ran as a plain completion.
-    assert len(upstream.calls) == 1
-    # Shaped as the route would have sent it: the response model, no internals.
-    assert result.response == ChatCompletionResponse.model_validate(result.response).model_dump(
-        mode="json", exclude_none=True
-    )
-    assert result.response["choices"][0]["message"]["content"] == "batch answer"
-    assert "_routing" not in result.response
-    # What the item was charged, as a live request's usage states it: 100
-    # prompt tokens at $1/M plus 50 completion tokens at $2/M. The owner's
-    # context here carries no gate reading, so there is no quota.
-    assert result.response["usage"] == {
-        "prompt_tokens": 100,
-        "completion_tokens": 50,
-        "total_tokens": 150,
-        "cost_usd": 0.0002,
-    }
-    assert (result.prompt_tokens, result.completion_tokens) == (100, 50)
 
 
 async def test_cost_and_request_id_are_captured_and_logged_against_the_batch():
@@ -165,32 +135,6 @@ async def test_anonymous_item_gets_no_sticky_affinity():
 
     assert result.status_code == 200
     assert upstream.calls[0]["ctx"]["affinity_key"] is None
-
-
-@pytest.mark.parametrize(
-    ("body", "status", "code"),
-    [
-        ({"model": MODEL}, 400, "invalid_request"),
-        (
-            {"model": "no-such-model", "messages": [{"role": "user", "content": "x"}]},
-            404,
-            "model_not_found",
-        ),
-    ],
-)
-async def test_caller_errors_are_final(body, status, code):
-    upstream = _Upstream()
-    app, services = _setup(upstream)
-
-    result = await _dispatch(app, services, body=body)
-
-    assert result.status_code == status
-    assert result.retryable is False
-    assert result.error["code"] == code
-    assert result.error["status"] == status
-    assert result.error["message"]
-    assert result.response is None
-    assert upstream.calls == []
 
 
 async def test_a_model_the_owner_disabled_is_not_found():

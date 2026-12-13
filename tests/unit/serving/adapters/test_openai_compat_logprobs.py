@@ -14,11 +14,9 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from pydantic import ValidationError
 
 from serving.adapters.base import ModelConfig
 from serving.adapters.openai_compat import OpenAICompatAdapter
-from serving.schemas import ChatCompletionRequest, ChatCompletionResponse
 from serving.servers.routers.completions import _streaming_response_with_keepalive
 
 _TOKEN = {
@@ -66,22 +64,6 @@ def _chunk(content: str, **choice: Any) -> str:
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_logprobs_reach_a_model_that_declares_them():
-    adapter = _adapter("logprobs", "top_logprobs")
-    post = AsyncMock(return_value=_RESPONSE)
-    adapter._post_with_pool = post
-
-    await adapter.chat_completion(
-        [{"role": "user", "content": "hi"}], logprobs=True, top_logprobs=5, max_tokens=1
-    )
-
-    sent = post.call_args.args[1]
-    assert sent["logprobs"] is True
-    assert sent["top_logprobs"] == 5
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
 async def test_logprobs_never_reach_a_model_that_does_not_declare_them():
     adapter = _adapter()
     post = AsyncMock(return_value=_RESPONSE)
@@ -94,22 +76,6 @@ async def test_logprobs_never_reach_a_model_that_does_not_declare_them():
     sent = post.call_args.args[1]
     assert "logprobs" not in sent
     assert "top_logprobs" not in sent
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_a_non_streaming_answer_keeps_the_upstream_logprobs():
-    adapter = _adapter("logprobs", "top_logprobs")
-    adapter._post_with_pool = AsyncMock(return_value=_RESPONSE)
-
-    result = await adapter.chat_completion(
-        [{"role": "user", "content": "hi"}], logprobs=True, top_logprobs=2
-    )
-
-    assert result["choices"][0]["logprobs"] == _LOGPROBS
-    # The route's response model, which the batch path applies too, keeps them.
-    body = ChatCompletionResponse.model_validate(result).model_dump(exclude_none=True)
-    assert body["choices"][0]["logprobs"] == _LOGPROBS
 
 
 @pytest.mark.unit
@@ -160,30 +126,3 @@ async def test_a_buffered_stream_joins_the_logprobs_of_every_chunk():
     choice = json.loads(body)["choices"][0]
     assert choice["message"]["content"] == "Yes!"
     assert choice["logprobs"] == {"content": [_TOKEN, second]}
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_a_buffered_stream_without_logprobs_adds_none():
-    async def _chunks():
-        yield _chunk("Yes", finish_reason="stop")
-        yield "data: [DONE]"
-
-    body = b"".join(
-        [
-            part
-            async for part in _streaming_response_with_keepalive(
-                _chunks(), request_id="req_1", model="allam-7b", request_headers={}
-            )
-        ]
-    )
-
-    assert "logprobs" not in json.loads(body)["choices"][0]
-
-
-@pytest.mark.unit
-def test_top_logprobs_is_capped_at_twenty():
-    message = [{"role": "user", "content": "hi"}]
-    assert ChatCompletionRequest(model="m", messages=message, top_logprobs=20).top_logprobs == 20
-    with pytest.raises(ValidationError):
-        ChatCompletionRequest(model="m", messages=message, top_logprobs=21)

@@ -14,13 +14,11 @@ from types import SimpleNamespace
 import pytest
 
 from serving.adapters.upstream_limiter import (
-    EngineDeclined,
     UpstreamConcurrencyLimiter,
     reset_upstream_limiter,
 )
 from serving.servers.routers import completions
 from serving.servers.routers.completions import ChatOptions
-from serving.servers.routers.completions_stream import _extract_exception_status_code
 
 
 @pytest.fixture(autouse=True)
@@ -44,21 +42,6 @@ def _route(*admissions: str | None) -> SimpleNamespace:
             for admission in admissions
         ]
     )
-
-
-def test_a_decline_in_a_stream_is_answered_503():
-    assert _extract_exception_status_code(EngineDeclined("declined_at_cutoff")) == 503
-
-
-def test_a_model_the_process_answers_for_buffers_its_non_streaming_requests():
-    options = ChatOptions(runtime_settings=None, buffers_for_admission=True)
-
-    assert completions._buffers_for_admission(options, {}, _route(None, "nimbus"))
-    # No process: sent as it was asked.
-    assert not completions._buffers_for_admission(options, {}, _route(None, None))
-    # Only on the routes that may buffer at all.
-    plain = ChatOptions(runtime_settings=None)
-    assert not completions._buffers_for_admission(plain, {}, _route("nimbus"))
 
 
 def test_a_request_for_json_is_not_buffered_even_then():

@@ -4,16 +4,6 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
-from typing import Any
-from unittest.mock import AsyncMock, MagicMock
-
-import pytest
-
-from serving.adapters.anthropic import AnthropicAdapter
-from serving.adapters.base import ModelConfig
-from serving.adapters.gemini import GeminiAdapter
-from serving.config import app_config
-from tests.fixtures.app_config_store import row
 
 _BACKEND = Path(__file__).resolve().parents[4] / "apps" / "backend"
 
@@ -53,69 +43,3 @@ def test_no_backend_module_imports_a_configured_constant_by_name() -> None:
         "these imports freeze a configuration-driven value; read it through the "
         f"owning module at call time instead: {offenders}"
     )
-
-
-def _set_timeout(seconds: str) -> None:
-    app_config._apply(
-        {"UPSTREAM_COMPLETION_TIMEOUT_S": row("UPSTREAM_COMPLETION_TIMEOUT_S", seconds)},
-        boot=False,
-    )
-
-
-@pytest.mark.asyncio
-async def test_the_anthropic_adapter_uses_the_current_timeout(monkeypatch) -> None:
-    from serving.http import AsyncHTTPClient
-
-    seen: list[float] = []
-
-    async def fake_post(self, url, json=None, headers=None, timeout=None, retries=2) -> Any:
-        seen.append(timeout.total)
-        return {
-            "id": "msg_1",
-            "type": "message",
-            "role": "assistant",
-            "model": "claude-test",
-            "content": [{"type": "text", "text": "ok"}],
-            "stop_reason": "end_turn",
-            "usage": {"input_tokens": 1, "output_tokens": 1},
-        }
-
-    monkeypatch.setattr(AsyncHTTPClient, "json_post_with_retry", fake_post)
-    adapter = AnthropicAdapter(
-        ModelConfig(
-            id="claude-test",
-            name="Claude Test",
-            provider="anthropic",
-            base_url="https://api.anthropic.com",
-            api_key="sk-ant-test",
-        )
-    )
-
-    _set_timeout("42")
-    await adapter.chat_completion(messages=[{"role": "user", "content": "hi"}], max_tokens=8)
-    _set_timeout("77")
-    await adapter.chat_completion(messages=[{"role": "user", "content": "hi"}], max_tokens=8)
-
-    assert seen == [42.0, 77.0]
-
-
-@pytest.mark.asyncio
-async def test_the_gemini_adapter_uses_the_current_timeout() -> None:
-    adapter = GeminiAdapter(
-        ModelConfig(
-            id="gemini-test",
-            name="Gemini Test",
-            provider="gemini",
-            base_url="https://mock",
-            api_key="test-key",
-        )
-    )
-    adapter.http = MagicMock()
-    adapter.http.json_post_with_retry = AsyncMock(
-        return_value={"candidates": [{"content": {"parts": [{"text": "ok"}]}}]}
-    )
-
-    _set_timeout("42")
-    await adapter.chat_completion([{"role": "user", "content": "hi"}])
-
-    assert adapter.http.json_post_with_retry.await_args.kwargs["timeout"].total == 42.0

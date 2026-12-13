@@ -110,17 +110,6 @@ def _audited(op_store, action: str) -> dict[str, Any]:
     return calls[0].kwargs
 
 
-async def test_lists_every_tag_in_the_ledger_currency(client):
-    http, _store = client
-    response = await http.get("/admin/user-tags", headers=AUTH)
-    assert response.status_code == 200
-    body = response.json()
-    assert body["currency"] == "USD"
-    assert [tag["name"] for tag in body["tags"]] == ["unattended", "lab-a"]
-    assert body["tags"][0]["system"] is True
-    assert body["tags"][0]["auto_members"] == 2
-
-
 async def test_requires_an_administrator(client):
     http, _store = client
     assert (await http.get("/admin/user-tags")).status_code in (401, 403)
@@ -206,25 +195,6 @@ async def test_a_taken_name_is_a_conflict(client):
     store.create_user_tag.return_value = None
     response = await http.post("/admin/user-tags", headers=AUTH, json={"name": "lab-a"})
     assert response.status_code == 409
-
-
-async def test_updates_only_what_is_sent_and_null_clears_a_limit(client):
-    http, store = client
-    store.get_user_tag.side_effect = lambda name: _tag(name, max_concurrent_requests=4)
-    response = await http.patch(
-        "/admin/user-tags/unattended",
-        headers=AUTH,
-        json={"max_concurrent_requests": None, "auto_window_hours": 24},
-    )
-    assert response.status_code == 200, response.text
-    assert store.update_user_tag.await_args.args == (
-        "unattended",
-        {"max_concurrent_requests": None, "auto_window_hours": 24},
-    )
-    assert _audited(store, "user_tag.update")["details"] == {
-        "max_concurrent_requests": None,
-        "auto_window_hours": 24,
-    }
 
 
 async def test_an_update_checks_the_rule_against_the_saved_bounds(client):

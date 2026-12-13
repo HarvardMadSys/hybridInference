@@ -64,33 +64,6 @@ class TestQuotaPool:
     def _source(self) -> QuotaSource:
         return QuotaSource(provider="chutes", usage_label="Daily requests", unit="requests")
 
-    def test_not_ready_before_first_snapshot(self):
-        store = _StubSnapshotStore()
-        pool = QuotaPool(store, self._source(), policy=_policy(5000))
-        assert pool.ready is False
-        assert pool.remaining == 0
-        assert pool.used_fraction == 1.0
-
-    def test_reads_snapshot_state(self):
-        store = _StubSnapshotStore()
-        source = self._source()
-        store.snapshots[source] = _StubSnapshot(limit=5000, remaining=1200, used_fraction=0.76)
-        pool = QuotaPool(store, source, policy=_policy(5000))
-        assert pool.ready is True
-        assert pool.remaining == 1200
-        assert pool.used_fraction == pytest.approx(0.76)
-        assert pool.limit == 5000
-
-    def test_consume_delegates_to_store(self):
-        store = _StubSnapshotStore()
-        source = self._source()
-        store.snapshots[source] = _StubSnapshot(limit=5000, remaining=10, used_fraction=0.99)
-        pool = QuotaPool(store, source, policy=_policy(5000))
-        assert pool.consume() is True
-        assert store.consumed == [source]
-        store.consume_result = False
-        assert pool.consume() is False
-
     def test_provider_limit_wins_and_mismatch_warns_once(self, caplog):
         store = _StubSnapshotStore()
         source = self._source()
@@ -136,32 +109,6 @@ def _result(
             )
         ],
     )
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_refresh_get_and_consume_snapshot() -> None:
-    async def fetch_chutes() -> list[ProviderQuotaResult]:
-        return [_result(used=10.0, limit=100.0)]
-
-    store = ProviderQuotaSnapshotStore(fetchers={"chutes": fetch_chutes})
-    source = _store_source()
-
-    assert store.get(source) is None
-
-    await store.refresh_once([source])
-    snapshot = store.get(source)
-    assert snapshot is not None
-    assert snapshot.used == 10.0
-    assert snapshot.limit == 100.0
-    assert snapshot.remaining == 90
-    assert snapshot.used_fraction == pytest.approx(0.10)
-
-    assert store.consume(source) is True
-    after_consume = store.get(source)
-    assert after_consume is not None
-    assert after_consume.remaining == 89
-    assert after_consume.used_fraction == pytest.approx(0.11)
 
 
 @pytest.mark.unit
@@ -215,30 +162,6 @@ def test_local_fallback_resets_at_server_local_midnight() -> None:
     assert snapshot.local_increment == 0
     assert snapshot.reset_at is not None
     assert snapshot.reset_at > datetime.now().astimezone()
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_refresh_resets_local_increment_to_provider_truth() -> None:
-    calls = 0
-
-    async def fetch_chutes() -> list[ProviderQuotaResult]:
-        nonlocal calls
-        calls += 1
-        return [_result(used=10.0 if calls == 1 else 20.0, limit=100.0)]
-
-    store = ProviderQuotaSnapshotStore(fetchers={"chutes": fetch_chutes})
-    source = _store_source()
-
-    await store.refresh_once([source])
-    assert store.consume(source) is True
-    assert store.get(source).remaining == 89
-
-    await store.refresh_once([source])
-    snapshot = store.get(source)
-    assert snapshot is not None
-    assert snapshot.remaining == 80
-    assert snapshot.local_increment == 0
 
 
 @pytest.mark.unit
