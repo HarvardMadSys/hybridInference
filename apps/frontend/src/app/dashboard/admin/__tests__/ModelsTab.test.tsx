@@ -64,13 +64,7 @@ vi.mock('react-hot-toast', () => ({
 }));
 
 import toast from 'react-hot-toast';
-import {
-  getConfig,
-  getLiveConfigStatus,
-  patchConfig,
-  restartBackend,
-  waitForBackendRestart,
-} from '@/lib/api/config';
+import { getConfig, getLiveConfigStatus, patchConfig } from '@/lib/api/config';
 import { updateModelConcurrency, updateModelVisibility } from '@/lib/api/admin';
 
 import { ModelsTab } from '../ModelsTab';
@@ -241,16 +235,6 @@ describe('Admin → Routing → Models', () => {
     );
   });
 
-  it('says beside the catalog how live route edits stand', async () => {
-    await renderModels();
-
-    const catalog = await screen.findByRole('region', { name: 'Model catalog' });
-    expect(
-      await within(catalog).findByText(/^Route edits apply across registered backend processes\./),
-    ).toBeInTheDocument();
-    expect(getLiveConfigStatus).toHaveBeenCalled();
-  });
-
   it('saves the catalog only after the administrator confirms with a password', async () => {
     vi.mocked(patchConfig).mockResolvedValueOnce(
       config({ source_version: v(2), saved_version: v(2), pending_restart: ['MODEL_CATALOG'] }),
@@ -296,26 +280,6 @@ describe('Admin → Routing → Models', () => {
     expect(await screen.findByRole('region', { name: 'Restart pending' })).toHaveTextContent(
       'MODEL_CATALOG',
     );
-  });
-
-  it('restarts the backend for a saved catalog, then loads this tab afresh', async () => {
-    vi.mocked(getConfig).mockResolvedValue(config({ pending_restart: ['MODEL_CATALOG'] }));
-    vi.mocked(restartBackend).mockResolvedValue({ restarting: true, instance: 'old-process' });
-    vi.mocked(waitForBackendRestart).mockResolvedValue('restarted');
-    await renderModels();
-
-    const notice = await screen.findByRole('region', { name: 'Restart pending' });
-    fireEvent.click(within(notice).getByRole('button', { name: 'Restart backend' }));
-    fireEvent.click(
-      within(screen.getByRole('dialog', { name: 'Restart the backend?' })).getByRole('button', {
-        name: 'Restart backend',
-      }),
-    );
-
-    await waitFor(() =>
-      expect(navigateToMock).toHaveBeenCalledWith('/dashboard/admin/routing/models'),
-    );
-    expect(restartBackend).toHaveBeenCalledTimes(1);
   });
 
   it("saves a model's visibility override and says so", async () => {

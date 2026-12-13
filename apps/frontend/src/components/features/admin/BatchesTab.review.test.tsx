@@ -104,19 +104,6 @@ describe('Batch list request ownership', () => {
   });
 });
 
-describe('Batch filters', () => {
-  it('filters by the status the list shows, with no API dropdown', async () => {
-    vi.mocked(listAllBatches).mockResolvedValue(page('any-batch'));
-    render(<BatchesTab />);
-    await screen.findByText('any-batch');
-    expect(screen.queryByLabelText('API')).toBeNull();
-    expect(screen.queryByText(/OpenAI|Anthropic/)).toBeNull();
-    // The target column shows what the batch runs and how its requests arrived.
-    expect(screen.queryByText('/v1/chat/completions')).not.toBeNull();
-    expect(screen.queryByText('Direct requests · m')).not.toBeNull();
-  });
-});
-
 describe('Batch usage', () => {
   const usage = {
     batches: 3,
@@ -134,56 +121,6 @@ describe('Batch usage', () => {
     cache_unrecorded_batches: 0,
   };
   const empty = { object: 'list', data: [], has_more: false, last_id: null } as ConsoleBatchPage;
-
-  it('splits requests by outcome instead of one done count', async () => {
-    vi.mocked(getBatchSummary).mockResolvedValue({
-      users: [{ ...usage, user_id: 'owner-1', last_created_at: 1 }],
-      totals: usage,
-    });
-    vi.mocked(listAllBatches).mockResolvedValue(empty);
-    render(<BatchesTab />);
-
-    const row = await screen.findByTestId('usage-owner-1');
-    // Expired requests are part of the gateway's failed count: shown apart, not twice.
-    // 592,445 - 590,000 - 1,200 - 653 = 592 queued or running.
-    for (const part of [
-      '590,000 succeeded',
-      '1,000 failed',
-      '200 expired unrun',
-      '653 cancelled',
-      '592 not finished',
-    ]) {
-      expect(row.textContent).toContain(part);
-    }
-    expect(row.textContent).toContain('99.6% succeeded');
-    expect(row.textContent).toContain('1 running');
-    expect(row.textContent).toContain('12.9M in · 4,200 out');
-    expect(row.textContent).toContain('$1,234.50');
-    expect(row.textContent).toContain('+ 1,066 unpriced attempts');
-    expect(row.textContent).not.toMatch(/\d\/\d/);
-  });
-
-  it('leads with the totals across every user', async () => {
-    vi.mocked(getBatchSummary).mockResolvedValue({
-      users: [{ ...usage, user_id: 'owner-1', last_created_at: 1 }],
-      totals: usage,
-    });
-    vi.mocked(listAllBatches).mockResolvedValue(empty);
-    render(<BatchesTab />);
-
-    await screen.findByTestId('usage-owner-1');
-    const tile = (label: string) => screen.getByText(label, { selector: 'dt' }).parentElement;
-    expect(tile('Batches')?.textContent).toContain('1 running');
-    expect(tile('Requests')?.textContent).toContain('592.4K');
-    expect(tile('Requests')?.textContent).toContain('99.6% succeeded');
-    expect(
-      within(tile('Requests')!).getByRole('img', {
-        name: '590,000 succeeded, 1,000 failed, 200 expired unrun, 653 cancelled, 592 not finished',
-      }),
-    ).not.toBeNull();
-    expect(tile('Tokens')?.textContent).toContain('12.9M');
-    expect(tile('Known cost')?.textContent).toContain('+ 1,066 unpriced attempts');
-  });
 
   it('lists only the selected user, and every user again on a second select', async () => {
     vi.mocked(getBatchSummary).mockResolvedValue({

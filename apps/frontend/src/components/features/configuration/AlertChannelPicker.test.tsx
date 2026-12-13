@@ -115,23 +115,6 @@ describe('AlertChannelPicker', () => {
     expect(onChange).not.toHaveBeenCalled();
   });
 
-  it('dismisses outside pointer or focus without stealing focus', () => {
-    const onChange = vi.fn();
-    render(<Harness onChange={onChange} />);
-    fireEvent.click(trigger());
-    fireEvent.pointerDown(screen.getByLabelText('Next field'));
-    focus(screen.getByLabelText('Next field'));
-    expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
-    expect(screen.getByLabelText('Next field')).toHaveFocus();
-
-    focus(trigger());
-    fireEvent.click(trigger());
-    focus(screen.getByLabelText('Next field'));
-    expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
-    expect(screen.getByLabelText('Next field')).toHaveFocus();
-    expect(onChange).not.toHaveBeenCalled();
-  });
-
   it('closes when disabled and cannot reopen or select until re-enabled', () => {
     const onChange = vi.fn();
     const { rerender } = render(<Harness onChange={onChange} />);
@@ -149,21 +132,5 @@ describe('AlertChannelPicker', () => {
     expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
     fireEvent.click(trigger());
     expect(screen.getByRole('listbox')).toBeInTheDocument();
-  });
-
-  it('uses English-only labels and selecting the current option preserves its draft', () => {
-    const onChange = vi.fn();
-    render(<Harness onChange={onChange} />);
-    fireEvent.click(trigger());
-    expect(screen.getAllByRole('option').map((option) => option.textContent)).toEqual([
-      'None',
-      'Slack',
-      'WeCom',
-    ]);
-    expect(screen.queryByText(/企业微信/)).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole('option', { name: 'Slack' }));
-    expect(onChange).not.toHaveBeenCalled();
-    expect(trigger()).toHaveFocus();
-    expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
   });
 });

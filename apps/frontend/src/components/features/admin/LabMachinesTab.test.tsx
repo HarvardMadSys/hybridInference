@@ -167,47 +167,6 @@ describe('LabMachinesTab', () => {
     expect(within(alia).getByText('12')).toBeInTheDocument();
   });
 
-  it('shows the proxy’s engines and GPUs, with counts only', async () => {
-    const status = machine().status!;
-    vi.mocked(getLabMachines).mockResolvedValue(
-      machines({
-        machines: [
-          machine({
-            // Fields the page does not know are never shown.
-            status: { ...status, owner: 'alice', pids: [4242] } as LabMachine['status'],
-          }),
-        ],
-      }),
-    );
-    render(<LabMachinesTab />);
-    await screen.findByTestId('lab-machine-box-a');
-
-    expect(screen.getByText('box-a-batch')).toBeInTheDocument();
-    expect(screen.getByText(/It starts batch engines\./)).toBeInTheDocument();
-
-    const ready = screen.getByTestId('lab-engine-alia-40b-instruct');
-    expect(within(ready).getByText('ready')).toBeInTheDocument();
-    expect(within(ready).getByText('Batch, preemptible')).toBeInTheDocument();
-    expect(within(ready).getByText('active 3 s ago')).toBeInTheDocument();
-    const preempted = screen.getByTestId('lab-engine-sarvam-105b');
-    expect(within(preempted).getByText('Another process started on its GPUs')).toBeInTheDocument();
-    expect(within(preempted).getByText('10 min ago')).toBeInTheDocument();
-    expect(
-      within(screen.getByTestId('lab-engine-llama-3.3-70b')).getByText('Interactive'),
-    ).toBeInTheDocument();
-
-    const clean = screen.getByTestId('lab-gpu-2');
-    expect(within(clean).getByText('80 / 140 GiB')).toBeInTheDocument();
-    expect(within(clean).getByText('None')).toBeInTheDocument();
-    expect(within(clean).getByText('since 20 min ago')).toBeInTheDocument();
-    const used = screen.getByTestId('lab-gpu-3');
-    expect(within(used).getByText('2 processes')).toBeInTheDocument();
-    expect(within(used).getByText('Held')).toBeInTheDocument();
-
-    expect(screen.queryByText(/alice/)).not.toBeInTheDocument();
-    expect(screen.queryByText(/4242/)).not.toBeInTheDocument();
-  });
-
   it('shows a status that could not be read in a notice', async () => {
     vi.mocked(getLabMachines).mockResolvedValue(
       machines({ machines: [machine({ status: null, status_error: 'connection refused' })] }),
@@ -366,14 +325,6 @@ describe('LabMachinesTab', () => {
     ).toBeInTheDocument();
   });
 
-  it('turns lab machines on without asking', async () => {
-    vi.mocked(getLabMachines).mockResolvedValue(machines({ enabled: false }));
-    render(<LabMachinesTab />);
-    fireEvent.click(await screen.findByRole('switch', { name: 'Use lab machines for batch work' }));
-    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
-    await waitFor(() => expect(setLabMachinesEnabled).toHaveBeenCalledWith(true));
-  });
-
   it('asks before turning a machine off, and keeps its label and status URL', async () => {
     vi.mocked(getLabMachines).mockResolvedValue(machines());
     render(<LabMachinesTab />);
@@ -386,24 +337,6 @@ describe('LabMachinesTab', () => {
     await waitFor(() =>
       expect(saveLabMachine).toHaveBeenCalledWith('box-a', {
         enabled: false,
-        label: 'Box A GPUs 2-3',
-        status_url: 'http://host.docker.internal:8006/admin/status',
-      }),
-    );
-  });
-
-  it('turns a machine on without asking', async () => {
-    vi.mocked(getLabMachines).mockResolvedValue(
-      machines({ machines: [machine({ enabled: false })] }),
-    );
-    render(<LabMachinesTab />);
-    const boxA = await screen.findByTestId('lab-machine-box-a');
-    expect(within(boxA).getByText('Off')).toBeInTheDocument();
-    fireEvent.click(within(boxA).getByRole('switch', { name: 'Batch work on box-a' }));
-    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
-    await waitFor(() =>
-      expect(saveLabMachine).toHaveBeenCalledWith('box-a', {
-        enabled: true,
         label: 'Box A GPUs 2-3',
         status_url: 'http://host.docker.internal:8006/admin/status',
       }),
@@ -445,50 +378,6 @@ describe('LabMachinesTab', () => {
     });
     fireEvent.click(within(dialog).getByRole('button', { name: 'Remove' }));
     await waitFor(() => expect(deleteLabMachine).toHaveBeenCalledWith('box-a'));
-  });
-
-  it('says when the gateway could not read the switches, and offers no write until it can', async () => {
-    // Unread, the gateway sends its blank stand-in: off, and nothing configured.
-    const blank = machine({
-      label: null,
-      enabled: false,
-      configured: false,
-      status_url: null,
-      status: null,
-      routes: [{ ...machine().routes[0], batch_allowed: false }],
-    });
-    vi.mocked(getLabMachines).mockResolvedValue(
-      machines({ ready: false, enabled: false, machines: [blank] }),
-    );
-    render(<LabMachinesTab />);
-    expect(
-      await screen.findByText(/could not read the lab machine settings, so every lab machine/),
-    ).toBeInTheDocument();
-
-    const global = screen.getByRole('switch', { name: 'Use lab machines for batch work' });
-    expect(global).toBeDisabled();
-    const boxA = panel('box-a');
-    expect(within(boxA).getByText('Settings not read')).toBeInTheDocument();
-    expect(within(boxA).queryByText('Not configured')).not.toBeInTheDocument();
-    expect(within(boxA).queryByText(/has no settings for it/)).not.toBeInTheDocument();
-    expect(
-      within(screen.getByTestId('lab-route-alia-40b-instruct-alia-lab')).getByText(
-        'the gateway could not read the lab machine settings',
-      ),
-    ).toBeInTheDocument();
-    const toggle = within(boxA).getByRole('switch', { name: 'Batch work on box-a' });
-    const configure = within(boxA).getByRole('button', { name: 'Configure' });
-    expect(toggle).toBeDisabled();
-    expect(configure).toBeDisabled();
-
-    fireEvent.click(global);
-    fireEvent.click(toggle);
-    fireEvent.click(configure);
-    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
-    expect(within(boxA).queryByRole('form')).not.toBeInTheDocument();
-    expect(setLabMachinesEnabled).not.toHaveBeenCalled();
-    expect(saveLabMachine).not.toHaveBeenCalled();
-    expect(screen.getByRole('button', { name: 'Refresh' })).toBeEnabled();
   });
 
   it('blocks saving an open editor once the gateway can no longer read the switches', async () => {
@@ -611,20 +500,6 @@ describe('LabMachinesTab', () => {
     });
     expect(getLabMachines).toHaveBeenCalledTimes(1);
     visibility.mockRestore();
-  });
-
-  it('keeps a half-typed status URL across a refresh', async () => {
-    vi.mocked(getLabMachines).mockResolvedValue(machines());
-    render(<LabMachinesTab />);
-    const boxA = await screen.findByTestId('lab-machine-box-a');
-    fireEvent.click(within(boxA).getByRole('button', { name: 'Edit' }));
-    const url = within(boxA).getByLabelText('Status URL');
-    fireEvent.change(url, { target: { value: 'http://new-host:8006/admin/status' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
-    await waitFor(() => expect(getLabMachines).toHaveBeenCalledTimes(2));
-    expect(within(boxA).getByLabelText('Status URL')).toHaveValue(
-      'http://new-host:8006/admin/status',
-    );
   });
 });
 

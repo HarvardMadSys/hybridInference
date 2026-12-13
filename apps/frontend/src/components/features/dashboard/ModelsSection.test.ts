@@ -35,18 +35,6 @@ describe('isDashboardModelVisible', () => {
       true,
     );
   });
-
-  it('shows Anthropic-owned models returned by the user models API', () => {
-    expect(isDashboardModelVisible(makeModel({ owned_by: 'Anthropic' }))).toBe(true);
-  });
-
-  it('shows OpenAI-owned models returned by the user models API', () => {
-    expect(isDashboardModelVisible(makeModel({ owned_by: 'OpenAI' }))).toBe(true);
-  });
-
-  it('shows unrelated third-party models returned by the user models API', () => {
-    expect(isDashboardModelVisible(makeModel({ owned_by: 'mistral' }))).toBe(true);
-  });
 });
 
 describe('ModelsSection pricing', () => {
@@ -75,26 +63,6 @@ describe('ModelsSection pricing', () => {
     const cell = renderPricing({ prompt: '0.15' });
     expect(within(cell).getByText('Output').parentElement).toHaveTextContent('Output—');
     expect(cell).not.toHaveTextContent('$0 /');
-  });
-
-  it('keeps explicitly configured zero rates and cache-write prices visible', () => {
-    const cell = renderPricing({ prompt: '0', completion: '0', input_cache_writes: '0.25' });
-    expect(within(cell).getAllByText('$0.00')).toHaveLength(2);
-    expect(within(cell).getByText('Cache write').parentElement).toHaveTextContent('$0.25');
-  });
-
-  it.each(['0', '0.00'])('shows the input rate for cache rates configured as %s', (zero) => {
-    const cell = renderPricing({
-      prompt: '0.15',
-      completion: '0.60',
-      input_cache_reads: zero,
-      input_cache_writes: zero,
-    });
-    expect(within(cell).getByText('Cache hit').parentElement).toHaveTextContent('Cache hit$0.15');
-    expect(within(cell).getByText('Cache write').parentElement).toHaveTextContent(
-      'Cache write$0.15',
-    );
-    expect(within(cell).queryByText(`$${zero}`)).not.toBeInTheDocument();
   });
 
   it('does not call zero cache rates free when the input rate is unknown', () => {

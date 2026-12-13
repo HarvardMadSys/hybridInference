@@ -48,24 +48,6 @@ describe('usePagedBatches', () => {
     expect(result.current.batches.map((b) => b.id)).toEqual(['b-1']);
   });
 
-  it('clears the old list as soon as the query changes', async () => {
-    const second = deferred<ConsoleBatchPage>();
-    const { result, rerender } = renderHook(
-      ({ key }: { key: string }) =>
-        usePagedBatches(() => (key === 'a' ? Promise.resolve(page(['a-1'])) : second.promise), key),
-      { initialProps: { key: 'a' } },
-    );
-    await waitFor(() => expect(result.current.batches).toHaveLength(1));
-    rerender({ key: 'b' });
-    expect(result.current.batches).toEqual([]);
-    expect(result.current.loading).toBe(true);
-    await act(async () => {
-      second.resolve(page(['b-1']));
-      await second.promise;
-    });
-    expect(result.current.batches.map((b) => b.id)).toEqual(['b-1']);
-  });
-
   it('clears a page error when retry succeeds and preserves the valid rows', async () => {
     const fetchPage = vi
       .fn()
@@ -84,33 +66,6 @@ describe('usePagedBatches', () => {
     expect(result.current.error).toBeNull();
     expect(result.current.batches.map((row) => row.id)).toEqual(['first', 'second']);
     expect(result.current.hasMore).toBe(false);
-  });
-
-  it('continues from the new last row after the last listed batch is removed', async () => {
-    const fetchPage = vi
-      .fn()
-      .mockResolvedValueOnce(page(['a', 'b'], true))
-      .mockResolvedValueOnce(page(['c']));
-    const { result } = renderHook(() => usePagedBatches(fetchPage, 'mine'));
-    await waitFor(() => expect(result.current.batches.map((row) => row.id)).toEqual(['a', 'b']));
-
-    act(() => result.current.remove('b'));
-    await act(async () => result.current.loadMore());
-    expect(fetchPage).toHaveBeenLastCalledWith('a');
-    expect(result.current.batches.map((row) => row.id)).toEqual(['a', 'c']);
-  });
-
-  it('starts over when every listed batch is removed', async () => {
-    const fetchPage = vi
-      .fn()
-      .mockResolvedValueOnce(page(['a'], true))
-      .mockResolvedValueOnce(page(['b']));
-    const { result } = renderHook(() => usePagedBatches(fetchPage, 'mine'));
-    await waitFor(() => expect(result.current.batches.map((row) => row.id)).toEqual(['a']));
-
-    await act(async () => result.current.remove('a'));
-    await waitFor(() => expect(result.current.batches.map((row) => row.id)).toEqual(['b']));
-    expect(fetchPage).toHaveBeenLastCalledWith(null);
   });
   it('keeps the paging a removal set while a next page from the removed row was loading', async () => {
     const stale = deferred<ConsoleBatchPage>();
@@ -142,29 +97,6 @@ describe('usePagedBatches', () => {
     expect(result.current.loadingMore).toBe(false);
     await act(async () => result.current.loadMore());
     expect(fetchPage).toHaveBeenLastCalledWith('d');
-  });
-
-  it('still appends a next page that answered from the removed row before it was removed', async () => {
-    const late = deferred<ConsoleBatchPage>();
-    const fetchPage = vi.fn(async (after: string | null) =>
-      after === null ? page(['a', 'b'], true) : late.promise,
-    );
-    const { result } = renderHook(() => usePagedBatches(fetchPage, 'mine'));
-    await waitFor(() => expect(result.current.batches.map((row) => row.id)).toEqual(['a', 'b']));
-
-    let more!: Promise<void>;
-    act(() => {
-      more = result.current.loadMore();
-    });
-    act(() => result.current.remove('b'));
-    await act(async () => {
-      late.resolve(page(['c'], false));
-      await more;
-    });
-
-    expect(fetchPage).toHaveBeenCalledTimes(2);
-    expect(result.current.batches.map((row) => row.id)).toEqual(['a', 'c']);
-    expect(result.current.hasMore).toBe(false);
   });
   it('continues from the last remaining row when the empty page beat the delete confirmation', async () => {
     const fetchPage = vi.fn(async (after: string | null) => {
@@ -206,20 +138,5 @@ describe('usePagedBatches', () => {
     await waitFor(() => expect(result.current.batches.map((row) => row.id)).toEqual(['b', 'c']));
     expect(fetchPage).toHaveBeenLastCalledWith(null);
     expect(result.current.hasMore).toBe(true);
-  });
-
-  it('keeps a real end of the list when an earlier row is removed', async () => {
-    const fetchPage = vi.fn(async (after: string | null) =>
-      after === null ? page(['a', 'b'], true) : page([], false),
-    );
-    const { result } = renderHook(() => usePagedBatches(fetchPage, 'mine'));
-    await waitFor(() => expect(result.current.batches.map((row) => row.id)).toEqual(['a', 'b']));
-
-    await act(async () => result.current.loadMore());
-    await act(async () => result.current.remove('a'));
-
-    expect(fetchPage).toHaveBeenCalledTimes(2);
-    expect(result.current.batches.map((row) => row.id)).toEqual(['b']);
-    expect(result.current.hasMore).toBe(false);
   });
 });

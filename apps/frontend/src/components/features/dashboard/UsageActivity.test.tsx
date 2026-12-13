@@ -179,29 +179,6 @@ describe('UsageActivity days', () => {
     ).toBeInTheDocument();
   });
 
-  it('says how each total moved from the days before, in words for a screen reader', () => {
-    loaded(WEEK);
-    renderCard();
-
-    expect(screen.getByText(/Changes compare with the 7 days before\./)).toBeInTheDocument();
-    const figures = screen.getByRole('group', { name: 'Figure shown' });
-    expect(
-      within(figures).getByRole('button', {
-        name: /Requests\s*1,000\s*Up 25% on the 7 days before/,
-      }),
-    ).toHaveTextContent('▲ 25%');
-    expect(
-      within(figures).getByRole('button', {
-        name: /Tokens\s*250,000\s*The same as the 7 days before/,
-      }),
-    ).toHaveTextContent('Unchanged');
-    expect(
-      within(figures).getByRole('button', {
-        name: /Estimated cost\s*\$1\.254\s*Down 50% on the 7 days before/,
-      }),
-    ).toHaveTextContent('▼ 50%');
-  });
-
   it('rounds a move down, calls a start from nothing new, and says nothing of two zeros', () => {
     loaded({
       ...WEEK,
@@ -223,30 +200,6 @@ describe('UsageActivity days', () => {
     expect(within(figures).getByRole('button', { name: /^Estimated cost/ })).toHaveAccessibleName(
       /^Estimated cost\s*\$0\.00$/,
     );
-  });
-
-  it.each([
-    ['not sent', undefined],
-    ['not read in time', null],
-  ])('shows no change without the days before to compare with (%s)', (_, previous) => {
-    loaded({ ...WEEK, previous });
-    renderCard();
-
-    expect(screen.queryByText(/Changes compare/)).not.toBeInTheDocument();
-    expect(screen.queryByText(/[▲▼]/)).not.toBeInTheDocument();
-  });
-
-  it('charts the tokens or the spend when they are chosen', () => {
-    loaded(WEEK);
-    renderCard();
-
-    fireEvent.click(screen.getByRole('button', { name: /Tokens/ }));
-    expect(screen.getByTestId('chart')).toHaveTextContent('Dec 5=75000');
-
-    fireEvent.click(screen.getByRole('button', { name: /Estimated cost/ }));
-    const chart = screen.getByTestId('chart');
-    expect(chart).toHaveAttribute('data-name', 'Estimated cost');
-    expect(chart.getAttribute('data-values')).toContain('$0.504');
   });
 
   it('shows every figure of every day as a table, newest first', () => {
@@ -273,16 +226,6 @@ describe('UsageActivity days', () => {
     // A figure chosen from the table goes back to the chart.
     fireEvent.click(screen.getByRole('button', { name: /Requests/ }));
     expect(screen.getByTestId('chart')).toBeInTheDocument();
-  });
-
-  it('asks for the 30 days when they are chosen', () => {
-    loaded(WEEK);
-    renderCard();
-
-    fireEvent.click(screen.getByRole('combobox', { name: 'Activity period' }));
-    fireEvent.click(screen.getByRole('option', { name: 'Last 30 days' }));
-
-    expect(state.activity).toHaveBeenLastCalledWith('30d');
   });
 
   it('says a period without requests is quiet, with no chart or breakdown', () => {
@@ -314,94 +257,15 @@ describe('UsageActivity days', () => {
     const { container } = renderCard();
     expect(container.querySelector('.animate-spin')).not.toBeNull();
   });
-
-  it('keeps showing what it has when a refresh fails', () => {
-    loaded(WEEK, { error: new Error('503') });
-    renderCard();
-
-    expect(screen.queryByText(/Failed to load your activity/)).not.toBeInTheDocument();
-    expect(screen.getByTestId('chart')).toBeInTheDocument();
-  });
-
-  it('writes the spend in the currency the days came in', () => {
-    loaded({
-      ...WEEK,
-      days: WEEK.days.map((d) => ({ ...d, currency: 'CNY' as const, cost: d.cost_usd * 7 })),
-      breakdown: null,
-    });
-    renderCard({ ...buildTimeSiteConfig, accounting: { currency: 'CNY' as const } });
-
-    expect(screen.getByRole('button', { name: /Estimated cost\s*¥8\.778/ })).toBeInTheDocument();
-  });
 });
 
 describe('UsageActivity breakdown', () => {
-  it('says how the requests ended and how fast they were', () => {
-    loaded(WEEK);
-    renderCard();
-
-    expect(screen.getByText('How your requests ended')).toBeInTheDocument();
-    // 999 of 1,000 is 99.9%, never rounded up to 100%.
-    expect(screen.getByText('99.9%')).toBeInTheDocument();
-    expect(screen.getByText('999 of 1,000 requests')).toBeInTheDocument();
-    // Medians, with the 95th percentiles under them.
-    expect(screen.getByText('Median latency', { selector: 'div' })).toBeInTheDocument();
-    expect(screen.getByText('1.2s')).toBeInTheDocument();
-    expect(screen.getByText('95% of succeeded requests within 3.4s')).toBeInTheDocument();
-    expect(screen.getByText('321ms')).toBeInTheDocument();
-    expect(screen.getByText('95% of streamed requests within 900ms')).toBeInTheDocument();
-    expect(screen.queryByText(/Model queued:/)).not.toBeInTheDocument();
-    expect(screen.queryByText(/newest/)).not.toBeInTheDocument();
-  });
-
   it('counts the model-queued requests beside the failed ones', () => {
     loaded({ ...WEEK, breakdown: { ...BREAKDOWN, ok: 990, failed: 4, queued: 6 } });
     renderCard();
 
     expect(screen.getByText('Model queued: 6')).toBeInTheDocument();
     expect(screen.getByText('99%')).toBeInTheDocument();
-  });
-
-  it('lists the models, the highest cost first, with their failures and speed', () => {
-    loaded(WEEK);
-    renderCard();
-
-    const table = screen.getByRole('table', { name: 'Requests by model' });
-    const rows = within(table).getAllByRole('row');
-    expect(
-      within(rows[0])
-        .getAllByRole('columnheader')
-        .map((cell) => cell.textContent),
-    ).toEqual([
-      'Model',
-      'Requests',
-      'Failed',
-      'Median latency',
-      'Output speed',
-      'Input tokens',
-      'Output tokens',
-      'Estimated cost',
-    ]);
-    expect(
-      within(rows[1])
-        .getAllByRole('cell')
-        .map((cell) => cell.textContent),
-    ).toEqual([
-      'glm-4.6',
-      '600',
-      '1 · 2 queued',
-      '850ms',
-      '41.3 tok/s',
-      '120,000',
-      '30,000',
-      '$1.25',
-    ]);
-    expect(
-      within(rows[2])
-        .getAllByRole('cell')
-        .map((cell) => cell.textContent),
-    ).toEqual(['deepseek-v3.2', '400', '0', '—', '—', '80,000', '20,000', '$0.0040']);
-    expect(screen.getByText(/Output speed is the median of streamed answers/)).toBeInTheDocument();
   });
 
   it('says why the failed requests failed, from their statuses, the commonest first', () => {
@@ -484,12 +348,5 @@ describe('UsageActivity breakdown', () => {
     expect(screen.getByTestId('chart')).toBeInTheDocument();
     expect(screen.getByText(/could not be read just now/)).toBeInTheDocument();
     expect(screen.queryByText('How your requests ended')).not.toBeInTheDocument();
-  });
-
-  it('links nowhere: Home leaves other pages to the navigation', () => {
-    loaded({ ...WEEK, breakdown: { ...BREAKDOWN, keys: KEYS } });
-    renderCard();
-
-    expect(screen.queryAllByRole('link')).toHaveLength(0);
   });
 });

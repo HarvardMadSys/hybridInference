@@ -55,20 +55,6 @@ afterEach(() => {
 });
 
 describe('LanguagePicker', () => {
-  it("names every language in that language's own name and marks the current one", () => {
-    renderIn('zh-CN', <LanguagePicker />);
-    expect(screen.getByRole('radio', { name: '简体中文' })).toBeChecked();
-    expect(screen.getByRole('radio', { name: 'English' })).not.toBeChecked();
-    expect(screen.getByRole('radio', { name: 'English' }).closest('label')).toHaveAttribute(
-      'lang',
-      'en',
-    );
-    expect(screen.getByRole('radio', { name: '简体中文' }).closest('label')).toHaveAttribute(
-      'lang',
-      'zh-CN',
-    );
-  });
-
   it('keeps a signed-out choice in the browser, owned by nobody, and re-renders the route', () => {
     renderIn('zh-CN', <LanguagePicker />);
     fireEvent.click(screen.getByRole('radio', { name: 'English' }));

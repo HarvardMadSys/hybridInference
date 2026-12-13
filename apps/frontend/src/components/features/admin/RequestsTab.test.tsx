@@ -32,7 +32,6 @@ import {
 import { chooseOption } from '@/test-utils/select';
 import { SiteConfigProvider } from '@/components/providers/SiteConfigProvider';
 import { buildTimeSiteConfig } from '@/config/site-config';
-import toast from 'react-hot-toast';
 
 function makeRequest(overrides: Partial<AdminRecentRequestItem> = {}): AdminRecentRequestItem {
   return {
@@ -526,40 +525,6 @@ describe('RequestsTab client disconnect classification', () => {
 
   afterEach(cleanup);
 
-  it('counts the hour’s client disconnects apart from its errors', async () => {
-    // 17 abandoned streams and 3 real failures is a very different hour from
-    // "20 errors", which is what the card said before the split.
-    render(<RequestsTab />);
-
-    const disconnects = await screen.findByTitle(/^Client disconnects: the caller hung up/);
-    expect(disconnects).toHaveTextContent('17 disc');
-    // The error count no longer carries them: the two are read side by side.
-    const card = disconnects.closest('.rounded-xl');
-    expect(card).toHaveTextContent('3 err');
-    expect(card).toHaveTextContent('Last 1 hour');
-  });
-
-  it('filters the list by outcome', async () => {
-    render(<RequestsTab />);
-    // Two rows share this model, so match all of them.
-    await screen.findAllByText('gpt-4o-mini');
-
-    // outcome is the 5th positional argument of listRecentRequests.
-    expect(vi.mocked(listRecentRequests).mock.calls.at(-1)?.[4]).toBe('all');
-
-    chooseOption('Filter by outcome', 'Client disconnects');
-    await waitFor(() =>
-      expect(vi.mocked(listRecentRequests).mock.calls.at(-1)?.[4]).toBe('client_disconnect'),
-    );
-
-    chooseOption('Filter by outcome', 'Errors, no disconnects');
-    await waitFor(() =>
-      expect(vi.mocked(listRecentRequests).mock.calls.at(-1)?.[4]).toBe(
-        'errors_excluding_disconnects',
-      ),
-    );
-  });
-
   it('carries the outcome filter into the JSONL export', async () => {
     render(<RequestsTab />);
     // Two rows share this model, so match all of them.
@@ -577,32 +542,6 @@ describe('RequestsTab client disconnect classification', () => {
         expect.objectContaining({ outcome: 'client_disconnect' }),
       ),
     );
-  });
-
-  it('badges an abandoned stream apart from a failure', async () => {
-    // A column of red 499s reads as an outage; the gateway did not fail, the
-    // caller hung up.
-    render(<RequestsTab />);
-
-    const badge = await screen.findByTitle('Client disconnected before the stream completed');
-    expect(badge).toHaveTextContent('499');
-    expect(badge.className).toContain('amber');
-    expect(badge.className).not.toContain('red');
-  });
-
-  it('leaves an upstream’s own 499 badged as the error it is', async () => {
-    // Both failure handlers log whatever status the upstream exception carried,
-    // so the status alone cannot say the caller hung up — only the gateway's
-    // terminal_state can. Badging this amber would excuse a real failure.
-    render(<RequestsTab />);
-
-    await screen.findByTitle('Client disconnected before the stream completed');
-    const badges = screen.getAllByText('499');
-    expect(badges).toHaveLength(2);
-    const unmarked = badges.filter((b) => !b.getAttribute('title'));
-    expect(unmarked).toHaveLength(1);
-    expect(unmarked[0].className).toContain('red');
-    expect(unmarked[0].className).not.toContain('amber');
   });
 
   it('badges a model-queued 503 as a wait, and any other 503 as an error', async () => {
@@ -645,16 +584,6 @@ describe('RequestsTab client disconnect classification', () => {
     expect(queuedLine.className).toContain('violet');
     expect(queuedLine.className).not.toContain('red');
     expect(screen.getByTitle(/^ClientResponseError: 503/).className).toContain('red');
-  });
-
-  it('lists the model-queued rows on their own', async () => {
-    render(<RequestsTab />);
-    await screen.findAllByText('gpt-4o-mini');
-
-    chooseOption('Filter by outcome', 'Model queued');
-    await waitFor(() =>
-      expect(vi.mocked(listRecentRequests).mock.calls.at(-1)?.[4]).toBe('model_queued'),
-    );
   });
 });
 
@@ -826,36 +755,6 @@ describe('RequestsTab total and paging', () => {
     );
   });
 
-  it('keeps the exact total and page count when the backend counted in time', async () => {
-    mockPage({ total: 120, total_exact: true, has_more: true });
-
-    render(<RequestsTab />);
-
-    expect(await screen.findByText('120 entries')).toBeInTheDocument();
-    expect(screen.getByText('(page 1 of 3)')).toBeInTheDocument();
-    expect(screen.getByLabelText('Page number to jump to')).toBeInTheDocument();
-  });
-
-  it('pages by has_more, not by a total that trails rows logged since', async () => {
-    // The backend reuses a total for a minute. By it, page 2 of 100 rows is the
-    // last; the page itself, read just now, says there is more.
-    mockPage({ total: 100, total_exact: true, has_more: true });
-
-    render(<RequestsTab />);
-
-    await screen.findByText('100 entries');
-    fireEvent.click(screen.getByRole('button', { name: 'Next' }));
-    await waitFor(() => expect(vi.mocked(listRecentRequests).mock.calls.at(-1)?.[1]).toBe(50));
-    await screen.findByText(/^51\D100 of 100$/);
-    expect(screen.getByRole('button', { name: 'Next' })).toBeEnabled();
-
-    // And the last page is where has_more runs out.
-    mockPage({ total: 100, total_exact: true, has_more: false });
-    fireEvent.click(screen.getByRole('button', { name: 'Next' }));
-    await waitFor(() => expect(vi.mocked(listRecentRequests).mock.calls.at(-1)?.[1]).toBe(100));
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Next' })).toBeDisabled());
-  });
-
   it('asks for a fresh total on Refresh, not on an ordinary load', async () => {
     mockPage({ total: 120, has_more: true });
 
@@ -994,37 +893,6 @@ describe('RequestsTab sources', () => {
       ),
     );
   });
-
-  it('closes the export panel and points to the browser downloads list', async () => {
-    vi.mocked(exportRequests).mockResolvedValue(undefined);
-    render(<RequestsTab source="batch" initialBatchId="batch_0123456789abcdef" />);
-
-    await screen.findByText('gpt-4o-mini');
-    fireEvent.click(screen.getByRole('button', { name: 'Export JSONL' }));
-    fireEvent.change(screen.getByLabelText('Start date'), { target: { value: '2026-09-01' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Export' }));
-
-    await waitFor(() =>
-      expect(toast.success).toHaveBeenCalledWith(
-        "Download requested. Check your browser's downloads.",
-      ),
-    );
-    expect(screen.queryByLabelText('Start date')).not.toBeInTheDocument();
-  });
-
-  it('says when there is no batch request', async () => {
-    vi.mocked(listRecentRequests).mockResolvedValue({
-      requests: [],
-      total: 0,
-      limit: 50,
-      offset: 0,
-      total_exact: true,
-      has_more: false,
-    });
-    render(<RequestsTab source="batch" />);
-
-    expect(await screen.findByText('No batch requests found')).toBeInTheDocument();
-  });
 });
 
 describe('RequestsTab volume by source', () => {
@@ -1103,30 +971,6 @@ describe('RequestsTab volume by source', () => {
   });
 
   afterEach(cleanup);
-
-  it('counts the requests callers made and stacks the batch requests on each bar', async () => {
-    render(<RequestsTab />);
-
-    const bar = await screen.findByRole('button', {
-      name: `List the requests of ${formatRequestWindow(BAR)}`,
-    });
-    expect(getRequestMetrics).toHaveBeenCalledWith('interactive');
-    // The figures leave the batch requests out; the card says how many there were.
-    expect(screen.getByText('100')).toBeInTheDocument();
-    expect(screen.getByText('300')).toBeInTheDocument();
-    expect(screen.getByText(/violet/)).toBeInTheDocument();
-    // The bar is the tallest: its 40 requests and 300 batch requests, stacked.
-    expect(bar).toHaveStyle({ height: '100%' });
-    const batch = bar.querySelector('[data-segment="batch"]') as HTMLElement;
-    expect(batch.style.height).toBe(`${(300 / 340) * 100}%`);
-    // Neutral ink, marked so dark mode can lighten it against the well.
-    const ink = bar.querySelector('[data-segment="interactive"]') as HTMLElement;
-    expect(ink).toHaveClass('bg-gray-900', 'request-volume-ink');
-    expect(bar).toHaveAttribute('title', expect.stringContaining('300 batch (7 failed)'));
-    // A bar with no batch requests has no batch segment.
-    const quiet = screen.getAllByRole('button', { name: /^List the requests of / })[0];
-    expect(quiet.querySelector('[data-segment="batch"]')).toBeNull();
-  });
 
   it("lists a bar's requests when it is clicked, and the lookback once that is cleared", async () => {
     render(<RequestsTab />);

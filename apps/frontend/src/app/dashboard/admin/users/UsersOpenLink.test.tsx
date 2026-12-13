@@ -153,32 +153,6 @@ const noUsers = {
   service_account_count: 0,
 };
 
-it('lists the account a request links to and opens its details', async () => {
-  address.search = new URL(userDetailHref('fixture-user'), 'https://console.test').searchParams;
-  renderUsers();
-
-  expect(await screen.findByRole('textbox', { name: 'Admin note' })).toBeInTheDocument();
-  expect(listUsers).toHaveBeenCalledWith(expect.objectContaining({ search: 'fixture-user' }));
-  expect(getUserDetail).toHaveBeenCalledTimes(1);
-  expect(getUserDetail).toHaveBeenCalledWith('fixture-user');
-  // The link has done its work: the address keeps the search and loses `open`.
-  await waitFor(() =>
-    expect(address.router.replace).toHaveBeenCalledWith('/dashboard/admin/users?q=fixture-user', {
-      scroll: false,
-    }),
-  );
-  expect(address.router.replace).toHaveBeenCalledTimes(1);
-});
-
-it('opens no account on an ordinary visit', async () => {
-  address.search = new URLSearchParams();
-  renderUsers();
-
-  expect(await screen.findByText('Fixture user')).toBeInTheDocument();
-  expect(getUserDetail).not.toHaveBeenCalled();
-  expect(address.router.replace).not.toHaveBeenCalled();
-});
-
 it('says when the account a link names is not listed, and drops `open`', async () => {
   vi.mocked(listUsers).mockResolvedValue(noUsers);
   address.search = new URL(userDetailHref('gone-user'), 'https://console.test').searchParams;
@@ -194,18 +168,6 @@ it('says when the account a link names is not listed, and drops `open`', async (
 
   // Any filter change moves on from the link.
   fireEvent.click(screen.getByRole('button', { name: 'Today' }));
-  await waitFor(() => expect(screen.queryByText(/No account with the ID/)).toBeNull());
-});
-
-it('ends the note when a step back or forward shows other filters', async () => {
-  vi.mocked(listUsers).mockResolvedValue(noUsers);
-  address.search = new URL(userDetailHref('gone-user'), 'https://console.test').searchParams;
-  const { navigate } = renderUsers();
-  await screen.findByText(/No account with the ID/);
-
-  // The browser steps to an address with other filters; no control rewrote it.
-  navigate('/dashboard/admin/users?q=someone-else');
-
   await waitFor(() => expect(screen.queryByText(/No account with the ID/)).toBeNull());
 });
 

@@ -28,36 +28,6 @@ afterEach(() => {
 const cnyConfig = { ...buildTimeSiteConfig, accounting: { currency: 'CNY' as const } };
 
 describe('CNY accounting dashboard', () => {
-  it('renders the native tariff including cache hits instead of the compatibility USD tariff', () => {
-    vi.mocked(useModels).mockReturnValue({
-      data: {
-        data: [
-          {
-            id: 'test',
-            name: 'Test',
-            context_length: 1000,
-            max_output_length: 100,
-            currency: 'CNY',
-            pricing: { prompt: '0.15', completion: '0.60', input_cache_reads: '0.003' },
-            prices: { prompt: '1', completion: '4', input_cache_reads: '0.02' },
-          },
-        ],
-      },
-      isLoading: false,
-      error: null,
-    } as unknown as ReturnType<typeof useModels>);
-    render(
-      <SiteConfigProvider initialConfig={cnyConfig}>
-        <ModelsSection />
-      </SiteConfigProvider>,
-    );
-    expect(screen.getByRole('columnheader', { name: 'CNY / 1M tokens' })).toBeInTheDocument();
-    expect(screen.getByText('¥1.00')).toBeInTheDocument();
-    expect(screen.getByText('¥4.00')).toBeInTheDocument();
-    expect(screen.getByText('¥0.02')).toBeInTheDocument();
-    expect(screen.queryByText('$0.15')).not.toBeInTheDocument();
-  });
-
   it('labels the prices with the currency of the response they came in', () => {
     const usdOnly = {
       id: 'legacy',

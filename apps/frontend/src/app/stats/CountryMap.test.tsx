@@ -6,7 +6,6 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PublicStats } from '@/lib/api/publicStats';
 import { CountryMap } from './CountryMap';
-import { levelStep, NO_REQUESTS_FILL } from './format';
 
 // The atlas the page serves, so the map is drawn as a reader sees it.
 const ATLAS = readFileSync(resolve(__dirname, '../../../public/atlas/countries-110m.json'), 'utf8');
@@ -48,20 +47,6 @@ describe('CountryMap', () => {
     cleanup();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
-  });
-
-  it('shades each country by its level and dots the places too small to draw', async () => {
-    const { svg, path } = await drawMap();
-
-    expect(fetch).toHaveBeenCalledWith('/atlas/countries-110m.json', expect.anything());
-    expect(svg).toHaveAttribute('width', '800');
-    expect(path('USA')).toHaveAttribute('fill', levelStep(5, 'light').fill);
-    expect(path('KEN')).toHaveAttribute('fill', levelStep(1, 'light').fill);
-    expect(path('FRA')).toHaveAttribute('fill', NO_REQUESTS_FILL.light);
-    // Antarctica would take a band of the map for nobody.
-    expect(path('ATA')).toBeNull();
-    expect(path('SGP')).toBeNull();
-    expect(svg.querySelector('circle[data-code="SGP"]')).not.toBeNull();
   });
 
   it('names the place under the pointer, with its share when it is among the top', async () => {

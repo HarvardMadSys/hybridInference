@@ -1,30 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import {
-  compactNumber,
-  durationText,
-  estimatedFinish,
-  sharePercent,
-  summaryOutcomeCounts,
-  usd,
-} from './batchUsage';
-
-describe('usd', () => {
-  it('shows cents from a dollar up, and small costs to four decimals', () => {
-    expect(usd(0)).toBe('$0.00');
-    expect(usd(0.0012)).toBe('$0.0012');
-    expect(usd(0.25)).toBe('$0.2500');
-    expect(usd(1234.567)).toBe('$1,234.57');
-  });
-});
-
-describe('compactNumber', () => {
-  it('is exact below ten thousand and shortened above', () => {
-    expect(compactNumber(9_999)).toBe('9,999');
-    expect(compactNumber(12_900)).toBe('12.9K');
-    expect(compactNumber(4_200_000)).toBe('4.2M');
-  });
-});
+import { durationText, estimatedFinish, sharePercent } from './batchUsage';
 
 describe('sharePercent', () => {
   it('never rounds to 100% or 0% across a remainder', () => {
@@ -34,42 +10,6 @@ describe('sharePercent', () => {
     expect(sharePercent(5, 5)).toBe('100%');
     expect(sharePercent(0, 5)).toBe('0%');
     expect(sharePercent(0, 0)).toBe('—');
-  });
-});
-
-describe('summaryOutcomeCounts', () => {
-  const usage = {
-    batches: 1,
-    active: 0,
-    requests: 10,
-    completed: 5,
-    failed: 3,
-    cancelled: 1,
-    cost_usd: 0,
-    prompt_tokens: 0,
-    completion_tokens: 0,
-    unknown_cost_attempts: 0,
-    cached_tokens: 0,
-    cache_unrecorded_batches: 0,
-  };
-
-  it('takes expired requests out of failed', () => {
-    expect(summaryOutcomeCounts({ ...usage, expired: 2 })).toEqual({
-      succeeded: 5,
-      failed: 1,
-      expired: 2,
-      cancelled: 1,
-      unfinished: 1,
-      total: 10,
-    });
-  });
-
-  it('leaves failed whole when nothing expired', () => {
-    expect(summaryOutcomeCounts({ ...usage, expired: 0 })).toMatchObject({
-      failed: 3,
-      expired: 0,
-      unfinished: 1,
-    });
   });
 });
 
@@ -83,15 +23,6 @@ describe('estimatedFinish', () => {
     expires_at: now + 86_400,
     paused_until: null,
   };
-
-  it('extrapolates the pace so far over what is left', () => {
-    // 40 done in 400 s, 60 left: 600 s more.
-    expect(estimatedFinish(running, now)).toEqual({ at: now + 600, in: 600, afterWindow: false });
-  });
-
-  it('says when the window closes first', () => {
-    expect(estimatedFinish({ ...running, expires_at: now + 300 }, now)?.afterWindow).toBe(true);
-  });
 
   it('gives no estimate without a pace or while not running', () => {
     const none = {

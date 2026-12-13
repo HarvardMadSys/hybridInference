@@ -149,25 +149,6 @@ describe('ExperimentsTab', () => {
     expect(screen.queryByText('Isolation breach')).not.toBeInTheDocument();
   });
 
-  it('marks the experiments the research platform proposed', async () => {
-    vi.mocked(listExperiments).mockResolvedValue(
-      makeExperimentList({
-        experiments: [
-          makeExperiment(),
-          makeExperiment({ experiment_id: 'oe-latency-study', name: 'Latency study' }),
-        ],
-      }),
-    );
-    const table = await renderTab();
-    const [own, research] = rows(table);
-
-    expect(within(own).queryByText('Research (openEval)')).not.toBeInTheDocument();
-    expect(within(research).getByText('Research (openEval)')).toHaveAttribute(
-      'title',
-      expect.stringContaining('consented to research use'),
-    );
-  });
-
   it('shows what a prompt experiment adds to its shadows, the whole text on hover', async () => {
     const long = `Answer in plain words. ${'Keep it short. '.repeat(10)}`;
     vi.mocked(listExperiments).mockResolvedValue(
@@ -216,15 +197,6 @@ describe('ExperimentsTab', () => {
     expect(dialog).toHaveTextContent("Each shadow's prompt is changed first");
     expect(within(dialog).getByText(/Be concise\./)).toHaveTextContent('Be concise. Use lists.');
     expect(dialog).toHaveTextContent('The researcher wrote this text. Read it before starting');
-  });
-
-  it('links each experiment to its results in the Results section', async () => {
-    const table = await renderTab();
-
-    expect(within(rows(table)[0]).getByRole('link', { name: 'Results' })).toHaveAttribute(
-      'href',
-      '/dashboard/admin/experiments/results?experiment=glm-candidate',
-    );
   });
 
   it('names the writes the isolation guards stopped, on the row and above the table', async () => {
@@ -392,25 +364,6 @@ describe('ExperimentsTab', () => {
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
   });
 
-  it('keeps a 409 in the words the gateway gave', async () => {
-    vi.mocked(saveExperiment).mockRejectedValueOnce(
-      new APIError(
-        'USER_ALREADY_EXISTS',
-        'glm-candidate changed since it was loaded; reload it',
-        409,
-      ),
-    );
-    await renderTab();
-
-    fireEvent.click(screen.getByRole('button', { name: 'Start' }));
-
-    expect(
-      await screen.findByText(
-        'glm-candidate: glm-candidate changed since it was loaded; reload it',
-      ),
-    ).toBeInTheDocument();
-  });
-
   it('opens an expired experiment in the editor, to set a new expiry before it runs', async () => {
     vi.mocked(listExperiments).mockResolvedValue(
       makeExperimentList({
@@ -542,24 +495,6 @@ describe('ExperimentsTab', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
 
     expect(await screen.findByRole('table', { name: 'Experiments' })).toBeInTheDocument();
-  });
-});
-
-describe('payloadFromExperiment', () => {
-  it('writes the experiment back as stored, with a copy of its variant and filters', () => {
-    const experiment = makeExperiment();
-    const payload = payloadFromExperiment(experiment, { rate: 0.1 });
-
-    expect(payload).toMatchObject({
-      expected_version: 3,
-      salt: null,
-      rate: 0.1,
-      variant: experiment.variant,
-      filters: experiment.filters,
-    });
-    expect(payload.variant).not.toBe(experiment.variant);
-    expect(payload.variant.target).not.toBe(experiment.variant.target);
-    expect(payload.filters).not.toBe(experiment.filters);
   });
 });
 

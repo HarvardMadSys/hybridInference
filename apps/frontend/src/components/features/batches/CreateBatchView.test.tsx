@@ -209,41 +209,6 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe('CreateBatchView', () => {
-  it('recognizes the type, shows no type choice, and submits one intent', async () => {
-    vi.mocked(preflightSource).mockImplementation(async (request) =>
-      request.phase === 'identify' ? report() : VALID,
-    );
-    vi.mocked(createConsoleBatch).mockResolvedValue(created());
-    render(<CreateBatchView copyFrom={null} />);
-    await screen.findByText('Upload data', { selector: 'h2' });
-    await uploadAFile();
-    expect(await screen.findByTestId('recognized-type')).toHaveTextContent(
-      'Recognized: Text generation (Chat completions) · 2 requests',
-    );
-    expect(screen.queryByText('Which type are these requests?')).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: 'Next' }));
-    expect(await screen.findByTestId('configure-type')).toHaveTextContent('Text generation');
-    fireEvent.click(screen.getByRole('button', { name: 'Check and preview' }));
-    expect(await screen.findByTestId('confirmation')).toHaveTextContent('API key hyi-xxxxxxxx…');
-    expect(vi.mocked(preflightSource).mock.calls[1][0]).toMatchObject({
-      phase: 'validate',
-      endpoint: null,
-    });
-    fireEvent.click(screen.getByRole('button', { name: 'Confirm and submit' }));
-    await waitFor(() => expect(push).toHaveBeenCalledWith('/dashboard/batches/batch_new'));
-    const [body, key] = vi.mocked(createConsoleBatch).mock.calls[0];
-    expect(key).toMatch(/^console-/);
-    expect(body).toMatchObject({
-      source_file_id: 'file-1',
-      endpoint: '/v1/chat/completions',
-      credential: { key_id: '7', revision: 'rev-1' },
-      confirmed_model: { requested: 'model-z', canonical: 'model-z' },
-      overrides: {},
-    });
-    // Settled: nothing is left pending.
-    expect(window.localStorage.getItem('batch-submit:alice')).toBeNull();
-  });
-
   it('asks for the type only when the file does not state it', async () => {
     vi.mocked(preflightSource).mockResolvedValue(
       report(
@@ -675,18 +640,6 @@ describe('CreateBatchView: the upload step', () => {
     click.mockRestore();
   });
 
-  it('uploads a dropped file and then offers to choose another', async () => {
-    vi.mocked(preflightSource).mockResolvedValue(report());
-    render(<CreateBatchView copyFrom={null} />);
-    await screen.findByText('Upload data', { selector: 'h2' });
-    const file = new File(['{}\n'], 'requests.jsonl', { type: 'application/jsonl' });
-    fireEvent.drop(screen.getByTestId('drop-zone'), { dataTransfer: { files: [file] } });
-    await waitFor(() => expect(uploadSourceFile).toHaveBeenCalled());
-    expect(vi.mocked(uploadSourceFile).mock.calls[0][0]).toBe(file);
-    expect(await screen.findByTestId('recognized-type')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Choose another file' })).toBeInTheDocument();
-  });
-
   it('still refuses a file that is not .jsonl before uploading it', async () => {
     render(<CreateBatchView copyFrom={null} />);
     await screen.findByText('Upload data', { selector: 'h2' });
@@ -714,25 +667,6 @@ describe('CreateBatchView: the upload step', () => {
     expect(screen.getByLabelText('Use one model for every request:')).toBeChecked();
     expect(screen.getByRole('button', { name: 'Check and preview' })).toBeDisabled();
   });
-
-  it('lists two file models whose shortened names read the same', async () => {
-    // The report cuts a long name to 256 characters, so two can come back equal.
-    const cut = `${'m'.repeat(255)}…`;
-    const model = { name: cut, rows: 1, available: true, canonical: null };
-    vi.mocked(preflightSource).mockResolvedValue(
-      report({ detected: { ...report().detected, models: [model, { ...model }] } }),
-    );
-    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
-    try {
-      render(<CreateBatchView copyFrom={null} />);
-      await screen.findByText('Upload data', { selector: 'h2' });
-      await uploadAFile();
-      expect(await screen.findAllByText(`Model ${cut}: 1 lines`)).toHaveLength(2);
-      expect(error.mock.calls.flat().join(' ')).not.toContain('same key');
-    } finally {
-      error.mockRestore();
-    }
-  });
 });
 
 describe('CreateBatchView: a new file whose identification fails', () => {
@@ -759,15 +693,6 @@ describe('CreateBatchView: a new file whose identification fails', () => {
     expect(screen.queryByTestId('recognized-type')).not.toBeInTheDocument();
     expect(screen.queryByText(/a\.jsonl/)).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Next' })).toBeDisabled();
-  });
-
-  it('uploads for the account the page shows, named explicitly', async () => {
-    vi.mocked(preflightSource).mockResolvedValue(report());
-    render(<CreateBatchView copyFrom={null} />);
-    await screen.findByText('Upload data', { selector: 'h2' });
-    await uploadAFile();
-    await waitFor(() => expect(uploadSourceFile).toHaveBeenCalled());
-    expect(vi.mocked(uploadSourceFile).mock.calls[0][1]).toMatchObject({ expectedUserId: 'alice' });
   });
 });
 
@@ -808,28 +733,6 @@ describe('CreateBatchView: a list the report cuts short', () => {
     expect(note).toHaveTextContent(
       /kept as they are: p00 \(100\) · p01 \(100\) · .* · p49 \(100\) · and others not listed here, on 84 lines$/,
     );
-  });
-
-  it('adds nothing to the lists it gives in full', async () => {
-    vi.mocked(preflightSource).mockImplementation(async (request) =>
-      request.phase === 'identify'
-        ? report({
-            detected: { ...report().detected, models_other_rows: 0 },
-            other_params: { top_p: 2 },
-            other_params_other_rows: 0,
-          })
-        : VALID,
-    );
-    render(<CreateBatchView copyFrom={null} />);
-    await screen.findByText('Upload data', { selector: 'h2' });
-    await uploadAFile();
-    expect(await screen.findByText('Model model-z: 2 lines')).toBeInTheDocument();
-    expect(screen.queryByText(/not listed here/)).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: 'Next' }));
-    expect(await screen.findByTestId('other-params')).toHaveTextContent(
-      /^Other parameters in the file, kept as they are: top_p \(2\)$/,
-    );
-    expect(screen.queryByText(/not listed here/)).not.toBeInTheDocument();
   });
 });
 

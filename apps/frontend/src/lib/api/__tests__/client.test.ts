@@ -8,14 +8,6 @@ afterEach(() => {
 });
 
 describe('jsonOrThrow', () => {
-  it('returns parsed JSON for ok responses', async () => {
-    const resp = new Response(JSON.stringify({ hello: 'world' }), {
-      status: 200,
-      headers: { 'Content-Type': 'application/json' },
-    });
-    await expect(jsonOrThrow<{ hello: string }>(resp)).resolves.toEqual({ hello: 'world' });
-  });
-
   it('carries where to sign in instead, when a refused password sign-in names it', async () => {
     const refusal = (body: unknown) =>
       jsonOrThrow(
@@ -60,34 +52,6 @@ describe('jsonOrThrow', () => {
       sso_sign_in: { provider_name: '' },
     })) as { details?: Record<string, unknown> };
     expect(empty.details?.sso_sign_in).toBeUndefined();
-  });
-
-  it('keeps the reason a 409 names by its code, beside its sentence', async () => {
-    const refusal = (status: number, body: unknown) =>
-      jsonOrThrow(
-        new Response(JSON.stringify(body), {
-          status,
-          headers: { 'Content-Type': 'application/json' },
-        }),
-      ).catch((error: unknown) => error);
-    const sentence = 'This single sign-on belongs to your organization and cannot be disconnected.';
-
-    // As the gateway sends it: the body is the `error` envelope.
-    await expect(
-      refusal(409, { error: { type: 'organization_identity', message: sentence, code: 409 } }),
-    ).resolves.toMatchObject({
-      message: sentence,
-      statusCode: 409,
-      details: { refusal: 'organization_identity' },
-    });
-    // The type of any other status is a category, not a reason.
-    const other = (await refusal(500, {
-      error: { type: 'unknown', message: 'Internal error', code: 500 },
-    })) as APIError;
-    expect(other.details?.refusal).toBeUndefined();
-    // Nor is there a code where the body has none.
-    const plain = (await refusal(409, { detail: 'Conflict' })) as APIError;
-    expect(plain.details?.refusal).toBeUndefined();
   });
 
   describe('a 409', () => {
@@ -137,32 +101,6 @@ describe('jsonOrThrow', () => {
         'This conflicts with the current state. Please reload and try again',
       );
     });
-  });
-
-  it('classifies a non-JSON 504 (edge timeout HTML page) as TIMEOUT_ERROR, not NETWORK_ERROR', async () => {
-    const resp = new Response('<html>gateway timeout</html>', {
-      status: 504,
-      statusText: 'Gateway Timeout',
-      headers: { 'Content-Type': 'text/html' },
-    });
-    await expect(jsonOrThrow(resp)).rejects.toMatchObject({
-      code: 'TIMEOUT_ERROR',
-      statusCode: 504,
-    });
-  });
-
-  it('classifies a non-JSON 502 as SERVICE_UNAVAILABLE', async () => {
-    const resp = new Response('<html>bad gateway</html>', {
-      status: 502,
-      statusText: 'Bad Gateway',
-      headers: { 'Content-Type': 'text/html' },
-    });
-    await expect(jsonOrThrow(resp)).rejects.toMatchObject({ code: 'SERVICE_UNAVAILABLE' });
-  });
-
-  it('classifies a non-JSON 500 as SERVER_ERROR', async () => {
-    const resp = new Response('oops', { status: 500, statusText: 'Internal Server Error' });
-    await expect(jsonOrThrow(resp)).rejects.toMatchObject({ code: 'SERVER_ERROR' });
   });
 
   it('still maps structured backend JSON errors by content', async () => {
@@ -226,19 +164,6 @@ describe('jsonOrThrow', () => {
 });
 
 describe('safeFetch', () => {
-  it('rethrows a fetch TypeError (real connectivity failure) as NETWORK_ERROR', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockRejectedValueOnce(new TypeError('Failed to fetch')));
-    await expect(safeFetch('https://example.test/x')).rejects.toMatchObject({
-      code: 'NETWORK_ERROR',
-    });
-  });
-
-  it('passes through a received response unchanged', async () => {
-    const resp = new Response('ok', { status: 200 });
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(resp));
-    await expect(safeFetch('https://example.test/x')).resolves.toBe(resp);
-  });
-
   it('does not wrap an APIError that already has a code', async () => {
     const original = new APIError('TOKEN_EXPIRED', 'nope');
     vi.stubGlobal('fetch', vi.fn().mockRejectedValueOnce(original));

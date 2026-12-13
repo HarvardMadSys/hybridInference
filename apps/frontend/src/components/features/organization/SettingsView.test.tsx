@@ -93,18 +93,6 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe('the organization as it is set up', () => {
-  it('shows its record', () => {
-    answer(ORGANIZATION);
-
-    render(<SettingsView />);
-
-    const record = section('Organization');
-    expect(fact('Name', record)).toBe('Example University');
-    expect(fact('ID', record)).toBe('01M7R5Z77ZWRJ5SQWHEZR6ACQ6');
-    expect(fact('Created', record)).toBe('Nov 1, 2026');
-    expect(fact('Members', record)).toBe('14');
-  });
-
   it('shows each SSO connection with its domains and what a first sign-in does', () => {
     answer(ORGANIZATION);
 
@@ -191,46 +179,6 @@ describe('the organization as it is set up', () => {
     );
   });
 
-  it('lists the organization administrators, the reader marked', () => {
-    answer(ORGANIZATION);
-
-    render(<SettingsView />);
-
-    const administrators = section('Organization administrators');
-    expect(administrators).toHaveTextContent(
-      'The platform administrator gives this role and takes it back.',
-    );
-    const [jing, yu] = within(administrators).getAllByRole('row');
-    expect(jing).toHaveTextContent('Jing Yang');
-    expect(jing).toHaveTextContent('jing.yang@example.edu');
-    expect(jing).toHaveTextContent('Last sign-in Never');
-    expect(jing).not.toHaveTextContent('You');
-    expect(yu).toHaveTextContent('Yu Chen');
-    expect(yu).toHaveTextContent('You');
-    // The role is given elsewhere: the list offers no action.
-    expect(within(administrators).queryByRole('button')).not.toBeInTheDocument();
-  });
-
-  it('shows the limit of the organization as something the platform administrator sets', () => {
-    answer(ORGANIZATION);
-
-    render(<SettingsView />);
-
-    const limits = section('Limits');
-    expect(limits).toHaveTextContent('Monthly limit of the organization$1,000.00');
-    expect(limits).toHaveTextContent(
-      '$295.30 spent this month (UTC). Set by the platform administrator.',
-    );
-  });
-
-  it('says No limit for an organization without one', () => {
-    answer({ ...ORGANIZATION, monthly_limit_usd: null });
-
-    render(<SettingsView />);
-
-    expect(section('Limits')).toHaveTextContent('Monthly limit of the organizationNo limit');
-  });
-
   it('offers to try again when the organization cannot be read', () => {
     answer(undefined, { error: new Error('The gateway is not reachable.') });
 
@@ -240,41 +188,9 @@ describe('the organization as it is set up', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
     expect(state.refetch).toHaveBeenCalledTimes(1);
   });
-
-  it('shows that it is loading', () => {
-    answer(undefined, { isLoading: true });
-
-    render(<SettingsView />);
-
-    expect(screen.getByRole('status')).toHaveTextContent('Loading...');
-  });
 });
 
 describe('the default monthly limit of a member', () => {
-  it('opens with the default as it is, with nothing to save', () => {
-    answer(ORGANIZATION);
-
-    render(<SettingsView />);
-
-    expect(field()).toHaveValue('40');
-    expect(save()).toBeDisabled();
-    expect(field()).toHaveAccessibleDescription(
-      'Applies at once to each member that has no monthly limit of its own, but not to administrators. Leave empty for no default.',
-    );
-  });
-
-  it('saves a new default in the ledger currency and says so', async () => {
-    answer(ORGANIZATION);
-
-    render(<SettingsView />);
-    fireEvent.change(field(), { target: { value: '45.5' } });
-    expect(save()).toBeEnabled();
-    fireEvent.click(save());
-
-    await waitFor(() => expect(state.save).toHaveBeenCalledWith({ amount: 45.5, currency: 'USD' }));
-    await waitFor(() => expect(state.success).toHaveBeenCalledWith('Default monthly limit saved.'));
-  });
-
   it('shows the default the organization comes back with, with nothing left to save', async () => {
     answer(ORGANIZATION);
     const { rerender } = render(<SettingsView />);

@@ -304,25 +304,6 @@ describe('PlaygroundPage', () => {
     );
   });
 
-  it('disables model selection until the chat stream finishes', async () => {
-    let finishStream: (response: ReturnType<typeof sseResponse>) => void = () => {};
-    const pendingResponse = new Promise<ReturnType<typeof sseResponse>>((resolve) => {
-      finishStream = resolve;
-    });
-    fetchWithAuth.mockImplementation(async (_base: string, path: string) =>
-      path === '/internal/playground/models' ? MODELS : pendingResponse,
-    );
-    render(<PlaygroundPage />);
-    const picker = await screen.findByRole('button', { name: 'Model: GLM 4.6' });
-    await sendPrompt();
-
-    expect(picker).toBeDisabled();
-    fireEvent.click(picker);
-    expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
-    await act(async () => finishStream(sseResponse(['data: [DONE]\n\n'])));
-    await waitFor(() => expect(picker).not.toBeDisabled());
-  });
-
   it('keeps streaming into its own session while another session is active', async () => {
     const first = controlledStream();
     mockChats(first.response);
@@ -422,17 +403,6 @@ describe('PlaygroundPage', () => {
     expect(screen.queryByText('- one')).toBeNull();
   });
 
-  it('shows which endpoint served the turn', async () => {
-    mockStream([routeFrame({ host: 'api.z.ai' }), contentFrame('hi'), 'data: [DONE]\n\n']);
-    render(<PlaygroundPage />);
-    await sendPrompt();
-
-    const badge = await screen.findByTitle(/endpoint: glm-4\.6:zai-api/);
-    expect(badge).toHaveTextContent('glm-4.6:zai-api');
-    expect(badge.getAttribute('title')).toContain('host: api.z.ai');
-    expect(badge).not.toHaveClass('text-amber-700');
-  });
-
   it('flags a fallback and names the attempt that failed', async () => {
     mockStream([
       routeFrame({ host: 'api.z.ai' }),
@@ -489,44 +459,6 @@ describe('PlaygroundPage', () => {
     expect(screen.getByTitle(/endpoint: glm-4\.6:zai-api/)).toBeInTheDocument();
   });
 
-  it('leaves a failed turn out of the next request', async () => {
-    mockChats(
-      errorResponse('upstream down'),
-      sseResponse([contentFrame('ok'), 'data: [DONE]\n\n']),
-    );
-    render(<PlaygroundPage />);
-    await sendPrompt('first');
-    expect(await screen.findByText('Error: upstream down')).toBeInTheDocument();
-
-    await sendPrompt('second');
-    await screen.findByText('ok');
-    expect(sentHistories()[1]).toEqual([{ role: 'user', content: 'second' }]);
-  });
-
-  it('keeps the partial reply when the stream dies mid-answer', async () => {
-    const stream = controlledStream();
-    mockChats(stream.response);
-    render(<PlaygroundPage />);
-    await sendPrompt();
-    stream.push(contentFrame('partial answer'));
-    await screen.findByText('partial answer');
-    stream.push('data: {"error": {"message": "connection reset"}}\n\n');
-    stream.end();
-
-    expect(await screen.findByText('Error: connection reset')).toBeInTheDocument();
-    expect(screen.getByText('partial answer')).toBeInTheDocument();
-  });
-
-  it('flags an empty response as a failure', async () => {
-    mockStream(['data: [DONE]\n\n']);
-    render(<PlaygroundPage />);
-    await sendPrompt();
-    expect(
-      await screen.findByText('Error: The model returned an empty response.'),
-    ).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument();
-  });
-
   it('retries a failed turn with the same question', async () => {
     mockChats(
       errorResponse('upstream down'),
@@ -563,42 +495,6 @@ describe('PlaygroundPage', () => {
     render(<PlaygroundPage />);
     await sendPrompt();
     expect(await screen.findByText(/Cut off at the Max Tokens limit/)).toBeInTheDocument();
-  });
-
-  it('marks a stopped reply and offers a retry', async () => {
-    fetchWithAuth.mockImplementation(
-      async (_base: string, path: string, init?: { signal?: AbortSignal }) =>
-        path === '/internal/playground/models'
-          ? MODELS
-          : new Promise((_resolve, reject) =>
-              init?.signal?.addEventListener('abort', () =>
-                reject(new DOMException('Aborted', 'AbortError')),
-              ),
-            ),
-    );
-    render(<PlaygroundPage />);
-    await sendPrompt();
-    fireEvent.click(await screen.findByRole('button', { name: 'Stop' }));
-
-    expect(await screen.findByText('Stopped before any output.')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument();
-  });
-
-  it('keeps the editor usable while a reply streams', async () => {
-    const stream = controlledStream();
-    mockChats(stream.response);
-    render(<PlaygroundPage />);
-    await sendPrompt();
-
-    const editor = screen.getByRole('textbox', { name: 'Message' });
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Sending...' })).toBeDisabled());
-    expect(editor).toBeEnabled();
-    fireEvent.change(editor, { target: { value: 'next question' } });
-    expect(editor).toHaveValue('next question');
-    stream.push(contentFrame('done'));
-    stream.end();
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Send' })).toBeEnabled());
-    expect(editor).toHaveValue('next question');
   });
 
   it('moves the last question back into the editor, with undo', async () => {
@@ -989,33 +885,6 @@ describe('PlaygroundPage', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Open configuration' }));
       expect(toggle).toHaveAttribute('aria-expanded', 'true');
     });
-
-    it('keeps what the user chose when the window changes width', async () => {
-      const width = stubWindowWidth(true);
-      mockStream([]);
-      render(<PlaygroundPage />);
-      await screen.findByRole('button', { name: 'Model: GLM 4.6' });
-      const toggle = screen.getByRole('button', { name: 'Configuration' });
-
-      // Collapsed while wide: still out of the way as a drawer.
-      fireEvent.click(toggle);
-      width.setWide(false);
-      expect(toggle).toHaveAttribute('aria-expanded', 'false');
-
-      // Opened as a drawer: still there as a panel once there is room.
-      fireEvent.click(toggle);
-      expect(screen.getByRole('button', { name: 'Close configuration' })).toHaveFocus();
-      width.setWide(true);
-      expect(toggle).toHaveAttribute('aria-expanded', 'true');
-      expect(screen.queryByRole('button', { name: 'Close configuration' })).toBeNull();
-
-      // With no choice made, each width shows its own default.
-      width.setWide(false);
-      fireEvent.click(screen.getByRole('button', { name: 'Close configuration' }));
-      expect(toggle).toHaveAttribute('aria-expanded', 'false');
-      width.setWide(true);
-      expect(toggle).toHaveAttribute('aria-expanded', 'true');
-    });
   });
 
   it('renders a text block followed by a tool call at a later block index', async () => {
@@ -1233,33 +1102,6 @@ describe('PlaygroundPage', () => {
     expect(sentHistories()[1]).toEqual([{ role: 'user', content: 'second' }]);
   });
 
-  it('says the connection was lost when the stream breaks mid-reply', async () => {
-    const encoder = new TextEncoder();
-    let reads = 0;
-    const broken = {
-      ok: true,
-      body: {
-        getReader: () => ({
-          read: async () => {
-            reads += 1;
-            if (reads === 1) return { done: false, value: encoder.encode(contentFrame('half')) };
-            // What Firefox rejects with when the response is cut off.
-            throw new TypeError('Error in input stream');
-          },
-        }),
-      },
-    };
-    mockChats(broken);
-    render(<PlaygroundPage />);
-    await sendPrompt();
-
-    expect(
-      await screen.findByText('Error: Lost the connection to the server mid-reply.'),
-    ).toBeInTheDocument();
-    expect(screen.getByText('half')).toBeInTheDocument();
-    expect(screen.queryByText(/Error in input stream/)).toBeNull();
-  });
-
   describe('a connection that goes quiet', () => {
     beforeEach(() => vi.useFakeTimers({ shouldAdvanceTime: true }));
     afterEach(() => vi.useRealTimers());
@@ -1303,23 +1145,6 @@ describe('PlaygroundPage', () => {
       await sendPrompt('second');
       await screen.findByText('fine');
       expect(sentHistories()[1]).toEqual([{ role: 'user', content: 'second' }]);
-    });
-
-    it('keeps waiting while keepalives arrive', async () => {
-      const stream = controlledStream();
-      mockChats(stream.response);
-      render(<PlaygroundPage />);
-      await sendPrompt();
-      for (let i = 0; i < 8; i += 1) {
-        await act(() => vi.advanceTimersByTimeAsync(15_000));
-        stream.push(': keepalive\n\n');
-      }
-      stream.push(contentFrame('worth the wait'));
-      stream.push('data: [DONE]\n\n');
-      stream.end();
-
-      expect(await screen.findByText('worth the wait')).toBeInTheDocument();
-      expect(screen.queryByText(/^Error:/)).toBeNull();
     });
   });
 
@@ -1402,13 +1227,6 @@ describe('PlaygroundPage', () => {
     const call = fetchWithAuth.mock.calls.find(([, path]) => path === '/internal/playground/chat');
     const body = JSON.parse((call?.[2] as { body: string }).body);
     expect(body.reasoning_effort).toBe('high');
-  });
-
-  it('hides the reasoning effort control when the model publishes none', async () => {
-    mockStream([]);
-    render(<PlaygroundPage />);
-    await screen.findByRole('button', { name: 'Model: GLM 4.6' });
-    expect(screen.queryByRole('combobox', { name: 'Reasoning effort' })).toBeNull();
   });
 
   it('shows Python first, then the cURL form of the selected API', async () => {

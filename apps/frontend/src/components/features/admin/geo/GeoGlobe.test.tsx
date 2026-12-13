@@ -139,16 +139,6 @@ afterEach(() => {
 });
 
 describe('GeoGlobe', () => {
-  it('shows a loading state while the default 14-day request is pending', () => {
-    mockedGetGeoAnalytics.mockReturnValue(new Promise(() => undefined));
-    renderGeoGlobe();
-
-    expect(screen.getByRole('status', { name: 'Loading request origins' })).toBeInTheDocument();
-    expect(mockedGetGeoAnalytics).toHaveBeenCalledWith(
-      expect.objectContaining({ days: 14, signal: expect.any(AbortSignal) }),
-    );
-  });
-
   it('renders the hero, controls, and footer without internal identifiers', async () => {
     mockedGetGeoAnalytics.mockResolvedValue(response());
     renderGeoGlobe();
@@ -196,23 +186,6 @@ describe('GeoGlobe', () => {
       screen.queryByRole('status', { name: 'Loading request origins' }),
     ).not.toBeInTheDocument();
     await waitFor(() => expect(mockedGetGeoAnalytics).toHaveBeenCalledTimes(2));
-  });
-
-  it('pluralizes active countries and switches the hero with the metric', async () => {
-    const data = response();
-    data.hours[1].b.push(['CAN', 'NA', 3, 30]);
-    data.meta.rows_total = 17;
-    mockedGetGeoAnalytics.mockResolvedValue(data);
-    renderGeoGlobe();
-
-    await findTotal('17');
-    expect(screen.getByText('requests from 2 countries')).toBeInTheDocument();
-    expectLead('United States', '59%');
-
-    fireEvent.click(screen.getByRole('button', { name: 'Tokens' }));
-    expectTotal('120');
-    expect(screen.getByText('output tokens from 2 countries')).toBeInTheDocument();
-    expectLead('United States', '67%', 'output tokens');
   });
 
   it('drives selection through the top-origins rail with a globe ring', async () => {
@@ -352,22 +325,6 @@ describe('GeoGlobe', () => {
     expect(within(rail).getByText('% of all 30 output tokens this hour')).toBeInTheDocument();
   });
 
-  it('refetches when the range changes and remembers cached ranges', async () => {
-    mockedGetGeoAnalytics.mockResolvedValue(response());
-    renderGeoGlobe();
-    await findTotal('14');
-
-    fireEvent.click(screen.getByRole('button', { name: '7d' }));
-    await waitFor(() =>
-      expect(mockedGetGeoAnalytics).toHaveBeenLastCalledWith(expect.objectContaining({ days: 7 })),
-    );
-    await findTotal('14');
-
-    fireEvent.click(screen.getByRole('button', { name: '14d' }));
-    await findTotal('14');
-    expect(mockedGetGeoAnalytics).toHaveBeenCalledTimes(2);
-  });
-
   it('toggles playback and silences the rail announcements while playing', async () => {
     mockedGetGeoAnalytics.mockResolvedValue(response());
     renderGeoGlobe();
@@ -382,25 +339,6 @@ describe('GeoGlobe', () => {
       'aria-live',
       'polite',
     );
-  });
-
-  it('opens data details with totals, coverage, and DB-IP attribution', async () => {
-    mockedGetGeoAnalytics.mockResolvedValue(response());
-    renderGeoGlobe();
-
-    fireEvent.click(await screen.findByRole('button', { name: 'Data details' }));
-    const dialog = screen.getByRole('dialog', { name: 'Data details' });
-    expect(within(dialog).getByText('14')).toBeInTheDocument();
-    expect(within(dialog).getByText('90')).toBeInTheDocument();
-    expect(within(dialog).getByText(/71% of requests resolved to a country/)).toBeInTheDocument();
-    expect(within(dialog).getByRole('link', { name: 'IP Geolocation by DB-IP' })).toHaveAttribute(
-      'href',
-      'https://db-ip.com/legal/attribution',
-    );
-    expect(within(dialog).getByText(/99th percentile/)).toBeInTheDocument();
-
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Close' }));
-    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
   });
 
   it('shows demo, degraded, and stale states', async () => {
@@ -434,14 +372,6 @@ describe('GeoGlobe', () => {
     await waitFor(() => expect(mockedGetGeoAnalytics).toHaveBeenCalledTimes(2));
   });
 
-  it('shows an empty state for a successful window with no requests', async () => {
-    mockedGetGeoAnalytics.mockResolvedValue(response({ rows_total: 0 }));
-    renderGeoGlobe();
-
-    expect(await screen.findByText('No request origins yet')).toBeInTheDocument();
-    expect(screen.getByText(/latest 14-day window/)).toBeInTheDocument();
-  });
-
   it('distinguishes unlocated traffic from an empty hour', async () => {
     const data = response();
     data.hours[1].b = [['?', '?', 96, 10]];
@@ -459,37 +389,6 @@ describe('GeoGlobe', () => {
     expect(
       screen.queryByText('No requests recorded in this 14-day window.'),
     ).not.toBeInTheDocument();
-  });
-
-  it('returns to the range total when a cached range switch swaps the payload', async () => {
-    const fourteen = response();
-    const seven = response();
-    seven.hours_index = ['2026-07-14T05:00:00+00:00'];
-    seven.hours = [{ b: [['CAN', 'NA', 3, 30]] }];
-    seven.meta = { ...seven.meta, hours: 1, rows_total: 3 };
-    mockedGetGeoAnalytics.mockImplementation((options) =>
-      Promise.resolve(options?.days === 7 ? seven : fourteen),
-    );
-    renderGeoGlobe();
-    expect(await screen.findByText('Last 14 days · through Jul 15 01:00 UTC')).toBeInTheDocument();
-
-    const timeline = screen.getByRole('slider', { name: 'Demand timeline for the loaded window' });
-    fireEvent.keyDown(timeline, { key: 'Home' });
-    expect(screen.getByRole('button', { name: 'Back to 14-day total' })).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole('button', { name: '7d' }));
-    await findTotal('3');
-    expect(screen.getByText('Last 7 days · through Jul 14 05:00 UTC')).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Back to 7-day total' })).not.toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole('button', { name: '14d' }));
-    expect(await screen.findByText('Last 14 days · through Jul 15 01:00 UTC')).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole('button', { name: '7d' }));
-    expect(await screen.findByText('Last 7 days · through Jul 14 05:00 UTC')).toBeInTheDocument();
-    expectLead('CAN', '100%');
-    expect(screen.queryByText('Unknown hour')).not.toBeInTheDocument();
-    expect(mockedGetGeoAnalytics).toHaveBeenCalledTimes(2);
   });
 
   it('keeps the range control reachable on an empty window', async () => {

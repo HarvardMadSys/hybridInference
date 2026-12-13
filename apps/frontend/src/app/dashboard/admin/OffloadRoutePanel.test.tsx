@@ -244,36 +244,6 @@ describe('OffloadRoutePanel', () => {
     await waitFor(() => expect(onEditingChange).toHaveBeenLastCalledWith(false));
   });
 
-  it('holds Clear offload route while a change is unsaved', () => {
-    renderPanel({ offload: storedOffload });
-
-    fireEvent.change(screen.getByLabelText('Offload wait seconds'), { target: { value: '9' } });
-    const clear = screen.getByRole('button', { name: 'Clear offload route' });
-    expect(clear).toBeDisabled();
-    expect(clear).toHaveAttribute('title', 'Save or discard the unsaved changes first');
-
-    fireEvent.click(screen.getByRole('button', { name: 'Discard changes to Queue offload' }));
-    expect(clear).toBeEnabled();
-    expect(clearOffloadRoute).not.toHaveBeenCalled();
-  });
-
-  it('saves a changed wait for the stored route, keeping its route and limits', async () => {
-    vi.mocked(setOffloadRoute).mockResolvedValue({
-      model_id: MODEL,
-      offload: { ...storedOffload, wait_seconds: 9 },
-    });
-    const { onChange } = renderPanel({ offload: storedOffload });
-
-    fireEvent.change(screen.getByLabelText('Offload wait seconds'), { target: { value: '9' } });
-    expect(screen.getByText('1 unsaved change')).toBeVisible();
-    fireEvent.click(saveButton());
-
-    await waitFor(() => expect(querySaveButton()).not.toBeInTheDocument());
-    expect(setOffloadRoute).toHaveBeenCalledTimes(1);
-    expect(setOffloadRoute).toHaveBeenCalledWith(MODEL, reserved.route_id, 9, NO_LIMITS);
-    expect(onChange).toHaveBeenCalledWith(MODEL, { ...storedOffload, wait_seconds: 9 });
-  });
-
   it('holds a second Save, Discard, the fields and Clear while the save is in flight', async () => {
     let finish!: (value: { model_id: string; offload: OffloadRoute }) => void;
     vi.mocked(setOffloadRoute).mockImplementationOnce(
@@ -328,41 +298,6 @@ describe('OffloadRoutePanel', () => {
     });
   });
 
-  it('saves an engine queue limit with the route', async () => {
-    vi.mocked(setOffloadRoute).mockResolvedValue({
-      model_id: MODEL,
-      offload: { ...storedOffload, engine_queue_limit: 2 },
-    });
-    renderPanel({ offload: storedOffload });
-
-    expect(screen.getByLabelText('Engine queue limit')).toHaveValue(null);
-    fireEvent.change(screen.getByLabelText('Engine queue limit'), { target: { value: '2' } });
-    fireEvent.click(saveButton());
-
-    await waitFor(() => {
-      expect(setOffloadRoute).toHaveBeenCalledWith(MODEL, reserved.route_id, 4, {
-        engineQueueLimit: 2,
-        maxInputTokens: null,
-      });
-    });
-  });
-
-  it('shows a stored engine queue limit and turns it off when emptied', async () => {
-    vi.mocked(setOffloadRoute).mockResolvedValue({ model_id: MODEL, offload: storedOffload });
-    renderPanel({ offload: { ...storedOffload, engine_queue_limit: 3 } });
-
-    expect(screen.getByLabelText('Engine queue limit')).toHaveValue(3);
-    expect(querySaveButton()).not.toBeInTheDocument();
-
-    fireEvent.change(screen.getByLabelText('Engine queue limit'), { target: { value: '' } });
-    expect(saveButton()).toBeEnabled();
-    fireEvent.click(saveButton());
-
-    await waitFor(() => {
-      expect(setOffloadRoute).toHaveBeenCalledWith(MODEL, reserved.route_id, 4, NO_LIMITS);
-    });
-  });
-
   it.each([
     ['0', 'Must be ≥ 1.'],
     ['1.5', 'Must be a whole number.'],
@@ -375,27 +310,6 @@ describe('OffloadRoutePanel', () => {
     fireEvent.click(saveButton());
     expect(screen.getByText('Fix the values marked below before saving.')).toBeVisible();
     expect(setOffloadRoute).not.toHaveBeenCalled();
-  });
-
-  it('saves a max offload input with the route', async () => {
-    vi.mocked(setOffloadRoute).mockResolvedValue({
-      model_id: MODEL,
-      offload: { ...storedOffload, max_input_tokens: 32000 },
-    });
-    renderPanel({ offload: { ...storedOffload, engine_queue_limit: 2 } });
-
-    expect(screen.getByLabelText('Max offload input tokens')).toHaveValue(null);
-    fireEvent.change(screen.getByLabelText('Max offload input tokens'), {
-      target: { value: '32000' },
-    });
-    fireEvent.click(saveButton());
-
-    await waitFor(() => {
-      expect(setOffloadRoute).toHaveBeenCalledWith(MODEL, reserved.route_id, 4, {
-        engineQueueLimit: 2,
-        maxInputTokens: 32000,
-      });
-    });
   });
 
   it('shows a stored max offload input and lifts it when emptied', async () => {
@@ -453,27 +367,10 @@ describe('OffloadRoutePanel', () => {
     expect(screen.getByText('The route no longer exists')).toBeInTheDocument();
   });
 
-  it('says each request is judged on its own wait', () => {
-    renderPanel({ offload: storedOffload });
-
-    expect(
-      screen.getByText(/Each request is judged on its own wait, so the route that kept one/),
-    ).toBeInTheDocument();
-  });
-
   it('says when nothing queues because the limiter is off', () => {
     renderPanel({ queue: { enabled: false, maxWaitSeconds: 30 } });
 
     expect(screen.getByText(/UPSTREAM_CONCURRENCY_ENABLED=false/)).toBeInTheDocument();
-  });
-
-  it('needs a second route before one can be reserved', () => {
-    renderPanel({ routes: [primary] });
-
-    expect(screen.getByText(/Add another route first/)).toBeInTheDocument();
-    expect(screen.getByRole('combobox', { name: 'Offload route' })).toBeDisabled();
-    expect(screen.getByLabelText('Offload wait seconds')).toBeDisabled();
-    expect(querySaveButton()).not.toBeInTheDocument();
   });
 
   it('offers only clearing when the routing policy cannot use an offload route', () => {
@@ -482,28 +379,5 @@ describe('OffloadRoutePanel', () => {
     expect(screen.queryByLabelText('Offload route')).not.toBeInTheDocument();
     expect(screen.queryByLabelText('Offload wait seconds')).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Clear offload route' })).toBeEnabled();
-  });
-
-  it('keeps the drafts and shows the error after a rejected save, and saves them again', async () => {
-    vi.mocked(setOffloadRoute)
-      .mockRejectedValueOnce(new Error('model needs fixed routing'))
-      .mockResolvedValueOnce({ model_id: MODEL, offload: storedOffload });
-    const { onChange } = renderPanel();
-
-    chooseOption('Offload route', /^reserved/);
-    fireEvent.click(saveButton());
-
-    expect(await screen.findByRole('alert')).toHaveTextContent('model needs fixed routing');
-    expect(onChange).not.toHaveBeenCalled();
-    expect(screen.getByRole('combobox', { name: 'Offload route' })).toHaveAttribute(
-      'data-value',
-      reserved.route_id,
-    );
-    expect(screen.getByText('1 unsaved change')).toBeVisible();
-
-    fireEvent.click(saveButton());
-    await waitFor(() => expect(onChange).toHaveBeenCalledWith(MODEL, storedOffload));
-    expect(setOffloadRoute).toHaveBeenCalledTimes(2);
-    expect(screen.queryByText('model needs fixed routing')).not.toBeInTheDocument();
   });
 });

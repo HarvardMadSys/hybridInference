@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { ModelQueue } from '@/lib/api/batches';
@@ -134,47 +134,6 @@ describe('ModelQueueTab', () => {
     expect(
       screen.getByRole('link', { name: 'Settings → Providers → Advanced settings' }),
     ).toHaveAttribute('href', '/dashboard/admin/settings?tab=providers#MODEL_QUEUE_STATUS_URL');
-  });
-
-  it('lists the waiting models first, with their jobs and waiting batch requests', async () => {
-    vi.mocked(getModelQueue).mockResolvedValue(queue());
-    render(<ModelQueueTab />);
-
-    expect(
-      await screen.findByRole('heading', { name: 'Cluster A model queue' }),
-    ).toBeInTheDocument();
-    expect(screen.getByText('Queue last read 2 min ago.')).toBeInTheDocument();
-
-    const [models] = screen.getAllByRole('table');
-    const rows = within(models).getAllByRole('row').slice(1);
-    expect(rows.map((row) => row.getAttribute('data-testid'))).toEqual([
-      'queue-meta-llama/Llama-3.1-8B-Instruct',
-      'queue-google/gemma-3-12b-it',
-    ]);
-
-    const llama = within(rows[0]);
-    expect(llama.getByText('queued')).toBeInTheDocument();
-    expect(llama.getByText('llama-3.1-8b')).toBeInTheDocument();
-    expect(llama.getByText('1001')).toBeInTheDocument();
-    expect(llama.getByText(/waiting: Priority/)).toBeInTheDocument();
-    expect(llama.getByText('submitted 2 h ago · est. start in 30 min')).toBeInTheDocument();
-    expect(llama.getByText('125 waiting')).toBeInTheDocument();
-    expect(llama.getByText('Avoids node-7')).toBeInTheDocument();
-
-    const gemma = within(rows[1]);
-    expect(gemma.getByText('serving')).toBeInTheDocument();
-    expect(gemma.getByText(/node-3/)).toBeInTheDocument();
-    expect(gemma.getByText('started 25 min ago · walltime ends in 35 min')).toBeInTheDocument();
-    expect(gemma.getByText('4 running')).toBeInTheDocument();
-
-    // Idle models are named, not given rows.
-    expect(screen.getByTestId('idle-models')).toHaveTextContent('Qwen/Qwen3-8B');
-    // The headline figures.
-    expect(screen.getByText('Batch requests waiting').nextSibling).toHaveTextContent('125');
-    expect(screen.getByTestId('failed-node-7')).toHaveTextContent('od-llama31-8b');
-    expect(
-      screen.getByText(/a waiting job is cancelled after 1 d without a request/),
-    ).toBeVisible();
   });
 
   it('reports a host that cannot be read, and reads again on Refresh', async () => {

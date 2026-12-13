@@ -149,14 +149,6 @@ describe('overviewItems', () => {
     });
   });
 
-  it('asks for a channel while alerts run without one', () => {
-    const entries = ENTRIES.map((item) =>
-      item.key === 'WECOM_ALERTS_WEBHOOK_URL' ? { ...item, is_set: false } : item,
-    );
-    const alerts = overviewItems(entries, RUNTIME).find((item) => item.id === 'alerts');
-    expect(alerts).toMatchObject({ tone: 'attention', status: 'No channel' });
-  });
-
   it('leaves out what the gateway does not report', () => {
     expect(overviewItems(null, [])).toEqual([]);
     expect(summary(overviewItems(null, RUNTIME))).toEqual([

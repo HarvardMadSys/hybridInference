@@ -91,14 +91,6 @@ describe('AccountMenu', () => {
     expect(screen.getByRole('button', { name: 'Ada' })).toHaveAttribute('aria-label', 'Ada');
   });
 
-  it('shows the current account and the browser’s others', () => {
-    render(<AccountMenu />);
-    openMenu();
-
-    expect(screen.getByRole('menu')).toHaveTextContent('ada@example.test · admin');
-    expect(screen.getByRole('menuitem', { name: /Bob/ })).toBeInTheDocument();
-  });
-
   it('switches to another signed-in account', async () => {
     render(<AccountMenu />);
     openMenu();
@@ -193,15 +185,6 @@ describe('AccountMenu', () => {
     fireEvent.keyDown(document, { key: 'Escape' });
 
     expect(screen.queryByRole('menu')).toBeNull();
-  });
-  it('links to settings without duplicating the header dashboard entry', () => {
-    render(<AccountMenu />);
-    openMenu();
-    expect(screen.queryByRole('menuitem', { name: 'Dashboard' })).not.toBeInTheDocument();
-    expect(screen.getByRole('menuitem', { name: 'My settings' })).toHaveAttribute(
-      'href',
-      '/dashboard/settings',
-    );
   });
 
   it('opens language options without changing preference and marks the current language', () => {

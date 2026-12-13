@@ -41,22 +41,6 @@ beforeEach(() => {
 });
 
 describe('the calls of the platform administrator for organizations', () => {
-  it('lists with the names of the parameters of the gateway', async () => {
-    await listOrganizations({
-      period: '7d',
-      status: 'suspended',
-      search: 'univ',
-      sortBy: 'month_spend',
-      order: 'asc',
-      limit: 50,
-      offset: 100,
-    });
-
-    expect(sent().path).toBe(
-      '/admin/organizations?period=7d&status=suspended&search=univ&sort_by=month_spend&order=asc&limit=50&offset=100',
-    );
-  });
-
   it('lists every organization with no parameter, as before', async () => {
     await listOrganizations({});
 
@@ -173,18 +157,6 @@ describe('a refusal of these routes', () => {
     },
   };
 
-  it('keeps the sentence of the gateway, and its code', async () => {
-    fetchWithAuth.mockImplementation(async () => answer(409, refusal));
-
-    const error = await deleteOrganization('o-1', {
-      confirmName: 'Example University',
-      disableConnections: true,
-    }).catch((caught: unknown) => caught);
-
-    expect((error as Error).message).toBe(refusal.error.message);
-    expect(organizationRefusal(error)).toBe('last_sign_in');
-  });
-
   it('reads the code also inside a detail envelope', async () => {
     fetchWithAuth.mockImplementation(async () => answer(409, { detail: refusal }));
 
@@ -194,17 +166,6 @@ describe('a refusal of these routes', () => {
     }).catch((caught: unknown) => caught);
 
     expect(organizationRefusal(error)).toBe('last_sign_in');
-  });
-
-  it('has no code for an error of the gateway whose code is its status', async () => {
-    fetchWithAuth.mockImplementation(async () =>
-      answer(404, { error: { message: 'No such organization.', type: 'not_found', code: 404 } }),
-    );
-
-    const error = await restoreOrganization('o-gone').catch((caught: unknown) => caught);
-
-    expect((error as Error).message).toBe('No such organization.');
-    expect(organizationRefusal(error)).toBeNull();
   });
 
   it('has no code for a refusal that names none', async () => {

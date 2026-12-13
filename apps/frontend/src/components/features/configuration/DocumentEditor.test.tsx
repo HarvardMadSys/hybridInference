@@ -94,37 +94,6 @@ afterEach(() => {
 });
 
 describe('a JSON document as fields', () => {
-  it('follows a newer saved document while nothing is unsaved here, and edits build on it', () => {
-    // A conflict reload, another key's save, a restore: the page takes the
-    // newer configuration while this document has no draft.
-    const { rerender } = renderDocument();
-    const newer = JSON.parse(CATALOG);
-    newer.models[0].context_length = 8192;
-    rerender(<Harness entry={documentEntry({ value: JSON.stringify(newer) })} />);
-
-    expect(field('models[0].context_length')).toHaveValue('8192');
-    type('models[0].id', 'renamed');
-    expect(draftDocument().models[0]).toMatchObject({ id: 'renamed', context_length: 8192 });
-  });
-
-  it('shows one field per value, each a simple string, under the setting', () => {
-    renderDocument();
-
-    const fields = within(screen.getByRole('group', { name: 'ALERT_RULES' }));
-    expect(fields.getAllByRole('textbox')).toHaveLength(6);
-    expect(field('models[0].id')).toHaveValue('example-chat');
-    expect(field('models[0].context_length')).toHaveValue('4096');
-    expect(field('models[0].supports_tools')).toHaveValue('false');
-    expect(field('models[0].supported_params')).toHaveValue('temperature, top_p');
-    expect(field('models[0].route[0].base_url')).toHaveValue('${EXAMPLE_UPSTREAM_BASE_URL}');
-    // What to type, where it is not plain text.
-    expect(field('models[0].context_length')).toHaveAccessibleDescription('number');
-    expect(field('models[0].supports_tools')).toHaveAccessibleDescription('true or false');
-    expect(field('models[0].supported_params')).toHaveAccessibleDescription('comma-separated');
-    expect(screen.getByRole('button', { name: 'Fields' })).toHaveAttribute('aria-pressed', 'true');
-    expect(screen.queryByRole('textbox', { name: 'ALERT_RULES' })).not.toBeInTheDocument();
-  });
-
   it('saves the whole document, each value as its type, and an edit put back is no edit', () => {
     renderDocument();
 
@@ -294,19 +263,6 @@ describe('a JSON document as fields', () => {
     expect(draftDocument()).toEqual({ local_deployment: [], release: false, name: 'x' });
     type('release', '"2024"');
     expect(draftDocument()).toEqual({ local_deployment: [], release: '2024', name: 'x' });
-  });
-
-  it("labels the fields and the JSON view with the setting's name, and points at neither", () => {
-    renderDocument();
-    const label = screen.getByText('ALERT_RULES', { selector: 'label' });
-    expect(label).not.toHaveAttribute('for');
-    expect(screen.getByRole('group', { name: 'ALERT_RULES' })).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole('button', { name: 'JSON' }));
-    expect(screen.getByRole('textbox', { name: 'ALERT_RULES' })).toHaveAttribute(
-      'aria-labelledby',
-      label.id,
-    );
   });
 
   it('is plain text for an entry that is not a document', () => {

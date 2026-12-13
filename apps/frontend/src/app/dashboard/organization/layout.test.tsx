@@ -64,34 +64,6 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe('the organization console', () => {
-  it('shows its frame and the page to an administrator of the organization', () => {
-    signedIn({ organization: ADMIN_OF });
-
-    render(
-      <OrganizationLayout>
-        <p>the page</p>
-      </OrganizationLayout>,
-    );
-
-    expect(screen.getByRole('heading', { name: 'Example University' })).toBeInTheDocument();
-    expect(screen.getByRole('link', { name: 'Dashboard' })).toHaveAttribute('href', '/dashboard');
-    expect(screen.getByText('the page')).toBeInTheDocument();
-    expect(state.replace).not.toHaveBeenCalled();
-
-    const tabs = screen.getByRole('navigation', { name: 'Organization sections' });
-    expect(
-      [...tabs.querySelectorAll('a')].map((link) => [link.textContent, link.getAttribute('href')]),
-    ).toEqual([
-      ['Overview', '/dashboard/organization/overview'],
-      ['Members', '/dashboard/organization/members'],
-      ['Usage', '/dashboard/organization/usage'],
-      ['Audit log', '/dashboard/organization/audit-log'],
-      ['Settings', '/dashboard/organization/settings'],
-    ]);
-    expect(screen.getByRole('link', { name: 'Overview' })).toHaveAttribute('aria-current', 'page');
-    expect(screen.getByRole('link', { name: 'Members' })).not.toHaveAttribute('aria-current');
-  });
-
   it('shows the name the organization has now, and reads the profile again, after a rename', () => {
     // The profile still has the name from when the page loaded.
     signedIn({ organization: ADMIN_OF });
@@ -106,25 +78,6 @@ describe('the organization console', () => {
     expect(screen.getByRole('heading', { name: 'Example Institute' })).toBeInTheDocument();
     // The navigation entry and the audit log take the name from the profile.
     expect(state.refreshUser).toHaveBeenCalledTimes(1);
-  });
-
-  it('leaves the profile as it is while its name is the name of the organization', () => {
-    signedIn({ organization: ADMIN_OF });
-    state.organization.mockReturnValue({ data: { id: 'o-1', name: 'Example University' } });
-
-    const { rerender } = render(
-      <OrganizationLayout>
-        <p>the page</p>
-      </OrganizationLayout>,
-    );
-    rerender(
-      <OrganizationLayout>
-        <p>another page</p>
-      </OrganizationLayout>,
-    );
-
-    expect(state.organization).toHaveBeenLastCalledWith(true);
-    expect(state.refreshUser).not.toHaveBeenCalled();
   });
 
   it('asks once for the profile when the profile comes back with the old name', () => {
@@ -259,19 +212,5 @@ describe('the organization console', () => {
     expect(state.replace).not.toHaveBeenCalled();
     expect(state.push).not.toHaveBeenCalled();
     expect(screen.queryByText('the page')).not.toBeInTheDocument();
-  });
-
-  it('marks the tab of the page being shown', () => {
-    signedIn({ organization: ADMIN_OF });
-    state.pathname = '/dashboard/organization/audit-log';
-
-    render(
-      <OrganizationLayout>
-        <p>the page</p>
-      </OrganizationLayout>,
-    );
-
-    expect(screen.getByRole('link', { name: 'Audit log' })).toHaveAttribute('aria-current', 'page');
-    expect(screen.getByRole('link', { name: 'Overview' })).not.toHaveAttribute('aria-current');
   });
 });

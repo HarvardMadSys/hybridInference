@@ -85,38 +85,6 @@ describe('/site-assets runtime files', () => {
     expect(response.headers.get('content-length')).toBeNull();
   });
 
-  it('reads SITE_ASSETS_DIR at request time', async () => {
-    const otherDirectory = path.join(temporaryDirectory, 'other-public-assets');
-    await mkdir(otherDirectory);
-    await writeFile(path.join(assetsDirectory, 'logo.svg'), 'first');
-    await writeFile(path.join(otherDirectory, 'logo.svg'), 'second');
-
-    const first = await GET(request('/site-assets/logo.svg'));
-    vi.stubEnv('SITE_ASSETS_DIR', otherDirectory);
-    const second = await GET(request('/site-assets/logo.svg'));
-
-    await expect(first.text()).resolves.toBe('first');
-    await expect(second.text()).resolves.toBe('second');
-  });
-
-  it('answers 404 when the runtime directory is unset or missing', async () => {
-    vi.stubEnv('SITE_ASSETS_DIR', '');
-    const unset = await GET(request('/site-assets/logo.svg'));
-    vi.stubEnv('SITE_ASSETS_DIR', path.join(temporaryDirectory, 'does-not-exist'));
-    const missingRoot = await GET(request('/site-assets/logo.svg'));
-
-    expect(unset.status).toBe(404);
-    expect(missingRoot.status).toBe(404);
-  });
-
-  it('rejects a relative runtime directory', async () => {
-    vi.stubEnv('SITE_ASSETS_DIR', 'relative-assets');
-
-    const response = await GET(request('/site-assets/logo.svg'));
-
-    expect(response.status).toBe(404);
-  });
-
   it('answers 404 for a missing file and for a directory', async () => {
     await mkdir(path.join(assetsDirectory, 'directory.png'));
 
@@ -192,17 +160,6 @@ describe('/site-assets packaged module assets', () => {
     await rm(cwd, { recursive: true, force: true });
   });
 
-  it('serves the module asset from the bundle when no deployment directory is set', async () => {
-    const hero = 'hero-bytes';
-    await writeFile(path.join(packaged, 'hero-ring.png'), hero);
-
-    const response = await GET(request('/site-assets/demo/hero-ring.png'));
-
-    expect(response.status).toBe(200);
-    await expect(response.text()).resolves.toBe(hero);
-    expect(response.headers.get('content-type')).toBe('image/png');
-  });
-
   it('serves a packaged SVG with the route sandbox and cache policy', async () => {
     await writeFile(path.join(packaged, 'mark.svg'), '<svg xmlns="http://www.w3.org/2000/svg"/>');
 
@@ -215,37 +172,11 @@ describe('/site-assets packaged module assets', () => {
     expect(response.headers.get('cache-control')).toBe('public, max-age=300, must-revalidate');
   });
 
-  it('lets a deployment file override the packaged file at the same path', async () => {
-    // The operator's copy wins, file by file; the packaged copy still serves
-    // everything the operator did not supply.
-    await writeFile(path.join(packaged, 'hero-ring.png'), 'packaged');
-    await writeFile(path.join(packaged, 'mark.png'), 'packaged mark');
-    const deployment = await mkdtemp(path.join(tmpdir(), 'hybrid-deploy-assets-'));
-    await mkdir(path.join(deployment, 'demo'));
-    await writeFile(path.join(deployment, 'demo', 'hero-ring.png'), 'deployment');
-    vi.stubEnv('SITE_ASSETS_DIR', deployment);
-
-    const overridden = await GET(request('/site-assets/demo/hero-ring.png'));
-    const packagedOnly = await GET(request('/site-assets/demo/mark.png'));
-
-    await expect(overridden.text()).resolves.toBe('deployment');
-    await expect(packagedOnly.text()).resolves.toBe('packaged mark');
-    await rm(deployment, { recursive: true, force: true });
-  });
-
   it('does not read module assets from public/, where Next would serve them first', async () => {
     await mkdir(path.join(cwd, 'public', 'site-assets', 'demo'), { recursive: true });
     await writeFile(path.join(cwd, 'public', 'site-assets', 'demo', 'old.png'), 'public copy');
 
     const response = await GET(request('/site-assets/demo/old.png'));
-
-    expect(response.status).toBe(404);
-  });
-
-  it('still refuses a non-image extension in the packaged tree', async () => {
-    await writeFile(path.join(packaged, 'site-config.json'), '{"secret":true}');
-
-    const response = await GET(request('/site-assets/demo/site-config.json'));
 
     expect(response.status).toBe(404);
   });

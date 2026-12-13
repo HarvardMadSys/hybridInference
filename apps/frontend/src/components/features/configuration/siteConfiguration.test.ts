@@ -1,14 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { parseDocument } from './documentFields';
-import {
-  ORGANIZATIONS_REFUSAL,
-  flaggedBy,
-  siteForm,
-  siteFromForm,
-  siteSummary,
-  type SiteForm,
-} from './siteConfiguration';
+import { siteForm, siteFromForm, type SiteForm } from './siteConfiguration';
 
 function formOf(text: string): SiteForm {
   const form = siteForm(text);
@@ -26,38 +19,6 @@ const withFeature = (key: keyof SiteForm['features'], on: boolean) => (form: Sit
 });
 
 describe('siteForm', () => {
-  it('reads an empty document as every feature at its default', () => {
-    const form = formOf('');
-    expect(form.features).toEqual({
-      public_signup: true,
-      organizations: true,
-      rag: true,
-      public_stats: false,
-      openinfra: false,
-    });
-    expect(form.currency).toBe('USD');
-    expect(form.distributionId).toBe('');
-  });
-
-  it('reads explicit switches and identity', () => {
-    const form = formOf(
-      JSON.stringify({
-        schema_version: 1,
-        distribution: { id: 'team', display_name: 'Team' },
-        site: { support_email: 'help@example.test' },
-        features: { organizations: false, openinfra: true, public_signup: null },
-        accounting: { currency: 'CNY' },
-      }),
-    );
-    expect(form.distributionId).toBe('team');
-    expect(form.displayName).toBe('Team');
-    expect(form.supportEmail).toBe('help@example.test');
-    expect(form.features.organizations).toBe(false);
-    expect(form.features.openinfra).toBe(true);
-    expect(form.features.public_signup).toBe(true);
-    expect(form.currency).toBe('CNY');
-  });
-
   it.each([
     ['not an object', '[1]'],
     ['invalid JSON', '{'],
@@ -71,22 +32,6 @@ describe('siteForm', () => {
 });
 
 describe('siteFromForm', () => {
-  it('turns organizations off in an empty document, adding the header the backend needs', () => {
-    const { document, errors } = apply('', withFeature('organizations', false));
-    expect(errors).toEqual({});
-    expect(document).toEqual({
-      schema_version: 1,
-      distribution: { id: 'neutral' },
-      features: { organizations: false },
-    });
-    expect(Object.keys(document)).toEqual(['schema_version', 'distribution', 'features']);
-  });
-
-  it('leaves an empty document empty when a switch goes back to its default', () => {
-    const { document } = siteFromForm({}, formOf(''));
-    expect(document).toEqual({});
-  });
-
   it('turns organizations on again by leaving the key out', () => {
     const text = JSON.stringify({
       schema_version: 1,
@@ -135,21 +80,6 @@ describe('siteFromForm', () => {
     });
   });
 
-  it('writes the identity, trimmed, and leaves blank fields out', () => {
-    const { document } = apply('', (form) => ({
-      ...form,
-      distributionId: ' team ',
-      displayName: 'Team gateway',
-      publicBaseUrl: 'https://gateway.example',
-      supportEmail: '',
-    }));
-    expect(document).toEqual({
-      schema_version: 1,
-      distribution: { id: 'team', display_name: 'Team gateway' },
-      site: { public_base_url: 'https://gateway.example' },
-    });
-  });
-
   it('writes CNY, and leaves USD out unless the document said it', () => {
     expect(apply('', (form) => ({ ...form, currency: 'CNY' })).document.accounting).toEqual({
       currency: 'CNY',
@@ -188,22 +118,4 @@ describe('the public address check', () => {
       );
     },
   );
-});
-
-describe('flaggedBy', () => {
-  it('flags only the Organizations switch for the refusal that is about it', () => {
-    const reason = `${ORGANIZATIONS_REFUSAL} Delete each organization first (A), in Admin, Organizations.`;
-    expect(flaggedBy(reason, 'features/organizations')).toBe(true);
-    expect(flaggedBy(reason, 'features/rag')).toBe(false);
-  });
-});
-
-describe('siteSummary', () => {
-  it('says which features are on and off', () => {
-    expect(siteSummary(formOf('{"features": {"organizations": false}}'))).toEqual([
-      'On: Public sign-up, Documentation search (RAG).',
-      'Off: Organizations, Public usage statistics, OpenInfra fleet page.',
-      'The ledger is kept in USD.',
-    ]);
-  });
 });

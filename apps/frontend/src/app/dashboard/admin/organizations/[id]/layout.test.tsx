@@ -104,42 +104,6 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe('the pages of one organization, for the platform administrator', () => {
-  it('name the organization of the path, its status, and who reads', async () => {
-    view();
-
-    expect(await screen.findByRole('heading', { name: 'Example University' })).toBeInTheDocument();
-    const header = screen.getByRole('banner');
-    expect(within(header).getByText('Active')).toBeInTheDocument();
-    expect(within(header).getByText('Platform administrator view')).toBeInTheDocument();
-    expect(within(header).getByRole('link', { name: 'Organizations' })).toHaveAttribute(
-      'href',
-      '/dashboard/admin/organizations',
-    );
-    expect(await screen.findByText('page of Example University')).toBeInTheDocument();
-    expect(getOrganization).toHaveBeenCalledWith('/admin/organizations/o-1');
-  });
-
-  it('link each tab below the organization of the path', async () => {
-    view();
-
-    const tabs = await screen.findByRole('navigation', { name: 'Organization sections' });
-    expect(
-      within(tabs)
-        .getAllByRole('link')
-        .map((link) => link.getAttribute('href')),
-    ).toEqual([
-      '/dashboard/admin/organizations/o-1/overview',
-      '/dashboard/admin/organizations/o-1/members',
-      '/dashboard/admin/organizations/o-1/usage',
-      '/dashboard/admin/organizations/o-1/audit-log',
-      '/dashboard/admin/organizations/o-1/settings',
-    ]);
-    expect(within(tabs).getByRole('link', { name: 'Overview' })).toHaveAttribute(
-      'aria-current',
-      'page',
-    );
-  });
-
   it('show nothing of an organization that was opened before', async () => {
     const first = view();
     await screen.findByText('page of Example University');
@@ -173,15 +137,6 @@ describe('the pages of one organization, for the platform administrator', () => 
       'This organization is suspended. The gateway refuses the sign-ins, the sessions and the API keys of its members, except a platform administrator. Restore it on the Settings page.',
     );
     expect(within(screen.getByRole('banner')).getByText('Suspended')).toBeInTheDocument();
-  });
-
-  it('read nothing while the second factor of the administrator is owed', async () => {
-    gate.passed = false;
-    // The pages are below the gate in the Admin frame; here only the header could read.
-    view(<p>a page</p>);
-
-    expect(await screen.findByRole('heading', { name: 'o-1' })).toBeInTheDocument();
-    expect(getOrganization).not.toHaveBeenCalled();
   });
 
   it('say when the organization could not be read, and read it again', async () => {

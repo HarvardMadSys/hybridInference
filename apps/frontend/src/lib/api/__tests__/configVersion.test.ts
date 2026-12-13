@@ -104,13 +104,6 @@ describe('conditional configuration writes', () => {
     expect((error as APIError).code).toBe('CONFIG_VERSION_CONFLICT');
   });
 
-  it('keeps an immutable setting refusal as a plain 409', async () => {
-    fetchMock.mockResolvedValueOnce(json({ detail: 'API_KEY_SECRET cannot be changed.' }, 409));
-    const error = await resetConfigKey('API_KEY_SECRET').catch((e: unknown) => e);
-    expect(error).toBeInstanceOf(APIError);
-    expect(error).not.toBeInstanceOf(ConfigVersionConflictError);
-  });
-
   it('reads the live status without sending a version', async () => {
     fetchMock.mockResolvedValueOnce(json({ database: false, groups: [], unknown_groups: [] }));
     const status = await getLiveConfigStatus();

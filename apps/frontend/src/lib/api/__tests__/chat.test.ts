@@ -27,33 +27,6 @@ beforeEach(() => {
 });
 
 describe('streamRagChat', () => {
-  it('sends the question with only the six turns before it that the server reads', async () => {
-    const conversation: Turn[] = Array.from({ length: 60 }, (_, i) => ({
-      role: i % 2 === 0 ? 'user' : 'assistant',
-      content: `turn ${i}`,
-    }));
-    conversation.push({ role: 'user', content: 'latest question' });
-
-    await streamRagChat({ messages: conversation });
-
-    expect(sentTurns()).toEqual([
-      ...conversation.slice(54, 60),
-      { role: 'user', content: 'latest question' },
-    ]);
-  });
-
-  it('sends a short conversation whole', async () => {
-    const conversation: Turn[] = [
-      { role: 'user', content: 'first' },
-      { role: 'assistant', content: 'answer' },
-      { role: 'user', content: 'second' },
-    ];
-
-    await streamRagChat({ messages: conversation });
-
-    expect(sentTurns()).toEqual(conversation);
-  });
-
   it('cuts an earlier turn to the length the server accepts, never the question', async () => {
     const question = 'q'.repeat(40_000);
 

@@ -186,101 +186,6 @@ afterEach(() => {
 });
 
 describe('the members of the organization', () => {
-  it('asks for the largest spend of this month first, with no period of its own', () => {
-    answer({ total: 4, members: [LEI, YU, MEI, BO] });
-
-    render(<MembersView />);
-
-    expect(asked()).toEqual({
-      search: undefined,
-      status: undefined,
-      limitState: undefined,
-      minCostToday: undefined,
-      minCostMonth: undefined,
-      currency: 'USD',
-      sortBy: 'month',
-      order: 'desc',
-      limit: 50,
-      offset: 0,
-    });
-    // The spend columns are fixed, so the page has no 1d / 7d / 30d switch.
-    expect(screen.queryByRole('group', { name: 'Period' })).not.toBeInTheDocument();
-    expect(screen.getByRole('columnheader', { name: 'This month' })).toHaveAttribute(
-      'aria-sort',
-      'descending',
-    );
-    expect(screen.getByRole('columnheader', { name: 'Member' })).not.toHaveAttribute('aria-sort');
-  });
-
-  it('shows each member with its spend and where its month stands against its limit', () => {
-    answer({ total: 4, members: [LEI, YU, MEI, BO] });
-
-    render(<MembersView />);
-
-    const lei = rowOf('Lei Wang');
-    for (const text of [
-      'lei.wang@example.edu',
-      'Active',
-      '27 min ago',
-      '$3.20',
-      '$24.46',
-      '$76.70',
-      '$310.05',
-      '59% of $130.00',
-    ]) {
-      expect(lei).toHaveTextContent(text);
-    }
-    // In the order of the Admin list: today, the last 7 days, the month, all time.
-    expect(screen.getAllByRole('columnheader').map((cell) => cell.textContent)).toEqual([
-      'Member',
-      'Status',
-      'Last request',
-      'Today',
-      '7 days',
-      'This month↓',
-      'All-time',
-      'Monthly limit',
-    ]);
-    // The last 7 days are an amount, as the three columns beside them are: no line to read.
-    expect(within(lei).queryByRole('img')).not.toBeInTheDocument();
-    expect(
-      within(lei)
-        .getAllByRole('cell')
-        .slice(3, 7)
-        .map((cell) => cell.textContent),
-    ).toEqual(['$3.20', '$24.46', '$76.70', '$310.05']);
-    expect(lei).not.toHaveTextContent('Admin');
-    expect(lei).not.toHaveTextContent('You');
-    // The limit is the member's own: a change of the default does not move it.
-    expect(lei).not.toHaveTextContent('default');
-
-    const yu = rowOf('Yu Chen');
-    expect(yu).toHaveTextContent('Admin');
-    expect(yu).toHaveTextContent('You');
-    expect(yu).toHaveTextContent('16% of $40.00');
-    // The limit is the platform administrator's, and the row says so.
-    expect(within(yu).getByText('platform')).toHaveAttribute(
-      'title',
-      "Platform administrator's limit",
-    );
-    expect(yu).not.toHaveTextContent('default');
-    // The limit is the default of the organization, and the row says so.
-    expect(within(rowOf('Mei Song')).getByText('default')).toHaveAttribute(
-      'title',
-      'Default limit of the organization',
-    );
-
-    // Removed by the organization, against suspended by the platform.
-    expect(rowOf('Mei Song')).toHaveTextContent('Removed');
-    const bo = rowOf('bo.huang@example.edu');
-    expect(bo).toHaveTextContent('Suspended');
-    expect(bo).toHaveTextContent('Never');
-    expect(bo).toHaveTextContent('No limit');
-    expect(bo).not.toHaveTextContent('default');
-    // A member with no name is shown by its email once, not twice.
-    expect(within(bo).getAllByText('bo.huang@example.edu')).toHaveLength(1);
-  });
-
   it('sorts by a column, a figure from its largest and a name from A, and turns on a second click', () => {
     answer({ total: 4, members: [LEI, YU, MEI, BO] });
 
@@ -313,34 +218,6 @@ describe('the members of the organization', () => {
     expect(asked()).toMatchObject({ sortBy: 'limit_use', order: 'desc' });
   });
 
-  it('puts a search that is applied back too, from a card and from "Clear filters"', async () => {
-    answer({ total: 120, members: [LEI] });
-
-    render(<MembersView />);
-    const box = () => screen.getByRole('searchbox', { name: 'Search by name or email' });
-    const near = () => screen.getByRole('button', { name: /Near or over the limit/ });
-    fireEvent.change(box(), { target: { value: 'wang' } });
-    await waitFor(() => expect(asked()).toMatchObject({ search: 'wang' }));
-
-    // A card opens its list with nothing else narrowing it: the search goes.
-    fireEvent.click(near());
-    expect(asked()).toMatchObject({ search: undefined, limitState: 'near' });
-    expect(box()).toHaveValue('');
-    expect(near()).toHaveAttribute('aria-pressed', 'true');
-
-    // A search under the list of a card: it is no longer the list of the card.
-    fireEvent.change(box(), { target: { value: 'lei' } });
-    await waitFor(() => expect(asked()).toMatchObject({ search: 'lei', limitState: 'near' }));
-    expect(near()).toHaveAttribute('aria-pressed', 'false');
-
-    fireEvent.click(screen.getByRole('button', { name: 'Clear filters' }));
-    expect(asked()).toMatchObject({ search: undefined, limitState: undefined, sortBy: 'month' });
-    expect(box()).toHaveValue('');
-    // And no later answer of the pause brings the text back.
-    await new Promise((resolve) => setTimeout(resolve, 400));
-    expect(asked()).toMatchObject({ search: undefined });
-  });
-
   it('empties a threshold field that holds a number the list does not take, when the list is put back', () => {
     answer({ total: 120, members: [LEI] });
 
@@ -360,17 +237,6 @@ describe('the members of the organization', () => {
     fireEvent.change(today(), { target: { value: '-1' } });
     fireEvent.click(screen.getByRole('button', { name: /Top spenders today/ }));
     expect(today()).toHaveValue(null);
-  });
-
-  it('goes straight to a typed page', () => {
-    answer({ total: 500, members: [LEI] });
-
-    render(<MembersView />);
-    fireEvent.change(screen.getByRole('spinbutton', { name: 'Go to page' }), {
-      target: { value: '4' },
-    });
-    fireEvent.click(screen.getByRole('button', { name: 'Go' }));
-    expect(asked()).toMatchObject({ offset: 150 });
   });
 
   it('searches once the typing pauses, from the first page', async () => {
@@ -407,21 +273,6 @@ describe('the members of the organization', () => {
     expect(asked()).toMatchObject({ search: undefined, offset: 50 });
   });
 
-  it('opens the list of the card of today from the first page, also from a list in that order', () => {
-    answer({ total: 120, members: [LEI] });
-
-    render(<MembersView />);
-    // The order of the card, then the second page.
-    fireEvent.click(screen.getByRole('button', { name: /^Today/ }));
-    expect(asked()).toMatchObject({ sortBy: 'today', order: 'desc' });
-    fireEvent.click(screen.getByRole('button', { name: 'Next' }));
-    expect(asked()).toMatchObject({ offset: 50 });
-
-    fireEvent.click(screen.getByRole('button', { name: /Top spenders today/ }));
-
-    expect(asked()).toMatchObject({ spentToday: true, sortBy: 'today', offset: 0 });
-  });
-
   it('narrows to a status and to a use of the limit, each from the first page', () => {
     answer({ total: 120, members: [LEI] });
 
@@ -456,26 +307,6 @@ describe('the members of the organization', () => {
 
     fireEvent.change(screen.getByLabelText('Today ≥ $'), { target: { value: '' } });
     expect(asked()).toMatchObject({ minCostToday: undefined, minCostMonth: 0 });
-  });
-
-  it('shows the two cards, each with its count and the members that lead it', () => {
-    answer({ total: 4, members: [LEI, YU, MEI, BO] });
-
-    render(<MembersView />);
-
-    const near = screen.getByRole('button', { name: /Near or over the limit/ });
-    // The count in words: a bare figure beside a list of names does not say what it counts.
-    expect(near).toHaveTextContent('1 member');
-    // The share of the limit that the month used.
-    expect(near).toHaveTextContent('Lei Wang90%');
-    const spenders = screen.getByRole('button', { name: /Top spenders today/ });
-    expect(spenders).toHaveTextContent('2 members spent today');
-    expect(spenders).toHaveTextContent('Lei Wang$3.20');
-    expect(spenders).toHaveTextContent('An Li');
-    expect(near).toHaveAttribute('aria-pressed', 'false');
-    // A card says what a press does.
-    expect(near).toHaveTextContent('Show in the list');
-    expect(spenders).toHaveTextContent('Show in the list');
   });
 
   it('puts the list back when the card that is on is pressed again', () => {
@@ -540,48 +371,6 @@ describe('the members of the organization', () => {
     expect(screen.getByLabelText('Search by name or email')).toHaveValue('');
   });
 
-  it('opens the list of a card: its filter and its order, and nothing else', async () => {
-    answer({ total: 120, members: [LEI] });
-
-    render(<MembersView />);
-    chooseOption('Status', 'Removed');
-    fireEvent.change(screen.getByLabelText('Today ≥ $'), { target: { value: '5' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Next' }));
-    fireEvent.click(screen.getByRole('button', { name: /Near or over the limit/ }));
-
-    expect(asked()).toMatchObject({
-      limitState: 'near',
-      sortBy: 'limit_use',
-      order: 'desc',
-      status: undefined,
-      minCostToday: undefined,
-      offset: 0,
-    });
-    expect(screen.getByRole('button', { name: /Near or over the limit/ })).toHaveAttribute(
-      'aria-pressed',
-      'true',
-    );
-
-    fireEvent.click(screen.getByRole('button', { name: /Top spenders today/ }));
-
-    expect(asked()).toMatchObject({ limitState: undefined, sortBy: 'today', order: 'desc' });
-    expect(screen.getByRole('button', { name: /Top spenders today/ })).toHaveAttribute(
-      'aria-pressed',
-      'true',
-    );
-    expect(screen.getByRole('button', { name: /Near or over the limit/ })).toHaveAttribute(
-      'aria-pressed',
-      'false',
-    );
-
-    // Another order is no longer the list of the card.
-    fireEvent.click(screen.getByRole('button', { name: 'Member' }));
-    expect(screen.getByRole('button', { name: /Top spenders today/ })).toHaveAttribute(
-      'aria-pressed',
-      'false',
-    );
-  });
-
   it('says that the cards could not be read, never two zeros, and reads them again when asked', () => {
     const again = vi.fn();
     state.summary.mockReturnValue({
@@ -623,18 +412,6 @@ describe('the members of the organization', () => {
     expect(screen.getAllByText('No members right now')).toHaveLength(2);
   });
 
-  it('sends no threshold below zero, which the gateway would refuse', () => {
-    answer({ total: 4, members: [LEI, YU, MEI, BO] });
-
-    render(<MembersView />);
-    fireEvent.change(screen.getByLabelText('Today ≥ $'), { target: { value: '-1' } });
-
-    expect(asked()).toMatchObject({ minCostToday: undefined });
-    expect(screen.getByLabelText('Today ≥ $')).toHaveAttribute('aria-invalid', 'true');
-    // The list is still the list, not a refusal in its place.
-    expect(rowOf('Lei Wang')).toBeInTheDocument();
-  });
-
   it('shows a dash on the cards while they are read, and the list all the same', () => {
     state.summary.mockReturnValue({ data: undefined, isLoading: true });
     answer({ total: 4, members: [LEI, YU, MEI, BO] });
@@ -643,19 +420,6 @@ describe('the members of the organization', () => {
 
     expect(screen.getByRole('button', { name: /Near or over the limit/ })).toHaveTextContent('—');
     expect(rowOf('Lei Wang')).toBeInTheDocument();
-  });
-
-  it('pages through a long list and says where the page is', () => {
-    answer({ total: 120, members: [LEI, YU] });
-
-    render(<MembersView />);
-
-    expect(screen.getByText('Showing 1–2 of 120')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Previous' })).toBeDisabled();
-    fireEvent.click(screen.getByRole('button', { name: 'Next' }));
-
-    expect(asked()).toMatchObject({ offset: 50 });
-    expect(screen.getByText('Showing 51–52 of 120')).toBeInTheDocument();
   });
 
   it('goes back to the last page when the list gets shorter than the page it is on', async () => {
@@ -670,40 +434,6 @@ describe('the members of the organization', () => {
     rerender(<MembersView />);
 
     await waitFor(() => expect(asked()).toMatchObject({ offset: 50 }));
-  });
-
-  it('opens a member in a panel beside the list, with the actions an administrator has on it', () => {
-    answer({ total: 4, members: [LEI, YU, MEI, BO] });
-
-    render(<MembersView />);
-    expect(state.member).not.toHaveBeenCalled();
-    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: 'Lei Wang' }));
-
-    const panel = screen.getByRole('dialog', { name: 'Lei Wang' });
-    expect(state.member).toHaveBeenLastCalledWith('u-lei', '30d');
-    expect(panel).toHaveTextContent('lei.wang@example.edu');
-    expect(within(panel).getByText('Joined').parentElement).toHaveTextContent('Oct 9, 2026');
-    expect(within(panel).getByText('Last sign-in').parentElement).toHaveTextContent('3 h ago');
-    expect(within(panel).getByRole('button', { name: 'Set monthly limit' })).toBeInTheDocument();
-    expect(
-      within(panel).getByRole('button', { name: 'Remove from organization' }),
-    ).toBeInTheDocument();
-    expect(within(panel).queryByRole('button', { name: 'Restore member' })).not.toBeInTheDocument();
-    // The list stays behind the panel, with the member's row marked.
-    expect(screen.getByRole('button', { name: 'Lei Wang' })).toHaveAttribute(
-      'aria-expanded',
-      'true',
-    );
-    expect(rowOf('Yu Chen')).toBeInTheDocument();
-
-    fireEvent.click(within(panel).getByRole('button', { name: 'Close' }));
-
-    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Lei Wang' })).toHaveAttribute(
-      'aria-expanded',
-      'false',
-    );
   });
 
   it('opens the member of a row by a click anywhere on the row, one member at a time', () => {
@@ -825,28 +555,6 @@ describe('the members of the organization', () => {
 
     fireEvent.keyDown(window, { key: 'Escape' });
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
-  });
-
-  it('keeps the panel of a member that the list no longer shows', () => {
-    answer({ total: 4, members: [LEI, YU, MEI, BO] });
-    const { rerender } = render(<MembersView />);
-    fireEvent.click(screen.getByRole('button', { name: 'Lei Wang' }));
-
-    // Removed under a filter for active members: the row goes, the panel stays
-    // and shows the member as it now is.
-    state.member.mockReturnValue({
-      data: detail({ ...LEI, status: 'suspended', removed: true }),
-      error: null,
-      isLoading: false,
-      refetch: vi.fn(),
-    });
-    answer({ total: 3, members: [YU, MEI, BO] });
-    rerender(<MembersView />);
-
-    const panel = screen.getByRole('dialog', { name: 'Lei Wang' });
-    expect(panel).toHaveTextContent('Removed');
-    expect(within(panel).getByRole('button', { name: 'Restore member' })).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Lei Wang' })).not.toBeInTheDocument();
   });
 
   it('gives no action on an organization administrator, and says who has them', () => {

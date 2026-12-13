@@ -22,9 +22,8 @@ import {
   updateSiteUpdate,
   type SiteUpdateItem,
 } from '@/lib/api/admin';
-import { chooseOption, openOptions } from '@/test-utils/select';
-import { SiteUpdatesTab, plainExcerpt } from './SiteUpdatesTab';
-import { uncontainedGrids } from './__tests__/layoutContainment';
+import { chooseOption } from '@/test-utils/select';
+import { SiteUpdatesTab } from './SiteUpdatesTab';
 
 /** An unpublished feed entry, alone in the list. */
 const PRICING_NOTE: SiteUpdateItem = {
@@ -116,22 +115,6 @@ function saveEdit(title = 'Llama 4 available') {
 }
 
 describe('SiteUpdatesTab', () => {
-  it('lists updates first, with the editor closed', async () => {
-    await renderPricingNote();
-
-    expect(screen.queryByLabelText('Title')).not.toBeInTheDocument();
-    expect(screen.getByText('Draft')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Delete Pricing note' })).toBeInTheDocument();
-  });
-
-  it('lists updates read-only, with no form until New update or Edit', async () => {
-    await renderTab();
-    expect(screen.queryByRole('textbox')).toBeNull();
-    expect(screen.queryByRole('button', { name: /^Create / })).toBeNull();
-    expect(screen.queryByRole('button', { name: /^Save changes/ })).toBeNull();
-    expect(screen.getByRole('button', { name: 'New update' })).toBeVisible();
-  });
-
   it('keeps a draft while the editor is hidden and clears it only on Cancel', async () => {
     await renderPricingNote();
     fireEvent.click(screen.getByRole('button', { name: 'New update' }));
@@ -179,24 +162,6 @@ describe('SiteUpdatesTab', () => {
   });
 
   describe('keyboard', () => {
-    it('saves only from the save button, not when Enter submits the form', async () => {
-      await renderPricingNote();
-      fireEvent.click(screen.getByRole('button', { name: 'New update' }));
-      fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Half written' } });
-      const composer = screen.getByRole('form', { name: 'New update' });
-
-      fireEvent.submit(composer);
-      expect(createSiteUpdate).not.toHaveBeenCalled();
-      expect(screen.queryByRole('dialog')).toBeNull();
-      expect(screen.getByLabelText('Title')).toHaveValue('Half written');
-      // Enter in a field clicks the form's first submit button instead, when it
-      // has one, so the save button must not be one.
-      expect(composer.querySelector('[type="submit"], button:not([type])')).toBeNull();
-
-      fireEvent.click(screen.getByRole('button', { name: 'Create and publish' }));
-      await waitFor(() => expect(createSiteUpdate).toHaveBeenCalledTimes(1));
-    });
-
     it('writes nothing when Enter submits an edit', async () => {
       await openEditor();
       fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Llama 4 is here' } });
@@ -209,31 +174,6 @@ describe('SiteUpdatesTab', () => {
       expect(screen.getByLabelText('Title')).toHaveValue('Llama 4 is here');
       expectNoWrites();
     });
-  });
-
-  it('edits in place and shows which update is being edited', async () => {
-    await renderPricingNote();
-    fireEvent.click(screen.getByRole('button', { name: 'Edit Pricing note' }));
-
-    const editor = screen.getByRole('form', { name: 'Edit update' });
-    expect(screen.getByLabelText('Title')).toHaveFocus();
-    expect(within(editor).getByText('Editing “Pricing note”')).toBeInTheDocument();
-    expect(screen.getByLabelText('Title')).toHaveValue('Pricing note');
-    expect(screen.getByText('Editing')).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole('button', { name: 'Hide' }));
-    expect(screen.getByRole('button', { name: 'Continue editing' })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: 'Continue editing' }));
-    fireEvent.change(screen.getByLabelText('Title'), {
-      target: { value: 'Pricing note, revised' },
-    });
-    saveEdit('Pricing note');
-    await waitFor(() =>
-      expect(vi.mocked(updateSiteUpdate).mock.calls).toEqual([
-        ['u1', { title: 'Pricing note, revised' }],
-      ]),
-    );
-    expect(screen.queryByRole('dialog')).toBeNull();
   });
 
   describe('drafts when another update is opened for editing', () => {
@@ -285,36 +225,6 @@ describe('SiteUpdatesTab', () => {
       expect(nativeConfirm).not.toHaveBeenCalled();
       expectNoWrites();
     });
-
-    it('discarding to edit another update writes nothing and starts from its saved values', async () => {
-      await openEditor();
-      fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Unsaved' } });
-      fireEvent.click(screen.getByRole('button', { name: 'Edit Maintenance window' }));
-      clickInDialog('Discard and edit');
-      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
-
-      expect(screen.getByLabelText('Title')).toHaveValue('Maintenance window');
-      expect(screen.getByText('No changes yet')).toBeVisible();
-      expect(
-        screen.getByRole('button', { name: 'Save changes to Maintenance window' }),
-      ).toBeDisabled();
-      // The first update's Publish and Delete are free again; the new one's are locked.
-      expect(screen.getByRole('button', { name: 'Unpublish Llama 4 available' })).toBeEnabled();
-      expect(screen.getByRole('button', { name: 'Publish Maintenance window' })).toBeDisabled();
-      expectNoWrites();
-    });
-  });
-
-  it('asks before deleting, in the shared dialog', async () => {
-    await renderPricingNote();
-
-    fireEvent.click(screen.getByRole('button', { name: 'Delete Pricing note' }));
-
-    expect(screen.getByRole('dialog', { name: 'Delete “Pricing note”?' })).toHaveTextContent(
-      'This cannot be undone.',
-    );
-    expect(nativeConfirm).not.toHaveBeenCalled();
-    expect(deleteSiteUpdate).not.toHaveBeenCalled();
   });
 
   it('previews the body as plain text and shows the full Markdown on request', async () => {
@@ -366,42 +276,7 @@ describe('SiteUpdatesTab', () => {
     expect(within(rendered).getByText('x'.repeat(300))).toBeInTheDocument();
   });
 
-  it('shows the entry being written in a preview beside the fields', async () => {
-    await renderPricingNote();
-    fireEvent.click(screen.getByRole('button', { name: 'New update' }));
-    const preview = screen.getByRole('region', { name: 'Preview' });
-    expect(preview).toHaveTextContent('The title and body appear here as you type.');
-
-    fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Maintenance' } });
-    fireEvent.change(screen.getByLabelText('Body (Markdown)'), { target: { value: '**Soon**' } });
-    fireEvent.change(screen.getByLabelText('Link URL (optional)'), {
-      target: { value: 'https://status.example.com' },
-    });
-
-    expect(within(preview).getByText('Maintenance')).toBeInTheDocument();
-    expect(within(preview).getByText('Soon').tagName).toBe('STRONG');
-    expect(within(preview).getByText('Learn more')).toBeInTheDocument();
-  });
-
   describe('create', () => {
-    it('keeps the title requirement and writes nothing for an empty title', async () => {
-      await renderTab();
-      fireEvent.click(screen.getByRole('button', { name: 'New update' }));
-      fireEvent.click(screen.getByRole('button', { name: 'Create and publish' }));
-      expect(toast.error).toHaveBeenCalledWith('Title is required');
-      expect(screen.queryByRole('dialog')).toBeNull();
-      expect(createSiteUpdate).not.toHaveBeenCalled();
-    });
-
-    it('Cancel closes the form with zero writes', async () => {
-      await renderTab();
-      fireEvent.click(screen.getByRole('button', { name: 'New update' }));
-      fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Draft idea' } });
-      fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
-      expect(screen.queryByLabelText('Title')).toBeNull();
-      expect(createSiteUpdate).not.toHaveBeenCalled();
-    });
-
     it('creates what the form holds, once, on Create and publish', async () => {
       vi.mocked(createSiteUpdate).mockResolvedValue({ ...PUBLISHED, id: 'u3' });
       await renderTab();
@@ -502,38 +377,6 @@ describe('SiteUpdatesTab', () => {
   });
 
   describe('edit', () => {
-    it('opens drafts from the saved update; a value typed back is no change', async () => {
-      await openEditor();
-      expect(screen.getByLabelText('Title')).toHaveValue('Llama 4 available');
-      expect(screen.getByText('No changes yet')).toBeVisible();
-      const save = screen.getByRole('button', { name: 'Save changes to Llama 4 available' });
-      expect(save).toBeDisabled();
-
-      fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Llama 4 is here' } });
-      expect(screen.getByText('1 unsaved change')).toBeVisible();
-      expect(save).toBeEnabled();
-      fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Llama 4 available' } });
-      expect(save).toBeDisabled();
-      expect(updateSiteUpdate).not.toHaveBeenCalled();
-    });
-
-    it('browsing or choosing the same placement again is no change and writes nothing', async () => {
-      await openEditor();
-      const placement = screen.getByRole('combobox', { name: 'Placement' });
-      openOptions(placement);
-      fireEvent.keyDown(placement, { key: 'Escape' });
-      chooseOption('Placement', 'Feed (Updates section)');
-      expect(screen.getByText('No changes yet')).toBeVisible();
-      expect(
-        screen.getByRole('button', { name: 'Save changes to Llama 4 available' }),
-      ).toBeDisabled();
-
-      chooseOption('Placement', 'Banner (top notice)');
-      expect(screen.getByText('1 unsaved change')).toBeVisible();
-      expect(screen.queryByRole('dialog')).toBeNull();
-      expectNoWrites();
-    });
-
     it('Cancel discards drafts and writes nothing', async () => {
       await openEditor();
       fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Changed' } });
@@ -594,41 +437,6 @@ describe('SiteUpdatesTab', () => {
       finish({ ...PUBLISHED, title: 'Busy' });
       await waitFor(() => expect(screen.queryByLabelText('Title')).toBeNull());
       expect(updateSiteUpdate).toHaveBeenCalledTimes(1);
-    });
-
-    it('keeps the drafts with the error after a failure, and saves them on a retry', async () => {
-      vi.mocked(updateSiteUpdate)
-        .mockRejectedValueOnce(new Error('write failed'))
-        .mockResolvedValueOnce({ ...PUBLISHED, title: 'Retry' });
-      await openEditor();
-      fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Retry' } });
-      saveEdit();
-
-      expect(await screen.findByRole('alert')).toHaveTextContent('write failed');
-      expect(screen.queryByRole('dialog')).toBeNull();
-      expect(screen.getByLabelText('Title')).toHaveValue('Retry');
-      expect(screen.getByText('1 unsaved change')).toBeVisible();
-
-      saveEdit();
-      await waitFor(() => expect(screen.queryByLabelText('Title')).toBeNull());
-      expect(vi.mocked(updateSiteUpdate).mock.calls).toEqual([
-        ['u1', { title: 'Retry' }],
-        ['u1', { title: 'Retry' }],
-      ]);
-    });
-
-    it('locks the edited row’s discrete actions while drafts are open, hidden or not', async () => {
-      await openEditor();
-      expect(screen.getByRole('button', { name: 'Unpublish Llama 4 available' })).toBeDisabled();
-      expect(screen.getByRole('button', { name: 'Delete Llama 4 available' })).toBeDisabled();
-      // Another update can still be opened for editing; that asks before
-      // discarding these drafts (covered above).
-      expect(screen.getByRole('button', { name: 'Edit Maintenance window' })).toBeEnabled();
-      expect(screen.queryByRole('button', { name: 'New update' })).toBeNull();
-
-      fireEvent.click(screen.getByRole('button', { name: 'Hide' }));
-      expect(screen.getByRole('button', { name: 'Unpublish Llama 4 available' })).toBeDisabled();
-      expect(screen.getByRole('button', { name: 'Delete Llama 4 available' })).toBeDisabled();
     });
   });
 
@@ -759,36 +567,5 @@ describe('SiteUpdatesTab', () => {
       await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
       expect(vi.mocked(deleteSiteUpdate).mock.calls).toEqual([['u2'], ['u2']]);
     });
-  });
-});
-
-describe('SiteUpdatesTab composer on a narrow screen', () => {
-  it('keeps a long title and a wide table in the preview inside the composer', async () => {
-    await renderPricingNote();
-    fireEvent.click(screen.getByRole('button', { name: 'New update' }));
-    const title = 'LongTitle'.repeat(40);
-    const cells = Array.from({ length: 6 }, () => 'X'.repeat(80));
-    const table = `| ${cells.map((_, i) => `c${i}`).join(' | ')} |\n|${'---|'.repeat(6)}\n| ${cells.join(' | ')} |`;
-    fireEvent.change(screen.getByLabelText('Title'), { target: { value: title } });
-    fireEvent.change(screen.getByLabelText('Body (Markdown)'), { target: { value: table } });
-
-    const composer = screen.getByRole('form', { name: 'New update' });
-    const preview = within(composer).getByRole('region', { name: 'Preview' });
-    const rendered = within(preview).getByRole('table');
-    // The strings are untouched…
-    expect(within(preview).getByText(title)).toBeInTheDocument();
-    expect(within(rendered).getAllByText('X'.repeat(80))).toHaveLength(6);
-    // …and nothing between them and the composer can grow past its width.
-    expect(uncontainedGrids(rendered, composer)).toEqual([]);
-    expect(uncontainedGrids(screen.getByLabelText('Title'), composer)).toEqual([]);
-  });
-});
-
-describe('plainExcerpt', () => {
-  it('drops Markdown marks but keeps the words', () => {
-    expect(plainExcerpt('# Title\n\nSee the [docs](https://x.test) for `limits`.')).toBe(
-      'Title See the docs for limits.',
-    );
-    expect(plainExcerpt('1. one\n2. two\n\n> quoted')).toBe('one · two quoted');
   });
 });

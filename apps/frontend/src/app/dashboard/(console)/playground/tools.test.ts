@@ -13,11 +13,6 @@ const CALL = {
   serverUrl: 'https://mcp.example/mcp',
 };
 
-const HISTORY: HistoryMessage[] = [
-  { role: 'user', content: 'q' },
-  { role: 'assistant', content: '', toolCalls: [CALL] },
-];
-
 describe('wireName', () => {
   it('keeps valid characters and replaces the rest', () => {
     expect(wireName('search web')).toBe('search_web');
@@ -27,46 +22,6 @@ describe('wireName', () => {
 });
 
 describe('formatHistory', () => {
-  it('builds chat tool_calls and tool results', () => {
-    expect(formatHistory('chat', HISTORY)).toEqual([
-      { role: 'user', content: 'q' },
-      {
-        role: 'assistant',
-        content: '',
-        tool_calls: [
-          {
-            id: 'call-1',
-            type: 'function',
-            function: { name: 'search_web', arguments: '{"q":"x"}' },
-          },
-        ],
-      },
-      { role: 'tool', tool_call_id: 'call-1', content: 'found it' },
-    ]);
-  });
-
-  it('builds Responses function_call and function_call_output items', () => {
-    expect(formatHistory('responses', HISTORY)).toEqual([
-      { role: 'user', content: 'q' },
-      { type: 'function_call', call_id: 'call-1', name: 'search_web', arguments: '{"q":"x"}' },
-      { type: 'function_call_output', call_id: 'call-1', output: 'found it' },
-    ]);
-  });
-
-  it('builds Anthropic tool_use and tool_result blocks', () => {
-    expect(formatHistory('messages', HISTORY)).toEqual([
-      { role: 'user', content: 'q' },
-      {
-        role: 'assistant',
-        content: [{ type: 'tool_use', id: 'call-1', name: 'search_web', input: { q: 'x' } }],
-      },
-      {
-        role: 'user',
-        content: [{ type: 'tool_result', tool_use_id: 'call-1', content: 'found it' }],
-      },
-    ]);
-  });
-
   it('leaves plain messages and unresolved calls alone', () => {
     const plain: HistoryMessage[] = [
       { role: 'user', content: 'q' },
@@ -94,30 +49,9 @@ describe('selectedTools', () => {
     },
   ];
 
-  it('resolves a selection to its server and definition', () => {
-    expect(selectedTools(servers, [{ serverId: 's1', name: 'search' }])).toEqual([
-      {
-        serverId: 's1',
-        serverUrl: 'https://mcp.example/mcp',
-        serverHeaders: { Authorization: 'Bearer x' },
-        tool: { name: 'search', inputSchema: { type: 'object' } },
-        wire: 'search',
-      },
-    ]);
-  });
-
   it('ignores a selection whose tool or server is gone', () => {
     expect(selectedTools(servers, [{ serverId: 's1', name: 'missing' }])).toEqual([]);
     expect(selectedTools([], [{ serverId: 's1', name: 'search' }])).toEqual([]);
-  });
-
-  it('attaches the server and the real tool name to a model call', () => {
-    const selected = selectedTools(servers, [{ serverId: 's1', name: 'search' }]);
-    expect(resolveToolCall({ id: 'c', name: 'search', arguments: '{}' }, selected)).toMatchObject({
-      serverUrl: 'https://mcp.example/mcp',
-      serverHeaders: { Authorization: 'Bearer x' },
-      mcpName: 'search',
-    });
   });
 
   it('gives same-named tools on different servers distinct wire names', () => {

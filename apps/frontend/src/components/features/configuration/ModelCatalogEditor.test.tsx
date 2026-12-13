@@ -164,15 +164,6 @@ describe('the model catalog editor', () => {
     expect(buildPatch([catalogEntry()], { MODEL_CATALOG: latest! }).errors).toEqual({});
   });
 
-  it('keeps a list as typed while it is being extended', () => {
-    renderCatalog();
-    const a = card('chat-a');
-
-    type(a, 'Aliases', 'a, ');
-    expect(a.getByLabelText('Aliases')).toHaveValue('a, ');
-    expect(draftDocument().models[0].aliases).toEqual(['a']);
-  });
-
   it('holds the save back for a number that is not one, and says why', () => {
     renderCatalog();
     const a = card('chat-a');

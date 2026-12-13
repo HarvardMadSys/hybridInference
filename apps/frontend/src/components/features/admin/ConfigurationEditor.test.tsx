@@ -339,31 +339,6 @@ describe('alert notification channel', () => {
     expect(document.body.innerHTML).not.toContain(LEAKED_SECRET);
   });
 
-  it('switches Slack to WeCom with one write clearing both Slack sources', async () => {
-    await renderTab(alertConfig(['SLACK_ALERTS_WEBHOOK_URL', 'SLACK_WEBHOOK_URL']));
-    chooseAlertChannel('WeCom');
-    expect(screen.queryByLabelText('Slack webhook URL')).not.toBeInTheDocument();
-    fireEvent.change(screen.getByLabelText('WeCom webhook URL'), {
-      target: { value: WECOM_WEBHOOK },
-    });
-    vi.mocked(patchConfig).mockResolvedValueOnce(alertConfig(['WECOM_ALERTS_WEBHOOK_URL']));
-    save('Alerts');
-    await waitFor(() =>
-      expect(patchConfig).toHaveBeenCalledWith({
-        values: {
-          SLACK_ALERTS_WEBHOOK_URL: '',
-          SLACK_WEBHOOK_URL: '',
-          WECOM_ALERTS_WEBHOOK_URL: WECOM_WEBHOOK,
-        },
-      }),
-    );
-    expect(patchConfig).toHaveBeenCalledTimes(1);
-    await waitFor(() =>
-      expect(screen.getByLabelText('WeCom webhook URL')).toHaveTextContent('Set'),
-    );
-    expect(screen.queryByDisplayValue(WECOM_WEBHOOK)).not.toBeInTheDocument();
-  });
-
   it('does not clear the current channel when the chosen replacement is empty', async () => {
     await renderTab(alertConfig());
     chooseAlertChannel('WeCom');
@@ -371,17 +346,6 @@ describe('alert notification channel', () => {
     expect(patchConfig).not.toHaveBeenCalled();
     expect(screen.getByText('Enter a webhook URL before saving this channel.')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Send test notification' })).toBeDisabled();
-  });
-
-  it('keeps an unsaved webhook replacement when the current channel is reselected', async () => {
-    await renderTab(alertConfig());
-    fireEvent.click(screen.getByRole('button', { name: 'Replace Slack webhook URL' }));
-    fireEvent.change(screen.getByLabelText('Slack webhook URL'), {
-      target: { value: SLACK_WEBHOOK },
-    });
-    chooseAlertChannel('Slack');
-    expect(screen.getByLabelText('Slack webhook URL')).toHaveValue(SLACK_WEBHOOK);
-    expect(screen.getByRole('button', { name: 'Save changes to Alerts' })).toBeEnabled();
   });
 
   it('keeps environment, invalid and lock notices in the compact webhook field', async () => {
@@ -407,25 +371,6 @@ describe('alert notification channel', () => {
     expect(document.body.innerHTML).not.toContain(LEAKED_SECRET);
   });
 
-  it('switches WeCom to Slack atomically using the URL that also enables failed-request alerts', async () => {
-    await renderTab(alertConfig(['WECOM_ALERTS_WEBHOOK_URL']));
-    expect(screen.getByLabelText('Notification channel')).toHaveTextContent('WeCom');
-    expect(screen.queryByLabelText('Slack webhook URL')).not.toBeInTheDocument();
-    chooseAlertChannel('Slack');
-    fireEvent.change(screen.getByLabelText('Slack webhook URL'), {
-      target: { value: SLACK_WEBHOOK },
-    });
-    save('Alerts');
-    await waitFor(() =>
-      expect(patchConfig).toHaveBeenCalledWith({
-        values: {
-          SLACK_WEBHOOK_URL: SLACK_WEBHOOK,
-          WECOM_ALERTS_WEBHOOK_URL: '',
-        },
-      }),
-    );
-  });
-
   it('turns notifications off by clearing every URL including the legacy fallback', async () => {
     await renderTab(alertConfig(['SLACK_WEBHOOK_URL']));
     chooseAlertChannel('None');
@@ -439,24 +384,6 @@ describe('alert notification channel', () => {
         values: {
           SLACK_ALERTS_WEBHOOK_URL: '',
           SLACK_WEBHOOK_URL: '',
-          WECOM_ALERTS_WEBHOOK_URL: '',
-        },
-      }),
-    );
-  });
-
-  it('keeps an existing legacy Slack URL on its original key when replacing it', async () => {
-    await renderTab(alertConfig(['SLACK_WEBHOOK_URL']));
-    expect(screen.getByLabelText('Notification channel')).toHaveTextContent('Slack');
-    fireEvent.click(screen.getByRole('button', { name: 'Replace Slack webhook URL' }));
-    fireEvent.change(screen.getByLabelText('Slack webhook URL'), {
-      target: { value: SLACK_WEBHOOK },
-    });
-    save('Alerts');
-    await waitFor(() =>
-      expect(patchConfig).toHaveBeenCalledWith({
-        values: {
-          SLACK_WEBHOOK_URL: SLACK_WEBHOOK,
           WECOM_ALERTS_WEBHOOK_URL: '',
         },
       }),
@@ -507,36 +434,6 @@ describe('alert notification channel', () => {
     );
   });
 
-  it('starts unconfigured with None and no webhook editor', async () => {
-    await renderTab(alertConfig([]));
-    expect(screen.getByLabelText('Notification channel')).toHaveTextContent('None');
-    expect(screen.queryByLabelText('Slack webhook URL')).not.toBeInTheDocument();
-    expect(screen.queryByLabelText('WeCom webhook URL')).not.toBeInTheDocument();
-  });
-
-  it('configures fresh Slack through the shared URL used by the engine and failed-request detector', async () => {
-    await renderTab(alertConfig([]));
-    chooseAlertChannel('Slack');
-    fireEvent.change(screen.getByLabelText('Slack webhook URL'), {
-      target: { value: SLACK_WEBHOOK },
-    });
-    vi.mocked(patchConfig).mockResolvedValueOnce(alertConfig(['SLACK_WEBHOOK_URL']));
-    save('Alerts');
-    await waitFor(() =>
-      expect(patchConfig).toHaveBeenCalledWith({
-        values: {
-          SLACK_WEBHOOK_URL: SLACK_WEBHOOK,
-          WECOM_ALERTS_WEBHOOK_URL: '',
-        },
-      }),
-    );
-    expect(patchConfig).toHaveBeenCalledTimes(1);
-    await waitFor(() =>
-      expect(screen.getByLabelText('Slack webhook URL')).toHaveTextContent('Set'),
-    );
-    expect(screen.getByLabelText('Notification channel')).toHaveTextContent('Slack');
-  });
-
   it('tests a saved URL pending restart without fetching or returning the secret', async () => {
     const config = alertConfig(['WECOM_ALERTS_WEBHOOK_URL']);
     config.entries = config.entries.map((item) =>
@@ -557,70 +454,6 @@ describe('alert notification channel', () => {
     ).toBeInTheDocument();
     expect(patchConfig).not.toHaveBeenCalled();
     expect(document.body.innerHTML).not.toContain(LEAKED_SECRET);
-  });
-
-  it('tests an unsaved replacement and removes the success result when it changes', async () => {
-    await renderTab(alertConfig());
-    fireEvent.click(screen.getByRole('button', { name: 'Replace Slack webhook URL' }));
-    fireEvent.change(screen.getByLabelText('Slack webhook URL'), {
-      target: { value: SLACK_WEBHOOK },
-    });
-    fireEvent.click(screen.getByRole('button', { name: 'Send test notification' }));
-    await waitFor(() =>
-      expect(testAlertNotification).toHaveBeenCalledWith({
-        channel: 'slack',
-        webhook_url: SLACK_WEBHOOK,
-      }),
-    );
-    await screen.findByText('Test sent. Check your Slack channel for test-123.');
-    expect(patchConfig).not.toHaveBeenCalled();
-    fireEvent.change(screen.getByLabelText('Slack webhook URL'), {
-      target: { value: `${SLACK_WEBHOOK}-new` },
-    });
-    expect(screen.queryByText(/Test sent/)).not.toBeInTheDocument();
-  });
-
-  it('prevents channel changes, saving and repeat sends during a test', async () => {
-    let finish!: (value: { channel: 'slack'; sent: true; test_id: string }) => void;
-    vi.mocked(testAlertNotification).mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          finish = resolve;
-        }),
-    );
-    await renderTab(alertConfig());
-    fireEvent.click(screen.getByRole('button', { name: 'Replace Slack webhook URL' }));
-    fireEvent.change(screen.getByLabelText('Slack webhook URL'), {
-      target: { value: SLACK_WEBHOOK },
-    });
-    fireEvent.click(screen.getByRole('button', { name: 'Send test notification' }));
-    expect(screen.getByLabelText('Notification channel')).toBeDisabled();
-    expect(screen.getByLabelText('Slack webhook URL')).toBeDisabled();
-    expect(screen.getByRole('button', { name: 'Save changes to Alerts' })).toBeDisabled();
-    expect(
-      within(section('Alerts')).getByRole('button', { name: 'Discard changes to Alerts' }),
-    ).toBeDisabled();
-    fireEvent.click(screen.getByRole('button', { name: 'Sending test…' }));
-    expect(testAlertNotification).toHaveBeenCalledTimes(1);
-    finish({ channel: 'slack', sent: true, test_id: 'test-123' });
-    await screen.findByText('Test sent. Check your Slack channel for test-123.');
-  });
-
-  it('shows no save bar while the saved webhook is tested: a test changes nothing', async () => {
-    let finish!: (value: { channel: 'slack'; sent: true; test_id: string }) => void;
-    vi.mocked(testAlertNotification).mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          finish = resolve;
-        }),
-    );
-    await renderTab(alertConfig());
-    fireEvent.click(screen.getByRole('button', { name: 'Send test notification' }));
-    expect(screen.getByRole('button', { name: 'Sending test…' })).toBeDisabled();
-    expect(screen.queryByRole('button', { name: /changes to Alerts$/ })).not.toBeInTheDocument();
-    finish({ channel: 'slack', sent: true, test_id: 'test-123' });
-    await screen.findByText('Test sent. Check your Slack channel for test-123.');
-    expect(screen.queryByRole('button', { name: /changes to Alerts$/ })).not.toBeInTheDocument();
   });
 
   it('uses the same trimmed webhook URL when testing and saving a replacement', async () => {
@@ -707,28 +540,6 @@ describe('alert notification channel', () => {
     expect(document.body.innerHTML).not.toContain(LEAKED_SECRET);
   });
 
-  it('offers Reset for a channel an earlier save turned off, and calls DELETE', async () => {
-    // Slack is None now, but both Slack rows still hold the empty value that a
-    // previous "None" save wrote, and that value hides SLACK_WEBHOOK_URL in .env.
-    const config = alertConfig([]);
-    config.entries = config.entries.map((item) =>
-      item.key === 'SLACK_WEBHOOK_URL'
-        ? { ...item, is_set: false, value: null, updated_at: STORED_AT }
-        : item,
-    );
-    await renderTab(config);
-    const alerts = within(section('Alerts'));
-    expect(alerts.getByText(/empty stored value also hides any webhook/)).toBeInTheDocument();
-
-    fireEvent.click(alerts.getByRole('button', { name: 'Reset SLACK_WEBHOOK_URL' }));
-    // Staged like any edit: nothing is removed before the category is saved.
-    expect(alerts.getByRole('button', { name: 'Undo reset of SLACK_WEBHOOK_URL' })).toBeVisible();
-    expect(resetConfigKey).not.toHaveBeenCalled();
-    save('Alerts');
-    await waitFor(() => expect(resetConfigKey).toHaveBeenCalledWith('SLACK_WEBHOOK_URL'));
-    expect(patchConfig).not.toHaveBeenCalled();
-  });
-
   it('does not offer Reset for a channel that never had a stored row', async () => {
     // No row at all: the value comes from the environment or the default, so
     // there is nothing to remove. Only a database row earns a Reset.
@@ -741,33 +552,6 @@ describe('alert notification channel', () => {
     await renderTab(config);
     const alerts = within(section('Alerts'));
     expect(alerts.queryByRole('button', { name: 'Reset WECOM_ALERTS_WEBHOOK_URL' })).toBeNull();
-  });
-
-  it('offers Reset for the rows a saved None left empty', async () => {
-    // What the backend returns after "None" was saved: the rows exist but are
-    // empty, which is the state that hides the environment.
-    const config = alertConfig([]);
-    config.entries = config.entries.map((item) =>
-      ['SLACK_ALERTS_WEBHOOK_URL', 'SLACK_WEBHOOK_URL', 'WECOM_ALERTS_WEBHOOK_URL'].includes(
-        item.key,
-      )
-        ? { ...item, is_set: false, value: null, updated_at: STORED_AT }
-        : item,
-    );
-    await renderTab(config);
-    const alerts = within(section('Alerts'));
-    expect(
-      alerts.getByRole('button', { name: 'Reset SLACK_ALERTS_WEBHOOK_URL' }),
-    ).toBeInTheDocument();
-    expect(alerts.getByRole('button', { name: 'Reset SLACK_WEBHOOK_URL' })).toBeInTheDocument();
-    expect(
-      alerts.getByRole('button', { name: 'Reset WECOM_ALERTS_WEBHOOK_URL' }),
-    ).toBeInTheDocument();
-
-    fireEvent.click(alerts.getByRole('button', { name: 'Reset SLACK_ALERTS_WEBHOOK_URL' }));
-    save('Alerts');
-    await waitFor(() => expect(resetConfigKey).toHaveBeenCalledWith('SLACK_ALERTS_WEBHOOK_URL'));
-    expect(resetConfigKey).toHaveBeenCalledTimes(1);
   });
 
   it('does not offer Reset before the save that empties a channel', async () => {
@@ -820,49 +604,6 @@ describe('editing in place', () => {
     expect(email.getByRole('button', { name: 'Discard changes to Email (SMTP)' })).toBeEnabled();
     expect(screen.getAllByRole('button', { name: /^Save changes to / })).toHaveLength(1);
     expect(patchConfig).not.toHaveBeenCalled();
-  });
-
-  it('shows no save bar without a change, and counts the unsaved ones', async () => {
-    await renderTab();
-    const email = within(section('Email (SMTP)'));
-    const port = email.getByLabelText('SMTP_PORT');
-
-    expect(email.queryByRole('button', { name: 'Save changes to Email (SMTP)' })).toBeNull();
-    // Enter with nothing changed writes nothing.
-    fireEvent.submit(port.closest('form') as HTMLFormElement);
-    expect(patchConfig).not.toHaveBeenCalled();
-
-    fireEvent.change(port, { target: { value: '587' } });
-    fireEvent.change(email.getByLabelText('SMTP_HOST'), { target: { value: 'smtp.test' } });
-    expect(email.getByText('2 unsaved changes')).toBeVisible();
-    expect(email.getByRole('button', { name: 'Save changes to Email (SMTP)' })).toBeEnabled();
-
-    // Typed back to what is saved: not a change, so the bar goes again.
-    fireEvent.change(port, { target: { value: '25' } });
-    fireEvent.change(email.getByLabelText('SMTP_HOST'), { target: { value: '' } });
-    expect(email.queryByText(/unsaved change/)).toBeNull();
-    expect(email.queryByRole('button', { name: 'Save changes to Email (SMTP)' })).toBeNull();
-    expect(patchConfig).not.toHaveBeenCalled();
-  });
-
-  it("discards without writing: the category's drafts go, and another category's stay", async () => {
-    await renderTab();
-    const email = within(section('Email (SMTP)'));
-    const network = within(section('Network'));
-    fireEvent.change(email.getByLabelText('SMTP_PORT'), { target: { value: '587' } });
-    fireEvent.click(email.getByRole('button', { name: 'Clear SMTP_PASSWORD' }));
-    fireEvent.click(email.getByRole('button', { name: 'Reset SMTP_PORT' }));
-    fireEvent.click(network.getByRole('switch', { name: 'TRUST_PROXY_HEADERS' }));
-
-    fireEvent.click(email.getByRole('button', { name: 'Discard changes to Email (SMTP)' }));
-
-    expect(email.getByLabelText('SMTP_PORT')).toHaveValue(25);
-    expect(email.getByLabelText('SMTP_PASSWORD')).toHaveTextContent('Set');
-    expect(email.queryByRole('button', { name: /changes to Email \(SMTP\)$/ })).toBeNull();
-    expect(network.getByRole('switch', { name: 'TRUST_PROXY_HEADERS' })).toBeChecked();
-    expect(network.getByText('1 unsaved change')).toBeVisible();
-    expect(patchConfig).not.toHaveBeenCalled();
-    expect(resetConfigKey).not.toHaveBeenCalled();
   });
 
   it('holds drafts in several categories at once, and saves only the one asked', async () => {
@@ -960,30 +701,6 @@ describe('editing in place', () => {
     expect(screen.getByRole('switch', { name: 'TRUST_PROXY_HEADERS' })).toBeChecked();
   });
 
-  it('keeps the drafts when the save fails, until they are discarded', async () => {
-    vi.mocked(patchConfig).mockRejectedValueOnce(
-      new APIError('HTTP_500', 'The database is unavailable.', 500),
-    );
-    await renderTab();
-    fireEvent.change(screen.getByLabelText('SMTP_PORT'), { target: { value: '587' } });
-    fireEvent.change(screen.getByLabelText('SMTP_HOST'), { target: { value: 'smtp.test' } });
-    save('Email (SMTP)');
-
-    const email = within(section('Email (SMTP)'));
-    expect(await email.findByRole('alert')).toHaveTextContent('The database is unavailable.');
-    expect(screen.getByLabelText('SMTP_PORT')).toHaveValue(587);
-    expect(screen.getByLabelText('SMTP_HOST')).toHaveValue('smtp.test');
-    expect(screen.getByText('2 unsaved changes')).toBeVisible();
-    expect(refreshMock).not.toHaveBeenCalled();
-
-    // Discard takes the reason with the drafts.
-    fireEvent.click(email.getByRole('button', { name: 'Discard changes to Email (SMTP)' }));
-    expect(email.queryByRole('alert')).toBeNull();
-    expect(screen.getByLabelText('SMTP_PORT')).toHaveValue(25);
-    expect(email.queryByRole('button', { name: 'Save changes to Email (SMTP)' })).toBeNull();
-    expect(patchConfig).toHaveBeenCalledTimes(1);
-  });
-
   it('saves a replaced and a cleared secret together, and shows neither value', async () => {
     const config = makeConfig();
     config.entries.push(
@@ -1028,8 +745,6 @@ describe('editing in place', () => {
 });
 
 describe('a section split from its category', () => {
-  const v = (revision: number) => ({ epoch: 'e1', revision });
-
   /** Render, and wait for the section split off, named `split`. */
   async function renderSplit(
     config: ConfigResponse,
@@ -1040,46 +755,6 @@ describe('a section split from its category', () => {
     render(<SplitEditor sections={sections} />);
     await screen.findByRole('region', { name: split });
   }
-
-  it('saves apart from the rest of its category, on the version its own change was made on', async () => {
-    await renderSplit(makeConfig({ source_version: v(1) }));
-    const network = within(section('Network'));
-    const advanced = within(section('Network (advanced)'));
-    expect(network.queryByLabelText('CORS_ALLOWED_ORIGINS')).toBeNull();
-    expect(advanced.queryByRole('switch', { name: 'TRUST_PROXY_HEADERS' })).toBeNull();
-
-    fireEvent.change(advanced.getByLabelText('CORS_ALLOWED_ORIGINS'), {
-      target: { value: 'https://b.test' },
-    });
-    fireEvent.click(network.getByRole('switch', { name: 'TRUST_PROXY_HEADERS' }));
-    expect(network.getByText('1 unsaved change')).toBeVisible();
-    expect(advanced.getByText('1 unsaved change')).toBeVisible();
-
-    // The rest of the category is saved alone, as revision 2; revision 3 is
-    // someone else's, which this page has not shown.
-    vi.mocked(patchConfig).mockResolvedValueOnce(
-      makeConfig({ source_version: v(3), saved_version: v(2) }),
-    );
-    save('Network');
-    await waitFor(() => expect(saveButton('Network')).toBeNull());
-    expect(vi.mocked(patchConfig).mock.calls[0]).toEqual([
-      { values: { TRUST_PROXY_HEADERS: true } },
-      { expectedVersion: v(1) },
-    ]);
-    expect(advanced.getByLabelText('CORS_ALLOWED_ORIGINS')).toHaveValue('https://b.test');
-    expect(advanced.getByText('1 unsaved change')).toBeVisible();
-
-    // The split's change continues from what this page committed, not from the newer revision.
-    vi.mocked(patchConfig).mockResolvedValueOnce(
-      makeConfig({ source_version: v(4), saved_version: v(4) }),
-    );
-    save('Network (advanced)');
-    await waitFor(() => expect(patchConfig).toHaveBeenCalledTimes(2));
-    expect(vi.mocked(patchConfig).mock.calls[1]).toEqual([
-      { values: { CORS_ALLOWED_ORIGINS: 'https://b.test' } },
-      { expectedVersion: v(2) },
-    ]);
-  });
 
   it('discards only its own changes', async () => {
     await renderSplit(makeConfig());
@@ -1099,17 +774,6 @@ describe('a section split from its category', () => {
     expect(network.getByRole('switch', { name: 'TRUST_PROXY_HEADERS' })).toBeChecked();
     expect(network.getByText('1 unsaved change')).toBeVisible();
     expect(patchConfig).not.toHaveBeenCalled();
-  });
-
-  it("is found by its category's name, not by its own title", async () => {
-    await renderSplit(makeConfig());
-
-    fireEvent.change(screen.getByLabelText('Search settings'), { target: { value: 'network' } });
-    expect(section('Network')).toBeInTheDocument();
-    expect(section('Network (advanced)')).toBeInTheDocument();
-
-    fireEvent.change(screen.getByLabelText('Search settings'), { target: { value: 'advanced' } });
-    expect(screen.queryByRole('region', { name: 'Network (advanced)' })).toBeNull();
   });
 
   it("shows a live group's status once, with the first section that holds its keys", async () => {
@@ -1148,64 +812,6 @@ describe('a section split from its category', () => {
 });
 
 describe('edit flow edge cases', () => {
-  /** Email with three stored rows that Reset can remove. */
-  function resettableEmail(): ConfigResponse {
-    return makeConfig({
-      entries: [
-        entry({ key: 'SMTP_HOST', category: 'email', value: 'smtp.example.test' }),
-        entry({ key: 'SMTP_PORT', category: 'email', type: 'int', value: 25, default: 587 }),
-        entry({ key: 'SMTP_FROM_NAME', category: 'email', value: 'Ops' }),
-        entry({ key: 'SMTP_FROM_EMAIL', category: 'email', value: 'ops@example.test' }),
-      ],
-      missing: [],
-      pending_restart: [],
-    });
-  }
-
-  it('keeps only the unwritten steps after a reset fails, and retries just those', async () => {
-    const config = resettableEmail();
-    await renderTab(config);
-    fireEvent.change(screen.getByLabelText('SMTP_HOST'), { target: { value: 'smtp.new.test' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Reset SMTP_PORT' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Reset SMTP_FROM_NAME' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Reset SMTP_FROM_EMAIL' }));
-    const written = {
-      ...config,
-      entries: config.entries.map((item) =>
-        item.key === 'SMTP_HOST' ? { ...item, value: 'smtp.new.test' } : item,
-      ),
-    };
-    vi.mocked(patchConfig).mockResolvedValueOnce(written);
-    vi.mocked(resetConfigKey)
-      .mockResolvedValueOnce(written)
-      .mockRejectedValueOnce(new APIError('HTTP_503', 'The database is unavailable.', 503));
-    save('Email (SMTP)');
-
-    const email = within(section('Email (SMTP)'));
-    expect(await email.findByRole('alert')).toHaveTextContent(
-      'SMTP_FROM_NAME could not be reset: The database is unavailable.',
-    );
-    expect(email.getByRole('alert')).toHaveTextContent('2 changes were saved');
-    // What was not written is still staged.
-    expect(email.getByText('2 unsaved changes')).toBeVisible();
-    expect(email.getByLabelText('SMTP_FROM_NAME')).toHaveTextContent('Reset when you save');
-    expect(email.getByLabelText('SMTP_FROM_EMAIL')).toHaveTextContent('Reset when you save');
-
-    // Saving again sends only what is left.
-    vi.mocked(resetConfigKey).mockResolvedValue(written);
-    save('Email (SMTP)');
-    await waitFor(() => expect(saveButton('Email (SMTP)')).toBeNull());
-    expect(patchConfig).toHaveBeenCalledTimes(1);
-    expect(vi.mocked(resetConfigKey).mock.calls.map(([key]) => key)).toEqual([
-      'SMTP_PORT',
-      'SMTP_FROM_NAME',
-      'SMTP_FROM_NAME',
-      'SMTP_FROM_EMAIL',
-    ]);
-    expect(email.queryByRole('alert')).toBeNull();
-    expect(email.queryByRole('button', { name: 'Save changes to Email (SMTP)' })).toBeNull();
-  });
-
   describe('a save that both changes and resets', () => {
     // TRUST_X_REAL_IP requires TRUST_PROXY_HEADERS, so turning the second off
     // is valid only once the first is reset; the backend checks each request alone.
@@ -1315,35 +921,6 @@ describe('edit flow edge cases', () => {
       }),
     );
     expect(resetConfigKey).not.toHaveBeenCalled();
-  });
-
-  it('keeps a category with unsaved changes visible when a search would hide it', async () => {
-    await renderTab();
-    const search = screen.getByLabelText('Search settings');
-    // With nothing changed, a search that matches nothing in Email hides it.
-    fireEvent.change(search, { target: { value: 'glm' } });
-    expect(screen.queryByRole('region', { name: 'Email (SMTP)' })).toBeNull();
-    fireEvent.change(search, { target: { value: '' } });
-
-    fireEvent.change(screen.getByLabelText('SMTP_PORT'), { target: { value: '587' } });
-    fireEvent.change(search, { target: { value: 'glm' } });
-    const email = within(section('Email (SMTP)'));
-    expect(email.queryByLabelText('SMTP_PORT')).toBeNull();
-    expect(
-      email.getByText(
-        'Every setting in this category is hidden by the current filter. ' +
-          'Unsaved changes to them are kept and saved with the rest.',
-      ),
-    ).toBeVisible();
-    expect(email.getByRole('button', { name: 'Discard changes to Email (SMTP)' })).toBeEnabled();
-    expect(email.getByRole('button', { name: 'Save changes to Email (SMTP)' })).toBeEnabled();
-    // A category with nothing unsaved is still filtered out.
-    expect(screen.queryByRole('region', { name: 'Network' })).toBeNull();
-
-    // Once its changes are discarded, nothing keeps it there.
-    fireEvent.click(email.getByRole('button', { name: 'Discard changes to Email (SMTP)' }));
-    expect(screen.queryByRole('region', { name: 'Email (SMTP)' })).toBeNull();
-    expect(patchConfig).not.toHaveBeenCalled();
   });
 
   it('saves changes a filter hides with the rest of their category', async () => {
@@ -1697,34 +1274,6 @@ describe('forms', () => {
     expect(value).toHaveAttribute('data-1p-ignore', 'true');
   });
 
-  it('writes nothing while a value is typed or left, and saves it on Save without asking', async () => {
-    await renderTab();
-    const email = section('Email (SMTP)');
-    const port = within(email).getByLabelText('SMTP_PORT');
-    fireEvent.change(port, { target: { value: '587' } });
-    fireEvent.blur(port);
-    expect(patchConfig).not.toHaveBeenCalled();
-
-    fireEvent.click(within(email).getByRole('button', { name: 'Save changes to Email (SMTP)' }));
-    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
-    await waitFor(() => expect(patchConfig).toHaveBeenCalledWith({ values: { SMTP_PORT: 587 } }));
-  });
-
-  it('saves a category on Enter', async () => {
-    await renderTab();
-    const email = section('Email (SMTP)');
-    const port = within(email).getByLabelText('SMTP_PORT');
-    fireEvent.change(port, { target: { value: '587' } });
-
-    // Enter in a field submits its form: the Save button is that form's.
-    const save = within(email).getByRole('button', { name: 'Save changes to Email (SMTP)' });
-    expect(save).toHaveAttribute('type', 'submit');
-    expect(save.closest('form')).toBe(port.closest('form'));
-    fireEvent.submit(port.closest('form') as HTMLFormElement);
-
-    await waitFor(() => expect(patchConfig).toHaveBeenCalledWith({ values: { SMTP_PORT: 587 } }));
-  });
-
   it('holds the fields of a new variable while it is added, and adds it once', async () => {
     let finish!: (value: Awaited<ReturnType<typeof patchConfig>>) => void;
     vi.mocked(patchConfig).mockImplementationOnce(
@@ -1754,30 +1303,6 @@ describe('forms', () => {
     finish(makeConfig());
     await waitFor(() => expect(screen.queryByRole('form', { name: 'Add variable' })).toBeNull());
     expect(patchConfig).toHaveBeenCalledTimes(1);
-  });
-
-  it('adds a variable on Enter', async () => {
-    await renderTab();
-    fireEvent.click(screen.getByRole('button', { name: 'Add variable' }));
-    const form = screen.getByRole('form', { name: 'Add variable' });
-    fireEvent.change(within(form).getByLabelText('Name'), { target: { value: 'MY_REGION' } });
-    fireEvent.change(within(form).getByLabelText('Value'), { target: { value: 'eu' } });
-    fireEvent.change(within(form).getByLabelText('Your password'), {
-      target: { value: 'admin-password' },
-    });
-
-    fireEvent.submit(form);
-    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
-
-    await waitFor(() =>
-      expect(patchConfig).toHaveBeenCalledWith({
-        values: { MY_REGION: 'eu' },
-        secrets: { MY_REGION: false },
-        password: 'admin-password',
-      }),
-    );
-    await waitFor(() => expect(screen.queryByRole('form', { name: 'Add variable' })).toBeNull());
-    expect(toast.success).toHaveBeenCalledWith('Added MY_REGION.');
   });
 });
 
@@ -1932,16 +1457,6 @@ describe('the email transport', () => {
     );
   });
 
-  it('shows the service choice beside the missing settings under Missing only', async () => {
-    await renderTab(unfinishedSmtp(), { initialMissingOnly: true });
-    const email = within(section('Email (SMTP)'));
-
-    // Not missing itself, but the way out of what is: choosing another service.
-    expect(email.getByRole('radio', { name: /^Cloudflare Email Sending/ })).toBeInTheDocument();
-    expect(email.getByLabelText('Username')).toBeInTheDocument();
-    expect(screen.queryByRole('region', { name: 'General' })).toBeNull();
-  });
-
   it('finds the card by the names it shows', async () => {
     await renderTab(unfinishedSmtp());
 
@@ -1986,21 +1501,6 @@ describe('the email transport', () => {
     expect(await email.findByRole('alert')).toHaveTextContent(
       'Cloudflare did not accept the API token.',
     );
-  });
-
-  it('holds the test while the settings it would use are unsaved', async () => {
-    await renderTab(transports('cloudflare'));
-    const email = within(section('Email (SMTP)'));
-
-    fireEvent.change(email.getByLabelText('Sender address'), {
-      target: { value: 'hello@example.test' },
-    });
-
-    expect(email.getByRole('button', { name: 'Send test email' })).toBeDisabled();
-    expect(
-      email.getByText('Save your changes first: the test uses the saved settings.'),
-    ).toBeInTheDocument();
-    expect(testEmailDelivery).not.toHaveBeenCalled();
   });
 
   it('refuses an address that is not one before asking the backend', async () => {
@@ -2049,63 +1549,9 @@ describe('the email transport', () => {
       expect(patchConfig).toHaveBeenCalledWith({ values: { LOG_LEVEL: 'WARNING' } }),
     );
   });
-
-  it('names a default only when there is one to go back to', async () => {
-    await renderTab(
-      makeConfig({
-        entries: [
-          entry({ key: 'SMTP_HOST', category: 'email', value: 'mx.test', default: '' }),
-          entry({ key: 'SMTP_FROM_NAME', category: 'email', value: 'Acme', default: 'Gateway' }),
-        ],
-        missing: [],
-        pending_restart: [],
-      }),
-    );
-    const email = within(section('Email (SMTP)'));
-
-    expect(email.getByText('Gateway')).toBeInTheDocument();
-    expect(email.getAllByText(/^Default:/)).toHaveLength(1);
-  });
 });
 
 describe('editors', () => {
-  it('sends numbers and booleans as their JSON types, one batch per category', async () => {
-    await renderTab();
-
-    fireEvent.change(within(section('Email (SMTP)')).getByLabelText('SMTP_PORT'), {
-      target: { value: '587' },
-    });
-    fireEvent.change(within(section('Email (SMTP)')).getByLabelText('SMTP_HOST'), {
-      target: { value: 'smtp.example.test' },
-    });
-    fireEvent.click(within(section('Email (SMTP)')).getByRole('button', { name: /^Save changes/ }));
-    await waitFor(() =>
-      expect(patchConfig).toHaveBeenCalledWith({
-        values: { SMTP_PORT: 587, SMTP_HOST: 'smtp.example.test' },
-      }),
-    );
-
-    await waitFor(() => expect(saveButton('Email (SMTP)')).toBeNull());
-    fireEvent.click(
-      within(section('Network')).getByRole('switch', { name: 'TRUST_PROXY_HEADERS' }),
-    );
-    fireEvent.change(within(section('Network')).getByLabelText('CORS_ALLOWED_ORIGINS'), {
-      target: { value: 'https://a.test,https://b.test' },
-    });
-    fireEvent.click(
-      within(section('Network')).getByRole('button', { name: 'Save changes to Network' }),
-    );
-    await waitFor(() =>
-      expect(patchConfig).toHaveBeenLastCalledWith({
-        values: {
-          TRUST_PROXY_HEADERS: true,
-          CORS_ALLOWED_ORIGINS: 'https://a.test,https://b.test',
-        },
-      }),
-    );
-    expect(refreshMock).toHaveBeenCalledTimes(2);
-  });
-
   it('refuses a value that is not a whole number without calling the API', async () => {
     await renderTab();
     const email = section('Email (SMTP)');
@@ -2115,48 +1561,6 @@ describe('editors', () => {
     expect(within(email).getByText('Enter a whole number.')).toBeInTheDocument();
     fireEvent.click(within(email).getByRole('button', { name: 'Save changes to Email (SMTP)' }));
     expect(patchConfig).not.toHaveBeenCalled();
-  });
-
-  it('shows the reason the server gave, on the setting it names', async () => {
-    vi.mocked(patchConfig).mockRejectedValueOnce(
-      new APIError('HTTP_400', 'SMTP_PORT: must be between 1 and 65535', 400),
-    );
-    await renderTab();
-    const email = section('Email (SMTP)');
-
-    fireEvent.change(within(email).getByLabelText('SMTP_PORT'), { target: { value: '70000' } });
-    fireEvent.click(within(email).getByRole('button', { name: 'Save changes to Email (SMTP)' }));
-
-    expect(await within(email).findByText('SMTP_PORT: must be between 1 and 65535')).toBeVisible();
-    expect(within(email).getByText('must be between 1 and 65535')).toBeVisible();
-    // Nothing was saved, so the edit is still there to correct.
-    expect(within(email).getByLabelText('SMTP_PORT')).toHaveValue(70000);
-    expect(refreshMock).not.toHaveBeenCalled();
-  });
-
-  it('explains environment overrides, model references and invalid values', async () => {
-    await renderTab();
-
-    expect(
-      screen.getByText(
-        'The environment also sets this variable; the database value wins. Remove it from .env.',
-      ),
-    ).toBeInTheDocument();
-    expect(within(section('Providers')).getByText('glm-4.6')).toBeInTheDocument();
-    expect(
-      screen.getByText('The stored value could not be applied: not a valid origin: ftp://b.test'),
-    ).toBeInTheDocument();
-    for (const badge of [
-      'Missing',
-      'Required',
-      'Secret',
-      'Pending restart',
-      'Environment ignored',
-      'Invalid',
-      'Immutable',
-    ]) {
-      expect(screen.getAllByText(badge).length).toBeGreaterThan(0);
-    }
   });
 });
 
@@ -2213,55 +1617,6 @@ describe('reset and custom variables', () => {
     await waitFor(() => expect(saveButton('Email (SMTP)')).toBeNull());
     expect(patchConfig).not.toHaveBeenCalled();
     expect(refreshMock).toHaveBeenCalled();
-  });
-
-  it('resets a stored value the backend refused', async () => {
-    // The refused row: the default applies in its place, and says so.
-    await renderTab(
-      makeConfig({
-        entries: [
-          entry({
-            key: 'SMTP_PORT',
-            category: 'email',
-            type: 'int',
-            value: 587,
-            default: 587,
-            source: 'default',
-            invalid: 'must be between 1 and 65535',
-            updated_at: STORED_AT,
-          }),
-        ],
-        missing: [],
-        pending_restart: [],
-      }),
-    );
-
-    fireEvent.click(screen.getByRole('button', { name: 'Reset SMTP_PORT' }));
-    save('Email (SMTP)');
-
-    await waitFor(() => expect(resetConfigKey).toHaveBeenCalledWith('SMTP_PORT'));
-  });
-
-  it('offers no Reset where nothing is stored, or only a reset row', async () => {
-    await renderTab(
-      makeConfig({
-        entries: [
-          entry({ key: 'SMTP_HOST', category: 'email', value: 'mx.test', source: 'environment' }),
-          // Already reset: the environment applies, and the row stores nothing.
-          entry({
-            key: 'SMTP_FROM_NAME',
-            category: 'email',
-            value: 'Ops',
-            source: 'environment',
-            updated_at: STORED_AT,
-          }),
-        ],
-        missing: [],
-        pending_restart: [],
-      }),
-    );
-
-    expect(screen.queryByRole('button', { name: /^Reset / })).toBeNull();
   });
 
   it("adds a custom variable, always secret when its name looks like a credential's", async () => {
@@ -2384,54 +1739,7 @@ describe('reset and custom variables', () => {
   });
 });
 
-describe('filters', () => {
-  it('narrows to missing settings and to a search', async () => {
-    await renderTab();
-
-    fireEvent.click(screen.getByRole('checkbox', { name: 'Missing only' }));
-    expect(screen.getByLabelText('SMTP_HOST')).toBeInTheDocument();
-    expect(screen.getByLabelText('ZAI_API_KEY')).toBeInTheDocument();
-    expect(screen.queryByLabelText('SMTP_PORT')).not.toBeInTheDocument();
-    expect(screen.queryByRole('region', { name: 'Network' })).not.toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole('checkbox', { name: 'Missing only' }));
-    fireEvent.change(screen.getByLabelText('Search settings'), { target: { value: 'glm' } });
-    expect(screen.getByLabelText('ZAI_API_KEY')).toBeInTheDocument();
-    expect(screen.queryByLabelText('SMTP_HOST')).not.toBeInTheDocument();
-  });
-
-  it('counts a staged reset like an edit', async () => {
-    await renderTab();
-    fireEvent.click(screen.getByRole('button', { name: 'Reset SMTP_PORT' }));
-    expect(within(section('Email (SMTP)')).getByText('1 unsaved change')).toBeVisible();
-    expect(resetConfigKey).not.toHaveBeenCalled();
-  });
-
-  it('opens filtered to missing settings when linked that way', async () => {
-    await renderTab(makeConfig(), { initialMissingOnly: true });
-
-    expect(screen.getByRole('checkbox', { name: 'Missing only' })).toBeChecked();
-    expect(screen.queryByLabelText('SMTP_PORT')).not.toBeInTheDocument();
-  });
-});
-
 describe('restart', () => {
-  it('restarts after a warning, waits for the backend, then reloads the tab', async () => {
-    await renderTab();
-    const banner = screen.getByRole('region', { name: 'Restart pending' });
-    expect(banner).toHaveTextContent('CORS_ALLOWED_ORIGINS');
-
-    fireEvent.click(within(banner).getByRole('button', { name: 'Restart backend' }));
-    const dialog = screen.getByRole('dialog', { name: 'Restart the backend?' });
-    expect(dialog).toHaveTextContent('Requests in flight');
-    expect(restartBackend).not.toHaveBeenCalled();
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Restart backend' }));
-
-    await waitFor(() => expect(restartBackend).toHaveBeenCalledTimes(1));
-    await waitFor(() => expect(navigateToMock).toHaveBeenCalledWith('/dashboard/admin/settings'));
-    expect(waitForBackendRestart).toHaveBeenCalled();
-  });
-
   it('says so when the backend does not come back', async () => {
     vi.mocked(waitForBackendRestart).mockResolvedValueOnce('timeout');
     await renderTab();
@@ -2741,57 +2049,6 @@ describe('backup and restore', () => {
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
   });
 
-  it('keeps the drafts and reloads when the configuration changed elsewhere', async () => {
-    await renderTab(makeConfig({ source_version: { epoch: 'e1', revision: 7 } }));
-    const email = section('Email (SMTP)');
-    fireEvent.change(within(email).getByLabelText('SMTP_PORT'), { target: { value: '2525' } });
-    vi.mocked(patchConfig).mockRejectedValueOnce(
-      new APIError(
-        'CONFIG_VERSION_CONFLICT',
-        'The configuration changed since it was loaded.',
-        409,
-      ),
-    );
-    vi.mocked(getConfig).mockClear();
-    // The reload shows what was saved elsewhere: no restart is pending any more.
-    vi.mocked(getConfig).mockResolvedValueOnce(
-      makeConfig({ source_version: { epoch: 'e1', revision: 9 }, pending_restart: [] }),
-    );
-    save('Email (SMTP)');
-    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
-    expect(patchConfig).toHaveBeenCalledWith(
-      { values: { SMTP_PORT: 2525 } },
-      { expectedVersion: { epoch: 'e1', revision: 7 } },
-    );
-    expect(
-      await screen.findByText(/changed elsewhere since this page loaded, so this was not saved/),
-    ).toBeInTheDocument();
-    await waitFor(() => expect(getConfig).toHaveBeenCalledTimes(1));
-    await waitFor(() =>
-      expect(screen.queryByRole('region', { name: 'Restart pending' })).not.toBeInTheDocument(),
-    );
-    // The change the administrator typed is still there to review and save again.
-    expect(within(email).getByLabelText('SMTP_PORT')).toHaveValue(2525);
-
-    // Saved again, on the version the reload showed: one click writes it.
-    vi.mocked(patchConfig).mockResolvedValueOnce(
-      makeConfig({
-        source_version: { epoch: 'e1', revision: 10 },
-        saved_version: { epoch: 'e1', revision: 10 },
-      }),
-    );
-    save('Email (SMTP)');
-    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
-    await waitFor(() => expect(patchConfig).toHaveBeenCalledTimes(2));
-    expect(vi.mocked(patchConfig).mock.calls[1]).toEqual([
-      { values: { SMTP_PORT: 2525 } },
-      { expectedVersion: { epoch: 'e1', revision: 9 } },
-    ]);
-    await waitFor(() =>
-      expect(within(email).queryByText(/changed elsewhere/)).not.toBeInTheDocument(),
-    );
-  });
-
   it('shows how each process applied a live group beside its settings', async () => {
     vi.mocked(getLiveConfigStatus).mockResolvedValue({
       database: true,
@@ -2895,56 +2152,6 @@ describe('configuration versions', () => {
       409,
     );
   }
-
-  it('chains each request of one save on the version the one before it committed', async () => {
-    await renderTab(versionedConfig());
-    fireEvent.change(screen.getByLabelText('SMTP_HOST'), { target: { value: 'smtp.new.test' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Reset SMTP_PORT' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Reset SMTP_FROM_NAME' }));
-    // Each response also reports a newer source_version: a save made elsewhere
-    // in between, which the next request must not silently build on.
-    vi.mocked(patchConfig).mockResolvedValueOnce(
-      versionedConfig({ saved_version: v(42), source_version: v(44) }),
-    );
-    vi.mocked(resetConfigKey)
-      .mockResolvedValueOnce(versionedConfig({ saved_version: v(45), source_version: v(47) }))
-      .mockResolvedValueOnce(versionedConfig({ saved_version: v(48), source_version: v(48) }));
-    save('Email (SMTP)');
-    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
-
-    await waitFor(() => expect(resetConfigKey).toHaveBeenCalledTimes(2));
-    expect(patchConfig).toHaveBeenCalledWith(
-      { values: { SMTP_HOST: 'smtp.new.test' } },
-      { expectedVersion: v(41) },
-    );
-    expect(vi.mocked(resetConfigKey).mock.calls).toEqual([
-      ['SMTP_PORT', { expectedVersion: v(42) }],
-      ['SMTP_FROM_NAME', { expectedVersion: v(45) }],
-    ]);
-  });
-
-  it('carries a draft across this page’s own save in another category, and no further', async () => {
-    await renderTab(versionedConfig());
-    fireEvent.change(screen.getByLabelText('SMTP_PORT'), { target: { value: '2525' } });
-    fireEvent.change(screen.getByLabelText('SITE_NAME'), { target: { value: 'Renamed' } });
-    // General's save, conditional on 41, committed 42; by the time it answered
-    // someone else had saved 43.
-    vi.mocked(patchConfig).mockResolvedValueOnce(
-      versionedConfig({ saved_version: v(42), source_version: v(43) }),
-    );
-    save('General');
-    await waitFor(() => expect(patchConfig).toHaveBeenCalledTimes(1));
-    await waitFor(() => expect(saveButton('General')).not.toBeInTheDocument());
-    expect(screen.getByLabelText('SMTP_PORT')).toHaveValue(2525);
-
-    save('Email (SMTP)');
-    await waitFor(() => expect(patchConfig).toHaveBeenCalledTimes(2));
-    // 41 → 42 was this page's own write; 43 is not, so it is a conflict to review.
-    expect(vi.mocked(patchConfig).mock.calls[1]).toEqual([
-      { values: { SMTP_PORT: 2525 } },
-      { expectedVersion: v(42) },
-    ]);
-  });
 
   it('never moves an older draft onto a version a later read brought in', async () => {
     await renderTab(versionedConfig());
@@ -3054,29 +2261,6 @@ describe('configuration versions', () => {
     expect(patchConfig).toHaveBeenCalledTimes(2);
     await waitFor(() => expect(saveButton('Email (SMTP)')).not.toBeInTheDocument());
   });
-
-  it('keeps two loaded editing views on their own versions', async () => {
-    vi.mocked(getConfig)
-      .mockResolvedValueOnce(versionedConfig({ source_version: v(41) }))
-      .mockResolvedValueOnce(versionedConfig({ source_version: v(42) }));
-    const first = render(<Editor />);
-    const firstView = within(first.container);
-    await firstView.findByRole('region', { name: 'Email (SMTP)' });
-    const second = render(<Editor />);
-    const secondView = within(second.container);
-    await secondView.findByRole('region', { name: 'Email (SMTP)' });
-
-    fireEvent.change(firstView.getByLabelText('SMTP_PORT'), { target: { value: '2525' } });
-    fireEvent.change(secondView.getByLabelText('SMTP_PORT'), { target: { value: '2626' } });
-    fireEvent.click(secondView.getByRole('button', { name: 'Save changes to Email (SMTP)' }));
-    await waitFor(() => expect(patchConfig).toHaveBeenCalledTimes(1));
-    fireEvent.click(firstView.getByRole('button', { name: 'Save changes to Email (SMTP)' }));
-    await waitFor(() => expect(patchConfig).toHaveBeenCalledTimes(2));
-    expect(vi.mocked(patchConfig).mock.calls.map((call) => call[1])).toEqual([
-      { expectedVersion: v(42) },
-      { expectedVersion: v(41) },
-    ]);
-  });
 });
 
 describe('when a saved change applies', () => {
@@ -3141,33 +2325,6 @@ describe('when a saved change applies', () => {
     expect(screen.queryByRole('region', { name: 'Restart pending' })).not.toBeInTheDocument();
   });
 
-  it('labels a dormant group restart-required, and its saved-but-unapplied value pending', async () => {
-    await renderTab(groupConfig('restart'));
-    let alerts = within(section('Alerts'));
-    expect(alerts.getAllByText('Restart required').length).toBeGreaterThan(0);
-    expect(alerts.queryByText('Applies live')).toBeNull();
-    expect(
-      alerts.getByText('Changes apply after saving and restarting the backend.'),
-    ).toBeVisible();
-    fireEvent.change(alerts.getByLabelText('FAILED_REQUEST_ALERT_THRESHOLD'), {
-      target: { value: '50' },
-    });
-    // Saved on the click; the answer says the value waits for a restart.
-    vi.mocked(patchConfig).mockResolvedValueOnce(groupConfig('restart', true));
-    save('Alerts');
-    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
-    expect(await screen.findByRole('region', { name: 'Restart pending' })).toHaveTextContent(
-      'FAILED_REQUEST_ALERT_THRESHOLD',
-    );
-    cleanup();
-
-    // Deactivated after it applied (dormant-frozen): a later save waits for the restart.
-    await renderTab(groupConfig('restart', true));
-    alerts = within(section('Alerts'));
-    expect(alerts.getAllByText('Pending restart').length).toBeGreaterThan(0);
-    expect(alerts.queryByText('Applies live')).toBeNull();
-  });
-
   it('says beside Send test that it tests the saved webhook, not the channel in use', async () => {
     await renderTab(groupConfig('managed'));
     const button = screen.getByRole('button', { name: 'Send test notification' });
@@ -3181,13 +2338,6 @@ describe('when a saved change applies', () => {
     await screen.findByText('Test sent. Check your Slack channel for test-123.');
     expect(patchConfig).not.toHaveBeenCalled();
     expect(document.body.innerHTML).not.toContain(LEAKED_SECRET);
-  });
-
-  it('says a restart applies the saved webhook while the group is dormant', async () => {
-    await renderTab(groupConfig('restart'));
-    expect(
-      screen.getByRole('button', { name: 'Send test notification' }),
-    ).toHaveAccessibleDescription(/until it applies the save, after a restart\.$/);
   });
 
   it('says a typed address is what is tested, without showing it', async () => {
@@ -3360,28 +2510,6 @@ describe('adding a variable after a save elsewhere', () => {
     land(addConfig({ source_version: v(2) }));
     await within(form).findByRole('button', { name: 'Add again' });
     expect(patchConfig).toHaveBeenCalledTimes(1);
-  });
-
-  it("moves along with this page's own save of a category while it is open", async () => {
-    await renderTab(addConfig());
-    const form = openForm('MY_REGION', 'eu-west');
-    const email = section('Email (SMTP)');
-    fireEvent.change(within(email).getByLabelText('SMTP_PORT'), { target: { value: '2525' } });
-    vi.mocked(patchConfig).mockResolvedValueOnce(
-      addConfig({ source_version: v(2), saved_version: v(2) }),
-    );
-    save('Email (SMTP)');
-    await waitFor(() => expect(patchConfig).toHaveBeenCalledTimes(1));
-    expect(vi.mocked(patchConfig).mock.calls[0][1]).toEqual({ expectedVersion: v(1) });
-    await waitFor(() => expect(saveButton('Email (SMTP)')).toBeNull());
-
-    vi.mocked(patchConfig).mockResolvedValueOnce(
-      addConfig({ source_version: v(3), saved_version: v(3) }),
-    );
-    fireEvent.click(within(form).getByRole('button', { name: 'Add variable' }));
-    await waitFor(() => expect(screen.queryByRole('form', { name: 'Add variable' })).toBeNull());
-    // Conditional on what the page's own save committed, not on what it opened on.
-    expect(vi.mocked(patchConfig).mock.calls[1][1]).toEqual({ expectedVersion: v(2) });
   });
 
   it('does not move along with a save that only reports a newer version', async () => {

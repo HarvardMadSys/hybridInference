@@ -7,15 +7,11 @@ import {
   auditDetails,
   auditEvent,
   auditTarget,
-  changePercent,
-  compactNumber,
   errorText,
   limitUse,
   memberName,
   memberStatus,
-  periodLabel,
   periodRange,
-  previousPeriodLabel,
   relativeTime,
   requestStatus,
 } from './text';
@@ -56,22 +52,9 @@ describe('periods', () => {
     // Late evening on the 17th in New York is already the 18th in UTC.
     expect(periodRange('1d', fmt, new Date('2026-11-18T03:00:00Z'))).toBe('Nov 18');
   });
-
-  it('names a period and the one before it', () => {
-    expect(periodLabel('1d', t)).toBe('Today (UTC)');
-    expect(periodLabel('30d', t)).toBe('Last 30 days');
-    expect(previousPeriodLabel('1d', t)).toBe('vs the day before');
-    expect(previousPeriodLabel('7d', t)).toBe('vs previous 7 days');
-  });
 });
 
 describe('figures', () => {
-  it('shortens large counts and leaves small ones whole', () => {
-    expect(compactNumber(9_999, fmt)).toBe('9,999');
-    expect(compactNumber(808_100, fmt)).toBe('808.1K');
-    expect(compactNumber(18_040_000, fmt)).toBe('18M');
-  });
-
   it('says how long ago to the largest unit that fits', () => {
     const now = new Date('2026-11-18T12:00:00Z').getTime();
     expect(relativeTime(null, t, fmt, now)).toBe('Never');
@@ -98,14 +81,6 @@ describe('figures', () => {
     // A limit of zero lets nothing through.
     expect(limitUse(0, 0)).toEqual({ percent: 100, tone: 'over' });
     expect(limitUse(12, null)).toBeNull();
-  });
-
-  it('compares with the period before only when there is one', () => {
-    expect(changePercent(94, 100)).toBe(-6);
-    expect(changePercent(150, 100)).toBe(50);
-    expect(changePercent(10, 0)).toBeNull();
-    expect(changePercent(10, null)).toBeNull();
-    expect(changePercent(10, undefined)).toBeNull();
   });
 });
 

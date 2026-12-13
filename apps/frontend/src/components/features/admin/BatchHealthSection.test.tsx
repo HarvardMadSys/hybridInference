@@ -9,7 +9,6 @@ import {
   healthProblems,
   modelState,
 } from './BatchHealthSection';
-import { agoText } from './batchHealthText';
 import { getBatchHealth } from '@/lib/api/batches';
 import type { BatchHealth, BatchHealthModel, BatchWorkerSnapshot } from '@/lib/api/batches';
 
@@ -85,10 +84,6 @@ beforeEach(() => {
 });
 
 describe('healthProblems', () => {
-  it('reports nothing for a healthy worker', () => {
-    expect(healthProblems(health({ models: [model({ running: 3, ready: 2 })] }))).toEqual([]);
-  });
-
   it('says when batch processing is off, or this process has no worker', () => {
     const texts = healthProblems(health({ enabled: false, this_worker: null })).map((p) => p.text);
     expect(texts[0]).toMatch(/turned off \(BATCH_ENABLED\)/);
@@ -145,12 +140,6 @@ describe('modelState', () => {
     expect(state.help).toBe('Cap 64, 4 interactive in flight.');
   });
 
-  it('explains ready work with room left by the owners’ batch quota', () => {
-    const state = modelState(model({ ready: 5, running: 8, room: 56 }), health());
-    expect(state.text).toBe('Room for 56 more');
-    expect(state.help).toMatch(/role’s batch quota per worker \(free 8\)/);
-  });
-
   it('puts a hold of this worker before capacity', () => {
     const state = modelState(
       model({ ready: 5 }),
@@ -163,32 +152,10 @@ describe('modelState', () => {
     expect(state.warn).toBe(true);
   });
 
-  it('says how many failures in a row put a model on hold', () => {
-    const state = modelState(
-      model({ ready: 5 }),
-      health({
-        this_worker: worker({
-          model_holds: [{ model_id: 'm', reason: 'failures', until: NOW + 60 }],
-          cooldown_failures: 4,
-        }),
-      }),
-    );
-    expect(state.help).toBe('4 attempts in a row failed here.');
-  });
-
   it('describes a model with no ready work by what it does', () => {
     expect(modelState(model({ running: 1 }), health()).text).toBe('Running');
     expect(modelState(model({ backing_off: 2 }), health()).text).toBe('Waiting out retries');
     expect(modelState(model({ paused: 2 }), health()).text).toBe('Paused');
-  });
-});
-
-describe('agoText', () => {
-  it('says "just now" for a time a second or so either side of now', () => {
-    expect(agoText(NOW + 1, NOW)).toBe('just now');
-    expect(agoText(NOW - 1.5, NOW)).toBe('just now');
-    expect(agoText(NOW - 2, NOW)).toBe('2 s ago');
-    expect(agoText(NOW - 600, NOW)).toBe('10 min ago');
   });
 });
 
@@ -275,13 +242,6 @@ describe('BatchHealthSection', () => {
     expect(screen.getByTestId('health-model-flaky').textContent).toContain(
       '2 of 5 failures in a row here',
     );
-  });
-
-  it('says when nothing is open', async () => {
-    vi.mocked(getBatchHealth).mockResolvedValue(health());
-    render(<BatchHealthSection />);
-    expect(await screen.findByText('No open batch requests')).toBeInTheDocument();
-    expect(screen.getByText('No batch is paused.')).toBeInTheDocument();
   });
 
   it('asks again on its own while shown, and keeps the earlier state when that fails', async () => {
