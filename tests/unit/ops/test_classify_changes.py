@@ -220,6 +220,17 @@ def test_router_tutorial_reruns_the_contract_it_documents() -> None:
     assert result.full is False
 
 
+def test_routing_guide_reruns_the_demo_it_documents() -> None:
+    # ROUTING.md states the RouteWise demo's commands, ports and replies, and
+    # backend tests pin them. As plain docs a ROUTING.md-only change would skip
+    # those tests, so it takes the backend path like the router tutorial.
+    result = classify(["ROUTING.md"])
+
+    assert _true_categories(result) == {"backend", "python_tests"}
+    assert result.docker_matrix() == ["backend"]
+    assert result.full is False
+
+
 @pytest.mark.parametrize(
     "path",
     [

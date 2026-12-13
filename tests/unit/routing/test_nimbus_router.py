@@ -11,8 +11,10 @@ import asyncio
 import json
 import logging
 import math
+import re
 import time
 from dataclasses import replace
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -1144,3 +1146,21 @@ def test_route_problems_rejects_resource_provider_type_on_admission_route(provid
     router = build_router("nimbus", {"cloud_ttft": CLOUD_TTFT})
     with pytest.raises(NimbusRoutingError, match="cannot use quota or concurrency"):
         router.attach_route_table(_fixed(process, cloud), model_scope={MODEL})
+
+
+def _nimbus_catalog_example(path: Path) -> dict[str, Any]:
+    """Return the one ``router: nimbus`` JSON example a Markdown page shows."""
+    blocks = re.findall(r"```json\n(.*?)\n```", path.read_text(), flags=re.DOTALL)
+    examples = [json.loads(b) for b in blocks if '"router": "nimbus"' in b]
+    assert len(examples) == 1, f"{path.name} should show one router: nimbus example"
+    return examples[0]
+
+
+def test_routing_page_nimbus_example_matches_the_routing_guide() -> None:
+    """ROUTING.md repeats the guide's catalog entry; the two must not drift apart."""
+    repo = Path(__file__).resolve().parents[3]
+    page = _nimbus_catalog_example(repo / "ROUTING.md")
+    guide = _nimbus_catalog_example(repo / "docs" / "operator" / "routing.md")
+
+    assert page == guide
+    validate_router_config("nimbus", page["models"][0]["router_params"])
