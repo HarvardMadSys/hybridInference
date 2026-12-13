@@ -25,7 +25,7 @@ service.
 
 ## Why HybridInference
 
-- **Cost-aware routing.** [RouteWise](#routewise), from our EuroSys '27 paper,
+- **Cost-aware routing.** [RouteWise](ROUTING.md#start-routewise), from our EuroSys '27 paper,
   picks a provider for each request by price and measured time-to-first-token,
   within a budget you set with one knob. When the first choice looks slow, it
   can send a hedged backup.
@@ -34,7 +34,7 @@ service.
   across local and remote routes.
   [Queue-wait offload](docs/operator/routing.md#queue-wait-offload) sends a
   request to the cloud only when your servers can't start it in time;
-  [Nimbus admission](docs/operator/routing.md#nimbus-admission) lets a process
+  [Nimbus admission](ROUTING.md#enable-nimbus) lets a process
   beside the engine decide which requests it takes.
 - **Both major APIs.** OpenAI's Chat Completions, Completions,
   [Responses](docs/user/api.md#the-responses-api) and Embeddings, plus
@@ -111,8 +111,13 @@ docker logs hybridinference-example-backend 2>&1 | grep 'setup code'
 ```
 
 Create the administrator. The password needs at least eight characters, with
-an uppercase letter, a lowercase letter and a number. Then create an API key, or
-open **Chat**: the model always replies `RUNNABLE_EXAMPLE_OK`. Run
+an uppercase letter, a lowercase letter and a number. The next step,
+**Configure**, lists the deployment's settings, already filled in for the
+example: press **Save and continue**, or skip it, since you can't come back to
+this page later and every setting is also in **Admin**.
+
+Then create an API key under **API Keys**, or open **Chat** and send a message
+with Ctrl+Enter: the model always replies `RUNNABLE_EXAMPLE_OK`. Run
 `make demo-down DISTRIBUTION=example` to stop; the database volume is kept.
 
 A gateway starts with no models and shows **Ask admin to configure** until you
@@ -149,63 +154,18 @@ curl localhost:8080/v1/chat/completions \
   -d '{"model": "llama-3.1-8b", "messages": [{"role": "user", "content": "hi"}]}'
 ```
 
-## RouteWise
+## Hybrid Routing
 
-`router: fixed` splits traffic by the weights you choose. `router: routewise`
-solves a small cost-budgeted linear program for each request, over every
-provider that can serve the model, using their prices and the time-to-first-token
-it has measured from each. It samples that solution to pick a provider, and can
-send a hedged backup when the primary looks unlikely to meet the latency target.
-One knob, `budget_alpha`, ranges from "never spend more than the cheapest
-provider" to "spend up to the most expensive one if it buys latency".
+The Quickstart uses the default `fixed` router, which splits traffic by the
+weights you choose. [ROUTING.md](ROUTING.md) turns on the two routers that
+decide request by request between your GPUs and the cloud:
 
-The algorithm is the MIT-licensed
-[`llm-routewise`](https://github.com/HarvardMadSys/RouteWise) library
-([documentation](https://harvardmadsys.github.io/RouteWise/)). It does no
-network I/O and reads no credentials, so any application can use it. This
-repository adds adapters, credentials, dispatch, health tracking, hedged
-execution and accounting.
-
-### Try it
-
-Two copies of the example's fake provider play two providers of one model.
-Premium answers at once and costs more; budget is cheap and starts 400 ms
-later. You need no account or database.
-
-```bash
-F=distributions/example/fixtures/fake-openai-provider/server.py
-uv run python $F --port 18351 --response-text ROUTED_TO_PREMIUM &
-uv run python $F --port 18352 --response-text ROUTED_TO_BUDGET --ttft-delay-ms 400 &
-
-PYTHONPATH=apps/backend \
-  MODEL_CATALOG="$(cat config/examples/models.routewise.json)" \
-  ROUTING_POLICY="$(cat config/examples/routing.minimal.json)" \
-  DB_ENABLED=false USER_AUTH_ENABLED=false \
-  uv run uvicorn serving.servers.app:app --no-proxy-headers --port 8080
-```
-
-After about ten seconds, once both endpoints are measured, ask from another
-terminal. The reply names the provider RouteWise picked:
-
-```bash
-curl localhost:8080/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{"model": "routewise-demo", "messages": [{"role": "user", "content": "hi"}]}'
-```
-
-The example sets `budget_alpha: 0.0`, so every reply is `ROUTED_TO_BUDGET`.
-Set it to `1.0` in `config/examples/models.routewise.json`, restart, and wait
-another ten seconds, because the restart discards the measurements. Every reply
-then becomes `ROUTED_TO_PREMIUM`: the wider budget buys the 400 ms. Stop the
-fake providers when you're done (they hold ports 18351 and 18352):
-
-```bash
-pkill -f fake-openai-provider/server.py
-```
-
-Every option is listed in
-[`config/examples/routewise-options.md`](config/examples/routewise-options.md),
-and the [routing guide](docs/operator/routing.md#routewise) explains them.
+- **[Start RouteWise](ROUTING.md#start-routewise)**: a runnable demo in which
+  RouteWise picks between a cheap, slow provider and a fast, expensive one, and
+  how to use it for a real model.
+- **[Enable Nimbus](ROUTING.md#enable-nimbus)**: put an admission process in
+  front of your engine, give the model `router: nimbus`, and send what the
+  engine declines to the cloud.
 
 ## Documentation
 
@@ -218,6 +178,7 @@ and the [routing guide](docs/operator/routing.md#routewise) explains them.
 |---|---|
 | Follow the tutorial through to a local vLLM, SGLang, or Ollama server | [Full tutorial](docs/operator/router-tutorial.md) |
 | Run your own gateway against real providers | [Installation](docs/operator/installation.md) |
+| Start RouteWise or enable Nimbus | [ROUTING.md](ROUTING.md) |
 | Understand how a request becomes a routing decision | [Architecture](docs/developer/architecture.md) |
 | Add a model, a local server, or a new provider | [Adding a New Model](docs/operator/adding-models.md) |
 | Operate one in production | [Deployment Guide](docs/operator/deployment.md) |
