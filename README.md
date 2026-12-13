@@ -34,8 +34,8 @@ service.
   across local and remote routes.
   [Queue-wait offload](docs/operator/routing.md#queue-wait-offload) sends a
   request to the cloud only when your servers can't start it in time;
-  [Nimbus admission](docs/operator/routing.md#nimbus-admission) lets the engine
-  decide what it takes.
+  [Nimbus admission](docs/operator/routing.md#nimbus-admission) lets a process
+  beside the engine decide which requests it takes.
 - **Both major APIs.** OpenAI's Chat Completions, Completions,
   [Responses](docs/user/api.md#the-responses-api) and Embeddings, plus
   [Anthropic's Messages API](docs/user/api.md#anthropics-messages-api). Most
@@ -58,7 +58,8 @@ service.
   Users see only their own answers and bills. Outside researchers can propose
   experiments through the [research platform](docs/operator/research-platform.md);
   only an administrator can start one.
-- **Accounts for a whole university.** Approvals, daily quotas,
+- **Accounts for a whole university.** Approvals and suspensions, daily
+  quotas, per-user concurrency limits, model access controls,
   [organizations](docs/operator/organizations.md) with
   [single sign-on](docs/operator/sso.md) and their own spend limits, and
   [OpenInfra](docs/operator/openinfra.md), a public page of live metrics from
@@ -211,7 +212,7 @@ and the [routing guide](docs/operator/routing.md#routewise) explains them.
 **[doc.hybridinference.org](https://doc.hybridinference.org/)**, also in
 [Simplified Chinese](https://doc.hybridinference.org/zh_CN/), has guides for
 [users](docs/user/index.md), [operators](docs/operator/index.md) and
-[developers](docs/developer/index.md). Its sources are in [`docs/`](docs/).
+[developers](docs/developer/index.md). Edit its sources in [`docs/`](docs/), not a copy.
 
 | If you want to | Start here |
 |---|---|
@@ -254,7 +255,8 @@ appear at [EuroSys '27](https://2027.eurosys.org/):
 ## Provider Terms
 
 You connect providers with your own credentials. This project ships none, so
-each provider's terms bind you, not the gateway. Many subscription and
+each provider's terms bind you, not the gateway. Read them before you add a
+route. Many subscription and
 coding-plan tiers are licensed for individual personal use and forbid
 reselling, sharing or otherwise redistributing their capacity. The gateway will
 let you configure such a route, but that doesn't make it permitted. Route a
