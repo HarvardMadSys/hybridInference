@@ -117,8 +117,9 @@ example: press **Save and continue**, or skip it, since you can't come back to
 this page later and every setting is also in **Admin**.
 
 Then create an API key under **API Keys**, or open **Chat** and send a message
-with Ctrl+Enter: the model always replies `RUNNABLE_EXAMPLE_OK`. Run
-`make demo-down DISTRIBUTION=example` to stop; the database volume is kept.
+with Ctrl+Enter (Cmd+Enter on macOS): the model always replies
+`RUNNABLE_EXAMPLE_OK`. Run `make demo-down DISTRIBUTION=example` to stop; the
+database volume is kept.
 
 A gateway starts with no models and shows **Ask admin to configure** until you
 [add providers and routes](docs/operator/configuration.md#runtime-configuration-from-the-admin-console).

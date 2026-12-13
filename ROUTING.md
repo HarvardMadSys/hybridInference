@@ -80,7 +80,9 @@ mind:
   Turn on its latency prober (`routewise_probe_enabled: true`, off by default)
   for a new deployment, as the example does.
 - Weights don't split traffic: every route with a weight above `0` is a full
-  candidate. Set a weight to `0` to leave a route out.
+  candidate, so a 1% canary becomes a peer. Set a weight to `0` to leave a
+  route out; the console won't switch a model with such a canary to
+  `routewise`.
 - `/admin/routewise/model-settings` changes a running model's settings, such
   as `budget_alpha`, without a restart.
 
