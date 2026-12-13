@@ -1,28 +1,81 @@
-# HybridInference
+<p align="center">
+  <a href="https://seas.harvard.edu/"><img src=".github/images/harvard-seas.svg" width="343" height="114" alt="Harvard John A. Paulson School of Engineering and Applied Sciences" /></a>
+</p>
 
-HybridInference is an open-source, self-hosted LLM gateway for serving local
-models and external model APIs to a team. It is developed by the
-[Harvard MadSys Lab](https://juncheng.seas.harvard.edu/) at Harvard SEAS.
+<h1 align="center">HybridInference</h1>
+
+<p align="center">
+  <b>One gateway for your own GPUs and every model API, routed for cost and latency.</b>
+</p>
 
 <p align="center">
 <a href="https://demo.hybridinference.org/"><b>Live Demo</b></a> |
 <a href="https://doc.hybridinference.org/"><b>Documentation</b></a> |
+<a href="#citation"><b>Paper (EuroSys '27)</b></a> |
 <a href="https://join.slack.com/t/hybridinference/shared_invite/zt-4a6csrbu8-JgrTHo_CgcK6G0FnejGwfw"><b>Join Slack</b></a>
 </p>
 
-## Who It's For
+HybridInference is an open-source, self-hosted LLM gateway for labs, companies
+and universities. It serves models on your own GPUs (vLLM, SGLang, Ollama)
+and from remote providers (DeepSeek, Zhipu, OpenRouter, Anthropic, Gemini and
+others) to your members behind one API, with accounts, quotas and an admin
+console. It is developed by the
+[Harvard MadSys Lab](https://juncheng.seas.harvard.edu/) at Harvard SEAS and
+runs [FreeInference](https://freeinference.org/), Harvard SEAS's free
+inference service.
 
-Labs and teams that serve LLMs to their members from their own GPUs, external
-APIs, or both:
+## What Makes It Different
 
-- [RouteWise](#routewise) picks a provider for each request by price and
-  measured time-to-first-token, within a cost budget you set.
-- One OpenAI-compatible endpoint covers vLLM, SGLang, Ollama and remote
-  providers, with several routes per model, weighted traffic splits and
-  health-aware fallback.
-- Users manage API keys and see their usage in a dashboard, and each
-  OpenAI-compatible response states what the request cost and how much of their
-  quota is left; admins run the gateway from an [admin console](#admin-console).
+- **Routing that weighs cost against latency.** [RouteWise](#routewise), from
+  our EuroSys '27 paper, picks a provider for each request by price and
+  measured time-to-first-token, within a budget you set with one knob. It can
+  also send a hedged backup when the first choice looks slow.
+- **Your GPUs first, the cloud when they're busy.** Several routes per model,
+  local and remote, with weighted splits, health-aware fallback and
+  [session affinity](docs/operator/routing.md#session-affinity) that keeps a
+  conversation on its warm cache.
+  [Queue-wait offload](docs/operator/routing.md#queue-wait-offload) sends a
+  request to the cloud only when your own servers can't start it in time.
+  [Nimbus admission](docs/operator/routing.md#nimbus-admission) lets a process
+  beside the engine decide which requests it takes.
+- **One endpoint, both major APIs.** The gateway speaks OpenAI's Chat
+  Completions, Completions, [Responses](docs/user/api.md#the-responses-api) and
+  Embeddings APIs and
+  [Anthropic's Messages API](docs/user/api.md#anthropics-messages-api), so
+  most SDKs and tools work unchanged, including
+  [Claude Code](docs/user/claude-code-setup.md).
+- **Every answer says what it cost.** Each OpenAI-compatible response reports
+  the request's cost and the
+  [quota left](docs/user/api.md#what-the-gateway-adds-to-a-response) on the
+  caller's key, project or account.
+- **Batch inference that yields to people.**
+  [Batches](docs/user/batches.md) follow OpenAI's Batch API. By default they
+  run only on servers you host, and they give way to interactive traffic. They
+  can also borrow [lab GPUs](docs/operator/batches.md#lab-machines) that their
+  owners take back at will, and
+  [wait for cluster jobs](docs/operator/add-local-model.md#showing-the-queue-in-the-admin-console)
+  that start models on demand.
+- **Try changes on real traffic, invisibly.**
+  [Experiments](docs/operator/experiments.md) replay a sample of requests
+  in shadow against a new engine, model, router or prompt, and compare
+  latency, success and cost side by side. Users get only their own answers and
+  bills. Outside researchers can propose experiments through the
+  [research platform](docs/operator/research-platform.md), and only an
+  administrator starts one.
+- **Built to serve a whole university.** Accounts, approvals, daily quotas,
+  [organizations](docs/operator/organizations.md) with
+  [single sign-on](docs/operator/sso.md) and their own spend limits, and
+  [OpenInfra](docs/operator/openinfra.md), a public page with live metrics
+  from your GPU fleet.
+
+## See It Running
+
+The [live demo](https://demo.hybridinference.org/) runs both consoles, as
+FreeInference deploys them, with invented data and no model behind them. No
+sign-up is needed:
+[open the admin console](https://demo.hybridinference.org/auth/demo/admin)
+(read-only) or
+[open a user's dashboard](https://demo.hybridinference.org/auth/demo/user).
 
 ## Admin Console
 
@@ -35,14 +88,6 @@ Provider pages show availability, latency and generation speed, with endpoint
 probes. Request logs show the user, provider, errors, token usage, cost,
 first-token latency, cached tokens and, for RouteWise, whether a backup request
 was sent and won.
-
-To look around without installing anything, open the
-[live demo](https://demo.hybridinference.org/). It runs both consoles, as
-FreeInference deploys them, with invented data and no model behind them.
-[One click](https://demo.hybridinference.org/auth/demo/admin) opens the
-read-only admin console, and
-[another](https://demo.hybridinference.org/auth/demo/user) opens a user's
-dashboard.
 
 A fresh gateway starts with no models and shows **Ask admin to configure**. It
 reads no model, routing, alert, distribution or branding files; a deployment
