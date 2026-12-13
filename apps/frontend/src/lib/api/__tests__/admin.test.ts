@@ -39,6 +39,7 @@ import {
   listBatchModelLimits,
   updateBatchModelLimit,
   listAdminOrganizations,
+  listRecentRequests,
   listUsers,
   deleteExperiment,
   getExperiment,
@@ -121,6 +122,41 @@ describe('the organization of an account, in the Users tab', () => {
     // The names alone: the filter needs no member, connection or spend.
     expect(String(fetchMock.mock.calls[0][0])).toContain('/admin/organizations/names');
     expect(organizations).toEqual([{ id: 'o-1', name: 'Example University', member_count: 3 }]);
+  });
+});
+
+describe('recent requests client', () => {
+  const ok = (body: unknown) =>
+    new Response(JSON.stringify(body), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+
+  it('asks for one account by its exact id, apart from the search', async () => {
+    fetchMock.mockImplementation(async () => ok({ requests: [], total: 0, limit: 25, offset: 0 }));
+
+    await listRecentRequests(
+      25,
+      0,
+      undefined,
+      undefined,
+      'all',
+      undefined,
+      undefined,
+      undefined,
+      false,
+      {},
+      null,
+      'user-1',
+    );
+    await listRecentRequests(25, 0, 'ada');
+
+    const query = (call: number) =>
+      new URL(String(fetchMock.mock.calls[call][0]), 'http://console.test').searchParams;
+    expect(query(0).get('account_id')).toBe('user-1');
+    expect(query(0).has('user_id')).toBe(false);
+    expect(query(1).get('user_id')).toBe('ada');
+    expect(query(1).has('account_id')).toBe(false);
   });
 });
 

@@ -269,6 +269,7 @@ async def get_api_key_detail(
     requests_today = 0
     requests_month = 0
     models_used: list[str] = []
+    models_used_capped = False
     last_request_at = None
 
     if log_store:
@@ -278,6 +279,7 @@ async def get_api_key_detail(
         requests_today = key_usage.get("today", {}).get("requests", 0)
         requests_month = key_usage.get("this_month", {}).get("requests", 0)
         models_used = key_usage.get("models_used", [])
+        models_used_capped = bool(key_usage.get("models_used_capped", False))
         last_request_at = key_usage.get("last_request_at")
 
     # As enforcement reads them: only NULL is unset, and a quota of 0 refuses
@@ -322,6 +324,7 @@ async def get_api_key_detail(
             ),
         },
         models_used=models_used,
+        models_used_capped=models_used_capped,
         last_request_at=last_request_at,
     )
 

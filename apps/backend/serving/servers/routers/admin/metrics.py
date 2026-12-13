@@ -57,7 +57,7 @@ from serving.servers.routers.admin._common import (
     resolve_request_source_filter,
 )
 from serving.servers.routers.admin._refreshing_cache import RefreshingResult
-from serving.storage import admin_view_results, perf_metrics_index
+from serving.storage import account_rows, admin_view_results, perf_metrics_index
 from serving.storage.utils import coerce_json_object
 from serving.utils.logging import get_logger
 
@@ -870,6 +870,7 @@ def _build_recent_requests_filters(
     *,
     days: int,
     user_id: str | None = None,
+    account_id: str | None = None,
     session_id: str | None = None,
     model_id: str | None = None,
     status_code: int | None = None,
@@ -924,6 +925,14 @@ def _build_recent_requests_filters(
             f"OR {login_name} ILIKE '%' || ${idx} || '%' ESCAPE '\\')"
         )
         needs_user_join = True
+
+    if account_id:
+        # Exact, unlike the substring search above: one account's requests, as
+        # Admin → Users lists them for the account it shows. A range of
+        # ``idx_api_logs_user_cost``, where the search can use no index and
+        # reads every account's rows of the lookback until it has a page.
+        params.append(account_id)
+        clauses.append(f"l.user_id = ${len(params)}")
 
     if session_id:
         # Exact match, and on the column rather than ``metadata->>'session_id'``:
@@ -1023,6 +1032,7 @@ async def admin_list_recent_requests(
     offset: int = 0,
     days: int = 7,
     user_id: str | None = None,
+    account_id: str | None = None,
     session_id: str | None = None,
     model_id: str | None = None,
     status_code: int | None = None,
@@ -1048,6 +1058,11 @@ async def admin_list_recent_requests(
     - offset: Pagination offset
     - days: Lookback window in days (default: 7, clamped to [1, 90])
     - user_id: Filter by user ID, name, or email (substring match)
+    - account_id: Filter to one account's requests (exact match on
+      ``api_logs.user_id``), newest first, ties broken by cost: Admin → Users
+      lists an account's requests by it. Without an exact session or batch, the
+      page is read through the account's own rows only
+      (:mod:`serving.storage.account_rows`), however the planner estimates it
     - session_id: Filter to one session (exact match on ``api_logs.session_id``)
     - model_id: Filter by model ID
     - status_code: Filter by HTTP status code
@@ -1083,6 +1098,7 @@ async def admin_list_recent_requests(
     where_clauses, params, needs_user_join = _build_recent_requests_filters(
         days=days,
         user_id=user_id,
+        account_id=account_id,
         session_id=session_id,
         model_id=model_id,
         status_code=status_code,
@@ -1094,6 +1110,14 @@ async def admin_list_recent_requests(
         end_time=end_time,
     )
     where_sql = "WHERE " + " AND ".join(where_clauses)
+    # One account's page is read through that account's rows alone, newest
+    # first. Left to its estimates, the planner walks the timestamp index across
+    # every account's rows of the lookback for an account with few recent
+    # requests, or one its statistics count as heavy: the panel of such an
+    # account took the general pool's minute and then failed. An exact session
+    # or batch has its own, narrower index, and keeps the planner's choice.
+    by_account = bool(account_id) and not session_id and not batch_id
+    order_sql = account_rows.newest_first("l") if by_account else "l.timestamp DESC"
 
     # Only join users when a filter needs it — u.user_name/u.email are only
     # referenced by the user predicate, and api_logs is high-volume so the join
@@ -1153,13 +1177,17 @@ async def admin_list_recent_requests(
             FROM api_logs l
             LEFT JOIN users u ON u.id = l.user_id
             {where_sql}
-            ORDER BY l.timestamp DESC
+            ORDER BY {order_sql}
             LIMIT ${limit_idx} OFFSET ${offset_idx}
             """
 
     async def _fetch_page() -> list[Any]:
         async with db_logger.pool.acquire() as conn:
-            return await conn.fetch(page_sql, *params, limit + 1, offset)
+            if not by_account:
+                return await conn.fetch(page_sql, *params, limit + 1, offset)
+            async with conn.transaction(readonly=True):
+                await conn.execute(account_rows.NEWEST_FIRST_READ_SETTINGS)
+                return await conn.fetch(page_sql, *params, limit + 1, offset)
 
     total: int | None
     if cached is not None:
