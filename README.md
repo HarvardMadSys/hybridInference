@@ -77,25 +77,22 @@ sign-up is needed:
 (read-only) or
 [open a user's dashboard](https://demo.hybridinference.org/auth/demo/user).
 
-## Admin Console
+## Trusted by Industry and Research
 
-Admins approve or suspend accounts, set daily quotas and per-user concurrency
-limits, and restrict model access. Provider credentials, model routes, routing
-weights, RouteWise settings and the gateway's own settings (SMTP, proxy trust,
-alerting and the rest) are edited in the console and stored in PostgreSQL, so a
-deployment's environment holds little more than its database connection.
-Provider pages show availability, latency and generation speed, with endpoint
-probes. Request logs show the user, provider, errors, token usage, cost,
-first-token latency, cached tokens and, for RouteWise, whether a backup request
-was sent and won.
+HybridInference runs production inference services for AI labs, enterprises
+and universities.
 
-A fresh gateway starts with no models and shows **Ask admin to configure**. It
-reads no model, routing, alert, distribution or branding files; a deployment
-upgrading from old YAML files stores their settings in Admin, as
-[the upgrade notes](docs/operator/configuration.md#model-and-routing-documents-in-the-database)
-describe.
+<p>
+  <a href="https://freeinference.org/"><img src=".github/images/freeinference.svg" width="232" height="92" alt="FreeInference at Harvard SEAS" /></a>
+  &nbsp;
+  <a href="https://freeinference.qq.com/"><img src=".github/images/tencent-freeinference.svg" width="232" height="92" alt="Tencent FreeInference (腾讯公益推理平台)" /></a>
+</p>
 
 ## Quickstart
+
+There are two ways to start: the whole gateway with both consoles in Docker,
+against a simulated provider, or the backend alone against real models through
+OpenRouter.
 
 ### Gateway with the Web and Admin Consoles
 
@@ -169,30 +166,23 @@ curl localhost:8080/v1/chat/completions \
   -d '{"model": "llama-3.1-8b", "messages": [{"role": "user", "content": "hi"}]}'
 ```
 
-## Start Here
+## Admin Console
 
-The documentation is at
-**[doc.hybridinference.org](https://doc.hybridinference.org/)**
-(also in [Simplified Chinese](https://doc.hybridinference.org/zh_CN/)). Edit
-its sources in [`docs/`](docs/), not a copy. It has three guides:
-[users](docs/user/index.md) of a gateway, [operators](docs/operator/index.md)
-who run one and [developers](docs/developer/index.md) who change its code.
+Admins approve or suspend accounts, set daily quotas and per-user concurrency
+limits, and restrict model access. Provider credentials, model routes, routing
+weights, RouteWise settings and the gateway's own settings (SMTP, proxy trust,
+alerting and the rest) are edited in the console and stored in PostgreSQL, so a
+deployment's environment holds little more than its database connection.
+Provider pages show availability, latency and generation speed, with endpoint
+probes. Request logs show the user, provider, errors, token usage, cost,
+first-token latency, cached tokens and, for RouteWise, whether a backup request
+was sent and won.
 
-| If you want to | Start here |
-|---|---|
-| Follow the tutorial through to a local vLLM, SGLang, or Ollama server | [Quickstart](docs/operator/router-tutorial.md) |
-| Run your own gateway against real providers | [Installation](docs/operator/installation.md) |
-| Understand how a request becomes a routing decision | [Architecture](docs/developer/architecture.md) |
-| Add a model, a local server, or a new provider | [Adding a New Model](docs/operator/adding-models.md) |
-| Operate one in production | [Deployment Guide](docs/operator/deployment.md) |
-| Follow changing Kubernetes proxy Pod addresses | [Proxy discovery deployment guide](deploy/kubernetes/proxy-discovery/README.md) |
-| Report a bug, request a feature, or work on the codebase | [Contributing](docs/developer/contributing.md) |
-
-Report bugs and ask questions in the
-[issue tracker](https://github.com/HarvardMadSys/hybridInference/issues);
-development discussion happens on
-[Slack](https://join.slack.com/t/hybridinference/shared_invite/zt-4a6csrbu8-JgrTHo_CgcK6G0FnejGwfw).
-Report security issues privately, as [SECURITY.md](SECURITY.md) describes.
+A fresh gateway starts with no models and shows **Ask admin to configure**. It
+reads no model, routing, alert, distribution or branding files; a deployment
+upgrading from old YAML files stores their settings in Admin, as
+[the upgrade notes](docs/operator/configuration.md#model-and-routing-documents-in-the-database)
+describe.
 
 ## RouteWise
 
@@ -253,27 +243,35 @@ pkill -f fake-openai-provider/server.py
 
 [`config/examples/routewise-options.md`](config/examples/routewise-options.md)
 lists every option with its default; the
-[routing guide](docs/operator/routing.md#routewise) explains the configuration.
+[routing guide](docs/operator/routing.md#routewise) explains the configuration,
+and the [EuroSys '27 paper](#citation) the design and its evaluation.
 
-### Citation
+## Documentation
 
-The design is described in *RouteWise: Latency–Cost Optimization for
-Multi-Provider LLM Routing*, to appear at
-[EuroSys '27](https://2027.eurosys.org/):
+The documentation is at
+**[doc.hybridinference.org](https://doc.hybridinference.org/)**
+(also in [Simplified Chinese](https://doc.hybridinference.org/zh_CN/)). Edit
+its sources in [`docs/`](docs/), not a copy. It has three guides:
+[users](docs/user/index.md) of a gateway, [operators](docs/operator/index.md)
+who run one and [developers](docs/developer/index.md) who change its code.
 
-```bibtex
-@inproceedings{tian2027routewise,
-  title     = {{RouteWise}: Latency--Cost Optimization for Multi-Provider {LLM} Routing},
-  author    = {Muxin Tian and Haoran Ni and Yiyan Zhai and Yangsun Park and Juncheng Yang},
-  booktitle = {22nd European Conference on Computer Systems (EuroSys '27), April 19--23, 2027, Rabat, Morocco},
-  year      = {2027},
-  month     = apr,
-  publisher = {Association for Computing Machinery},
-  doi       = {10.1145/3842654.3848534},
-  isbn      = {979-8-4007-2971-3},
-  url       = {https://doi.org/10.1145/3842654.3848534}
-}
-```
+| If you want to | Start here |
+|---|---|
+| Follow the tutorial through to a local vLLM, SGLang, or Ollama server | [Quickstart](docs/operator/router-tutorial.md) |
+| Run your own gateway against real providers | [Installation](docs/operator/installation.md) |
+| Understand how a request becomes a routing decision | [Architecture](docs/developer/architecture.md) |
+| Add a model, a local server, or a new provider | [Adding a New Model](docs/operator/adding-models.md) |
+| Operate one in production | [Deployment Guide](docs/operator/deployment.md) |
+| Follow changing Kubernetes proxy Pod addresses | [Proxy discovery deployment guide](deploy/kubernetes/proxy-discovery/README.md) |
+| Report a bug, request a feature, or work on the codebase | [Contributing](docs/developer/contributing.md) |
+
+## Community and Support
+
+Report bugs and ask questions in the
+[issue tracker](https://github.com/HarvardMadSys/hybridInference/issues);
+development discussion happens on
+[Slack](https://join.slack.com/t/hybridinference/shared_invite/zt-4a6csrbu8-JgrTHo_CgcK6G0FnejGwfw).
+Report security issues privately, as [SECURITY.md](SECURITY.md) describes.
 
 ## Repository Map
 
@@ -297,6 +295,26 @@ docs/             # Developer docs and current design records
 A deployment's identity, content and user-facing documentation live in its own
 overlay, so a fresh clone is nobody's gateway but your own.
 
+## Citation
+
+If you use HybridInference or RouteWise in your research, please cite
+*RouteWise: Latency–Cost Optimization for Multi-Provider LLM Routing*, to
+appear at [EuroSys '27](https://2027.eurosys.org/):
+
+```bibtex
+@inproceedings{tian2027routewise,
+  title     = {{RouteWise}: Latency--Cost Optimization for Multi-Provider {LLM} Routing},
+  author    = {Muxin Tian and Haoran Ni and Yiyan Zhai and Yangsun Park and Juncheng Yang},
+  booktitle = {22nd European Conference on Computer Systems (EuroSys '27), April 19--23, 2027, Rabat, Morocco},
+  year      = {2027},
+  month     = apr,
+  publisher = {Association for Computing Machinery},
+  doi       = {10.1145/3842654.3848534},
+  isbn      = {979-8-4007-2971-3},
+  url       = {https://doi.org/10.1145/3842654.3848534}
+}
+```
+
 ## Provider Terms
 
 You connect providers with your own credentials; this project ships none, so
@@ -307,17 +325,6 @@ reselling, sharing or otherwise redistributing their capacity. The gateway will
 let you configure such a route, but that does not make it permitted: route a
 personally licensed plan only for your own personal, non-commercial or research
 use.
-
-## Trusted by Industry and Research
-
-HybridInference runs production inference services for AI labs, enterprises
-and universities.
-
-<p>
-  <a href="https://freeinference.org/"><img src=".github/images/freeinference.svg" width="232" height="92" alt="FreeInference at Harvard SEAS" /></a>
-  &nbsp;
-  <a href="https://freeinference.qq.com/"><img src=".github/images/tencent-freeinference.svg" width="232" height="92" alt="Tencent FreeInference (腾讯公益推理平台)" /></a>
-</p>
 
 ## License
 
