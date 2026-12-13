@@ -275,7 +275,11 @@ class TestRequestLogMiddleware:
         assert payload["x_forwarded_for"] == "1.2.3.4, 2606:4700:4700::1111"
 
     def test_unresolved_provenance_warning_survives_json_formatting(self, caplog):
-        """The resolver's warning retains its outcome and source in JSON logs."""
+        """The resolver's warning retains its outcome and source in JSON logs.
+
+        From an untrusted, non-routable peer: a loopback one with no forwarding
+        header is the host's own call, which logs at DEBUG instead.
+        """
         import json
 
         from starlette.requests import Request
@@ -291,7 +295,7 @@ class TestRequestLogMiddleware:
                         "method": "GET",
                         "path": "/",
                         "headers": [],
-                        "client": ("127.0.0.1", 12345),
+                        "client": ("203.0.113.9", 12345),
                     }
                 )
             )
@@ -456,6 +460,49 @@ async def test_a_failing_request_is_logged_as_an_error_and_still_raised(caplog, 
     assert record.levelno == logging.ERROR
     assert (record.status_code, record.error_type) == (status, type(raised).__name__)
     assert record.error == str(raised)
+
+
+def _answering(status: int):
+    async def app(scope, receive, send):
+        await send({"type": "http.response.start", "status": status, "headers": []})
+        await send({"type": "http.response.body", "body": b"{}"})
+
+    return app
+
+
+def _ingest_scope() -> dict:
+    scope = _http_scope([(b"host", b"gateway.test"), (b"user-agent", b"openinfra-reporter")])
+    scope["path"] = "/internal/openinfra/ingest"
+    scope["raw_path"] = scope["path"].encode()
+    return scope
+
+
+@pytest.mark.parametrize(
+    ("status", "level"),
+    [(200, logging.DEBUG), (400, logging.INFO), (413, logging.INFO), (503, logging.INFO)],
+)
+async def test_an_openinfra_snapshot_is_logged_at_info_only_when_refused(caplog, status, level):
+    """Reporters post a snapshot every second from every GPU host.
+
+    A stored one is DEBUG, as uvicorn's access log leaves it out; it was most
+    of the INFO log. A refused one keeps its level.
+    """
+    with caplog.at_level(logging.DEBUG, logger=_LOGGER_NAME):
+        await RequestLogMiddleware(_answering(status))(_ingest_scope(), _receive, _discard)
+
+    [record] = [r for r in caplog.records if r.getMessage() == "http_request"]
+    assert (record.status_code, record.levelno) == (status, level)
+
+
+async def test_an_openinfra_snapshot_that_fails_is_still_an_error(caplog):
+    async def failing_app(scope, receive, send):
+        raise RuntimeError("boom")
+
+    with caplog.at_level(logging.INFO, logger=_LOGGER_NAME), pytest.raises(RuntimeError):
+        await RequestLogMiddleware(failing_app)(_ingest_scope(), _receive, _discard)
+
+    [record] = [r for r in caplog.records if r.getMessage() == "http_request"]
+    assert (record.status_code, record.levelno) == (500, logging.ERROR)
 
 
 async def test_a_non_http_scope_passes_through_unlogged(caplog):

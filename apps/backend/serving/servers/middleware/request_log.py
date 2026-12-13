@@ -11,7 +11,7 @@ from starlette.requests import Request
 
 from serving.servers.middleware.proxy_trust import proxy_discovery_ms
 from serving.utils import context as req_ctx
-from serving.utils.logging import _QUIET_PATHS, get_logger
+from serving.utils.logging import _QUIET_PATHS, _QUIET_WHEN_OK_PATHS, get_logger
 from serving.utils.request_ip import get_client_ip_info
 
 if TYPE_CHECKING:
@@ -167,7 +167,13 @@ class RequestLogMiddleware:
             # handler via req_ctx so failure-rate alerts can exclude user-driven 404s.
             "client_error_kind": ctx.get(req_ctx.CLIENT_ERROR_KIND),
         }
-        is_quiet_path = request.url.path in _QUIET_PATHS
+        path = request.url.path
+        # A path whose callers post every second (OpenInfra's reporters) logs a
+        # successful request at DEBUG, as uvicorn's access log leaves it out
+        # (``_QuietPathFilter``); a refusal or a failure keeps its level.
+        is_quiet_path = path in _QUIET_PATHS or (
+            path in _QUIET_WHEN_OK_PATHS and isinstance(status_code, int) and status_code < 400
+        )
         # The handler publishes its trusted-probe verdict into req_ctx
         # (completions and embeddings both do). Reading the header here
         # instead would demote the request line for *any* caller who sends

@@ -166,8 +166,11 @@ the client, and `8.8.8.8` and `1.2.3.4` are never read.
 
 Repeated `X-Forwarded-For` lines are joined in order; a repeated `X-Real-IP`
 or `CF-Connecting-*` header is rejected. A chain longer than 32 hops fails
-closed. Watch for the `client_ip_resolution_unresolved` log event, which
-signals malformed headers or missing trust settings.
+closed. Watch for the `client_ip_resolution_unresolved` warning, which
+signals malformed headers or missing trust settings. It's logged at `DEBUG`
+instead for a request with no forwarding header from loopback or a trusted
+proxy, such as the container's health check or the console fetching its site
+configuration.
 
 ### What counts as routable
 

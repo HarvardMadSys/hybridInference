@@ -85,14 +85,17 @@ admin-only model, because embedding models try routes in order and ignore
 
 - Declare both limits, per route in **Routes** or as the catalog's
   `context_length` and `max_output_length`. Unset, they silently become 8,192
-  and 4,096. Unlike the forms, the catalog JSON accepts an output limit above
-  the context.
+  and 4,096, and a request that sets no output limit is sent none, so it can
+  run until the window is full. Unlike the forms, the catalog JSON accepts an
+  output limit above the context.
 - Declare the window the upstream accepts, because the gateway never reads it.
   On your server that's the window it started with (`--max-model-len` on vLLM,
   `--context-length` on SGLang, `num_ctx` on Ollama), even if the card
   documents more; on a hosted route, the provider's documented window for that
   endpoint. Too large, and clients send prompts the upstream refuses while the
-  router skips fallbacks that could have served them.
+  router skips fallbacks that could have served them; the gateway may also
+  send an output limit the real window has no room for, which the upstream
+  refuses with `400`.
 - Aim for the native window: `max_position_embeddings`, or the card's
   rope-scaled window. On your server, check that the KV cache holds at least
   one full-window request (startup log or `/metrics`: the
@@ -112,6 +115,13 @@ admin-only model, because embedding models try routes in order and ignore
   `/v1/messages` clients such as Claude Code always send `max_tokens`. A
   request at the highest [reasoning level](#reasoning-levels) with a realistic
   `max_tokens` must not end with `finish_reason` `length`.
+- On an OpenAI-compatible route with both limits declared, a chat request that
+  sets neither `max_tokens` nor `max_completion_tokens` is sent `max_tokens`
+  equal to the output limit, so a model stuck in a loop stops there. No limit
+  is sent when the prompt (estimated with a margin) leaves too little room for
+  it, or when the prompt holds audio, video or a file. A route whose
+  `extra_body` sets either field sends that instead; put
+  `max_completion_tokens` there for an upstream that refuses `max_tokens`.
 
 ### Output quality
 
@@ -171,7 +181,9 @@ Test each of these while the model is still admin-only:
   in the `api_logs` metadata shows one attempt for every request.
 
 `temperature`, `top_p`, `max_tokens` (capped at `max_output_length`) and `stop`
-are always forwarded. On OpenAI-compatible routes, `seed`, `top_k`, `min_p`,
+are always forwarded. Chat Completions also takes `max_completion_tokens`,
+OpenAI's newer name for `max_tokens`, and forwards the smaller of the two as
+`max_tokens`. On OpenAI-compatible routes, `seed`, `top_k`, `min_p`,
 the penalties, `logprobs` with `top_logprobs`, `reasoning_effort` and
 `thinking` are forwarded only when `supported_params` lists them, except that a
 route with a [map](#mapping-reasoning-effort-levels-on-a-route) always forwards
@@ -272,13 +284,13 @@ are in [Route configuration](#route-configuration).
 | `base_url` | string | required here or on every route | API base URL |
 | `api_key` | string | | API key, as a `${NAME}` reference |
 | `provider_model_id` | string | `id` | Model name sent upstream |
-| `model_type` | string | `chat` | `chat` or `embedding` (alias `type`). Embedding models skip the weighted router and try their routes in order |
+| `model_type` | string | `chat` | `chat` or `embedding` (alias `type`). Embedding models skip the weighted router and try their routes in order, until one serves the request or rejects its input (`400` or `422`) |
 | `aliases` | list[string] | | Other names for the model |
 | `quantization` | string | `bf16` | Quantization format |
 | `input_modalities` | list[string] | `["text"]` | `text`, `image` |
 | `output_modalities` | list[string] | `["text"]` | `text` |
-| `context_length` | int | 8192 | Context window |
-| `max_output_length` | int | 4096 | `max_tokens` is clamped to it, except on the native Anthropic `/v1/messages` passthrough. A stream cut off after hidden reasoning is billed at least the `max_tokens` sent, or this limit if none was sent, unless the upstream's run time bounds it lower ([Authentication and quota](../developer/architecture.md#2-authentication-and-quota)), so give reasoning models their real limit |
+| `context_length` | int | 8192 | Context window. Only a route that declares both this and `max_output_length` sends its output limit with a request that sets none |
+| `max_output_length` | int | 4096 | `max_tokens` (on Chat Completions, the smaller of it and `max_completion_tokens`) is clamped to it, except on the native Anthropic `/v1/messages` passthrough. Declared with `context_length`, it's also sent as `max_tokens` when a chat request sets none and the prompt leaves room ([Context and output limits](#context-and-output-limits)); left at its default, it's never sent. A stream cut off after hidden reasoning is billed at least the `max_tokens` sent, or this limit if none was sent, unless the upstream's run time bounds it lower ([Authentication and quota](../developer/architecture.md#2-authentication-and-quota)), so give reasoning models their real limit |
 | `supports_tools` | bool | false | Function calling |
 | `supports_structured_output` | bool | false | JSON mode |
 | `supported_params` | list[string] | `temperature`, `top_p`, `max_tokens` | Optional parameters forwarded upstream, such as `seed` or `logprobs`. `temperature`, `top_p`, `max_tokens` and `stop` are always forwarded |

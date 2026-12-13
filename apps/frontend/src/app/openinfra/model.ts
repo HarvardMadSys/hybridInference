@@ -76,17 +76,30 @@ export const MAX_POINTS = 86_400;
 /** The windows the gateway serves, in hours; a range is rounded up to one. */
 const WINDOWS = [0.25, 0.5, 1, 2, 3, 6, 12, 24, 48, 72, 168];
 
+/** The longest window, in hours, the gateway draws from its per-second samples. */
+const SAMPLE_HOURS = 24;
+/**
+ * The spacing of its 20-minute averages, in seconds: a longer window is drawn
+ * a multiple of it apart.
+ */
+const AVERAGE_GRAIN = 1200;
+
+/** The window the gateway serves for the last `hours`. */
+function servedWindow(hours: number): number {
+  return WINDOWS.find((w) => w >= hours) ?? 168;
+}
+
 /** The points a line has over the last `hours`, a point per `grain` seconds, as the gateway rounds the range. */
 function linePoints(hours: number, grain: number): number {
-  const window = WINDOWS.find((w) => w >= hours) ?? 168;
-  return (window * 3600) / grain;
+  return (servedWindow(hours) * 3600) / grain;
 }
 
 /**
  * Whether the last `hours` may be drawn a point per `grain` seconds by this
  * reader: freely (`open`), with the password (`password`), by an
  * administrator only (`admin`), or not at all (`refused`). An administrator
- * (`admin`) reads every spacing served without the password.
+ * (`admin`) reads every spacing served without the password. Past a day, only
+ * the 20-minute and hourly spacings are served.
  */
 export function grainAccess(
   hours: number,
@@ -94,6 +107,7 @@ export function grainAccess(
   admin = false,
 ): 'open' | 'password' | 'admin' | 'refused' {
   if (!admin && ADMIN_GRAINS.includes(grain)) return 'admin';
+  if (servedWindow(hours) > SAMPLE_HOURS && grain % AVERAGE_GRAIN !== 0) return 'refused';
   const points = linePoints(hours, grain);
   if (points > MAX_POINTS) return 'refused';
   if (admin) return 'open';

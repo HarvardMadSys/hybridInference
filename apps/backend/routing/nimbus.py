@@ -64,6 +64,7 @@ from routing.protocols import RoutingRequestOptions
 from routing.route_scope import CanonicalEndpointIds
 from routing.routers import (
     AllCircuitsOpenError,
+    UnsupportedInputModalityError,
     _configured_context_window,
     _serves_caller,
     adapter_supports_modalities,
@@ -874,13 +875,44 @@ class NimbusRouter:
         only ever met a decline -- the process would not take it and no cloud
         route could -- is told that no route can take it, the shared router's own
         error for it, which the serving layer answers 503: the decline itself
-        carries no status, and is not the caller's to read.
+        carries no status, and is not the caller's to read. One whose media no
+        enabled route of the model accepts is told that instead of what the
+        pools refused it with (:meth:`_media_no_route_takes`).
         """
         declined = self._decline(ledger)
         if declined is not None and not ledger.errors and not ledger.refusals:
             raise self._nothing_takes(model_id, routing_options, plan, declined) from declined
+        if not ledger.errors:
+            unsupported = self._media_no_route_takes(model_id, plan, ledger)
+            if unsupported is not None:
+                raise unsupported
         ledger.raise_after(
             lambda: self._nothing_takes(model_id, routing_options, plan, None), mark=step.mark
+        )
+
+    def _media_no_route_takes(
+        self, model_id: str, plan: _Plan, ledger: AttemptLedger
+    ) -> UnsupportedInputModalityError | None:
+        """Return the error for a request whose media no enabled route of the model accepts.
+
+        The shared router's rule (``FixedRouter.accepts_input_modalities``), so
+        this router answers it as ``router: fixed`` does: 400, never a 503 a
+        client retries. Each pool only refused the media in its own range, and
+        a muted cloud route is not even asked. Judged only over the whole model:
+        a caller that imposed a range may find the media's route outside it, and
+        is told the pools' refusal as before.
+        """
+        required = plan.base.required_modalities
+        if not required or plan.imposed is not None:
+            return None
+        fixed, _local_pool, _cloud_pool = self._require_attached()
+        if fixed.accepts_input_modalities(model_id, required):
+            return None
+        return UnsupportedInputModalityError(
+            f"No enabled route for model {model_id} accepts input modalities {sorted(required)}"
+            + "".join(f"; {refusal}" for refusal in ledger.refusals),
+            model_id=model_id,
+            modalities=required,
         )
 
     @staticmethod

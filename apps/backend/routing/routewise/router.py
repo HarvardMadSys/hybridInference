@@ -62,6 +62,7 @@ from routing.routers import (
     ROUTE_REFUSAL_NO_CAPACITY,
     AllCircuitsOpenError,
     TargetUnavailableError,
+    UnsupportedInputModalityError,
     _counts_as_request_refusal,
     adapter_supports_modalities,
     describe_route_refusals,
@@ -2100,11 +2101,21 @@ class RouteWiseRouter:
                 )
             )
         if not has_modality_match:
-            raise AllCircuitsOpenError(
+            # ``entries`` holds only routes with a weight above 0, so this is
+            # also the model whose media-capable routes are all muted.
+            message = (
                 f"No route for model {model_id} accepts input modalities "
                 f"{sorted(required_modalities)}: filtered out "
                 + ", ".join(candidate.endpoint_id for candidate in entries)
             )
+            if endpoint_scope is None and required_endpoint_id is None:
+                # Judged over the whole model: no enabled route takes the media,
+                # which is the request's to change, not an outage to retry. A
+                # scoped decision keeps the refusal its caller falls through on.
+                raise UnsupportedInputModalityError(
+                    message, model_id=model_id, modalities=required_modalities
+                )
+            raise AllCircuitsOpenError(message)
         return candidates, prefix_context
 
     def _prefix_cache_session(self, context: dict[str, Any] | None) -> str | None:
@@ -2831,6 +2842,7 @@ class RouteWiseRouter:
         *,
         required_endpoint_id: str | None = None,
         required_modalities: frozenset[str] | None = None,
+        endpoint_scope: frozenset[str] | None = None,
     ) -> Exception:
         """Say *why* the solve came back empty, in the terms the client needs.
 
@@ -2850,6 +2862,11 @@ class RouteWiseRouter:
         An endpoint that is not configured for this model at all is still the
         configuration error the ValueError describes.
 
+        A decision over the whole model (no ``endpoint_scope``, no
+        ``required_endpoint_id``) whose media no enabled route accepts is
+        ``UnsupportedInputModalityError``, as ``_build_candidates`` raises it:
+        the request's to change, answered 400, and never a retryable 503.
+
         Whichever type is chosen, the message names every endpoint the solve
         passed over with its reason -- an open circuit, spent capacity, or input
         modalities the route does not accept -- so one refused endpoint cannot
@@ -2863,6 +2880,21 @@ class RouteWiseRouter:
             return TargetUnavailableError(
                 f"endpoint {required_endpoint_id!r} is configured for model {model_id} but "
                 f"cannot be dispatched right now: {detail}"
+            )
+        if (
+            required_modalities
+            and required_endpoint_id is None
+            and endpoint_scope is None
+            and not any(
+                adapter_supports_modalities(candidate.adapter, required_modalities)
+                for candidate in self.route_candidates.get(self.canonical_model_id(model_id), ())
+            )
+        ):
+            return UnsupportedInputModalityError(
+                f"No enabled route for model {model_id} accepts input modalities "
+                f"{sorted(required_modalities)}: {detail}",
+                model_id=model_id,
+                modalities=required_modalities,
             )
         if trace.admission_refused:
             return AllCircuitsOpenError(f"No admissible route for model {model_id}: {detail}")
@@ -3633,6 +3665,7 @@ class RouteWiseRouter:
                         trace,
                         required_endpoint_id=context.get("required_endpoint_id"),
                         required_modalities=context.get("required_modalities"),
+                        endpoint_scope=context.get("endpoint_scope"),
                     )
 
                 decision = next_decision
@@ -3766,6 +3799,7 @@ class RouteWiseRouter:
                         trace,
                         required_endpoint_id=context.get("required_endpoint_id"),
                         required_modalities=context.get("required_modalities"),
+                        endpoint_scope=context.get("endpoint_scope"),
                     )
 
                 decision = next_decision

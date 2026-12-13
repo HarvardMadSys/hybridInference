@@ -450,10 +450,10 @@ Results download only after a batch finishes. The page appears when batch infere
 **Create batch** turns a JSONL file into a Chat Completions or Embeddings batch. Nothing runs until you confirm.
 
 1. **Upload data.** Lines as in [Batches from a file](#batches-from-a-file); `url` and `method` are optional. The type comes from `url`, or from the body (`messages` or `input`), and the page asks only if no line says. Mixed types, a contradictory `url` or another endpoint are errors.
-2. **Configure.** Name the batch and pick one model for every request if the file names several or one you can't use. For Chat you can also set `temperature` and `max_tokens`.
+2. **Configure.** Name the batch and pick one model for every request if the file names several or one you can't use. For Chat you can also set `temperature` and `max_tokens`; your `max_tokens` also replaces a request's `max_completion_tokens`.
 3. **Check and confirm.** Every line is checked without running or billing anything. Problems list line, `custom_id` and field, and download as CSV or JSONL.
 
-The console is stricter than `/v1/batches`: a field the gateway wouldn't forward, such as `max_completion_tokens` (use `max_tokens`) or `user`, is an error instead of being dropped, as are a byte-order mark, repeated keys, `NaN` and `Infinity`. Stored requests name the canonical model and must fit the upload size limit.
+The console is stricter than `/v1/batches`: a field the gateway wouldn't forward, such as `max_output_tokens` on a Chat request or `user`, is an error instead of being dropped, as are a byte-order mark, repeated keys, `NaN` and `Infinity`. Stored requests name the canonical model and must fit the upload size limit.
 
 A console batch runs under your active API key. Revoking or regenerating that key fails its unfinished requests; signing out doesn't. If the key or resolved model changes between check and submit, check again. Uploading and checking are free; submitting needs quota. The browser keeps each submission's `Idempotency-Key` until the outcome is known, so a reload or second tab finds the batch instead of creating another. If no response arrived and over a day has passed, the page asks before resubmitting, since that can create and bill a second batch.
 

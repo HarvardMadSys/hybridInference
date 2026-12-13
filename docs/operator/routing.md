@@ -57,13 +57,20 @@ model's router.
 The `fixed` router narrows a model's routes in this order:
 
 1. A model with no published, non-empty route gets a 404.
-2. Non-text input keeps only routes whose `input_modalities` cover it; if none
-   do, `AllCircuitsOpenError`.
+2. Non-text input keeps only routes whose `input_modalities` cover it. If none
+   do, or all of them have weight `0`, the client gets `400`
+   `invalid_request_error` with code `unsupported_input_modality`
+   (`UnsupportedInputModalityError`), since retrying can't help until an
+   administrator enables such a route. `routewise` and `nimbus` models answer
+   the same way. Inside a dispatch scope (a pool, a batch item's range, an exact
+   dispatch) it's `AllCircuitsOpenError` instead, so the caller can look
+   elsewhere.
 3. An administrator's `X-Route-Pin: <provider-or-endpoint-id>` on
    `/v1/chat/completions` selects that route with no fallback; a pin that
    matches nothing raises `ProviderPinError`.
 4. Routes with weight `0`, an open circuit or a half-open probe in flight drop
-   out (`AllCircuitsOpenError` if none remain). The offload route is held back
+   out. If none remain, `AllCircuitsOpenError`: the client gets `503` with
+   `Retry-After` and a message that names no endpoint. The offload route is held back
    unless it's the only one left (see [Queue-wait offload](#queue-wait-offload)).
 5. A live [affinity pin](#session-affinity) wins unless its endpoint is
    backlogged.

@@ -237,7 +237,10 @@ limiter granted the attempt a slot, rounded up.
   the larger of it and `max_completion_tokens`), else the route's
   `max_output_length`. The native `/v1/messages` passthrough forwards the
   client's `max_tokens` unchanged; other routes clamp it to
-  `max_output_length`. Client fields the gateway doesn't forward don't count.
+  `max_output_length`. Chat Completions reads a client's
+  `max_completion_tokens` as `max_tokens`, the smaller of the two. Client
+  fields the gateway doesn't forward, such as `max_output_tokens` on Chat
+  Completions, don't count.
 - When the floor beats the estimate, `metadata.usage_output_floor` records it
   and `metadata.usage_output_floor_bound` says which bound set it
   (`output_cap` or `decode_time`).
@@ -451,8 +454,9 @@ routes without request logging or accounts, as in stage 1 of the
 There's no Prometheus exporter. The gateway reports through:
 
 - Structured logs, one per request (`apps/backend/serving/utils/logging.py`),
-  with health probes shown only at `LOG_LEVEL=DEBUG`; and the request log
-  (`api_logs`), which feeds admin dashboards and usage.
+  with health probes and OpenInfra's once-a-second reporter snapshots shown
+  only at `LOG_LEVEL=DEBUG` (a refused snapshot is still logged); and the
+  request log (`api_logs`), which feeds admin dashboards and usage.
 - `/health` (200, with `status: "degraded"` when a store is down; 503 only
   when every store is unreachable), `/health/ready` (503 unless everything is
   up) and `/health/deep` (adds per-endpoint availability and circuit state).

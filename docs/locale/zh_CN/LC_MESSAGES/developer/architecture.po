@@ -614,15 +614,19 @@ msgid ""
 "routes, the larger of it and `max_completion_tokens`), else the route's "
 "`max_output_length`. The native `/v1/messages` passthrough forwards the "
 "client's `max_tokens` unchanged; other routes clamp it to "
-"`max_output_length`. Client fields the gateway doesn't forward don't "
-"count."
+"`max_output_length`. Chat Completions reads a client's "
+"`max_completion_tokens` as `max_tokens`, the smaller of the two. Client "
+"fields the gateway doesn't forward, such as `max_output_tokens` on Chat "
+"Completions, don't count."
 msgstr ""
 "输出上限是 adapter 发出的 `max_tokens`（在兼容 OpenAI 的路由上，取它与 "
 "`max_completion_tokens` 中较大的一个），否则是路由的 `max_output_length`。原生的 "
 "`/v1/messages` 直通原样转发客户端的 `max_tokens`；其他路由会把它限制在 `max_output_length` "
-"以内。网关不转发的客户端字段不计在内。"
+"以内。Chat Completions 把客户端的 `max_completion_tokens` 当作 "
+"`max_tokens`，取两者中较小的一个。网关不转发的客户端字段不计在内，例如 Chat Completions 上的 "
+"`max_output_tokens`。"
 
-#: ../developer/architecture.md:241
+#: ../developer/architecture.md:244
 msgid ""
 "When the floor beats the estimate, `metadata.usage_output_floor` records "
 "it and `metadata.usage_output_floor_bound` says which bound set it "
@@ -632,14 +636,14 @@ msgstr ""
 "记录下限，`metadata.usage_output_floor_bound` 说明它由哪个边界决定（`output_cap` 或 "
 "`decode_time`）。"
 
-#: ../developer/architecture.md:244
+#: ../developer/architecture.md:247
 msgid ""
 "Only the attempt whose answer the client read counts: a fallback starts "
 "afresh, a RouteWise hedged stream is billed for the leg it relayed, and "
 "an attempt with no recorded send time is floored at its cap."
 msgstr "只有客户端读取了其回答的那次尝试才算数：回退会重新开始，RouteWise 对冲的流按它转发的那一路计费，没有记录发送时间的尝试按其输出上限计费。"
 
-#: ../developer/architecture.md:247
+#: ../developer/architecture.md:250
 msgid ""
 "The rate is **Fastest hidden reasoning** (**Admin → Settings → Routing**,"
 " **Advanced settings**), one value for every route, applied within about "
@@ -651,7 +655,7 @@ msgstr ""
 "Routing**，**Advanced settings**），所有路由共用一个值，约十秒内生效。默认值每秒 2,000 个 token "
 "偏高：隐藏推理的托管模型实测每个流不到约 1,000。请让它不低于你最快的这类路由，否则该路由会少计费。"
 
-#: ../developer/architecture.md:253
+#: ../developer/architecture.md:256
 msgid ""
 "The floor is the price of stopping the upstream when the client leaves: "
 "at the default, stopping three seconds in bills at least 6,000 output "
@@ -661,7 +665,7 @@ msgstr ""
 "这个下限是客户端离开时停止上游的代价：在默认设置下，三秒时停止至少按 6,000 个输出 token "
 "计费，输出上限更少时按输出上限计。要以较低成本停止，请尽早停止，或者发送较小的 `max_tokens`。"
 
-#: ../developer/architecture.md:257
+#: ../developer/architecture.md:260
 msgid ""
 "There's no floor if the stream relayed nothing generated, the gateway saw"
 " the reasoning as text, or it can't see reasoning (an OpenAI-compatible "
@@ -676,11 +680,11 @@ msgstr ""
 "就是如此；否则超出上限的推理不会计费。任何思考块都算作隐藏的，所以流式发送完整思考的 Anthropic 格式 provider "
 "也会受到下限约束。"
 
-#: ../developer/architecture.md:265
+#: ../developer/architecture.md:268
 msgid "Streams that run to their end"
 msgstr "完整结束的流"
 
-#: ../developer/architecture.md:267
+#: ../developer/architecture.md:270
 msgid ""
 "A finished stream is billed its final usage or, without one, the "
 "adapter's estimate of the visible text. So a route to a provider that "
@@ -697,11 +701,11 @@ msgstr ""
 "的路由不会。模型目录拒绝没有流式用量的 `hides_reasoning` 路由，Admin "
 "的路由编辑器在添加或移动这样的路由时也会拒绝（它保留这个标志，而不是 `include_usage_in_stream`）。"
 
-#: ../developer/architecture.md:275
+#: ../developer/architecture.md:278
 msgid "3. Model gate"
 msgstr "3\\. 模型门禁"
 
-#: ../developer/architecture.md:277
+#: ../developer/architecture.md:280
 msgid ""
 "Before any provider call, `model_access_denial` "
 "(`apps/backend/serving/model_access.py`) returns one \"model not found\" "
@@ -714,11 +718,11 @@ msgstr ""
 "key、项目、用户标签或推理授权范围内，`model_access_denial`（`apps/backend/serving/model_access.py`）都返回同样的“model"
 " not found” `404`，所以调用方无法通过比较 `403` 和 `404` 来探测。"
 
-#: ../developer/architecture.md:283
+#: ../developer/architecture.md:286
 msgid "4. Router selection"
 msgstr "4\\. router 选择"
 
-#: ../developer/architecture.md:285
+#: ../developer/architecture.md:288
 msgid ""
 "`ModelRouterRegistry` (`apps/backend/routing/model_router_registry.py`) "
 "builds and caches each model's router from `router` (default: "
@@ -739,11 +743,11 @@ msgstr ""
 "固定请求；被固定的请求从不回退。见[`FixedRouter` 如何选择端点](../operator/routing.md#how-"
 "fixedrouter-picks-an-endpoint)。"
 
-#: ../developer/architecture.md:295
+#: ../developer/architecture.md:298
 msgid "5. Dispatch, fallback, and the circuit breaker"
 msgstr "5\\. 分发、回退与熔断器"
 
-#: ../developer/architecture.md:297
+#: ../developer/architecture.md:300
 msgid ""
 "A thin wrapper around the chosen adapter keeps admin edits from "
 "redirecting a request in flight. Success adds an internal `_routing` "
@@ -755,7 +759,7 @@ msgstr ""
 "块（provider、base URL、`endpoint_id`）。失败时，router 按顺序尝试该模型的其他路由，并把每次失败记入 "
 "`failed_attempts`；全部失败时，客户端收到的是*主*路由的错误。"
 
-#: ../developer/architecture.md:303
+#: ../developer/architecture.md:306
 msgid ""
 "Each `endpoint_id` has a circuit breaker "
 "(`apps/backend/routing/endpoint_health.py`). Client errors don't trip it "
@@ -770,11 +774,11 @@ msgstr ""
 "407（网关的凭据被拒）。阈值和按调用方区分的规则见[端点健康与熔断](../operator/routing.md#endpoint-"
 "health-and-circuit-breaking)。"
 
-#: ../developer/architecture.md:309
+#: ../developer/architecture.md:312
 msgid "6. Logging"
 msgstr "6\\. 日志"
 
-#: ../developer/architecture.md:311
+#: ../developer/architecture.md:314
 msgid ""
 "`CompletionsLogger` "
 "(`apps/backend/serving/servers/routers/completions_logging.py`) writes "
@@ -784,11 +788,11 @@ msgstr ""
 "`CompletionsLogger`（`apps/backend/serving/servers/routers/completions_logging.py`）在后台写入"
 " `api_logs` 记录，并返回一个 `RoutingObservation`，会学习的 router 用它更新成本模型。"
 
-#: ../developer/architecture.md:315
+#: ../developer/architecture.md:318
 msgid "The routing engine in detail"
 msgstr "路由引擎详解"
 
-#: ../developer/architecture.md:317
+#: ../developer/architecture.md:320
 msgid ""
 "Diagrams are in [Router types and execution boundaries](routing-"
 "internals.md#router-types-and-execution-boundaries)."
@@ -796,7 +800,7 @@ msgstr ""
 "示意图见[router 类型与执行边界](routing-internals.md#router-types-and-execution-"
 "boundaries)。"
 
-#: ../developer/architecture.md:320
+#: ../developer/architecture.md:323
 msgid "Routers and strategies"
 msgstr "router 与策略"
 
@@ -840,7 +844,7 @@ msgid ""
 "and remote endpoint groups for `RoutingManager`"
 msgstr "不是按模型的 router：`FixedRatioStrategy` 为 `RoutingManager` 在本地和远程端点组之间分配权重"
 
-#: ../developer/architecture.md:328
+#: ../developer/architecture.md:331
 msgid ""
 "A model's `router` is `fixed` or `routewise`; the catalog and routing "
 "policy refuse any other name. Each strategy's params model sets "
@@ -852,17 +856,17 @@ msgstr ""
 "`extra=\"forbid\"`，所以 `router_params` 中的拼写错误会被拒绝，而不是被忽略。见[添加路由策略"
 "](routing-internals.md#adding-a-routing-strategy)。"
 
-#: ../developer/architecture.md:333
+#: ../developer/architecture.md:336
 msgid "Two layers of \"strategy\""
 msgstr "两层「策略」"
 
-#: ../developer/architecture.md:335
+#: ../developer/architecture.md:338
 msgid ""
 "One kind rewrites weights for the deployment; the other picks one model's"
 " router."
 msgstr "一种为整个部署改写权重；另一种为单个模型选择 router。"
 
-#: ../developer/architecture.md:353
+#: ../developer/architecture.md:356
 msgid ""
 "`RoutingManager` rewrites weights from the policy's local/remote split "
 "once at startup, only when `default_router` is `fixed`. With a database, "
@@ -875,11 +879,11 @@ msgstr ""
 "的覆盖值，所以这次改写不起作用。见[被排除在选择之外的路由](../operator/routing.md#routes-excluded-"
 "from-selection)。"
 
-#: ../developer/architecture.md:358
+#: ../developer/architecture.md:361
 msgid "Execution and composition"
 msgstr "执行与组合"
 
-#: ../developer/architecture.md:360
+#: ../developer/architecture.md:363
 msgid ""
 "Every router runs its chosen endpoint through a thin wrapper called a "
 "leaf. `HybridRouter`, an experimental composition, splits a model's "
@@ -891,11 +895,11 @@ msgstr ""
 "`router_params.hybrid_composition: true` 时把模型的路由分成本地池和云端池。见[混合组合"
 "](routing-internals.md#hybrid-composition)。"
 
-#: ../developer/architecture.md:365
+#: ../developer/architecture.md:368
 msgid "`provider` versus `endpoint_id`"
 msgstr "`provider` 与 `endpoint_id`"
 
-#: ../developer/architecture.md:367
+#: ../developer/architecture.md:370
 msgid ""
 "`provider` is a route label, by default the adapter kind, used by "
 "`api_logs.provider`, per-provider dashboards and the admin disable "
@@ -905,7 +909,7 @@ msgstr ""
 "`provider` 是路由标签，默认等于 adapter kind，`api_logs.provider`、按 provider "
 "统计的仪表盘和管理员的禁用开关都使用它。路由可以覆盖它，但不能借用其他 adapter kind 的标签。"
 
-#: ../developer/architecture.md:371
+#: ../developer/architecture.md:374
 #, python-brace-format
 msgid ""
 "`endpoint_id`, `{model_id}:{location}`, keys latency profiles, "
@@ -921,11 +925,11 @@ msgstr ""
 "或主机名命名，例如 `<model>:openrouter-api`。不要据此推断归属：网关自有的局域网服务器得到 "
 "`<name>-api`，管理员提供的 `route_id` 按原样使用。"
 
-#: ../developer/architecture.md:378
+#: ../developer/architecture.md:381
 msgid "Adapters"
 msgstr "adapter"
 
-#: ../developer/architecture.md:380
+#: ../developer/architecture.md:383
 msgid ""
 "An adapter handles one provider's URL, headers, key or key pool, request "
 "and response translation, usage, and errors. `_make_adapter` in "
@@ -1015,7 +1019,7 @@ msgstr "`GeminiAdapter`"
 msgid "The Gemini API"
 msgstr "Gemini API"
 
-#: ../developer/architecture.md:393
+#: ../developer/architecture.md:396
 msgid ""
 "An `api_keys:` list gives a route a key pool. On 429, 401, 402, 403, 408,"
 " 425, a 5xx or a timeout the request moves to the next key, muting the "
@@ -1027,11 +1031,11 @@ msgstr ""
 "key；只有在没有未试过的 key 时，失败的 key 才会被静默 20 秒。400、422 这类错误不会轮换。补全请求绝不会重发给同一个 "
 "key，否则会被计费两次。"
 
-#: ../developer/architecture.md:399
+#: ../developer/architecture.md:402
 msgid "Streaming timeouts"
 msgstr "流式超时"
 
-#: ../developer/architecture.md:401
+#: ../developer/architecture.md:404
 msgid ""
 "These clocks, innermost first, catch an upstream that goes silent with "
 "the socket open before an outer proxy drops every stream on the endpoint:"
@@ -1105,7 +1109,7 @@ msgstr "3600 秒"
 msgid "The whole streaming response"
 msgstr "整个流式响应"
 
-#: ../developer/architecture.md:412
+#: ../developer/architecture.md:415
 msgid ""
 "Prefill has its own budget, since a 1M-token prompt can take minutes. `0`"
 " turns off the first-byte or inter-chunk clock. `/v1/messages` is looser "
@@ -1118,11 +1122,11 @@ msgstr ""
 "更宽松，因为缓冲中的 XML 工具调用可能让一帧延迟一分钟以上。块间预算耗尽时抛出 "
 "`UpstreamStreamIdleError`，计入该端点的熔断，而不是用一个伪造的 `[DONE]` 结束流。"
 
-#: ../developer/architecture.md:418
+#: ../developer/architecture.md:421
 msgid "Configuration"
 msgstr "配置"
 
-#: ../developer/architecture.md:420
+#: ../developer/architecture.md:423
 #, python-brace-format
 msgid ""
 "Application documents are validated JSON in `app_config`: "
@@ -1143,11 +1147,11 @@ msgstr ""
 "和反馈；修改模型目录、路由策略和告警规则需要重启。见[配置](../operator/configuration.md)和{download}`accepted"
 " design <../agents/specs/2026-11-08-database-only-configuration.md>`。"
 
-#: ../developer/architecture.md:430
+#: ../developer/architecture.md:433
 msgid "Storage"
 msgstr "存储"
 
-#: ../developer/architecture.md:432
+#: ../developer/architecture.md:435
 msgid ""
 "`apps/backend/serving/storage/base.py` defines `OperationalStore` "
 "(accounts, API keys, roles, quotas, admin-managed providers and routes, "
@@ -1165,7 +1169,7 @@ msgstr ""
 "实现。认证在每个请求上都读取运行数据存储，所以由 `CachedOperationalStore` 为它加缓存。schema 只来自 "
 "`apps/backend/migrations/`；部署在重启后端之前应用它们，数据库尚未迁移到位时后端不会启动（[数据库](../operator/database.md)）。"
 
-#: ../developer/architecture.md:441
+#: ../developer/architecture.md:444
 msgid ""
 "Useful `api_logs` columns: `request_id`, `model_id`, `provider`, "
 "`served_model_id`, `served_endpoint_id`, `ttft_ms`, `latency_ms`, token "
@@ -1175,7 +1179,7 @@ msgstr ""
 "列：`request_id`、`model_id`、`provider`、`served_model_id`、`served_endpoint_id`、`ttft_ms`、`latency_ms`、各项"
 " token 数、`cost_usd`（向调用方收取的费用）和 `upstream_cost_usd`（上游报告的费用）。"
 
-#: ../developer/architecture.md:445
+#: ../developer/architecture.md:448
 msgid ""
 "With `DB_ENABLED=false` the gateway reads documents from environment "
 "values and routes without request logging or accounts, as in stage 1 of "
@@ -1185,25 +1189,27 @@ msgstr ""
 "时，网关从环境变量读取文档，可以路由请求，但没有请求日志和账户，就像[快速开始](../operator/router-"
 "tutorial.md)的第 1 阶段那样。"
 
-#: ../developer/architecture.md:449
+#: ../developer/architecture.md:452
 msgid "Observability"
 msgstr "可观测性"
 
-#: ../developer/architecture.md:451
+#: ../developer/architecture.md:454
 msgid "There's no Prometheus exporter. The gateway reports through:"
 msgstr "网关没有 Prometheus exporter，而是通过以下途径报告状态："
 
-#: ../developer/architecture.md:453
+#: ../developer/architecture.md:456
 msgid ""
 "Structured logs, one per request "
-"(`apps/backend/serving/utils/logging.py`), with health probes shown only "
-"at `LOG_LEVEL=DEBUG`; and the request log (`api_logs`), which feeds admin"
-" dashboards and usage."
+"(`apps/backend/serving/utils/logging.py`), with health probes and "
+"OpenInfra's once-a-second reporter snapshots shown only at "
+"`LOG_LEVEL=DEBUG` (a refused snapshot is still logged); and the request "
+"log (`api_logs`), which feeds admin dashboards and usage."
 msgstr ""
-"结构化日志，每个请求一条（`apps/backend/serving/utils/logging.py`），健康探测只在 "
-"`LOG_LEVEL=DEBUG` 时显示；以及请求日志（`api_logs`），为管理后台仪表盘和用量统计提供数据。"
+"结构化日志，每个请求一条（`apps/backend/serving/utils/logging.py`），健康探测和 OpenInfra "
+"reporter 每秒上报的快照只在 `LOG_LEVEL=DEBUG` "
+"时显示（被拒绝的快照仍会记录）；以及请求日志（`api_logs`），为管理后台仪表盘和用量统计提供数据。"
 
-#: ../developer/architecture.md:456
+#: ../developer/architecture.md:460
 msgid ""
 "`/health` (200, with `status: \"degraded\"` when a store is down; 503 "
 "only when every store is unreachable), `/health/ready` (503 unless "
@@ -1215,7 +1221,7 @@ msgstr ""
 "503）、`/health/ready`（除非一切正常，否则返回 503）和 "
 "`/health/deep`（额外给出每个端点的可用性和熔断状态）。匿名调用方只能看到 `status`；三者在两秒内共用同一次存储探测。"
 
-#: ../developer/architecture.md:461
+#: ../developer/architecture.md:465
 msgid ""
 "Alerts from `alert_slack()` and `alert_on_transition()` "
 "(`apps/backend/serving/observability/alerts.py`) to one Slack or WeCom "
@@ -1236,7 +1242,7 @@ msgstr ""
 "和上游凭据被拒时发出告警，每个端点有各自的冷却时间。有数据库时，[告警历史](../operator/alert-"
 "history.md)记录每一个决定，但不改变发送的内容（`ALERT_HISTORY_ENABLED=false` 关闭它）。"
 
-#: ../developer/architecture.md:472
+#: ../developer/architecture.md:476
 msgid "HTTP surface"
 msgstr "HTTP 接口"
 
@@ -1403,13 +1409,13 @@ msgstr "`/auth/*`, `/user/*`, `/site-config`"
 msgid "Mixed"
 msgstr "视路径而定"
 
-#: ../developer/architecture.md:489
+#: ../developer/architecture.md:493
 msgid ""
 "`BATCH_ENABLED` off makes every batch, file and webhook route return "
 "`404` and stops queued requests from starting."
 msgstr "关闭 `BATCH_ENABLED` 后，所有批处理、文件和 webhook 路由都返回 `404`，排队中的请求也不会开始。"
 
-#: ../developer/architecture.md:491
+#: ../developer/architecture.md:495
 msgid ""
 "`GET /routing` lists published routes' provider labels and weights; base "
 "URLs and probe results need an admin JWT or `ADMIN_TOKEN` as bearer "
@@ -1418,7 +1424,7 @@ msgstr ""
 "`GET /routing` 列出已发布路由的 provider 标签和权重；base URL 和探测结果需要用管理员的 JWT 或 "
 "`ADMIN_TOKEN` 作为 bearer token。`GET /admin/routing` 还会列出未发布的路由。"
 
-#: ../developer/architecture.md:494
+#: ../developer/architecture.md:498
 msgid ""
 "`/v1/models` uses the Anthropic shape for Anthropic-family clients; "
 "`/models` and `/openrouter/models` always use the OpenAI shape."
@@ -1426,7 +1432,7 @@ msgstr ""
 "`/v1/models` 对 Anthropic 系客户端使用 Anthropic 格式；`/models` 和 "
 "`/openrouter/models` 始终使用 OpenAI 格式。"
 
-#: ../developer/architecture.md:496
+#: ../developer/architecture.md:500
 msgid ""
 "The balance probes, for new-api, one-api, sub2api and cc-switch, report "
 "what is left under the tightest of the daily and monthly quotas and the "
@@ -1438,7 +1444,7 @@ msgstr ""
 "和项目预算中最紧的那一项还剩多少（`/anthropic/user/balance`：只看每日配额）。剩余额度恰好在请求会被拒绝时为 "
 "`0`，此时仍返回 HTTP 200。"
 
-#: ../developer/architecture.md:500
+#: ../developer/architecture.md:504
 msgid ""
 "`GET /v1/key` shows the key's project, models, budgets and "
 "`concurrency.max_in_flight` (`null` when unlimited). A project's keys "
@@ -1447,11 +1453,11 @@ msgstr ""
 "`GET /v1/key` 显示 key 的项目、模型、预算和 `concurrency.max_in_flight`（无上限时为 "
 "`null`）。项目内的 key 共享项目的上限，所以某个 key 可能在没达到自己的上限时就收到 `429`。"
 
-#: ../developer/architecture.md:504
+#: ../developer/architecture.md:508
 msgid "Deployment shape"
 msgstr "部署形态"
 
-#: ../developer/architecture.md:506
+#: ../developer/architecture.md:510
 msgid ""
 "`deploy/docker/` has `Dockerfile.backend`, `Dockerfile.frontend` (the "
 "console) and `docker-compose.yml`; systemd units are in "
@@ -1460,7 +1466,7 @@ msgstr ""
 "`deploy/docker/` 中有 `Dockerfile.backend`、`Dockerfile.frontend`（控制台）和 "
 "`docker-compose.yml`；systemd 单元在 `deploy/systemd/` 中。"
 
-#: ../developer/architecture.md:509
+#: ../developer/architecture.md:513
 msgid ""
 "Console and API share one origin: console route handlers forward `/v1`, "
 "`/anthropic`, `/auth`, `/user`, `/admin` and the published `/internal` "

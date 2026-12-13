@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from typing import TYPE_CHECKING, Any
 
 from fastapi import FastAPI, HTTPException, Request
@@ -10,13 +11,61 @@ from fastapi.responses import JSONResponse
 
 from serving.exceptions import safe_detail_text, scrub_error_for_user
 from serving.schemas import ErrorDetail, ErrorResponse
+from serving.utils import context as req_ctx
 from serving.utils.errors import categorize_exception
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
+    from starlette.exceptions import HTTPException as StarletteHTTPException
     from starlette.types import ASGIApp, Receive, Scope, Send
 
 logger = get_logger(__name__)
+
+#: The ``http_error`` line's logger. Not the handler's module: the live handler
+#: is in the Anthropic router (``anthropic_aware_http_exception_handler``) but
+#: answers every path, so its name sent anyone filtering by module to the wrong
+#: surface.
+_http_error_logger = get_logger("serving.servers.errors")
+
+#: Refusals the gateway issues in the normal run of things: a sign-in or token
+#: refresh challenged, a role refused, an unknown path or model, a rate limit or
+#: an auth-failure lockout. Logged at DEBUG when the gateway issued one itself,
+#: as ``RequestLogMiddleware`` does a 401; its ``http_request`` line still
+#: records each.
+_ROUTINE_REFUSALS = frozenset({401, 403, 404, 429})
+
+
+def log_http_error(request: Request, exc: StarletteHTTPException, err_type: str) -> None:
+    """Log the ``http_error`` line for an ``HTTPException`` a handler answers.
+
+    A 5xx is an ERROR, with its traceback. A 401, 403, 404 or 429 the gateway
+    issued itself is DEBUG: no upstream provider was published for the request
+    (``req_ctx.PROVIDER``), the same test ``RequestLogMiddleware`` applies to a
+    401. One relayed from an upstream, and any other 4xx, is a WARNING.
+    """
+    status = exc.status_code
+    if status >= 500:
+        level = logging.ERROR
+    elif status in _ROUTINE_REFUSALS and not req_ctx.get().get(req_ctx.PROVIDER):
+        level = logging.DEBUG
+    else:
+        level = logging.WARNING
+    _http_error_logger.log(
+        level,
+        "http_error",
+        extra={
+            "error_type": err_type,
+            "status_code": status,
+            "path": request.url.path,
+            "method": request.method,
+            # Logged unconditionally, because the response may not carry it:
+            # redaction is about the response only, and a detail the client
+            # never sees still has to be reconstructible from the log line that
+            # shares its X-Request-ID.
+            "detail": str(exc.detail)[:2000],
+        },
+        exc_info=exc if status >= 500 else None,
+    )
 
 
 def _build_error_response(
@@ -123,20 +172,7 @@ def install_error_handlers(app: FastAPI) -> None:
                 status_code=exc.status_code, content=exc.detail, headers=exc.headers
             )
         err_type = categorize_exception(exc)
-        log_fn = logger.error if exc.status_code >= 500 else logger.warning
-        log_fn(
-            "http_error",
-            extra={
-                "error_type": err_type,
-                "status_code": exc.status_code,
-                "path": request.url.path,
-                "method": request.method,
-                # See the live handler in routers/anthropic_messages.py: the
-                # response may not carry the detail, so the log always does.
-                "detail": str(exc.detail)[:2000],
-            },
-            exc_info=exc if exc.status_code >= 500 else None,
-        )
+        log_http_error(request, exc, err_type)
         content = _build_error_response(
             safe_detail_text(exc.detail, exc.status_code), code=exc.status_code, typ=err_type
         )

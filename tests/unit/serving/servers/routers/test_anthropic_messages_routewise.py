@@ -14,7 +14,7 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 from routing.model_router_registry import ModelRouterRegistry
-from routing.routers import FixedRouter
+from routing.routers import AllCircuitsOpenError, FixedRouter, UnsupportedInputModalityError
 from serving.adapters.base import BaseAdapter, ModelConfig
 from serving.adapters.openrouter import OpenRouterAdapter
 from serving.adapters.upstream_limiter import (
@@ -644,6 +644,170 @@ async def test_messages_routewise_rejects_unsupported_modality_with_400_and_no_f
     assert resp.status_code == 400, resp.text
     assert "image" in resp.text
     assert calls["count"] == 0
+    profile = rw_router._latency_profiles[f"{MODEL}:openrouter:text"]
+    assert profile.total_count(time.time()) == 0
+
+
+_IMAGE_MESSAGES = [
+    {
+        "role": "user",
+        "content": [
+            {
+                "type": "image",
+                "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="},
+            },
+            {"type": "text", "text": "describe this"},
+        ],
+    }
+]
+
+
+def _text_and_muted_image_routes() -> tuple[FixedRouter, ModelRouterRegistry, list[dict[str, int]]]:
+    """The issue's repro (#2061): a text-only route at weight 1, the only image route at 0."""
+    text_only, text_calls = _make_or_adapter(
+        endpoint_id=f"{MODEL}:openrouter:text",
+        pin="deepinfra",
+        prompt_price="0.5",
+        completion_price="1.0",
+        served_subprovider="DeepInfra",
+        upstream_cost=0.00005,
+        reply_text="text-route",
+    )
+    text_only.config.input_modalities = ["text"]
+    vision, vision_calls = _make_or_adapter(
+        endpoint_id=f"{MODEL}:openrouter:vision",
+        pin="together",
+        prompt_price="0.5",
+        completion_price="1.0",
+        served_subprovider="Together",
+        upstream_cost=0.00005,
+        reply_text="vision-route",
+    )
+    vision.config.input_modalities = ["text", "image"]
+    table = FixedRouter()
+    table.register_route(MODEL, [(text_only, 1.0), (vision, 0.0)])
+    registry = ModelRouterRegistry({MODEL: {"router": "routewise"}}, shared_fixed_router=table)
+    return table, registry, [text_calls, vision_calls]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_messages_routewise_image_route_at_weight_0_is_a_400_not_a_503(
+    monkeypatch, stream: bool
+) -> None:
+    """Only a muted route takes the image: the request's to change, never a 503 to retry."""
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    table, registry, calls = _text_and_muted_image_routes()
+    rw_router = registry.get_router(MODEL)
+    log_store = AsyncMock()
+    app, comp_logger, _tracker = _build_messages_app(
+        table=table, registry=registry, log_store=log_store, op_store=AsyncMock()
+    )
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            resp = await client.post(
+                "/v1/messages",
+                json={
+                    "model": MODEL,
+                    "max_tokens": 64,
+                    "stream": stream,
+                    "messages": _IMAGE_MESSAGES,
+                },
+            )
+    finally:
+        await comp_logger.stop()
+
+    assert resp.status_code == 400, resp.text
+    error = resp.json()["error"]
+    assert error["type"] == "invalid_request_error"
+    assert error["message"] == f"Model '{MODEL}' has no enabled route that accepts image input"
+    assert "openrouter:" not in resp.text
+    assert [count["count"] for count in calls] == [0, 0]
+    profile = rw_router._latency_profiles[f"{MODEL}:openrouter:text"]
+    assert profile.total_count(time.time()) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("refusal", ["media", "no_route"])
+async def test_messages_routewise_refusal_at_dispatch_names_no_endpoint(
+    monkeypatch, stream: bool, refusal: str
+) -> None:
+    """A refusal RouteWise raises itself, after the surface's own checks passed.
+
+    A route edit can land between the two. The media refusal is a 400 and never
+    a 502 charged to an endpoint; a no-route one says so, with ``retry-after``,
+    instead of "Internal server error". Neither is a failure RouteWise learns
+    from, and neither names an endpoint.
+    """
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    table, registry, calls = _text_and_muted_image_routes()
+    rw_router = registry.get_router(MODEL)
+    exc: Exception = (
+        UnsupportedInputModalityError(
+            f"No route for model {MODEL} accepts input modalities ['image']: "
+            f"filtered out {MODEL}:openrouter:text",
+            model_id=MODEL,
+            modalities={"image"},
+        )
+        if refusal == "media"
+        else AllCircuitsOpenError(
+            f"No admissible route for model {MODEL}: {MODEL}:openrouter:text=circuit_open"
+        )
+    )
+
+    def _refusing_stream(*args: Any, **kwargs: Any) -> Any:
+        async def _frames() -> Any:
+            raise exc
+            yield  # pragma: no cover
+
+        return _frames()
+
+    monkeypatch.setattr(rw_router, "chat_completion", AsyncMock(side_effect=exc))
+    monkeypatch.setattr(rw_router, "stream_chat_completion", _refusing_stream)
+    app, comp_logger, _tracker = _build_messages_app(
+        table=table, registry=registry, log_store=AsyncMock(), op_store=AsyncMock()
+    )
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            resp = await client.post(
+                "/v1/messages",
+                json={
+                    "model": MODEL,
+                    "max_tokens": 64,
+                    "stream": stream,
+                    "messages": [{"role": "user", "content": "hello"}],
+                },
+            )
+    finally:
+        await comp_logger.stop()
+
+    expected_type, expected_message = (
+        ("invalid_request_error", f"Model '{MODEL}' has no enabled route that accepts image input")
+        if refusal == "media"
+        else ("overloaded_error", f"No provider is currently available for model '{MODEL}'")
+    )
+    if stream:
+        # Headers are sent before RouteWise runs: the refusal is the stream's error event.
+        assert resp.status_code == 200, resp.text
+        (event,) = [
+            json.loads(line.removeprefix("data: "))
+            for line in resp.text.splitlines()
+            if line.startswith("data: ") and '"type": "error"' in line
+        ]
+        error = event["error"]
+    else:
+        assert resp.status_code == (400 if refusal == "media" else 503), resp.text
+        error = resp.json()["error"]
+        if refusal == "no_route":
+            assert resp.headers["retry-after"] == "5"
+    assert error["type"] == expected_type
+    assert error["message"].startswith(f"{expected_message} (request_id: ")
+    assert "openrouter:" not in resp.text
+    assert "circuit_open" not in resp.text
+    assert [count["count"] for count in calls] == [0, 0]
     profile = rw_router._latency_profiles[f"{MODEL}:openrouter:text"]
     assert profile.total_count(time.time()) == 0
 

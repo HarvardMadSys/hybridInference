@@ -269,9 +269,14 @@ seconds), with a matching `Cache-Control`.
   calls it **Granularity** and records it as `?grain=`. One-second points are
   admin-only: this read returns `403` for them, and the page fetches them
   through the admin API. Up to 7,200 points a series (five-second points over
-  6 hours, one-minute ones over 3 days) is public. More is a fine history,
+  6 hours, one-minute ones over a day) is public. More is a fine history,
   which needs the password, and over 86,400 points a series (one-second points
   over a day) is never served (`400`).
+
+  A window longer than a day comes from the 20-minute and hourly rollups:
+  finer spacings are served 20 minutes apart, `grain_ms` says so, and the page
+  offers only those two. Until the rollups hold data, as in a deployment's
+  first minutes, such a window shows only its last day of samples.
 
   A fine history needs `OPENINFRA_HISTORY_PASSWORD` in `X-OpenInfra-Password`:
   `401` without it or if wrong, `403` if none is set. Wrong passwords count
@@ -295,8 +300,8 @@ with the identities, served totals and history, under the ids and names
 reporters sent rather than aliases. `grain` takes the history's spacings
 (hourly by default or with `auto`; the button starts from the charts'
 granularity), up to 86,400 points a series (`400` beyond), with no password.
-Points finer than 20 minutes come from per-second samples, so they reach back
-only `OPENINFRA_RETENTION_DAYS`.
+Points finer than 20 minutes come from the per-second samples of every day
+exported, so they reach back only `OPENINFRA_RETENTION_DAYS`.
 
 `GET /admin/openinfra/history?hours=24&grain=1&node=` reads the history at any
 spacing, one-second points included, with an admin session and no password;

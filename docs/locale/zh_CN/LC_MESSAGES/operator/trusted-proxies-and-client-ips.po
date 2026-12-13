@@ -18,7 +18,7 @@ msgstr ""
 "MIME-Version: 1.0\n"
 "Content-Type: text/plain; charset=utf-8\n"
 "Content-Transfer-Encoding: 8bit\n"
-"Generated-By: Babel 2.19.0\n"
+"Generated-By: Babel 2.18.0\n"
 
 #: ../operator/trusted-proxies-and-client-ips.md:1
 msgid "Trusted Proxies and Client IPs"
@@ -478,24 +478,28 @@ msgstr "从右边读起，`172.16.0.5` 可信，被跳过，所以 `8.8.4.4` 是
 msgid ""
 "Repeated `X-Forwarded-For` lines are joined in order; a repeated `X-Real-"
 "IP` or `CF-Connecting-*` header is rejected. A chain longer than 32 hops "
-"fails closed. Watch for the `client_ip_resolution_unresolved` log event, "
-"which signals malformed headers or missing trust settings."
+"fails closed. Watch for the `client_ip_resolution_unresolved` warning, "
+"which signals malformed headers or missing trust settings. It's logged at"
+" `DEBUG` instead for a request with no forwarding header from loopback or"
+" a trusted proxy, such as the container's health check or the console "
+"fetching its site configuration."
 msgstr ""
 "重复的 `X-Forwarded-For` 行按顺序拼接；重复的 `X-Real-IP` 或 `CF-Connecting-*` "
 "请求头会被拒绝。超过 32 跳的链条会安全关闭。请留意 `client_ip_resolution_unresolved` "
-"日志事件，它表明请求头格式错误或缺少信任设置。"
+"警告，它表明请求头格式错误或缺少信任设置。对于来自本机回环地址或受信任代理、且不带任何转发请求头的请求，例如容器的健康检查或控制台获取站点配置，它改为以"
+" `DEBUG` 级别记录。"
 
-#: ../operator/trusted-proxies-and-client-ips.md:172
+#: ../operator/trusted-proxies-and-client-ips.md:175
 msgid "What counts as routable"
 msgstr "什么算可路由"
 
-#: ../operator/trusted-proxies-and-client-ips.md:174
+#: ../operator/trusted-proxies-and-client-ips.md:177
 msgid ""
 "The resolver rejects unparseable, loopback, link-local, multicast and "
 "unspecified addresses, and these networks:"
 msgstr "解析器会拒绝无法解析的地址、回环地址、链路本地地址、组播地址和未指定地址，以及以下网络："
 
-#: ../operator/trusted-proxies-and-client-ips.md:190
+#: ../operator/trusted-proxies-and-client-ips.md:193
 msgid ""
 "An IPv4-mapped IPv6 address is judged by its IPv4 part. The list is a "
 "snapshot of the IANA registry rather than Python's `is_private`, which "
@@ -504,11 +508,11 @@ msgstr ""
 "IPv4 映射的 IPv6 地址按其中的 IPv4 部分判断。这份列表是 IANA 注册表的快照，而不是 Python 的 "
 "`is_private`，后者的结果会随版本变化；注册表变化时请更新它。"
 
-#: ../operator/trusted-proxies-and-client-ips.md:194
+#: ../operator/trusted-proxies-and-client-ips.md:197
 msgid "The \"unknown\" outcome"
 msgstr "返回「unknown」的情况"
 
-#: ../operator/trusted-proxies-and-client-ips.md:196
+#: ../operator/trusted-proxies-and-client-ips.md:199
 msgid ""
 "Without a trustworthy routable address the result is `\"unknown\"` with "
 "`resolved=False`, never an internal address. Rate limits, the auth-"
@@ -520,7 +524,7 @@ msgstr ""
 "`\"unknown\"`，`resolved=False`，绝不会是内部地址。限流、认证失败封禁和路由亲和性都必须检查 "
 "`resolved`，因为把未解析的结果传给 `normalize_ip_bucket()` 会把不相关的调用方合并到同一个键上。"
 
-#: ../operator/trusted-proxies-and-client-ips.md:202
+#: ../operator/trusted-proxies-and-client-ips.md:205
 msgid ""
 "Unresolved sign-ins are limited per account only: five attempts per "
 "username in 15 minutes across all unresolved browsers, plus the account-"
@@ -541,11 +545,11 @@ msgstr ""
 "`SMS_OTP_SEND_UNRESOLVED_PER_DAY`（1000）。网关无法区分这些用户，所以在自带的控制台之后，请按[在控制台后面"
 "](#behind-the-console)所述设置信任。"
 
-#: ../operator/trusted-proxies-and-client-ips.md:213
+#: ../operator/trusted-proxies-and-client-ips.md:216
 msgid "Cloudflare Pseudo IPv4"
 msgstr "Cloudflare Pseudo IPv4"
 
-#: ../operator/trusted-proxies-and-client-ips.md:215
+#: ../operator/trusted-proxies-and-client-ips.md:218
 msgid ""
 "With Cloudflare's [Pseudo IPv4](https://developers.cloudflare.com/network"
 "/pseudo-ipv4/) set to \"Overwrite headers\", `CF-Connecting-IP` has a "
@@ -560,11 +564,11 @@ msgstr ""
 "能解析为 IPv6、且 `CF-Connecting-IP` 位于 `240.0.0.0/4` "
 "时，网关才使用它；真实客户端不会来自这个地址段，所以调用方无法伪造这一对值。其他情况下以 `CF-Connecting-IP` 为准。"
 
-#: ../operator/trusted-proxies-and-client-ips.md:222
+#: ../operator/trusted-proxies-and-client-ips.md:225
 msgid "Bucketing: why IPv6 folds to a /64"
 msgstr "分桶：为什么 IPv6 按 /64 归组"
 
-#: ../operator/trusted-proxies-and-client-ips.md:224
+#: ../operator/trusted-proxies-and-client-ips.md:227
 msgid ""
 "An IPv6 client usually rotates privacy addresses within its own `/64`, so"
 " signup and login rate limits, the auth-failure blocklist and routing "
@@ -580,11 +584,11 @@ msgstr ""
 "映射地址保持完整；日志保留完整地址。粘性路由依次按 API key 的哈希、推理授权（`grant:<id>`）、`ip:<bucket>` "
 "生成键。在只有 IPv4 的源站上看到 IPv6 客户端是正常的：CDN 通过 IPv6 接收客户端，再通过 IPv4 连接源站。"
 
-#: ../operator/trusted-proxies-and-client-ips.md:232
+#: ../operator/trusted-proxies-and-client-ips.md:235
 msgid "What is logged"
 msgstr "会写进日志的内容"
 
-#: ../operator/trusted-proxies-and-client-ips.md:234
+#: ../operator/trusted-proxies-and-client-ips.md:237
 msgid ""
 "Each request logs one `http_request` line with the verdict and its "
 "inputs: `remote_ip`, `peer_ip`, `ip_source`, `x_forwarded_for`, "
@@ -603,11 +607,11 @@ msgstr ""
 "代替：`authorization`、`cookie`、`x-api-key`，以及名字中提到 "
 "key、token、secret、password、session、signature 或 auth 的请求头。"
 
-#: ../operator/trusted-proxies-and-client-ips.md:244
+#: ../operator/trusted-proxies-and-client-ips.md:247
 msgid "What is persisted"
 msgstr "会存进数据库的内容"
 
-#: ../operator/trusted-proxies-and-client-ips.md:246
+#: ../operator/trusted-proxies-and-client-ips.md:249
 msgid ""
 "`api_logs.metadata` stores `ip`, `user_agent` and `referer` for "
 "`/v1/chat/completions`, adds `peer_ip` and `ip_source` for "
@@ -623,28 +627,28 @@ msgstr ""
 "`x_real_ip`。开启拒绝日志时，被拒绝的请求只保存 `ip`。`CF-Connecting-*` "
 "请求头会写进日志，但不会存储。`login_events` 为每次登录尝试保存 `ip` 和 `user_agent`。"
 
-#: ../operator/trusted-proxies-and-client-ips.md:253
+#: ../operator/trusted-proxies-and-client-ips.md:256
 msgid "Retention is yours to set"
 msgstr "保留期由你自己定"
 
-#: ../operator/trusted-proxies-and-client-ips.md:255
+#: ../operator/trusted-proxies-and-client-ips.md:258
 msgid ""
 "Nothing expires these tables on a timer, and the project ships no "
 "retention policy. If a data-protection regime applies, or you don't want "
 "to keep client addresses forever, set one and run it with these calls:"
 msgstr "没有任何机制按时间自动清理这些表，本项目也不提供保留策略。如果你受数据保护法规约束，或者不想永久保存客户端地址，请自行制定策略，并用以下调用执行："
 
-#: ../operator/trusted-proxies-and-client-ips.md:259
+#: ../operator/trusted-proxies-and-client-ips.md:262
 msgid ""
 "`DELETE /admin/login-events?older_than_days=N` purges `login_events` by "
 "age;"
 msgstr "`DELETE /admin/login-events?older_than_days=N` 按时间清除 `login_events`；"
 
-#: ../operator/trusted-proxies-and-client-ips.md:260
+#: ../operator/trusted-proxies-and-client-ips.md:263
 msgid "`DELETE /admin/login-events?user_id=...` purges one user's login events;"
 msgstr "`DELETE /admin/login-events?user_id=...` 清除某个用户的登录事件；"
 
-#: ../operator/trusted-proxies-and-client-ips.md:261
+#: ../operator/trusted-proxies-and-client-ips.md:264
 #, python-brace-format
 msgid ""
 "`POST /admin/users/{user_id}/hard-delete` deletes the user and their "
@@ -654,11 +658,11 @@ msgstr ""
 "`POST /admin/users/{user_id}/hard-delete` 在开启永久删除后删除该用户及其 `api_logs` "
 "行（见[删除账号所用的密钥](database.md#secrets-for-deleting-accounts)）；"
 
-#: ../operator/trusted-proxies-and-client-ips.md:264
+#: ../operator/trusted-proxies-and-client-ips.md:267
 msgid "`POST /admin/recent-requests/clear-errors` drops recent error rows."
 msgstr "`POST /admin/recent-requests/clear-errors` 删除最近的错误行。"
 
-#: ../operator/trusted-proxies-and-client-ips.md:266
+#: ../operator/trusted-proxies-and-client-ips.md:269
 msgid ""
 "Prompts and responses are stored only with `DB_STORE_FULL_CONTENT` on; "
 "see [Request logging and privacy](database.md#request-logging-and-"
@@ -667,11 +671,11 @@ msgstr ""
 "只有开启 `DB_STORE_FULL_CONTENT` 时才会存储提示词和响应；见[请求日志与隐私](database.md#request-"
 "logging-and-privacy)。"
 
-#: ../operator/trusted-proxies-and-client-ips.md:269
+#: ../operator/trusted-proxies-and-client-ips.md:272
 msgid "Testing your setup"
 msgstr "验证你的配置"
 
-#: ../operator/trusted-proxies-and-client-ips.md:275
+#: ../operator/trusted-proxies-and-client-ips.md:278
 msgid ""
 "These cover resolution, Pseudo IPv4, bucketing, spoofing, CIDR validation"
 " and the log fields. On a live gateway, send a request with an absurd "

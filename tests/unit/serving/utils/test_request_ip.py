@@ -393,6 +393,82 @@ def test_unresolved_resolution_warns_once_per_request(caplog):
     )
 
 
+_PEER = "192.0.2.2"
+
+
+def _unresolved_records(caplog) -> list:
+    return [r for r in caplog.records if r.getMessage() == "client_ip_resolution_unresolved"]
+
+
+@pytest.mark.parametrize(
+    ("peer", "trust"),
+    [
+        # The container's own health check.
+        pytest.param("127.0.0.1", {}, id="loopback"),
+        pytest.param("::1", {}, id="ipv6-loopback"),
+        pytest.param("::ffff:127.0.0.1", {}, id="mapped-loopback"),
+        # The console fetching its site configuration, in either trust setup.
+        pytest.param(_PEER, {"proxy_nets": (f"{_PEER}/32",)}, id="trusted-proxy"),
+        pytest.param(
+            _PEER, {"cf_headers": True, "cf_nets": (f"{_PEER}/32",)}, id="trusted-cloudflare-peer"
+        ),
+    ],
+)
+def test_an_internal_callers_own_request_is_unresolved_at_debug(caplog, peer, trust):
+    """A request with no forwarding header, from loopback or a trusted peer, has no client.
+
+    It is that host's or that proxy's own call, unresolved by design, so it
+    logs at DEBUG rather than as the warning about broken provenance.
+    """
+    with (
+        _settings_env(**{"proxy_headers": True, "cf_headers": False, **trust}),
+        caplog.at_level("DEBUG", logger="serving.utils.request_ip"),
+    ):
+        info = get_client_ip_info(_request({}, peer_ip=peer))
+
+    assert (info.client_ip, info.resolved) == ("unknown", False)
+    [record] = _unresolved_records(caplog)
+    assert record.levelname == "DEBUG"
+
+
+@pytest.mark.parametrize(
+    ("peer", "headers", "trust"),
+    [
+        # An address nobody configured: the console moved, or a host process.
+        pytest.param(_PEER, {}, {}, id="untrusted-peer"),
+        pytest.param("::ffff:192.0.2.3", {}, {}, id="mapped-non-routable-peer"),
+        # Loopback relaying someone else's request without being trusted to.
+        pytest.param(
+            "127.0.0.1", {"x-forwarded-for": "198.51.100.7"}, {}, id="untrusted-loopback-relay"
+        ),
+        # A trusted proxy whose chain names no routable client.
+        pytest.param(
+            _PEER,
+            {"x-forwarded-for": "198.51.100.9"},
+            {"proxy_nets": (f"{_PEER}/32",)},
+            id="bad-chain",
+        ),
+        # The console relaying a request that reached it without CF-Connecting-IP.
+        pytest.param(
+            _PEER,
+            {"x-forwarded-for": "198.51.100.7"},
+            {"cf_headers": True, "cf_nets": (f"{_PEER}/32",)},
+            id="cloudflare-peer-without-its-header",
+        ),
+    ],
+)
+def test_an_unresolved_request_from_elsewhere_still_warns(caplog, peer, headers, trust):
+    with (
+        _settings_env(**{"proxy_headers": True, "cf_headers": False, **trust}),
+        caplog.at_level("DEBUG", logger="serving.utils.request_ip"),
+    ):
+        info = get_client_ip_info(_request(headers, peer_ip=peer))
+
+    assert info.resolved is False
+    [record] = _unresolved_records(caplog)
+    assert record.levelname == "WARNING"
+
+
 # ---------------------------------------------------------------------------
 # Trusted proxy behavior: peer in configured CIDR
 # ---------------------------------------------------------------------------

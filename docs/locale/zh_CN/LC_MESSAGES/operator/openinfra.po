@@ -743,16 +743,27 @@ msgid ""
 "page calls it **Granularity** and records it as `?grain=`. One-second "
 "points are admin-only: this read returns `403` for them, and the page "
 "fetches them through the admin API. Up to 7,200 points a series (five-"
-"second points over 6 hours, one-minute ones over 3 days) is public. More "
+"second points over 6 hours, one-minute ones over a day) is public. More "
 "is a fine history, which needs the password, and over 86,400 points a "
 "series (one-second points over a day) is never served (`400`)."
 msgstr ""
 "`grain` 以秒为单位设置点间隔：1、5、10、20、60、300、1200 或 3600（`auto` 或不填为默认值；其他值返回 "
 "`400`）；页面上称为 **Granularity**，并记录为 `?grain=`。每秒数据仅限管理员：这个接口对它返回 "
-"`403`，页面通过管理 API 读取。每条序列不超过 7,200 个点（6 小时内的每 5 秒数据，3 "
-"天内的每分钟数据）是公开的。超过即为细粒度历史，需要密码；每条序列超过 86,400 个点（一天的每秒数据）则一律不提供（`400`）。"
+"`403`，页面通过管理 API 读取。每条序列不超过 7,200 个点（6 小时内的每 5 "
+"秒数据，一天内的每分钟数据）是公开的。超过即为细粒度历史，需要密码；每条序列超过 86,400 个点（一天的每秒数据）则一律不提供（`400`）。"
 
 #: ../operator/openinfra.md:276
+msgid ""
+"A window longer than a day comes from the 20-minute and hourly rollups: "
+"finer spacings are served 20 minutes apart, `grain_ms` says so, and the "
+"page offers only those two. Until the rollups hold data, as in a "
+"deployment's first minutes, such a window shows only its last day of "
+"samples."
+msgstr ""
+"超过一天的时间窗口来自 20 分钟和每小时的汇总数据：更细的点间隔按 20 分钟提供，`grain_ms` "
+"会注明这一点，页面也只提供这两种间隔。汇总数据还为空时（例如部署刚启动的几分钟内），这样的窗口只显示最后一天的样本。"
+
+#: ../operator/openinfra.md:281
 msgid ""
 "A fine history needs `OPENINFRA_HISTORY_PASSWORD` in `X-OpenInfra-"
 "Password`: `401` without it or if wrong, `403` if none is set. Wrong "
@@ -772,7 +783,7 @@ msgstr ""
 " 30 秒计算一次，并以 `Cache-Control: private` "
 "发送。更换密码见[更换共享令牌](deployment.md#changing-a-shared-token)。"
 
-#: ../operator/openinfra.md:286
+#: ../operator/openinfra.md:291
 msgid ""
 "The deployment's analytics counter never runs on this page, and pages "
 "that run it never ask for, send or keep the password: they drop a kept "
@@ -782,7 +793,7 @@ msgid ""
 " page."
 msgstr "部署的统计计数器从不在这个页面上运行，运行它的页面也从不请求、发送或保存密码：它们会在加载、从往返缓存恢复和预渲染激活时，在计数器的处理程序运行之前丢弃已保存的密码。这无法影响计数器创建的框架或它之前设置的定时器，也无法阻止篡改页面的计数器。"
 
-#: ../operator/openinfra.md:292
+#: ../operator/openinfra.md:297
 msgid ""
 "Administrators can download the data with the page's **Export** button or"
 " `GET /admin/openinfra/export?days=30&grain=60` (1 to 30 days): one JSON "
@@ -790,16 +801,17 @@ msgid ""
 "names reporters sent rather than aliases. `grain` takes the history's "
 "spacings (hourly by default or with `auto`; the button starts from the "
 "charts' granularity), up to 86,400 points a series (`400` beyond), with "
-"no password. Points finer than 20 minutes come from per-second samples, "
-"so they reach back only `OPENINFRA_RETENTION_DAYS`."
+"no password. Points finer than 20 minutes come from the per-second "
+"samples of every day exported, so they reach back only "
+"`OPENINFRA_RETENTION_DAYS`."
 msgstr ""
 "管理员可以通过页面上的 **Export** 按钮或 `GET "
 "/admin/openinfra/export?days=30&grain=60`（1 到 30 天）下载数据：一个 JSON "
 "文件，包含标识、服务总量和历史数据，使用 reporter 发送的 id 和名称而不是别名。`grain` 取历史数据的点间隔（默认或为 "
 "`auto` 时为每小时；按钮从图表的粒度开始），每条序列最多 86,400 个点（超出返回 `400`），不需要密码。细于 20 "
-"分钟的点来自每秒样本，因此只能回溯 `OPENINFRA_RETENTION_DAYS`。"
+"分钟的点来自导出的每一天的每秒样本，因此只能回溯 `OPENINFRA_RETENTION_DAYS`。"
 
-#: ../operator/openinfra.md:301
+#: ../operator/openinfra.md:306
 msgid ""
 "`GET /admin/openinfra/history?hours=24&grain=1&node=` reads the history "
 "at any spacing, one-second points included, with an admin session and no "
@@ -811,15 +823,15 @@ msgstr ""
 "凭管理员会话、无需密码即可按任意间隔读取历史数据，包括每秒数据；窗口、`node`、86,400 "
 "个点的限制和别名都与公开接口相同。管理员选择的每种粒度，页面都通过它读取。无论页面是否发布，这两个管理 API 都可用。"
 
-#: ../operator/openinfra.md:307
+#: ../operator/openinfra.md:312
 msgid "Storage"
 msgstr "存储"
 
-#: ../operator/openinfra.md:309
+#: ../operator/openinfra.md:314
 msgid "Snapshots go to the `openinfra_*` tables:"
 msgstr "快照存入 `openinfra_*` 表："
 
-#: ../operator/openinfra.md:311
+#: ../operator/openinfra.md:316
 msgid ""
 "**Live rows**, one per host, GPU and engine, overwritten by each "
 "snapshot. A GPU is degraded at 85 °C or with ECC errors, and an engine "
@@ -829,17 +841,17 @@ msgstr ""
 "**实时行**：每台主机、每块 GPU、每个引擎各一行，每份快照都会覆盖。GPU 达到 85 °C 或出现 ECC 错误时为降级；引擎排队请求超过"
 " 2000 个或它的某块 GPU 利用率达到 95% 时为降级。静默 90 秒的对象显示为离线。"
 
-#: ../operator/openinfra.md:315
+#: ../operator/openinfra.md:320
 msgid "**Samples**: the first snapshot in each second, per host, GPU and engine."
 msgstr "**样本**：每台主机、每块 GPU、每个引擎每秒的第一份快照。"
 
-#: ../operator/openinfra.md:316
+#: ../operator/openinfra.md:321
 msgid ""
 "**Rollups**: 20-minute and hourly means of the samples, refreshed one "
 "minute past every fifth minute."
 msgstr "**汇总**：样本的 20 分钟和每小时平均值，在每个第 5 分钟之后一分钟刷新。"
 
-#: ../operator/openinfra.md:318
+#: ../operator/openinfra.md:323
 msgid ""
 "**Request events**, from SGLang's logs or vLLM's histograms, each stored "
 "once and capped at an engine's newest 200 (by each snapshot and by the "
@@ -849,7 +861,7 @@ msgstr ""
 "**请求事件**：来自 SGLang 的日志或 vLLM 的直方图，每条只存储一次，每个引擎最多保留最新的 200 "
 "条（由每次快照和每五分钟的任务修剪）。它们是页面上的最近请求，不是历史记录，所以每周归档只包含写入时仍保留的那些。"
 
-#: ../operator/openinfra.md:323
+#: ../operator/openinfra.md:328
 msgid ""
 "A sample row takes about 200 bytes for a GPU and 400 for an engine, index"
 " included, so a host with eight GPUs and two engines adds about 200 MB a "
@@ -859,11 +871,11 @@ msgstr ""
 "一行样本约占 200 字节（GPU）或 400 字节（引擎），含索引，因此一台有八块 GPU 和两个引擎的主机每天约增加 200 MB，在默认 7"
 " 天保留期内约 1.5 GB。汇总每台主机每年增加几 MB，并且一直保留。"
 
-#: ../operator/openinfra.md:328
+#: ../operator/openinfra.md:333
 msgid "Retention and weekly archives"
 msgstr "保留期与每周归档"
 
-#: ../operator/openinfra.md:330
+#: ../operator/openinfra.md:335
 msgid ""
 "The rollup job also deletes samples and request events older than "
 "`OPENINFRA_RETENTION_DAYS`, once their week is archived. Live rows and "
@@ -873,7 +885,7 @@ msgstr ""
 "汇总作业也会删除早于 `OPENINFRA_RETENTION_DAYS` "
 "的样本和请求事件，但要等它们所在的那一周归档之后。实时行和汇总会保留，因此 24 小时和 7 天视图可以超出保留期。"
 
-#: ../operator/openinfra.md:334
+#: ../operator/openinfra.md:339
 msgid ""
 "Archives go to `OPENINFRA_ARCHIVE_DIR`, an environment variable because "
 "it's a path on the gateway's filesystem. Docker Compose sets it to "
@@ -888,7 +900,7 @@ msgstr ""
 "archive`）。在 overlay 中把它设为空即可关闭归档；此时除非开启 "
 "`OPENINFRA_DELETE_UNARCHIVED`，否则不会删除任何数据。有多个副本时，请把它指向共享存储，或只运行一个网关：作业在持有其锁的副本上运行。"
 
-#: ../operator/openinfra.md:342
+#: ../operator/openinfra.md:347
 msgid ""
 "At seven minutes past every hour, each week that ended (Monday 00:00 UTC)"
 " more than an hour ago is written to a directory named for its Monday, "
@@ -905,7 +917,7 @@ msgstr ""
 "`openinfra_archives` 中。一台有八块 GPU 和两个引擎的主机，一周的数据压缩后约 200 "
 "MB；请像对待其他备份一样把旧的周数据移到别处。"
 
-#: ../operator/openinfra.md:350
+#: ../operator/openinfra.md:355
 msgid ""
 "`python -m serving.openinfra.archive` lists archived weeks; `--run` "
 "refreshes the rollups, archives and deletes once, as the jobs do. Run it "
@@ -916,30 +928,30 @@ msgstr ""
 "会像定时作业一样刷新汇总、归档并删除一次。请在网关运行的地方执行它，并带上网关的 `DB_*` 设置和 "
 "`OPENINFRA_ARCHIVE_DIR`。"
 
-#: ../operator/openinfra.md:354
+#: ../operator/openinfra.md:359
 msgid ""
 "Times in the CSVs are milliseconds since the Unix epoch, and a sample's "
 "`bucket` is its `ts` divided by 1000. To load a file into a table of the "
 "same shape:"
 msgstr "CSV 中的时间是 Unix 纪元以来的毫秒数，样本的 `bucket` 是它的 `ts` 除以 1000。把文件加载到结构相同的表中："
 
-#: ../operator/openinfra.md:362
+#: ../operator/openinfra.md:367
 msgid "Limitations"
 msgstr "限制"
 
-#: ../operator/openinfra.md:364
+#: ../operator/openinfra.md:369
 msgid ""
 "A reporter keeps nothing while the gateway is unreachable; those "
 "snapshots are lost."
 msgstr "网关不可达时，reporter 不保留任何数据；这段时间的快照会丢失。"
 
-#: ../operator/openinfra.md:366
+#: ../operator/openinfra.md:371
 msgid ""
 "The ingest endpoint has no rate limit of its own, so the token is the "
 "only gate: make it long and random."
 msgstr "采集端点没有自己的速率限制，令牌是唯一的门槛：请使用足够长的随机令牌。"
 
-#: ../operator/openinfra.md:368
+#: ../operator/openinfra.md:373
 msgid ""
 "Served totals are estimates: they sum sampled rates, the last day from "
 "20-minute rollups, and a bucket where a reporter started or stopped "
@@ -948,7 +960,7 @@ msgstr ""
 "服务总量是估算值：它们累加采样得到的速率，最近一天的总量来自 20 分钟汇总，reporter "
 "在某个时间桶内启动或停止时，该时间桶仍按全程上报计算。"
 
-#: ../operator/openinfra.md:371
+#: ../operator/openinfra.md:376
 msgid ""
 "The page's finest points are 5-second means; per-second samples stay in "
 "the database for the retention period and in the weekly archives."

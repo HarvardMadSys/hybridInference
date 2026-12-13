@@ -1455,6 +1455,13 @@ def register_from_models_document(
                 adapter_cfg["base_url"] = base_url
                 adapter_cfg["deployment_type"] = deployment_type
                 adapter_cfg["deployment_type_inferred"] = raw_deployment_type is None
+                # Whether the catalog stated the model's window and output limit
+                # (ModelConfig.token_limits_declared). Left out, a route serves
+                # with ModelConfig's defaults, which no request is capped at.
+                adapter_cfg["token_limits_declared"] = all(
+                    top_cfg.get(name) is not None
+                    for name in ("context_length", "max_output_length")
+                )
                 adapter_cfg["api_key"] = api_key
                 adapter_cfg["api_keys"] = api_keys
                 # Normalize bracket-form openrouter kind to base "openrouter" for the
