@@ -1,13 +1,8 @@
 # User Guide
 
-This guide is for you if someone has given you an account on a HybridInference
-gateway and you want to use it. You'll find out how to call its API, connect
-your tools, send batches of work, and build an application that creates API
-keys for its own users.
-
-Your gateway's operator decides which models you can use, what you can spend
-and how you sign in. When something here depends on those choices, the page
-says so.
+These pages are for people with an account on a HybridInference gateway. Its
+operator decides which models you can use, what you can spend and how you sign
+in, so a few details depend on your gateway.
 
 | If you want to | Read |
 |---|---|

@@ -9,7 +9,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: HybridInference \n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-12 16:37+0000\n"
+"POT-Creation-Date: 2026-12-12 21:51+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: zh_CN\n"
@@ -26,23 +26,15 @@ msgstr "安装"
 
 #: ../operator/installation.md:3
 msgid ""
-"Use this page to get your own gateway running, either as the Docker stack"
-" or as a source checkout you can edit. By the end you'll have an "
-"administrator account, a first model and a request that goes through."
+"Run the gateway as the Docker stack or from an editable source checkout, "
+"then create an administrator and a first model. The [Quickstart](router-"
+"tutorial.md) needs no provider account, API key or `.env`, if you'd "
+"rather try one first."
 msgstr ""
-"用本页把你自己的网关运行起来，可以用 Docker "
-"服务栈，也可以用可修改的源码检出。读完之后，你会有一个管理员账号、第一个模型，以及一次跑通的请求。"
+"用 Docker 服务栈或可编辑的源码检出运行网关，然后创建管理员和第一个模型。如果想先试一试，[快速上手](router-"
+"tutorial.md)不需要 provider 账号、API key 或 `.env`。"
 
 #: ../operator/installation.md:7
-msgid ""
-"Want to see a gateway answer a request before you set anything up? The "
-"[Quickstart](router-tutorial.md) needs no provider account, API key or "
-"`.env`."
-msgstr ""
-"想在设置任何东西之前先看到网关应答请求？[快速上手](router-tutorial.md)不需要 provider 账号、API key 或 "
-"`.env`。"
-
-#: ../operator/installation.md:10
 msgid "What you need"
 msgstr "需要准备什么"
 
@@ -80,117 +72,103 @@ msgstr "在 Docker 之外运行控制台"
 msgid "Node.js 22"
 msgstr "Node.js 22"
 
-#: ../operator/installation.md:18
+#: ../operator/installation.md:15
 msgid "Use Linux or macOS."
 msgstr "请使用 Linux 或 macOS。"
 
-#: ../operator/installation.md:20
+#: ../operator/installation.md:17
 msgid "Running with Docker"
 msgstr "用 Docker 运行"
 
-#: ../operator/installation.md:28
+#: ../operator/installation.md:25
 msgid ""
-"Fill in `DB_USER` and `DB_PASSWORD` in `.env`. `DB_NAME` is already set, "
-"and Compose won't start without all three. You don't need anything else "
-"in `.env`: provider keys, mail, proxy trust and the other settings live "
-"in the database, and you set them from the console. Then start the stack:"
+"Fill in `DB_USER` and `DB_PASSWORD` in `.env` (`DB_NAME` is already set; "
+"Compose needs all three). Nothing else goes in `.env`: provider keys, "
+"mail, proxy trust and the rest are set from the console and stored in the"
+" database."
 msgstr ""
-"在 `.env` 中填写 `DB_USER` 和 `DB_PASSWORD`。`DB_NAME` 已经设好，三者缺一 Compose "
-"就不会启动。`.env` 中的其他内容你都不需要：provider "
-"key、邮件、代理信任等设置项保存在数据库里，你从控制台设置它们。然后启动服务栈："
+"在 `.env` 中填写 `DB_USER` 和 `DB_PASSWORD`（`DB_NAME` 已经设好；三者缺一 Compose "
+"就不会启动）。`.env` 里不放其他内容：provider key、邮件、代理信任等都在控制台中设置，保存在数据库里。"
+
+#: ../operator/installation.md:35
+msgid ""
+"The backend listens on `127.0.0.1:8080`, the console on `127.0.0.1:3001` "
+"and Postgres on `127.0.0.1:5432`; read the [Deployment "
+"Guide](deployment.md) before exposing any of them."
+msgstr ""
+"后端监听 `127.0.0.1:8080`，控制台监听 `127.0.0.1:3001`，Postgres 监听 "
+"`127.0.0.1:5432`；对外开放其中任何一个之前，请先阅读[部署指南](deployment.md)。"
 
 #: ../operator/installation.md:39
 msgid ""
-"The backend listens on `127.0.0.1:8080`, the console on `127.0.0.1:3001` "
-"and Postgres on `127.0.0.1:5432`. Read the [Deployment "
-"Guide](deployment.md) before you expose any of them."
+"Data lives in the volume `hybridinference_postgres_data`, which `docker "
+"compose down -v` doesn't delete ([Resetting the stack](deployment.md"
+"#resetting-the-stack)). After editing `.env`, run `make up`; `make "
+"restart` keeps the old values."
 msgstr ""
-"后端监听 `127.0.0.1:8080`，控制台监听 `127.0.0.1:3001`，Postgres 监听 "
-"`127.0.0.1:5432`。对外开放其中任何一个之前，请先阅读[部署指南](deployment.md)。"
+"数据保存在卷 `hybridinference_postgres_data` 中，`docker compose down -v` "
+"不会删除它（[重置服务栈](deployment.md#resetting-the-stack)）。修改 `.env` 后运行 `make "
+"up`；`make restart` 会沿用旧值。"
 
-#: ../operator/installation.md:43
-msgid ""
-"The database lives in the Docker volume `hybridinference_postgres_data`, "
-"and `docker compose down -v` doesn't delete it; see [Resetting the "
-"stack](deployment.md#resetting-the-stack)."
-msgstr ""
-"数据库保存在 Docker 卷 `hybridinference_postgres_data` 中，`docker compose down "
-"-v` 不会删除它；见[重置服务栈](deployment.md#resetting-the-stack)。"
-
-#: ../operator/installation.md:47
-msgid ""
-"After you change `.env`, run `make up` again rather than `make restart`. "
-"A container reads `.env` only when it's created."
-msgstr "修改 `.env` 后，要重新运行 `make up`，而不是 `make restart`。容器只在创建时读取 `.env`。"
-
-#: ../operator/installation.md:50
+#: ../operator/installation.md:44
 msgid "First-run setup"
 msgstr "首次运行设置"
 
-#: ../operator/installation.md:52
+#: ../operator/installation.md:46
 msgid ""
-"On its first start against an empty database, the backend generates "
+"On first start against an empty database, the backend generates "
 "`JWT_SECRET_KEY` (signs sign-in tokens) and `API_KEY_SECRET` (protects "
 "API keys), stores them in the database, and logs a one-time setup code:"
 msgstr ""
 "后端第一次连上空数据库启动时，会生成 `JWT_SECRET_KEY`（签发登录令牌）和 `API_KEY_SECRET`（保护 API "
 "key），存入数据库，并在日志中打印一次性设置码："
 
+#: ../operator/installation.md:54
+msgid "Open `http://localhost:3001`, which redirects to the setup page."
+msgstr "打开 `http://localhost:3001`，它会跳转到设置页面。"
+
+#: ../operator/installation.md:56
+msgid "Enter the setup code (it's logged at every start until setup is done)."
+msgstr "输入设置码（设置完成之前，每次启动都会打印它）。"
+
+#: ../operator/installation.md:57
+msgid ""
+"Create the administrator: a username and password, no email. Pick a "
+"username nobody will guess, since anyone who knows it can lock the "
+"account out of new browsers ([The first admin account](deployment.md#the-"
+"first-admin-account))."
+msgstr ""
+"创建管理员：用户名和密码，没有邮箱。选一个别人猜不到的用户名，因为知道用户名的人就能让新浏览器无法登录这个账号（[第一个管理员账号](deployment.md"
+"#the-first-admin-account)）。"
+
 #: ../operator/installation.md:60
 msgid ""
-"Open the console at `http://localhost:3001`; it sends you to its setup "
-"page."
-msgstr "打开控制台 `http://localhost:3001`，它会把你带到设置页面。"
+"Fill in the required deployment settings. There are no sample models; the"
+" console shows **Ask admin to configure** until you add one."
+msgstr "填写必需的部署设置项。网关没有示例模型；在你添加模型之前，控制台会显示 **Ask admin to configure**。"
 
 #: ../operator/installation.md:62
 msgid ""
-"Enter the setup code. It doesn't change until setup is done, and it's "
-"logged at every start. Until then the backend refuses all sign-ups."
-msgstr "输入设置码。设置完成之前它不会改变，每次启动都会打印。在此之前，后端拒绝所有注册。"
-
-#: ../operator/installation.md:64
-msgid ""
-"Create the administrator: a username and a password, no email. Pick a "
-"username that's hard to guess, not `admin`. Sign-in attempts are counted "
-"per username, so anyone who knows it can lock the account out of new "
-"browsers. See [The first admin account](deployment.md#the-first-admin-"
-"account)."
+"In **Admin → Routing**, add a provider and key, create a model, and "
+"verify the route before users see it. Aliases and other metadata are in "
+"**Admin → Routing → Models**. Follow the **Restart required** markers."
 msgstr ""
-"创建管理员：用户名和密码，没有邮箱。选一个难以猜到的用户名，不要用 "
-"`admin`。登录尝试按用户名计数，所以知道用户名的人就能让新浏览器无法登录这个账号。见[第一个管理员账号](deployment.md"
-"#the-first-admin-account)。"
+"在 **Admin → Routing** 中添加 provider 和 key，创建模型，并在用户看到它之前验证路由。别名和其他元数据在 "
+"**Admin → Routing → Models** 中。按 **Restart required** 标记操作。"
 
-#: ../operator/installation.md:68
-msgid ""
-"Fill in the required deployment settings. The gateway installs no sample "
-"models; until something is configured, the console shows **Ask admin to "
-"configure**."
-msgstr "填写必需的部署设置项。网关不安装示例模型；在完成配置之前，控制台会显示 **Ask admin to configure**。"
-
-#: ../operator/installation.md:71
-msgid ""
-"Add a provider and key, and create a model in **Admin → Routing**. Verify"
-" the route before you make the model available to users. Aliases and "
-"other metadata are in the model catalog, **Admin → Routing → Models**. "
-"Follow the **Restart required** markers."
-msgstr ""
-"添加一个 provider 和 key，并在 **Admin → Routing** "
-"中创建模型。把模型开放给用户之前先验证路由。别名和其他元数据在模型目录 **Admin → Routing → Models** 中。按 "
-"**Restart required** 标记操作。"
-
-#: ../operator/installation.md:77
+#: ../operator/installation.md:67
 msgid "Keep the database together with its secrets:"
 msgstr "把数据库和其中的密钥放在一起保管："
 
-#: ../operator/installation.md:79
+#: ../operator/installation.md:69
 msgid "`API_KEY_SECRET` can never change. A new value would break every API key."
 msgstr "`API_KEY_SECRET` 永远不能更改。新值会让所有 API key 失效。"
 
-#: ../operator/installation.md:80
+#: ../operator/installation.md:70
 msgid "Changing `JWT_SECRET_KEY` signs everyone out."
 msgstr "更改 `JWT_SECRET_KEY` 会让所有人退出登录。"
 
-#: ../operator/installation.md:81
+#: ../operator/installation.md:71
 msgid ""
 "`ERASURE_FENCE_SECRET` takes `API_KEY_SECRET`'s value unless you set it "
 "in `.env` before the first start, and it can't change afterwards either; "
@@ -199,169 +177,151 @@ msgstr ""
 "除非你在首次启动前在 `.env` 中设置了 `ERASURE_FENCE_SECRET`，否则它取 `API_KEY_SECRET` "
 "的值，之后同样不能更改；见[数据库](database.md#secrets-for-deleting-accounts)。"
 
-#: ../operator/installation.md:86
+#: ../operator/installation.md:76
 msgid ""
-"A gateway with `DB_ENABLED=false` has no setup step. It reads every "
-"setting from the environment, so if user authentication is on, you have "
-"to put `JWT_SECRET_KEY` and `API_KEY_SECRET` there. Only a gateway with "
-"both `DB_ENABLED=false` and `USER_AUTH_ENABLED=false` runs without them, "
-"as in Stage 1 of the [Quickstart](router-tutorial.md)."
+"With `DB_ENABLED=false` there's no setup: every setting comes from the "
+"environment, including `JWT_SECRET_KEY` and `API_KEY_SECRET` if user "
+"authentication is on. Only with `USER_AUTH_ENABLED=false` as well can you"
+" omit them (Stage 1 of the [Quickstart](router-tutorial.md)); that "
+"gateway routes requests but has no accounts, API keys, request history or"
+" stored settings."
 msgstr ""
-"`DB_ENABLED=false` 的网关没有设置步骤。它从环境变量读取所有设置项，所以如果开启了用户认证，你必须在环境变量中提供 "
-"`JWT_SECRET_KEY` 和 `API_KEY_SECRET`。只有同时设置了 `DB_ENABLED=false` 和 "
-"`USER_AUTH_ENABLED=false` 的网关才能不提供它们，就像[快速上手](router-tutorial.md)的阶段 1 "
-"那样。"
+"`DB_ENABLED=false` 时没有设置步骤：所有设置项都来自环境变量，开启用户认证时也包括 `JWT_SECRET_KEY` 和 "
+"`API_KEY_SECRET`。只有同时设置 `USER_AUTH_ENABLED=false` 才能不提供它们（[快速上手](router-"
+"tutorial.md)的阶段 1）；这样的网关照样路由请求，但没有账号、API key、请求历史和存储的设置项。"
 
-#: ../operator/installation.md:92
+#: ../operator/installation.md:82
 msgid "Development checkout (no Docker)"
 msgstr "本地开发（不用 Docker）"
 
-#: ../operator/installation.md:101
+#: ../operator/installation.md:91
 msgid ""
-"`make setup-dev` creates `.venv` on Python 3.12, installs the project in "
-"editable mode with the `dev` dependency group, and installs the pre-"
-"commit hooks. If you already have a `.venv` on another minor version, it "
-"stops and tells you. To do the same by hand:"
+"`make setup-dev` creates `.venv` on Python 3.12, installs the project "
+"editable with the `dev` dependency group, and installs the pre-commit "
+"hooks. It stops if an existing `.venv` uses another minor version. By "
+"hand:"
 msgstr ""
 "`make setup-dev` 用 Python 3.12 创建 `.venv`，以可编辑方式安装项目及 `dev` 依赖组，并安装 pre-"
-"commit 钩子。如果你已有的 `.venv` 是其他次版本，它会停下来告诉你。手动完成同样的操作："
+"commit 钩子。如果已有的 `.venv` 是其他次版本，它会停下来。手动操作如下："
 
-#: ../operator/installation.md:112
-msgid "Run the gateway from the repository root, where it reads `.env`:"
-msgstr "在仓库根目录运行网关，它会在那里读取 `.env`："
-
-#: ../operator/installation.md:119
+#: ../operator/installation.md:101
 msgid ""
-"If you use a database, the setup code appears in this terminal. Run the "
-"console in a second terminal:"
-msgstr "如果你使用数据库，设置码会出现在这个终端中。在第二个终端中运行控制台："
+"Start the gateway from the repository root, where it reads `.env`; with a"
+" database, the setup code appears in this terminal:"
+msgstr "在仓库根目录启动网关，它会在那里读取 `.env`；使用数据库时，设置码会出现在这个终端中："
 
-#: ../operator/installation.md:128
+#: ../operator/installation.md:109
+msgid "Start the console in a second terminal and open `http://localhost:3001`:"
+msgstr "在第二个终端中启动控制台，然后打开 `http://localhost:3001`："
+
+#: ../operator/installation.md:117
 msgid ""
-"Open `http://localhost:3001`. Set `BACKEND_INTERNAL_URL` every time you "
-"start the console: it forwards API paths there, the default "
-"`http://backend:8080` exists only inside Docker, and the console doesn't "
-"read `.env`. To check the whole path, run `curl "
-"http://localhost:3001/health`."
+"Always set `BACKEND_INTERNAL_URL`: the console forwards API paths there "
+"and doesn't read `.env`, and its default, `http://backend:8080`, exists "
+"only inside Docker. `curl http://localhost:3001/health` checks the whole "
+"path. For just the database in Docker:"
 msgstr ""
-"打开 `http://localhost:3001`。每次启动控制台都要设置 `BACKEND_INTERNAL_URL`：控制台把 API "
-"路径转发到这里，默认值 `http://backend:8080` 只在 Docker 内部存在，而控制台不读取 "
-"`.env`。要检查整条链路，运行 `curl http://localhost:3001/health`。"
+"每次都要设置 `BACKEND_INTERNAL_URL`：控制台把 API 路径转发到这个地址，并且不读取 `.env`，而它的默认值 "
+"`http://backend:8080` 只在 Docker 内部存在。`curl http://localhost:3001/health` "
+"可以检查整条链路。只用 Docker 运行数据库："
 
-#: ../operator/installation.md:133
-msgid "If you want Docker for the database only:"
-msgstr "如果只想用 Docker 运行数据库："
-
-#: ../operator/installation.md:140
-msgid ""
-"For a gateway without accounts or a database, set `DB_ENABLED=false` and "
-"`USER_AUTH_ENABLED=false` in `.env`. It still routes requests, but "
-"accounts, API keys, request history and stored settings all need the "
-"database."
-msgstr ""
-"如果要运行没有账号和数据库的网关，在 `.env` 中设置 `DB_ENABLED=false` 和 "
-"`USER_AUTH_ENABLED=false`。它照样路由请求，但账号、API key、请求历史和存储的设置项都需要数据库。"
-
-#: ../operator/installation.md:144
+#: ../operator/installation.md:127
 msgid "Configuration"
 msgstr "配置"
 
-#: ../operator/installation.md:146
+#: ../operator/installation.md:129
 msgid ""
-"`.env` holds only two kinds of values: what the backend needs before it "
-"can reach the database, and what describes the containers. That's the "
-"`DB_*` connection, host ports and bind addresses, and a few process and "
-"console values (see `.env.example`). Every other setting lives in the "
-"database, and you edit it in **Admin → Settings**. An environment value "
-"only seeds an empty database row at startup; after that, the stored value"
-" wins. See [Configuration](configuration.md)."
+"`.env` holds only the `DB_*` connection, host ports and bind addresses, "
+"and a few process and console values (see `.env.example`). Everything "
+"else is edited in **Admin → Settings**; an environment value only seeds "
+"an empty database row at startup, after which the stored value wins "
+"([Configuration](configuration.md))."
 msgstr ""
-"`.env` 只保存两类值：后端连上数据库之前就需要的值，以及描述容器的值。也就是 `DB_*` "
-"连接、主机端口和绑定地址，以及少量进程和控制台的值（见 `.env.example`）。其他所有设置项都在数据库中，你在 **Admin → "
-"Settings** "
-"中编辑它们。环境变量的值只在启动时填充数据库中尚无值的行；此后以存储的值为准。见[配置](configuration.md)。"
+"`.env` 只保存 `DB_*` 连接、主机端口和绑定地址，以及少量进程和控制台的值（见 `.env.example`）。其他一切都在 "
+"**Admin → Settings** "
+"中编辑；环境变量的值只在启动时填充数据库中尚无值的行，此后以存储的值为准（[配置](configuration.md)）。"
 
-#: ../operator/installation.md:154
-msgid "On a new deployment, review these settings:"
-msgstr "在新部署上，检查以下设置项："
+#: ../operator/installation.md:134
+msgid "Review these on a new deployment:"
+msgstr "在新部署上检查以下设置项："
 
-#: ../operator/installation.md:76
+#: ../operator/installation.md:66
 msgid "Setting"
 msgstr "设置项"
 
-#: ../operator/installation.md:76
+#: ../operator/installation.md:66
 msgid "Effect"
 msgstr "作用"
 
-#: ../operator/installation.md:76
+#: ../operator/installation.md:66
 msgid "`BASE_URL`"
 msgstr ""
 
-#: ../operator/installation.md:76
+#: ../operator/installation.md:66
 msgid ""
-"This gateway's public origin, used in signup and password-reset links. "
-"Set it behind a TLS proxy: the server ignores `X-Forwarded-*`, so a blank"
-" value builds `http://…` links"
+"Public origin used in signup and password-reset links. Set it behind a "
+"TLS proxy: the server ignores `X-Forwarded-*`, so a blank value builds "
+"`http://…` links"
 msgstr ""
-"本网关的公开源地址，用于注册和重置密码邮件中的链接。在 TLS 代理之后一定要设置：服务器不解析 `X-Forwarded-*`，留空会生成 "
+"公开源地址，用于注册和重置密码邮件中的链接。在 TLS 代理之后一定要设置：服务器不解析 `X-Forwarded-*`，留空会生成 "
 "`http://…` 链接"
 
-#: ../operator/installation.md:76
+#: ../operator/installation.md:66
 msgid "`FRONTEND_URL`"
 msgstr ""
 
-#: ../operator/installation.md:76
-msgid "Console URL your users click in emails"
-msgstr "用户在邮件中点击的控制台 URL"
+#: ../operator/installation.md:66
+msgid "Console URL in emails"
+msgstr "邮件中的控制台 URL"
 
-#: ../operator/installation.md:76
+#: ../operator/installation.md:66
 msgid "`USER_AUTH_ENABLED`"
 msgstr ""
 
-#: ../operator/installation.md:76
+#: ../operator/installation.md:66
 msgid ""
 "`1` (default) requires an API key for inference; `0` allows anonymous "
-"inference but keeps account and admin sign-in. A runtime switch in "
-"**Admin → Settings → Sign-in & security**"
+"inference but keeps account and admin sign-in. Switchable in **Admin → "
+"Settings → Sign-in & security**"
 msgstr ""
-"`1`（默认）要求推理请求携带 API key；`0` 允许匿名推理，但账号登录和管理员认证照常。这是 **Admin → Settings → "
-"Sign-in & security** 中的运行时开关"
+"`1`（默认）要求推理请求携带 API key；`0` 允许匿名推理，但账号登录和管理员认证照常。可在 **Admin → Settings → "
+"Sign-in & security** 中切换"
 
-#: ../operator/installation.md:76
+#: ../operator/installation.md:66
 msgid "`DB_STORE_FULL_CONTENT`"
 msgstr ""
 
-#: ../operator/installation.md:76
+#: ../operator/installation.md:66
 msgid ""
 "`false` (default) stores no prompts or responses; see [Request logging "
 "and privacy](database.md#request-logging-and-privacy)"
 msgstr "`false`（默认）完全不存储提示词和响应；见[请求日志与隐私](database.md#request-logging-and-privacy)"
 
-#: ../operator/installation.md:76
+#: ../operator/installation.md:66
 msgid "`TRUST_PROXY_HEADERS` and the other proxy settings"
 msgstr "`TRUST_PROXY_HEADERS` 及其他代理设置项"
 
-#: ../operator/installation.md:76
+#: ../operator/installation.md:66
 msgid ""
 "Which proxies may report client addresses; see [Trusted Proxies and "
 "Client IPs](trusted-proxies-and-client-ips.md)"
 msgstr "哪些代理可以报告客户端地址；见[可信代理与客户端 IP](trusted-proxies-and-client-ips.md)"
 
-#: ../operator/installation.md:76
+#: ../operator/installation.md:66
 msgid "`ADMIN_TOKEN`"
 msgstr ""
 
-#: ../operator/installation.md:76
+#: ../operator/installation.md:66
 msgid ""
 "Optional legacy bearer token for `/admin/*`, at least 32 printable "
 "characters without spaces; blank disables it"
 msgstr "可选的旧式 `/admin/*` Bearer 令牌，至少 32 个不含空格的可打印字符；留空即禁用"
 
-#: ../operator/installation.md:76
+#: ../operator/installation.md:66
 msgid "`PROVIDER_ROUTE_TYPES`"
 msgstr ""
 
-#: ../operator/installation.md:76
+#: ../operator/installation.md:66
 msgid ""
 "Route types Admin may add per provider, as comma-separated "
 "`provider=type[|type]` entries (e.g. "
@@ -370,187 +330,177 @@ msgstr ""
 "Admin 可以为每个 provider 添加的路由类型，写成逗号分隔的 `provider=type[|type]` 条目（例如 "
 "`chutes=quota,openrouter=concurrency|on_demand`）；留空表示不限制"
 
-#: ../operator/installation.md:166
+#: ../operator/installation.md:146
 msgid ""
-"Set proxy trust in `.env` before the first start, or in Admin afterwards."
-" If `.env` doesn't set `TRUST_PROXY_HEADERS` and "
-"`TRUST_CLOUDFLARE_HEADERS`, the first start under Compose stores them as "
-"`0`, and later `.env` edits are ignored."
+"Set proxy trust in `.env` before the first start, or in Admin afterwards:"
+" if `.env` doesn't set `TRUST_PROXY_HEADERS` and "
+"`TRUST_CLOUDFLARE_HEADERS`, the first start under Compose stores `0` for "
+"both and later `.env` edits are ignored."
 msgstr ""
-"在首次启动前把代理信任写进 `.env`，或者之后在 Admin 中设置。如果 `.env` 没有设置 `TRUST_PROXY_HEADERS`"
-" 和 `TRUST_CLOUDFLARE_HEADERS`，Compose 下的首次启动会把它们存为 `0`，之后对 `.env` "
+"在首次启动前把代理信任写进 `.env`，或者之后在 Admin 中设置：如果 `.env` 没有设置 `TRUST_PROXY_HEADERS`"
+" 和 `TRUST_CLOUDFLARE_HEADERS`，Compose 下的首次启动会把两者都存为 `0`，之后对 `.env` "
 "的修改会被忽略。"
 
-#: ../operator/installation.md:171
+#: ../operator/installation.md:151
 msgid "Provider credentials"
 msgstr "Provider 凭据"
 
-#: ../operator/installation.md:173
+#: ../operator/installation.md:153
 #, python-brace-format
 msgid ""
 "A model's `api_key`, `api_keys`, `base_url` and `provider_model_id` can "
-"each be a `${VAR}` reference instead of the value itself. The gateway "
-"looks for the stored setting of that name first, then the environment "
-"variable, then its own registered default. It substitutes only a whole "
-"value, so `${VAR:-default}` and `${VAR}` inside a longer string stay "
-"literal."
+"each be a `${VAR}` reference, resolved from the stored setting of that "
+"name, then the environment, then the registered default. Only whole "
+"values are substituted: `${VAR:-default}` and `${VAR}` inside a longer "
+"string stay literal."
 msgstr ""
 "模型的 `api_key`、`api_keys`、`base_url` 和 `provider_model_id` 都可以写成 `${VAR}` "
-"引用，而不是值本身。网关先找同名的已存储设置项，再找环境变量，最后用它自己注册的默认值。它只替换整个值，所以 `${VAR:-default}` "
-"以及嵌在更长字符串中的 `${VAR}` 都保持原样。"
+"引用，依次从同名的已存储设置项、环境变量和注册的默认值中解析。只有整个值才会被替换：`${VAR:-default}` 以及嵌在更长字符串中的 "
+"`${VAR}` 都保持原样。"
 
-#: ../operator/installation.md:191
+#: ../operator/installation.md:170
 msgid ""
-"**Admin → Settings → Providers** lists every variable the model catalog "
-"names, marks the ones a model needs, and stores their values. Use **Add "
-"variable** for a name it doesn't list yet. Restart the backend after you "
-"change one."
+"**Admin → Settings → Providers** lists the variables the catalog uses, "
+"marks the required ones and stores their values (**Add variable** for "
+"unlisted names); restart the backend after a change. Keys whose "
+"description says so, such as `OPENROUTER_API_KEY`, also accept "
+"`OPENROUTER_API_KEY1` to `OPENROUTER_API_KEY20`, and every one with a "
+"value joins the provider's key pool. Keys added under **Keys** in **Admin"
+" → Routing → Providers** join the same pool without a restart."
 msgstr ""
-"**Admin → Settings → Providers** 列出模型目录引用的每个变量，标出模型必需的变量，并存储它们的值。尚未列出的名字用"
-" **Add variable** 添加。修改之后要重启后端。"
+"**Admin → Settings → Providers** 列出模型目录用到的变量，标出必需的变量，并存储它们的值（未列出的名字用 "
+"**Add variable** 添加）；修改后要重启后端。说明中写明支持的 key（例如 `OPENROUTER_API_KEY`）还接受 "
+"`OPENROUTER_API_KEY1` 到 `OPENROUTER_API_KEY20`，每个有值的 key 都加入该 provider 的 "
+"key 池。在 **Admin → Routing → Providers** 的 **Keys** 下添加的 key 也加入同一个池，无需重启。"
 
-#: ../operator/installation.md:195
-msgid ""
-"Some provider keys, such as `OPENROUTER_API_KEY`, say in their "
-"description that they accept numbered extras: `OPENROUTER_API_KEY1` to "
-"`OPENROUTER_API_KEY20`. Every one with a value joins the provider's key "
-"pool. Keys you add in the **Keys** section of **Admin → Routing → "
-"Providers** join the same pool, and they don't need a restart."
-msgstr ""
-"有些 provider key（例如 "
-"`OPENROUTER_API_KEY`）会在说明中写明接受编号扩展：`OPENROUTER_API_KEY1` 到 "
-"`OPENROUTER_API_KEY20`。每个有值的 key 都加入该 provider 的 key 池。你在 **Admin → "
-"Routing → Providers** 的 **Keys** 部分添加的 key 也加入同一个池，而且不需要重启。"
-
-#: ../operator/installation.md:201
+#: ../operator/installation.md:178
 msgid "Verifying the install"
 msgstr "验证安装"
 
-#: ../operator/installation.md:212
+#: ../operator/installation.md:189
 msgid ""
-"Use a model id that `/v1/models` lists. If `USER_AUTH_ENABLED=0`, drop "
-"the `Authorization` header. Any OpenAI client works with the gateway as "
-"its `base_url`:"
+"Use a model id from `/v1/models`, and drop the `Authorization` header if "
+"`USER_AUTH_ENABLED=0`. Any OpenAI client works with the gateway as its "
+"`base_url`:"
 msgstr ""
-"使用 `/v1/models` 列出的模型 id。如果设置了 `USER_AUTH_ENABLED=0`，去掉 `Authorization` "
+"使用 `/v1/models` 列出的模型 id；如果设置了 `USER_AUTH_ENABLED=0`，去掉 `Authorization` "
 "请求头。任何 OpenAI 客户端把网关设为 `base_url` 即可使用："
 
-#: ../operator/installation.md:228
+#: ../operator/installation.md:205
 msgid ""
-"In a development checkout, `make check` runs the linters and the default "
-"tests; see [Contributing](../developer/contributing.md#quality-gates)."
+"In a development checkout, `make check` runs the linters and default "
+"tests ([Contributing](../developer/contributing.md#quality-gates))."
 msgstr ""
-"在开发检出中，`make check` 运行 linter 和默认测试；见[贡献指南](../developer/contributing.md"
-"#quality-gates)。"
+"在开发检出中，`make check` 运行 linter 和默认测试（[贡献指南](../developer/contributing.md"
+"#quality-gates)）。"
 
-#: ../operator/installation.md:231
+#: ../operator/installation.md:208
 msgid "Troubleshooting"
 msgstr "故障排查"
 
-#: ../operator/installation.md:76
+#: ../operator/installation.md:66
 msgid "Symptom"
 msgstr "现象"
 
-#: ../operator/installation.md:76
+#: ../operator/installation.md:66
 msgid "Fix"
 msgstr "解决办法"
 
-#: ../operator/installation.md:76
+#: ../operator/installation.md:66
 msgid ""
 "`required variable DB_USER is missing a value: DB_USER must be set in "
 ".env file`"
 msgstr ""
 
-#: ../operator/installation.md:76
+#: ../operator/installation.md:66
 msgid "Fill in `DB_USER` and `DB_PASSWORD` in `.env`"
 msgstr "在 `.env` 中填写 `DB_USER` 和 `DB_PASSWORD`"
 
-#: ../operator/installation.md:76
+#: ../operator/installation.md:66
 msgid "`env file ... .env not found`"
 msgstr ""
 
-#: ../operator/installation.md:76
+#: ../operator/installation.md:66
 msgid "`cp .env.example .env` before `make up`"
 msgstr "在 `make up` 之前运行 `cp .env.example .env`"
 
-#: ../operator/installation.md:76
+#: ../operator/installation.md:66
 msgid ""
 "`Authentication configuration incomplete: set JWT_SECRET_KEY, "
 "API_KEY_SECRET`"
 msgstr ""
 
-#: ../operator/installation.md:76
+#: ../operator/installation.md:66
 msgid ""
 "The backend couldn't read its settings from the database; an earlier "
 "`Configuration load failed after 3 attempts` line says why. Fix the "
-"connection. Don't add the secrets to `.env`"
+"connection, don't add the secrets to `.env`"
 msgstr ""
 "后端无法从数据库读取设置项；前面一行 `Configuration load failed after 3 attempts` "
-"说明了原因。修好数据库连接。不要把密钥写进 `.env`"
+"说明了原因。修好数据库连接，不要把密钥写进 `.env`"
 
-#: ../operator/installation.md:76
+#: ../operator/installation.md:66
 msgid "The setup page rejects the code"
 msgstr "设置页面拒绝设置码"
 
-#: ../operator/installation.md:76
+#: ../operator/installation.md:66
 msgid ""
-"Copy the code from the last line `docker logs` prints. No code at all "
+"Use the code from the last line `docker logs` prints. No code at all "
 "means setup is complete: sign in, or [reset the "
 "password](deployment.md#resetting-a-forgotten-password)"
 msgstr ""
-"从 `docker logs` "
-"输出的最后一行复制设置码。完全没有设置码表示设置已完成：直接登录，或者[重置密码](deployment.md#resetting-a"
+"使用 `docker logs` "
+"输出的最后一行中的设置码。完全没有设置码表示设置已完成：直接登录，或者[重置密码](deployment.md#resetting-a"
 "-forgotten-password)"
 
-#: ../operator/installation.md:76
+#: ../operator/installation.md:66
 msgid "A banner says a setting is missing"
 msgstr "横幅提示缺少某个设置项"
 
-#: ../operator/installation.md:76
+#: ../operator/installation.md:66
 msgid ""
-"Fill in the settings marked **Missing** in **Admin → Settings**. A "
-"provider key the catalog references is never required: until it's set, "
-"its route is skipped and the log names it"
+"Fill in the settings marked **Missing** in **Admin → Settings**. Catalog "
+"provider keys are never required: until set, their routes are skipped and"
+" logged"
 msgstr ""
 "在 **Admin → Settings** 中填写标为 **Missing** 的设置项。模型目录引用的 provider key "
-"从来不是必需的：在设置之前，需要它的路由会被跳过，日志会写明"
+"从来不是必需的：在设置之前，相关路由会被跳过并记入日志"
 
-#: ../operator/installation.md:76
+#: ../operator/installation.md:66
 msgid "Signing in fails after a settings change"
 msgstr "修改设置后无法登录"
 
-#: ../operator/installation.md:76
+#: ../operator/installation.md:66
 msgid ""
-"Reset the setting from the command line; see [Without the "
-"console](configuration.md#without-the-console)"
-msgstr "在命令行中重置该设置项；见[不用控制台](configuration.md#without-the-console)"
+"Reset the setting from the command line ([Without the "
+"console](configuration.md#without-the-console))"
+msgstr "在命令行中重置该设置项（[不用控制台](configuration.md#without-the-console)）"
 
-#: ../operator/installation.md:76
+#: ../operator/installation.md:66
 msgid "Import errors when running from source"
 msgstr "从源码运行时出现导入错误"
 
-#: ../operator/installation.md:76
+#: ../operator/installation.md:66
 msgid "Run `make setup-dev`, then start with `uv run` or with `.venv` activated"
 msgstr "运行 `make setup-dev`，然后用 `uv run` 或在激活 `.venv` 后启动"
 
-#: ../operator/installation.md:76
+#: ../operator/installation.md:66
 msgid "Every request 404s and `/v1/models` is empty"
 msgstr "所有请求都返回 404，`/v1/models` 为空"
 
-#: ../operator/installation.md:76
+#: ../operator/installation.md:66
 msgid ""
-"No model is registered yet: create one in **Admin → Routing**. The "
-"startup log says whether the stored catalog loaded (`Registered N routes "
-"from the database route catalog`) or names its problem"
+"No model yet: create one in **Admin → Routing**. The startup log shows "
+"whether the stored catalog loaded (`Registered N routes from the database"
+" route catalog`) or what went wrong"
 msgstr ""
-"还没有注册任何模型：在 **Admin → Routing** 中创建一个。启动日志会说明存储的模型目录是否加载成功（`Registered N "
-"routes from the database route catalog`），或者写明问题所在"
+"还没有任何模型：在 **Admin → Routing** 中创建一个。启动日志会显示存储的模型目录是否加载成功（`Registered N "
+"routes from the database route catalog`），或者哪里出了问题"
 
-#: ../operator/installation.md:76
+#: ../operator/installation.md:66
 msgid "Port already in use"
 msgstr "端口已被占用"
 
-#: ../operator/installation.md:76
+#: ../operator/installation.md:66
 msgid "Override `BACKEND_PORT`, `FRONTEND_PORT` or `DB_PORT` in `.env`"
 msgstr "在 `.env` 中改用其他 `BACKEND_PORT`、`FRONTEND_PORT` 或 `DB_PORT`"
-

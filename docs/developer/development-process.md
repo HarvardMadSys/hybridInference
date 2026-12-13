@@ -1,44 +1,39 @@
 # Development process
 
-This page describes how a change reaches HybridInference, and the reviews that
-run on a schedule besides. The lab's other repositories follow the same
-process.
+Every change starts as an issue and merges into `dev` after agent review. The
+lab's other repositories work the same way.
 
-![Every pull request: an issue, filed by the community or the team, is implemented by a core developer on a branch from dev. One or more coding agents review the pull request. Most pull requests then merge into dev; one that changes the architecture first waits for another core developer to review it. The community contributes issues only, and new code contributors must already have contributed to other open-source projects. On a schedule: every week agents review and refactor the system for security, efficiency and performance, and production measurements find problems; both open pull requests that go through the same review. Every week a lightweight human code review, and every month a comprehensive one, read what merged and keep the team on the same page.](images/development-process.svg)
+![Every pull request starts from an issue, is built by a core developer on a branch from dev, reviewed by coding agents and merged into dev; an architecture change also needs another core developer's review. Weekly agent reviews and production measurements open pull requests that go through the same review, and weekly and monthly human code reviews read what merged.](images/development-process.svg)
 
 ## Who contributes what
 
-- **Core developers** write, review and merge the code, working with coding
-  agents.
-- **The community contributes issues**: bug reports, feature requests and
-  design proposals, as [Contributing](contributing.md#reporting-bugs-and-proposing-features)
-  describes. For security reasons we do not take pull requests from the
-  community; one that arrives is closed without review, and its idea is
-  welcome as an issue.
-- **New code contributors** join by invitation from a core developer, and only
-  if they have already contributed to other open-source projects.
+- Core developers write, review and merge code with coding agents.
+- The community files issues: bugs, feature requests, design proposals
+  ([Contributing](contributing.md#reporting-bugs-and-proposing-features)). For
+  security, community pull requests are closed unreviewed; file the idea as an
+  issue instead.
+- New code contributors join by a core developer's invitation, and only after
+  contributing to other open-source projects.
 
 ## Every pull request
 
-1. **Issue.** Work starts from an issue, whether the community filed it, a core
-   developer opened it or a scheduled review found it.
-2. **Branch and build.** A core developer branches from `dev`, makes the
-   change and runs the [quality gates](contributing.md#quality-gates).
-3. **Agent review.** One or more coding agents review every pull request. The
-   author fixes or answers each finding, and CI must pass on the head commit.
-4. **Merge.** Most pull requests then merge, squashed into `dev`.
-5. **An architecture change also gets a human review.** When a pull request
-   changes the system's architecture, its author asks another core developer
-   to look at it before it merges.
+1. Start from an issue: community-filed, opened by a core developer or found by
+   a scheduled review.
+2. A core developer branches from `dev`, makes the change and runs the
+   [quality gates](contributing.md#quality-gates).
+3. Coding agents review it. The author fixes or answers every finding, and CI
+   must pass on the head commit.
+4. An architecture change also needs another core developer's review.
+5. Squash-merge into `dev`.
 
-A change reaches `main`, and the published images, only through a release; see
-[Releases and upgrades](../operator/releases.md).
+Only a [release](../operator/releases.md) moves a change to `main` and the
+published images.
 
 ## On a schedule
 
 | Cadence | Who | What | Result |
 |---|---|---|---|
-| Weekly | Agents | Review and refactor the system, scanning its security, efficiency and performance | Pull requests, which go through the same agent review |
-| Weekly | Production measurements | Measure the production system | Pull requests that fix what the measurements find |
-| Weekly | The team | A lightweight human code review of what merged | Everyone on the same page; follow-up issues |
-| Monthly | The team | A comprehensive human code review of the system | The same, in depth |
+| Weekly | Agents | Review and refactor for security, efficiency and performance | Agent-reviewed pull requests |
+| Weekly | Production measurements | Measure production | Pull requests fixing what they find |
+| Weekly | The team | Light human review of what merged | Shared understanding; follow-up issues |
+| Monthly | The team | Thorough human review of the system | The same, in depth |

@@ -1,13 +1,9 @@
 # Operator Guide
 
-This guide is for you if you run a HybridInference gateway, whether that's a
-laptop experiment or a service for a whole university. It walks you through
-installing the gateway, adding models and providers, choosing how requests are
-routed, letting people sign in, and keeping the whole thing healthy.
-
-New here? Start with the [Quickstart](router-tutorial.md). It runs a complete
-gateway on your machine with no account, key or GPU, so you can watch it serve
-a request before you set up anything real.
+These pages are for anyone running a HybridInference gateway, from a laptop
+experiment to a service for a whole university. If you're new, start with the
+[Quickstart](router-tutorial.md): it serves a request on your machine with no
+account, key or GPU.
 
 | If you want to | Read |
 |---|---|

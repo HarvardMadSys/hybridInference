@@ -9,7 +9,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: HybridInference VERSION\n"
 "Report-Msgid-Bugs-To: EMAIL@ADDRESS\n"
-"POT-Creation-Date: 2026-12-12 16:37+0000\n"
+"POT-Creation-Date: 2026-12-12 21:29+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: zh_CN\n"
@@ -26,20 +26,12 @@ msgstr "用户指南"
 
 #: ../user/index.md:3
 msgid ""
-"This guide is for you if someone has given you an account on a "
-"HybridInference gateway and you want to use it. You'll find out how to "
-"call its API, connect your tools, send batches of work, and build an "
-"application that creates API keys for its own users."
+"These pages are for people with an account on a HybridInference gateway. "
+"Its operator decides which models you can use, what you can spend and how"
+" you sign in, so a few details depend on your gateway."
 msgstr ""
-"如果有人在某个 HybridInference 网关上为你开了账号，而你想用起来，这份指南就是为你准备的。你会了解如何调用它的 "
-"API、接入自己的工具、批量提交工作，以及如何构建一个能为它自己的用户创建 API key 的应用。"
-
-#: ../user/index.md:8
-msgid ""
-"Your gateway's operator decides which models you can use, what you can "
-"spend and how you sign in. When something here depends on those choices, "
-"the page says so."
-msgstr "你能用哪些模型、能花多少钱、怎样登录，都由网关的运营方决定。页面内容取决于这些选择时，会特别说明。"
+"这些页面面向在 HybridInference "
+"网关上有账号的人。你能用哪些模型、能花多少钱、怎样登录，都由网关的运营方决定，因此有些细节取决于你所用的网关。"
 
 #: ../user/index.md
 msgid "If you want to"
@@ -88,4 +80,3 @@ msgstr "查看和管理你所在机构的成员"
 #: ../user/index.md
 msgid "[Managing Your Organization](organizations.md)"
 msgstr "[管理你的机构](organizations.md)"
-
