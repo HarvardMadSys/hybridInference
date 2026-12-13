@@ -15,72 +15,70 @@
 <a href="https://join.slack.com/t/hybridinference/shared_invite/zt-4a6csrbu8-JgrTHo_CgcK6G0FnejGwfw"><b>Join Slack</b></a>
 </p>
 
-HybridInference is an open-source, self-hosted LLM gateway for labs, companies
-and universities. It serves models on your own GPUs (vLLM, SGLang, Ollama)
-and from remote providers (DeepSeek, Zhipu, OpenRouter, Anthropic, Gemini and
-others) to your members behind one API, with accounts, quotas and an admin
-console. It is developed by the
+HybridInference is an open-source, self-hosted LLM gateway. It puts your own
+GPUs (vLLM, SGLang, Ollama) and remote providers (DeepSeek, Zhipu, OpenRouter,
+Anthropic, Gemini and more) behind one OpenAI- and Anthropic-compatible API,
+with accounts, quotas and an admin console. It is built by the
 [Harvard MadSys Lab](https://juncheng.seas.harvard.edu/) at Harvard SEAS and
-runs [FreeInference](https://freeinference.org/), Harvard SEAS's free
-inference service.
+runs [FreeInference](https://freeinference.org/), Harvard SEAS's free inference
+service.
 
-## What Makes It Different
+## Why HybridInference
 
-- **Routing that weighs cost against latency.** [RouteWise](#routewise), from
-  our EuroSys '27 paper, picks a provider for each request by price and
-  measured time-to-first-token, within a budget you set with one knob. It can
-  also send a hedged backup when the first choice looks slow.
-- **Your GPUs first, the cloud when they're busy.** Several routes per model,
-  local and remote, with weighted splits, health-aware fallback and
-  [session affinity](docs/operator/routing.md#session-affinity) that keeps a
-  conversation on its warm cache.
+- **Cost-aware routing.** [RouteWise](#routewise), from our EuroSys '27 paper,
+  picks a provider for each request by price and measured time-to-first-token,
+  within a budget you set with one knob. When the first choice looks slow, it
+  can send a hedged backup.
+- **Your GPUs first, the cloud on overflow.** Weighted splits, health-aware
+  fallback and [session affinity](docs/operator/routing.md#session-affinity)
+  across local and remote routes.
   [Queue-wait offload](docs/operator/routing.md#queue-wait-offload) sends a
-  request to the cloud only when your own servers can't start it in time.
-  [Nimbus admission](docs/operator/routing.md#nimbus-admission) lets a process
-  beside the engine decide which requests it takes.
-- **One endpoint, both major APIs.** The gateway speaks OpenAI's Chat
-  Completions, Completions, [Responses](docs/user/api.md#the-responses-api) and
-  Embeddings APIs and
-  [Anthropic's Messages API](docs/user/api.md#anthropics-messages-api), so
-  most SDKs and tools work unchanged, including
-  [Claude Code](docs/user/claude-code-setup.md).
-- **Every answer says what it cost.** Each OpenAI-compatible response reports
-  the request's cost and the
-  [quota left](docs/user/api.md#what-the-gateway-adds-to-a-response) on the
-  caller's key, project or account.
-- **Batch inference that yields to people.**
-  [Batches](docs/user/batches.md) follow OpenAI's Batch API. By default they
-  run only on servers you host, and they give way to interactive traffic. They
-  can also borrow [lab GPUs](docs/operator/batches.md#lab-machines) that their
-  owners take back at will, and
+  request to the cloud only when your servers can't start it in time;
+  [Nimbus admission](docs/operator/routing.md#nimbus-admission) lets the engine
+  decide what it takes.
+- **Both major APIs.** OpenAI's Chat Completions, Completions,
+  [Responses](docs/user/api.md#the-responses-api) and Embeddings, plus
+  [Anthropic's Messages API](docs/user/api.md#anthropics-messages-api). Most
+  SDKs and tools work unchanged, [Claude Code](docs/user/claude-code-setup.md)
+  included.
+- **Cost on every response.** Each OpenAI-compatible response reports what the
+  request cost and the
+  [quota left](docs/user/api.md#what-the-gateway-adds-to-a-response) on its
+  key, project or account.
+- **Batches that yield to people.** [Batches](docs/user/batches.md) follow
+  OpenAI's Batch API. By default they run only on your own servers and give way
+  to interactive traffic. They can also borrow
+  [lab GPUs](docs/operator/batches.md#lab-machines) whose owners take them back
+  at will, or
   [wait for cluster jobs](docs/operator/add-local-model.md#showing-the-queue-in-the-admin-console)
   that start models on demand.
-- **Try changes on real traffic, invisibly.**
-  [Experiments](docs/operator/experiments.md) replay a sample of requests
-  in shadow against a new engine, model, router or prompt, and compare
-  latency, success and cost side by side. Users get only their own answers and
-  bills. Outside researchers can propose experiments through the
-  [research platform](docs/operator/research-platform.md), and only an
-  administrator starts one.
-- **Built to serve a whole university.** Accounts, approvals, daily quotas,
+- **Shadow experiments on real traffic.**
+  [Experiments](docs/operator/experiments.md) replay sampled requests against a
+  new engine, model, router or prompt and compare latency, success and cost.
+  Users see only their own answers and bills. Outside researchers can propose
+  experiments through the [research platform](docs/operator/research-platform.md);
+  only an administrator can start one.
+- **Accounts for a whole university.** Approvals, daily quotas,
   [organizations](docs/operator/organizations.md) with
   [single sign-on](docs/operator/sso.md) and their own spend limits, and
-  [OpenInfra](docs/operator/openinfra.md), a public page with live metrics
-  from your GPU fleet.
+  [OpenInfra](docs/operator/openinfra.md), a public page of live metrics from
+  your GPU fleet.
+- **Configured in the console, not in files.** Providers, credentials, routes,
+  weights, RouteWise and the gateway's own settings are edited in Admin and
+  stored in PostgreSQL. The environment holds little more than the database
+  connection. Admin also shows each provider's latency and speed, runs endpoint
+  probes, and logs every request with its tokens, cost and first-token latency.
 
 ## See It Running
 
-The [live demo](https://demo.hybridinference.org/) runs both consoles, as
-FreeInference deploys them, with invented data and no model behind them. No
-sign-up is needed:
+The [live demo](https://demo.hybridinference.org/) runs both consoles with
+invented data and no sign-up:
 [open the admin console](https://demo.hybridinference.org/auth/demo/admin)
 (read-only) or
-[open a user's dashboard](https://demo.hybridinference.org/auth/demo/user).
-
-## Trusted by Industry and Research
+[a user's dashboard](https://demo.hybridinference.org/auth/demo/user).
 
 HybridInference runs production inference services for AI labs, enterprises
-and universities.
+and universities:
 
 <p>
   <a href="https://freeinference.org/"><img src=".github/images/freeinference.svg" width="232" height="92" alt="FreeInference at Harvard SEAS" /></a>
@@ -90,15 +88,10 @@ and universities.
 
 ## Quickstart
 
-There are two ways to start: the whole gateway with both consoles in Docker,
-against a simulated provider, or the backend alone against real models through
-OpenRouter.
+### Full stack in Docker
 
-### Gateway with the Web and Admin Consoles
-
-You need Git, Make, Python 3.11–3.13 and a running Docker daemon with Compose.
-The example runs the gateway, Postgres and both consoles against a simulated
-model provider; no GPU or provider key is needed.
+You need Git, Make, Python 3.11–3.13 and Docker with Compose. A simulated
+provider stands in for real models, so you need no GPU or provider key.
 
 ```bash
 git clone https://github.com/HarvardMadSys/hybridInference.git hybridinference
@@ -110,40 +103,29 @@ make demo DISTRIBUTION=example
 ```
 
 Open [localhost:13001/setup](http://localhost:13001/setup) and enter the
-one-time setup code from the backend log (or from
-`make logs s=backend DISTRIBUTION=example`):
+one-time setup code from the backend log:
 
 ```bash
 docker logs hybridinference-example-backend 2>&1 | grep 'setup code'
 ```
 
-Create the administrator with a username and a demo-only password: at least
-eight characters, with an uppercase letter, a lowercase letter and a number.
-Then create an API key under **API Keys**, or open **Chat** to try the model,
-which always replies `RUNNABLE_EXAMPLE_OK`. Administrators also get an
-**Admin** group: **Admin Console** holds the gateway's settings on its
-**Settings** tab, and **pgAdmin** needs the optional pgAdmin service, which the
-example does not start.
+Create the administrator. The password needs at least eight characters, with
+an uppercase letter, a lowercase letter and a number. Then create an API key, or
+open **Chat**: the model always replies `RUNNABLE_EXAMPLE_OK`. Run
+`make demo-down DISTRIBUTION=example` to stop; the database volume is kept.
 
-Stop the stack when you are done; its database volume is kept for the next run:
+A gateway starts with no models and shows **Ask admin to configure** until you
+[add providers and routes](docs/operator/configuration.md#runtime-configuration-from-the-admin-console).
+The [full tutorial](docs/operator/router-tutorial.md) goes on to API calls,
+request history and a
+[local inference server](docs/operator/router-tutorial.md#stage-3-replace-the-fake-provider-with-local-inference).
 
-```bash
-make demo-down DISTRIBUTION=example
-```
+### Backend only, against real models
 
-To connect real models, add a provider, credentials and routes in the
-[admin console](docs/operator/configuration.md#runtime-configuration-from-the-admin-console),
-or follow the [local server setup](docs/operator/router-tutorial.md#stage-3-replace-the-fake-provider-with-local-inference).
-The full [Quickstart](docs/operator/router-tutorial.md) also covers API calls,
-request history, and resuming or resetting the example.
-
-### Backend with an OpenRouter Key
-
-For a backend-only setup against real models, install
-[Python and uv](docs/operator/installation.md#development-checkout-no-docker)
-and run this from the repository root. The reference catalog has two models
-served through OpenRouter, and `llama-3.1-8b-hybrid`, which prefers a local
-server at `localhost:11434` and falls back to OpenRouter.
+With [Python and uv](docs/operator/installation.md#development-checkout-no-docker)
+and an OpenRouter key, run this from the repository root. The reference catalog
+serves two models through OpenRouter, and `llama-3.1-8b-hybrid`, which prefers
+a local server at `localhost:11434` and falls back to OpenRouter.
 
 ```bash
 uv sync
@@ -156,7 +138,7 @@ PYTHONPATH=apps/backend \
   uv run uvicorn serving.servers.app:app --no-proxy-headers --port 8080
 ```
 
-From another terminal:
+Then, from another terminal:
 
 ```bash
 curl localhost:8080/v1/models
@@ -166,48 +148,28 @@ curl localhost:8080/v1/chat/completions \
   -d '{"model": "llama-3.1-8b", "messages": [{"role": "user", "content": "hi"}]}'
 ```
 
-## Admin Console
-
-Admins approve or suspend accounts, set daily quotas and per-user concurrency
-limits, and restrict model access. Provider credentials, model routes, routing
-weights, RouteWise settings and the gateway's own settings (SMTP, proxy trust,
-alerting and the rest) are edited in the console and stored in PostgreSQL, so a
-deployment's environment holds little more than its database connection.
-Provider pages show availability, latency and generation speed, with endpoint
-probes. Request logs show the user, provider, errors, token usage, cost,
-first-token latency, cached tokens and, for RouteWise, whether a backup request
-was sent and won.
-
-A fresh gateway starts with no models and shows **Ask admin to configure**. It
-reads no model, routing, alert, distribution or branding files; a deployment
-upgrading from old YAML files stores their settings in Admin, as
-[the upgrade notes](docs/operator/configuration.md#model-and-routing-documents-in-the-database)
-describe.
-
 ## RouteWise
 
-RouteWise decides which provider serves each request. `router: fixed` splits
-traffic by weights you choose; `router: routewise` instead solves a small
-cost-budgeted linear program per request over every provider that can serve the
-model, using their prices and the time-to-first-token it has measured from
-each. It samples that solution to pick a provider, and can send a hedged backup
-when the primary looks unlikely to meet the latency target. One knob,
-`budget_alpha`, moves the policy from "never spend more than the cheapest
+`router: fixed` splits traffic by the weights you choose. `router: routewise`
+solves a small cost-budgeted linear program for each request, over every
+provider that can serve the model, using their prices and the time-to-first-token
+it has measured from each. It samples that solution to pick a provider, and can
+send a hedged backup when the primary looks unlikely to meet the latency target.
+One knob, `budget_alpha`, ranges from "never spend more than the cheapest
 provider" to "spend up to the most expensive one if it buys latency".
 
 The algorithm is the MIT-licensed
 [`llm-routewise`](https://github.com/HarvardMadSys/RouteWise) library
-([documentation](https://harvardmadsys.github.io/RouteWise/)), a required
-dependency. It does no network I/O and reads no credentials, so any application
-can use it. This repository adds what running it against real providers takes:
-adapters, credentials, dispatch, health tracking, hedged execution and
-accounting.
+([documentation](https://harvardmadsys.github.io/RouteWise/)). It does no
+network I/O and reads no credentials, so any application can use it. This
+repository adds adapters, credentials, dispatch, health tracking, hedged
+execution and accounting.
 
 ### Try it
 
-Two copies of the example's fake provider stand in for two providers of one
-model: premium answers at once and costs more, budget is cheap and starts 400 ms
-later. No account or database is needed.
+Two copies of the example's fake provider play two providers of one model.
+Premium answers at once and costs more; budget is cheap and starts 400 ms
+later. You need no account or database.
 
 ```bash
 F=distributions/example/fixtures/fake-openai-provider/server.py
@@ -230,70 +192,44 @@ curl localhost:8080/v1/chat/completions \
   -d '{"model": "routewise-demo", "messages": [{"role": "user", "content": "hi"}]}'
 ```
 
-The example sets `budget_alpha: 0.0`, so every reply is `ROUTED_TO_BUDGET`: the
-linear program may not spend more than the cheapest provider. Set it to `1.0`
-in `config/examples/models.routewise.json`, restart, and wait another ten
-seconds (the restart discards the measurements): every reply becomes
-`ROUTED_TO_PREMIUM`, because the wider budget buys the 400 ms. Stop the fake
-providers afterwards; they hold ports 18351 and 18352:
+The example sets `budget_alpha: 0.0`, so every reply is `ROUTED_TO_BUDGET`.
+Set it to `1.0` in `config/examples/models.routewise.json`, restart, and wait
+another ten seconds, because the restart discards the measurements. Every reply
+then becomes `ROUTED_TO_PREMIUM`: the wider budget buys the 400 ms. Stop the
+fake providers when you're done (they hold ports 18351 and 18352):
 
 ```bash
 pkill -f fake-openai-provider/server.py
 ```
 
-[`config/examples/routewise-options.md`](config/examples/routewise-options.md)
-lists every option with its default; the
-[routing guide](docs/operator/routing.md#routewise) explains the configuration,
-and the [EuroSys '27 paper](#citation) the design and its evaluation.
+Every option is listed in
+[`config/examples/routewise-options.md`](config/examples/routewise-options.md),
+and the [routing guide](docs/operator/routing.md#routewise) explains them.
 
 ## Documentation
 
-The documentation is at
-**[doc.hybridinference.org](https://doc.hybridinference.org/)**
-(also in [Simplified Chinese](https://doc.hybridinference.org/zh_CN/)). Edit
-its sources in [`docs/`](docs/), not a copy. It has three guides:
-[users](docs/user/index.md) of a gateway, [operators](docs/operator/index.md)
-who run one and [developers](docs/developer/index.md) who change its code.
+**[doc.hybridinference.org](https://doc.hybridinference.org/)**, also in
+[Simplified Chinese](https://doc.hybridinference.org/zh_CN/), has guides for
+[users](docs/user/index.md), [operators](docs/operator/index.md) and
+[developers](docs/developer/index.md). Its sources are in [`docs/`](docs/).
 
 | If you want to | Start here |
 |---|---|
-| Follow the tutorial through to a local vLLM, SGLang, or Ollama server | [Quickstart](docs/operator/router-tutorial.md) |
+| Follow the tutorial through to a local vLLM, SGLang, or Ollama server | [Full tutorial](docs/operator/router-tutorial.md) |
 | Run your own gateway against real providers | [Installation](docs/operator/installation.md) |
 | Understand how a request becomes a routing decision | [Architecture](docs/developer/architecture.md) |
 | Add a model, a local server, or a new provider | [Adding a New Model](docs/operator/adding-models.md) |
 | Operate one in production | [Deployment Guide](docs/operator/deployment.md) |
+| Upgrade a deployment that used YAML configuration files | [Upgrade notes](docs/operator/configuration.md#model-and-routing-documents-in-the-database) |
 | Follow changing Kubernetes proxy Pod addresses | [Proxy discovery deployment guide](deploy/kubernetes/proxy-discovery/README.md) |
-| Report a bug, request a feature, or work on the codebase | [Contributing](docs/developer/contributing.md) |
+| Report a bug, request a feature, or work on the codebase | [Contributing](docs/developer/contributing.md), with the [repository layout](docs/developer/contributing.md#repository-layout) |
 
 ## Community and Support
 
-Report bugs and ask questions in the
-[issue tracker](https://github.com/HarvardMadSys/hybridInference/issues);
-development discussion happens on
-[Slack](https://join.slack.com/t/hybridinference/shared_invite/zt-4a6csrbu8-JgrTHo_CgcK6G0FnejGwfw).
+Ask questions and report bugs in the
+[issue tracker](https://github.com/HarvardMadSys/hybridInference/issues), and
+join development on [Slack](https://join.slack.com/t/hybridinference/shared_invite/zt-4a6csrbu8-JgrTHo_CgcK6G0FnejGwfw).
 Report security issues privately, as [SECURITY.md](SECURITY.md) describes.
-
-## Repository Map
-
-```text
-apps/
-  backend/
-    serving/      # FastAPI gateway, adapters, auth, storage, observability
-    routing/      # Routing strategies, routers, health, circuit breaker
-  frontend/       # Next.js web UI
-config/
-  examples/       # JSON examples the tutorials seed into settings; application
-                  # configuration lives in Admin and PostgreSQL
-distributions/    # Per-distribution overlays: identity, content, config
-                  # (including example/, the public runnable router example)
-tests/            # Unit, API, integration, and external tests
-ops/              # CI helpers, admin tools and sweeps, local dev scripts, backend-coupled DB analysis
-deploy/           # Docker, systemd and Kubernetes manifests
-docs/             # Developer docs and current design records
-```
-
-A deployment's identity, content and user-facing documentation live in its own
-overlay, so a fresh clone is nobody's gateway but your own.
 
 ## Citation
 
@@ -317,14 +253,13 @@ appear at [EuroSys '27](https://2027.eurosys.org/):
 
 ## Provider Terms
 
-You connect providers with your own credentials; this project ships none, so
-each provider's terms bind you, not the gateway. Read them before you add a
-route. Some plans, notably the subscription and coding-plan tiers several
-providers offer, are licensed for individual personal use and forbid
+You connect providers with your own credentials. This project ships none, so
+each provider's terms bind you, not the gateway. Many subscription and
+coding-plan tiers are licensed for individual personal use and forbid
 reselling, sharing or otherwise redistributing their capacity. The gateway will
-let you configure such a route, but that does not make it permitted: route a
-personally licensed plan only for your own personal, non-commercial or research
-use.
+let you configure such a route, but that doesn't make it permitted. Route a
+personally licensed plan only for your own personal, non-commercial or
+research use.
 
 ## License
 
