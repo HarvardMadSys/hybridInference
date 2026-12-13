@@ -5,6 +5,7 @@ models and external model APIs to a team. It is developed by the
 [Harvard MadSys Lab](https://juncheng.seas.harvard.edu/) at Harvard SEAS.
 
 <p align="center">
+<a href="https://demo.hybridinference.org/"><b>Live Demo</b></a> |
 <a href="https://doc.hybridinference.org/"><b>Documentation</b></a> |
 <a href="https://join.slack.com/t/hybridinference/shared_invite/zt-4a6csrbu8-JgrTHo_CgcK6G0FnejGwfw"><b>Join Slack</b></a>
 </p>
@@ -34,6 +35,14 @@ Provider pages show availability, latency and generation speed, with endpoint
 probes. Request logs show the user, provider, errors, token usage, cost,
 first-token latency, cached tokens and, for RouteWise, whether a backup request
 was sent and won.
+
+To look around without installing anything, open the
+[live demo](https://demo.hybridinference.org/). It runs both consoles, as
+FreeInference deploys them, with invented data and no model behind them.
+[One click](https://demo.hybridinference.org/auth/demo/admin) opens the
+read-only admin console, and
+[another](https://demo.hybridinference.org/auth/demo/user) opens a user's
+dashboard.
 
 A fresh gateway starts with no models and shows **Ask admin to configure**. It
 reads no model, routing, alert, distribution or branding files; a deployment
