@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -489,3 +490,41 @@ async def test_a_slow_upstream_is_kept_alive_and_still_answers(monkeypatch, quic
     assert response.status_code == 200
     assert response.content[:1].isspace()
     assert json.loads(response.content)["choices"][0]["message"]["content"] == "late answer"
+
+
+async def test_upstream_chatter_does_not_hold_back_the_keepalive(monkeypatch):
+    """SSE comments and buffered chunks re-arm the queue's timer without sending
+    the client a byte, so the buffer counts from the last byte the client got:
+    a full interval since then earns a keepalive even while chunks keep coming.
+    """
+
+    class _Clock:
+        now = 1000.0
+
+        def monotonic(self) -> float:
+            return self.now
+
+        def time(self) -> float:
+            return time.time()
+
+    clock = _Clock()
+    monkeypatch.setattr(completions, "time", clock)
+
+    async def _chatty():
+        # Every item is ready at once, so the queue never times out; only the
+        # clock says the client has waited a full interval.
+        clock.now += completions._FORCE_STREAMING_KEEPALIVE_S
+        yield ": keepalive\n\n"
+        yield RecordingAdapter("alpha").format_stream_chunk(model=_MODEL, content="answer")
+        yield done_sentinel()
+
+    parts = [
+        part
+        async for part in completions._streaming_response_with_keepalive(
+            _chatty(), request_id="req-chatty", model=_MODEL, request_headers={}
+        )
+    ]
+
+    assert parts.count(b" ") == 1
+    assert parts[0] == b" "
+    assert json.loads(b"".join(parts))["choices"][0]["message"]["content"] == "answer"

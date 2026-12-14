@@ -21,6 +21,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from serving.servers.routers.admin import _refreshing_cache
 from serving.servers.routers.admin._refreshing_cache import RefreshingResult
 
 pytestmark = pytest.mark.asyncio
@@ -219,6 +220,21 @@ async def test_a_waiter_that_goes_away_does_not_cancel_the_computation():
     load.gate.set()
     assert await staying == "result-1"
     assert load.calls == 1
+
+
+async def test_past_the_key_limit_the_least_recently_used_key_is_forgotten():
+    cache = _cache()
+    keys = [f"db-{i}" for i in range(_refreshing_cache._MAX_KEYS + 1)]
+    loads = {key: _Loader(key) for key in keys}
+    for key in keys[:-1]:
+        await cache.get(key, loads[key])
+    # Asking for the first key again makes the second the least recently used.
+    await cache.get(keys[0], loads[keys[0]])
+
+    await cache.get(keys[-1], loads[keys[-1]])
+
+    assert await _value(cache, keys[0], loads[keys[0]]) == f"{keys[0]}-1"
+    assert await _value(cache, keys[1], loads[keys[1]]) == f"{keys[1]}-2"
 
 
 async def test_a_key_restoring_its_stored_result_never_gets_another_keys():
