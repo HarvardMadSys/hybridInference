@@ -3,8 +3,10 @@
 ``TimeoutMiddleware`` ends a response at ``REQUEST_TIMEOUT_SECONDS`` even after
 its ``200`` went out, unless the response is a stream. A JSONL download of a
 large batch is one: every download route marks itself so, and gets the stream
-cap instead. Here the request timeout is a fraction of a second and the stores
-serve a page every 0.1 s, so an unmarked download would end short.
+cap instead. Here the request timeout is a second and the stores serve a page
+every 0.25 s, so an unmarked download (1.5 s) would end short. A response starts
+in about 20 ms; the second also covers a CI runner that stalls for a fraction
+of one before the first byte, which a 0.25 s timeout answered with a 504.
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ from serving.servers.auth import verify_batch_management_identity
 from serving.servers.deps import AppServices, get_current_user
 from serving.servers.middleware.timeout import TimeoutMiddleware
 from serving.servers.routers import batch_console, batch_console_create, batches, files
+from tests.fixtures import batch_downloads
 from tests.fixtures.batch_downloads import (
     OWNER,
     PAGES,
@@ -27,12 +30,14 @@ from tests.fixtures.batch_downloads import (
     SlowFileStore,
 )
 
-REQUEST_TIMEOUT = 0.25
+REQUEST_TIMEOUT = 1.0
+PAGE_DELAY = 0.25
 
 
 @pytest.fixture
 def app(monkeypatch) -> TimeoutMiddleware:
     monkeypatch.setattr(batch_config_module, "config_value", lambda key, default=None: default)
+    monkeypatch.setattr(batch_downloads, "PAGE_DELAY", PAGE_DELAY)
     application = FastAPI()
     application.state.services = AppServices(
         router=None, batch_store=SlowBatchStore(), batch_file_store=SlowFileStore()

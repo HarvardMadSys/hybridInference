@@ -8,9 +8,14 @@ a closure variable or a dict item, which CPython copies whole on every append:
 
 Each test below drives one path's real accumulator through as many pieces as a
 very long generation sends, then checks what it kept. The time bounds are
-generous -- many times what the list needs on a busy machine -- and the old
-string appends overshoot them several times over, so only a return to copying
-on every piece can fail them.
+generous -- many times what the list needs -- and the old string appends
+overshoot them several times over, so only a return to copying on every piece
+can fail them.
+
+The time is this thread's CPU time, not the wall clock: every accumulator runs
+in the test's thread (the adapter's event loop included), and the copying it
+guards against is CPU work there. A CI runner short of CPU stretched the wall
+time of a 0.09 s run past 3 s; it doesn't stretch the CPU time.
 """
 
 from __future__ import annotations
@@ -55,13 +60,13 @@ def test_the_chat_stream_session_accumulates_in_linear_time():
         ]
     }
 
-    start = time.perf_counter()
+    start = time.thread_time()
     for _ in range(PIECES):
         session._accumulate_state_from_chunk(content)
         session._accumulate_state_from_chunk(reasoning)
         session._accumulate_state_from_chunk(arguments)
     response = session._build_response_for_db()
-    elapsed = time.perf_counter() - start
+    elapsed = time.thread_time() - start
 
     message = response["choices"][0]["message"]
     assert message["content"] == PIECE * PIECES
@@ -118,12 +123,12 @@ def test_the_messages_accumulator_accumulates_in_linear_time():
         {"index": 2, "delta": {"type": "input_json_delta", "partial_json": PIECE}},
     ]
 
-    start = time.perf_counter()
+    start = time.thread_time()
     for _ in range(PIECES):
         for delta in deltas:
             acc = amod._apply_sse_payload(acc, "content_block_delta", delta)
     final = amod._finalize_response_acc(acc)
-    elapsed = time.perf_counter() - start
+    elapsed = time.thread_time() - start
 
     thinking, text, tool = final["content"]
     assert thinking == {"type": "thinking", "thinking": PIECE * PIECES}
@@ -235,12 +240,12 @@ async def test_the_adapter_accumulates_in_linear_time(monkeypatch):
     lines += [_line({}, finish_reason="stop"), "data: [DONE]"]
     adapter = _adapter(lines)
 
-    start = time.perf_counter()
+    start = time.thread_time()
     last = None
     async for chunk in adapter.stream_chat_completion([{"role": "user", "content": "hi"}]):
         if chunk.startswith("data: {"):
             last = chunk
-    elapsed = time.perf_counter() - start
+    elapsed = time.thread_time() - start
 
     assert json.loads(last[6:])["usage"]["completion_tokens"] == len(piece) * chunks
     assert elapsed < 8.0, f"{chunks} chunks took {elapsed:.2f}s through the adapter"
@@ -256,11 +261,11 @@ def test_a_claude_tool_call_accumulates_in_linear_time():
 
     acc = ClaudeToolCalls()
     acc.start_tool("toolu_1", "write_file")
-    start = time.perf_counter()
+    start = time.thread_time()
     for _ in range(3 * PIECES):
         acc.accumulate_json(PIECE)
     acc.finish_tool()
-    elapsed = time.perf_counter() - start
+    elapsed = time.thread_time() - start
 
     (call,) = acc.get_completed()
     assert call["function"] == {"name": "write_file", "arguments": PIECE * 3 * PIECES}
@@ -285,7 +290,7 @@ def test_a_responses_stream_accumulates_in_linear_time():
     ]
     call = {"index": 0, "id": "call_1", "function": {"name": "f", "arguments": piece}}
 
-    start = time.perf_counter()
+    start = time.thread_time()
     for _ in range(pieces):
         for chunk in chunks:
             for _event in translator._process_obj(chunk):
@@ -297,7 +302,7 @@ def test_a_responses_stream_accumulates_in_linear_time():
             pass
     for _event in translator.finalize():
         pass
-    elapsed = time.perf_counter() - start
+    elapsed = time.thread_time() - start
 
     message = translator.assistant_message
     assert message["content"] == piece * pieces
