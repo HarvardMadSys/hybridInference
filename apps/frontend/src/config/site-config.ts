@@ -387,6 +387,23 @@ export function withAgentsUrl(siteConfig: RuntimeSiteConfig, agentsUrl: string):
 }
 
 /**
+ * Fill an empty logo or favicon URL with the deployment's conventional file
+ * (see `deploymentDefaultAssets` in `@/lib/site-assets`). A stored URL always
+ * wins; an empty default changes nothing.
+ */
+export function withDefaultAssets(
+  siteConfig: RuntimeSiteConfig,
+  defaults: { logoUrl: string; faviconUrl: string },
+): RuntimeSiteConfig {
+  const logoUrl = siteConfig.branding.logoUrl || defaults.logoUrl;
+  const faviconUrl = siteConfig.branding.faviconUrl || defaults.faviconUrl;
+  if (logoUrl === siteConfig.branding.logoUrl && faviconUrl === siteConfig.branding.faviconUrl) {
+    return siteConfig;
+  }
+  return { ...siteConfig, branding: { ...siteConfig.branding, logoUrl, faviconUrl } };
+}
+
+/**
  * Link OpenInfra to another deployment's page. A non-empty URL turns the header
  * and footer links on and sends `/openinfra` there, whatever this deployment's
  * own `features.openinfra` says.

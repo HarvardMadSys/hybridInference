@@ -122,6 +122,14 @@ Set the `SITE_BRANDING` document in Admin Settings, shaped like
 `/site-config`, so a change needs no new image. You can mount public images
 read-only through `SITE_ASSETS_DIR`.
 
+When `logo_url` or `favicon_url` is empty, the console uses a conventionally
+named file from `SITE_ASSETS_DIR` instead, if `/site-assets` serves it: the
+first of `logo.svg`, `logo.png` and `logo.webp` for the logo, and of
+`favicon.svg`, `favicon.ico` and `favicon.png` for the favicon. A URL set in
+`SITE_BRANDING` always wins, and the image's own assets don't count, so a
+deployment that mounts neither file keeps a text-only header and the browser's
+default icon. The console notices a file added or removed within 30 seconds.
+
 ### The example distribution
 
 `make up DISTRIBUTION=example` selects the local tutorial overlay and seeds its

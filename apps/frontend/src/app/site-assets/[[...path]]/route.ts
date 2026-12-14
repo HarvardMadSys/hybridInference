@@ -1,11 +1,17 @@
 import { createReadStream } from 'node:fs';
-import { realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 
 import { NextResponse, type NextRequest } from 'next/server';
 
-const ASSET_PREFIX = '/site-assets';
+import {
+  deploymentAssetsDir,
+  SITE_ASSET_PREFIX,
+  siteAssetContentType,
+  siteAssetUnder,
+  type SiteAssetFile,
+} from '@/lib/site-assets';
+
 const CACHE_CONTROL = 'public, max-age=300, must-revalidate';
 
 /**
@@ -18,29 +24,8 @@ const CACHE_CONTROL = 'public, max-age=300, must-revalidate';
  * same path could not override it, and it went out without the headers below.
  */
 const PACKAGED_ASSETS_DIR = 'site-assets';
-const MAX_ASSET_SIZE_BYTES = 20 * 1024 * 1024;
 
-// This public route is intentionally limited to the branding image formats it
-// needs. SITE_ASSETS_DIR must be a dedicated public-assets directory, but the
-// allowlist also prevents a misplaced config, key, or HTML file being served.
-const MIME_TYPES: Readonly<Record<string, string>> = {
-  '.avif': 'image/avif',
-  '.gif': 'image/gif',
-  '.ico': 'image/x-icon',
-  '.jpeg': 'image/jpeg',
-  '.jpg': 'image/jpeg',
-  '.png': 'image/png',
-  '.svg': 'image/svg+xml',
-  '.webp': 'image/webp',
-};
-
-type AssetFile = {
-  path: string;
-  size: number;
-  mtime: Date;
-  etag: string;
-  contentType: string;
-};
+type AssetFile = SiteAssetFile & { etag: string };
 
 function notFound(): NextResponse {
   return new NextResponse('Not found.', {
@@ -52,20 +37,12 @@ function notFound(): NextResponse {
   });
 }
 
-function containedBy(root: string, candidate: string): boolean {
-  const relative = path.relative(root, candidate);
-  return (
-    relative === '' ||
-    (!relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative))
-  );
-}
-
 function requestedPath(request: NextRequest): { relativePath: string; contentType: string } | null {
   const pathname = request.nextUrl.pathname;
-  if (!pathname.startsWith(`${ASSET_PREFIX}/`)) return null;
+  if (!pathname.startsWith(`${SITE_ASSET_PREFIX}/`)) return null;
 
   try {
-    const relativePath = decodeURIComponent(pathname.slice(ASSET_PREFIX.length + 1));
+    const relativePath = decodeURIComponent(pathname.slice(SITE_ASSET_PREFIX.length + 1));
     const parts = relativePath.split('/');
     if (
       !relativePath ||
@@ -76,7 +53,7 @@ function requestedPath(request: NextRequest): { relativePath: string; contentTyp
       return null;
     }
 
-    const contentType = MIME_TYPES[path.extname(relativePath).toLowerCase()];
+    const contentType = siteAssetContentType(relativePath);
     return contentType ? { relativePath, contentType } : null;
   } catch {
     return null;
@@ -102,24 +79,10 @@ function requestedPath(request: NextRequest): { relativePath: string; contentTyp
  */
 function assetRoots(): string[] {
   const roots: string[] = [];
-  const configured = process.env.SITE_ASSETS_DIR?.trim();
-  if (configured && path.isAbsolute(configured)) roots.push(configured);
+  const configured = deploymentAssetsDir();
+  if (configured) roots.push(configured);
   roots.push(path.join(process.cwd(), PACKAGED_ASSETS_DIR));
   return roots;
-}
-
-async function findUnder(
-  root: string,
-  requested: { relativePath: string },
-): Promise<string | null> {
-  try {
-    const real = await realpath(root);
-    const candidate = await realpath(path.resolve(real, requested.relativePath));
-    if (!containedBy(real, candidate)) return null;
-    return candidate;
-  } catch {
-    return null;
-  }
 }
 
 async function assetFile(request: NextRequest): Promise<AssetFile | null> {
@@ -127,26 +90,12 @@ async function assetFile(request: NextRequest): Promise<AssetFile | null> {
   if (!requested) return null;
 
   for (const root of assetRoots()) {
-    const candidate = await findUnder(root, requested);
-    if (candidate === null) continue;
-    // The extension check is repeated against the real path, because a symlink
-    // inside the directory could otherwise point at a file whose type the URL
-    // does not claim.
-    if (MIME_TYPES[path.extname(candidate).toLowerCase()] !== requested.contentType) continue;
-
-    try {
-      const info = await stat(candidate);
-      if (!info.isFile() || info.size > MAX_ASSET_SIZE_BYTES) continue;
-      return {
-        path: candidate,
-        size: info.size,
-        mtime: info.mtime,
-        etag: `W/"${info.size.toString(16)}-${Math.trunc(info.mtimeMs).toString(16)}"`,
-        contentType: requested.contentType,
-      };
-    } catch {
-      continue;
-    }
+    const file = await siteAssetUnder(root, requested.relativePath, requested.contentType);
+    if (file === null) continue;
+    return {
+      ...file,
+      etag: `W/"${file.size.toString(16)}-${Math.trunc(file.mtimeMs).toString(16)}"`,
+    };
   }
 
   return null;

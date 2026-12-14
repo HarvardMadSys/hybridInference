@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildTimeSiteConfig, resolveRuntimeSiteConfig } from './site-config';
+import { buildTimeSiteConfig, resolveRuntimeSiteConfig, withDefaultAssets } from './site-config';
 import { SiteConfigLoadError } from './site-config-error';
 
 const runtimeBranding = {
@@ -318,5 +318,34 @@ describe('first-run setup and configuration health', () => {
   it('starts set up and complete until the gateway says otherwise', () => {
     expect(buildTimeSiteConfig.setup).toEqual({ required: false });
     expect(buildTimeSiteConfig.configuration).toEqual({ incomplete: false });
+  });
+});
+
+describe('withDefaultAssets', () => {
+  const defaults = { logoUrl: '/site-assets/logo.png', faviconUrl: '/site-assets/favicon.ico' };
+
+  it('keeps stored URLs over the conventional files', () => {
+    const resolved = resolveRuntimeSiteConfig(runtimeDocument);
+
+    expect(withDefaultAssets(resolved, defaults)).toBe(resolved);
+  });
+
+  it('fills only the empty URL', () => {
+    const resolved = resolveRuntimeSiteConfig({
+      ...runtimeDocument,
+      branding: { ...runtimeBranding, assets: { ...runtimeBranding.assets, logo_url: '' } },
+    });
+
+    const filled = withDefaultAssets(resolved, defaults);
+
+    expect(filled.branding.logoUrl).toBe('/site-assets/logo.png');
+    expect(filled.branding.faviconUrl).toBe('https://assets.example.test/favicon.ico');
+    expect(resolved.branding.logoUrl).toBe('');
+  });
+
+  it('changes nothing without a conventional file', () => {
+    expect(withDefaultAssets(buildTimeSiteConfig, { logoUrl: '', faviconUrl: '' })).toBe(
+      buildTimeSiteConfig,
+    );
   });
 });
