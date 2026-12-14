@@ -154,6 +154,27 @@ async def test_the_first_run_carries_nothing(conn):
     assert payload["countries"]["since"] == W2.date().isoformat()
 
 
+@pytest.mark.parametrize("logged", [[], [timedelta(minutes=10)]], ids=["nothing", "this-hour"])
+async def test_the_first_hour_of_a_week_with_nothing_logged_before_it(conn, logged):
+    """The window ends at the Monday's midnight and starts there, or after it at a
+    request of the hour under way, so it holds no time. The snapshot shows the
+    new week with nothing in it, as the next hour's shows it with that hour."""
+    for after in logged:
+        await _request(conn, W3 + after)
+
+    retention: list[ps.RetentionWrite] = []
+    payload = await ps.compute_snapshot(
+        conn, now=W3 + timedelta(minutes=30), models_config={}, retention_out=retention
+    )
+    await ps.store_snapshot(conn, payload, retention[0])
+
+    assert payload["weeks"] == [W3.date().isoformat()]
+    assert (payload["window"]["days"], payload["totals"]["requests"]) == (0, 0)
+    later = await ps.compute_snapshot(conn, now=W3 + timedelta(hours=1, minutes=30))
+    assert later["weeks"] == [W3.date().isoformat()]
+    assert later["totals"]["requests"] == len(logged)
+
+
 # --- closed weeks are read from their checkpoints ---------------------------------
 
 _FRENCH = (

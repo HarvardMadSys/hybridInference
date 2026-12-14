@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -25,6 +25,15 @@ def _client(week, user, agent=None, ua=None, requests=20, tokens=1000):
 def test_weeks_cover_partial_first_and_last_weeks():
     assert ps.weeks_between(START, END) == [W1, W2, W3]
     assert ps.week_start(date(2026, 8, 9)) == W2  # Sunday belongs to the Monday before
+
+
+def test_a_window_with_no_time_in_it_has_the_week_it_starts_in():
+    """A snapshot in the first hour of a week, with nothing logged before that hour."""
+    monday = datetime(2026, 8, 10, tzinfo=UTC)
+    assert ps.weeks_between(monday, monday) == [W3]
+    # A request of the hour under way starts the window after it ends.
+    assert ps.weeks_between(monday + timedelta(minutes=10), monday) == [W3]
+    assert ps.build_daily([], monday, monday) == []
 
 
 def test_daily_rows_are_zero_filled_across_the_window():
