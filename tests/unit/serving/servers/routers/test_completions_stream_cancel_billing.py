@@ -19,7 +19,11 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from serving.adapters.dispatch_watch import (
+    DECODE_TIME_BOUND,
+    HIDDEN_REASONING_RATE_SETTING,
+    OUTPUT_CAP_BOUND,
     DispatchRecord,
+    report_hidden_reasoning,
     report_sent,
 )
 from serving.adapters.upstream_limiter import (
@@ -212,6 +216,41 @@ async def test_disconnect_after_reported_usage_bills_the_reported_usage():
     assert row["pricing"] == PRICING
     assert calculate_cost(row["usage"], row["pricing"]) == pytest.approx(expected)
     assert row["upstream_cost_usd"] is None
+
+
+ANSWER = "No program can decide, for every program"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("seconds", "floor", "bound"),
+    [(3600.0, 3000, OUTPUT_CAP_BOUND), (0.5, 1000, DECODE_TIME_BOUND)],
+    ids=["ran-long-enough-for-the-cap", "stopped-early"],
+)
+async def test_hidden_reasoning_bills_the_floor_the_adapter_reported(
+    monkeypatch, seconds, floor, bound
+):
+    """The cap the adapter reported, or what the default rate allows in the time it ran.
+
+    Whatever the client wrote: the session reads no field of its body for the floor.
+    """
+    monkeypatch.delenv(HIDDEN_REASONING_RATE_SETTING, raising=False)
+    harness = _Harness()
+    harness.session._params = {**harness.session._params, "max_completion_tokens": 1}
+    await harness.run_then_cancel(
+        [
+            _routing_chunk(),
+            lambda: report_hidden_reasoning(3000),
+            _delta_chunk({"content": ANSWER}),
+            lambda: harness.clock.advance(seconds),
+        ]
+    )
+
+    row = harness.row()
+    assert row["usage"]["completion_tokens"] == floor
+    assert row["metadata"]["usage_output_floor"] == floor
+    assert row["metadata"]["usage_output_floor_bound"] == bound
+    assert row["metadata"]["usage_estimated"] is True
 
 
 @pytest.mark.asyncio

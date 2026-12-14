@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -137,6 +138,15 @@ def test_estimate_scales_with_text_length():
 
 
 @pytest.mark.unit
+def test_estimate_sums_across_messages():
+    messages = [
+        {"role": "system", "content": "y" * 40},
+        {"role": "user", "content": "z" * 40},
+    ]
+    assert estimate_prefill_tokens(messages) == 20
+
+
+@pytest.mark.unit
 def test_estimate_multimodal_blocks_do_not_char_count_base64():
     """A base64 image must contribute a flat cost, not its payload length."""
     huge_b64 = "A" * 500_000
@@ -200,6 +210,15 @@ def test_concurrent_leases_accumulate():
 
 
 @pytest.mark.unit
+def test_negative_tokens_clamped():
+    t = PrefillLoadTracker()
+    lease = t.acquire("e1", -50)
+    assert t.backlog("e1") == 0
+    t.release(lease)
+    assert t.backlog("e1") == 0
+
+
+@pytest.mark.unit
 def test_snapshot_reports_load():
     t = PrefillLoadTracker(elephant_tokens=100)
     t.acquire("e1", 500)
@@ -225,6 +244,13 @@ def test_elephant_falls_back_when_all_saturated():
     t.acquire("b", 200_000)
     chosen = t.select_index(["a", "b"], [0.5, 0.5], 5000, _fixed_rand(0.0, 0.9))
     assert chosen == 1  # both saturated -> lighter one wins
+
+
+@pytest.mark.unit
+def test_intervention_engages_at_backlog_floor():
+    t = PrefillLoadTracker()
+    t.acquire("a", prefill_load.INTERVENE_TOKENS)
+    assert t.select_index(["a", "b"], [0.5, 0.5], 100, _fixed_rand(0.1, 0.9)) == 1
 
 
 @pytest.mark.unit
@@ -381,6 +407,34 @@ def test_caller_attribution_released_with_lease():
 # ---------------------------------------------------------------------------
 # Router integration
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+def test_router_survives_a_crash_inside_prefill_aware_selection(monkeypatch, caplog):
+    """Selection is an optimization; its internal errors must not fail requests.
+
+    ``_select_adapter`` is called outside the try/except that owns adapter
+    fallback, so before this guard any exception raised inside ``select_index``
+    was terminal -- no fallback adapter, no circuit-breaker record, and a row
+    logged under the ``"router"`` sentinel with no upstream attribution. That is
+    how one IndexError failed ~700 requests a day for 18 days.
+    """
+    r = FixedRouter()
+    a = _EchoAdapter(_cfg("m", provider="A", base_url="http://A"))
+    b = _EchoAdapter(_cfg("m", provider="B", base_url="http://B"))
+    r.register_route("m", [(a, 0.5), (b, 0.5)])
+
+    def _boom(*_args, **_kwargs):
+        raise IndexError("list index out of range")
+
+    monkeypatch.setattr(r.prefill_load, "select_index", _boom)
+
+    with caplog.at_level(logging.ERROR):
+        assert r._select_adapter("m", prefill_tokens=500_000) in (a, b)
+    # Degrading silently would have made this incident invisible rather than
+    # merely under-alerted, so the traceback must reach the log.
+    assert "Prefill-aware selection failed" in caplog.text
+    assert "IndexError" in caplog.text
 
 
 @pytest.mark.unit
@@ -584,6 +638,33 @@ class _PriorityCapturingAdapter(BaseAdapter):
     ) -> AsyncGenerator[str, None]:
         self.seen.append(req_ctx.get().get(req_ctx.UPSTREAM_PRIORITY))
         yield self.format_stream_chunk(model=self.config.id, content="ok")
+
+
+@pytest.mark.unit
+def test_priority_tiers_follow_the_selection_thresholds():
+    # One prompt must not be an elephant for routing and an ordinary request for
+    # scheduling, so the tiers are cut at the same thresholds selection uses.
+    assert prefill_load.priority_for_prefill(0) == prefill_load.PRIORITY_INTERACTIVE
+    assert (
+        prefill_load.priority_for_prefill(prefill_load.INTERVENE_TOKENS - 1)
+        == prefill_load.PRIORITY_INTERACTIVE
+    )
+    assert (
+        prefill_load.priority_for_prefill(prefill_load.INTERVENE_TOKENS)
+        == prefill_load.PRIORITY_LARGE
+    )
+    assert (
+        prefill_load.priority_for_prefill(prefill_load.ELEPHANT_TOKENS - 1)
+        == prefill_load.PRIORITY_LARGE
+    )
+    assert (
+        prefill_load.priority_for_prefill(prefill_load.ELEPHANT_TOKENS)
+        == prefill_load.PRIORITY_ELEPHANT
+    )
+    assert (
+        prefill_load.priority_for_prefill(10 * prefill_load.ELEPHANT_TOKENS)
+        == prefill_load.PRIORITY_ELEPHANT
+    )
 
 
 @pytest.mark.unit

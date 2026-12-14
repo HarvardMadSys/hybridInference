@@ -65,6 +65,14 @@ def test_a_name_of_spaces_is_no_name(name):
         UpdateOrganizationRequest(name=name)
 
 
+def test_a_name_is_measured_after_the_spaces_are_taken_off():
+    padded = " " * 40 + "x" * 80 + " " * 40
+
+    assert len(CreateOrganizationRequest(name=padded, provider_ids=["campus"]).name) == 80
+    with pytest.raises(ValidationError):
+        CreateOrganizationRequest(name="x" * 81, provider_ids=["campus"])
+
+
 # -- a store that keeps no organizations, and one that cannot answer now ----------------
 
 

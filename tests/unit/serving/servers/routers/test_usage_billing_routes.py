@@ -190,6 +190,15 @@ async def _client(app: FastAPI) -> AsyncClient:
     return AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
 
 
+async def _recorded_charge(op_store: MagicMock) -> float:
+    """The amount the spend ledger wrote to the caller's counters."""
+    for _ in range(200):
+        if op_store.increment_user_cost.await_count:
+            return op_store.increment_user_cost.await_args.args[1]
+        await asyncio.sleep(0.005)
+    raise AssertionError("the request was never charged")
+
+
 def _sse_payloads(text: str) -> list[dict[str, Any]]:
     payloads = []
     for line in text.splitlines():
@@ -228,6 +237,20 @@ async def test_an_upstreams_own_accounting_never_reaches_the_client(chat_app, st
 # -- the Responses API ----------------------------------------------------------------
 
 
+async def test_a_response_states_its_charge_and_the_quota_after_it(chat_app):
+    op_store = _op_store()
+    async with await _client(chat_app(_BilledUpstream(), op_store)) as client:
+        response = await client.post(
+            "/v1/responses", json={"model": MODEL, "input": "hi", "store": False}
+        )
+
+    assert response.status_code == 200
+    usage = response.json()["usage"]
+    assert (usage["input_tokens"], usage["output_tokens"]) == (1000, 500)
+    assert usage["cost_usd"] == COST
+    _assert_quota(usage["quota"], COST)
+
+
 # -- embeddings ---------------------------------------------------------------------
 
 
@@ -258,3 +281,30 @@ async def test_back_to_back_requests_count_the_charge_not_yet_written(chat_app, 
     # Each gate read $2.50, but each request counts the ones before it.
     assert [quota["spent_usd"] for quota in quotas] == [2.502, 2.504, 2.506]
     assert [quota["remaining_usd"] for quota in quotas] == [7.498, 7.496, 7.494]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_a_cost_beyond_the_per_request_ceiling_is_stated_as_the_ceiling_charged(
+    chat_app, monkeypatch, stream
+):
+    """A malformed price or usage report: the ledger records the ceiling, and so does usage."""
+    from serving import spend_ledger
+
+    alerts: list[str] = []
+    monkeypatch.setattr(spend_ledger, "_send_alert", lambda send: alerts.append("sent"))
+    op_store = _op_store()
+    # 1,000 prompt tokens at $2,000,000 per million: $2,000, twice the ceiling.
+    upstream = _BilledUpstream(pricing={"prompt": "2000000", "completion": "0"})
+    body = {"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "stream": stream}
+
+    async with await _client(chat_app(upstream, op_store)) as client:
+        response = await client.post("/v1/chat/completions", json=body)
+
+    if stream:
+        usage = next(c["usage"] for c in _sse_payloads(response.text) if "usage" in c)
+    else:
+        usage = response.json()["usage"]
+    assert usage["cost_usd"] == spend_ledger.MAX_REQUEST_COST_USD
+    assert await _recorded_charge(op_store) == spend_ledger.MAX_REQUEST_COST_USD
+    assert usage["quota"]["remaining_usd"] == 0.0
+    assert alerts == ["sent"]

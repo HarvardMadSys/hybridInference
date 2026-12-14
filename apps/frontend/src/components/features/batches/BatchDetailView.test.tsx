@@ -243,6 +243,26 @@ describe('BatchDetailView polling with a slow gateway', () => {
     vi.useRealTimers();
   });
 
+  it('moves forward one poll at a time, then shows the download and stops at sealed results', async () => {
+    const answers = [running(0), running(4), sealed()];
+    let call = 0;
+    vi.mocked(getMyBatch).mockImplementation(() => slow(answers[Math.min(call++, 2)]));
+    render(<BatchDetailView batchId="batch_1" />);
+
+    await advance(SLOW_MS);
+    expect(screen.getByTestId('count-succeeded')).toHaveTextContent('0');
+    // The next read is sent once the previous one answered, never on top of it.
+    await advance(POLL_MS + SLOW_MS);
+    expect(getMyBatch).toHaveBeenCalledTimes(2);
+    expect(screen.getByTestId('count-succeeded')).toHaveTextContent('4');
+    await advance(POLL_MS + SLOW_MS);
+    expect(screen.getByTestId('count-succeeded')).toHaveTextContent('10');
+    expect(screen.getByRole('button', { name: 'Download results' })).toBeInTheDocument();
+
+    await advance(4 * (POLL_MS + SLOW_MS));
+    expect(getMyBatch).toHaveBeenCalledTimes(3);
+  });
+
   it('stops polling a batch deleted while a slow poll was in flight', async () => {
     vi.mocked(getMyBatch)
       .mockImplementationOnce(() => slow(running(1)))

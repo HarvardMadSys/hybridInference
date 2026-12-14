@@ -49,6 +49,17 @@ def _problems(raw) -> list[str]:
     return excinfo.value.problems
 
 
+def test_session_settings_have_defaults():
+    raw = _raw()
+    del raw["session"], raw["default_profile"]
+
+    config = parse_auto_config(raw)
+
+    assert config.default_profile == "balance"
+    assert config.idle_timeout_seconds == 1800
+    assert config.max_sessions == 10_000
+
+
 def test_auto_means_the_default_tier_and_auto_dash_names_one():
     config = parse_auto_config(_raw())
 
@@ -93,6 +104,18 @@ def test_every_semantic_problem_is_reported_at_once():
         "auto.profiles.balance.candidates.2: mid-b is listed twice",
         "auto.profiles.Fast!: a profile name is lowercase letters, digits and single hyphens",
     ]
+
+
+def test_the_same_model_at_two_efforts_is_two_candidates():
+    raw = {
+        "profiles": {
+            "balance": {
+                "candidates": [{"model": "m", "reasoning_effort": "high"}, {"model": "m"}],
+            }
+        }
+    }
+
+    assert len(parse_auto_config(raw).profiles["balance"].candidates) == 2
 
 
 @pytest.mark.parametrize("raw", [None, [], "balance"])

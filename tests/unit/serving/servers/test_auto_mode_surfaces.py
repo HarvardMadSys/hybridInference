@@ -85,6 +85,15 @@ async def test_with_the_switch_off_an_auto_model_does_not_exist(gateway, path, b
 
 
 @pytest.mark.asyncio
+async def test_bare_auto_is_the_default_tier(gateway):
+    response = await gateway.post("/v1/chat/completions", _chat("auto"))
+
+    assert response.status_code == 200
+    assert response.json()["model"] == "auto"
+    assert (await gateway.logged())["metadata"]["auto"]["profile"] == "balance"
+
+
+@pytest.mark.asyncio
 async def test_an_upstream_error_does_not_name_the_model(gateway):
     """An upstream's own message quotes its model; the caller sees the auto model instead."""
     import aiohttp

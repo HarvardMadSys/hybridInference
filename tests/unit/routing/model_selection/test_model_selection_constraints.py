@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from routing.model_selection import (
+    PROMPT_ESTIMATE_HEADROOM,
     Candidate,
     CandidateInfo,
     DropReason,
@@ -62,3 +63,28 @@ def _features(**overrides) -> RequestFeatures:
 )
 def test_each_reason_is_reported(candidate, info, features, reason):
     assert drop_reason(candidate, info, features) is reason
+
+
+def test_the_prompt_estimate_is_given_headroom():
+    """An estimate that only just fits is treated as the underestimate it may be."""
+    fits = int(WINDOW / PROMPT_ESTIMATE_HEADROOM)
+
+    assert drop_reason(Candidate("m"), INFO, _features(prompt_tokens=fits)) is None
+    assert (
+        drop_reason(Candidate("m"), INFO, _features(prompt_tokens=fits + 1)) is DropReason.CONTEXT
+    )
+
+
+def test_max_tokens_reserves_room_up_to_the_models_output_limit():
+    """Adapters clamp max_tokens to the output limit, so a larger one rules nothing out."""
+    prompt = int((WINDOW - 2_000) / PROMPT_ESTIMATE_HEADROOM)
+
+    assert (
+        drop_reason(Candidate("m"), INFO, _features(prompt_tokens=prompt, max_tokens=64_000))
+        is None
+    )
+    assert (
+        drop_reason(Candidate("m"), INFO, _features(prompt_tokens=prompt + 1, max_tokens=64_000))
+        is DropReason.CONTEXT
+    )
+    assert drop_reason(Candidate("m"), INFO, _features(prompt_tokens=prompt + 1)) is None

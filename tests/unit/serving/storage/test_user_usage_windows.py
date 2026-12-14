@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from serving.servers.routers import user_routes
 from serving.storage import postgres_log, user_usage_rollup
 from serving.storage.postgres_log import PostgresLogStore
 
@@ -34,6 +35,38 @@ _WINDOW = {
 # ---------------------------------------------------------------------------
 # The route asks for the period shown and the month, nothing else
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("period", "window"),
+    [("today", "today"), ("week", "week"), ("month", "month"), ("all", "alltime")],
+)
+async def test_the_route_asks_for_its_period_and_the_month(monkeypatch, period, window):
+    op_store = AsyncMock()
+    op_store.get_active_key_by_account.return_value = {"quota_daily_cost_usd": 5.0}
+    op_store.get_user_cost_today.return_value = 0.0
+    log_store = AsyncMock()
+    log_store.get_user_usage_detail.return_value = {
+        "month": {**_WINDOW, "cost_usd": 2.25},
+        window: {**_WINDOW, "requests": 7, "cost_usd": 2.25},
+    }
+
+    async def _cap(role, rt, *, is_admin=False):
+        return 1
+
+    monkeypatch.setattr(user_routes, "get_user_concurrency_for_role", _cap)
+    monkeypatch.setattr(user_routes, "get_runtime_settings_instance", lambda: None)
+
+    resp = await user_routes.get_usage(
+        period=period,
+        current_user={"user_id": "u1", "role": "free"},
+        op_store=op_store,
+        log_store=log_store,
+    )
+
+    log_store.get_user_usage_detail.assert_awaited_once_with("u1", windows=(window, "month"))
+    assert resp.usage.requests == 7
+    assert resp.quota.spent_month_usd == 2.25
 
 
 # ---------------------------------------------------------------------------

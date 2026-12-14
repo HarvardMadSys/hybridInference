@@ -89,6 +89,14 @@ def _provider_stats_startup(*, scheduler, backfill_missing, backfill_token_colum
         yield db_logger.pool
 
 
+async def _until_awaited(mock: AsyncMock) -> None:
+    """Let startup's background tasks run until *mock* has been awaited."""
+    for _ in range(50):
+        if mock.await_count:
+            return
+        await asyncio.sleep(0)
+
+
 class TestBootstrapInitialization:
     """Test bootstrap initialization functions."""
 
@@ -279,6 +287,33 @@ class TestBootstrapInitialization:
             mock_logger.warning.assert_any_call(
                 "Model visibility resolver initialization failed: boom"
             )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("scheduler_started", [True, False], ids=["scheduler", "no-scheduler"])
+    async def test_initialize_schedules_provider_stats_backfill(
+        self, mock_env, monkeypatch, scheduler_started
+    ):
+        """Startup backfills provider_hourly_stats whether or not APScheduler started.
+
+        The backfill used to sit under the Slack-alerter ``elif``, so it ran
+        only when APScheduler failed to start and SLACK_WEBHOOK_URL was set: a
+        normal start never seeded the table or filled its token totals.
+        """
+        # Empty rather than unset, so a developer's .env cannot supply one.
+        monkeypatch.setenv("SLACK_WEBHOOK_URL", "")
+        backfill_missing = AsyncMock(return_value=0)
+        backfill_token_columns = AsyncMock(return_value=0)
+
+        with _provider_stats_startup(
+            scheduler=MagicMock() if scheduler_started else None,
+            backfill_missing=backfill_missing,
+            backfill_token_columns=backfill_token_columns,
+        ) as pool:
+            await bootstrap.initialize()
+            await _until_awaited(backfill_token_columns)
+
+        backfill_missing.assert_awaited_once_with(pool, days=30)
+        backfill_token_columns.assert_awaited_once_with(pool, days=30)
 
     @pytest.mark.asyncio
     async def test_initialize_loads_models_yaml(self, mock_env, temp_models_yaml, monkeypatch):
@@ -711,6 +746,40 @@ models:
             include_envelope=True,
             envelope_model_overrides={},
         )
+
+    @pytest.mark.asyncio
+    async def test_routewise_envelope_bootstrap_limit_clears_min_samples(self):
+        """The replay bound never sits below the calibration threshold.
+
+        envelope_min_samples above db_bootstrap_max_rows would otherwise make
+        the replay unable to calibrate, and a quota-only model refused by
+        start() cannot boot -- so it never serves the traffic that would fill
+        the window either.
+        """
+        log_store = AsyncMock()
+        log_store.get_routewise_bootstrap_rows.side_effect = [[], []]
+        rw = _mock_routewise(
+            config=RouteWiseConfig(
+                db_bootstrap_max_rows=100,
+                envelope_min_samples=5000,
+                latency_window_sec=900.0,
+                envelope_window_hours=24,
+            )
+        )
+        rw.bootstrap_from_log_rows.return_value = {
+            "rows": 0,
+            "latency_events": 0,
+            "failed_attempts": 0,
+            "envelope_samples": 0,
+        }
+
+        await bootstrap._bootstrap_routewise_from_logs(log_store, [rw], {id(rw): {"m"}})
+
+        latency_call = log_store.get_routewise_bootstrap_rows.await_args_list[0].kwargs
+        envelope_call = log_store.get_routewise_bootstrap_rows.await_args_list[1].kwargs
+        # The latency pass has no such threshold and stays at the configured cap.
+        assert latency_call["limit"] == 100
+        assert envelope_call["limit"] == 5000
 
     @pytest.mark.asyncio
     async def test_routewise_db_bootstrap_swallow_query_failures(self):

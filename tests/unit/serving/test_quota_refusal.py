@@ -2,9 +2,20 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
 import pytest
 
 from serving import quota
+
+
+def test_the_month_starts_again_on_the_first_including_in_december():
+    assert quota.next_utc_month_start(datetime(2026, 11, 30, 23, 59, tzinfo=UTC)) == datetime(
+        2026, 12, 1, tzinfo=UTC
+    )
+    assert quota.next_utc_month_start(datetime(2026, 12, 31, 12, tzinfo=UTC)) == datetime(
+        2027, 1, 1, tzinfo=UTC
+    )
 
 
 def test_a_key_refusal_names_the_key_by_its_label_or_prefix():

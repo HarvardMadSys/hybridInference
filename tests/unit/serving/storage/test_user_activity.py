@@ -98,6 +98,22 @@ def _day(day: date, **values) -> dict:
 # ---------------------------------------------------------------------------
 
 
+def test_its_means_weigh_each_request_not_each_model():
+    rows = _with_overall(
+        _model_row(
+            "a", requests=3, ok=3, latency_sum=300, latency_count=3, ttft_sum=30, ttft_count=1
+        ),
+        _model_row("b", requests=1, ok=1, latency_sum=1000, latency_count=1),
+    )
+
+    breakdown = user_activity.breakdown_of(rows)
+
+    # (300 + 1000) / 4, not the mean of 100 and 1000.
+    assert breakdown["avg_latency_ms"] == 325.0
+    assert breakdown["avg_ttft_ms"] == 30.0
+    assert [m["avg_latency_ms"] for m in breakdown["models"]] == [100.0, 1000.0]
+
+
 @pytest.mark.parametrize("rows", [[], [_row(user_activity.OVERALL)]], ids=["no-row", "empty"])
 def test_a_breakdown_of_nothing_has_no_figures(rows):
     # PostgreSQL answers an empty window with no row (every grouping set has

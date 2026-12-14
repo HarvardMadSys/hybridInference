@@ -324,6 +324,40 @@ describe('HomePage', () => {
     expect(curlCommand()).toHaveTextContent('"model": "gated-chat"');
   });
 
+  it('previews a large catalog and lets visitors expand and collapse the full list', async () => {
+    const models = Array.from({ length: 9 }, (_, index) => `model-${index + 1}`);
+    exampleModel = 'model-9';
+    stubGateway({ status: 'healthy' }, models);
+
+    render(<HomePage />);
+
+    const toggle = await screen.findByRole('button', { name: 'Show all 9' });
+    const list = screen.getByRole('list', { name: 'Public models' });
+    expect(within(list).getAllByRole('listitem')).toHaveLength(6);
+    expect(within(list).queryByText('model-9')).not.toBeInTheDocument();
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    expect(toggle).toHaveAttribute('aria-controls', list.id);
+    // Collapsing the display must not trim the catalog used by the quickstart.
+    expect(curlCommand()).toHaveTextContent('"model": "model-9"');
+
+    fireEvent.click(toggle);
+
+    expect(within(list).getAllByRole('listitem')).toHaveLength(9);
+    expect(within(list).getByText('model-9')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Show fewer' })).toHaveAttribute(
+      'aria-expanded',
+      'true',
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Show fewer' }));
+
+    expect(within(list).getAllByRole('listitem')).toHaveLength(6);
+    expect(screen.getByRole('button', { name: 'Show all 9' })).toHaveAttribute(
+      'aria-expanded',
+      'false',
+    );
+  });
+
   it('lists the catalog in order of model id, whatever order the gateway returns', async () => {
     stubGateway({ status: 'healthy' }, [
       'qwen3-32b',

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from decimal import Decimal
 from typing import Any
 
 import aiohttp
@@ -30,13 +31,15 @@ from serving.experiments import observe
 from serving.experiments.observe import (
     NO_ANSWER,
     answer_of,
+    cancelled_arm,
     classify_failure,
     counts_against_target,
+    row_failed,
     row_outcome,
     shadow_outcome,
 )
 from serving.experiments.prompts import PromptNotEditable
-from serving.storage.experiment_store import ShadowOutcome
+from serving.storage.experiment_store import ArmOutcome, ShadowOutcome
 
 PRICING = {"prompt": "1.0", "completion": "2.0"}
 
@@ -66,6 +69,20 @@ def _http_error(status: int, *, url: str = "https://b.example.test/v1/chat") -> 
         real_url=yarl.URL(url),
     )
     return aiohttp.ClientResponseError(request, (), status=status, message="down")
+
+
+def test_an_arm_is_read_from_its_logged_row():
+    outcome, answer = row_outcome(_row())
+    assert (answer.text, answer.chars) == ("Hello", 5)
+    assert outcome.status_code == 200
+    assert outcome.endpoint_id == "a:1"
+    assert outcome.served_model_id == "chat-a"
+    assert (outcome.latency_ms, outcome.ttft_ms) == (900, 120)
+    assert (outcome.prompt_tokens, outcome.completion_tokens) == (1000, 500)
+    # 1000 * 1.0 + 500 * 2.0 per million tokens.
+    assert Decimal(str(outcome.cost_usd)) == Decimal("0.002")
+    assert outcome.finish_reason == "stop"
+    assert outcome.error is None
 
 
 def _chat(**message) -> dict:
@@ -199,6 +216,19 @@ def test_a_reply_reads_alike_on_every_surface(arguments):
     assert answer_of(anthropic) == answer_of(chat)
 
 
+def test_a_failed_row_reads_as_a_failure():
+    outcome, answer = row_outcome(
+        _row(response=None, usage=None, status_code=502, error="Bad gateway", pricing=None)
+    )
+    assert (outcome.status_code, outcome.error, outcome.cost_usd) == (502, "Bad gateway", None)
+    assert answer.text is None
+    assert row_failed(outcome)
+    assert row_failed(ArmOutcome(status_code=200, error="observation failed"))
+    assert not row_failed(ArmOutcome(status_code=200))
+    # A row that records no status and no error records no failure.
+    assert not row_failed(ArmOutcome())
+
+
 def test_a_shadows_error_row_is_read_from_its_status_or_from_what_its_target_raised():
     row = _row(response=None, status_code=503, error="upstream down")
     outcome, _ = shadow_outcome(row)
@@ -296,6 +326,15 @@ def test_each_failure_is_classed(exc, status, error_class):
 def test_what_backs_a_target_off(status, code, error_class, verdict):
     outcome = ShadowOutcome(status=status, status_code=code, error_class=error_class)
     assert counts_against_target(outcome) is verdict
+
+
+def test_a_batch_item_abandoned_before_its_response_is_paired_as_cancelled():
+    assert cancelled_arm(timed_out=True, latency_ms=5) == ArmOutcome(
+        status_code=504,
+        error="Request cancelled: the batch item's deadline passed",
+        latency_ms=5,
+    )
+    assert cancelled_arm(timed_out=False).status_code == 499
 
 
 def test_an_exception_that_cannot_describe_itself_is_named():

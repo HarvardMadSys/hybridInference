@@ -54,6 +54,15 @@ async def test_the_purge_deletes_in_batches_until_one_comes_back_short():
     assert [args for _, args in conn.executed] == [(30, 2)] * 3
 
 
+async def test_the_purge_keeps_responses_for_30_days_by_default():
+    conn = _Conn(deleted=[0])
+
+    assert await responses_store.purge_expired(_Pool(conn)) == 0
+
+    assert conn.executed == [(responses_store._PURGE_SQL, (30, responses_store.PURGE_BATCH))]
+    assert responses_store.RETENTION_DAYS == 30
+
+
 async def test_the_hourly_job_never_raises(caplog):
     class _Broken:
         def acquire(self) -> Any:

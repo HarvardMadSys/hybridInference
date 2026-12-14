@@ -465,6 +465,10 @@ class TestProviderQuotasRoute:
 
 
 class TestPerKeyRef:
+    def test_key_ref_matches_env_key_id_hash(self):
+        raw = "sk-example-key-0123456789"
+        assert key_ref(raw) == dynamic_keys.env_key_hash(raw)[:32]
+
     def test_api_key_results_carry_key_ref(self):
         keys = [(1, "rc_1111111111111111aaaa"), (2, "rc_2222222222222222bbbb")]
         results = _process_multi_key_results(

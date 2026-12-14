@@ -8,6 +8,16 @@ import { PageJump, parseJumpTarget } from './PageJump';
 afterEach(cleanup);
 
 describe('parseJumpTarget', () => {
+  it('turns a one-based page into a zero-based one', () => {
+    expect(parseJumpTarget('3', 10)).toBe(2);
+    expect(parseJumpTarget(' 7 ', 10)).toBe(6);
+  });
+
+  it('goes to the first or last page for a number past either end', () => {
+    expect(parseJumpTarget('0', 10)).toBe(0);
+    expect(parseJumpTarget('99', 10)).toBe(9);
+  });
+
   it('refuses anything that is not a whole number', () => {
     expect(parseJumpTarget('', 10)).toBeNull();
     expect(parseJumpTarget('abc', 10)).toBeNull();

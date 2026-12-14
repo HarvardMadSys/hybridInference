@@ -186,6 +186,101 @@ afterEach(() => {
 });
 
 describe('the members of the organization', () => {
+  it('asks for the largest spend of this month first, with no period of its own', () => {
+    answer({ total: 4, members: [LEI, YU, MEI, BO] });
+
+    render(<MembersView />);
+
+    expect(asked()).toEqual({
+      search: undefined,
+      status: undefined,
+      limitState: undefined,
+      minCostToday: undefined,
+      minCostMonth: undefined,
+      currency: 'USD',
+      sortBy: 'month',
+      order: 'desc',
+      limit: 50,
+      offset: 0,
+    });
+    // The spend columns are fixed, so the page has no 1d / 7d / 30d switch.
+    expect(screen.queryByRole('group', { name: 'Period' })).not.toBeInTheDocument();
+    expect(screen.getByRole('columnheader', { name: 'This month' })).toHaveAttribute(
+      'aria-sort',
+      'descending',
+    );
+    expect(screen.getByRole('columnheader', { name: 'Member' })).not.toHaveAttribute('aria-sort');
+  });
+
+  it('shows each member with its spend and where its month stands against its limit', () => {
+    answer({ total: 4, members: [LEI, YU, MEI, BO] });
+
+    render(<MembersView />);
+
+    const lei = rowOf('Lei Wang');
+    for (const text of [
+      'lei.wang@example.edu',
+      'Active',
+      '27 min ago',
+      '$3.20',
+      '$24.46',
+      '$76.70',
+      '$310.05',
+      '59% of $130.00',
+    ]) {
+      expect(lei).toHaveTextContent(text);
+    }
+    // In the order of the Admin list: today, the last 7 days, the month, all time.
+    expect(screen.getAllByRole('columnheader').map((cell) => cell.textContent)).toEqual([
+      'Member',
+      'Status',
+      'Last request',
+      'Today',
+      '7 days',
+      'This month↓',
+      'All-time',
+      'Monthly limit',
+    ]);
+    // The last 7 days are an amount, as the three columns beside them are: no line to read.
+    expect(within(lei).queryByRole('img')).not.toBeInTheDocument();
+    expect(
+      within(lei)
+        .getAllByRole('cell')
+        .slice(3, 7)
+        .map((cell) => cell.textContent),
+    ).toEqual(['$3.20', '$24.46', '$76.70', '$310.05']);
+    expect(lei).not.toHaveTextContent('Admin');
+    expect(lei).not.toHaveTextContent('You');
+    // The limit is the member's own: a change of the default does not move it.
+    expect(lei).not.toHaveTextContent('default');
+
+    const yu = rowOf('Yu Chen');
+    expect(yu).toHaveTextContent('Admin');
+    expect(yu).toHaveTextContent('You');
+    expect(yu).toHaveTextContent('16% of $40.00');
+    // The limit is the platform administrator's, and the row says so.
+    expect(within(yu).getByText('platform')).toHaveAttribute(
+      'title',
+      "Platform administrator's limit",
+    );
+    expect(yu).not.toHaveTextContent('default');
+    // The limit is the default of the organization, and the row says so.
+    expect(within(rowOf('Mei Song')).getByText('default')).toHaveAttribute(
+      'title',
+      'Default limit of the organization',
+    );
+
+    // Removed by the organization, against suspended by the platform.
+    expect(rowOf('Mei Song')).toHaveTextContent('Removed');
+    const bo = rowOf('bo.huang@example.edu');
+    expect(bo).toHaveTextContent('Suspended');
+    expect(bo).toHaveTextContent('Never');
+    expect(bo).toHaveTextContent('No limit');
+    expect(bo).not.toHaveTextContent('default');
+    // A member with no name is shown by its email once, not twice.
+    expect(within(bo).getAllByText('bo.huang@example.edu')).toHaveLength(1);
+  });
+
   it('sorts by a column, a figure from its largest and a name from A, and turns on a second click', () => {
     answer({ total: 4, members: [LEI, YU, MEI, BO] });
 

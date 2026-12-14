@@ -235,6 +235,33 @@ async def test_another_days_cost_counts_for_the_month_only(monkeypatch):
 # -- the writer --------------------------------------------------------------------
 
 
+async def test_costs_recorded_during_a_write_go_out_coalesced_in_the_next():
+    store = _AtomicStore()
+    store.gate = asyncio.Event()
+    ledger = SpendLedger(store)
+    costs = [0.0000123456, 0.0000025, 0.25, 0.0004999, 0.1]
+
+    ledger.record("u1", costs[0], api_key_id=7)
+    await asyncio.sleep(0)  # first write in flight with one cost
+    for cost in costs[1:]:
+        ledger.record("u1", cost, api_key_id=7)
+    ledger.record("u2", 0.3)
+    store.gate.set()
+    assert await ledger.flush()
+
+    assert len(store.batches) == 2
+    assert store.max_in_flight == 1
+    coalesced = {(inc.user_id, inc.api_key_id): inc for inc in store.batches[1]}
+    assert coalesced[("u1", 7)].requests == len(costs) - 1
+    # Exactly what the separate increments would have added, each rounded
+    # to the counter's six places on its own.
+    assert store.totals()[("u1", 7, utc_day())] == (
+        sum(counted_amount(cost) for cost in costs),
+        len(costs),
+    )
+    assert store.totals()[("u2", None, utc_day())] == (Decimal("0.300000"), 1)
+
+
 async def test_a_failed_write_is_retried_and_counted_meanwhile():
     store = _AtomicStore()
     store.fail_next = [ConnectionError("db down")]

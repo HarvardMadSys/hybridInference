@@ -1084,11 +1084,65 @@ def _format_1_cursor(experiment_id: str, position: tuple[datetime, int]) -> str:
     return base64.urlsafe_b64encode(b"\x01" + nonce + sealed).decode().rstrip("=")
 
 
+def _time_forms(moment: datetime) -> set[bytes]:
+    """Every way a cursor could hold *moment*: as text, or as a count of seconds or finer."""
+    micros = (moment - datetime(1970, 1, 1, tzinfo=UTC)) // timedelta(microseconds=1)
+    counts = [micros // unit for unit in (1_000_000, 1_000, 1)]
+    texts = {
+        moment.isoformat(),
+        moment.isoformat().replace("+00:00", "Z"),
+        moment.isoformat(sep=" "),
+        moment.isoformat(timespec="seconds"),
+        moment.strftime("%Y%m%d%H%M%S"),
+        moment.strftime("%H:%M:%S"),
+        repr(moment.timestamp()),
+        *(str(count) for count in counts),
+    }
+    forms = {text.encode() for text in texts}
+    for order in "<>":
+        forms |= {struct.pack(f"{order}q", count) for count in counts}
+        forms.add(struct.pack(f"{order}I", counts[0]))
+        forms.add(struct.pack(f"{order}d", moment.timestamp()))
+    return forms
+
+
+def _held(cursor: str) -> bytes:
+    """What a cursor holds: its text, and the bytes it decodes to."""
+    padded = cursor + "=" * (-len(cursor) % 4)
+    return cursor.encode() + b"\n" + base64.urlsafe_b64decode(padded)
+
+
 def _changed(cursor: str, index: int) -> str:
     """*cursor* with one character replaced by another of the base64url alphabet."""
     index %= len(cursor)
     other = "B" if cursor[index] == "A" else "A"
     return cursor[:index] + other + cursor[index + 1 :]
+
+
+async def test_a_cursor_pages_through_every_sample_and_holds_no_time(api):
+    api.seed(_experiment())
+    _page_through(api)
+
+    pages = await _read_pages(api, limit=2)
+
+    held = [PAGED[sample["prompt_chars"]] for sample in _samples(pages)]
+    assert sorted(held) == sorted(PAGED)
+    # Each page starts where the one before ended: the minute of its last
+    # sample, and that sample's row id.
+    befores = [call.kwargs["before"] for call in api.store.list_samples_by_minute.await_args_list]
+    ends = [PAGED[page["samples"][-1]["prompt_chars"]] for page in pages[:-1]]
+    assert befores == [None, *((_to_the_minute(taken), row_id) for taken, row_id in ends)]
+    api.store.list_samples.assert_not_awaited()
+    # Every cursor is as long as any other, whatever its position.
+    cursors = [page["next_cursor"] for page in pages[:-1]]
+    assert len(cursors) == 2 and len({len(cursor) for cursor in cursors}) == 1
+    assert all(len(cursor) <= 512 for cursor in cursors)
+    for cursor in cursors:
+        for taken, _ in PAGED:
+            assert [form for form in _time_forms(taken) if form in _held(cursor)] == [], cursor
+    # Admin's cursor for the same position would have been caught.
+    admin = control.ADMIN_PAGING.encode("oe-study", PAGED[1])
+    assert any(form in _held(admin) for form in _time_forms(PAGED[1][0]))
 
 
 async def test_paging_returns_every_sample_exactly_once(api):
@@ -1105,6 +1159,49 @@ async def test_paging_returns_every_sample_exactly_once(api):
         assert minutes == sorted(minutes, reverse=True), limit
     # The pages split one order, whatever their size.
     assert len({tuple(order) for order in orders.values()}) == 1
+
+
+async def test_ids_are_opaque_and_stable_across_pages(api, monkeypatch):
+    api.seed(_experiment())
+    api.seed(_experiment("oe-other"))
+    _store_holds(api, SPREAD)
+
+    def ids_of(pages: list[dict[str, Any]]) -> dict[int, str]:
+        return {sample["prompt_chars"]: sample["id"] for sample in _samples(pages)}
+
+    one_page = ids_of(await _read_pages(api, limit=50))
+    one_by_one = ids_of(await _read_pages(api, limit=1))
+    again = ids_of(await _read_pages(api, limit=3))
+
+    # The same id for a sample on every page, whatever the page size.
+    assert one_page == one_by_one == again
+    assert len(set(one_page.values())) == len(SPREAD)
+    for index, sample_id in one_page.items():
+        row_id = SPREAD[index][1]
+        assert isinstance(sample_id, str) and len(sample_id) == 22, sample_id
+        raw = base64.urlsafe_b64decode(sample_id + "==")
+        assert len(raw) == 16
+        # No form of the row id.
+        held = sample_id.encode() + b"\n" + raw
+        forms = {str(row_id).encode()} | {
+            struct.pack(f"{order}{size}", row_id) for order in "<>" for size in "qI"
+        }
+        assert [form for form in forms if form in held] == [], (row_id, sample_id)
+    # Within a minute the samples run by id, highest first, so their order
+    # tells no more than the ids do.
+    minutes: dict[str, list[str]] = {}
+    for sample in _samples(await _read_pages(api, limit=50)):
+        minutes.setdefault(sample["created_at"], []).append(sample["id"])
+    assert max(len(ids) for ids in minutes.values()) >= len(ONE_MINUTE)
+    assert all(ids == sorted(ids, reverse=True) for ids in minutes.values())
+    # The same rows read as another experiment's have other ids.
+    other = ids_of(await _read_pages(api, limit=50, path=f"{BASE}/experiments/oe-other/pairs"))
+    assert set(other.values()).isdisjoint(one_page.values())
+    # Another JWT_SECRET_KEY gives every sample a new id.
+    monkeypatch.setenv("JWT_SECRET_KEY", "another-" + JWT_SECRET)
+    get_settings.cache_clear()
+    rotated = ids_of(await _read_pages(api, limit=50))
+    assert set(rotated.values()).isdisjoint(one_page.values())
 
 
 @pytest.mark.parametrize(

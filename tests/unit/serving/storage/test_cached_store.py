@@ -212,6 +212,14 @@ class TestCacheHits:
 
             assert inner_store.get_key_owner_for_audit.await_count == 1
 
+    async def test_query_users_at_daily_quota_passes_through(self, cached, inner_store):
+        # Deliberately uncached: the alert exists to catch the moment a user
+        # crosses their cap, so every sweep must reach the database.
+        result = await cached.query_users_at_daily_quota(limit=50)
+
+        assert result == [("u1", "free", 20.0, 20.0)]
+        inner_store.query_users_at_daily_quota.assert_awaited_once_with(limit=50)
+
 
 # ------------------------------------------------------------------
 # CachedOperationalStore — cache misses (None results not cached)

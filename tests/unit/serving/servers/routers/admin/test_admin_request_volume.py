@@ -503,6 +503,11 @@ async def test_hourly_job_purges_and_survives_a_failure(caplog: pytest.LogCaptur
     assert "rollup_request_volume failed" in caplog.text
 
 
+def test_average_latency_is_over_the_rows_that_recorded_one():
+    assert VolumeCounts().avg_latency_ms is None
+    assert VolumeCounts(latency_count=3, latency_sum_ms=1000).avg_latency_ms == 333.3
+
+
 def test_counts_use_the_outcome_filters():
     """The rollup's error and disconnect columns are the list's outcome filters.
 

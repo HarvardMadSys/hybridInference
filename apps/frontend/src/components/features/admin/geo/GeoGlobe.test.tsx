@@ -139,6 +139,16 @@ afterEach(() => {
 });
 
 describe('GeoGlobe', () => {
+  it('shows a loading state while the default 14-day request is pending', () => {
+    mockedGetGeoAnalytics.mockReturnValue(new Promise(() => undefined));
+    renderGeoGlobe();
+
+    expect(screen.getByRole('status', { name: 'Loading request origins' })).toBeInTheDocument();
+    expect(mockedGetGeoAnalytics).toHaveBeenCalledWith(
+      expect.objectContaining({ days: 14, signal: expect.any(AbortSignal) }),
+    );
+  });
+
   it('renders the hero, controls, and footer without internal identifiers', async () => {
     mockedGetGeoAnalytics.mockResolvedValue(response());
     renderGeoGlobe();
@@ -325,6 +335,22 @@ describe('GeoGlobe', () => {
     expect(within(rail).getByText('% of all 30 output tokens this hour')).toBeInTheDocument();
   });
 
+  it('refetches when the range changes and remembers cached ranges', async () => {
+    mockedGetGeoAnalytics.mockResolvedValue(response());
+    renderGeoGlobe();
+    await findTotal('14');
+
+    fireEvent.click(screen.getByRole('button', { name: '7d' }));
+    await waitFor(() =>
+      expect(mockedGetGeoAnalytics).toHaveBeenLastCalledWith(expect.objectContaining({ days: 7 })),
+    );
+    await findTotal('14');
+
+    fireEvent.click(screen.getByRole('button', { name: '14d' }));
+    await findTotal('14');
+    expect(mockedGetGeoAnalytics).toHaveBeenCalledTimes(2);
+  });
+
   it('toggles playback and silences the rail announcements while playing', async () => {
     mockedGetGeoAnalytics.mockResolvedValue(response());
     renderGeoGlobe();
@@ -339,6 +365,25 @@ describe('GeoGlobe', () => {
       'aria-live',
       'polite',
     );
+  });
+
+  it('opens data details with totals, coverage, and DB-IP attribution', async () => {
+    mockedGetGeoAnalytics.mockResolvedValue(response());
+    renderGeoGlobe();
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Data details' }));
+    const dialog = screen.getByRole('dialog', { name: 'Data details' });
+    expect(within(dialog).getByText('14')).toBeInTheDocument();
+    expect(within(dialog).getByText('90')).toBeInTheDocument();
+    expect(within(dialog).getByText(/71% of requests resolved to a country/)).toBeInTheDocument();
+    expect(within(dialog).getByRole('link', { name: 'IP Geolocation by DB-IP' })).toHaveAttribute(
+      'href',
+      'https://db-ip.com/legal/attribution',
+    );
+    expect(within(dialog).getByText(/99th percentile/)).toBeInTheDocument();
+
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Close' }));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
   });
 
   it('shows demo, degraded, and stale states', async () => {

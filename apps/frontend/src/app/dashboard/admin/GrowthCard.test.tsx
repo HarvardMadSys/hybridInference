@@ -71,6 +71,11 @@ const RESPONSE: AdminGrowthResponse = {
   generated_at: '2026-08-08T12:00:00Z',
 };
 
+function seriesOf(index: number) {
+  const charts = screen.getAllByTestId('chart');
+  return JSON.parse(charts[index].getAttribute('data-series') ?? '[]');
+}
+
 describe('GrowthCard', () => {
   beforeEach(() => {
     vi.mocked(getGrowthAnalytics).mockResolvedValue(RESPONSE);
@@ -79,6 +84,29 @@ describe('GrowthCard', () => {
   afterEach(() => {
     cleanup();
     vi.clearAllMocks();
+  });
+
+  it('accumulates distinct users from new_users, not by summing DAU', async () => {
+    render(<GrowthCard />);
+    await screen.findByText('Active users');
+
+    const users = seriesOf(0);
+    expect(users.map((p: { value: number }) => p.value)).toEqual([10, 20, 3]);
+    // Summing DAU would give 10/30/33 and count returning users again each day.
+    expect(users.map((p: { cumulative: number }) => p.cumulative)).toEqual([10, 15, 16]);
+
+    const tokens = seriesOf(1);
+    expect(tokens.map((p: { cumulative: number }) => p.cumulative)).toEqual([1000, 3000, 3300]);
+  });
+
+  it('stops the moving average before the still-filling day', async () => {
+    render(<GrowthCard />);
+    await screen.findByText('Active users');
+
+    const users = seriesOf(0);
+    // Day 3 is partial: a half-counted day would drag the trend line down.
+    expect(users.map((p: { ma: number | null }) => p.ma)).toEqual([10, 15, null]);
+    expect(users.map((p: { partial: boolean }) => p.partial)).toEqual([false, false, true]);
   });
 
   it('ignores a superseded range whose response arrives late', async () => {

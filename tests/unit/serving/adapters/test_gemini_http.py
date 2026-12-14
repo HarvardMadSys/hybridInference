@@ -391,3 +391,67 @@ async def test_an_upstream_error_does_not_carry_the_credential(upstream, mode):
 
 
 # --- reasoning usage -------------------------------------------------------------------
+
+_THINKING_USAGE = {
+    "promptTokenCount": 9,
+    "candidatesTokenCount": 3,
+    "totalTokenCount": 20,
+    "thoughtsTokenCount": 8,
+}
+
+
+async def test_messages_count_thoughts_in_output_and_bill_them_like_chat(upstream):
+    """Gemini's candidatesTokenCount excludes thoughts; Anthropic output includes them."""
+    from serving.adapters.anthropic_translator import OPENAI_USAGE_SINK_KEY
+    from serving.storage.utils import calculate_cost
+    from serving.utils.token_utils import normalize_usage
+
+    upstream.reply = {
+        "candidates": [_candidate([{"text": "ok"}])],
+        "usageMetadata": _THINKING_USAGE,
+    }
+    adapter = _adapter(upstream)
+    sink: dict[str, Any] = {}
+
+    resp = await adapter.messages(
+        {"model": "gemini-test", "max_tokens": 64, "messages": USER},
+        request_id="r",
+        usage_sink=sink,
+    )
+
+    assert resp["usage"] == {"input_tokens": 9, "output_tokens": 3 + 8}
+    record = sink[OPENAI_USAGE_SINK_KEY]
+    assert record["completion_tokens"] == 3
+    assert record["reasoning_tokens"] == 8
+    assert record["total_tokens"] == 20
+    pricing = {"prompt": "1", "completion": "10"}
+    chat = await adapter.chat_completion(USER)
+    assert calculate_cost(record, pricing) == pytest.approx(
+        calculate_cost(normalize_usage(chat["usage"]), pricing)
+    )
+    assert calculate_cost(record, pricing) == pytest.approx((9 * 1 + 11 * 10) / 1_000_000)
+
+
+async def test_streamed_messages_count_thoughts_in_output(upstream):
+    from serving.adapters.anthropic_translator import OPENAI_USAGE_SINK_KEY
+
+    upstream.lines = [
+        _frame({"candidates": [_candidate([{"text": "ok"}])], "usageMetadata": _THINKING_USAGE})
+    ]
+    sink: dict[str, Any] = {}
+    wire = b"".join(
+        [
+            frame
+            async for frame in _adapter(upstream).stream_messages(
+                {"model": "gemini-test", "max_tokens": 64, "messages": USER},
+                request_id="r",
+                usage_sink=sink,
+            )
+        ]
+    )
+
+    assert b'"output_tokens": 11' in wire
+    assert b"reasoning_tokens" not in wire
+    assert sink["output_tokens"] == 11
+    assert sink[OPENAI_USAGE_SINK_KEY]["reasoning_tokens"] == 8
+    assert sink[OPENAI_USAGE_SINK_KEY]["completion_tokens"] == 3

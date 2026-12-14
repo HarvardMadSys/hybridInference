@@ -77,6 +77,23 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
+it('lists every day in brief and the latest three in full', async () => {
+  render(<UserPortraitsPanel userId="u-1" />);
+  const list = await screen.findByRole('list', { name: 'Every day in brief' });
+  expect(within(list).getAllByRole('listitem')).toHaveLength(6);
+  expect(within(list).getByText('2026-11-29').closest('button')).toHaveTextContent('risk: high');
+  expect(within(list).getByText('2026-11-26').closest('button')).toHaveTextContent('no prompts');
+  expect(screen.getByText('$3.50')).toBeInTheDocument();
+  expect(screen.getByText('6 days')).toBeInTheDocument();
+  // The month above the list.
+  const month = screen.getByRole('region', { name: 'Past 30 days' });
+  expect(await within(month).findByText(/9 active days · \$85\.20/)).toBeInTheDocument();
+
+  expect(await screen.findByText('Portrait of 2026-11-28')).toBeInTheDocument();
+  expect(screen.queryByText('Portrait of 2026-11-27')).not.toBeInTheDocument();
+  expect(getUserPortraitHistory).toHaveBeenLastCalledWith('u-1', 3);
+});
+
 it('shows as many latest days in full as the administrator asks, and remembers it', async () => {
   render(<UserPortraitsPanel userId="u-1" />);
   const input = await screen.findByRole('spinbutton', { name: 'Days shown in full' });

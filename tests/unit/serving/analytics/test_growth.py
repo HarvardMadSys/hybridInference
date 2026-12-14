@@ -31,3 +31,9 @@ class TestSummarize:
         assert summary.previous_avg == 0.0
         assert summary.change_pct is None
         assert summary.compare_days == 0
+
+    def test_empty_series_is_all_zero(self):
+        summary = summarize([])
+        assert summary.slope_per_day == 0.0
+        assert summary.recent_avg == 0.0
+        assert summary.change_pct is None

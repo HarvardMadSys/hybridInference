@@ -114,6 +114,43 @@ def test_openrouter_adapter_does_not_overwrite_existing_stream_options() -> None
     assert payload["stream_options"] == {"foo": "bar", "include_usage": True}
 
 
+@pytest.mark.asyncio
+async def test_openrouter_adapter_chat_completion_threads_upstream_cost() -> None:
+    """Non-stream response carries upstream_cost_usd in the _routing block."""
+    adapter = OpenRouterAdapter(_make_or_cfg(pinned="deepinfra"))
+    upstream_response = {
+        "id": "x",
+        "choices": [
+            {
+                "message": {"role": "assistant", "content": "hi"},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {
+            "prompt_tokens": 100,
+            "completion_tokens": 50,
+            "total_tokens": 150,
+            "cost": 0.00342,
+        },
+    }
+    with patch.object(
+        adapter, "_post_with_pool", AsyncMock(return_value=upstream_response)
+    ) as mock_post:
+        result = await adapter.chat_completion([{"role": "user", "content": "hi"}])
+    # _routing carries the cost
+    assert result["_routing"]["upstream_cost_usd"] == 0.00342
+    assert result["_routing"]["provider"] == "openrouter"
+    assert result["_routing"]["base_url"] == "https://openrouter.ai/api/v1"
+    # Outbound payload had OpenRouter-specific fields
+    sent_payload = (
+        mock_post.call_args[0][1]
+        if mock_post.call_args.args
+        else mock_post.call_args.kwargs.get("payload") or mock_post.call_args.kwargs["json"]
+    )
+    assert sent_payload["usage"] == {"include": True}
+    assert sent_payload["provider"] == {"order": ["deepinfra"], "allow_fallbacks": False}
+
+
 def test_normalize_usage_openrouter_emits_one_warning_per_bad_cost(caplog) -> None:
     """OpenRouter adapter should call the normalizer exactly once per response,
     so a malformed cost only logs one warning, not two."""

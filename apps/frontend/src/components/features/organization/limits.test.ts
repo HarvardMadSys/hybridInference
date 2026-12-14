@@ -23,6 +23,17 @@ describe('a limit field, read for a save', () => {
     // The limit of the organization is the nearer bound, so it is the one named.
     expect(readLimit('1000000', 80, 'USD', 1000)).toEqual({ problem: 'above' });
   });
+
+  it('has no ceiling without a limit of the organization, but the bound of the gateway in USD', () => {
+    expect(readLimit('5000', 80, 'USD', null)).toEqual({ amount: 5000, changed: true });
+    expect(readLimit('999999.9999', 80, 'USD', null)).toEqual({
+      amount: 999999.9999,
+      changed: true,
+    });
+    expect(readLimit('1000000', 80, 'USD', null)).toEqual({ problem: 'invalid' });
+    // The gateway bounds the USD equivalent of an amount in another currency.
+    expect(readLimit('1000000', 500, 'CNY', null)).toEqual({ amount: 1000000, changed: true });
+  });
 });
 
 describe('the highest limit the gateway takes in USD', () => {

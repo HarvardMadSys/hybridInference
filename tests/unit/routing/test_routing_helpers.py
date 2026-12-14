@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -76,6 +77,22 @@ def test_failed_attempt_keeps_the_start_of_a_long_error():
 )
 def test_has_non_empty_content_rejects_protocol_only_chunks(chunk):
     assert has_non_empty_content(chunk) is False
+
+
+@pytest.mark.parametrize(
+    "delta",
+    [
+        {"content": "hello"},
+        {"reasoning_content": "thinking"},
+        {"reasoning": "thinking"},
+        {"thinking": "thinking"},
+        {"tool_calls": [{"id": "call-1"}]},
+    ],
+)
+def test_has_non_empty_content_accepts_supported_delta_fields(delta):
+    chunk = f"data: {json.dumps({'choices': [{'delta': delta}]})}\n\n"
+
+    assert has_non_empty_content(chunk) is True
 
 
 @pytest.mark.parametrize(

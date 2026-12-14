@@ -284,6 +284,23 @@ def test_accounts_signed_in_together_on_one_browser_are_a_group() -> None:
     ]
 
 
+def test_a_mailbox_links_a_dormant_alias_of_an_active_account() -> None:
+    scan = DuplicateAccountScan(
+        _accounts("active", "dormant"),
+        requests=[("active", HOME, 5)],
+        mailboxes=[("alice@example.org", ["active", "dormant"])],
+    )
+
+    report = _report(scan)
+
+    assert [group["user_ids"] for group in report["groups"]] == [["active", "dormant"]]
+    [link] = report["groups"][0]["links"]
+    assert link["evidence"][0]["detail"] == (
+        "Their email addresses reach one mailbox, alice@example.org"
+    )
+    assert report["accounts_scanned"] == 1
+
+
 def test_identity_evidence_needs_one_account_active_in_the_window() -> None:
     scan = DuplicateAccountScan(
         _accounts("a", "b", "c", "d"),

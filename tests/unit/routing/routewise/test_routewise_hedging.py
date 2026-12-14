@@ -794,6 +794,44 @@ class TestHedgedAdapterStreaming:
         assert hedged._stream_backup_released is True
 
     @pytest.mark.asyncio
+    async def test_primary_tiebreaker(self):
+        """If both produce content in the same batch, primary wins."""
+        sink = _FakeEventSink()
+        # Both produce content immediately with no delay.
+        primary = _make_fake_adapter(
+            provider="primary",
+            endpoint_id="test:primary",
+            stream_chunks=[
+                'data: {"choices":[{"delta":{"content":"p-content"}}]}\n\n',
+            ],
+            stream_delay=0.0,
+        )
+        backup = _make_fake_adapter(
+            provider="backup",
+            endpoint_id="test:backup",
+            stream_chunks=[
+                'data: {"choices":[{"delta":{"content":"b-content"}}]}\n\n',
+            ],
+            stream_delay=0.0,
+        )
+        hedged = HedgedAdapter(
+            primary=primary,
+            backup=backup,
+            hedge_threshold_sec=0.0,  # Start both immediately
+            event_sink=sink,
+        )
+        chunks = []
+        async for chunk in hedged.stream_chat_completion([{"role": "user", "content": "hi"}]):
+            chunks.append(chunk)
+
+        combined = "".join(chunks)
+        # Primary should win the tiebreak.
+        assert "p-content" in combined
+        assert "test:primary" in sink.successes
+        assert "test:primary" in hedged.leg_first_content_ttft_ms
+        assert hedged.leg_first_content_ttft_ms["test:primary"] >= 0.0
+
+    @pytest.mark.asyncio
     async def test_pre_content_chunks_forwarded(self):
         """Role-only delta chunks (pre-content) are included in output."""
         sink = _FakeEventSink()
@@ -1001,6 +1039,142 @@ class TestRouterHedgeMode:
 
         assert seen_slo_ms
         assert set(seen_slo_ms) == {3000.0}
+
+    @pytest.mark.asyncio
+    async def test_probability_target_mode_dispatches_backup_and_updates_metadata(self):
+        """Probability-target hedging dispatches the backup and records the winner."""
+        config = RouteWiseConfig(
+            budget_alpha=0.0,
+            latency_slo_sec=0.04,
+            latency_hedge_mode="probability_target",
+        )
+        router, api_a, api_b = _make_router_with_two_api(config)
+
+        now = time.time()
+        router._latency_profiles["test-model:api-a"].record(now, 100.0)
+        router._latency_profiles["test-model:api-b"].record(now, 1.0)
+
+        async def _slow_primary(messages, **params):
+            await asyncio.sleep(0.2)
+            return {"choices": [{"message": {"content": "primary"}}], "source": "primary"}
+
+        async def _fast_backup(messages, **params):
+            return {"choices": [{"message": {"content": "backup"}}], "source": "backup"}
+
+        api_a.chat_completion = _slow_primary
+        api_b.chat_completion = _fast_backup
+
+        resp = await router.chat_completion(
+            "test-model",
+            [{"role": "user", "content": "hi"}],
+        )
+
+        assert resp["source"] == "backup"
+        assert resp["_routing"]["endpoint_id"] == "test-model:api-b"
+        assert resp["_routing"]["pricing"] == {"prompt": "4.0", "completion": "20.0"}
+        routewise = resp["_routing"]["routewise"]
+        assert routewise["hedged"] is True
+        assert routewise["hedge_triggered"] is True
+        assert routewise["backup_won"] is True
+        assert routewise["hedge_winner"] == "backup"
+        assert routewise["backup_provider"] == "test-model:api-b"
+        assert routewise["hedge_algorithm"] == "probability_target"
+        assert routewise["hedge_schedule"] == "slo_relative_checkpoints"
+        assert routewise["primary_routing_estimated_cost_usd"] is not None
+        assert routewise["backup_routing_estimated_cost_usd"] is not None
+        assert routewise["routing_estimated_cost_usd"] == pytest.approx(
+            routewise["primary_routing_estimated_cost_usd"]
+            + routewise["backup_routing_estimated_cost_usd"]
+        )
+
+    @pytest.mark.asyncio
+    async def test_probability_target_primary_failure_surfaces_failed_attempt(self, monkeypatch):
+        """A hidden hedged primary failure must feed the normal observation path."""
+        config = RouteWiseConfig(
+            budget_alpha=0.0,
+            latency_slo_sec=0.04,
+            latency_hedge_mode="probability_target",
+        )
+        health_registry = EndpointHealthRegistry()
+        router, api_a, api_b = _make_router_with_two_api(
+            config,
+            health_registry=health_registry,
+        )
+        record_success = MagicMock(wraps=health_registry.record_success)
+        record_failure = MagicMock(wraps=health_registry.record_failure)
+        monkeypatch.setattr(health_registry, "record_success", record_success)
+        monkeypatch.setattr(health_registry, "record_failure", record_failure)
+
+        now = time.time()
+        router._latency_profiles["test-model:api-a"].record(now, 100.0)
+        router._latency_profiles["test-model:api-b"].record(now, 1.0)
+
+        async def _failed_primary(messages, **params):
+            raise RuntimeError("primary failed")
+
+        async def _fast_backup(messages, **params):
+            return {"choices": [{"message": {"content": "backup"}}], "source": "backup"}
+
+        api_a.chat_completion = _failed_primary
+        api_b.chat_completion = _fast_backup
+
+        resp = await router.chat_completion(
+            "test-model",
+            [{"role": "user", "content": "hi"}],
+        )
+
+        assert resp["source"] == "backup"
+        assert resp["_routing"]["failed_attempts"] == [
+            {
+                "provider": "provider-a",
+                "endpoint_id": "test-model:api-a",
+                "error_type": "RuntimeError",
+                "error": "primary failed",
+            }
+        ]
+        assert (
+            resp["_routing"]["routewise"]["failed_attempts"] == resp["_routing"]["failed_attempts"]
+        )
+        assert record_success.call_count == 1
+        assert record_success.call_args.args == ("test-model:api-b",)
+        assert record_failure.call_count == 1
+        assert record_failure.call_args.args == ("test-model:api-a",)
+        assert record_failure.call_args.kwargs["reason"] == "RuntimeError"
+
+    @pytest.mark.asyncio
+    async def test_probability_target_primary_wins_before_dispatch(self):
+        """A planned hedge is not recorded as triggered if primary returns first."""
+        config = RouteWiseConfig(
+            budget_alpha=0.0,
+            latency_slo_sec=0.04,
+            latency_hedge_mode="probability_target",
+        )
+        router, api_a, api_b = _make_router_with_two_api(config)
+
+        now = time.time()
+        router._latency_profiles["test-model:api-a"].record(now, 100.0)
+        router._latency_profiles["test-model:api-b"].record(now, 1.0)
+
+        async def _fast_primary(messages, **params):
+            return {"choices": [{"message": {"content": "primary"}}], "source": "primary"}
+
+        async def _fast_backup(messages, **params):
+            return {"choices": [{"message": {"content": "backup"}}], "source": "backup"}
+
+        api_a.chat_completion = _fast_primary
+        api_b.chat_completion = _fast_backup
+
+        resp = await router.chat_completion(
+            "test-model",
+            [{"role": "user", "content": "hi"}],
+        )
+
+        assert resp["source"] == "primary"
+        routewise = resp["_routing"]["routewise"]
+        assert routewise["hedged"] is False
+        assert routewise["hedge_triggered"] is False
+        assert routewise["backup_won"] is False
+        assert routewise["backup_provider"] is None
 
     @pytest.mark.asyncio
     async def test_streaming_primary_400_is_recorded_once_without_health_penalty(

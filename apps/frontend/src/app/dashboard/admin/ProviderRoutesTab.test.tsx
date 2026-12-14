@@ -3556,6 +3556,32 @@ describe('ProviderRoutesTab', () => {
     const OVER_CONTEXT = { ...ROUTE_CAPABILITIES, context_length: 8192, max_output_length: 16384 };
     const IMAGE_ONLY = { ...ROUTE_CAPABILITIES, input_modalities: ['image'] };
 
+    it('keeps a runtime route served over the token limit when only its limit changes', async () => {
+      const huge = { ...ROUTE_CAPABILITIES, context_length: 20_000_000 };
+      const runtime = {
+        ...route,
+        source: 'runtime' as const,
+        capabilities: huge,
+        capabilities_baseline: huge,
+      };
+      vi.mocked(updateProviderRouteCandidate).mockResolvedValue({
+        ...runtime,
+        concurrency_limit: 3,
+      });
+      const dialog = await renderWithRoute(runtime);
+
+      fireEvent.change(within(dialog).getByLabelText('Local concurrency limit'), {
+        target: { value: '3' },
+      });
+      saveRouteEdit();
+
+      await waitFor(() => expect(updateProviderRouteCandidate).toHaveBeenCalledTimes(1));
+      const body = vi.mocked(updateProviderRouteCandidate).mock.calls[0][2];
+      expect(body).toEqual(expect.objectContaining({ concurrency_limit: 3 }));
+      expect(body).not.toHaveProperty('capabilities');
+      expect(body).not.toHaveProperty('reset_capabilities');
+    });
+
     it('checks served values the form would refuse once they are edited', async () => {
       vi.mocked(updateProviderRouteCapabilities).mockResolvedValue(route);
       const dialog = await renderWithRoute({

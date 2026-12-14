@@ -1,6 +1,13 @@
 import { describe, expect, it } from 'vitest';
 
-import { durationText, estimatedFinish, sharePercent, usd, usdExact } from './batchUsage';
+import {
+  durationText,
+  estimatedFinish,
+  sharePercent,
+  summaryOutcomeCounts,
+  usd,
+  usdExact,
+} from './batchUsage';
 
 describe('usd', () => {
   it('shows every amount of a cent or more to the cent', () => {
@@ -33,6 +40,34 @@ describe('sharePercent', () => {
     expect(sharePercent(5, 5)).toBe('100%');
     expect(sharePercent(0, 5)).toBe('0%');
     expect(sharePercent(0, 0)).toBe('—');
+  });
+});
+
+describe('summaryOutcomeCounts', () => {
+  const usage = {
+    batches: 1,
+    active: 0,
+    requests: 10,
+    completed: 5,
+    failed: 3,
+    cancelled: 1,
+    cost_usd: 0,
+    prompt_tokens: 0,
+    completion_tokens: 0,
+    unknown_cost_attempts: 0,
+    cached_tokens: 0,
+    cache_unrecorded_batches: 0,
+  };
+
+  it('takes expired requests out of failed', () => {
+    expect(summaryOutcomeCounts({ ...usage, expired: 2 })).toEqual({
+      succeeded: 5,
+      failed: 1,
+      expired: 2,
+      cancelled: 1,
+      unfinished: 1,
+      total: 10,
+    });
   });
 });
 

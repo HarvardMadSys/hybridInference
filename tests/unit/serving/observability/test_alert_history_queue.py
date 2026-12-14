@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import hashlib
 import time
 
 import pytest
@@ -259,6 +260,21 @@ async def test_shutdown_waits_for_a_send_in_the_alert_path(monkeypatch):
     assert not waiter.done()
     gate.set()
     assert await waiter is True
+
+
+def test_rules_hash_is_stable_and_stamped():
+    rt = runtime_mod.AlertHistoryRuntime(
+        enabled=True,
+        identity=BackendIdentity("ns", "dep", "test", "inst", "p:1", dt.datetime.now(dt.UTC)),
+        db_config=None,
+        fence_secret=None,
+        pool=object(),
+    )
+    rt.set_rules({"rules": {"fivexx_rate": {"threshold_pct": 2.0}}})
+    expected = hashlib.sha256(b'{"rules":{"fivexx_rate":{"threshold_pct":2.0}}}').hexdigest()
+    assert rt.rules_hash == f"sha256:{expected}"
+    assert rt.capture.rule_version == expected[:16]
+    assert rt.heartbeat()["rules_snapshot_hash"] == rt.rules_hash
 
 
 @pytest.fixture(autouse=True)

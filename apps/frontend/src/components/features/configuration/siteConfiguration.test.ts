@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { parseDocument } from './documentFields';
-import { siteForm, siteFromForm, type SiteForm } from './siteConfiguration';
+import { siteForm, siteFromForm, siteSummary, type SiteForm } from './siteConfiguration';
 
 function formOf(text: string): SiteForm {
   const form = siteForm(text);
@@ -118,4 +118,14 @@ describe('the public address check', () => {
       );
     },
   );
+});
+
+describe('siteSummary', () => {
+  it('says which features are on and off', () => {
+    expect(siteSummary(formOf('{"features": {"organizations": false}}'))).toEqual([
+      'On: Public sign-up, Documentation search (RAG).',
+      'Off: Organizations, Public usage statistics, OpenInfra fleet page.',
+      'The ledger is kept in USD.',
+    ]);
+  });
 });

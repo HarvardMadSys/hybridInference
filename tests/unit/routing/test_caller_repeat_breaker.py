@@ -28,17 +28,22 @@ have caused, such as a refused connection.
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, patch
 
+import aiohttp
 import pytest
+from aiohttp.client_reqrep import ConnectionKey
 
 from routing import endpoint_health
 from routing.endpoint_health import EndpointHealthRegistry, _CircuitState
-from routing.routers import FixedRouter
+from routing.routers import AllCircuitsOpenError, FixedRouter
 from serving.adapters.base import BaseAdapter, ModelConfig
 from serving.observability.alerts import reset_dedupe_state, reset_transition_state
 from serving.utils import context as req_ctx
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 _MODEL = "deepseek-v4-flash"
 _LOCAL = f"{_MODEL}:local-8003"
@@ -94,6 +99,14 @@ def _as(caller: str | None):
     if caller is None:
         return req_ctx.push(affinity_key=None, user_id=None, user_name=None)
     return req_ctx.push(affinity_key=f"hash-of-{caller}-key", user_id=caller, user_name=caller)
+
+
+def _key(caller: str) -> str:
+    """The opaque identity the breaker files ``caller``'s failures under."""
+    with _as(caller):
+        key = endpoint_health._caller_key()
+    assert key is not None
+    return key
 
 
 def _fail(registry: EndpointHealthRegistry, caller: str | None, status: int = 500) -> None:
@@ -164,9 +177,43 @@ async def _chat(router: FixedRouter, caller: str) -> dict:
         return await router.chat_completion(_MODEL, _MESSAGES)
 
 
+async def test_with_the_window_off_one_caller_mutes_the_model_as_reported(
+    monkeypatch: pytest.MonkeyPatch, clock: _Clock
+) -> None:
+    """``CIRCUIT_CALLER_WINDOW_SECONDS=0`` is the old breaker, and the reported outage."""
+    monkeypatch.setenv("CIRCUIT_CALLER_WINDOW_SECONDS", "0")
+    router = _deepseek_router()
+
+    with pytest.raises(AllCircuitsOpenError) as refused:
+        for _ in range(8):
+            await _chat(router, "alice")
+            with pytest.raises(_StatusError):
+                await _chat(router, "mallory")
+    assert str(refused.value) == (
+        f"No admissible route for model {_MODEL}: {_LOCAL}=circuit_open, "
+        f"{_MODEL}:deepseek-api=weight_0, {_MODEL}:ollama-api=weight_0, "
+        f"{_MODEL}:staging-api=weight_0"
+    )
+
+
 # ---------------------------------------------------------------------------
 # Accounting
 # ---------------------------------------------------------------------------
+
+
+def test_a_success_stamped_with_the_same_instant_excuses_nothing(
+    clock: _Clock, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A tie cannot be told apart from a success just before the failure."""
+    registry = EndpointHealthRegistry()
+
+    with caplog.at_level(logging.INFO, logger="routing.routers"):
+        for _ in range(3):
+            _fail(registry, "mallory")
+            _serve(registry, "alice")
+
+    # Each success reset the streak, so read what was skipped instead: nothing.
+    assert not _skips(caplog)
 
 
 def test_an_outage_seen_by_two_callers_opens_the_circuit_at_once(clock: _Clock) -> None:
@@ -233,6 +280,11 @@ def test_credential_rejections_always_count(clock: _Clock) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _refused() -> aiohttp.ClientConnectorError:
+    key = ConnectionKey("localhost", 8003, False, True, None, None, None, None)
+    return aiohttp.ClientConnectorError(key, ConnectionRefusedError(111, "Connection refused"))
+
+
 async def test_a_lone_callers_retries_cannot_take_a_quiet_model_from_everyone(
     clock: _Clock,
 ) -> None:
@@ -269,6 +321,34 @@ def test_the_first_failure_from_anyone_else_opens_the_circuit_at_once(clock: _Cl
         "mallory (mallory)": 5,
         "bob (bob)": 1,
     }
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(_refused, id="connection-refused"),
+        pytest.param(lambda: ConnectionRefusedError(111, "Connection refused"), id="refused-raw"),
+        # A black-holed host, past ``serving.http.connect_bounded``.
+        pytest.param(
+            lambda: aiohttp.ConnectionTimeoutError("Connection timeout to host"),
+            id="connect-timeout",
+        ),
+        pytest.param(lambda: _StatusError(429), id="rate-limited"),
+        pytest.param(lambda: _StatusError(401), id="credential-rejected"),
+    ],
+)
+def test_a_failure_no_request_could_cause_opens_the_circuit_for_a_lone_caller(
+    clock: _Clock, error: Callable[[], BaseException]
+) -> None:
+    """An engine that is down still leaves rotation, whoever is calling."""
+    registry = EndpointHealthRegistry()
+
+    for _ in range(3):
+        clock.now += 1
+        with _as("mallory"):
+            registry.record_failure(_LOCAL, reason="chat_exception", exc=error())
+
+    assert _state(registry) == _CircuitState.OPEN
 
 
 # ---------------------------------------------------------------------------
@@ -351,3 +431,19 @@ def test_a_lone_callers_failed_probe_leaves_the_circuit_half_open(clock: _Clock)
 # ---------------------------------------------------------------------------
 # Configuration, bounds and logs
 # ---------------------------------------------------------------------------
+
+
+def test_charged_callers_are_bounded(monkeypatch: pytest.MonkeyPatch, clock: _Clock) -> None:
+    monkeypatch.setattr(endpoint_health, "_MAX_CHARGED_CALLERS", 4)
+    monkeypatch.setenv("CIRCUIT_FAILURE_THRESHOLD", "1000")
+    monkeypatch.setenv("CIRCUIT_MIN_AVAILABILITY", "0")
+    registry = EndpointHealthRegistry()
+
+    for n in range(10):
+        _fail(registry, f"caller-{n}")
+    assert len(registry._circuits[_LOCAL]._charged_callers) == 4
+
+    clock.now += 61
+    _fail(registry, "late")
+    # Every earlier entry has aged out of the window.
+    assert list(registry._circuits[_LOCAL]._charged_callers) == [_key("late")]

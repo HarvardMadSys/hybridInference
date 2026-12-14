@@ -124,6 +124,35 @@ async def test_admissions_are_counted_by_how_they_ended_and_timed():
     assert stats["database"] is None  # no survey yet
 
 
+async def test_what_is_held_is_reported_with_its_amount_and_how_long_it_has_been():
+    ledger, backend = _ledger()
+    running, _ = await ledger.admit(_check(ledger), 0.30)
+    ended, _ = await ledger.admit(_check(ledger), 0.20)
+    with req_ctx.push(**{req_ctx.SPEND_RESERVATION: ended}):
+        ledger.record(USER, 0.45)  # more than it reserved: that is what it holds
+    backend.settle_gate = asyncio.Event()  # its settlement gets no answer yet
+    ended.release()
+    await asyncio.wait_for(backend.settling.wait(), 5)
+
+    held = ledger.stats()["held"]
+    assert held["active"]["reservations"] == 1
+    assert held["active"]["amount"] == pytest.approx(0.30)
+    assert held["active"]["oldest_seconds"] >= 0
+    assert held["awaiting_settlement"]["reservations"] == 1
+    assert held["awaiting_settlement"]["amount"] == pytest.approx(0.45)
+    assert held["awaiting_settlement"]["oldest_seconds"] >= 0
+    assert held["quarantined"] == {"reservations": 0, "amount": 0.0, "oldest_seconds": None}
+    assert ledger.stats()["settlement"]["unwritten_amount"] == pytest.approx(0.45)
+
+    backend.settle_gate.set()
+    assert await ledger.flush(5)
+    running.release()
+    assert await ledger.flush(5)
+    held = ledger.stats()["held"]
+    assert held["active"]["reservations"] == held["awaiting_settlement"]["reservations"] == 0
+    assert ledger.stats()["settlement"]["batches_answered"] == 2
+
+
 # -- the alerts ----------------------------------------------------------------
 
 
@@ -205,6 +234,21 @@ async def test_an_entry_the_counters_refuse_is_an_answer_not_a_stall(alerts):
 
 
 # -- closure --------------------------------------------------------------------
+
+
+async def test_a_process_that_sent_everything_records_its_closure_and_sends_nothing_after():
+    ledger, backend = _ledger()
+    reservation, _ = await ledger.admit(_check(ledger), 0.30)
+    reservation.release()
+    assert await ledger.flush(5)
+    assert await ledger.close() is True
+    assert backend.closures == {"inst-unit": "shutdown"}
+
+    ledger.record(USER, 0.10)  # a cost recorded too late to be sent
+    await asyncio.sleep(0.02)
+    assert ledger._writer is None and len(backend.batches) == 1
+    assert ledger.unwritten() == (pytest.approx(0.10), 1)  # reported, not lost from view
+    assert await ledger.close() is False  # and no longer "everything sent"
 
 
 async def test_a_process_with_something_unsent_is_not_recorded_as_closed(monkeypatch):
@@ -297,6 +341,13 @@ async def test_an_upkeep_that_could_not_delete_everything_comes_again_within_a_m
 
     await _run_upkeep(ledger)  # this one finds little left: back to the hourly pace
     assert ledger._upkeep_at - time.monotonic() > shared_ledger._UPKEEP_CATCH_UP_SECONDS
+
+
+async def test_the_first_upkeep_falls_at_a_random_point_within_the_hour():
+    starts = [SharedSpendLedger(FakeSharedBackend(), instance_id=f"i{n}") for n in range(20)]
+    offsets = [ledger._upkeep_at - ledger._started for ledger in starts]
+    assert all(0 <= offset <= shared_ledger.UPKEEP_SECONDS for offset in offsets)
+    assert len({round(offset) for offset in offsets}) > 1
 
 
 def _row(instance: str, owner: str, *, n: int, amount: str, age: float, state: str = "active"):

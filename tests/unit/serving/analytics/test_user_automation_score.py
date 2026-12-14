@@ -12,7 +12,10 @@ from typing import Any
 import pytest
 
 from serving.analytics.automation_score import (
+    band_for,
+    clamp01,
     classify_client,
+    hour_shape,
     score_user,
     ua_automation_value,
     ua_base_from_breakdown,
@@ -84,7 +87,80 @@ def test_ua_base_is_request_weighted() -> None:
 # --- hour-shape statistics ---------------------------------------------------
 
 
+def test_hour_shape_daytime_block_has_rest_gap() -> None:
+    hist = [0] * 24
+    for hour in range(9, 18):  # active 09:00-17:00 only
+        hist[hour] = 5
+    coverage, _entropy, max_gap = hour_shape(hist)
+    assert coverage == pytest.approx(9 / 24)
+    # 18:00..08:00 inactive -> 15-hour quiet gap.
+    assert max_gap == pytest.approx(15.0)
+
+
+def test_hour_shape_empty() -> None:
+    assert hour_shape([0] * 24) == (0.0, 0.0, 0.0)
+
+
 # --- end-to-end scoring ------------------------------------------------------
+
+
+def test_script_profile_scores_high() -> None:
+    """One-shot, uniform-size, curl, 24/7, metronomic -> scripted_batch."""
+    stats = _stats(
+        n_req=500,
+        n_chat=500,
+        n_oneshot=500,
+        p90_depth=1,
+        n_toolrows=500,
+        n_toolpos=0,
+        n_sz=500,
+        p25_sz=1000.0,
+        p50_sz=1000.0,
+        p75_sz=1000.0,  # zero dispersion
+        hour_hist=[21] * 24,
+        gap_p25=300.0,
+        gap_p50=300.0,
+        gap_p75=300.0,  # perfectly regular
+        n_gap=499,
+        ua_base=0.85,  # curl
+        agent_share=0.0,
+    )
+    result = score_user(stats)
+    assert result["score"] > 0.8
+    assert result["band"] == "scripted_batch"
+    assert result["insufficient_data"] is False
+    # This profile lacks the user-message signal, so confidence is scaled by the
+    # full signal weight (incl. that missing signal) and lands a bit lower.
+    assert result["confidence"] > 0.6
+
+
+def test_human_profile_scores_low() -> None:
+    """Multi-turn, varied sizes, browser, daytime-only, bursty -> likely_human."""
+    hist = [0] * 24
+    for hour in range(9, 18):
+        hist[hour] = 20
+    stats = _stats(
+        n_req=200,
+        n_chat=200,
+        n_oneshot=40,  # f1 = 0.2
+        p90_depth=8,  # deep threads -> depth dampening
+        n_toolrows=200,
+        n_toolpos=60,
+        n_sz=200,
+        p25_sz=200.0,
+        p50_sz=600.0,
+        p75_sz=2000.0,  # high dispersion
+        hour_hist=hist,
+        gap_p25=30.0,
+        gap_p50=120.0,
+        gap_p75=3600.0,  # bursty
+        n_gap=199,
+        ua_base=0.1,  # browser
+        agent_share=0.0,
+    )
+    result = score_user(stats)
+    assert result["score"] < 0.35
+    assert result["band"] == "likely_human"
 
 
 def test_no_tool_use_does_not_inflate_score() -> None:
@@ -157,6 +233,16 @@ def test_coding_agent_power_user_is_clamped() -> None:
     assert result["band"] in {"likely_human", "mixed_or_uncertain"}
 
 
+def test_clamp_and_band_helpers() -> None:
+    assert clamp01(-1.0) == 0.0
+    assert clamp01(2.0) == 1.0
+    assert clamp01(0.3) == pytest.approx(0.3)
+    assert band_for(0.95) == "scripted_batch"
+    assert band_for(0.7) == "likely_automated"
+    assert band_for(0.5) == "mixed_or_uncertain"
+    assert band_for(0.1) == "likely_human"
+
+
 # --- user-message stats (precomputed at log time) ----------------------------
 
 
@@ -183,6 +269,25 @@ def test_user_message_stats_uses_latest_user_message() -> None:
 
 
 # --- user_message_shape signal -----------------------------------------------
+
+
+def test_user_message_shape_flags_templated_repetitive_input() -> None:
+    """Uniform size + low entropy + heavy repetition -> automated sub-score."""
+    stats = _stats(
+        n_req=200,
+        n_umsg_sz=200,
+        p25_umsg=300.0,
+        p50_umsg=300.0,
+        p75_umsg=300.0,  # zero size dispersion
+        mean_umsg_entropy=1.0,  # low per-message entropy
+        n_umsg_ent=200,
+        n_umsg_hash=200,
+        n_distinct_umsg=4,  # nearly all requests resend the same message
+    )
+    result = score_user(stats)
+    sig = result["signals"]["user_message_shape"]
+    assert sig["available"] is True
+    assert sig["sub"] > 0.8
 
 
 def test_user_message_shape_reads_human_input_as_low() -> None:

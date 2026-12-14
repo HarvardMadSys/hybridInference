@@ -53,6 +53,17 @@ def _linear_profile(slope_sec_per_ktok: float = 0.01, base_ms: float = 20.0) -> 
 
 
 @pytest.mark.unit
+def test_the_prefill_model_recovers_the_slope():
+    profile = _linear_profile(slope_sec_per_ktok=0.01)
+
+    # 100k tokens is 94.5k above the window's mean, at 10 ms per thousand.
+    assert profile.expected_extra_ttft_sec(100_000, 100.0) == pytest.approx(0.945)
+    # Not longer than usual: nothing to expect.
+    assert profile.expected_extra_ttft_sec(5_000, 100.0) == 0.0
+    assert profile.expected_extra_ttft_sec(0, 100.0) == 0.0
+
+
+@pytest.mark.unit
 def test_no_prefill_model_without_evidence_for_one():
     unknown_size = ProviderProfile(endpoint_id="ep", window_sec=10_000.0)
     same_size = ProviderProfile(endpoint_id="ep", window_sec=10_000.0)

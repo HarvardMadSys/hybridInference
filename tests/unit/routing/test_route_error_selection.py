@@ -31,6 +31,9 @@ if TYPE_CHECKING:
 
 _MESSAGES = [{"role": "user", "content": "hi"}]
 
+# The exact upstream body that wedged the production conversation.
+_POISON_400 = "Assistant tool call function.arguments must be valid JSON."
+
 
 def _cfg(provider: str) -> ModelConfig:
     return ModelConfig(
@@ -102,6 +105,12 @@ async def _drain_stream(router: FixedRouter) -> None:
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("status", [400, 404, 413, 422])
+def test_request_describing_statuses_are_eligible(status):
+    assert _describes_request(_UpstreamStatusError(status, "bad request"))
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("status", [401, 403, 407, 408, 429, 500, 502, 503])
 def test_capacity_and_credential_statuses_are_not_eligible(status):
     """A fallback's auth challenge or overload signal must never be promoted.
@@ -121,6 +130,33 @@ def test_statusless_exception_is_not_eligible():
 # ---------------------------------------------------------------------------
 # Streaming path
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_stream_surfaced_fallback_error_carries_routing():
+    """``_routing`` must ride along onto whichever error is surfaced.
+
+    Without it the error-log path falls back to the provider it last saw on the
+    wire, and api_logs attribution plus cost accounting break gateway-wide --
+    the very failure the primary-error ``_routing`` attach exists to prevent.
+    """
+    primary = _RaisingAdapter(_cfg("dead-local"), _TransportError("Cannot connect to host"))
+    backup = _RaisingAdapter(_cfg("live-local"), _UpstreamStatusError(400, _POISON_400))
+    router = _router(primary, backup)
+
+    with pytest.raises(_UpstreamStatusError) as exc_info:
+        await _drain_stream(router)
+
+    routing = getattr(exc_info.value, "_routing", None)
+    assert routing is not None
+    assert routing["provider"] == "live-local"
+    assert routing["endpoint_id"] == "live-local"
+    # The provider named here is not where the request was routed, so the row
+    # has to say so -- same marker the success path puts on a fallback response.
+    assert routing["fallback"] is True
+    # The chain is telemetry for both attempts regardless of which one is shown.
+    assert [a["provider"] for a in routing["failed_attempts"]] == ["dead-local", "live-local"]
 
 
 @pytest.mark.unit

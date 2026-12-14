@@ -64,6 +64,34 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe('the organization console', () => {
+  it('shows its frame and the page to an administrator of the organization', () => {
+    signedIn({ organization: ADMIN_OF });
+
+    render(
+      <OrganizationLayout>
+        <p>the page</p>
+      </OrganizationLayout>,
+    );
+
+    expect(screen.getByRole('heading', { name: 'Example University' })).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Dashboard' })).toHaveAttribute('href', '/dashboard');
+    expect(screen.getByText('the page')).toBeInTheDocument();
+    expect(state.replace).not.toHaveBeenCalled();
+
+    const tabs = screen.getByRole('navigation', { name: 'Organization sections' });
+    expect(
+      [...tabs.querySelectorAll('a')].map((link) => [link.textContent, link.getAttribute('href')]),
+    ).toEqual([
+      ['Overview', '/dashboard/organization/overview'],
+      ['Members', '/dashboard/organization/members'],
+      ['Usage', '/dashboard/organization/usage'],
+      ['Audit log', '/dashboard/organization/audit-log'],
+      ['Settings', '/dashboard/organization/settings'],
+    ]);
+    expect(screen.getByRole('link', { name: 'Overview' })).toHaveAttribute('aria-current', 'page');
+    expect(screen.getByRole('link', { name: 'Members' })).not.toHaveAttribute('aria-current');
+  });
+
   it('shows the name the organization has now, and reads the profile again, after a rename', () => {
     // The profile still has the name from when the page loaded.
     signedIn({ organization: ADMIN_OF });

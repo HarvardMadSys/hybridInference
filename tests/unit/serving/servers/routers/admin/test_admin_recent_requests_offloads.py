@@ -129,6 +129,51 @@ async def test_outcome_filters_are_not_accepted_as_narrowing(offloads_client):
     assert "AND (l.error IS NOT NULL OR l.status_code IS NULL" not in query
 
 
+@pytest.mark.parametrize(
+    "offloads_client",
+    [
+        [
+            _row("queue_wait", 5, failed=1, model_total=40),
+            _row("engine_wait", 3, model_total=40),
+            _row("last_resort", 1, failed=1, model_total=40),
+            _row(
+                "engine_wait",
+                7,
+                model="qwen3-coder",
+                endpoint="qwen3-coder:openrouter-api",
+                model_total=70,
+            ),
+        ]
+    ],
+    indirect=True,
+)
+async def test_rows_fold_into_one_group_per_served_route(offloads_client):
+    client, _calls = offloads_client
+
+    body = (await client.get(URL)).json()
+
+    assert body["total_offloaded"] == 16
+    assert body["truncated"] is False
+    assert body["groups"] == [
+        {
+            "model_id": "glm-4.6",
+            "endpoint_id": "glm-4.6:reserved-api",
+            "request_count": 9,
+            "failed_count": 2,
+            "reasons": {"queue_wait": 5, "engine_wait": 3, "last_resort": 1},
+            "model_request_count": 40,
+        },
+        {
+            "model_id": "qwen3-coder",
+            "endpoint_id": "qwen3-coder:openrouter-api",
+            "request_count": 7,
+            "failed_count": 0,
+            "reasons": {"engine_wait": 7},
+            "model_request_count": 70,
+        },
+    ]
+
+
 async def test_the_cap_keeps_the_busiest_groups_and_the_whole_total(monkeypatch):
     monkeypatch.setattr(admin_metrics, "_OFFLOAD_SUMMARY_MAX_GROUPS", 1)
     logger, _calls = _db_logger(

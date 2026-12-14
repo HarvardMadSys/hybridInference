@@ -208,6 +208,31 @@ _NO_FILTERS: dict[str, object] = {
 
 
 @pytest.mark.asyncio
+async def test_breakdown_cache_is_keyed_by_hours(monkeypatch):
+    """An hour's summary must not be served for the day it sits inside."""
+    db_logger = _db_logger()
+
+    async def _load(_db_logger, *, days, hours=None, **_kwargs):
+        return AdminRequestPerfBreakdownResponse(
+            generated_at=datetime.now(UTC), days=days, hours=hours, groups=[]
+        )
+
+    loader = AsyncMock(side_effect=_load)
+    monkeypatch.setattr(metrics, "_load_request_perf_breakdown", loader)
+
+    day = await metrics._get_cached_request_perf_breakdown(db_logger, days=1, **_NO_FILTERS)
+    hour = await metrics._get_cached_request_perf_breakdown(
+        db_logger, days=1, hours=1, **_NO_FILTERS
+    )
+    six = await metrics._get_cached_request_perf_breakdown(
+        db_logger, days=1, hours=6, **_NO_FILTERS
+    )
+
+    assert (day.hours, hour.hours, six.hours) == (None, 1, 6)
+    assert loader.await_count == 3
+
+
+@pytest.mark.asyncio
 async def test_breakdown_refresh_bypasses_cache(monkeypatch):
     db_logger = _db_logger()
     first_response = _breakdown()

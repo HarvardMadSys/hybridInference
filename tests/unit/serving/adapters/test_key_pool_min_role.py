@@ -57,11 +57,44 @@ def test_entitled_caller_prefers_the_reserved_key_over_the_shared_one():
     assert key == "reserved"
 
 
+def test_higher_tier_wins_over_lower_reservation():
+    pool = _pool(shared="free", pro_key="pro", internal_key="internal")
+    assert pool.acquire("u", role="internal")[0] == "internal_key"
+    assert pool.acquire("v", role="pro")[0] == "pro_key"
+    assert pool.acquire("w", role="free")[0] == "shared"
+
+
+def test_config_order_breaks_ties_within_a_tier():
+    pool = KeyPool(
+        keys=["a", "b"],
+        provider_label="test",
+        min_roles={"a": "pro", "b": "pro"},
+    )
+    assert pool.acquire("u", role="pro")[0] == "a"
+
+
+def test_role_none_is_an_unrestricted_internal_caller():
+    """Health probes and warmups carry no user identity and see every key."""
+    pool = _pool(reserved="admin")
+    assert pool.acquire("probe", role=None)[0] == "reserved"
+
+
 def test_free_caller_exhausts_when_only_reserved_keys_remain():
     pool = _pool(reserved="pro")
     with pytest.raises(KeyPoolExhausted) as excinfo:
         pool.acquire("user-A", role="free")
     assert "reserved for a higher tier" in str(excinfo.value)
+
+
+def test_free_caller_falls_back_past_a_muted_shared_key_only_to_shared_keys(monkeypatch):
+    pool = _pool(shared1="free", reserved="pro", shared2="free")
+    fake_now = [1000.0]
+    monkeypatch.setattr("serving.adapters.key_pool.time.monotonic", lambda: fake_now[0])
+
+    _, lease = pool.acquire("user-A", role="free")
+    assert pool.release(lease, status_code=429) is ReleaseOutcome.MUTED  # shared1 muted
+
+    assert pool.acquire("user-B", role="free")[0] == "shared2"
 
 
 # --- size ------------------------------------------------------------------
@@ -76,6 +109,19 @@ def test_size_counts_only_the_keys_the_role_may_use():
 
 
 # --- affinity --------------------------------------------------------------
+
+
+def test_affinity_is_dropped_when_the_bound_key_is_re_tiered(monkeypatch):
+    """A live binding must not outlive the caller's entitlement to that key."""
+    pool = _pool(k0="free", k1="free")
+    fake_now = [1000.0]
+    monkeypatch.setattr("serving.adapters.key_pool.time.monotonic", lambda: fake_now[0])
+
+    assert pool.acquire("user-A", role="free")[0] == "k0"
+    assert pool.set_key_min_role("k0", "pro") is True
+    assert pool.acquire("user-A", role="free")[0] == "k1"
+    # ...while a caller that does qualify goes right back to it.
+    assert pool.acquire("user-B", role="pro")[0] == "k0"
 
 
 def test_set_key_min_role_reports_missing_keys():
@@ -132,6 +178,29 @@ def test_muting_a_reserved_key_leaves_the_shared_key_serving(monkeypatch):
 
 
 # --- role restriction vs a dead pool ---------------------------------------
+
+
+def test_role_restriction_raises_the_health_neutral_subclass():
+    """A tier-only shutout is not an endpoint failure — it has its own type."""
+    pool = _pool(reserved="pro")
+    with pytest.raises(KeyPoolRoleRestricted):
+        pool.acquire("user-A", role="free")
+
+
+def test_a_pool_usable_by_nobody_raises_plain_exhausted(monkeypatch):
+    """When no key can serve anyone, the endpoint really is in trouble."""
+    pool = _pool(shared="free")
+    fake_now = [1000.0]
+    monkeypatch.setattr("serving.adapters.key_pool.time.monotonic", lambda: fake_now[0])
+
+    _, lease = pool.acquire("user-A", role="pro")
+    for _ in range(pool.SOLE_KEY_BACKOFF_THRESHOLD + 1):
+        _, lease = pool.acquire("user-A", role="pro")
+        pool.release(lease, status_code=429)
+
+    with pytest.raises(KeyPoolExhausted) as excinfo:
+        pool.acquire("user-B", role="free")
+    assert not isinstance(excinfo.value, KeyPoolRoleRestricted)
 
 
 def test_shared_key_muted_but_reserved_healthy_is_role_restricted(monkeypatch):
@@ -217,6 +286,22 @@ def test_re_tiering_a_repeated_key_leaves_no_untiered_slot():
     assert pool.acquire("pro-user", role="pro")[0] == "dup"
 
 
+def test_re_tiering_updates_every_live_slot_for_a_key(monkeypatch):
+    """Defensive: a remove/re-add cycle can leave a tombstone beside a live slot."""
+    pool = KeyPool(keys=["k0", "k1"], provider_label="test")
+    fake_now = [1000.0]
+    monkeypatch.setattr("serving.adapters.key_pool.time.monotonic", lambda: fake_now[0])
+
+    # Tombstone k0's slot, then re-add the same value — ``add_key`` reactivates the
+    # existing slot, so this asserts the invariant rather than creating a duplicate.
+    assert pool.remove_key("k0") is True
+    pool.add_key("k0")
+    assert pool.set_key_min_role("k0", "internal") is True
+
+    live = [s for s in pool._keys if not s.removed and s.key == "k0"]
+    assert live and all(s.min_role == "internal" for s in live)
+
+
 # --- "can serve now" vs "counts toward rotation" -----------------------------
 
 
@@ -237,6 +322,18 @@ def test_can_serve_role_is_false_once_the_callers_only_key_is_muted(monkeypatch)
     # The reserved key is healthy, so the pool still serves pro and unrestricted.
     assert pool.can_serve_role("pro") is True
     assert pool.can_serve_role() is True
+
+
+def test_can_serve_role_recovers_when_the_mute_expires(monkeypatch):
+    pool = _pool(shared="free")
+    fake_now = [1000.0]
+    monkeypatch.setattr("serving.adapters.key_pool.time.monotonic", lambda: fake_now[0])
+
+    pool._keys[0].cooldown_until = fake_now[0] + 60.0
+    assert pool.can_serve_role("free") is False
+
+    fake_now[0] += 61.0
+    assert pool.can_serve_role("free") is True
 
 
 # --- affinity follows a reservation change ----------------------------------
@@ -287,6 +384,18 @@ def test_releasing_a_reservation_returns_entitled_callers_to_order(monkeypatch):
     assert pool.acquire("pro-user", role="pro")[0] == "first"
 
 
+def test_an_unchanged_re_tier_leaves_affinities_alone(monkeypatch):
+    """Re-applying the tier a key already has is a no-op, bindings included."""
+    pool = _pool(shared="free", reserved="pro")
+    fake_now = [1000.0]
+    monkeypatch.setattr("serving.adapters.key_pool.time.monotonic", lambda: fake_now[0])
+
+    pool.acquire("free-user", role="free")
+    before = pool.affinity_count()
+    assert pool.set_key_min_role("reserved", "pro") is True
+    assert pool.affinity_count() == before
+
+
 def test_a_shared_affinity_key_does_not_leak_preference_across_roles(monkeypatch):
     """Surfaces without a per-caller affinity key all land on one entry.
 
@@ -314,6 +423,19 @@ def test_a_shared_affinity_key_still_refuses_a_reserved_binding_to_free(monkeypa
     assert pool.acquire("_anon", role="pro")[0] == "reserved"
     with pytest.raises(KeyPoolRoleRestricted):
         pool.acquire("_anon", role="free")
+
+
+def test_same_role_still_reuses_its_binding(monkeypatch):
+    """The role match must not defeat affinity for the ordinary same-role case."""
+    pool = _pool(k0="free", k1="free")
+    fake_now = [1000.0]
+    monkeypatch.setattr("serving.adapters.key_pool.time.monotonic", lambda: fake_now[0])
+
+    first, _ = pool.acquire("user-A", role="pro")
+    fake_now[0] += 10.0
+    second, _ = pool.acquire("user-A", role="pro")
+    assert first == second
+    assert pool.affinity_count() == 1
 
 
 def test_re_enabling_a_reserved_key_reclaims_its_entitled_callers(monkeypatch):

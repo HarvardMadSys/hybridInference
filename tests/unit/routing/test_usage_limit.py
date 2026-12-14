@@ -7,6 +7,13 @@ from routing.usage_limit import MIN_ALERT_GAP, detect_usage_limit
 NOW = datetime(2026, 7, 30, 20, 0, 0, tzinfo=UTC)
 
 
+def test_hyphenated_usage_limit_marker_is_detected():
+    # Separator variants of the usage-limit marker are still classified.
+    limit = detect_usage_limit("weekly usage-limit reached", now=NOW)
+    assert limit is not None
+    assert limit.window == "weekly"
+
+
 def test_reset_phrase_without_rate_limit_is_a_usage_limit():
     # A bare reset phrase with no "rate limit" qualifier is treated as a usage
     # limit (default window, since no named period is present).
@@ -14,6 +21,19 @@ def test_reset_phrase_without_rate_limit_is_a_usage_limit():
     assert limit is not None
     assert limit.reset_at == datetime(2026, 7, 30, 22, 45, 10, tzinfo=UTC)
     # Declared 2h45m out, so the 4h floor governs how long we stay quiet.
+    assert limit.suppress_until == NOW + MIN_ALERT_GAP
+
+
+def test_explicit_reset_timestamp_wins_over_window():
+    detail = (
+        '{"error":{"code":"1308","message":"Usage limit reached for 5 hour. '
+        'Your limit will reset at 2026-07-30 22:45:10"}}'
+    )
+    limit = detect_usage_limit(detail, now=NOW)
+    assert limit is not None
+    assert limit.reset_at == datetime(2026, 7, 30, 22, 45, 10, tzinfo=UTC)
+    # The named window still supplies a human label.
+    assert limit.window == "5 hour"
     assert limit.suppress_until == NOW + MIN_ALERT_GAP
 
 
@@ -35,6 +55,19 @@ def test_explicit_reset_timestamp_in_utc_however_spelled():
         ), stamp
 
 
+def test_weekly_window_without_timestamp():
+    detail = (
+        "you (example-user) have reached your weekly usage limit, upgrade for higher "
+        "limits: or add extra usage: (ref: 514ea676-b534-4bb3-92ee-6f2198bb645d)"
+    )
+    limit = detect_usage_limit(detail, now=NOW)
+    assert limit is not None
+    assert limit.window == "weekly"
+    assert limit.reset_at == NOW + timedelta(weeks=1)
+    # Comfortably past the floor, so the window itself drives the mute.
+    assert limit.suppress_until == NOW + timedelta(weeks=1)
+
+
 def test_past_explicit_timestamp_falls_back_to_named_window():
     # Clock skew or a wrong zone: a reset "in the past" is ignored so we don't
     # mute for only the min floor; the named window drives suppression instead.
@@ -43,3 +76,12 @@ def test_past_explicit_timestamp_falls_back_to_named_window():
     assert limit is not None
     assert limit.reset_at == NOW + timedelta(hours=5)
     assert limit.suppress_until == NOW + timedelta(hours=5)
+
+
+def test_suppression_capped_to_max_window():
+    # A monthly window (~31d) is capped to the 8-day suppression ceiling, while
+    # the reported reset stays the raw estimate rather than a capped fiction.
+    limit = detect_usage_limit("reached your monthly usage limit", now=NOW)
+    assert limit is not None
+    assert limit.suppress_until == NOW + timedelta(days=8)
+    assert limit.reset_at == NOW + timedelta(days=31)

@@ -157,6 +157,34 @@ describe('GlobeCanvas', () => {
     expect(width / height).toBe(272 / 320);
   });
 
+  it('renders each origin as a glowing mark with an accessible control over a drawn land layer', () => {
+    renderGlobe();
+
+    const globe = screen.getByRole('group', {
+      name: 'Globe of IP-based request origins and day and night',
+    });
+    const origin = screen.getByRole('button', { name: 'China request origin' });
+
+    expect(origin).toHaveAttribute('tabindex', '0');
+    expect(origin).toHaveAttribute('aria-pressed', 'false');
+    expect(origin.querySelector('circle[data-layer="glow"]')?.getAttribute('fill')).toMatch(
+      /^url\(#globe.*-glow\)$/,
+    );
+    expect(origin.querySelector('circle[data-layer="core"]')).toHaveAttribute(
+      'fill',
+      ORIGIN_COLORS.core,
+    );
+    // The hit area reaches past the visible core.
+    expect(Number(origin.querySelector('circle[data-layer="hit"]')?.getAttribute('r'))).toBe(
+      Number(origin.querySelector('circle[data-layer="core"]')?.getAttribute('r')) + 4,
+    );
+    expect(document.querySelector('canvas')).toHaveAttribute('aria-hidden', 'true');
+    expect(screen.getByText(/Glow size = requests · drag to turn/)).toBeInTheDocument();
+    expect(globe.querySelector('[data-layer="providers"]')).not.toBeInTheDocument();
+    expect(globe.querySelector('[data-layer="arcs"]')).not.toBeInTheDocument();
+    expect(document.querySelector('.geo-demand-flow')).not.toBeInTheDocument();
+  });
+
   it('captures only after a drag and suppresses its trailing click', () => {
     const { onSelect } = renderGlobe();
     const globe = screen.getByRole('group', {

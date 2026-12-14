@@ -30,7 +30,26 @@ function card(props: Partial<Parameters<typeof MemberCard>[0]> = {}) {
   return { button: screen.getByRole('button'), onToggle };
 }
 
+/** The filled part of each row's bar: its width and its color. */
+function bars(button: HTMLElement) {
+  return [...button.querySelectorAll<HTMLElement>('.overflow-hidden > span')].map((fill) => [
+    fill.style.width,
+    fill.className.match(/bg-(blue|amber|red)-500/)?.[1],
+  ]);
+}
+
 describe('a card above the member list', () => {
+  it('draws each figure as a bar: full at most, visible at least, in the color of its tone', () => {
+    const { button } = card();
+
+    expect(bars(button)).toEqual([
+      ['100%', 'red'],
+      ['90%', 'amber'],
+      // Nothing draws no fill, as on the bar of a limit; the color is that of a row without a tone.
+      ['0%', 'blue'],
+    ]);
+  });
+
   it('is a switch: off it says what a press shows, on it says that a press clears', () => {
     const { button, onToggle } = card();
     expect(button).toHaveAttribute('aria-pressed', 'false');

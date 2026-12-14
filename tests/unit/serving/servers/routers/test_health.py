@@ -40,6 +40,18 @@ async def _set_store_health(store, healthy: bool) -> None:
     store.health_check = AsyncMock(return_value=healthy)
 
 
+async def test_health_both_stores_ok_returns_healthy(test_client, app_services) -> None:
+    await _set_store_health(app_services.operational_store, True)
+    await _set_store_health(app_services.log_store, True)
+
+    resp = await test_client.get("/health", headers=ADMIN)
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["status"] == "healthy"
+    assert body["database_connected"] is True
+
+
 async def test_discovery_and_health_counts_hide_unpublished_routes(
     test_client,
     app_services,

@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from serving.admin import user_portrait_summaries as ups, user_portraits as up
+from serving.servers.routers.admin import usage_insights
 
 TODAY = date(2026, 12, 3)
 
@@ -200,3 +201,43 @@ class TestWriteSummary:
             await ups.prepare_summary(
                 _conn([_row(TODAY, "no_content"), _row(TODAY, "error")]), "u-1", TODAY
             )
+
+    @pytest.mark.asyncio
+    async def test_the_answer_is_stored_as_the_accounts_summary(self, monkeypatch):
+        calls = []
+
+        async def _fake(api_key, model, content, **kwargs):
+            calls.append((api_key, model, content, kwargs))
+            return json.dumps({"overview": "A student.", "summary": "- a", "risk": "low"})
+
+        monkeypatch.setattr(usage_insights, "_call_analysis_model", _fake)
+        rows = [_row(date(2026, 12, 1)), _row(TODAY, "no_content")]
+        request = await ups.prepare_summary(_conn(rows), "u-1", TODAY)
+        assert (request.days, request.period_end, request.engine.api_key) == (2, TODAY, "sk-x")
+
+        store = _conn([])
+        pool = MagicMock()
+        pool.acquire.return_value.__aenter__ = AsyncMock(return_value=store)
+        pool.acquire.return_value.__aexit__ = AsyncMock(return_value=False)
+        await ups.write_summary(pool, request, generated_by="admin-1")
+
+        (api_key, model, content, kwargs) = calls[0]
+        assert (api_key, model) == ("sk-x", usage_insights._DEFAULT_MODEL)
+        assert content == request.content
+        assert kwargs["system_prompt"] == ups.SYSTEM_PROMPT
+        # An administrator waits: the interactive timeout, not the sweep's.
+        assert kwargs["timeout_sec"] == usage_insights._ANALYSIS_TIMEOUT_SEC
+        sql, *args = store.execute.await_args.args
+        assert "INSERT INTO user_portrait_summaries" in sql
+        assert args == [
+            "u-1",
+            date(2026, 11, 4),
+            TODAY,
+            2,
+            "A student.",
+            "- a",
+            "low",
+            None,
+            usage_insights._DEFAULT_MODEL,
+            "admin-1",
+        ]

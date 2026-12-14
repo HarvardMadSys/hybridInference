@@ -31,6 +31,12 @@ def test_too_little_prose_is_unclassified():
     assert detect_message(None) is None
 
 
+def test_a_language_needs_two_messages():
+    one = Detection("de", 1.0, 30)
+    assert user_languages([Detection("en", 1.0, 30), Detection("en", 0.9, 30), one]) == {"en"}
+    assert user_languages([one, Detection("de", 0.8, 50)]) == {"de"}
+
+
 def test_a_lone_long_unambiguous_message_counts():
     assert user_languages([Detection("lt", 0.95, 60), None]) == {"lt"}
     assert user_languages([Detection("lt", 0.95, 30)]) == set()

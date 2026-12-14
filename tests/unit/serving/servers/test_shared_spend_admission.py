@@ -173,6 +173,41 @@ async def test_the_shared_admission_applies_the_same_partial_headroom_policy():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "status"),
+    [
+        # Refused before any upstream call.
+        ("/reject", 400),
+        # Priced, and free: a known zero.
+        ("/free", 200),
+        # Sent, and the billing point could not price it: it records nothing,
+        # as in the per-process mode.
+        ("/unpriced", 200),
+        # Sent, ended normally, and nothing billed it.
+        ("/sent-unbilled", 200),
+        # Sent, and the upstream answered with an error, whichever it was.
+        ("/upstream/400", 400),
+        ("/upstream/429", 429),
+        ("/upstream/500", 500),
+        ("/upstream/502", 502),
+        ("/upstream/503", 503),
+        ("/upstream/504", 504),
+    ],
+)
+async def test_a_request_nothing_was_charged_for_gives_its_whole_reservation_back(path, status):
+    app, store, backend, _ = _shared_app()
+    async with _client(app) as client:
+        response = await client.post(path)
+    assert response.status_code == status
+    assert await _kinds(store, backend) == ["settle"]
+    # Nothing is held afterwards, here or in the database, and an estimate is
+    # never charged: no cost was recorded, none is added.
+    assert backend.rows == {}
+    assert ledger_for(store).fully_settled()
+    assert backend.counters.get(USER, Decimal(0)) == 0
+
+
+@pytest.mark.asyncio
 async def test_requests_the_upstream_fails_do_not_use_up_the_quota():
     # Room for three $0.01 estimates. Ten requests the upstream fails, one after
     # another, are each admitted (they answer the upstream's 502, never the

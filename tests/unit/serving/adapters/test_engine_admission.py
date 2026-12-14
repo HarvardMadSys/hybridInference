@@ -54,6 +54,13 @@ def _adapter(*, admission: str | None, **config) -> OpenAICompatAdapter:
     return adapter
 
 
+def test_the_held_time_counts_from_when_the_request_arrived():
+    with req_ctx.push(**{req_ctx.REQUEST_RECEIVED: 100.0}):
+        assert admission_headers(now=100.25)[ELAPSED_HEADER] == "250.000"
+        # A clock that read earlier than the arrival is no negative duration.
+        assert admission_headers(now=99.0)[ELAPSED_HEADER] == "0.000"
+
+
 def test_no_cloud_route_is_said_as_inf():
     with req_ctx.push(**admission_context(AdmissionTerms(remote_ttft_ms=math.inf))):
         assert admission_headers() == {REMOTE_TTFT_HEADER: "inf"}

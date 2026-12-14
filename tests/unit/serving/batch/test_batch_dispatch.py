@@ -137,6 +137,32 @@ async def test_anonymous_item_gets_no_sticky_affinity():
     assert upstream.calls[0]["ctx"]["affinity_key"] is None
 
 
+@pytest.mark.parametrize(
+    ("body", "status", "code"),
+    [
+        ({"model": MODEL}, 400, "invalid_request"),
+        (
+            {"model": "no-such-model", "messages": [{"role": "user", "content": "x"}]},
+            404,
+            "model_not_found",
+        ),
+    ],
+)
+async def test_caller_errors_are_final(body, status, code):
+    upstream = _Upstream()
+    app, services = _setup(upstream)
+
+    result = await _dispatch(app, services, body=body)
+
+    assert result.status_code == status
+    assert result.retryable is False
+    assert result.error["code"] == code
+    assert result.error["status"] == status
+    assert result.error["message"]
+    assert result.response is None
+    assert upstream.calls == []
+
+
 async def test_a_model_the_owner_disabled_is_not_found():
     app, services = _setup(_Upstream())
 

@@ -126,6 +126,20 @@ def test_frames_that_arrive_in_a_burst_fail_the_timing_check() -> None:
     assert report.off_gaps == [[2, 0.0], [3, 0.0], [4, 300.0], [5, 0.0]]
 
 
+def test_a_late_first_frame_is_time_to_first_token_not_jitter() -> None:
+    """Frame 0 waits for the gateway's first-token work; the next gap shrinks by as much."""
+    check = _check(expected_frames=4, interval_ms=100.0, tolerance_ms=50.0)
+    frames = _whole_chat_stream(list(range(4)))
+    times = [0.0, 0.08, 0.1, 0.2, 0.3, 0.3, 0.3, 0.3]
+    for frame, at in zip(frames, times, strict=True):
+        check.feed(frame, at)
+
+    report = check.finish()
+
+    assert report.ok, report.errors
+    assert report.gaps_ms["first"] == 20.0
+
+
 def test_keepalives_are_counted_and_ignored() -> None:
     check = _check(expected_frames=1)
     _feed(check, [b": keepalive\n\n", *_whole_chat_stream([0])])

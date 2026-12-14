@@ -184,6 +184,28 @@ def test_bad_value_on_optional_route_is_refused_before_credential_skip(
 
 
 @pytest.mark.asyncio
+async def test_reported_cache_reads_survive_the_stream(tmp_path) -> None:
+    deepseek = _load(tmp_path, _DEEPSEEK_PLUS_OLLAMA)[0]
+
+    _payload, chunks = await _stream_and_capture(
+        deepseek,
+        usage={
+            "prompt_tokens": 320,
+            "completion_tokens": 7,
+            "total_tokens": 327,
+            "prompt_cache_hit_tokens": 256,
+            "prompt_cache_miss_tokens": 64,
+        },
+    )
+
+    usage = _final_usage(chunks)
+    assert usage["prompt_tokens"] == 320
+    assert usage["completion_tokens"] == 7
+    assert usage["cache_read_tokens"] == 256
+    assert usage["prompt_tokens_details"]["cached_tokens"] == 256
+
+
+@pytest.mark.asyncio
 async def test_absent_cache_reads_are_not_reported_as_zero(tmp_path) -> None:
     """Silence stays silence: no measured 0 when the upstream reports nothing."""
     deepseek = _load(tmp_path, _DEEPSEEK_PLUS_OLLAMA)[0]

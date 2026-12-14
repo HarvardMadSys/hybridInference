@@ -691,6 +691,45 @@ async def test_get_user_detail_says_whether_the_account_has_an_authenticator(adm
 # ========================================================================
 
 
+def _user_row_with_usage(
+    *,
+    uid: str = "u1",
+    email: str = "alice@example.com",
+    status: str = "active",
+    role: str = "free",
+    usage_today: Decimal = Decimal("0"),
+    usage_month: Decimal = Decimal("0"),
+    usage_alltime: Decimal = Decimal("0"),
+    usage_alltime_requests: int = 0,
+    usage_alltime_tokens: int = 0,
+    key_prefix: str | None = "hyi-abc",
+    last_login_at: datetime | None = None,
+    signup_reason: str | None = None,
+) -> dict[str, Any]:
+    """User row with optional CTE usage columns."""
+    return {
+        "id": uid,
+        "email": email,
+        "user_name": "Alice",
+        "role": role,
+        "status": status,
+        "email_verified": True,
+        "approval_note": None,
+        "reviewed_at": None,
+        "reviewed_by": None,
+        "signup_reason": signup_reason,
+        "created_at": _NOW,
+        "last_login_at": last_login_at,
+        "key_prefix": key_prefix,
+        "key_status": "active" if key_prefix else None,
+        "usage_today": usage_today,
+        "usage_month": usage_month,
+        "usage_alltime": usage_alltime,
+        "usage_alltime_requests": usage_alltime_requests,
+        "usage_alltime_tokens": usage_alltime_tokens,
+    }
+
+
 _EMPTY_SC = {
     "all": 0,
     "pending_approval": 0,
@@ -699,6 +738,31 @@ _EMPTY_SC = {
     "rejected": 0,
     "deleted": 0,
 }
+
+
+@pytest.mark.asyncio
+async def test_usage_totals_returned_by_default(admin_client):
+    """usage_alltime_requests/tokens are returned even without sorting by them."""
+    client, op_store, _log_store, _log = admin_client
+
+    sc = {**_EMPTY_SC, "all": 1, "active": 1}
+    row = _user_row_with_usage(usage_alltime_requests=12, usage_alltime_tokens=3456)
+    row.update(
+        usage_alltime_prompt_tokens=3000,
+        usage_alltime_completion_tokens=456,
+        usage_alltime_cache_read_tokens=2400,
+    )
+    op_store.list_users.return_value = (1, [row], sc)
+
+    response = await client.get("/admin/users", headers=AUTH)
+
+    assert response.status_code == 200
+    user = response.json()["users"][0]
+    assert user["usage_alltime_requests"] == 12
+    assert user["usage_alltime_tokens"] == 3456
+    assert user["usage_alltime_prompt_tokens"] == 3000
+    assert user["usage_alltime_completion_tokens"] == 456
+    assert user["usage_alltime_cache_read_tokens"] == 2400
 
 
 @pytest.mark.asyncio
@@ -2089,6 +2153,35 @@ async def test_batch_approve_counts_a_repeated_id_once(admin_client):
     assert [u["user_id"] for u in resp.json()["approved"]] == ["u1"]
     assert resp.json()["message"] == "Approved 1 user."
     log_action.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_batch_approve_records_the_note(admin_client):
+    client, op_store, _log_store, log_action = admin_client
+    op_store.approve_users.return_value = [_approved_row("u1")]
+
+    resp = await client.post(
+        "/admin/users/batch-approve",
+        json={"user_ids": ["u1"], "note": "Spring cohort"},
+        headers=AUTH,
+    )
+
+    assert resp.status_code == 200, resp.text
+    assert op_store.approve_users.await_args.kwargs["note"] == "Spring cohort"
+    assert log_action.await_args.kwargs["details"]["note"] == "Spring cohort"
+
+
+@pytest.mark.asyncio
+async def test_batch_approve_takes_a_full_page_of_users(admin_client):
+    """The Users tab's largest page (500 rows) fits in one request."""
+    client, op_store, _log_store, _log = admin_client
+    ids = [f"u{i}" for i in range(500)]
+    op_store.approve_users.return_value = [_approved_row(uid) for uid in ids]
+
+    resp = await client.post("/admin/users/batch-approve", json={"user_ids": ids}, headers=AUTH)
+
+    assert resp.status_code == 200, resp.text
+    assert len(resp.json()["approved"]) == 500
 
 
 @pytest.mark.asyncio

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from serving.experiments.sampler import unit_key, weighted_pick
+from serving.experiments.sampler import is_sampled, unit_key, weighted_pick
 
 
 @pytest.mark.parametrize(
@@ -35,6 +35,16 @@ def test_the_unit_falls_back_from_conversation_to_caller_to_request(
         )
         == expected
     )
+
+
+def test_lowering_the_rate_keeps_a_subset_of_the_sampled_units():
+    units = [f"request:req_{n}" for n in range(2000)]
+    at_half = {unit for unit in units if is_sampled(0.5, "salt-1", unit)}
+    at_tenth = {unit for unit in units if is_sampled(0.1, "salt-1", unit)}
+    assert at_tenth <= at_half
+    # Roughly the rate, as a hash should give.
+    assert 800 < len(at_half) < 1200
+    assert 120 < len(at_tenth) < 280
 
 
 def test_the_pick_never_takes_a_choice_without_weight():

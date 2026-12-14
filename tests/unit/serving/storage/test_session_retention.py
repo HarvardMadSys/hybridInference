@@ -60,6 +60,16 @@ async def test_a_run_stops_after_its_batches_and_leaves_the_rest_for_the_next():
     assert len(conn.executed) == 3
 
 
+async def test_the_defaults_keep_ended_sessions_a_day_in_bounded_statements():
+    conn = _Conn([0])
+
+    assert await session_retention.purge_ended(_Pool(conn)) == 0
+
+    assert conn.executed == [(session_retention._PURGE_SQL, (24, session_retention.PURGE_BATCH))]
+    assert session_retention.ENDED_GRACE_HOURS == 24
+    assert session_retention.PURGE_BATCH * session_retention.PURGE_MAX_BATCHES <= 100_000
+
+
 def test_only_ended_sessions_match():
     """Expired, or revoked and unused since: a live session never matches."""
     sql = " ".join(session_retention._PURGE_SQL.split())

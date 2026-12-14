@@ -107,3 +107,21 @@ async def test_a_forged_cursor_window_is_held_to_the_window_rules(monkeypatch, e
     # over the window the first page resolved.
     assert len(windows) == 2 and windows[0] == windows[1]
     assert windows[0][1] - windows[0][0] <= routes.MAX_WINDOW
+
+
+async def test_a_defaulted_window_cursor_may_carry_any_valid_window(monkeypatch):
+    """No explicit bound: a valid moved window is no more than the caller could ask for."""
+    windows: list = []
+    app, now = _app(monkeypatch, windows)
+    moved = [
+        (now - dt.timedelta(days=7)).isoformat(),
+        now.isoformat(),
+    ]
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        first = await client.get("/admin/alert-history/events", params={"limit": 1})
+        cursor = first.json()["next_cursor"]
+        moved_page = await client.get(
+            "/admin/alert-history/events", params={"limit": 1, "cursor": _forge(cursor, moved)}
+        )
+    assert moved_page.status_code == 200
+    assert windows[1] == (now - dt.timedelta(days=7), now)

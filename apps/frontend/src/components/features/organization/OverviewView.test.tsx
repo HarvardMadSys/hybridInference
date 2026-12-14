@@ -116,6 +116,29 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe('the organization overview', () => {
+  it('draws the two series as charts, and as tables of the same numbers', () => {
+    answer(WEEK);
+
+    render(<OverviewView />);
+
+    const members = screen.getByRole('region', { name: 'Members with requests per day' });
+    const spend = screen.getByRole('region', { name: 'Spend per day (USD)' });
+    expect(within(members).getByTestId('chart')).toHaveAttribute('data-kind', 'line');
+    expect(within(members).getByTestId('chart')).toHaveTextContent('Nov 16=16 Nov 17=15');
+    expect(within(spend).getByTestId('chart')).toHaveAttribute('data-kind', 'bar');
+
+    fireEvent.click(within(spend).getByRole('button', { name: 'Table' }));
+
+    const rows = within(spend).getAllByRole('row');
+    expect(rows.map((row) => row.textContent)).toEqual([
+      'Day (UTC)Spend',
+      'Nov 16$22.50',
+      'Nov 17$25.94',
+    ]);
+    // The other card keeps its own view.
+    expect(within(members).getByTestId('chart')).toBeInTheDocument();
+  });
+
   it('asks for another period when one is chosen', () => {
     answer(WEEK);
 

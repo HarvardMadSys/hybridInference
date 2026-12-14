@@ -209,6 +209,41 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe('CreateBatchView', () => {
+  it('recognizes the type, shows no type choice, and submits one intent', async () => {
+    vi.mocked(preflightSource).mockImplementation(async (request) =>
+      request.phase === 'identify' ? report() : VALID,
+    );
+    vi.mocked(createConsoleBatch).mockResolvedValue(created());
+    render(<CreateBatchView copyFrom={null} />);
+    await screen.findByText('Upload data', { selector: 'h2' });
+    await uploadAFile();
+    expect(await screen.findByTestId('recognized-type')).toHaveTextContent(
+      'Recognized: Text generation (Chat completions) · 2 requests',
+    );
+    expect(screen.queryByText('Which type are these requests?')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Next' }));
+    expect(await screen.findByTestId('configure-type')).toHaveTextContent('Text generation');
+    fireEvent.click(screen.getByRole('button', { name: 'Check and preview' }));
+    expect(await screen.findByTestId('confirmation')).toHaveTextContent('API key hyi-xxxxxxxx…');
+    expect(vi.mocked(preflightSource).mock.calls[1][0]).toMatchObject({
+      phase: 'validate',
+      endpoint: null,
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm and submit' }));
+    await waitFor(() => expect(push).toHaveBeenCalledWith('/dashboard/batches/batch_new'));
+    const [body, key] = vi.mocked(createConsoleBatch).mock.calls[0];
+    expect(key).toMatch(/^console-/);
+    expect(body).toMatchObject({
+      source_file_id: 'file-1',
+      endpoint: '/v1/chat/completions',
+      credential: { key_id: '7', revision: 'rev-1' },
+      confirmed_model: { requested: 'model-z', canonical: 'model-z' },
+      overrides: {},
+    });
+    // Settled: nothing is left pending.
+    expect(window.localStorage.getItem('batch-submit:alice')).toBeNull();
+  });
+
   it('asks for the type only when the file does not state it', async () => {
     vi.mocked(preflightSource).mockResolvedValue(
       report(

@@ -468,6 +468,61 @@ async def test_streaming_logs_prompt_and_cache_separate_tokens(anthropic_test_cl
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "status", "error_type"),
+    [
+        pytest.param(
+            aiohttp.ClientResponseError(
+                request_info=None,
+                history=None,
+                status=429,
+                message="rate limit exceeded",
+            ),
+            429,
+            "rate_limit_error",
+            id="client-response-error-429-logs-real-status",
+        ),
+        pytest.param(
+            ConnectionError("network gone"), 502, "api_error", id="generic-exception-logs-502"
+        ),
+    ],
+)
+async def test_non_streaming_upstream_error_logs_the_status_returned(
+    anthropic_test_client, monkeypatch, error, status, error_type
+):
+    """Non-streaming adapter.messages() raising must log the status the client gets."""
+
+    async def fake_post(self, url, json=None, headers=None, timeout=None, retries=2):
+        raise error
+
+    from serving.http import AsyncHTTPClient
+
+    monkeypatch.setattr(AsyncHTTPClient, "json_post_with_retry", fake_post)
+
+    captured: dict = {}
+
+    from serving.servers.routers import anthropic_messages as amod
+
+    def fake_schedule(log_store, **kwargs):
+        captured.update(kwargs)
+
+    monkeypatch.setattr(amod, "_schedule_log_store_task", fake_schedule)
+
+    body = {
+        "model": NATIVE_MODEL,
+        "max_tokens": 50,
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    r = await anthropic_test_client.post("/v1/messages", json=body, headers=_auth())
+    assert r.status_code == status
+    assert r.json()["error"]["type"] == error_type
+
+    assert captured.get("status_code") == status
+    assert captured.get("error") is not None
+    assert len(captured["error"]) > 0
+
+
 # ---------------------------------------------------------------------------
 # Streaming usage recovery (client disconnect before usage_sink flush)
 # ---------------------------------------------------------------------------
@@ -1012,6 +1067,7 @@ async def test_translated_stream_null_tool_index_is_an_error_not_a_200(
 def _client_response_error(status: int, message: str = "err"):
     from types import SimpleNamespace
 
+    import aiohttp
     from yarl import URL
 
     return aiohttp.ClientResponseError(
@@ -1674,3 +1730,42 @@ async def test_a_stream_left_during_prefill_bills_the_prompt(
     # Charged whatever status the row is logged with: the client left, the
     # upstream did not fail.
     assert captured["charge"] is True
+
+
+@pytest.mark.parametrize(
+    ("status_code", "charge", "charged"),
+    [
+        (200, None, True),
+        (499, None, False),
+        (502, None, False),
+        (499, True, True),
+        (200, False, False),
+    ],
+)
+def test_a_logged_row_is_charged_by_its_status_unless_told_otherwise(
+    monkeypatch, status_code, charge, charged
+):
+    """A cut-off stream is billed whatever status it is logged with (499, 504)."""
+    increments: list[dict] = []
+    monkeypatch.setattr(
+        anthropic_messages,
+        "_schedule_messages_cost_increment",
+        lambda op_store, user_id, usage, pricing, **kw: increments.append(usage),
+    )
+    anthropic_messages._schedule_log_store_task(
+        None,
+        request_id="r",
+        model_id="m",
+        provider="p",
+        usage={"input_tokens": 10, "output_tokens": 2},
+        latency_ms=1,
+        status_code=status_code,
+        pricing={"prompt": "1", "completion": "1"},
+        metadata={},
+        params={},
+        op_store=object(),
+        user_id="u",
+        completions_logger=SimpleNamespace(schedule_log=lambda request_id, payload: None),
+        charge=charge,
+    )
+    assert bool(increments) is charged

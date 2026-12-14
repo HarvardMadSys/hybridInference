@@ -922,6 +922,23 @@ def _fast_retries(**overrides) -> SchedulerTimings:
     )
 
 
+async def test_a_batch_with_no_window_retries_however_long_the_backoff(worker, dispatch):
+    # No window (BATCH_COMPLETION_WINDOW_HOURS 0): a retry two minutes away is
+    # still scheduled, where a closing window would fail the item now.
+    dispatch.results["m1"] = UNAVAILABLE
+    store = FakeStore()
+    store.add(1, expires_at=None)
+    timings = _fast_retries(backoff_base_seconds=120.0, backoff_cap_seconds=120.0)
+    scheduler = worker(store, timings=timings)
+
+    scheduler.start()
+    await until(lambda: store.calls["retry_item"] == 1)
+
+    assert store.status(1) == "queued"
+    assert store.items[1]["next_attempt_at"] > datetime.now(UTC) + timedelta(seconds=30)
+    assert len(dispatch.calls) == 1
+
+
 async def test_a_batch_with_no_window_still_stops_at_the_attempt_guard(worker, dispatch):
     dispatch.results["m1"] = UNAVAILABLE
     store = FakeStore()
@@ -1871,6 +1888,19 @@ async def test_a_batch_whose_results_are_full_runs_nothing_more(worker, dispatch
     assert {item["error"]["code"] for item in full} == {"result_too_large"}
     assert {item["cost_status"] for item in full} == {"not_billed"}
     assert ("full", 1024 * 1024) in asked
+
+
+async def test_no_result_budget_when_it_is_turned_off(worker, dispatch, settings):
+    settings["BATCH_MAX_RESULTS_MB_PER_BATCH"] = "0"
+    store = FakeStore()
+    store.add(1)
+    store.result_budget_spent = lambda batch_id, budget: True
+    scheduler = worker(store)
+
+    scheduler.start()
+    await until(lambda: store.count("completed") == 1)
+
+    assert store.items[1]["max_batch_result_bytes"] is None
 
 
 async def test_a_failure_streak_does_not_cut_short_a_longer_queued_hold(worker):

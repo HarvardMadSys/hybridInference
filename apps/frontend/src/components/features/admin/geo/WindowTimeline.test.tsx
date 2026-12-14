@@ -62,6 +62,19 @@ function renderTimeline(
 afterEach(cleanup);
 
 describe('WindowTimeline', () => {
+  it('renders the total demand with a title, value ticks and day labels', () => {
+    renderTimeline();
+
+    expect(document.querySelector('path[data-series="total"]')).toBeInTheDocument();
+    expect(document.querySelector('path[data-series="selected"]')).not.toBeInTheDocument();
+    expect(document.querySelector('path[data-continent]')).not.toBeInTheDocument();
+    expect(screen.getByText('Requests per hour (UTC)')).toBeInTheDocument();
+    expect(screen.getByText('0')).toBeInTheDocument();
+    expect(screen.getByText('Jul 15')).toBeInTheDocument();
+    expect(screen.getByText('Jul 16 · 00:00 UTC')).toBeInTheDocument();
+    expect(screen.queryByText(/p99/)).not.toBeInTheDocument();
+  });
+
   it('preserves a rare traffic spike on the labeled value axis', () => {
     const data = makeData(336);
     data.hours[100].b = [['USA', 'NA', 10000, 100000]];

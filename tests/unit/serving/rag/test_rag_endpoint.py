@@ -301,6 +301,31 @@ def _settings(monkeypatch):
     return load_rag_settings()
 
 
+async def test_gateway_embed_transport_ok(monkeypatch):
+    seen = {}
+
+    def handler(request):
+        seen["url"] = str(request.url)
+        seen["auth"] = request.headers.get("authorization")
+        seen["ua"] = request.headers.get("user-agent")
+        seen["obo"] = request.headers.get("x-on-behalf-of")
+        seen["assertion"] = request.headers.get(on_behalf.ASSERTION_HEADER)
+        seen["body"] = json.loads(request.content)
+        return httpx.Response(200, json={"data": [{"embedding": [0.1, 0.2, 0.3]}]})
+
+    _patch_transport(monkeypatch, handler)
+    vec = await rag_module._gateway_embed(_settings(monkeypatch), "bge-m3", "hello")
+    assert vec == [0.1, 0.2, 0.3]
+    assert seen["url"].endswith("/v1/embeddings")
+    assert seen["auth"] == "Bearer test-key"
+    # RAG self-calls are tagged so they're identifiable in api_logs.
+    assert seen["ua"] == "doc_assistant"
+    assert seen["body"] == {"model": "bge-m3", "input": "hello"}
+    # No on-behalf-of by default: the header is only sent when a user id is passed.
+    assert seen["obo"] is None
+    assert seen["assertion"] is None
+
+
 async def test_gateway_embed_sends_on_behalf_of_header(monkeypatch):
     seen = {}
 

@@ -268,6 +268,48 @@ describe('UsageActivity breakdown', () => {
     expect(screen.getByText('99%')).toBeInTheDocument();
   });
 
+  it('lists the models, the highest cost first, with their failures and speed', () => {
+    loaded(WEEK);
+    renderCard();
+
+    const table = screen.getByRole('table', { name: 'Requests by model' });
+    const rows = within(table).getAllByRole('row');
+    expect(
+      within(rows[0])
+        .getAllByRole('columnheader')
+        .map((cell) => cell.textContent),
+    ).toEqual([
+      'Model',
+      'Requests',
+      'Failed',
+      'Median latency',
+      'Output speed',
+      'Input tokens',
+      'Output tokens',
+      'Estimated cost',
+    ]);
+    expect(
+      within(rows[1])
+        .getAllByRole('cell')
+        .map((cell) => cell.textContent),
+    ).toEqual([
+      'glm-4.6',
+      '600',
+      '1 · 2 queued',
+      '850ms',
+      '41.3 tok/s',
+      '120,000',
+      '30,000',
+      '$1.25',
+    ]);
+    expect(
+      within(rows[2])
+        .getAllByRole('cell')
+        .map((cell) => cell.textContent),
+    ).toEqual(['deepseek-v3.2', '400', '0', '—', '—', '80,000', '20,000', '$0.0040']);
+    expect(screen.getByText(/Output speed is the median of streamed answers/)).toBeInTheDocument();
+  });
+
   it('says why the failed requests failed, from their statuses, the commonest first', () => {
     loaded({
       ...WEEK,

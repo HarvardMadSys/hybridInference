@@ -89,6 +89,14 @@ def _embed_recording(seen: dict):
     return _embed
 
 
+def test_lists_three_read_only_tools(client):
+    tools = {tool["name"]: tool for tool in _rpc(client, "tools/list").json()["result"]["tools"]}
+    assert set(tools) == {"list_docs", "search_docs", "read_doc"}
+    assert all(tool["annotations"]["readOnlyHint"] for tool in tools.values())
+    limit = tools["search_docs"]["inputSchema"]["properties"]["limit"]
+    assert limit["anyOf"][0] == {"type": "integer", "minimum": 1, "maximum": 20}
+
+
 def test_list_docs_names_every_indexed_page(client):
     text = _text(_call(client, "list_docs"))
     assert text == "quickstart.md: Quick Start\nmodels.md: Available Models"

@@ -450,6 +450,24 @@ describe('Settings section links', () => {
 });
 
 describe('Admin → Settings sub-tabs', () => {
+  it('opens on the Overview, with every tab that has something to show under its heading', async () => {
+    await renderLoaded();
+
+    // Integrations has nothing on this gateway, so it is not listed.
+    expectTabs(ALL_TABS);
+    expectSelected('Overview');
+    // The headings group the tabs for the eye; a screen reader hears the tabs alone.
+    const tablist = screen.getByRole('tablist', { name: 'Settings sections' });
+    for (const heading of ['Access', 'Inference', 'Monitoring', 'Deployment']) {
+      expect(within(tablist).getByText(heading)).toHaveAttribute('aria-hidden', 'true');
+    }
+    expect(screen.getByText(/^What is set up, what still needs a value/)).toBeVisible();
+    // The page says at a glance that two required settings are missing and nothing is unsaved.
+    expect(screen.getByText('2 required settings missing')).toBeVisible();
+    expect(screen.getByText('No unsaved changes')).toBeVisible();
+    expect(sectionsShown()).toEqual(['Setup status', 'All settings']);
+  });
+
   it('says on the Overview how each thing stands, and opens the tab that changes it', async () => {
     await renderLoaded();
 

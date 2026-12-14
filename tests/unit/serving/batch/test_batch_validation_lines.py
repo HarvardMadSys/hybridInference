@@ -116,6 +116,13 @@ async def test_the_lines_and_errors_are_exactly_the_earlier_splitters():
         assert await _split(chunks, max_line_bytes) == expected, (chunks, max_line_bytes)
 
 
+async def test_crlf_is_kept_for_the_parser_and_a_last_line_needs_no_newline():
+    lines, error = await _split([b'{"a": 1}\r\n{"b"', b': 2}\r\n\n{"c": 3}'])
+
+    assert error is None
+    assert lines == [(1, b'{"a": 1}\r'), (2, b'{"b": 2}\r'), (3, b""), (4, b'{"c": 3}')]
+
+
 async def test_an_unfinished_line_over_the_cap_fails_before_more_is_read():
     store = _Chunks([b"ok\n" + b"x" * 65] + [b"x"] * 20)
 

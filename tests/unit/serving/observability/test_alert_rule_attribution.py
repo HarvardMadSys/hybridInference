@@ -22,6 +22,7 @@ from serving.observability.alert_config import ClientErrorBurstConfig, RateRule
 from serving.servers.middleware.request_id import RequestIdMiddleware
 from serving.servers.middleware.request_log import RequestLogMiddleware
 from serving.utils import context as req_ctx
+from serving.utils.context import MODEL_NOT_FOUND, MODEL_QUEUED
 
 _REQUEST_LOG = "serving.servers.middleware.request_log"
 
@@ -41,6 +42,36 @@ def transitions(monkeypatch) -> list[dict[str, Any]]:
 
 
 # --- failed_request_rate ---------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("item", "counts"),
+    [
+        # The gateway's own verdicts on a request: anyone can send these.
+        ({"status": 404}, False),
+        ({"status": 404, "provider": ""}, False),
+        ({"status": 405}, False),
+        ({"status": 413}, False),
+        ({"status": 422}, False),
+        ({"status": 401}, False),
+        ({"status": 403, "provider": None}, False),
+        # Relayed from an upstream that answered a routed request.
+        ({"status": 400, "provider": "zai"}, True),
+        ({"status": 404, "provider": "zai"}, True),
+        ({"status": 401, "provider": "diffusiongemma"}, True),
+        ({"status": 422, "provider": "zai"}, True),
+        # Still left out, attributed or not.
+        ({"status": 429, "provider": "zai"}, False),
+        ({"status": 404, "provider": "zai", "client_error_kind": MODEL_NOT_FOUND}, False),
+        ({"status": 503, "client_error_kind": MODEL_QUEUED}, False),
+        # A 5xx counts whoever answered it.
+        ({"status": 500}, True),
+        ({"status": 502, "provider": "openai"}, True),
+        ({"status": 200, "provider": "openai"}, False),
+    ],
+)
+def test_a_4xx_counts_only_when_an_upstream_returned_it(item, counts):
+    assert alert_rules._is_failed_request(item) is counts
 
 
 def _request_log_lines(requests: list[tuple[str, int]]) -> list[logging.LogRecord]:

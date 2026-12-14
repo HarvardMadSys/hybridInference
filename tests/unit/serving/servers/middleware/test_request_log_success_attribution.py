@@ -23,6 +23,8 @@ from httpx import ASGITransport, AsyncClient
 
 from routing.routers import FixedRouter
 from serving.adapters.base import BaseAdapter, ModelConfig
+from serving.observability import alert_rules
+from serving.observability.alert_config import LatencyRule
 from serving.servers.deps import AppServices
 from serving.servers.middleware.error import install_error_handlers
 from serving.servers.middleware.request_id import RequestIdMiddleware
@@ -102,6 +104,31 @@ async def _request_lines(app: FastAPI, caplog, requests: list[tuple[str, str, di
 def _chat(stream: bool) -> tuple[str, str, dict]:
     body = {"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "stream": stream}
     return ("POST", "/v1/chat/completions", body)
+
+
+@pytest.mark.asyncio
+async def test_the_p95_rule_counts_successful_requests(app, caplog, monkeypatch):
+    lines = await _request_lines(app, caplog, [_chat(False), _chat(True)] * 5)
+    assert [line.status_code for line in lines] == [200] * 10
+
+    breaches: list[dict[str, Any]] = []
+
+    async def transition(**kwargs: Any) -> bool:
+        if kwargs["breached"]:
+            breaches.append(kwargs["context"]())
+        return False
+
+    monkeypatch.setattr(alert_rules, "alert_on_transition", transition)
+    rule = alert_rules.P95LatencyRule(
+        LatencyRule(enabled=True, window_sec=600, threshold_ms=1, min_samples=10, cooldown_sec=60)
+    )
+    for line in lines:
+        await rule.on_record(line)
+
+    # Every successful request counted, and slow success alone breaches.
+    assert breaches
+    assert breaches[-1]["provider"] == PROVIDER
+    assert breaches[-1]["samples"] == 10
 
 
 @pytest.mark.asyncio

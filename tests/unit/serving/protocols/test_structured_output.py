@@ -480,7 +480,84 @@ def test_a_schema_nested_near_the_recursion_limit_holds_the_reply_only_to_being_
         comment, levels = [comment], levels + 1
 
 
+#: Schemas at the limits, still applied: each reply misses its schema.
+AT_THE_LIMITS = {
+    "nested-64-deep": (_nested(64), _nested_miss(64)),
+    "8192-objects-and-arrays": (_with_containers(8_192), '"x"'),
+    "1000-members": ({"type": "object", "required": [f"p{i}" for i in range(1_000)]}, "{}"),
+    "2048-enum-values": (_literals(2_048), "-1"),
+    "2048-const-members": (_const_members(2_048), "5"),
+    # A scalar const is compared once, so it is not counted.
+    "3000-scalar-consts": ({"allOf": [{"allOf": [{"const": 0}] * 1_000}] * 3}, "1"),
+    "32-pointer-segments": (_pointer(32), '"x"'),
+    "512-character-pointer": (_long_reference(512), '"x"'),
+    "percent-encoded-pointer": ({**_pointer(2), "$ref": "#/%24defs/a"}, '"x"'),
+}
+
+
+@pytest.mark.parametrize(("schema", "miss"), AT_THE_LIMITS.values(), ids=AT_THE_LIMITS)
+def test_a_schema_at_the_limits_is_still_applied(schema, miss):
+    assert "schema" in check_reply(miss, _schema(schema)).reason
+
+
 # --- check_reply: the limit on how deeply a reply held to its schema nests -------------------
+
+
+def _deep_string(depth: int, length: int, filler: str, end: str = "") -> str:
+    """JSON text of *length* characters: a string of *filler* characters and *end*, *depth* arrays deep."""
+    inside = length - 2 * depth - 2 - len(end)
+    return "[" * depth + '"' + filler * inside + end + '"' + "]" * depth
+
+
+#: Kinds of reply text, each as the filler and end of :func:`_deep_string`,
+#: with the bytes a character of it can take in a description: four characters
+#: of one byte in ASCII text, of four once a ``\u`` escape can make any
+#: character, six of two within U+FFFF, and ten of four once the text holds a
+#: character past it.
+TEXTS = {
+    "ascii": ("a", "", 4),
+    "ascii-with-an-escape": ("a", "\\u00e9", 16),
+    "within-u+ffff": ("\u4e2d", "", 12),
+    "one-character-past-u+ffff": ("a", "\U0001f600", 40),
+}
+
+
+@pytest.mark.parametrize(("filler", "end", "width"), TEXTS.values(), ids=TEXTS)
+def test_a_longer_reply_is_held_to_its_schema_only_nested_less_deeply(caplog, filler, end, width):
+    caplog.set_level(logging.INFO, logger=structured_output.__name__)
+    wanted = _schema({"type": "string"})
+    # The longest text whose characters, copied at each of 16 levels, come to
+    # 4 MiB at most.
+    longest = 4 * 1024 * 1024 // (16 * width)
+
+    assert "schema" in check_reply(_deep_string(16, longest, filler, end), wanted).reason
+    assert unchecked_reasons(caplog.records) == []
+    assert check_reply(_deep_string(16, longest + 1, filler, end), wanted).ok
+    assert check_reply(_deep_string(17, longest, filler, end), wanted).ok
+    assert unchecked_reasons(caplog.records) == [
+        "reply nested more than 15 deep for its length",
+        "reply nested more than 16 deep for its length",
+    ]
+
+
+def test_without_its_text_a_reply_is_held_to_its_schema_as_deeply_as_its_own_json_allows(caplog):
+    caplog.set_level(logging.INFO, logger=structured_output.__name__)
+    wanted = _schema({"type": "string"})
+
+    def mismatch(text: str) -> str | None:
+        return structured_output._schema_mismatch(json.loads(text), wanted, CheckBudget())
+
+    assert mismatch(_deep_string(16, 65_536, "a"))
+    assert mismatch(_deep_string(16, 65_537, "a")) is None
+    # Written out with every character past ASCII escaped, six characters
+    # each: held to its schema with its text, only to being JSON without.
+    within = _deep_string(16, 21_845, "\u4e2d")
+    assert "schema" in check_reply(within, wanted).reason
+    assert mismatch(within) is None
+    assert unchecked_reasons(caplog.records) == [
+        "reply nested more than 15 deep for its length",
+        "reply nested more than 2 deep for its length",
+    ]
 
 
 ADDRESS = {

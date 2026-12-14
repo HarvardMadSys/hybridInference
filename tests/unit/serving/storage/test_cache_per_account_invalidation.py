@@ -413,6 +413,22 @@ async def test_expired_entries_leave_the_index(monkeypatch):
     assert cache._store == {} and cache._tag_keys == {} and cache._key_tags == {}
 
 
+async def test_a_miss_sweeps_a_bounded_window(monkeypatch):
+    """A miss inspects the oldest few entries, never the whole map."""
+    clock = [time.monotonic()]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    cache = InMemoryCache(max_entries=1000)
+    for i in range(600):
+        await cache.set(f"k{i}", i, 5, tags=("t",))
+    clock[0] += 10
+
+    assert await cache.get("missing") is None
+
+    # The default window is 256: the rest stay until read or swept later.
+    assert len(cache._store) == 600 - 256
+    assert set(cache._key_tags) == set(cache._store)
+
+
 @pytest.mark.parametrize(
     ("write", "args"),
     [("revoke_session", ("auth-session-1",)), ("revoke_browser_session", ("browser-1",))],

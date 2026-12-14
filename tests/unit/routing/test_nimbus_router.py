@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import re
 import time
@@ -44,6 +45,7 @@ from serving.adapters.upstream_limiter import (
     reset_upstream_limiter,
 )
 from serving.utils import context as req_ctx
+from serving.utils.logging import JsonFormatter, PlainFormatter
 from tests.fixtures.routewise import _warm_envelope
 
 if TYPE_CHECKING:
@@ -554,6 +556,47 @@ def test_observations_reach_the_owner_of_each_endpoint(monkeypatch):
     assert inner._latency_profiles[CLOUD_ID].sample_count(time.time()) == 1
 
 
+def _printed(caplog: pytest.LogCaptureFixture, event: str) -> tuple[str, dict[str, Any]]:
+    """The one *event* logged, as each formatter writes it.
+
+    The formatters print an allowlist of fields and drop the rest without a
+    word, so a field is recorded only if it is read here, off the line.
+    """
+    (record,) = [r for r in caplog.records if r.getMessage() == event]
+    return PlainFormatter(fmt="%(message)s").format(record), json.loads(
+        JsonFormatter().format(record)
+    )
+
+
+def _assert_printed(printed: tuple[str, dict[str, Any]], fields: dict[str, Any]) -> None:
+    plain, as_json = printed
+    for key, value in fields.items():
+        assert as_json[key] == value, key
+        assert f"{key}={json.dumps(value)}" in plain, key
+
+
+async def test_a_decline_is_logged_with_what_ties_it_to_both_sides_records(caplog):
+    process, cloud = _Process(answer_with=_declined()), _Cloud()
+    router = await _nimbus(process, cloud)
+
+    with caplog.at_level(logging.INFO, logger="routing.nimbus"):
+        await _stream(router, LONG_MESSAGES, request_id="req-1")
+
+    _assert_printed(
+        _printed(caplog, "route_offload"),
+        {
+            "reason": "declined_at_cutoff",
+            "router": "nimbus",
+            "model_id": MODEL,
+            # This gateway's id and the process's own: the line joins the two records.
+            "request_id": "req-1",
+            "engine_request_id": "r7",
+            "ttft_left_ms": 420.0,
+            "estimated_prompt_tokens": estimate_prefill_tokens(LONG_MESSAGES),
+        },
+    )
+
+
 @pytest.mark.parametrize("mode", ["stream", "chat"])
 async def test_disabled_cloud_is_unavailable_until_restored(mode, monkeypatch):
     process, cloud = _Process(answer_with=_declined()), _Cloud()
@@ -666,6 +709,20 @@ async def test_a_local_failure_before_output_goes_to_the_cloud_as_a_fallback():
     assert routing["fallback"] is True
     assert "offload" not in routing
     assert [a["endpoint_id"] for a in routing["failed_attempts"]] == [PROCESS_ID]
+
+
+async def test_only_one_process_is_asked():
+    # A second process would be asked later, with less of the budget left.
+    first = _Process(answer_with=_declined())
+    second = _Process(answer_with=_declined(), port=18001)
+    cloud = _Cloud()
+    router = await _nimbus(first, second, cloud)
+
+    chunks = await _stream(router)
+
+    assert _content(chunks) == "cloud"
+    assert first.calls + second.calls == 1
+    assert cloud.calls == 1
 
 
 @pytest.mark.parametrize(

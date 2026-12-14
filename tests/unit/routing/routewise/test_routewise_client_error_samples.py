@@ -15,6 +15,7 @@ statuses are left out; 408, 429, 5xx and failures without a status still count.
 from __future__ import annotations
 
 import time
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -65,6 +66,17 @@ def test_other_statuses_do_not(status):
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("status", _ENDPOINT_FAULTS)
+def test_an_endpoint_fault_is_still_a_penalty_sample(status):
+    router, _a, _b = _make_router_with_two_api()
+
+    router.record_observation(_failure(status))
+
+    assert _outcomes(router) == 1
+    assert router._latency_profiles[_ENDPOINT].sample_count(time.time()) == 0
+
+
+@pytest.mark.unit
 def test_malformed_requests_cannot_raise_an_endpoints_latency_estimate():
     """The attack in one test: a burst of 400s leaves the LP's estimate where it was."""
     router, _a, _b = _make_router_with_two_api()
@@ -76,6 +88,30 @@ def test_malformed_requests_cannot_raise_an_endpoints_latency_estimate():
         router.record_observation(_failure(400))
 
     assert router._mean_ttft_sec(_ENDPOINT, time.time()) == pytest.approx(before)
+
+
+@pytest.mark.unit
+def test_an_observation_without_the_field_still_counts():
+    """A caller predating ``status_code`` (or a duck-typed one) keeps the old reading."""
+    router, _a, _b = _make_router_with_two_api()
+    obs = SimpleNamespace(
+        model_id="test-model",
+        endpoint_id=_ENDPOINT,
+        ttft_ms=None,
+        total_latency_ms=5000.0,
+        token_count=0,
+        prompt_tokens=100,
+        completion_tokens=0,
+        success=False,
+        terminal=True,
+        request_id=None,
+        cached_tokens=None,
+        strategy_metadata={},
+    )
+
+    router.record_observation(obs)
+
+    assert _outcomes(router) == 1
 
 
 # ---------------------------------------------------------------------------

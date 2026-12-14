@@ -30,6 +30,7 @@ from serving.adapters.key_pool import (
     KeyPoolExhausted,
     KeyPoolRoleRestricted,
     ReleaseOutcome,
+    should_mute_status,
 )
 
 MUTE = KeyPool.MUTE_SECONDS
@@ -39,6 +40,61 @@ def test_keypool_constructor_rejects_empty_keys():
     """Constructing with zero keys is a config error."""
     with pytest.raises(ValueError):
         KeyPool(keys=[], provider_label="test")
+
+
+def test_keypool_constructor_accepts_single_key():
+    """Single-key pool is valid (degenerate case)."""
+    pool = KeyPool(keys=["k1"], provider_label="test")
+    assert pool.size() == 1
+
+
+def test_acquire_single_key_returns_that_key():
+    pool = KeyPool(keys=["only-key"], provider_label="test")
+    key, lease = pool.acquire("user-A")
+    assert key == "only-key"
+    assert lease.key_index == 0
+    assert lease.affinity_key == "user-A"
+
+
+def test_new_users_all_get_the_first_key():
+    """Sequential selection: every new user lands on k0 while it is usable."""
+    pool = KeyPool(keys=["k0", "k1", "k2"], provider_label="test")
+
+    k_a, _ = pool.acquire("user-A")
+    k_b, _ = pool.acquire("user-B")
+    k_c, _ = pool.acquire("user-C")
+
+    assert k_a == k_b == k_c == "k0"
+
+
+def test_acquire_increments_request_count_on_each_call():
+    """Even affinity-reused acquires bump request_count for the bound key."""
+    pool = KeyPool(keys=["k0", "k1"], provider_label="test")
+
+    pool.acquire("user-A")
+    pool.acquire("user-A")
+    pool.acquire("user-A")
+
+    # Internal inspection — the bound key has count=3, the other has 0.
+    counts = sorted(s.request_count for s in pool._keys)
+    assert counts == [0, 3]
+
+
+def test_same_user_keeps_same_key_within_ttl(monkeypatch):
+    """Same affinity_key returns the same index for 5 minutes."""
+    pool = KeyPool(keys=["k0", "k1"], provider_label="test")
+
+    # Freeze time at t0
+    fake_now = [1000.0]
+    monkeypatch.setattr("serving.adapters.key_pool.time.monotonic", lambda: fake_now[0])
+
+    k1, _ = pool.acquire("user-A")
+    fake_now[0] += 60  # +60s
+    k2, _ = pool.acquire("user-A")
+    fake_now[0] += 200  # +200s — still within 300s
+    k3, _ = pool.acquire("user-A")
+
+    assert k1 == k2 == k3
 
 
 def test_affinity_re_pick_after_ttl_stays_on_first_key(monkeypatch):
@@ -156,6 +212,24 @@ def test_release_key_specific_error_backs_off_sole_key_exponentially(monkeypatch
     assert pool._keys[0].cooldown_until == pytest.approx(before + MUTE)
 
 
+def test_success_resets_sole_key_backoff_streak(monkeypatch):
+    """A 2xx clears the consecutive-failure streak, restoring the free passes."""
+    pool = KeyPool(keys=["only"], provider_label="test")
+    fake_now = [1000.0]
+    monkeypatch.setattr("serving.adapters.key_pool.time.monotonic", lambda: fake_now[0])
+
+    _, lease = pool.acquire("user-A")
+    pool.release(lease, status_code=429)  # 1st free pass, consecutive_failures=1
+    _, lease = pool.acquire("user-A")
+    pool.release(lease, status_code=200)  # success — resets the streak
+    assert pool._keys[0].consecutive_failures == 0
+
+    _, lease = pool.acquire("user-A")
+    outcome = pool.release(lease, status_code=429)  # back to the 1st free pass
+    assert outcome is ReleaseOutcome.PROPAGATE
+    assert pool._keys[0].cooldown_until == 0.0
+
+
 def test_release_transient_error_keeps_last_usable_key(monkeypatch):
     """In a multi-key pool, a transient error never mutes the last usable key."""
     pool = KeyPool(keys=["k0", "k1"], provider_label="test")
@@ -183,6 +257,94 @@ def test_release_propagates_for_non_muting_statuses():
     assert pool.release(lease, status_code=200) is ReleaseOutcome.PROPAGATE
     assert pool.release(lease, status_code=400) is ReleaseOutcome.PROPAGATE
     assert pool.release(lease, status_code=400, tried={0}) is ReleaseOutcome.PROPAGATE
+
+
+@pytest.mark.parametrize(
+    ("status_code", "expected"),
+    [
+        (0, True),
+        (200, False),
+        (204, False),
+        (400, False),
+        (401, True),
+        (402, True),
+        (403, True),
+        (404, False),
+        (408, True),
+        (422, False),
+        (425, True),
+        (429, True),
+        (499, False),
+        (500, True),
+        (503, True),
+        (599, True),
+    ],
+)
+def test_should_mute_status(status_code, expected):
+    assert should_mute_status(status_code) is expected
+
+
+def test_mid_affinity_user_re_picks_when_bound_key_muted(monkeypatch):
+    """If the bound key is muted mid-window, the user is reassigned."""
+    pool = KeyPool(keys=["k0", "k1"], provider_label="test")
+    fake_now = [1000.0]
+    monkeypatch.setattr("serving.adapters.key_pool.time.monotonic", lambda: fake_now[0])
+
+    k_first, lease = pool.acquire("user-A")
+    pool.release(lease, status_code=500)
+    # User-A's affinity points at k0, but k0 is muted.
+    k_second, _ = pool.acquire("user-A")
+    assert k_first == "k0"
+    assert k_second == "k1"
+
+
+def test_all_keys_muted_raises_keypoolexhausted(monkeypatch):
+    """Once k0 is muted, k1 becomes the sole usable key and gets free passes
+    before it too mutes — only after burning through those does the pool
+    exhaust."""
+    pool = KeyPool(keys=["k0", "k1"], provider_label="test")
+    fake_now = [1000.0]
+    monkeypatch.setattr("serving.adapters.key_pool.time.monotonic", lambda: fake_now[0])
+
+    # k0 fails while k1 is still available — mutes immediately (multi-key path).
+    _, lease0 = pool.acquire("user-A")
+    pool.release(lease0, status_code=429)
+
+    # k1 is now the sole usable key: burn its free passes, then mute it.
+    lease1 = None
+    for _ in range(pool.SOLE_KEY_BACKOFF_THRESHOLD):
+        _, lease1 = pool.acquire("user-B")
+        assert pool.release(lease1, status_code=429) is ReleaseOutcome.PROPAGATE
+    _, lease1 = pool.acquire("user-B")
+    assert pool.release(lease1, status_code=429) is ReleaseOutcome.MUTED
+
+    with pytest.raises(KeyPoolExhausted):
+        pool.acquire("user-C")
+
+
+def test_mute_recovers_after_backoff_window(monkeypatch):
+    pool = KeyPool(keys=["k0"], provider_label="test")
+    fake_now = [1000.0]
+    monkeypatch.setattr("serving.adapters.key_pool.time.monotonic", lambda: fake_now[0])
+
+    # Burn through the free passes, then trigger the first backoff mute.
+    for _ in range(pool.SOLE_KEY_BACKOFF_THRESHOLD):
+        _, lease = pool.acquire("user-A")
+        pool.release(lease, status_code=429)
+    _, lease = pool.acquire("user-A")
+    pool.release(lease, status_code=429)
+    duration = pool._keys[0].cooldown_until - fake_now[0]
+    assert duration == pytest.approx(pool.SOLE_KEY_BACKOFF_BASE_SECONDS)
+
+    # Still muted just before the window closes.
+    fake_now[0] += duration - 1
+    with pytest.raises(KeyPoolExhausted):
+        pool.acquire("user-B")
+
+    # Window elapsed — key is usable again.
+    fake_now[0] += 2
+    k, _ = pool.acquire("user-B")
+    assert k == "k0"
 
 
 def test_affinity_sweep_drops_expired_entries(monkeypatch):
@@ -278,6 +440,36 @@ def test_release_mutes_once_every_key_has_been_tried(monkeypatch):
 
     assert pool._keys[0].cooldown_until == 0.0
     assert pool._keys[1].cooldown_until == pytest.approx(1000.0 + MUTE)
+
+
+def test_acquire_skips_tried_keys(monkeypatch):
+    """``exclude`` advances a rotation loop past keys that are usable but spent."""
+    pool = KeyPool(keys=["k0", "k1", "k2"], provider_label="test")
+    fake_now = [1000.0]
+    monkeypatch.setattr("serving.adapters.key_pool.time.monotonic", lambda: fake_now[0])
+
+    assert pool.acquire("user-A", exclude=set())[0] == "k0"
+    assert pool.acquire("user-A", exclude={0})[0] == "k1"
+    assert pool.acquire("user-A", exclude={0, 1})[0] == "k2"
+
+    # Exclusion is per call and never persisted: another caller still starts at
+    # the earliest key, because nothing about k0 was muted.
+    assert pool.acquire("user-B")[0] == "k0"
+
+
+def test_acquire_raises_when_every_usable_key_is_excluded():
+    """A request that has burned every key it may use gets KeyPoolExhausted.
+
+    Plain ``KeyPoolExhausted``, not ``KeyPoolRoleRestricted``: the caller ran out
+    because the endpoint failed it on every key, and excusing that from endpoint
+    health would hide a real outage.
+    """
+    pool = KeyPool(keys=["k0", "k1"], provider_label="test")
+
+    with pytest.raises(KeyPoolExhausted) as excinfo:
+        pool.acquire("user-A", exclude={0, 1})
+    assert not isinstance(excinfo.value, KeyPoolRoleRestricted)
+    assert "already tried by this request" in str(excinfo.value)
 
 
 def test_exclusion_exhaustion_is_not_excused_as_a_tier_restriction():

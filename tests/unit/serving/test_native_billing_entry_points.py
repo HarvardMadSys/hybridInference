@@ -19,6 +19,7 @@ import pytest
 
 from serving import accounting
 from serving.accounting import AccountingPolicy
+from serving.servers.routers import anthropic_messages
 from serving.servers.routers.completions_cost import CostTracker, PricingLookup
 from serving.servers.routers.routing_info import RoutingInfo
 from serving.spend_ledger import ledger_for
@@ -82,6 +83,14 @@ async def test_a_cancelled_stream_charges_synchronously_and_exactly():
     # ``charge`` is what a stream being torn down calls: it must not suspend.
     tracker.charge(user_id="u", routing=routing, prompt_tokens=1000, completion_tokens=17)
     assert await _written(store) == POLICY.quantize(_exact(1000, 17))
+
+
+async def test_anthropic_messages_charge_the_exact_native_amount():
+    store = _Store()
+    usage = {"prompt_tokens": 4096, "completion_tokens": 256, "total_tokens": 4352}
+    charged = anthropic_messages._schedule_messages_cost_increment(store, "u", usage, dict(PRICES))
+    assert charged == _exact(4096, 256)
+    assert await _written(store) == POLICY.quantize(_exact(4096, 256))
 
 
 async def test_a_usd_tariff_is_charged_at_the_fixed_rate_once():

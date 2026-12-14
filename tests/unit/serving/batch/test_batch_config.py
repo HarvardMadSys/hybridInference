@@ -34,6 +34,24 @@ def test_defaults_restrict_batches_to_internal_users(stored):
     assert config.unlimited_window is False
 
 
+@pytest.mark.parametrize(
+    ("key", "raw", "field", "expected"),
+    [
+        ("BATCH_MIN_ROLE", "superuser", "min_role", "internal"),
+        ("BATCH_MODEL_CONCURRENCY", "-1", "default_model_concurrency", 64),
+        ("BATCH_MAX_REQUESTS", "lots", "max_requests", 50_000),
+        ("BATCH_MAX_REQUESTS", "0", "max_requests", 50_000),
+        ("BATCH_COMPLETION_WINDOW_HOURS", "169", "completion_window_hours", 24),
+        ("BATCH_COMPLETION_WINDOW_HOURS", "-1", "completion_window_hours", 24),
+        ("BATCH_ENABLED", "", "enabled", True),
+    ],
+)
+def test_unusable_values_fall_back_to_the_default(stored, key, raw, field, expected):
+    stored[key] = raw
+
+    assert getattr(batch_config(), field) == expected
+
+
 def test_min_role_is_configurable():
     assert may_use_batch("pro", BatchConfig(min_role="pro")) is True
     assert may_use_batch("internal", BatchConfig(min_role="admin")) is False

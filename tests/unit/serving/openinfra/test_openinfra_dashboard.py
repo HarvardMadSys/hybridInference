@@ -60,6 +60,24 @@ def test_clamp_hours(hours, clamped):
     assert dashboard.clamp_hours(hours) == clamped
 
 
+@pytest.mark.parametrize(
+    ("hours", "grain"),
+    [
+        (0.25, 5_000),
+        (0.5, 10_000),
+        (1, 20_000),
+        (2, store.GRAIN_1M),
+        (3, store.GRAIN_1M),
+        (3.25, store.GRAIN_20M),
+        (24, store.GRAIN_20M),
+        (25, store.GRAIN_1H),
+        (168, store.GRAIN_1H),
+    ],
+)
+def test_history_grain(hours, grain):
+    assert store.history_grain(hours) == grain
+
+
 def test_rollup_floor_is_a_bucket_start_the_backfill_away():
     now = 1_800_000_000_000 + 7 * 60_000
     assert store.rollup_floor(store.GRAIN_20M, now) == 1_800_000_000_000 - 36 * 3_600_000

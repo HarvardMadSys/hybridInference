@@ -102,6 +102,86 @@ describe('createSetupAdmin', () => {
     }
   });
 
+  it("names the fields the gateway's validation error lists, without reasons", async () => {
+    // The production 422: the field paths, never the submitted values.
+    fetchMock.mockResolvedValueOnce(
+      json(
+        {
+          error: {
+            type: 'validation_error',
+            message: 'Invalid request: body.password, body.login_name',
+            code: 422,
+          },
+        },
+        422,
+      ),
+    );
+
+    const error = (await createSetupAdmin({
+      setup_code: 'ABCD-EFGH-JKLM',
+      login_name: '-x',
+      password: 'Secret',
+    }).catch((e: unknown) => e)) as APIError;
+
+    expect(error.statusCode).toBe(422);
+    expect(error.code).toBe('VALIDATION_ERROR');
+    expect(error.message).toBe('Invalid request: body.password, body.login_name');
+    expect(error.details?.fields).toEqual({ password: '', login_name: '' });
+  });
+
+  it("maps FastAPI's own validation error to the request fields, with reasons", async () => {
+    fetchMock.mockResolvedValueOnce(
+      json(
+        {
+          detail: [
+            {
+              loc: ['body', 'login_name'],
+              msg: 'String should match pattern',
+              type: 'string_pattern_mismatch',
+            },
+            {
+              loc: ['body', 'password'],
+              msg: 'Value error, Password must contain at least one number',
+              type: 'value_error',
+            },
+          ],
+        },
+        422,
+      ),
+    );
+
+    const error = (await createSetupAdmin({
+      setup_code: 'ABCD-EFGH-JKLM',
+      login_name: '-x',
+      password: 'Secret',
+    }).catch((e: unknown) => e)) as APIError;
+
+    expect(error.statusCode).toBe(422);
+    expect(error.details?.fields).toEqual({
+      login_name: 'String should match pattern',
+      password: 'Password must contain at least one number',
+    });
+  });
+
+  it('names no field when the validation error is about the whole body', async () => {
+    fetchMock.mockResolvedValueOnce(
+      json(
+        { error: { type: 'validation_error', message: 'Invalid request: body', code: 422 } },
+        422,
+      ),
+    );
+
+    const error = (await createSetupAdmin({
+      setup_code: 'ABCD-EFGH-JKLM',
+      login_name: 'admin',
+      password: 'Secret123',
+    }).catch((e: unknown) => e)) as APIError;
+
+    expect(error.statusCode).toBe(422);
+    expect(error.message).toBe('Invalid request: body');
+    expect(error.details).toBeUndefined();
+  });
+
   it('reports a rate limit as such', async () => {
     fetchMock.mockResolvedValueOnce(json({ detail: 'Too many setup attempts' }, 429));
 
@@ -117,6 +197,16 @@ describe('createSetupAdmin', () => {
 });
 
 describe('setup code input', () => {
+  it.each([
+    ['abcd-efgh-jklm', 'ABCD-EFGH-JKLM'],
+    ['ABCDEFGHJKLM', 'ABCD-EFGH-JKLM'],
+    ['  abcd efgh jklm ', 'ABCD-EFGH-JKLM'],
+    ['ABCD--EFGH-JKLM', 'ABCD-EFGH-JKLM'],
+  ])('normalizes %j to the logged form', (raw, expected) => {
+    expect(normalizeSetupCode(raw)).toBe(expected);
+    expect(isWellFormedSetupCode(raw)).toBe(true);
+  });
+
   it('leaves a code of the wrong length for validation to report', () => {
     expect(normalizeSetupCode(' abc-def ')).toBe('ABC-DEF');
     expect(isWellFormedSetupCode('ABC-DEF')).toBe(false);

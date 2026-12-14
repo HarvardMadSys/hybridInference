@@ -26,6 +26,29 @@ def _clean_transition_state():
 # ── count_recent_failures SQL shape ──────────────────────────────────────
 
 
+@pytest.mark.asyncio
+async def test_count_recent_failures_query():
+    """The failure-count SQL must filter on status_code >= 500 OR error IS NOT NULL."""
+    from serving.admin.failed_request_alerter import (
+        FAILED_REQUEST_COUNT_SQL,
+        count_recent_failures,
+    )
+
+    pool = MagicMock()
+    pool.fetchval = AsyncMock(return_value=7)
+
+    result = await count_recent_failures(pool, window_minutes=5)
+
+    assert result == 7
+    # Verify the constant-level predicate text.
+    assert "status_code >= 500" in FAILED_REQUEST_COUNT_SQL
+    assert "error IS NOT NULL" in FAILED_REQUEST_COUNT_SQL
+    # Gateway "model not found" (404 client errors) must be excluded so they never alert.
+    assert "Model ''%'' not found" in FAILED_REQUEST_COUNT_SQL
+    # Verify the call was parameterized: SQL string + bind arg, not interpolated.
+    pool.fetchval.assert_awaited_once_with(FAILED_REQUEST_COUNT_SQL, 5)
+
+
 def test_both_queries_exclude_gateway_model_not_found():
     """Count and breakdown queries must both exclude gateway 'model not found' rows.
 
@@ -108,6 +131,17 @@ async def test_count_recent_failures_rejects_nonpositive_window():
     pool.fetchval.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+async def test_count_recent_failures_handles_null():
+    """fetchval returning None must be coerced to 0, not blow up."""
+    from serving.admin.failed_request_alerter import count_recent_failures
+
+    pool = MagicMock()
+    pool.fetchval = AsyncMock(return_value=None)
+
+    assert await count_recent_failures(pool, window_minutes=5) == 0
+
+
 # ── Alerter behavior ─────────────────────────────────────────────────────
 
 
@@ -121,6 +155,32 @@ def _make_alerter(pool, *, threshold=20, window=5, cooldown=5, now_fn=None):
         cooldown_minutes=cooldown,
         now_fn=now_fn or (lambda: datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)),
     )
+
+
+@pytest.mark.asyncio
+async def test_alerter_fires_over_threshold():
+    """count == 21 (one over threshold of 20) must call alert_slack with expected context."""
+    pool = MagicMock()
+    pool.fetchval = AsyncMock(return_value=21)
+    pool.fetchrow = AsyncMock(return_value=None)
+    alerter = _make_alerter(pool, threshold=20, window=5)
+
+    with patch(
+        "serving.observability.alerts.alert_slack",
+        new_callable=AsyncMock,
+        return_value=True,
+    ) as mock_alert:
+        await alerter.run_check()
+
+    mock_alert.assert_awaited_once()
+    args, kwargs = mock_alert.await_args
+    severity, title, context = args
+    assert severity.value == "error"
+    assert "Failed-request rate exceeded" in title
+    assert context["count"] == 21
+    assert context["window_minutes"] == 5
+    assert context["threshold"] == 20
+    assert kwargs["dedupe_key"] == "failed_request_rate_db"
 
 
 @pytest.mark.asyncio
@@ -211,6 +271,27 @@ async def test_an_upstream_error_quoting_the_request_never_reaches_the_channel(m
 
 
 # ── register_alerter_job ─────────────────────────────────────────────────
+
+
+def test_register_adds_the_job():
+    """Registration adds one APScheduler interval job, whatever the configuration."""
+    from serving.admin import failed_request_alerter
+
+    fake_scheduler = MagicMock()
+    pool = MagicMock()
+
+    with patch.object(
+        failed_request_alerter,
+        "get_scheduler",
+        return_value=fake_scheduler,
+    ):
+        failed_request_alerter.register_alerter_job(pool)
+
+    fake_scheduler.add_job.assert_called_once()
+    _args, kwargs = fake_scheduler.add_job.call_args
+    assert kwargs["id"] == "failed_request_alerter"
+    assert kwargs["replace_existing"] is True
+    assert kwargs["max_instances"] == 1
 
 
 def test_register_no_scheduler_is_safe():

@@ -8,6 +8,7 @@ job and is not exercised here.
 
 from __future__ import annotations
 
+import hashlib
 import itertools
 import json
 from datetime import UTC, datetime, timedelta
@@ -42,6 +43,28 @@ CANONICAL_MODEL = "canon-model"
 ALIAS_MODEL = "alias-model"
 
 ACTIVE = {"validating", "in_progress", "cancelling"}
+OPENAI_BATCH_FIELDS = {
+    "id",
+    "object",
+    "endpoint",
+    "errors",
+    "input_file_id",
+    "completion_window",
+    "status",
+    "output_file_id",
+    "error_file_id",
+    "created_at",
+    "in_progress_at",
+    "expires_at",
+    "finalizing_at",
+    "completed_at",
+    "failed_at",
+    "expired_at",
+    "cancelling_at",
+    "cancelled_at",
+    "request_counts",
+    "metadata",
+}
 
 
 class _Adapter(BaseAdapter):
@@ -822,6 +845,12 @@ async def test_an_unstorable_custom_id_is_400(client, store, custom_id, expected
     assert store.created == []
 
 
+async def test_a_custom_id_of_512_characters_is_accepted(client, store):
+    await _create(client, body={"requests": [_request("x" * 512)]})
+
+    assert store.created[0]["items"][0]["custom_id"] == "x" * 512
+
+
 async def test_a_body_the_store_refuses_is_400(client, store, monkeypatch):
     async def refusing_create(**kwargs):
         raise ValueError("custom_id 'a' appears more than once")
@@ -970,6 +999,48 @@ async def test_metadata_follows_openai_limits(client, store):
 
 
 # --- what is stored, and what is returned --------------------------------------------
+
+
+async def test_create_stores_every_request_as_sent(client, store, scheduler):
+    body = {
+        "requests": [
+            _request("first", _chat(temperature=0.2, metadata={"session_id": "s"})),
+            _request("second", _chat(ALIAS_MODEL)),
+        ],
+        "metadata": {"project": "eval"},
+    }
+
+    batch = await _create(client, body=body)
+
+    (created,) = store.created
+    assert created["batch_id"] == batch["id"]
+    assert batch["id"].startswith("batch_")
+    assert created["user_id"] == "alice"
+    assert created["endpoint"] == "/v1/chat/completions"
+    assert created["metadata"] == {"project": "eval"}
+    assert created["completion_window_seconds"] == 24 * 3600
+    assert [item["custom_id"] for item in created["items"]] == ["first", "second"]
+    assert [item["request"] for item in created["items"]] == [r["body"] for r in body["requests"]]
+    assert scheduler.notified == 1
+
+
+async def test_the_batch_object_is_openai_shaped(client, settings):
+    settings["BATCH_COMPLETION_WINDOW_HOURS"] = "48"
+
+    batch = await _create(client, body=_body(3, metadata={"project": "eval"}))
+
+    assert set(batch) >= OPENAI_BATCH_FIELDS
+    assert batch["object"] == "batch"
+    assert batch["endpoint"] == "/v1/chat/completions"
+    assert batch["completion_window"] == "48h"
+    assert batch["expires_at"] - batch["created_at"] == 48 * 3600
+    assert batch["request_counts"] == {"total": 3, "completed": 0, "failed": 0}
+    assert batch["metadata"] == {"project": "eval"}
+    for field in ("errors", "input_file_id", "output_file_id", "error_file_id", "finalizing_at"):
+        assert batch[field] is None
+    assert batch["in_progress_at"] is None
+    assert batch["cost_usd"] == 0.0
+    assert batch["error"] is None
 
 
 async def test_a_window_of_zero_hours_creates_a_batch_that_never_expires(client, store, settings):
@@ -1348,6 +1419,25 @@ async def test_the_version_is_part_of_the_idempotency_digest(client, store):
     ]
     assert digests[0] != digests[1]
     assert _digest_of(store) == digests[1]
+
+
+async def test_a_non_messages_digest_is_unchanged_by_versions(client, store):
+    """Records written before versions existed must still replay after the upgrade."""
+    await client.post("/v1/batches", json=_body(), headers={**_auth(), "Idempotency-Key": "k"})
+
+    request = {
+        "custom_id": "req-0",
+        "method": "POST",
+        "url": "/v1/chat/completions",
+        "body": _chat(),
+    }
+    before = json.dumps(
+        {"surface": "openai_inline", "requests": [request], "metadata": None},
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    assert _digest_of(store) == hashlib.sha256(before.encode()).hexdigest()
 
 
 # --- ownership --------------------------------------------------------------------

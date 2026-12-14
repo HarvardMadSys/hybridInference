@@ -187,6 +187,21 @@ class TestCall:
 
 class TestAgents:
     @pytest.mark.asyncio
+    async def test_the_bridge_lists_the_agents(self, bridge_env, http):
+        http.json_get.return_value = {
+            "agents": [{"id": "agy", "installed": True}, {"no": "id"}, "junk"],
+            "checked_at": "now",
+        }
+        listing = await engines.list_agents(refresh=True)
+        assert listing == {
+            "configured": True,
+            "agents": [{"id": "agy", "installed": True}],
+            "checked_at": "now",
+        }
+        assert http.json_get.await_args.args[0] == f"{BRIDGE}/v1/agents?refresh=1"
+        assert http.json_get.await_args.kwargs["headers"]["Authorization"] == "Bearer bridge-token"
+
+    @pytest.mark.asyncio
     async def test_every_detected_agent_is_tested(self, bridge_env, http, monkeypatch):
         http.json_get.return_value = {
             "agents": [

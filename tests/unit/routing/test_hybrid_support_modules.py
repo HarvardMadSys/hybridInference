@@ -10,12 +10,23 @@ and the request log read.
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
+from routing.decisions import RoutingTarget
 from routing.hybrid_attempt_history import (
     attach_attempt_history,
+    attempt_history_chunk,
     merge_attempt_history,
 )
+
+
+def _decode(frame: str) -> dict:
+    assert frame.startswith("data: ")
+    assert frame.endswith("\n\n")
+    return json.loads(frame[len("data: ") :].strip())
+
 
 # ---------------------------------------------------------------------------
 # attempt_record
@@ -25,6 +36,18 @@ from routing.hybrid_attempt_history import (
 # ---------------------------------------------------------------------------
 # merge_attempt_history / attach_attempt_history
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+def test_merge_attempt_history_creates_metadata_and_marks_the_fallback() -> None:
+    response: dict = {"choices": []}
+
+    merge_attempt_history(response, [{"endpoint_id": "combo:local"}])
+
+    assert response["_routing"] == {
+        "fallback": True,
+        "failed_attempts": [{"endpoint_id": "combo:local"}],
+    }
 
 
 @pytest.mark.unit
@@ -108,6 +131,24 @@ def test_attach_attempt_history_is_a_no_op_without_attempts() -> None:
 # ---------------------------------------------------------------------------
 # attempt_history_chunk
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+def test_attempt_history_chunk_explains_the_preference() -> None:
+    attempts = [{"endpoint_id": "combo:local"}]
+    target = RoutingTarget(endpoint_id="combo:zai-api")
+
+    payload = _decode(
+        attempt_history_chunk(attempts, target=target, resolved_endpoint="combo:zai-api")
+    )
+
+    assert payload["_routing"] == {
+        "fallback": True,
+        "failed_attempts": attempts,
+        "preferred_endpoint_id": "combo:zai-api",
+        "preferred_target": "endpoint:combo:zai-api",
+        "preference_in_range": True,
+    }
 
 
 # ---------------------------------------------------------------------------

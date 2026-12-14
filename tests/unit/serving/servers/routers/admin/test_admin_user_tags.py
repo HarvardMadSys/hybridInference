@@ -197,6 +197,25 @@ async def test_a_taken_name_is_a_conflict(client):
     assert response.status_code == 409
 
 
+async def test_updates_only_what_is_sent_and_null_clears_a_limit(client):
+    http, store = client
+    store.get_user_tag.side_effect = lambda name: _tag(name, max_concurrent_requests=4)
+    response = await http.patch(
+        "/admin/user-tags/unattended",
+        headers=AUTH,
+        json={"max_concurrent_requests": None, "auto_window_hours": 24},
+    )
+    assert response.status_code == 200, response.text
+    assert store.update_user_tag.await_args.args == (
+        "unattended",
+        {"max_concurrent_requests": None, "auto_window_hours": 24},
+    )
+    assert _audited(store, "user_tag.update")["details"] == {
+        "max_concurrent_requests": None,
+        "auto_window_hours": 24,
+    }
+
+
 async def test_an_update_checks_the_rule_against_the_saved_bounds(client):
     http, store = client
     store.get_user_tag.side_effect = lambda name: _tag(name, auto_window_hours=12)

@@ -155,6 +155,36 @@ class _BlockedStore:
         await self.gate.wait()
 
 
+async def test_spent_now_adds_the_costs_recorded_but_not_yet_written():
+    store = _BlockedStore()
+    ledger = SpendLedger(store)
+    ledger.record("u1", 0.5, api_key_id=7)
+    await asyncio.sleep(0)
+
+    check = _check(
+        ledger=ledger,
+        key_id=7,
+        key_budget_daily_usd=5.0,
+        key_spent_today_usd=1.0,
+        account_quota_monthly_usd=100.0,
+        account_spent_month_usd=20.0,
+    )
+    now = spent_now(check)
+
+    assert (now.account_spent_usd, now.account_spent_month_usd) == (3.0, 20.5)
+    assert (now.key_spent_today_usd, now.key_spent_month_usd) == (1.5, 0.5)
+    # The limits and what identifies the check are the gate's.
+    assert (now.account_quota_usd, now.key_budget_daily_usd, now.read_at) == (
+        10.0,
+        5.0,
+        check.read_at,
+    )
+    quota = with_billing(TOKENS, cost=0.25, check=now, now=NOW)["quota"]
+    assert (quota["scope"], quota["spent_usd"], quota["remaining_usd"]) == ("key", 1.75, 3.25)
+    store.gate.set()
+    assert await ledger.flush()
+
+
 def test_spent_now_reports_the_counters_as_read_when_the_ledger_fails(caplog):
     class _FailingLedger(SpendLedger):
         def recorded_costs(self, check):

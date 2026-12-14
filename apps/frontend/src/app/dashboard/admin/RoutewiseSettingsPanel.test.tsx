@@ -33,7 +33,7 @@ import type {
   RoutewiseSettingItem,
   RunRoutewiseProbeResponse,
 } from '@/lib/api/admin';
-import { chooseValue } from '@/test-utils/select';
+import { chooseOption, chooseValue } from '@/test-utils/select';
 
 const LIVE_ENDPOINT = 'minimax-fast:openrouter[minimax/highspeed]-api';
 const FRESH_NON_ROUTE_ENDPOINT = 'minimax-fast:openrouter[akashml]-api';
@@ -122,6 +122,41 @@ describe('RoutewiseSettingsPanel probe table', () => {
       expect(screen.getByText(LIVE_ENDPOINT)).toBeInTheDocument();
     });
     expect(screen.getByText(FRESH_NON_ROUTE_ENDPOINT)).toBeInTheDocument();
+  });
+
+  it('reloads probe samples with the newly selected endpoint', async () => {
+    const secondEndpoint = 'minimax-fast:second-provider-api';
+
+    render(
+      <RoutewiseSettingsPanel
+        modelId="minimax-fast"
+        endpoints={[
+          { endpointId: LIVE_ENDPOINT, label: 'live provider' },
+          { endpointId: secondEndpoint, label: 'second provider' },
+        ]}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(listRoutewiseProbeSamples).toHaveBeenCalledWith({
+        modelId: 'minimax-fast',
+        endpointId: undefined,
+        sinceSeconds: 86_400,
+        limit: 100,
+      });
+    });
+    vi.mocked(listRoutewiseProbeSamples).mockClear();
+
+    chooseOption('Endpoint', 'second provider');
+
+    await waitFor(() => {
+      expect(listRoutewiseProbeSamples).toHaveBeenCalledWith({
+        modelId: 'minimax-fast',
+        endpointId: secondEndpoint,
+        sinceSeconds: 86_400,
+        limit: 100,
+      });
+    });
   });
 
   it('ignores stale probe data and probe completion after the model changes', async () => {

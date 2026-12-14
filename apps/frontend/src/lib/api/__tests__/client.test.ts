@@ -103,6 +103,18 @@ describe('jsonOrThrow', () => {
     });
   });
 
+  it('classifies a non-JSON 504 (edge timeout HTML page) as TIMEOUT_ERROR, not NETWORK_ERROR', async () => {
+    const resp = new Response('<html>gateway timeout</html>', {
+      status: 504,
+      statusText: 'Gateway Timeout',
+      headers: { 'Content-Type': 'text/html' },
+    });
+    await expect(jsonOrThrow(resp)).rejects.toMatchObject({
+      code: 'TIMEOUT_ERROR',
+      statusCode: 504,
+    });
+  });
+
   it('still maps structured backend JSON errors by content', async () => {
     const resp = new Response(JSON.stringify({ error: { message: 'token expired' } }), {
       status: 401,

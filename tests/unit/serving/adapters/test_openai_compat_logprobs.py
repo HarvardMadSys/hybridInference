@@ -14,9 +14,11 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from pydantic import ValidationError
 
 from serving.adapters.base import ModelConfig
 from serving.adapters.openai_compat import OpenAICompatAdapter
+from serving.schemas import ChatCompletionRequest
 from serving.servers.routers.completions import _streaming_response_with_keepalive
 
 _TOKEN = {
@@ -126,3 +128,11 @@ async def test_a_buffered_stream_joins_the_logprobs_of_every_chunk():
     choice = json.loads(body)["choices"][0]
     assert choice["message"]["content"] == "Yes!"
     assert choice["logprobs"] == {"content": [_TOKEN, second]}
+
+
+@pytest.mark.unit
+def test_top_logprobs_is_capped_at_twenty():
+    message = [{"role": "user", "content": "hi"}]
+    assert ChatCompletionRequest(model="m", messages=message, top_logprobs=20).top_logprobs == 20
+    with pytest.raises(ValidationError):
+        ChatCompletionRequest(model="m", messages=message, top_logprobs=21)

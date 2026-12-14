@@ -263,6 +263,22 @@ async def test_ttft_clock_restarts_on_fallback_routing_chunk():
     assert obs_kwargs["total_latency_ms"] >= 10000
 
 
+@pytest.mark.asyncio
+async def test_a_row_served_by_its_first_upstream_gains_no_entry_ttft():
+    """A non-fallback routing chunk keeps the request-entry TTFT reference."""
+    cl_logger = MagicMock(spec=CompletionsLogger)
+    session = _make_session(completions_logger=cl_logger, start_time=time.time() - 10.0)
+    chunks = [
+        _routing_chunk("openai"),
+        _content_chunk("gpt-4", "hello", finish="stop"),
+    ]
+    await _consume(session.stream(_aiter(chunks)))
+
+    log_data = cl_logger.schedule_log.call_args.args[1]
+    assert log_data["ttft_ms"] >= 10000
+    assert "ttft_from_entry_ms" not in log_data["metadata"]
+
+
 def _adapter_final_chunk(provider: str) -> str:
     """Final chunk carrying the adapter's own ``_routing`` block, as openai_compat emits."""
     payload = {

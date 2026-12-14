@@ -502,6 +502,18 @@ def test_restore_check_names_what_it_could_not_remove(tmp_path, monkeypatch, cap
     assert "copy of the backup" in err
 
 
+def test_restore_check_refuses_before_restoring_when_the_disk_is_short(tmp_path, monkeypatch):
+    """Twice the database plus 1 GiB must be free where the scratch volume lives."""
+    args = arguments(tmp_path)
+    args.backup.write_bytes(b"private dump")
+    docker = FakeDocker(free_gib=5, database_bytes=3 << 30)
+    monkeypatch.setattr(ops, "command", docker)
+    with pytest.raises(ValueError, match=r"needs about 7\.0 GiB free .* 5\.0 GiB is free"):
+        ops.restore_check(args)
+    assert not any("pg_restore" in line for line in docker.lines())
+    assert any(line.startswith("docker volume rm") for line in docker.lines())
+
+
 def test_restore_check_measures_the_dump_when_the_database_is_not_running(tmp_path, monkeypatch):
     args = arguments(tmp_path)
     args.backup.write_bytes(b"x" * (3 << 20))

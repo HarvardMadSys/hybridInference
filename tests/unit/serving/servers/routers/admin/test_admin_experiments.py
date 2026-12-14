@@ -1229,6 +1229,34 @@ def _empty_summary(since: datetime, until: datetime, bucket_seconds: int) -> dic
     )
 
 
+async def test_a_summary_is_reused_briefly_and_starts_with_the_experiment(api):
+    experiment = _experiment()
+    api.seed(experiment)
+
+    async def summary(experiment_id, *, since, until, bucket_seconds, version):
+        return _empty_summary(since, until, bucket_seconds)
+
+    api.store.summary.side_effect = summary
+
+    first = await api.client.get(f"{PATH}/cand/summary", headers=ADMIN_TOKEN)
+    cached = await api.client.get(f"{PATH}/cand/summary", headers=ADMIN_TOKEN)
+    refreshed = await api.client.get(f"{PATH}/cand/summary?refresh=true", headers=ADMIN_TOKEN)
+    weekly = await api.client.get(f"{PATH}/cand/summary?hours=168", headers=ADMIN_TOKEN)
+
+    assert first.status_code == 200, first.text
+    assert cached.json() == first.json()
+    assert api.store.summary.await_count == 3
+    body = first.json()
+    assert (body["hours"], body["bucket_seconds"]) == (24, 3600)
+    assert body["declines"] == [{"reason": "in_flight_cap", "count": 3}]
+    assert body["counts"]["sampled"] == 0
+    assert body["success"]["ci95_low"] is None
+    # The experiment is an hour old: a day's window starts when it was created.
+    assert datetime.fromisoformat(body["since"]) == experiment.created_at
+    assert refreshed.json()["generated_at"] > first.json()["generated_at"]
+    assert weekly.json()["bucket_seconds"] == 21600
+
+
 async def test_results_can_be_read_for_one_version(api):
     api.seed(_experiment(version=3))
 

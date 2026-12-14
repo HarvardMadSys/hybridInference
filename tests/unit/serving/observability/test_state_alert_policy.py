@@ -9,22 +9,25 @@ a policy applied at startup is what the breaker and the health route use.
 from __future__ import annotations
 
 import asyncio
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from routing.endpoint_health import _ALERT_TASKS, _CircuitBreaker, _CircuitState
 from serving.observability.alert_config import (
+    AlertConfig,
     CircuitOpenStateChange,
     StateChange,
     StateChanges,
 )
+from serving.observability.alerts import reset_transition_state
 from serving.observability.state_alert_policy import (
     apply_state_change_policy,
     circuit_open_policy,
     db_disconnect_policy,
     reset_state_change_policy,
 )
+from serving.servers.routers.health import _ALERT_TASKS as health_alert_tasks, _test_store_health
 
 
 @pytest.fixture(autouse=True)
@@ -56,6 +59,13 @@ def test_defaults_match_the_config_models():
     assert db_disconnect_policy() == StateChange()
 
 
+def test_a_config_with_no_state_changes_block_still_yields_defaults():
+    # An alerts document with only ``rules:`` validates to the default
+    # container rather than None, so the apply path cannot install a null policy.
+    apply_state_change_policy(AlertConfig().state_changes)
+    assert circuit_open_policy().cooldown_sec == 300
+
+
 async def test_circuit_disabled_never_pages(monkeypatch):
     _trip_env(monkeypatch)
     apply_state_change_policy(StateChanges(circuit_open=CircuitOpenStateChange(enabled=False)))
@@ -68,3 +78,27 @@ async def test_circuit_disabled_never_pages(monkeypatch):
         await _drain_alert_tasks()
         fired = [call for call in mock_alert.await_args_list if call.kwargs.get("breached") is True]
         assert fired == []
+
+
+def _broken_store():
+    store = MagicMock()
+    store.health_check = AsyncMock(side_effect=RuntimeError("db unreachable"))
+    return store
+
+
+async def _settle_health_tasks() -> None:
+    if health_alert_tasks:
+        await asyncio.gather(*list(health_alert_tasks), return_exceptions=True)
+
+
+async def test_db_disconnect_uses_the_configured_cooldown(monkeypatch):
+    monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://x")
+    reset_transition_state()
+    apply_state_change_policy(StateChanges(db_disconnect=StateChange(cooldown_sec=900)))
+
+    with patch("serving.servers.routers.health.alert_on_transition", new=AsyncMock()) as mock_alert:
+        result = await _test_store_health(_broken_store(), None)
+        await _settle_health_tasks()
+
+    assert result["healthy"] is False
+    assert mock_alert.await_args.kwargs["cooldown_sec"] == 900

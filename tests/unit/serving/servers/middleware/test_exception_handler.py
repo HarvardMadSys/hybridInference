@@ -52,6 +52,31 @@ class TestExceptionHandlers:
     """Test exception handlers return consistent responses."""
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("path", "status", "error_code"),
+        [
+            pytest.param(
+                "/test/invalid-credentials", 401, "INVALID_CREDENTIALS", id="invalid-credentials"
+            ),
+            pytest.param("/test/duplicate-key", 409, "DUPLICATE_API_KEY", id="duplicate-api-key"),
+            pytest.param(
+                "/test/email-not-verified", 403, "EMAIL_NOT_VERIFIED", id="email-not-verified"
+            ),
+        ],
+    )
+    async def test_handler_returns_its_status_and_error_code(
+        self, app_with_handlers, path, status, error_code
+    ):
+        transport = ASGITransport(app=app_with_handlers)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.get(path)
+
+            assert response.status_code == status
+            data = response.json()
+            assert data["error_code"] == error_code
+            assert "timestamp" in data
+
+    @pytest.mark.asyncio
     async def test_raised_message_does_not_reach_the_body(self, app_with_handlers):
         """Whatever a raiser interpolates stays server-side.
 

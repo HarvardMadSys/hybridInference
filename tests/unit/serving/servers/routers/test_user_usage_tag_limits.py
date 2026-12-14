@@ -47,3 +47,31 @@ async def test_a_tag_quota_below_the_account_is_the_one_reported(monkeypatch):
     assert quota.remaining_today_usd == 3.5
     assert quota.monthly_limit_usd == 20.0
     assert quota.max_concurrency == 2
+
+
+async def test_without_tags_the_account_quota_is_reported_as_before(monkeypatch):
+    quota = await _usage(
+        monkeypatch,
+        {"user_id": "u1", "role": "free"},
+        {"quota_daily_cost_usd": Decimal("100"), "quota_monthly_cost_usd": Decimal("40")},
+    )
+    assert quota.daily_limit_usd == 100.0
+    assert quota.remaining_today_usd == 98.5
+    assert quota.monthly_limit_usd is None
+    assert quota.max_concurrency == 8
+
+
+async def test_a_tag_quota_above_the_account_changes_nothing(monkeypatch):
+    quota = await _usage(
+        monkeypatch,
+        {"user_id": "u1", "role": "free", TAG_QUOTA_DAILY_KEY: Decimal("500")},
+        {"quota_daily_cost_usd": None},
+    )
+    # An unset key quota is the 1000 USD default, which 500 tightens.
+    assert quota.daily_limit_usd == 500.0
+    quota = await _usage(
+        monkeypatch,
+        {"user_id": "u1", "role": "free", TAG_QUOTA_DAILY_KEY: Decimal("500")},
+        {"quota_daily_cost_usd": Decimal("100")},
+    )
+    assert quota.daily_limit_usd == 100.0

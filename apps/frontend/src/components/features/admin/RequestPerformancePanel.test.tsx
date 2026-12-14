@@ -402,6 +402,24 @@ describe('RequestPerformancePanel trends', () => {
 });
 
 describe('buildTrendPoints', () => {
+  it('carries a quiet bucket through as a gap rather than a zero', () => {
+    const points = buildTrendPoints(makeTrend().series[0]);
+
+    expect(points).toHaveLength(4);
+    // The quiet 10:00 bucket keeps its slot on the axis with null values, so the
+    // line breaks there instead of sloping across the gap.
+    expect(points[1]).toMatchObject({
+      ttft_p50: null,
+      ttft_p90: null,
+      tps_p50: null,
+      tps_p90: null,
+      requests: 0,
+    });
+    expect(points.map((p) => p.ttft_p50)).toEqual([200, null, 220, 4000]);
+    expect(points.map((p) => p.tps_p50)).toEqual([40, null, 39, 12]);
+    expect(points.map((p) => p.ttft_p90)).toEqual([400, null, 440, 8000]);
+  });
+
   it('labels each point with its bucket start time in English', () => {
     const points = buildTrendPoints(makeTrend().series[0]);
     const expected = new Date('2026-06-30T09:00:00.000Z').toLocaleTimeString('en-US', {

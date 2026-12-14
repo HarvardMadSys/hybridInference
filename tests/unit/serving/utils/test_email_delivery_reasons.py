@@ -20,6 +20,30 @@ from serving.config.settings import settings
 from serving.utils import delivery, email
 
 
+@pytest.fixture
+def unconfigured(monkeypatch):
+    for name, value in {
+        "email_provider": "smtp",
+        "smtp_host": "",
+        "smtp_user": "",
+        "smtp_password": "",
+        "cloudflare_account_id": "",
+        "cloudflare_email_api_token": "",
+    }.items():
+        monkeypatch.setattr(settings, name, value)
+
+
+def test_cloudflare_names_its_own_settings_and_ignores_blank_ones(unconfigured, monkeypatch):
+    monkeypatch.setattr(settings, "email_provider", "cloudflare")
+    monkeypatch.setattr(settings, "smtp_host", "smtp.example.org")  # not Cloudflare's
+    monkeypatch.setattr(settings, "cloudflare_email_api_token", "token")
+    monkeypatch.setattr(settings, "cloudflare_account_id", "   ")
+
+    assert email.email_configuration_problem() == (
+        "Cloudflare Email Sending needs CLOUDFLARE_ACCOUNT_ID."
+    )
+
+
 def test_an_extension_that_does_not_send_is_reported_without_guessing(monkeypatch):
     provider = delivery.EmailProvider(is_configured=lambda: True, send=Mock(return_value=False))
     monkeypatch.setattr(settings, "email_provider", "acme_mail")

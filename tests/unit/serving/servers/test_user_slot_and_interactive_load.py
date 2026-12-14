@@ -19,6 +19,7 @@ from serving.batch.interactive_load import InteractiveLoad
 from serving.servers import concurrency
 from serving.servers.auth import verify_api_key
 from serving.servers.concurrency import (
+    EXEMPT_MODEL_USER_CONCURRENCY_LIMIT,
     UserConcurrencyLimiter,
     canonical_model_id,
     enforce_user_concurrency,
@@ -73,6 +74,14 @@ async def _slot(user: dict[str, Any], model: str | None, resolver: Any = None) -
 
 
 # -- the slot decision --------------------------------------------------------
+
+
+async def test_exempt_model_takes_the_separate_budget_capped_at_64():
+    assert await _slot({"user_id": "u1"}, "exempt-model") == (
+        "u1:exempt",
+        EXEMPT_MODEL_USER_CONCURRENCY_LIMIT,
+    )
+    assert EXEMPT_MODEL_USER_CONCURRENCY_LIMIT == 64
 
 
 async def test_unknown_model_never_reaches_the_resolver():

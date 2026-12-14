@@ -193,6 +193,10 @@ async def test_aggregation_identifies_dbip_lite_and_required_attribution() -> No
     }
 
 
+def test_cache_defaults_to_four_entries() -> None:
+    assert GeoDemandCache().max_entries == 4
+
+
 @pytest.mark.asyncio
 async def test_cache_coalesces_concurrent_misses(monkeypatch) -> None:
     cache = GeoDemandCache(ttl_seconds=60)

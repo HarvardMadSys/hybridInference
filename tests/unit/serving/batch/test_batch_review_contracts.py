@@ -15,6 +15,30 @@ from serving.servers.routers import anthropic_messages
 from tests.fixtures.batch_dispatch import _body, _owner, _setup, _Upstream
 
 
+@pytest.mark.parametrize("status,retryable", [(400, False), (429, True), (503, True)])
+async def test_batch_preserves_native_json_error_status(monkeypatch, status, retryable):
+    """Native execution answers errors as values rather than raising HTTPException."""
+    app, services = _setup(_Upstream())
+    execute = AsyncMock(
+        return_value=anthropic_messages.MessagesError(
+            status=status, message="provider failed", error_type="api_error"
+        )
+    )
+    monkeypatch.setattr(anthropic_messages, "execute_messages", execute)
+    result = await dispatch.dispatch_item(
+        app=app,
+        services=services,
+        user_ctx=_owner(),
+        body=_body(),
+        batch_id="batch-review",
+        target="messages",
+    )
+    assert result.status_code == status
+    assert result.response is None
+    assert result.error is not None
+    assert result.retryable is retryable
+
+
 async def test_batch_pinned_messages_model_cannot_use_small_budget_reroute(monkeypatch):
     """Run actual Messages handler with Batch execution context and tiny budget."""
     upstream = _Upstream()

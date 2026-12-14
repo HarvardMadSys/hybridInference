@@ -94,6 +94,24 @@ afterEach(() => {
 });
 
 describe('a JSON document as fields', () => {
+  it('shows one field per value, each a simple string, under the setting', () => {
+    renderDocument();
+
+    const fields = within(screen.getByRole('group', { name: 'ALERT_RULES' }));
+    expect(fields.getAllByRole('textbox')).toHaveLength(6);
+    expect(field('models[0].id')).toHaveValue('example-chat');
+    expect(field('models[0].context_length')).toHaveValue('4096');
+    expect(field('models[0].supports_tools')).toHaveValue('false');
+    expect(field('models[0].supported_params')).toHaveValue('temperature, top_p');
+    expect(field('models[0].route[0].base_url')).toHaveValue('${EXAMPLE_UPSTREAM_BASE_URL}');
+    // What to type, where it is not plain text.
+    expect(field('models[0].context_length')).toHaveAccessibleDescription('number');
+    expect(field('models[0].supports_tools')).toHaveAccessibleDescription('true or false');
+    expect(field('models[0].supported_params')).toHaveAccessibleDescription('comma-separated');
+    expect(screen.getByRole('button', { name: 'Fields' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.queryByRole('textbox', { name: 'ALERT_RULES' })).not.toBeInTheDocument();
+  });
+
   it('saves the whole document, each value as its type, and an edit put back is no edit', () => {
     renderDocument();
 

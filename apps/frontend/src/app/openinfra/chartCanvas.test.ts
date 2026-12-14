@@ -38,6 +38,17 @@ describe('computeLayout', () => {
 describe('hoverAt', () => {
   const layout = computeLayout(SERIES, {}, FULL_WINDOW, 720, 180);
 
+  it('finds the nearest time with a point, and each series’ value there', () => {
+    // Two minutes in: series b has a point there too.
+    const x = (layout?.pad.l ?? 0) + (2 / 10) * (layout?.innerW ?? 0);
+    const hover = hoverAt(SERIES, layout, x + 3);
+    expect(hover?.t).toBe(T0 + 2 * MIN);
+    expect(hover?.rows).toEqual([
+      { label: 'a', color: '#000', v: 30 },
+      { label: 'b', color: '#000', v: 7 },
+    ]);
+  });
+
   it('leaves out a series with no point near that time', () => {
     const x = (layout?.pad.l ?? 0) + (8 / 10) * (layout?.innerW ?? 0);
     expect(hoverAt(SERIES, layout, x)?.rows.map((r) => r.label)).toEqual(['a']);

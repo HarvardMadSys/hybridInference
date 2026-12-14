@@ -24,6 +24,7 @@ import {
 } from '@/lib/api/admin';
 import { chooseOption } from '@/test-utils/select';
 import { SiteUpdatesTab } from './SiteUpdatesTab';
+import { uncontainedGrids } from './__tests__/layoutContainment';
 
 /** An unpublished feed entry, alone in the list. */
 const PRICING_NOTE: SiteUpdateItem = {
@@ -567,5 +568,27 @@ describe('SiteUpdatesTab', () => {
       await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
       expect(vi.mocked(deleteSiteUpdate).mock.calls).toEqual([['u2'], ['u2']]);
     });
+  });
+});
+
+describe('SiteUpdatesTab composer on a narrow screen', () => {
+  it('keeps a long title and a wide table in the preview inside the composer', async () => {
+    await renderPricingNote();
+    fireEvent.click(screen.getByRole('button', { name: 'New update' }));
+    const title = 'LongTitle'.repeat(40);
+    const cells = Array.from({ length: 6 }, () => 'X'.repeat(80));
+    const table = `| ${cells.map((_, i) => `c${i}`).join(' | ')} |\n|${'---|'.repeat(6)}\n| ${cells.join(' | ')} |`;
+    fireEvent.change(screen.getByLabelText('Title'), { target: { value: title } });
+    fireEvent.change(screen.getByLabelText('Body (Markdown)'), { target: { value: table } });
+
+    const composer = screen.getByRole('form', { name: 'New update' });
+    const preview = within(composer).getByRole('region', { name: 'Preview' });
+    const rendered = within(preview).getByRole('table');
+    // The strings are untouched…
+    expect(within(preview).getByText(title)).toBeInTheDocument();
+    expect(within(rendered).getAllByText('X'.repeat(80))).toHaveLength(6);
+    // …and nothing between them and the composer can grow past its width.
+    expect(uncontainedGrids(rendered, composer)).toEqual([]);
+    expect(uncontainedGrids(screen.getByLabelText('Title'), composer)).toEqual([]);
   });
 });

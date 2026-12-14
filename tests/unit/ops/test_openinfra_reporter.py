@@ -522,6 +522,11 @@ def test_an_idle_window_is_blank_on_both_engines():
     assert busy[0]["e2e_latency_avg_s"] == pytest.approx(3.0)
 
 
+def test_a_flush_sends_the_first_token_count_beside_its_mean(monkeypatch):
+    metrics = _vllm_flush(monkeypatch, _ONE_FINISHED)["sglang"][0]["metrics"]
+    assert (metrics["ttft_avg_s"], metrics["ttft_n"]) == (9.0, 1)
+
+
 def test_a_flush_that_drops_a_zero_time_to_first_token_drops_its_count(monkeypatch):
     """A window whose first tokens took no time gives no mean, and so nothing to weigh."""
     body = _vllm_flush(monkeypatch, (_vllm_finished(3), _vllm_finished(4)))

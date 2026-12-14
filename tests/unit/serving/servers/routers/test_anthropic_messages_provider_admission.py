@@ -331,3 +331,21 @@ async def test_an_openai_backed_offload_route_is_not_held_to_a_schema_it_never_s
 
     assert r.status_code == 200
     assert urls and urls[0].startswith(BACKUP_URL)
+
+
+@pytest.mark.asyncio
+async def test_count_tokens_still_answers_during_a_full_outage(
+    anthropic_test_client, anthropic_compat_router
+):
+    """count_tokens is computed locally, so an outage must not blind the client."""
+    adapter, _weight = anthropic_compat_router.routes[SINGLE_MODEL].adapters[0]
+    _open_circuit(anthropic_compat_router, adapter)
+
+    r = await anthropic_test_client.post(
+        "/v1/messages/count_tokens",
+        json={"model": SINGLE_MODEL, "messages": [{"role": "user", "content": "hi"}]},
+        headers=_auth(),
+    )
+
+    assert r.status_code == 200
+    assert r.json()["input_tokens"] > 0

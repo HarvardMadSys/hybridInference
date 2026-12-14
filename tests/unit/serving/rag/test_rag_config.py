@@ -19,6 +19,14 @@ from serving.rag.config import _repo_root_for, load_rag_settings
 from tests.fixtures.app_config_store import row
 
 
+def test_repo_root_survives_flattened_docker_layout():
+    # /app/serving/rag/config.py has exactly 4 parents; parents[4] would raise.
+    image_path = Path("/app/serving/rag/config.py")
+    assert len(image_path.parents) == 4
+    # Must not raise, and must fall back to the package dir.
+    assert _repo_root_for(image_path) == Path("/app/serving/rag")
+
+
 def test_repo_root_uses_parents4_in_repo_layout():
     repo_path = Path("/home/dev/hybridInference/apps/backend/serving/rag/config.py")
     assert _repo_root_for(repo_path) == Path("/home/dev/hybridInference")

@@ -131,6 +131,22 @@ async def test_a_batch_being_written_is_counted_once_in_the_meters():
     assert backend.counters[USER] == Decimal("0.25")
 
 
+async def test_a_running_request_that_cost_more_than_its_estimate_holds_the_difference():
+    from serving.utils import context as req_ctx
+
+    ledger, _backend = _ledger()
+    reservation, _ = await ledger.admit(_check(ledger), 0.30)
+    with req_ctx.push(**{req_ctx.SPEND_RESERVATION: reservation}):
+        ledger.record(USER, 0.20)
+        ledger.record(USER, 0.25)
+    assert reservation.cost() == Decimal("0.45")
+    assert ledger._local_extra(USER, None, None, reserved=False)[0] == pytest.approx(0.15)
+    # The gate's early check, which reads only the counters, holds all $0.45.
+    assert ledger._local_extra(USER, None, None, reserved=True)[0] == pytest.approx(0.45)
+    second, _ = await ledger.admit(_check(ledger), 1.0)
+    assert second.amount == Decimal("0.550000")  # $1 - $0.30 held - $0.15 above it
+
+
 async def test_a_cost_attributed_elsewhere_is_not_attached_to_the_reservation():
     from serving.utils import context as req_ctx
 
@@ -327,6 +343,46 @@ async def test_what_a_settlement_moved_into_the_counters_stays_known_for_a_momen
     assert len(ledger._landed) == 1 and extra(before) == pytest.approx(0.01)
 
 
+async def test_a_refused_reservation_stays_a_waiting_one_until_its_mark_is_answered(monkeypatch):
+    # The counters refused its cost, so its row is to be marked quarantined.
+    # Until that mark is answered the row is active at its estimate, and what
+    # the process holds must not assume otherwise: it goes on counting the part
+    # of the cost above the estimate, as while the reservation waited, and it
+    # sends the mark again until it gets an answer.
+    monkeypatch.setattr(shared_ledger, "_RETRY_FIRST_SECONDS", 0.01)
+    ledger, backend = _ledger()
+    reservation, _ = await ledger.admit(_check(ledger), 0.30)
+    with req_ctx.push(**{req_ctx.SPEND_RESERVATION: reservation}):
+        ledger.record(USER, 0.50)
+    backend.fail_settle = asyncpg.exceptions.NumericValueOutOfRangeError("numeric field overflow")
+    backend.fail_quarantine = ConnectionRefusedError("the database went away")
+    reservation.release()
+    deadline = time.monotonic() + 5
+    while backend.quarantine_calls < 2:  # sent again after it failed
+        assert time.monotonic() < deadline
+        await asyncio.sleep(0.005)
+    assert not await ledger.flush(0.05)  # and still owed
+
+    assert reservation.state == "queued"
+    assert ledger.holdings()["queued"] == 1 and ledger.holdings()["quarantined"] == 0
+    assert ledger._local_extra(USER, None, None, reserved=False)[0] == pytest.approx(0.20)
+    assert ledger._local_extra(USER, None, None, reserved=True)[0] == pytest.approx(0.50)
+    assert ledger.unwritten() == (pytest.approx(0.50), 1)
+    assert await ledger.close() is False  # not everything is sent
+
+    backend.fail_quarantine = None
+    ledger._closed = False
+    assert await ledger.flush(5)
+    assert reservation.state == "quarantined"
+    assert ledger.holdings()["quarantined"] == 1 and ledger.holdings()["queued"] == 0
+    # Its row holds it now; an admission that read the row still active gets
+    # the difference for a moment more.
+    assert ledger._local_extra(USER, None, None, reserved=False)[0] == 0
+    assert ledger._local_extra(USER, None, None, reserved=False, read_from=0.0)[0] == pytest.approx(
+        0.20
+    )
+
+
 @pytest.mark.parametrize(
     ("answer", "state", "held", "duplicates"),
     [
@@ -503,6 +559,31 @@ async def test_a_flush_tries_the_marks_at_once_and_then_at_the_shortest_back_off
     monkeypatch.setattr(shared_ledger, "_RETRY_FIRST_SECONDS", 0.01)
     assert await ledger.flush(2)
     assert second.state == "quarantined" and calls == 2
+
+
+async def test_a_mark_that_keeps_failing_starts_the_writer_only_when_it_is_due(monkeypatch):
+    # Owed and not yet due is nothing to write. Taken for something to write,
+    # it started the writer again the moment it finished, for as long as the
+    # mark kept failing.
+    monkeypatch.setattr(shared_ledger, "_RETRY_FIRST_SECONDS", 0.05)
+    ledger, backend = _ledger()
+    runs = 0
+    write_batch = ledger._write_batch
+
+    async def counted() -> None:
+        nonlocal runs
+        runs += 1
+        await write_batch()
+
+    monkeypatch.setattr(ledger, "_write_batch", counted)
+    backend.fail_quarantine = ConnectionRefusedError("the database is away")
+    stuck = await _refused(ledger, backend, "u-stuck", 0.50)
+    await asyncio.sleep(0.5)
+    # Tried when it was refused, then 0.05, 0.15 and 0.35 s later: the delay doubles.
+    assert 2 <= backend.quarantine_calls <= 5
+    assert runs <= backend.quarantine_calls + 2
+    assert stuck.state == "queued"
+    assert not await ledger.close()
 
 
 async def test_a_pass_over_the_marks_stops_after_a_few_failures(monkeypatch):

@@ -1010,6 +1010,33 @@ class ToolCallsOnlyAdapter(BaseAdapter):
         yield done_sentinel()
 
 
+class TrueEmptyTerminalAdapter(BaseAdapter):
+    """Adapter that ends after reasoning without content or tool calls."""
+
+    async def chat_completion(self, messages: list[dict[str, Any]], **params) -> dict[str, Any]:
+        return self.format_response(content="", model=self.config.id)
+
+    async def stream_chat_completion(
+        self, messages: list[dict[str, Any]], **params
+    ) -> AsyncGenerator[str, None]:
+        reasoning_chunk = {
+            "id": "chatcmpl-empty-terminal",
+            "object": "chat.completion.chunk",
+            "created": int(time.time()),
+            "model": self.config.id,
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {"reasoning_content": "I am thinking, but never answering."},
+                    "finish_reason": None,
+                }
+            ],
+        }
+        yield f"data: {json.dumps(reasoning_chunk)}\n\n"
+        yield make_final_usage_chunk(model=self.config.id, messages=messages, total_content="")
+        yield done_sentinel()
+
+
 class UpstreamStatusErrorAdapter(BaseAdapter):
     """Adapter that raises an upstream HTTP status during streaming."""
 
@@ -1156,6 +1183,51 @@ async def test_tool_calls_only_stream_is_not_classified_as_empty(
 
 
 @pytest.mark.asyncio
+async def test_true_empty_terminal_stream_logs_warning_and_db_empty_response(
+    monkeypatch, mock_log_store, caplog
+):
+    """Streams that end without content or tool calls should be classified as true empty output."""
+    app = _build_ttft_app(
+        "empty-terminal",
+        TrueEmptyTerminalAdapter(_mk_cfg("empty-terminal")),
+        mock_log_store,
+        monkeypatch,
+    )
+
+    transport = ASGITransport(app=app)
+    with caplog.at_level(logging.WARNING):
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            async with client.stream(
+                "POST",
+                "/v1/chat/completions",
+                json={
+                    "model": "empty-terminal",
+                    "messages": [{"role": "user", "content": "Hi"}],
+                    "stream": True,
+                },
+                headers={"X-Reasoning-Passthrough": "true"},
+            ) as resp:
+                assert resp.status_code == 200
+                lines = [line async for line in resp.aiter_lines() if line.startswith("data: ")]
+
+    assert any(
+        "no visible content or tool_calls" in record.getMessage() for record in caplog.records
+    )
+    # In passthrough mode, reasoning_content from upstream is visible
+    assert any(
+        "reasoning_content" in json.loads(line[6:])["choices"][0].get("delta", {})
+        for line in lines
+        if line not in {"data: [DONE]", "data: {}"} and json.loads(line[6:]).get("choices")
+    )
+
+    db_kwargs = await _wait_for_db_log_kwargs(mock_log_store)
+    assert db_kwargs is not None, "expected background DB logging to run"
+    response = db_kwargs["response"]
+    assert response["choices"][0]["message"]["content"] is None
+    assert "tool_calls" not in response["choices"][0]["message"]
+
+
+@pytest.mark.asyncio
 async def test_streaming_upstream_error_body_logged_to_db(monkeypatch, mock_log_store):
     """Streaming upstream HTTP errors should persist the upstream body for operators."""
     upstream_body = (
@@ -1194,6 +1266,54 @@ async def test_streaming_upstream_error_body_logged_to_db(monkeypatch, mock_log_
     assert "sk-secret" not in db_kwargs["error"]
     # What the client reads is the session's scrubbed message, never the raw body.
     assert "sk-secret" not in client_body
+
+
+@pytest.mark.asyncio
+async def test_streaming_upstream_client_error_returns_real_status(monkeypatch, mock_log_store):
+    """A 4xx the upstream answered before streaming reaches the client as that 4xx.
+
+    The case that paged a downstream gateway: a caller's malformed tool schema,
+    rejected by SGLang in ~100ms. As a 200 whose stream ends in an error frame
+    with no [DONE], a gateway in front read it as a truncated generation and
+    scored it against this endpoint; as a 400 it is a client error there too.
+    """
+    upstream_body = (
+        '{"object":"error","message":"Tool 0 function has invalid \'parameters\' '
+        "schema: 'string' is not of type 'object', 'boolean'\",\"type\":\"BadRequestError\","
+        '"param":null,"code":400}'
+    )
+    app = _build_ttft_app(
+        "bad-tools-model",
+        UpstreamStatusErrorAdapter(
+            _mk_cfg("bad-tools-model"), status_code=400, error_body=upstream_body
+        ),
+        mock_log_store,
+        monkeypatch,
+    )
+
+    transport = ASGITransport(app=app, raise_app_exceptions=False)
+    async with (
+        AsyncClient(transport=transport, base_url="http://test") as client,
+        client.stream(
+            "POST",
+            "/v1/chat/completions",
+            json={
+                "model": "bad-tools-model",
+                "messages": [{"role": "user", "content": "Hi"}],
+                "stream": True,
+            },
+        ) as resp,
+    ):
+        assert resp.status_code == 400
+        assert not resp.headers.get("content-type", "").startswith("text/event-stream")
+        body = json.loads(await resp.aread())
+
+    assert body["error"]["code"] == 400
+    # The upstream's own explanation survives, so the caller can fix the request.
+    assert "invalid 'parameters' schema" in body["error"]["message"]
+    db_kwargs = await _wait_for_db_log_kwargs(mock_log_store)
+    assert db_kwargs is not None
+    assert db_kwargs["status_code"] == 400
 
 
 # ===========================================================================

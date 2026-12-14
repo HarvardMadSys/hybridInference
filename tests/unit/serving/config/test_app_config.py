@@ -242,6 +242,30 @@ async def test_api_key_secret_is_not_generated_over_existing_api_keys(config_env
 
 
 @pytest.mark.asyncio
+async def test_an_invalid_stored_value_is_skipped_and_reported(config_env, monkeypatch) -> None:
+    monkeypatch.setenv("SMTP_PORT", "465")
+    get_settings.cache_clear()
+    store = FakeAppConfigStore(
+        [
+            row("SMTP_PORT", "not-a-port"),
+            row("SMTP_HOST", "mail.example"),
+            row("TRUSTED_PROXIES", "bogus"),
+        ]
+    )
+
+    await _boot(store)
+
+    settings = get_settings()
+    assert settings.smtp_port == 465  # the environment's value, not the bad row
+    assert settings.smtp_host == "mail.example"  # the rest still applies
+    assert settings.trusted_proxies == ""
+    entries = {entry["key"]: entry for entry in app_config.describe()["entries"]}
+    assert "integer" in entries["SMTP_PORT"]["invalid"]
+    assert "CIDR" in entries["TRUSTED_PROXIES"]["invalid"]
+    assert entries["SMTP_HOST"]["invalid"] is None
+
+
+@pytest.mark.asyncio
 async def test_values_that_satisfy_a_rule_together_all_apply(config_env) -> None:
     store = FakeAppConfigStore(
         [
@@ -641,6 +665,28 @@ async def test_describe_never_returns_a_secret(config_env, monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
+async def test_describe_types_values_and_names_their_source(config_env, monkeypatch) -> None:
+    monkeypatch.setenv("SMTP_PORT", "465")
+    store = FakeAppConfigStore(
+        [row("COOKIE_SECURE", "false"), row("ROUTING_AFFINITY_ENABLED", "0")]
+    )
+    await _boot(store)
+
+    entries = {entry["key"]: entry for entry in app_config.describe()["entries"]}
+    assert entries["COOKIE_SECURE"]["value"] is False
+    assert entries["COOKIE_SECURE"]["default"] is True
+    assert entries["ROUTING_AFFINITY_ENABLED"]["value"] is False
+    assert entries["SMTP_PORT"]["value"] == 465
+    assert entries["SMTP_PORT"]["source"] == "database"  # imported at boot
+    assert entries["SITE_DOCS_URL"]["source"] == "default"
+    assert entries["CORS_ALLOWED_ORIGINS"]["value"].startswith("http://localhost:3000,")
+    assert entries["SMTP_PASSWORD"]["setup"] is True
+    assert entries["COOKIE_SECURE"]["one_time"] is True
+    assert entries["SMTP_PORT"]["one_time"] is True  # by its category
+    assert entries["ROUTING_AFFINITY_ENABLED"]["one_time"] is False
+
+
+@pytest.mark.asyncio
 async def test_the_console_lists_delivery_settings_once_an_extension_offers_a_choice(
     config_env, sample_delivery
 ) -> None:
@@ -672,6 +718,38 @@ async def test_the_console_lists_a_setting_it_does_not_offer_while_it_needs_atte
 
 
 # --- writes ------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_update_stores_values_in_their_environment_form(config_env) -> None:
+    store = FakeAppConfigStore()
+    await _boot(store)
+
+    changes = await app_config.update(
+        {
+            "COOKIE_SECURE": False,
+            "ROUTING_AFFINITY_ENABLED": False,
+            "SMTP_PORT": 2525,
+            "CIRCUIT_COOLDOWN_SECONDS": 12.5,
+            "CORS_ALLOWED_ORIGINS": "https://a.example,https://b.example",
+            "SMTP_PASSWORD": "hunter2",
+        },
+        updated_by="admin@example.com",
+    )
+
+    assert store.rows["COOKIE_SECURE"].value == "false"
+    assert store.rows["ROUTING_AFFINITY_ENABLED"].value == "0"
+    assert store.rows["SMTP_PORT"].value == "2525"
+    assert store.rows["CIRCUIT_COOLDOWN_SECONDS"].value == "12.5"
+    assert store.rows["SMTP_PASSWORD"].secret
+    assert store.rows["SMTP_PASSWORD"].updated_by == "admin@example.com"
+    assert len(store.writes) == 1  # one transaction
+    # Live entries apply at once in this process.
+    assert get_settings().smtp_port == 2525
+    assert get_settings().cors_allowed_origins == ["https://a.example", "https://b.example"]
+    audit = {change.key: change.audit_details() for change in changes}
+    assert audit["SMTP_PASSWORD"] == {"key": "SMTP_PASSWORD", "changed": True}
+    assert audit["SMTP_PORT"] == {"key": "SMTP_PORT", "old_value": 587, "new_value": 2525}
 
 
 @pytest.mark.asyncio
@@ -1038,6 +1116,56 @@ async def test_values_that_would_break_sign_in_or_every_request_are_refused(
     assert excinfo.value.status_code == 400
     assert excinfo.value.detail == detail
     assert store.writes == []
+
+
+@pytest.mark.asyncio
+async def test_values_within_the_limits_are_accepted(config_env) -> None:
+    store = FakeAppConfigStore()
+    await _boot(store)
+
+    await app_config.update(
+        {
+            "JWT_ALGORITHM": "HS512",
+            "JWT_ACCESS_TOKEN_EXPIRE_MINUTES": 43_200,
+            "JWT_REFRESH_TOKEN_EXPIRE_DAYS": 3650,
+            "COOKIE_SAMESITE": "Strict",
+        },
+        updated_by="admin",
+    )
+
+    settings = get_settings()
+    assert settings.jwt_algorithm == "HS512"
+    assert settings.jwt_access_token_expire_minutes == 43_200
+    assert settings.cookie_samesite == "Strict"
+
+
+@pytest.mark.asyncio
+async def test_a_stored_value_outside_the_limits_is_reported_and_skipped(config_env) -> None:
+    """A row the registry refuses never applies: the environment or default does."""
+    import routing.prefill_load  # noqa: F401 — registers its listener
+    from serving.servers.routers import anthropic_messages
+
+    store = FakeAppConfigStore(
+        [
+            row("JWT_ALGORITHM", "HS265"),  # Settings alone would accept it
+            row("JWT_REFRESH_TOKEN_EXPIRE_DAYS", "10000000000"),
+            row("STREAM_MAX_IDLE_S", "0"),  # read through config_value
+            row("SITE_NAME", "Still applied"),
+        ]
+    )
+
+    await _boot(store)
+
+    settings = get_settings()
+    assert settings.jwt_algorithm == "HS256"
+    assert settings.jwt_refresh_token_expire_days == 30
+    assert app_config.config_value("STREAM_MAX_IDLE_S") is None
+    assert anthropic_messages._MAX_STREAM_IDLE == 240
+    assert app_config.config_value("SITE_NAME") == "Still applied"
+    entries = {entry["key"]: entry for entry in app_config.describe()["entries"]}
+    assert entries["JWT_ALGORITHM"]["invalid"] == "must be one of HS256, HS384, HS512"
+    assert entries["JWT_REFRESH_TOKEN_EXPIRE_DAYS"]["invalid"] == "must be at most 3650"
+    assert entries["STREAM_MAX_IDLE_S"]["invalid"] == "must be at least 1"
 
 
 # --- CORS origins: never one that admits every site ----------------------------
@@ -1415,6 +1543,26 @@ async def test_an_environment_value_never_beats_a_stored_row_through_a_rule(
         {"TRUST_PROXY_HEADERS": True, "TRUST_X_REAL_IP": True}, updated_by="admin"
     )
     assert _in_force_trust() == (True, False, True)
+
+
+@pytest.mark.asyncio
+async def test_a_refused_row_reports_the_value_in_force(config_env, monkeypatch) -> None:
+    monkeypatch.setenv("SMTP_PORT", "465")
+    get_settings.cache_clear()
+    store = FakeAppConfigStore([row("SMTP_PORT", "not-a-port"), row("JWT_ALGORITHM", "HS265")])
+
+    await _boot(store)
+
+    port = _entry("SMTP_PORT")
+    assert (port["value"], port["source"], port["environment_ignored"]) == (
+        465,
+        "environment",
+        False,
+    )
+    assert "integer" in port["invalid"]
+    algorithm = _entry("JWT_ALGORITHM")
+    assert (algorithm["value"], algorithm["source"]) == ("HS256", "default")
+    assert algorithm["invalid"] == "must be one of HS256, HS384, HS512"
 
 
 # --- phone authentication health ----------------------------------------------

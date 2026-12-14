@@ -21,6 +21,7 @@ from serving.config.lab_machines import (
     LabMachinesDocument,
     decode_document,
     encode_document,
+    is_valid_machine_id,
     validate_label,
     validate_status_url,
 )
@@ -36,6 +37,27 @@ def _store(*rows: object) -> MagicMock:
     store = MagicMock()
     store.get_setting = AsyncMock(side_effect=list(rows))
     return store
+
+
+@pytest.mark.parametrize(
+    ("value", "valid"),
+    [
+        ("gpu-a", True),
+        ("a", True),
+        ("0box", True),
+        ("a" * 32, True),
+        ("a" * 33, False),
+        ("-a", False),
+        ("GPU-A", False),
+        ("gpu_a", False),
+        ("gpu a", False),
+        ("", False),
+        (None, False),
+        (1, False),
+    ],
+)
+def test_machine_ids(value: object, valid: bool) -> None:
+    assert is_valid_machine_id(value) is valid
 
 
 def test_labels_are_trimmed_bounded_and_printable() -> None:

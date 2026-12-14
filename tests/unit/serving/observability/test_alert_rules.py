@@ -1,6 +1,7 @@
 """Tests for AlertEngine and individual rule classes."""
 
 import asyncio
+import contextlib
 import json
 import logging
 import time
@@ -96,6 +97,100 @@ async def _drain_until(_handler: AlertingLogHandler, mock_alert, timeout_iters: 
         if mock_alert.await_count > 0:
             break
         await asyncio.sleep(0.01)
+
+
+@contextlib.asynccontextmanager
+async def _running_failed_request_rate_engine(monkeypatch):
+    """Run an engine with only the failed-request-rate rule on; yield the handler and sink."""
+    monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://x")
+    alerts_module.reset_dedupe_state()
+
+    cfg = AlertConfig()
+    cfg.rules.failed_request_rate.window_sec = 60
+    cfg.rules.failed_request_rate.threshold_pct = 5.0
+    cfg.rules.failed_request_rate.min_samples = 10
+    cfg.rules.failed_request_rate.cooldown_sec = 1
+    cfg.rules.fivexx_rate.enabled = False
+    cfg.rules.p95_latency_per_provider.enabled = False
+    cfg.rules.auth_failure_spike.enabled = False
+    handler = AlertingLogHandler(maxsize=1000)
+    engine = AlertEngine(
+        handler=handler,
+        config=cfg,
+        scheduler=None,
+        op_store=None,
+        log_store=None,
+    )
+
+    with patch(
+        "serving.observability.alerts.alert_slack",
+        new=AsyncMock(),
+    ) as mock_alert:
+        await engine.start()
+        try:
+            yield handler, mock_alert
+        finally:
+            await engine.stop()
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        # A gateway-issued auth challenge (SPA token refresh, admin probe)
+        # carries no upstream attribution.
+        pytest.param(
+            {"status_code": 401, "provider": None, "path": "/admin/recent-requests"},
+            id="gateway-401",
+        ),
+        # The user asked for an unknown model.
+        pytest.param(
+            {
+                "status_code": 404,
+                "path": "/v1/chat/completions",
+                "client_error_kind": "model_not_found",
+            },
+            id="model-not-found-404",
+        ),
+    ],
+)
+async def test_failed_request_rate_ignores_gateway_issued_client_errors(monkeypatch, failure):
+    async with _running_failed_request_rate_engine(monkeypatch) as (handler, mock_alert):
+        # 19 OK + 3 of these = 13.6% would fire on the old >=400 predicate.
+        for _ in range(19):
+            handler.queue.put_nowait(_fake_record(200, path="/v1/chat/completions"))
+        for _ in range(3):
+            handler.queue.put_nowait(_fake_record(**failure))
+        for _ in range(20):
+            await asyncio.sleep(0.01)
+        assert mock_alert.await_count == 0
+
+
+@pytest.mark.parametrize(
+    ("status", "provider"),
+    [
+        # An upstream provider 404 (bad provider model id or endpoint) is a
+        # genuine provider/config regression.
+        pytest.param(404, "openai", id="upstream-404"),
+        # A provider-attributed 401 is a credential outage, not token-refresh
+        # churn: a local inference proxy once rejected the gateway's key on
+        # every request for an hour while 401 was blanket-excluded here.
+        pytest.param(401, "diffusiongemma", id="upstream-401"),
+    ],
+)
+async def test_failed_request_rate_counts_upstream_client_errors(monkeypatch, status, provider):
+    async with _running_failed_request_rate_engine(monkeypatch) as (handler, mock_alert):
+        # 19 OK + 3 upstream failures = 13.6% > 5% threshold.
+        for _ in range(19):
+            handler.queue.put_nowait(_fake_record(200, path="/v1/chat/completions"))
+        for _ in range(3):
+            handler.queue.put_nowait(
+                _fake_record(status, provider=provider, path="/v1/chat/completions")
+            )
+        await _drain_until(handler, mock_alert)
+        assert mock_alert.await_count >= 1
+        ctx = mock_alert.await_args.args[2]
+        assert str(status) in ctx["top_status_codes"]
+        assert provider in ctx["top_providers"]
 
 
 async def test_auth_failure_spike_fires(monkeypatch):

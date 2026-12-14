@@ -7,6 +7,7 @@ import {
   auditDetails,
   auditEvent,
   auditTarget,
+  changePercent,
   errorText,
   limitUse,
   memberName,
@@ -81,6 +82,14 @@ describe('figures', () => {
     // A limit of zero lets nothing through.
     expect(limitUse(0, 0)).toEqual({ percent: 100, tone: 'over' });
     expect(limitUse(12, null)).toBeNull();
+  });
+
+  it('compares with the period before only when there is one', () => {
+    expect(changePercent(94, 100)).toBe(-6);
+    expect(changePercent(150, 100)).toBe(50);
+    expect(changePercent(10, 0)).toBeNull();
+    expect(changePercent(10, null)).toBeNull();
+    expect(changePercent(10, undefined)).toBeNull();
   });
 });
 

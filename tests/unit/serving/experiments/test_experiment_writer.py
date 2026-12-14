@@ -41,6 +41,18 @@ class _Store:
             self.concurrent -= 1
 
 
+async def test_rows_are_written_one_at_a_time_in_order():
+    store = _Store()
+    writer = ResultWriter(store)
+    writer.start()
+    for n in range(5):
+        writer.put(_sample(n))
+    await writer.stop(timeout_s=2)
+    assert store.recorded == [f"shd_{n}" for n in range(5)]
+    assert store.max_concurrent == 1
+    assert (writer.written, writer.dropped, writer.unwritten) == (5, 0, 0)
+
+
 async def test_a_full_queue_drops_its_oldest_row():
     gate = asyncio.Event()
     store = _Store(gate=gate)

@@ -550,6 +550,33 @@ def _refused_for_stream_usage(response) -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_route_added_beside_hidden_reasoning_keeps_it_where_usage_is_asked(
+    reasoning_out_of_sight,
+):
+    """MiniMax asks for usage by default: the route is added, its reasoning still out of sight."""
+    client, op_store, route_executor, _fake_routewise, _verify_mock = reasoning_out_of_sight
+    op_store.list_provider_keys_full.return_value = ["minimax-db-key-1234567890"]
+
+    response = await client.post(
+        "/admin/routing/provider-route-candidates/minimax-fast",
+        json={
+            "capabilities": RUNTIME_CAPABILITIES,
+            "route_type": "on_demand",
+            "upstream_provider": "minimax",
+            "base_url": "https://api.minimax.io/v1",
+            "provider_model_id": "MiniMax-M2.5",
+            "weight": 1.0,
+        },
+        headers=AUTH,
+    )
+
+    assert response.status_code == 200, response.text
+    added = route_executor.routes["minimax-fast"].raw_adapters[-1][0].config
+    assert added.hides_reasoning is True
+    assert added.include_usage_in_stream is True
+
+
+@pytest.mark.asyncio
 async def test_a_route_moved_off_a_provider_that_asks_for_usage_keeps_asking_or_is_refused(
     reasoning_out_of_sight,
 ):
@@ -2960,6 +2987,45 @@ async def test_runtime_model_requests_follow_declared_capabilities(admin_client,
     assert [block["type"] for block in chat["messages"][0]["content"]] == ["text", "image_url"]
     assert [tool["function"]["name"] for tool in anthropic["tools"]] == ["read_file"]
     assert anthropic["max_tokens"] == 32000
+
+
+@pytest.mark.asyncio
+async def test_runtime_model_requests_hold_to_a_narrow_declaration(admin_client, monkeypatch):
+    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
+    op_store.get_provider_key_full.return_value = ("openrouter", "openrouter-db-key-1234567890")
+    response = await client.post(
+        "/admin/routing/provider-route-models",
+        json=_runtime_model_payload(
+            capabilities={
+                "context_length": 32768,
+                "max_output_length": 8192,
+                "input_modalities": ["text"],
+                "supports_tools": False,
+            }
+        ),
+        headers=AUTH,
+    )
+    assert response.status_code == 200, response.text
+    adapter = route_executor.routes["deepseek-v4-flash"].raw_adapters[0][0]
+    sent = _capture_upstream_payloads(adapter, monkeypatch)
+
+    await adapter.chat_completion(
+        [{"role": "user", "content": "hi"}],
+        tools=[
+            {
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            }
+        ],
+        max_tokens=32000,
+    )
+
+    (payload,) = sent
+    assert "tools" not in payload
+    assert payload["max_tokens"] == 8192
 
 
 @pytest.mark.asyncio
@@ -5477,6 +5543,33 @@ async def test_post_provider_route_candidate_rejects_route_type_provider_mismatc
 
 
 @pytest.mark.asyncio
+async def test_post_provider_route_candidate_rejects_provider_base_url_mismatch(admin_client):
+    client, op_store, _route_executor, fake_routewise, verify_mock = admin_client
+
+    response = await client.post(
+        "/admin/routing/provider-route-candidates/minimax-fast",
+        json={
+            "capabilities": RUNTIME_CAPABILITIES,
+            "route_type": "quota",
+            "upstream_provider": "chutes",
+            "base_url": "https://api.minimax.io/v1",
+            "provider_model_id": "MiniMax-M2.5",
+            "quota_limit": 5000,
+            "weight": 1,
+        },
+        headers=AUTH,
+    )
+
+    assert response.status_code == 422
+    assert response.json()["detail"] == (
+        "base_url host belongs to provider 'minimax', not 'chutes'"
+    )
+    verify_mock.assert_not_awaited()
+    op_store.upsert_provider_route_candidate.assert_not_awaited()
+    fake_routewise.refresh_route_table.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_delete_last_runtime_route_removes_whole_model(admin_client):
     client, op_store, route_executor, fake_routewise, _verify_mock = admin_client
     op_store.get_provider_key_full.return_value = ("openrouter", "openrouter-db-key-1234567890")
@@ -6537,6 +6630,39 @@ async def test_persisted_runtime_model_strategy_failure_never_publishes_fixed_ro
 # switch inert — and persisted overrides replay through the same path at every
 # boot, so the label would not survive a restart either.
 # ---------------------------------------------------------------------------
+
+
+def _relabelled_route_adapter(*, label: str = "local-a", upstream: str = "vllm"):
+    return _compat_adapter(
+        model_id="qwen-local",
+        provider=label,
+        endpoint_id="qwen-local:local-8002",
+        base_url="http://localhost:8002/v1",
+        provider_model_id="Qwen/Qwen3.6-35B-A3B-FP8",
+    ), upstream
+
+
+def test_preserve_route_semantics_keeps_a_models_yaml_provider_label():
+    adapter, upstream = _relabelled_route_adapter()
+    adapter.config.route_metadata = {
+        "provider_type": "on_demand",
+        "key_provider": upstream,
+        "route_provider": upstream,
+        "upstream_provider": upstream,
+    }
+    # What _prepare_route_update would have written before preservation runs.
+    cfg = {"provider": upstream, "route_metadata": dict(adapter.config.route_metadata)}
+
+    provider_routes._preserve_route_semantics(
+        cfg,
+        current_adapter=adapter,
+        upstream_provider=upstream,
+        route_id="qwen-local:local-8002",
+    )
+
+    assert cfg["provider"] == "local-a"
+    assert cfg["route_metadata"]["key_provider"] == "vllm"
+    assert cfg["route_metadata"]["upstream_provider"] == "vllm"
 
 
 def test_openrouter_pin_is_not_mistaken_for_an_analytics_label():
@@ -10041,6 +10167,59 @@ async def test_a_save_without_a_map_keeps_the_console_map_and_null_returns_to_ya
         YAML_EFFORT_MAP
     )
     assert _stored_capabilities(op_store) == four
+
+
+@pytest.mark.asyncio
+async def test_old_runtime_route_inherits_preset_and_admin_can_clear_only_effort(
+    admin_client, monkeypatch
+):
+    from serving.config import reasoning_effort_presets as presets
+
+    client, op_store, _route_executor, _routewise, _verify = admin_client
+    monkeypatch.setattr(presets, "_PRESETS", {})
+    # This row predates reasoning_effort_map and will not be rewritten.
+    row = _stored_runtime_row(FIRST_ROUTE, RUNTIME_CAPABILITIES)
+    presets.register_reasoning_effort_preset(
+        provider=row["provider"],
+        adapter_kind="openrouter",
+        provider_model_id=row["provider_model_id"],
+        base_url=row["base_url"],
+        label="Verified test preset",
+        effort_map=ROUTE_EFFORT_MAP,
+    )
+    restored = await _restore_runtime_rows(admin_client, [row])
+    adapter = restored[FIRST_ROUTE[0]]
+    assert provider_routes._declared_capabilities(adapter) == RUNTIME_CAPABILITIES
+
+    preview = await client.post(
+        "/admin/routing/reasoning-effort-preset",
+        json={key: row[key] for key in ("provider", "provider_model_id", "base_url")},
+        headers=AUTH,
+    )
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["reasoning_effort_map"] == ROUTE_EFFORT_MAP
+
+    path = f"/admin/routing/provider-route-capabilities/{row['model_id']}/{row['route_id']}"
+    # An older console can still edit other capabilities with no map.
+    four = {**RUNTIME_CAPABILITIES, "max_output_length": 4096}
+    inherited = await client.put(path, json=four, headers=AUTH)
+    assert inherited.status_code == 200, inherited.text
+    assert inherited.json()["reasoning_effort_source"] == "preset"
+    assert inherited.json()["reasoning_efforts_published"] == ["low", "high", "max"]
+    assert inherited.json()["capabilities"]["reasoning_effort_map"] == ROUTE_EFFORT_MAP
+
+    override = await client.put(path, json=_with_effort_map(four, YAML_EFFORT_MAP), headers=AUTH)
+    assert override.status_code == 200, override.text
+    assert override.json()["reasoning_effort_source"] == "override"
+    assert override.json()["reasoning_efforts_published"] == ["high"]
+
+    inherited = await client.put(path, json=_with_effort_map(four, None), headers=AUTH)
+    assert inherited.status_code == 200, inherited.text
+    assert inherited.json()["reasoning_effort_source"] == "preset"
+    assert inherited.json()["reasoning_efforts_published"] == ["low", "high", "max"]
+    assert inherited.json()["capabilities"]["max_output_length"] == 4096
+    stored = op_store.capability_rows[(row["model_id"], row["route_id"])]["capabilities"]
+    assert json.loads(stored) == four
 
 
 @pytest.mark.asyncio

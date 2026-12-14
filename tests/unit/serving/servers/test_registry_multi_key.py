@@ -11,6 +11,7 @@ import yaml
 from routing.routers import FixedRouter
 from serving.adapters import dynamic_keys
 from serving.servers.registry import (
+    ModelLoadReport,
     register_from_models_document,
     route_key_provider,
 )
@@ -232,6 +233,80 @@ def test_missing_single_api_key_raises_in_strict_mode(tmp_path, monkeypatch):
         register_models_file(router, yaml_path)
 
 
+def test_optional_route_skipped_when_key_unset(tmp_path, monkeypatch):
+    """An optional route with a blank env-backed key is dropped, not the model."""
+    monkeypatch.setenv("PRIMARY_KEY", "primary-key")
+    monkeypatch.delenv("STAGING_API_KEY", raising=False)
+
+    yaml_path = _write_yaml(
+        tmp_path,
+        """
+        models:
+          - id: glm-test
+            name: glm-test
+            provider: zai
+            base_url: https://api.example.com
+            route:
+              - kind: zai
+                weight: 1.0
+                base_url: https://api.example.com
+                api_keys:
+                  - ${PRIMARY_KEY}
+              - kind: openai_compat
+                weight: 0.01
+                optional: true
+                base_url: https://staging.example.com/v1
+                api_keys:
+                  - ${STAGING_API_KEY}
+        """,
+    )
+
+    router = FixedRouter()
+    register_models_file(router, yaml_path)
+
+    # Model survives with only the primary route; the optional staging route
+    # is skipped rather than dropping the whole model.
+    adapters = router.routes["glm-test"].adapters
+    assert len(adapters) == 1
+    assert adapters[0][0].config.api_keys == ["primary-key"]
+
+
+def test_optional_route_included_when_key_set(tmp_path, monkeypatch):
+    """An optional route is registered normally once its key resolves."""
+    monkeypatch.setenv("PRIMARY_KEY", "primary-key")
+    monkeypatch.setenv("STAGING_API_KEY", "staging-key")
+
+    yaml_path = _write_yaml(
+        tmp_path,
+        """
+        models:
+          - id: glm-test
+            name: glm-test
+            provider: zai
+            base_url: https://api.example.com
+            route:
+              - kind: zai
+                weight: 1.0
+                base_url: https://api.example.com
+                api_keys:
+                  - ${PRIMARY_KEY}
+              - kind: openai_compat
+                weight: 0.01
+                optional: true
+                base_url: https://staging.example.com/v1
+                api_keys:
+                  - ${STAGING_API_KEY}
+        """,
+    )
+
+    router = FixedRouter()
+    register_models_file(router, yaml_path)
+
+    adapters = router.routes["glm-test"].adapters
+    assert len(adapters) == 2
+    assert adapters[1][0].config.api_keys == ["staging-key"]
+
+
 def _clear_setting(name: str) -> None:
     """Store an empty row for *name*, as an administrator clearing it does."""
     from serving.config import app_config
@@ -264,6 +339,26 @@ def _clear_numbered_zai_settings(monkeypatch) -> None:
         monkeypatch.delenv(f"ZAI_API_KEY{index}", raising=False)
 
 
+def test_cleared_provider_key_setting_falls_back_to_the_providers_other_keys(tmp_path, monkeypatch):
+    """A key an administrator cleared is gone, not missing: the model stays.
+
+    Removing an env key on the Keys tab stores an empty row while the
+    environment may still hold the secret. The route then serves on the
+    provider's remaining key settings (and Keys-tab keys added at boot).
+    """
+    _clear_numbered_zai_settings(monkeypatch)
+    monkeypatch.setenv("ZAI_API_KEY", "removed-but-still-in-env")
+    monkeypatch.setenv("ZAI_API_KEY3", "numbered-survivor")
+    _clear_setting("ZAI_API_KEY")
+
+    router = FixedRouter()
+    register_models_file(router, _write_yaml(tmp_path, _ZAI_SINGLE_KEY_YAML))
+
+    cfg = router.routes["glm-test"].adapters[0][0].config
+    assert cfg.api_key is None
+    assert cfg.api_keys == ["numbered-survivor"]
+
+
 @pytest.mark.parametrize(
     "shared_db_key_providers",
     [frozenset({"zai"}), None],
@@ -294,6 +389,75 @@ def test_cleared_provider_key_setting_with_no_other_setting_registers_keyless(
     assert adapter.config.api_key is None
     assert adapter.config.api_keys is None
     assert hasattr(adapter, "add_runtime_key")
+
+
+def test_cleared_setting_leaving_no_key_anywhere_skips_the_model(monkeypatch, caplog):
+    """A route nothing would give a key is not registered: a dead endpoint.
+
+    The provider has no other key setting and no Keys-tab key, which is also
+    what an empty value saved on the Settings tab for its last key leads to.
+    """
+    _clear_numbered_zai_settings(monkeypatch)
+    monkeypatch.setenv("ZAI_API_KEY", "removed-but-still-in-env")
+    _clear_setting("ZAI_API_KEY")
+    report = ModelLoadReport()
+
+    router = FixedRouter()
+    with caplog.at_level("WARNING"):
+        register_from_models_document(
+            router,
+            yaml.safe_load(textwrap.dedent(_ZAI_SINGLE_KEY_YAML)),
+            continue_on_missing_env=True,
+            report=report,
+            shared_db_key_providers=frozenset({"deepseek"}),
+        )
+
+    assert "glm-test" not in router.routes
+    assert report.skipped_models == {"glm-test": []}
+    assert "ZAI_API_KEY" in report.unset_env_vars
+    assert "Skipping route 1 (kind=zai) of model glm-test: ZAI_API_KEY was cleared" in caplog.text
+
+    with pytest.raises(ValueError, match="lost its key"):
+        register_from_models_document(
+            FixedRouter(),
+            yaml.safe_load(textwrap.dedent(_ZAI_SINGLE_KEY_YAML)),
+            shared_db_key_providers=frozenset(),
+        )
+
+
+def test_keyless_cleared_route_is_dropped_beside_a_route_that_still_serves(monkeypatch):
+    """Only the dead route goes; the model keeps its other route."""
+    _clear_numbered_zai_settings(monkeypatch)
+    monkeypatch.setenv("ZAI_API_KEY", "removed-but-still-in-env")
+    monkeypatch.setenv("FALLBACK_KEY", "fallback-live")
+    _clear_setting("ZAI_API_KEY")
+    document = yaml.safe_load(
+        textwrap.dedent(
+            """
+            models:
+              - id: glm-test
+                name: glm-test
+                provider: zai
+                base_url: https://api.example.com
+                route:
+                  - kind: zai
+                    weight: 1.0
+                    base_url: https://api.example.com
+                    api_key: ${ZAI_API_KEY}
+                  - kind: openai_compat
+                    weight: 0.5
+                    base_url: https://fallback.example.com/v1
+                    api_key: ${FALLBACK_KEY}
+            """
+        )
+    )
+
+    router = FixedRouter()
+    register_from_models_document(router, document, shared_db_key_providers=frozenset())
+
+    adapters = router.routes["glm-test"].adapters
+    assert len(adapters) == 1
+    assert adapters[0][0].config.api_key == "fallback-live"
 
 
 @pytest.mark.parametrize(
@@ -370,3 +534,34 @@ def test_cleared_setting_outside_the_providers_key_settings_is_still_missing(tmp
     with pytest.raises(ValueError, match="was cleared"):
         register_models_file(router, yaml_path)
     assert "glm-test" not in router.routes
+
+
+def test_cleared_entry_beside_a_live_one_is_just_dropped(tmp_path, monkeypatch):
+    """A route that still lists a configured key keeps exactly that key."""
+    _clear_numbered_zai_settings(monkeypatch)
+    monkeypatch.setenv("ZAI_API_KEY", "removed-but-still-in-env")
+    monkeypatch.setenv("ZAI_API_KEY2", "listed-survivor")
+    monkeypatch.setenv("ZAI_API_KEY3", "unlisted-numbered")
+    _clear_setting("ZAI_API_KEY")
+    yaml_path = _write_yaml(
+        tmp_path,
+        """
+        models:
+          - id: glm-test
+            name: glm-test
+            provider: zai
+            base_url: https://api.example.com
+            route:
+              - kind: zai
+                weight: 1.0
+                base_url: https://api.example.com
+                api_keys:
+                  - ${ZAI_API_KEY}
+                  - ${ZAI_API_KEY2}
+        """,
+    )
+
+    router = FixedRouter()
+    register_models_file(router, yaml_path)
+
+    assert router.routes["glm-test"].adapters[0][0].config.api_keys == ["listed-survivor"]

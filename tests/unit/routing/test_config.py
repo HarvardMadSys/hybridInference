@@ -62,3 +62,17 @@ def test_an_orphaned_entry_is_warned_about_once(caplog):
         if "unset/blank endpoint" in r.getMessage()
     ]
     assert lines == [("WARNING", False), ("DEBUG", False), ("DEBUG", False), ("WARNING", True)]
+
+
+@pytest.mark.unit
+def test_a_deployment_on_a_registered_default_is_kept(tmp_path, monkeypatch):
+    """It used to expand to "" and be dropped as unset, though the console shows it set."""
+    monkeypatch.delenv("CHUTES_BASE_URL", raising=False)
+    yaml_path = tmp_path / "routing.yaml"
+    yaml_path.write_text(
+        "remote_deployment:\n  - endpoint: ${CHUTES_BASE_URL}\n    models:\n      - glm-4.7\n"
+    )
+
+    cfg = load_routing_config(yaml_path)
+
+    assert [d.endpoint for d in cfg.remote_deployment] == ["https://llm.chutes.ai/v1"]

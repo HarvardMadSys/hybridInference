@@ -33,6 +33,10 @@ from serving.servers.hybrid_composition import HybridFixedRouterFactory, local_e
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
 
+#: The real load-aware draw, captured before any fixture replaces it: the tests
+#: that want the draw pinned do not want it pinned for the tests that assert on
+#: the draw itself.
+_REAL_SELECT_INDEX = PrefillLoadTracker.select_index
 
 _MODEL_ID = "compose-model"
 _MESSAGES = [{"role": "user", "content": "hello"}]
@@ -591,6 +595,41 @@ async def test_affinity_cannot_override_a_planned_target(
     assert response["_routing"]["endpoint_id"] == f"{_MODEL_ID}:local-11500"
     assert first_local.chat_calls == 1
     assert second_local.chat_calls == 1
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_policy_draw_uses_the_request_prefill_estimate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The draw that names the preferred domain is prefill-aware.
+
+    A local replica already carrying a large prefill must be steered away from,
+    which is what the estimate is for. Dropping it made every request look like a
+    zero-token one, so a second long request landed on the replica the first was
+    still prefilling.
+    """
+    monkeypatch.setattr(PrefillLoadTracker, "select_index", _REAL_SELECT_INDEX)
+    monkeypatch.setattr("routing.routers.random.random", lambda: 0.0)
+
+    local = _adapter(_LOCAL_ENDPOINT, provider="local", base_url=_LOCAL_URL)
+    remote = _adapter(_CLOUD_ENDPOINT, provider="zai", base_url="https://api.zai.example/v1")
+    shared = _shared_router(local, remote)
+    shared._prefill_load = PrefillLoadTracker(elephant_tokens=10, elephant_limit=1)
+    router = _registry(shared).get_router(_MODEL_ID)
+    assert isinstance(router, HybridRouter)
+
+    existing = shared.prefill_load.acquire(_LOCAL_ENDPOINT, 100)
+    try:
+        response = await router.chat_completion(
+            _MODEL_ID,
+            [{"role": "user", "content": "word " * 100}],
+            request_id="prefill",
+        )
+    finally:
+        shared.prefill_load.release(existing)
+
+    assert response["_routing"]["endpoint_id"] == _CLOUD_ENDPOINT
 
 
 @pytest.mark.unit

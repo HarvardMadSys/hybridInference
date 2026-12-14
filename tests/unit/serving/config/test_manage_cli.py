@@ -57,6 +57,17 @@ def test_set_works_while_an_unrelated_environment_value_is_invalid(
     assert "Refused: TRUSTED_PROXIES: trusted_proxies entry" in capsys.readouterr().err
 
 
+def test_set_stores_a_value_parsed_by_its_type(store, capsys) -> None:
+    assert manage.main(["set", "SMTP_PORT", "2525"]) == 0
+
+    stored = store.rows["SMTP_PORT"]
+    assert stored.value == "2525"
+    assert stored.updated_by == "cli"
+    out = capsys.readouterr().out
+    assert "SMTP_PORT=2525" in out
+    assert "within 10 seconds" in out
+
+
 def test_set_writes_a_switch_in_its_stored_form(store) -> None:
     assert manage.main(["set", "ROUTING_AFFINITY_ENABLED", "false"]) == 0
     assert store.rows["ROUTING_AFFINITY_ENABLED"].value == "0"

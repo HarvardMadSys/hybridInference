@@ -29,6 +29,18 @@ if TYPE_CHECKING:
 
 
 @pytest.mark.unit
+def test_the_verdict_is_still_advisory():
+    """Guard the premise of every log line below: nothing gates on _status."""
+    monitor = HealthMonitor(timeout_s=2, interval_s=60)
+    monitor._record("http://gpu-1:8000/v1", healthy=False)
+
+    assert monitor.is_healthy("http://gpu-1:8000/v1") is False
+    # An endpoint the prober has never reached on is assumed healthy, which is
+    # what makes an empty _status indistinguishable from an all-healthy fleet.
+    assert monitor.is_healthy("http://never-probed:8000/v1") is True
+
+
+@pytest.mark.unit
 def test_a_failing_endpoint_logs_once_not_once_per_probe(caplog):
     monitor = HealthMonitor(timeout_s=2, interval_s=60)
 

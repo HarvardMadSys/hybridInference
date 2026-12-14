@@ -34,6 +34,7 @@ import {
   pickerOrder,
   versionFromParam,
   versionOptions,
+  windowFromParam,
 } from './ExperimentResultsTab';
 
 const RESULTS_PATH = '/dashboard/admin/experiments/results';
@@ -103,6 +104,15 @@ describe('pickerOrder', () => {
 });
 
 describe('windowFromParam and versionFromParam', () => {
+  it('reads the windows the window control names, and the default for anything else', () => {
+    expect(windowFromParam('1h')).toBe(1);
+    expect(windowFromParam('7d')).toBe(168);
+    expect(windowFromParam('30d')).toBe(720);
+    expect(windowFromParam(null)).toBe(24);
+    expect(windowFromParam('168')).toBe(24);
+    expect(windowFromParam('bogus')).toBe(24);
+  });
+
   it('reads a positive whole version, and every version for anything else', () => {
     expect(versionFromParam('3')).toBe(3);
     for (const value of [null, '', '0', '-1', '2.5', 'abc', '9007199254740993']) {
@@ -145,6 +155,32 @@ describe('ExperimentResultsTab', () => {
 
   afterEach(() => {
     cleanup();
+  });
+
+  it('shows the running experiment when the address names none', async () => {
+    render(<ExperimentResultsTab />);
+
+    expect(await screen.findByRole('heading', { name: 'Results: Router lab' })).toBeInTheDocument();
+    expect(screen.getByRole('combobox', { name: 'Experiment' })).toHaveTextContent('Router lab');
+    expect(screen.getByText(/The user's request against its shadow/)).toHaveTextContent(
+      "The user's request against its shadow, sent to lab-router (its router), for 5% of the requests to glm-4.7 from Chat completions.",
+    );
+    expect(screen.getByText('Engine')).toBeInTheDocument();
+    expect(windowButton('24h')).toHaveAttribute('aria-pressed', 'true');
+    expect(await screen.findByRole('region', { name: 'Comparison' })).toBeInTheDocument();
+    expect(getExperimentSummary).toHaveBeenCalledWith('router-lab', {
+      hours: 24,
+      version: null,
+      refresh: false,
+    });
+    await waitFor(() =>
+      expect(listExperimentPairs).toHaveBeenCalledWith(
+        'router-lab',
+        expect.objectContaining({ hours: 24, version: null, outcome: 'all' }),
+      ),
+    );
+    // Showing the default changes nothing in the address.
+    expect(nav.replace).not.toHaveBeenCalled();
   });
 
   it('opens the experiment, window and version the address names, and says when that version is not the current one', async () => {

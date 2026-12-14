@@ -52,6 +52,7 @@ from serving.adapters.anthropic_translator import OPENAI_USAGE_SINK_KEY
 from serving.adapters.base import ModelConfig
 from serving.adapters.dispatch_watch import (
     DECODE_TIME_BOUND,
+    DEFAULT_HIDDEN_REASONING_RATE,
     HIDDEN_REASONING_RATE_SETTING,
     OUTPUT_CAP_BOUND,
     DispatchRecord,
@@ -455,6 +456,27 @@ async def test_messages_cut_without_thinking_keeps_the_estimate(gateway, monkeyp
 # --- Claude on the chat surfaces --------------------------------------------------
 
 
+async def test_responses_cut_after_claude_thinking_bills_the_max_tokens_sent(gateway, monkeypatch):
+    sent = _anthropic_upstream(monkeypatch, [MESSAGE_START, *OMITTED, *ANSWER_FRAMES])
+
+    body = {
+        "model": CLAUDE,
+        "input": QUESTION[0]["content"],
+        "stream": True,
+        "store": False,
+        "max_output_tokens": 1800,
+    }
+    await _leave_after(gateway, "/v1/responses", body, MARKER)
+    charged = await gateway.charged()
+
+    assert sent[0]["max_tokens"] == 1800
+    (row,) = gateway.rows
+    assert row["status_code"] == 499
+    assert row["usage"]["completion_tokens"] == 1800
+    assert row["metadata"]["usage_output_floor"] == 1800
+    assert charged == pytest.approx(_billed(row))
+
+
 def _broken(*_args: Any, **_kwargs: Any) -> Any:
     raise RuntimeError("floor broke")
 
@@ -834,6 +856,35 @@ async def test_a_route_that_reasons_unasked_arms_the_floor(
 
 # --- a MiniMax route's stripped thinking --------------------------------------------------
 
+#: What the model thought, inside <think> in its content: billed as output upstream.
+THINKING_TEXT = "Let me carefully reason about X step by step. " * 300
+
+
+def _minimax_frames() -> list[str]:
+    """The think block, over many frames that split its tags, then the answer."""
+    block = "<think>" + THINKING_TEXT + "</think>"
+    frames = [_chunk({"role": "assistant", "content": ""})]
+    frames += [_chunk({"content": block[i : i + 401]}) for i in range(0, len(block), 401)]
+    return [*frames, _chunk({"content": ANSWER}), _chunk({"content": MARKER + "\n"})]
+
+
+async def test_minimax_asked_to_reason_bills_the_larger_of_floor_and_thinking(gateway, monkeypatch):
+    """Asked for an effort, the floor applies too; the stripped text still counts toward the estimate."""
+    gateway.minimax.config.supported_params = ["max_tokens", "stream", "reasoning_effort"]
+    gateway.minimax.config.reasoning_efforts = ["low", "high"]
+    _reasoner_upstream(monkeypatch, gateway.minimax, _minimax_frames())
+
+    body = {"model": MINIMAX, "messages": QUESTION, "stream": True, "reasoning_effort": "high"}
+    await _leave_after(gateway, "/v1/chat/completions", body, MARKER, seconds=0.5)
+    await gateway.charged()
+
+    (row,) = gateway.rows
+    stripped = estimate_text_tokens(ANSWER + MARKER + "\n") + estimate_text_tokens(THINKING_TEXT)
+    assert stripped > 0.5 * DEFAULT_HIDDEN_REASONING_RATE
+    assert row["usage"]["completion_tokens"] == stripped
+    # The time bound was below the estimate: no floor is what it was billed at.
+    assert "usage_output_floor" not in row["metadata"]
+
 
 # --- a hedged race -----------------------------------------------------------------------
 
@@ -1008,6 +1059,30 @@ GEMINI_PATHS = pytest.mark.parametrize(
     ],
     ids=["chat", "messages"],
 )
+
+
+@GEMINI_PATHS
+async def test_gemini_usage_without_an_answer_count_bills_the_relayed_answer(gateway, path, body):
+    """A frame's metadata may count only the prompt: the answer relayed is still billed."""
+    prompt_only = {"promptTokenCount": 900, "totalTokenCount": 900}
+    _gemini_serves(
+        gateway.gemini,
+        [_gemini_frame(STORY, prompt_only), _gemini_frame(MARKER + "\n", prompt_only)],
+    )
+
+    await _leave_after(gateway, path, body, MARKER)
+    charged = await gateway.charged()
+
+    (row,) = gateway.rows
+    assert row["status_code"] == 499
+    assert row["usage"]["prompt_tokens"] == 900  # the upstream's own count
+    relayed = estimate_text_tokens(STORY + MARKER + "\n")
+    assert row["usage"]["completion_tokens"] == relayed > 400
+    assert row["metadata"]["usage_estimated"] is True
+    assert charged == pytest.approx(_billed(row))
+    assert charged == pytest.approx(
+        float(calculate_cost({"prompt_tokens": 900, "completion_tokens": relayed}, row["pricing"]))
+    )
 
 
 @GEMINI_PATHS

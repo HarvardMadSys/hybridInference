@@ -50,6 +50,10 @@ def test_problems_never_quote_the_line():
         assert secret.decode() not in message
 
 
+def test_a_crlf_line_is_one_object():
+    assert cp.parse_line(b'{"custom_id": "a"}\r', 3) == {"custom_id": "a"}
+
+
 def test_only_undeclared_fields_are_unsupported_and_free_form_json_is_not_entered():
     body = {
         "model": "m",

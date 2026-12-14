@@ -8,16 +8,20 @@ slot until the stream cap, an hour by default.
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from typing import Any
 
 import pytest
 from fastapi import FastAPI, Header
 from httpx import ASGITransport, AsyncClient
+from starlette.requests import Request
 
 from serving.batch import config as batch_config_module, delivery
 from serving.servers.auth import verify_batch_management_identity
 from serving.servers.deps import AppServices, get_current_user
 from serving.servers.routers import batch_console, batches, files
+from serving.servers.streaming_response import SEND_PART_BYTES
 from tests.fixtures.batch_downloads import OWNER, SlowBatchStore, SlowFileStore
 
 RENDERED = [
@@ -93,4 +97,76 @@ async def test_a_download_past_the_owners_slots_is_a_429_with_retry_after(app):
     # Downloads that ran took their leases where the refused ones were counted.
     assert len([lease for lease in leases if lease.get("batch_id")]) == len(RENDERED)
     # Every download gave its slot back as its response ended.
+    assert dict(delivery._downloads) == {}
+
+
+def _scope() -> dict[str, Any]:
+    return {
+        "type": "http",
+        "asgi": {"spec_version": "2.3"},
+        "method": "GET",
+        "path": "/v1/files/file-output/content",
+        "headers": [],
+        "query_string": b"",
+    }
+
+
+async def _connected() -> dict[str, Any]:
+    """An ASGI ``receive`` whose client never goes away."""
+    await asyncio.Event().wait()
+    return {"type": "http.disconnect"}
+
+
+@pytest.mark.parametrize(
+    ("floor", "grace", "ended"),
+    [
+        (32 * 1024 * 1024, 0.05, True),
+        (320 * 1024, 0.05, False),
+        (32 * 1024 * 1024, 5.0, False),
+    ],
+    ids=["floor-above-the-client", "floor-below-the-client", "grace-longer-than-the-download"],
+)
+@pytest.mark.asyncio
+async def test_a_client_reading_below_the_minimum_rate_ends_its_download_and_frees_its_slot(
+    monkeypatch, caplog, floor, grace, ended
+):
+    """The same client, taking a 64 KiB part every 20 ms (about 3 MiB/s), under three settings."""
+    monkeypatch.setattr(delivery, "_downloads", delivery.Counter())
+    monkeypatch.setattr(files, "DOWNLOAD_MIN_BYTES_PER_SECOND", floor)
+    monkeypatch.setattr(files, "DOWNLOAD_RATE_GRACE_SECONDS", grace)
+    parts = 8
+    payload = b"x" * (parts * SEND_PART_BYTES)
+    closed: list[bool] = []
+
+    async def body():
+        try:
+            yield payload
+        finally:
+            closed.append(True)
+
+    scope = _scope()
+    response = files.jsonl_download(Request(scope), body(), headers={}, owner=OWNER)
+    sent: list[dict[str, Any]] = []
+
+    async def send(message: dict[str, Any]) -> None:
+        if message["type"] == "http.response.body":
+            await asyncio.sleep(0.02)
+        sent.append(message)
+
+    with caplog.at_level(logging.WARNING):
+        await asyncio.wait_for(response(scope, _connected, send), timeout=5)
+
+    bodies = [message for message in sent if message["type"] == "http.response.body"]
+    events = [getattr(record, "event", None) for record in caplog.records]
+    if ended:
+        # Ended mid-download, as when the client goes away: the last part never went.
+        assert len(bodies) < parts
+        assert all(message["more_body"] for message in bodies)
+        assert events.count("stream_send_too_slow") == 1
+    else:
+        assert b"".join(message["body"] for message in bodies) == payload
+        assert bodies[-1]["more_body"] is False
+        assert "stream_send_too_slow" not in events
+    assert "stream_send_timeout" not in events
+    assert closed == [True]
     assert dict(delivery._downloads) == {}

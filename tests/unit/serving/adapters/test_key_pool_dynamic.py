@@ -11,6 +11,15 @@ from serving.adapters.key_pool import KeyPool
 pytestmark = pytest.mark.unit
 
 
+def test_add_key_appends_new_slot():
+    """Adding an unknown key returns a fresh trailing index and grows the pool."""
+    pool = KeyPool(keys=["k0"], provider_label="test")
+    idx = pool.add_key("k1")
+    assert idx == 1
+    assert pool.size() == 2
+    assert set(pool.snapshot_keys()) == {"k0", "k1"}
+
+
 def test_add_key_is_idempotent_for_existing_active_key():
     """Re-adding the same key returns the existing slot and does not duplicate."""
     pool = KeyPool(keys=["k0", "k1"], provider_label="test")
@@ -28,6 +37,46 @@ def test_add_key_reactivates_removed_slot():
     idx = pool.add_key("k1")
     assert idx == 1
     assert pool.size() == 2
+
+
+def test_remove_key_returns_false_for_unknown_key():
+    """Removing a key that was never added is a no-op returning False."""
+    pool = KeyPool(keys=["k0"], provider_label="test")
+    assert pool.remove_key("missing") is False
+    assert pool.size() == 1
+
+
+def test_remove_key_drops_affinity_entries_pointing_at_removed_slot(monkeypatch):
+    """Removed-slot affinity entries must be purged so future acquires re-pick."""
+    pool = KeyPool(keys=["k0", "k1"], provider_label="test")
+    fake_now = [1000.0]
+    monkeypatch.setattr("serving.adapters.key_pool.time.monotonic", lambda: fake_now[0])
+
+    # Pin user-A to k0, then mute k0 so the next user is forced onto k1.
+    key_a, lease_a = pool.acquire("user-A")
+    assert key_a == "k0"
+    pool.release(lease_a, status_code=429)  # mute k0
+    key_b, _ = pool.acquire("user-B")
+    assert key_b == "k1"
+    assert pool.affinity_count() == 2
+
+    assert pool.remove_key("k1") is True
+    # Only user-A's affinity should remain.
+    assert pool.affinity_count() == 1
+
+    # Once k0's mute elapses, user-B's next acquire succeeds against it.
+    fake_now[0] += 301
+    new_key, _ = pool.acquire("user-B")
+    assert new_key == "k0"
+
+
+def test_remove_key_excludes_slot_from_selection():
+    """Picker must skip removed slots even when they sort first."""
+    pool = KeyPool(keys=["k0", "k1"], provider_label="test")
+    pool.acquire("user-A")  # picks k0 (first available)
+    assert pool.remove_key("k0") is True
+    key, _ = pool.acquire("user-B")
+    assert key == "k1"
 
 
 def test_add_remove_are_lock_protected_under_concurrency():

@@ -146,6 +146,18 @@ async def test_a_batch_dispatch_may_use_a_lab_route_and_fall_back_to_it() -> Non
     assert "lab-a" not in str(response["_routing"])
 
 
+def test_routewise_builds_no_candidate_for_a_lab_route() -> None:
+    from routing.routewise.candidates import build_provider_candidates
+
+    cloud, lab = _cloud(), _lab()
+    router = _router((cloud, 1.0), (lab, 1.0))
+
+    (effective,) = router.iter_effective_routes()
+    candidates = build_provider_candidates(MODEL, effective.adapters)
+
+    assert [candidate.adapter for candidate in candidates] == [cloud]
+
+
 def test_the_hybrid_policy_never_plans_a_lab_route_even_for_a_batch_range() -> None:
     from routing.policies import FixedPolicy
 

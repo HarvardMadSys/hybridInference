@@ -29,6 +29,23 @@ describe('the bar of a limit', () => {
     expect(track).toHaveClass('w-full');
     expect(fill.style.width).toBe(width);
   });
+
+  it('colors the fill by how near the limit is', () => {
+    const fillOf = (spent: number) =>
+      bar(render(<LimitBar spent={spent} limit={100} />).container).fill;
+
+    expect(fillOf(50)).toHaveClass('bg-blue-500');
+    // Near from 80%, as the filter of the member list counts it.
+    expect(fillOf(79)).toHaveClass('bg-blue-500');
+    expect(fillOf(80)).toHaveClass('bg-amber-500');
+    // On the ratio itself, as the gateway compares it, not on a rounded figure:
+    // 79.6% is not yet near, and 99.6% is not yet over.
+    expect(fillOf(79.6)).toHaveClass('bg-blue-500');
+    expect(fillOf(99.6)).toHaveClass('bg-amber-500');
+    expect(fillOf(100)).toHaveClass('bg-red-500');
+    expect(fillOf(90)).toHaveClass('bg-amber-500');
+    expect(fillOf(100)).toHaveClass('bg-red-500');
+  });
 });
 
 describe('the month of a member against its limit', () => {

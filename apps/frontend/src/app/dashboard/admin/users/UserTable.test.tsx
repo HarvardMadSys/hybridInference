@@ -2138,6 +2138,30 @@ describe('UserTable reverted text drafts', () => {
   );
 });
 
+describe('UserTable independent account drafts', () => {
+  afterEach(() => {
+    cleanup();
+    vi.clearAllMocks();
+  });
+  it('keeps other unsaved fields when a quota edit is reverted', async () => {
+    vi.mocked(listModelVisibility).mockResolvedValue({ models: [], applications: [] });
+    vi.mocked(getUserDetail).mockResolvedValue(detailFixture());
+    const onUpdate = vi.fn(async () => undefined);
+    renderTable(baseUser, { onUpdate });
+    await expand();
+    const quota = screen.getByRole('spinbutton', { name: 'Daily quota (USD)' });
+    fireEvent.change(quota, { target: { value: '200' } });
+    fireEvent.change(screen.getByRole('spinbutton', { name: 'Max concurrent' }), {
+      target: { value: '4' },
+    });
+    fireEvent.change(quota, { target: { value: '100' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes to account settings' }));
+    await waitFor(() =>
+      expect(onUpdate).toHaveBeenCalledExactlyOnceWith('user-1', { max_concurrent_requests: 4 }),
+    );
+  });
+});
+
 describe('UserTable batch approval', () => {
   const pending = (id: string, email: string): UserRow => ({
     ...baseUser,

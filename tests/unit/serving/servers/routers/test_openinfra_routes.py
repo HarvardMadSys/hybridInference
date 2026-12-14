@@ -159,6 +159,16 @@ PASSWORD = "test-history-password"
 
 
 @pytest.mark.asyncio
+async def test_history_at_a_chosen_grain(monkeypatch, tmp_path, builds):
+    _publish(monkeypatch, tmp_path)
+    resp = await _call(_db(), "GET", "/public-openinfra/history?hours=0.5&grain=5")
+    assert resp.status_code == 200
+    # Five-second points over half an hour are anyone's, reused for their five seconds.
+    assert resp.headers["cache-control"] == "public, max-age=5"
+    assert builds == [("history", {"hours": 0.5, "grain": 5_000, "node": "", "retired": ()})]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("hours", ["0.25", "2", "24"])
 async def test_one_second_points_are_an_administrators(monkeypatch, tmp_path, builds, hours):
     _publish(monkeypatch, tmp_path)
@@ -453,6 +463,13 @@ async def test_a_history_refused_for_another_reason_counts_nothing(
     assert builds == []
 
 
+@pytest.mark.parametrize(
+    ("hours", "ttl"), [(0.25, 5), (0.5, 10), (1, 20), (2, 30), (24, 30), (168, 30)]
+)
+def test_a_history_is_reused_for_the_spacing_of_its_points(hours, ttl):
+    assert openinfra.history_ttl(hours) == ttl
+
+
 @pytest.mark.asyncio
 async def test_a_node_that_never_reported_is_not_found(monkeypatch, tmp_path, builds):
     _publish(monkeypatch, tmp_path)
@@ -642,6 +659,31 @@ async def test_export_needs_an_administrator():
     resp = await _call(_db(), "GET", "/admin/openinfra/export")
     assert resp.status_code == 401
     assert "content-disposition" not in resp.headers
+
+
+@pytest.mark.asyncio
+async def test_export_is_an_attachment(monkeypatch):
+    seen = {}
+
+    async def fake_export(conn, days, **kwargs):
+        seen["days"] = days
+        seen["grain"] = kwargs["grain"]
+        return {"exported_at": 1_800_000_000_000, "days": 14, "servers": []}
+
+    monkeypatch.setattr(dashboard, "build_export", fake_export)
+    app = _app(_db())
+    app.dependency_overrides[verify_admin_access] = lambda: "admin-id"
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.get("/admin/openinfra/export?days=14")
+        too_many = await client.get("/admin/openinfra/export?days=31")
+    assert resp.status_code == 200
+    assert seen == {"days": 14, "grain": None}
+    assert resp.headers["content-disposition"] == (
+        'attachment; filename="openinfra-export-14d-2027-01-15.json"'
+    )
+    assert resp.headers["cache-control"] == "no-store"
+    assert resp.json()["servers"] == []
+    assert too_many.status_code == 422
 
 
 @pytest.mark.asyncio

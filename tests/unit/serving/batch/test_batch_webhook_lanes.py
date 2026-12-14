@@ -123,6 +123,19 @@ async def test_a_slow_receiver_holds_up_only_its_own_events(monkeypatch):
     assert {event["status"] for event in outbox.events} == {"delivered"}
 
 
+async def test_deliveries_run_side_by_side_up_to_the_cap(monkeypatch):
+    receivers = Receivers({f"user{i}": 0.1 for i in range(10)})
+    monkeypatch.setattr(webhooks, "deliver", receivers)
+    outbox = Outbox()
+    for i in range(10):
+        outbox.add(f"user{i}")
+
+    assert await _run(outbox, concurrency=4, slow=webhooks._SlowReceivers()) == 10
+
+    assert receivers.peak == 4
+    assert {event["status"] for event in outbox.events} == {"delivered"}
+
+
 async def test_a_receiver_that_keeps_failing_slowly_is_held_back(monkeypatch):
     monkeypatch.setattr(webhooks, "SLOW_FAILURE_SECONDS", 0.01)
     receivers = Receivers({"tarpit": 0.02}, fail={"tarpit"})

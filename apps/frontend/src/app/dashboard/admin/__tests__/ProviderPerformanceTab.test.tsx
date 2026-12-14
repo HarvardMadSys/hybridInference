@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
-import { cleanup, render, waitFor } from '@testing-library/react';
+import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
 import { getProviderStats, getTtftScatter } from '@/lib/api/admin';
@@ -112,6 +112,39 @@ afterEach(() => {
 });
 
 describe('ProviderPerformanceTab', () => {
+  it('renders compact TTFT and throughput charts in one responsive row without p99', async () => {
+    render(<ProviderPerformanceTab />);
+
+    // Wait for the model *section* to load (the model id also appears in the
+    // Model filter dropdown, so match the heading specifically).
+    await screen.findByRole('heading', { name: 'gpt-4o-mini', level: 3 });
+
+    const compactRow = screen.getByTestId('provider-performance-chart-row');
+    expect(compactRow).toHaveClass('grid-cols-1', 'lg:grid-cols-2', 'gap-3');
+
+    const ttftCard = screen.getByTestId('provider-performance-ttft-card');
+    expect(ttftCard).toHaveClass('p-3');
+    expect(within(ttftCard).getByText('TTFT (ms)')).toBeInTheDocument();
+    expect(within(ttftCard).getByText('p50')).toBeInTheDocument();
+    expect(within(ttftCard).getByText('p95')).toBeInTheDocument();
+    expect(within(ttftCard).queryByText('p99')).not.toBeInTheDocument();
+
+    const throughputCard = screen.getByTestId('provider-performance-throughput-card');
+    expect(throughputCard).toHaveClass('p-3');
+    expect(within(throughputCard).getByText('Throughput (tokens/sec)')).toBeInTheDocument();
+
+    expect(screen.getByRole('heading', { name: 'Errors' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Cache' })).toBeInTheDocument();
+    expect(screen.queryByText('Cache by model')).not.toBeInTheDocument();
+    expect(screen.getByText('Eligible reqs')).toBeInTheDocument();
+    const cachedInputLabel = screen.getByText('Cached input');
+    expect(cachedInputLabel.nextElementSibling?.textContent).toBe('45.00%');
+    expect(screen.getByText('Error breakdown')).toBeInTheDocument();
+    expect(screen.getByText('rate_limited')).toBeInTheDocument();
+    expect(screen.getByText('other')).toBeInTheDocument();
+    expect(screen.queryByText('Errors and cache')).not.toBeInTheDocument();
+  });
+
   it("asks for the selected provider's scatter only, and again on a switch", async () => {
     const stats = vi.mocked(getProviderStats).getMockImplementation()!;
     vi.mocked(getProviderStats).mockImplementation(async (opts) => {

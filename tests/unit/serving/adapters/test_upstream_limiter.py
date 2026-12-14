@@ -176,6 +176,24 @@ def _queue_deadline(seconds_from_now: float | None):
         yield
 
 
+@pytest.mark.parametrize(
+    "seconds_from_now",
+    [
+        pytest.param(60.0, id="deadline-past-the-acquire-timeout-changes-nothing"),
+        # FixedRouter pushes None on attempts it cannot offload; that means "no budget".
+        pytest.param(None, id="explicit-none-deadline-keeps-the-acquire-timeout"),
+    ],
+)
+async def test_the_acquire_timeout_still_applies(seconds_from_now: float | None):
+    limiter = _limiter(initial_limit=1, acquire_timeout=0.02)
+    await _acquire(limiter)
+
+    with _queue_deadline(seconds_from_now), pytest.raises(UpstreamSaturated) as excinfo:
+        await _acquire(limiter)
+
+    assert not isinstance(excinfo.value, UpstreamQueueWaitExpired)
+
+
 async def test_a_dispatch_that_may_not_wait_leaves_at_once_whatever_its_deadline():
     """A traffic mirror copy: the None deadline FixedRouter pushes must not make it queue."""
     limiter = _limiter(initial_limit=1, acquire_timeout=5.0)
@@ -340,6 +358,23 @@ async def test_errors_between_successes_do_not_shorten_the_interval():
     assert _state(limiter)["limit"] == 8  # five failures bought nothing
     (await _acquire(limiter)).release(status_code=200)
     assert _state(limiter)["limit"] == 9
+
+
+async def test_a_probe_wakes_a_waiter_that_now_fits():
+    limiter = _limiter(initial_limit=1, max_limit=4, probe_success_interval=1, acquire_timeout=5.0)
+    held = await _acquire(limiter)
+
+    waiting = asyncio.ensure_future(_acquire(limiter))
+    await asyncio.sleep(0)
+    assert not waiting.done()
+
+    # One success trips the probe, taking the limit from 1 to 2 — which is room
+    # for the queued request even though the holder released at the same moment
+    # and a second request has already arrived.
+    held.release(status_code=200)
+    granted = await waiting
+    assert _state(limiter)["limit"] == 2
+    granted.release(status_code=200)
 
 
 # ------------------------------------------------------------- bucket scoping

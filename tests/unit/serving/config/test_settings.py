@@ -75,6 +75,21 @@ def make_settings(monkeypatch) -> Callable[[dict[str, str] | None, str | None], 
 # =============================================================================
 
 
+def test_defaults_without_env_file(make_settings) -> None:
+    """Defaults should be used when no env and no .env file is provided."""
+    settings = make_settings(env=None, env_file=None)
+    assert settings.jwt_algorithm == "HS256"
+    assert settings.jwt_access_token_expire_minutes == 15
+    assert settings.jwt_refresh_token_expire_days == 30
+    assert settings.signup_enabled is True
+    # In production we default to secure cookies; override via env for local HTTP dev if needed.
+    assert settings.cookie_secure is True
+    assert settings.cookie_samesite == "lax"
+    assert settings.refresh_token_cookie_name == "refresh_token"
+    assert settings.db_host == "localhost"
+    assert settings.db_port == 5432
+
+
 def test_case_insensitive_and_type_conversion(make_settings) -> None:
     """Settings should be case-insensitive and perform type conversions."""
     env = {

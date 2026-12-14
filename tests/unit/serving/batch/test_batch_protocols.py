@@ -605,6 +605,17 @@ def test_the_socket_guard_refuses_private_addresses_at_connect_time():
     sock.close()
 
 
+async def test_a_name_resolving_inside_is_refused_at_save_time(monkeypatch):
+    loop = asyncio.get_running_loop()
+
+    async def resolve(host, port, **kwargs):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.7", port))]
+
+    monkeypatch.setattr(loop, "getaddrinfo", resolve)
+    with pytest.raises(webhooks.WebhookTargetRefused):
+        await webhooks.check_resolves_public("https://inside.example.com/h", allow_private=False)
+
+
 def test_signatures_follow_standard_webhooks():
     secret = webhooks.new_secret()
     body = b'{"id":"evt_1"}'

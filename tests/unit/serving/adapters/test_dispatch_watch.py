@@ -629,6 +629,53 @@ _TOOL_CALL_EVENTS: list[dict[str, Any]] = [
     },
     {"type": "message_stop"},
 ]
+#: ``content_block_start`` is the third event: the first one carrying output.
+_FIRST_OUTPUT_EVENT = 3
+
+
+def _tool_calls(chunks: list[str]) -> list[dict[str, Any]]:
+    calls: list[dict[str, Any]] = []
+    for chunk in chunks:
+        text = chunk if isinstance(chunk, str) else chunk.decode()
+        if not text.startswith("data: ") or text.strip() == "data: [DONE]":
+            continue
+        for choice in json.loads(text[len("data: ") :]).get("choices") or []:
+            calls.extend((choice.get("delta") or {}).get("tool_calls") or [])
+    return calls
+
+
+async def test_claude_reports_a_tool_call_it_holds_back():
+    adapter = ClaudeAdapter(
+        ModelConfig(
+            id="claude-sonnet-4-6",
+            name="Claude Sonnet 4.6",
+            provider="claude",
+            base_url="https://vertex.example.com",
+            api_key="test-api-key",
+            supports_tools=True,
+        )
+    )
+    adapter.http = MagicMock()
+    sent: list[str] = []
+
+    async def upstream(*_args: Any, **_kwargs: Any):
+        for event in _TOOL_CALL_EVENTS:
+            line = json.dumps(event)
+            sent.append(line)
+            yield line
+
+    adapter.http.stream_post = upstream
+    watch = _Watch(sent)
+
+    with _watched(watch):
+        stream = adapter.stream_chat_completion(MESSAGES)
+        chunks = [await stream.__anext__()]
+        frames_at_first_chunk = len(sent)
+        chunks += [chunk async for chunk in stream]
+
+    assert frames_at_first_chunk == len(_TOOL_CALL_EVENTS)
+    assert [call["function"]["name"] for call in _tool_calls(chunks)] == ["get_weather"]
+    assert watch.first_tokens() == [_FIRST_OUTPUT_EVENT]
 
 
 def _serve_anthropic(

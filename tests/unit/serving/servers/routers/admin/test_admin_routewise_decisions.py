@@ -258,6 +258,29 @@ async def test_decisions_issues_expected_sql(populated_client):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("range_value", "window_seconds", "bucket_seconds"),
+    [("24h", 86_400, 3_600), ("7d", 604_800, 21_600), ("30d", 2_592_000, 86_400)],
+)
+async def test_decisions_range_maps_to_window_and_bucket(
+    range_value, window_seconds, bucket_seconds
+):
+    logger, calls = _make_db_logger()
+    async with _build_client(logger) as client:
+        resp = await client.get(f"/admin/routewise/decisions?model_id=m&range={range_value}")
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["range"] == range_value
+    assert body["bucket_seconds"] == bucket_seconds
+
+    _count_query, count_args = calls["fetchrow"][0]
+    assert count_args == ("m", window_seconds)
+    bucket_calls = [(q, a) for q, a in calls["fetch"] if "to_timestamp" in q]
+    _bucket_query, bucket_args = bucket_calls[0]
+    assert bucket_args == ("m", window_seconds, bucket_seconds)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "query_string",
     [
         pytest.param("?model_id=m&range=90d", id="invalid-range"),

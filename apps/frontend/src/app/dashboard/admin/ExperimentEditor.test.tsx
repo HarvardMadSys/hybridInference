@@ -51,6 +51,7 @@ import {
 import {
   buildPayload,
   draftFrom,
+  routeOptionLabel,
   sharedEndpoint,
   surfacesForMode,
   toLocalInput,
@@ -282,6 +283,15 @@ describe('buildPayload', () => {
   });
 });
 
+describe('routeOptionLabel', () => {
+  it('says which routes serve users, are staging, or are disabled', () => {
+    expect(routeOptionLabel(ROUTES[0])).toBe('glm-4.7:zai-api (zai, weight 1, serves users)');
+    expect(routeOptionLabel(ROUTES[1])).toBe(`${CANDIDATE_ROUTE} (vllm, weight 0)`);
+    expect(routeOptionLabel(ROUTES[2])).toBe('glm-4.7:staging-api (staging, staging, weight 0)');
+    expect(routeOptionLabel(ROUTES[3])).toBe('glm-4.7:old-api (vllm, weight 0, disabled)');
+  });
+});
+
 describe('sharedEndpoint', () => {
   const own = makeRoute('lab-router', 'lab-router:b-api');
 
@@ -503,6 +513,36 @@ describe('ExperimentEditor', () => {
       'responses',
       'embeddings',
     ]);
+  });
+
+  it('keeps the draft when another save got there first, and replaces that version knowingly', async () => {
+    vi.mocked(saveExperiment)
+      .mockRejectedValueOnce(
+        new APIError('UNKNOWN_ERROR', 'glm-candidate changed since it was loaded; reload it', 409),
+      )
+      .mockResolvedValueOnce(makeExperiment({ name: 'My name', version: 8 }));
+    vi.mocked(getExperiment).mockResolvedValue(
+      makeExperiment({ name: 'Their name', version: 7, updated_by: 'other@example.com' }),
+    );
+    const editor = await openEdit();
+
+    fireEvent.change(within(editor).getByLabelText('Name'), { target: { value: 'My name' } });
+    fireEvent.click(within(editor).getByRole('button', { name: 'Save stopped' }));
+
+    expect(
+      await within(editor).findByText(/Another save changed this experiment since you opened it/),
+    ).toHaveTextContent('now version 7, by other@example.com');
+    expect(
+      within(editor).getByText('glm-candidate changed since it was loaded; reload it'),
+    ).toBeInTheDocument();
+    expect(within(editor).getByLabelText('Name')).toHaveValue('My name');
+
+    fireEvent.click(within(editor).getByRole('button', { name: 'Save stopped' }));
+
+    await waitFor(() => expect(saveExperiment).toHaveBeenCalledTimes(2));
+    expect(savedPayloads().map((payload) => payload.expected_version)).toEqual([3, 7]);
+    expect(savedPayloads()[1].name).toBe('My name');
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
   });
 
   it('loads the stored experiment in place of the draft when asked', async () => {

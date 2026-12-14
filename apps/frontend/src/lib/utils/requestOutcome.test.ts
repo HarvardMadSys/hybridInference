@@ -16,6 +16,18 @@ describe('isModelQueuedRequest', () => {
     ).toBe(true);
   });
 
+  it('keeps any other 503 an error', () => {
+    expect(
+      isModelQueuedRequest({
+        status_code: 503,
+        error: "ClientResponseError: 503, message='Service Unavailable'",
+      }),
+    ).toBe(false);
+    expect(isModelQueuedRequest({ status_code: 503, error: null, model_queued: false })).toBe(
+      false,
+    );
+  });
+
   it('never marks a successful request', () => {
     expect(isModelQueuedRequest({ status_code: 200, error: QUEUED_ERROR })).toBe(false);
   });

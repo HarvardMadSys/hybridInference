@@ -157,6 +157,25 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe('the request volume of the organization', () => {
+  it('shows the last hour, day, week and month, whatever the view and the period are', () => {
+    state.view = 'models';
+
+    render(<UsageView />);
+
+    const volume = screen.getByRole('region', { name: 'Request volume' });
+    const cards = ['Last hour', 'Last 24 hours', 'Last 7 days', 'Last 30 days'].map(
+      (label) => within(volume).getByText(label).parentElement as HTMLElement,
+    );
+    expect(cards[0]).toHaveTextContent('42requests40 ok2 failed850ms avg');
+    expect(cards[1]).toHaveTextContent('1,310requests1,300 ok10 failed1.2s avg');
+    expect(cards[2]).toHaveTextContent('4,464');
+    // A window without a request has no latency to average.
+    expect(cards[3]).toHaveTextContent('0requests0 ok0 failed— avg');
+    // Each card names its window; nothing above them explains the cards.
+    expect(within(volume).queryByRole('heading')).not.toBeInTheDocument();
+    expect(volume).not.toHaveTextContent('They do not follow the period below.');
+  });
+
   it('says "request" for a window that has one', () => {
     state.volume.mockReturnValue(
       hook({ ...VOLUME, hour: { requests: 1, ok: 1, failed: 0, avg_latency_ms: 300 } }),
@@ -187,6 +206,50 @@ describe('the request volume of the organization', () => {
 });
 
 describe('the requests of the organization', () => {
+  it('opens on the newest requests of the last 7 days, each with its member', () => {
+    render(<UsageView />);
+
+    expect(asked()).toEqual({
+      period: '7d',
+      search: undefined,
+      model: undefined,
+      status: undefined,
+      limit: 50,
+      before: undefined,
+    });
+    expect(screen.getByRole('tab', { name: 'Requests' })).toHaveAttribute('aria-selected', 'true');
+    const panel = screen.getByRole('tabpanel', { name: 'Requests' });
+    expect(
+      within(panel)
+        .getAllByRole('columnheader')
+        .map((header) => header.textContent),
+    ).toEqual([
+      'Time',
+      'Member',
+      'Project',
+      'API key',
+      'Model',
+      'Status',
+      'Input tokens',
+      'Output tokens',
+      'Cost',
+    ]);
+    const [, row] = within(panel).getAllByRole('row');
+    for (const text of [
+      'lei.wang@example.edu',
+      'Thesis',
+      'laptop',
+      'glm-4.6',
+      'OK',
+      '1,820',
+      '412',
+    ]) {
+      expect(row).toHaveTextContent(text);
+    }
+    // One page: nothing to page through.
+    expect(screen.queryByRole('button', { name: 'Older' })).not.toBeInTheDocument();
+  });
+
   it('offers no paging while the page asked for is still on its way', () => {
     let arrived = false;
     state.requests.mockImplementation((query: { before?: string }) =>
@@ -355,6 +418,26 @@ describe('the usage by member', () => {
     );
   });
 
+  it('lists each member with its share of what the organization spent in the period', () => {
+    render(<UsageView />);
+
+    expect(memberQuery()).toEqual({ period: '7d', search: undefined, limit: 50, offset: 0 });
+    const panel = screen.getByRole('tabpanel', { name: 'By member' });
+    expect(
+      within(panel)
+        .getAllByRole('row')
+        .map((row) => [...row.querySelectorAll('th,td')].map((cell) => cell.textContent)),
+    ).toEqual([
+      ['Member', 'Requests', 'Tokens', 'Spend', 'Share of spend'],
+      // 24.46 of the organization's 121.76, not of this page's rows.
+      ['Lei Wanglei.wang@example.edu', '982', '3.4M', '$24.46', '20.1%'],
+      ['bo.huang@example.edu', '12', '40K', '$0.00', '0.0%'],
+    ]);
+    // The model filter is the requests view's; its list is not asked for here.
+    expect(state.models).toHaveBeenLastCalledWith('7d', false);
+    expect(screen.queryByRole('combobox')).not.toBeInTheDocument();
+  });
+
   it('does not go back to a later page when the period is put back', () => {
     render(<UsageView />);
     fireEvent.click(screen.getByRole('button', { name: 'Next' }));
@@ -366,6 +449,20 @@ describe('the usage by member', () => {
     // The first page of the 7 days, not the second that was open before.
     expect(memberQuery()).toMatchObject({ period: '7d', offset: 0 });
     expect(screen.getByRole('button', { name: 'Previous' })).toBeDisabled();
+  });
+
+  it('goes back to the last page when the list gets shorter than the page it is on', async () => {
+    const { rerender } = render(<UsageView />);
+    fireEvent.click(screen.getByRole('button', { name: 'Next' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Next' }));
+    expect(memberQuery()).toMatchObject({ offset: 100 });
+
+    // 60 members are left, so the third page is gone.
+    state.members.mockReturnValue(hook<MemberList>({ total: 60, members: [] }));
+    rerender(<UsageView />);
+
+    // Not "the organization has no members yet", with no way back to them.
+    await waitFor(() => expect(memberQuery()).toMatchObject({ offset: 50 }));
   });
 
   it('gives no share while the total on screen is still the one of the period before', () => {

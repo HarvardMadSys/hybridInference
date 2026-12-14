@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import type { ComponentType, ReactElement, ReactNode } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -114,6 +114,15 @@ describe('RoutewiseDecisionsPanel', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(getRoutewiseDecisions).mockResolvedValue(decisions);
+  });
+
+  it('renders only non-zero distribution tooltip rows', async () => {
+    render(<RoutewiseDecisionsPanel modelId="minimax-fast" />);
+
+    const tooltip = await screen.findByTestId('routewise-distribution-tooltip');
+    expect(within(tooltip).queryByText('openrouter[wandb]')).not.toBeInTheDocument();
+    expect(within(tooltip).getByText('openrouter[minimax/highspeed]')).toBeInTheDocument();
+    expect(within(tooltip).getByText('6')).toBeInTheDocument();
   });
 
   it('renders hedge KPIs gracefully when nothing hedged', async () => {

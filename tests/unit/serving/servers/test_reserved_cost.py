@@ -89,6 +89,16 @@ def _cost(prompt_tokens: int, output_tokens: int, prompt: float, completion: flo
     return (prompt_tokens * prompt + output_tokens * completion) / 1_000_000
 
 
+def test_the_estimate_stays_within_what_the_model_can_take():
+    request = _request({"model": "m", "max_tokens": 10**9}, pad_to=8_000_000)
+
+    reserved = _reserved_cost(
+        request, "m", router=_router(_config("1", "2", context=50_000)), embedding_adapters={}
+    )
+
+    assert reserved == pytest.approx(_cost(50_000, 8_000, 1, 2))
+
+
 def test_an_embedding_reserves_its_input_only():
     embedding = types.SimpleNamespace(config=_config("4", "9", model_type="embedding"))
     request = _request({"model": "e", "input": "x"}, pad_to=400_000)

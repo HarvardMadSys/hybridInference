@@ -258,6 +258,18 @@ describe('opening /setup', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
     expect(await screen.findByLabelText('Setup code')).toBeInTheDocument();
   });
+
+  it('says where the setup code is', async () => {
+    renderPage();
+
+    const code = await screen.findByLabelText('Setup code');
+    expect(code).toHaveAccessibleDescription(
+      /docker logs hybridinference-backend 2>&1 \| grep 'setup code'.*The code stays the same until setup is complete/,
+    );
+    expect(screen.getByRole('listitem', { current: 'step' })).toHaveTextContent(
+      'Create administrator',
+    );
+  });
 });
 
 describe('step 1: create administrator', () => {
@@ -304,6 +316,29 @@ describe('step 1: create administrator', () => {
       ),
     ).toBeInTheDocument();
     expect(createSetupAdmin).not.toHaveBeenCalled();
+  });
+
+  it('creates the administrator, signs in and moves to the configuration step', async () => {
+    renderPage();
+    await screen.findByLabelText('Setup code');
+
+    expect(screen.getByLabelText('Nickname', { exact: false })).toHaveAttribute(
+      'autocomplete',
+      'nickname',
+    );
+    fillAdmin({ displayName: '王哲' });
+
+    await waitFor(() =>
+      expect(createSetupAdmin).toHaveBeenCalledWith({
+        setup_code: 'ABCD-EFGH-JKLM',
+        login_name: 'admin',
+        password: 'Secret123',
+        display_name: '王哲',
+      }),
+    );
+    await waitFor(() => expect(adoptSession).toHaveBeenCalledWith('new-token'));
+    expect(await screen.findByRole('region', { name: 'Email (SMTP)' })).toBeInTheDocument();
+    expect(screen.getByRole('listitem', { current: 'step' })).toHaveTextContent('Configure');
   });
 
   it.each(['Admin', 'aDmin'])(

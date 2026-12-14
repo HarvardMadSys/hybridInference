@@ -199,6 +199,58 @@ class TestRouteWiseRouterScaffold:
             QuotaSource(provider="chutes", usage_label="Daily requests", unit="requests")
         ]
 
+    def test_upstream_override_quota_uses_local_limit_fallback(self):
+        """Upstream-overridden S_Q uses quota.limit as local request-count state."""
+        source = {
+            "provider": "chutes",
+            "usage_label": "Daily requests",
+            "unit": "requests",
+        }
+        quota_adapter = _make_adapter(
+            provider_type="quota",
+            quota_source=source,
+            quota={"limit": 5000},
+            endpoint_id="test-model:quota-provider",
+            route_metadata={
+                "route_provider": "chutes",
+                "upstream_provider": "openrouter",
+                "provider_type": "quota",
+            },
+        )
+        api_adapter = _make_adapter(
+            provider_type="on_demand",
+            prompt_price="3.0",
+            completion_price="15.0",
+            endpoint_id="test-model:api-provider",
+        )
+        fr = _FakeRouteTable()
+        fr.add("test-model", [(quota_adapter, 0.5), (api_adapter, 0.5)])
+
+        router = RouteWiseRouter(route_table=fr, config=RouteWiseConfig())
+        _warm_envelope(router, lower=0.0000001, upper=0.001)
+
+        decision = router._select_decision(
+            "test-model",
+            {"prompt_tokens": 1000, "request_id": "req-local-fallback"},
+        )
+
+        assert _bound_adapter(decision.adapter) is quota_adapter
+        assert router._quota_sources() == []
+        source_obj = QuotaSource(provider="chutes", usage_label="Daily requests", unit="requests")
+        assert router.quota_snapshots.get(source_obj) is None
+        pool_id = next(iter(router.quota_pools))
+        pool = _quota_pool(router)
+        assert pool.source == QuotaSource(
+            provider="local",
+            usage_label=f"routewise:{pool_id}",
+            unit="requests",
+        )
+        snapshot = router.quota_snapshots.get(pool.source)
+        assert snapshot is not None
+        assert snapshot.limit == 5000
+        assert snapshot.remaining == 4999
+        assert decision.metadata["quota_remaining"] == 4999
+
     def test_upstream_override_quota_fallback_does_not_mask_shared_source(self):
         """A local fallback pool must not suppress real refresh for another pool."""
         source = {
@@ -454,6 +506,84 @@ class TestRouteWiseRouterScaffold:
 
 @pytest.mark.unit
 class TestRouteWiseQuotaDecision:
+    def test_routes_to_quota_when_value_exceeds_threshold(self):
+        """When v_t >= theta_Q and quota remains, RouteWise selects S_Q."""
+        router, quota_adapter, _api_adapter = _make_router_with_quota_and_api(
+            prompt_price="3.0", completion_price="15.0"
+        )
+        _warm_envelope(router, lower=0.0000001, upper=0.001)
+        # Warm the predictor so v_t is meaningful.
+        for _ in range(25):
+            router.predictor.update("test-model", prompt_tokens=0, output_tokens=500)
+
+        initial_remaining = _quota_pool(router).remaining
+        selected = _bound_adapter(
+            router._select_decision("test-model", {"prompt_tokens": 1000}).adapter
+        )
+        assert selected is quota_adapter
+        # Selection-commit: quota consumed at selection time.
+        assert _quota_pool(router).remaining < initial_remaining
+
+    def test_routes_to_api_when_value_below_threshold(self):
+        """When v_t < theta_Q, RouteWise selects the cheapest S_A adapter."""
+        # Very high shadow price bounds so theta_Q >> v_t.
+        router, _quota_adapter, api_adapter = _make_router_with_quota_and_api(
+            prompt_price="3.0", completion_price="15.0"
+        )
+        _warm_envelope(router, lower=1000.0, upper=10000.0)
+        for _ in range(25):
+            router.predictor.update("test-model", prompt_tokens=0, output_tokens=500)
+
+        initial_remaining = _quota_pool(router).remaining
+        selected = _bound_adapter(
+            router._select_decision("test-model", {"prompt_tokens": 1000}).adapter
+        )
+        assert selected is api_adapter
+        # No selection-commit: quota unchanged.
+        assert _quota_pool(router).remaining == initial_remaining
+
+    def test_no_quota_adapter_always_selects_api(self):
+        """Models with only S_A adapters never route to S_Q."""
+        api_only = _make_adapter(provider_type="on_demand")
+        fr = _FakeRouteTable()
+        fr.add("test-model", [(api_only, 1.0)])
+
+        router = RouteWiseRouter(route_table=fr, config=RouteWiseConfig())
+
+        selected = _bound_adapter(
+            router._select_decision("test-model", {"prompt_tokens": 1000}).adapter
+        )
+        assert selected is api_only
+
+    def test_quota_exhausted_routes_to_api(self):
+        """When quota is exhausted, PD routes to S_A even if value is high."""
+        router, _quota_adapter, api_adapter = _make_router_with_quota_and_api(quota_limit=100)
+        _warm_envelope(router, lower=0.0000001, upper=0.001)
+        for _ in range(25):
+            router.predictor.update("test-model", prompt_tokens=0, output_tokens=500)
+
+        # Exhaust the quota (100 requests).
+        for _ in range(100):
+            _quota_pool(router).consume()
+        assert _quota_pool(router).remaining == 0
+
+        selected = _bound_adapter(
+            router._select_decision("test-model", {"prompt_tokens": 1000}).adapter
+        )
+        assert selected is api_adapter
+
+    def test_context_prompt_tokens_used(self):
+        """Explicit prompt_tokens from context flows into value estimation."""
+        router, _, _ = _make_router_with_quota_and_api()
+        _warm_envelope(router, lower=0.0000001, upper=0.001)
+
+        for _ in range(25):
+            router.predictor.update("test-model", prompt_tokens=0, output_tokens=500)
+
+        v_small = router._select_decision("test-model", {"prompt_tokens": 100}).metadata["v_t"]
+        v_large = router._select_decision("test-model", {"prompt_tokens": 10000}).metadata["v_t"]
+        assert v_large > v_small
+
     def test_prompt_tokens_estimated_from_messages(self):
         """When prompt_tokens is absent, tokens are estimated from messages."""
         router, quota_adapter, _api_adapter = _make_router_with_quota_and_api()
@@ -476,9 +606,49 @@ class TestRouteWiseQuotaDecision:
         consumed = initial_remaining - _quota_pool(router).remaining
         assert consumed == 1
 
+    def test_selection_commit_consumes_quota_at_selection(self):
+        """Quota is consumed at selection time, not deferred to observation."""
+        router, quota_adapter, _api_adapter = _make_router_with_quota_and_api()
+        _warm_envelope(router, lower=0.0000001, upper=0.001)
+        for _ in range(25):
+            router.predictor.update("test-model", prompt_tokens=0, output_tokens=500)
+
+        before = _quota_pool(router).remaining
+        selected = _bound_adapter(
+            router._select_decision("test-model", {"prompt_tokens": 200}).adapter
+        )
+        assert selected is quota_adapter
+
+        after = _quota_pool(router).remaining
+        # Exactly one request slot consumed per selection-commit.
+        assert before - after == 1
+
 
 @pytest.mark.unit
 class TestRouteWiseObservation:
+    def test_record_observation_updates_predictor(self):
+        """Predictor state changes after recording an observation."""
+        router, _, _ = _make_router_with_quota_and_api()
+
+        obs = RoutingObservation(
+            model_id="test-model",
+            endpoint_id="test-model:api-provider",
+            ttft_ms=50.0,
+            total_latency_ms=200.0,
+            token_count=600,
+            prompt_tokens=100,
+            completion_tokens=500,
+            success=True,
+            strategy_metadata={"routewise": {"quota_committed": 0.0}},
+        )
+        router.record_observation(obs)
+
+        # Predictor should have recorded the completion tokens.
+        state = router.predictor._model_states.get("test-model")
+        assert state is not None
+        assert state.count == 1
+        assert state.mean == 500.0
+
     def test_record_observation_does_not_consume_quota(self):
         """Quota is consumed at dispatch time, not in record_observation.
 
@@ -564,6 +734,38 @@ class TestRouteWiseLayer2:
             error_penalty_ms=60_000.0,
         ) == pytest.approx(0.4)
 
+    def test_latency_history_prior_used_when_live_window_empty(self):
+        """Cold endpoints use successful history before the configured fallback."""
+        config = RouteWiseConfig(
+            latency_window_sec=10.0,
+            latency_history_prior_window_sec=3600.0,
+            latency_unprofiled_ttft_ms=5000.0,
+        )
+        router, _api_a, _api_b = _make_router_with_two_api(config)
+
+        counts = router.bootstrap_from_log_rows(
+            [
+                {
+                    "timestamp": 100.0,
+                    "model_id": "test-model",
+                    "endpoint_id": "test-model:api-a",
+                    "ttft_ms": 250,
+                    "latency_ms": 700,
+                    "status_code": 200,
+                    "prompt_tokens": 100,
+                    "completion_tokens": 10,
+                }
+            ],
+            include_envelope=False,
+        )
+
+        assert counts["latency_prior_samples"] == 1
+        assert router._mean_ttft_sec("test-model:api-a", 1000.0) == pytest.approx(0.25)
+        assert router._latency_estimate("test-model:api-a", 1000.0)[1] == "history_prior"
+        fallback_value, fallback_source = router._latency_estimate("test-model:api-b", 1000.0)
+        assert fallback_value == pytest.approx(5.0)
+        assert fallback_source == "fallback"
+
     async def test_probe_success_counts_reasoning_delta(self):
         """Active probes match RouteWise real-eval TTFT semantics for reasoning models."""
         router, api_a, _api_b = _make_router_with_two_api()
@@ -589,6 +791,25 @@ class TestRouteWiseLayer2:
                 "params": {"max_tokens": 8, "temperature": 0},
             }
         ]
+
+    async def test_probe_failure_records_error_penalty(self):
+        """Active probe failures use the same 60s error penalty as traffic."""
+        router, api_a, _api_b = _make_router_with_two_api()
+
+        async def stream(_messages, **_params):
+            raise TimeoutError("probe timed out")
+            yield ""  # pragma: no cover
+
+        api_a.stream_chat_completion = stream
+        router._endpoint_adapter = {"test-model:api-a": api_a}
+        router._endpoint_models = {"test-model:api-a": {"test-model"}}
+
+        results = await router.run_probe_once(endpoint_id="test-model:api-a", idle_only=False)
+
+        assert len(results) == 1
+        assert results[0].ok is False
+        assert results[0].error == "probe timed out"
+        assert router._mean_ttft_sec("test-model:api-a", time.time()) == pytest.approx(60.0)
 
     # A catalog-`on_demand` endpoint (lazily loaded on shared GPUs) idles by
     # construction, so idle_only selects it every cycle: the probe traffic
@@ -1830,6 +2051,65 @@ def _make_router_with_all_tiers(
 class TestRouteWiseDecisionMetadata:
     """Verify request-local decision metadata is merged into responses."""
 
+    def test_sc_decision_stores_metadata(self):
+        """S_C selection stores metadata with selected_provider_type='concurrency'."""
+        router, conc, _quota, _api = _make_router_with_all_tiers()
+        request_id = "req-test-sc"
+        context = {"request_id": request_id}
+
+        decision = router._select_decision("test-model", context)
+        assert _bound_adapter(decision.adapter) is conc
+        assert decision.trace.request_id == request_id
+
+        meta = decision.metadata
+        assert meta["selected_provider_type"] == "concurrency"
+        assert meta["sc_committed"] is True
+        assert meta["quota_committed"] == 0.0
+        assert meta["hedged"] is False
+        assert meta["backup_won"] is False
+
+    def test_decision_metadata_carries_canonical_h6_fields(self):
+        """Decision metadata exposes H6 canonical fields aligned with SIM/REAL.
+
+        These land in ``api_logs.metadata["routewise"]`` so cross-source parity
+        reads one field-name contract. The default config does not dispatch
+        hedges, so hedge fields are disabled/None.
+        """
+        # The per-candidate request costs this checks against are opt-in detail.
+        router, _conc, _quota, _api = _make_router_with_all_tiers(
+            RouteWiseConfig(decision_metadata_candidate_detail=True)
+        )
+        request_id = "req-test-canonical"
+        context = {"request_id": request_id}
+
+        decision = router._select_decision("test-model", context)
+        meta = decision.metadata
+
+        assert meta["policy"] == "routewise"
+        # Canonical aliases agree with the prod-native fields.
+        assert meta["primary_provider_type"] == meta["selected_provider_type"]
+        assert meta["primary_provider"] == meta["selected_endpoint"]
+        assert meta["lp_budget_usd"] == meta["budget_usd"]
+        # Hedging is not dispatched in production.
+        assert meta["hedge_triggered"] is False
+        assert meta["hedge_algorithm"] == "disabled"
+        assert meta["hedge_schedule"] is None
+        assert meta["backup_provider"] is None
+        assert meta["backup_provider_type"] is None
+        assert meta["hedge_winner"] is None
+        assert meta["primary_routing_estimated_cost_usd"] == pytest.approx(
+            meta["selected_effective_cost_usd"]
+            if meta["selected_provider_type"] == "on_demand"
+            else meta["candidate_request_costs_usd"][meta["selected_endpoint"]]
+        )
+        assert meta["backup_routing_estimated_cost_usd"] is None
+        assert meta["routing_estimated_cost_usd"] == pytest.approx(
+            meta["primary_routing_estimated_cost_usd"]
+        )
+        # lp_weights / lp_status already use canonical names.
+        assert "lp_weights" in meta
+        assert "lp_status" in meta
+
     def test_same_request_id_decisions_remain_isolated(self):
         """Repeated external ids do not alias request-local decision state."""
         concurrency = _make_adapter(
@@ -1861,6 +2141,57 @@ class TestRouteWiseDecisionMetadata:
         assert pool.active == 1
         second.release()
         assert pool.active == 0
+
+    @pytest.mark.asyncio
+    async def test_chat_completion_re_solves_routewise_after_provider_failure(self):
+        """A failed RouteWise selection retries by re-solving, not generic on-demand fallback."""
+        quota = _make_adapter(
+            provider_type="quota",
+            endpoint_id="test-model:quota-provider",
+            quota={"limit": 10_000},
+        )
+        conc = _make_adapter(
+            provider_type="concurrency",
+            endpoint_id="test-model:conc-provider",
+            concurrency={"limit": 1},
+        )
+        fr = _FakeRouteTable()
+        fr.add("test-model", [(quota, 0.5), (conc, 0.5)])
+        router = RouteWiseRouter(route_table=fr, config=RouteWiseConfig())
+        _seed_quota_snapshots(router)
+        _warm_envelope(router, lower=0.0000001, upper=0.001)
+
+        def _choose(candidates, _solution):
+            by_id = {candidate.endpoint_id: candidate for candidate in candidates}
+            return by_id.get("test-model:quota-provider") or by_id["test-model:conc-provider"]
+
+        router._sample_solution = _choose  # type: ignore[method-assign]
+        quota.chat_completion = AsyncMock(side_effect=_StatusError(429, "quota 429"))
+        conc.chat_completion = AsyncMock(
+            return_value={"choices": [{"message": {"content": "fallback ok"}}]}
+        )
+
+        resp = await router.chat_completion(
+            "test-model",
+            [{"role": "user", "content": "hi"}],
+            request_id="req-policy-fallback",
+        )
+
+        assert resp["_routing"]["endpoint_id"] == "test-model:conc-provider"
+        assert resp["_routing"]["fallback"] is True
+        assert resp["_routing"]["fallback_policy"] == "routewise_resolve"
+        assert quota.chat_completion.await_count == 1
+        assert conc.chat_completion.await_count == 1
+
+        rw = resp["_routing"]["routewise"]
+        assert rw["initial_selected_endpoint"] == "test-model:quota-provider"
+        assert rw["selected_endpoint"] == "test-model:conc-provider"
+        assert rw["final_endpoint"] == "test-model:conc-provider"
+        assert rw["fallback_policy"] == "routewise_resolve"
+        assert rw["fallback_attempts"] == 1
+        assert rw["failed_attempts"][0]["endpoint_id"] == "test-model:quota-provider"
+        assert _quota_pool(router).remaining == 9999
+        assert _conc_pool(router).active == 0
 
     @pytest.mark.parametrize(
         ("fallback_mode", "status", "detail"),

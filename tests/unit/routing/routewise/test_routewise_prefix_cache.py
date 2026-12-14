@@ -76,6 +76,9 @@ class TestBuildBlocks:
 
 @pytest.mark.unit
 class TestPriceDelta:
+    def test_normal_discount(self):
+        assert price_delta_per_token(0.30, 0.03) == pytest.approx(0.27 / 1_000_000.0)
+
     @pytest.mark.parametrize(
         "cached",
         [
@@ -91,6 +94,22 @@ class TestPriceDelta:
 
 @pytest.mark.unit
 class TestSessionProviderPrefixMemory:
+    def test_cold_lookup_returns_empty_signal(self):
+        mem = SessionProviderPrefixMemory(min_match_tokens=10)
+        signal = mem.lookup(_scope(), _blocks(("a", 100)), now=0.0)
+        assert signal.has_history is False
+        assert signal.matched_prefix_tokens == 0
+        assert signal.meets_threshold is False
+
+    def test_observe_then_lookup_matches_prefix(self):
+        mem = SessionProviderPrefixMemory(min_match_tokens=150)
+        scope = _scope()
+        mem.observe(scope, _blocks(("a", 100), ("b", 100)), now=0.0)
+        signal = mem.lookup(scope, _blocks(("a", 100), ("b", 100), ("c", 50)), now=1.0)
+        assert signal.has_history is True
+        assert signal.matched_prefix_tokens == 200
+        assert signal.meets_threshold is True
+
     def test_below_threshold_does_not_meet(self):
         mem = SessionProviderPrefixMemory(min_match_tokens=500)
         scope = _scope()
@@ -98,6 +117,16 @@ class TestSessionProviderPrefixMemory:
         signal = mem.lookup(scope, _blocks(("a", 100)), now=1.0)
         assert signal.matched_prefix_tokens == 100
         assert signal.meets_threshold is False
+
+    def test_refresh_liveness_preserves_blocks_and_ttl(self):
+        mem = SessionProviderPrefixMemory(ttl_sec=10.0, min_match_tokens=1)
+        scope = _scope()
+        old_blocks = _blocks(("old", 100))
+        mem.observe(scope, old_blocks, now=0.0)
+
+        assert mem.refresh_liveness(scope, now=9.0) is True
+        assert mem.lookup(scope, old_blocks, now=11.0).matched_prefix_tokens == 100
+        assert mem.lookup(scope, _blocks(("new", 100)), now=11.0).matched_prefix_tokens == 0
 
     def test_lru_evicts_oldest_over_cap(self):
         mem = SessionProviderPrefixMemory(max_entries=2, ttl_sec=0.0, min_match_tokens=1)
@@ -149,6 +178,16 @@ class TestPrefixCacheDiscount:
         scope = coord.scope_for(session="s", provider_id="p", endpoint_id="e", model_profile="m")
         coord.remember(scope, coord.build_blocks(prior))
         return scope, coord.build_blocks([*prior, {"role": "user", "content": "q2"}])
+
+    def test_applies_matched_prefix_discount(self):
+        coord = self._coord()
+        scope, blocks = self._warm(coord)
+        record = coord.evaluate(scope, blocks, cold_cost=0.01, price_delta=_PRICE_DELTA)
+        assert record.matched_prefix_tokens > 0
+        # No hit-rate or observed-reuse model: the whole matched prefix counts.
+        assert record.expected_cached_tokens == pytest.approx(record.matched_prefix_tokens)
+        assert record.cache_discount == pytest.approx(record.matched_prefix_tokens * _PRICE_DELTA)
+        assert record.would_apply is True
 
     def test_discount_floored_so_cost_never_negative(self):
         coord = self._coord()

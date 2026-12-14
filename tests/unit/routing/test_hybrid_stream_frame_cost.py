@@ -220,3 +220,26 @@ async def test_parsing_does_not_grow_with_the_stream(monkeypatch):
 
     # Only the routing frame is parsed (to remember, to test, to tag), however long the answer.
     assert counts[0] == counts[1] <= 3
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_frames_go_out_tagged_or_untouched():
+    content = _frame({"choices": [{"delta": {"content": "hello"}}]})
+    cloud = _ScriptedBackend(
+        "cloud",
+        frames=(
+            _frame({"choices": [], "_routing": {"provider": "p", "endpoint_id": "m:primary"}}),
+            content,
+            "data: [DONE]\n\n",
+        ),
+    )
+    router = HybridRouter(
+        policy=_ForceBackend("cloud"), local=_ScriptedBackend("local"), cloud=cloud
+    )
+
+    routing_frame, forwarded, done = await _drain(router, "req-tag")
+
+    assert json.loads(routing_frame[6:])["_routing"]["backend"] == "cloud"
+    assert forwarded is content
+    assert done == "data: [DONE]\n\n"

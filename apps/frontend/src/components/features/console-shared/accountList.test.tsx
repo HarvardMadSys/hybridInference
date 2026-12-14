@@ -37,6 +37,22 @@ const FIGURES = {
 };
 
 describe('the spend cells of a row', () => {
+  it('draws today, the trend, the month and all time, and dims a zero', () => {
+    row(<SpendCells {...FIGURES} />);
+
+    const cells = screen.getAllByRole('cell');
+    expect(cells.map((cell) => cell.textContent)).toEqual([
+      'USD 1.50',
+      '7',
+      'USD 0.00',
+      'USD 40.00',
+    ]);
+    expect(cells[0]).toHaveClass('text-gray-900');
+    expect(cells[2]).toHaveClass('text-gray-300');
+    expect(cells[3]).toHaveClass('text-gray-600');
+    expect(screen.getByTestId('trend')).toHaveAccessibleName('7-day cost trend');
+  });
+
   it('leaves out a column the list does not show', () => {
     const shown = new Set<SpendColumn>(['today', 'alltime']);
     row(<SpendCells {...FIGURES} shows={(column) => shown.has(column)} />);

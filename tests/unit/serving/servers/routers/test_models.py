@@ -126,6 +126,23 @@ async def test_unavailable_official_quote_does_not_remove_models_or_report_zero(
 
 
 @pytest.mark.asyncio
+async def test_models_aggregation_and_slug(models_client: AsyncClient):
+    resp = await models_client.get("/v1/models")
+    assert resp.status_code == status.HTTP_200_OK
+    data = resp.json()["data"]
+    items = [m for m in data if m["id"] == "canonical-model"]
+    assert len(items) == 1
+    item = items[0]
+    assert item["context_length"] == 4096
+    assert item["max_output_length"] == 2048
+    assert item["supported_sampling_parameters"] == ["max_tokens", "temperature"]
+    assert "tools" in item["supported_features"]
+    assert "json_mode" in item["supported_features"]
+    assert "structured_outputs" in item["supported_features"]
+    assert item.get("openrouter", {}).get("slug") in {"alias-model", None}
+
+
+@pytest.mark.asyncio
 async def test_models_openai_provider_is_preserved_for_gpt_style_entry(tmp_path, monkeypatch):
     from serving.servers.auth import optional_verify_api_key
 

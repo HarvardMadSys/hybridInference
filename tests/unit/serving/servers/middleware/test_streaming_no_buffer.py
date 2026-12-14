@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 from fastapi import FastAPI
 from fastapi.responses import Response, StreamingResponse
+from httpx import ASGITransport, AsyncClient
 
 from serving.servers.middleware.body_limit import RequestBodyLimitMiddleware
 from serving.servers.middleware.body_unicode import RequestBodyUnicodeMiddleware
@@ -101,3 +102,18 @@ async def test_streaming_chunks_arrive_incrementally():
 
     elapsed_between_first_and_last = body_events[-1][0] - body_events[0][0]
     assert elapsed_between_first_and_last >= _CHUNK_DELAY_S * (_CHUNK_COUNT - 2)
+
+
+@pytest.mark.asyncio
+async def test_streaming_response_has_request_id_header():
+    """Assert streaming responses receive the request ID header."""
+    app = _build_app()
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:  # noqa: SIM117
+        async with client.stream("GET", "/stream") as response:
+            assert response.status_code == 200
+            assert "x-request-id" in response.headers
+            request_id = response.headers["x-request-id"]
+            assert len(request_id) == 24
+            async for _ in response.aiter_lines():
+                pass

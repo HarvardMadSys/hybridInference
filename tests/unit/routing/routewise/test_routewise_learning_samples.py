@@ -153,6 +153,30 @@ def test_an_empty_stream_completion_is_not_a_latency_failure():
 
 
 @pytest.mark.unit
+async def test_a_stream_is_timed_from_its_own_dispatch():
+    router, a, b = _make_router_with_two_api(RouteWiseConfig(random_seed=1))
+    _warm(router)
+
+    async def stream(messages, **params):
+        await asyncio.sleep(0.05)
+        yield _content("hi")
+        yield "data: [DONE]\n\n"
+
+    a.stream_chat_completion = stream
+    b.stream_chat_completion = stream
+    chunks = [
+        chunk
+        async for chunk in router.stream_chat_completion(
+            "test-model", [{"role": "user", "content": "x"}]
+        )
+    ]
+
+    routewise = _decision_routing(chunks)["routewise"]
+    assert routewise["attempt_completed"] is True
+    assert 40.0 <= routewise["attempt_ttft_ms"] < 1_000.0
+
+
+@pytest.mark.unit
 async def test_an_empty_stream_carries_no_attempt_ttft():
     router, a, b = _make_router_with_two_api(RouteWiseConfig(random_seed=1))
     _warm(router)
@@ -171,6 +195,24 @@ async def test_an_empty_stream_carries_no_attempt_ttft():
     ]
 
     routewise = _decision_routing(chunks)["routewise"]
+    assert routewise["attempt_completed"] is True
+    assert routewise["attempt_ttft_ms"] is None
+
+
+@pytest.mark.unit
+async def test_a_non_streaming_request_has_no_attempt_ttft():
+    router, a, b = _make_router_with_two_api(RouteWiseConfig(random_seed=1))
+    _warm(router)
+
+    async def chat(messages, **params):
+        await asyncio.sleep(0.05)
+        return {"choices": [{"message": {"content": "hi"}}], "usage": {}}
+
+    a.chat_completion = chat
+    b.chat_completion = chat
+    response = await router.chat_completion("test-model", [{"role": "user", "content": "x"}])
+
+    routewise = response["_routing"]["routewise"]
     assert routewise["attempt_completed"] is True
     assert routewise["attempt_ttft_ms"] is None
 

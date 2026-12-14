@@ -184,6 +184,25 @@ def _bucket(limiter: UpstreamConcurrencyLimiter, key: str = "k"):
 
 
 @pytest.mark.asyncio
+async def test_after_a_burst_of_429s_the_limit_recovers_by_time_not_by_count():
+    limiter = UpstreamConcurrencyLimiter(
+        initial_limit=8, max_limit=8, probe_success_interval=100, probe_interval_s=60.0
+    )
+    for _ in range(7):
+        (await limiter.acquire(PROVIDER, "k", base_url=REMOTE)).release(status_code=429)
+    bucket = _bucket(limiter)
+    assert bucket.limit == 1
+
+    # A success within the minute changes nothing; one after it probes.
+    (await limiter.acquire(PROVIDER, "k", base_url=REMOTE)).release(status_code=200)
+    assert bucket.limit == 1
+    for expected in range(2, 9):
+        bucket.last_change -= 61
+        (await limiter.acquire(PROVIDER, "k", base_url=REMOTE)).release(status_code=200)
+        assert bucket.limit == expected
+
+
+@pytest.mark.asyncio
 async def test_a_probe_the_provider_refuses_doubles_the_wait_for_the_next():
     limiter = UpstreamConcurrencyLimiter(
         initial_limit=2, max_limit=8, probe_success_interval=100, probe_interval_s=60.0

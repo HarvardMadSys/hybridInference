@@ -587,3 +587,40 @@ def test_unknown_cost_external_routes_default_to_pro_not_free(tmp_path, monkeypa
     # A self-hosted engine API on a local host is the one free-by-construction
     # shape that remains.
     assert exe.routes["provably-local-engine"].required_role == "free"
+
+
+@pytest.mark.unit
+def test_a_scheduled_price_makes_the_model_paid(tmp_path):
+    """``pricing_schedule`` windows resolve to non-zero prices at runtime; the
+    loader sees only the base ``pricing`` dict, so the schedule itself must
+    count as a paid signal."""
+    yaml_text = (
+        "models:\n"
+        "  - id: scheduled\n"
+        "    name: Scheduled\n"
+        "    provider: openai_compat\n"
+        "    pricing:\n"
+        '      prompt: "0"\n'
+        '      completion: "0"\n'
+        "    pricing_schedule:\n"
+        '      effective_at: "2026-01-01T00:00:00Z"\n'
+        "      default:\n"
+        '        prompt: "0"\n'
+        '        completion: "0"\n'
+        "      windows:\n"
+        "        - start: '09:00'\n"
+        "          end: '17:00'\n"
+        "          pricing:\n"
+        '            prompt: "0.10"\n'
+        "    route:\n"
+        "      - kind: openai_compat\n"
+        "        weight: 1.0\n"
+        "        base_url: https://sched.example.test/v1\n"
+    )
+    p = tmp_path / "models.yaml"
+    p.write_text(yaml_text)
+
+    exe = FixedRouter()
+    register_models_file(exe, Path(p))
+
+    assert exe.routes["scheduled"].required_role == "pro"

@@ -291,3 +291,33 @@ def test_an_unpriced_request_has_no_charge_or_quote(op_store, empty_lookup):
 
     assert enriched.charged is None
     assert tracker.quote(routing=routing, usage={"prompt_tokens": 1000}) is None
+
+
+def test_charge_kwargs_reads_usage_as_every_caller_of_charge_did():
+    from serving.servers.routers.completions_cost import charge_kwargs
+
+    assert charge_kwargs({}) == {
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": None,
+        "cache_read_tokens": None,
+        "cache_write_tokens": None,
+        "reasoning_tokens": 0,
+    }
+    assert charge_kwargs(
+        {
+            "prompt_tokens": 7,
+            "completion_tokens": None,
+            "total_tokens": 9,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 2,
+            "reasoning_tokens": 1,
+        }
+    ) == {
+        "prompt_tokens": 7,
+        "completion_tokens": 0,
+        "total_tokens": 9,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 2,
+        "reasoning_tokens": 1,
+    }

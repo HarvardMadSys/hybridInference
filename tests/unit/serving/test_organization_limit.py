@@ -149,6 +149,14 @@ async def test_the_refusal_tells_no_amount_on_a_native_ledger_either(cny):
 # -- what the members have in flight ---------------------------------------------------
 
 
+async def test_a_check_with_no_ledger_applies_the_limit_to_what_it_read():
+    spent = _member(None, "u1", 1.0, organization_spent_month_usd=1.0)
+    fits = _member(None, "u1", 1.0, organization_spent_month_usd=0.5)
+
+    assert spent.refusal().scope == "organization"
+    assert fits.refusal() is None
+
+
 async def test_the_requests_of_every_member_in_flight_count_against_the_organization():
     ledger = SpendLedger(object())
 

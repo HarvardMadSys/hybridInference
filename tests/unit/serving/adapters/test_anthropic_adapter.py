@@ -39,6 +39,53 @@ def _cfg(**overrides) -> ModelConfig:
 
 
 @pytest.mark.asyncio
+async def test_chat_completion_translates_to_anthropic_upstream(monkeypatch):
+    upstream_resp = {
+        "id": "msg_01abc",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-opus-4-7",
+        "content": [{"type": "text", "text": "Hello there"}],
+        "stop_reason": "end_turn",
+        "usage": {"input_tokens": 10, "output_tokens": 3},
+    }
+    captured: dict[str, Any] = {}
+
+    async def fake_json_post_with_retry(
+        self, url, json=None, headers=None, timeout=None, retries=2
+    ):
+        captured["url"] = url
+        captured["json"] = json
+        captured["headers"] = headers
+        return upstream_resp
+
+    from serving.http import AsyncHTTPClient
+
+    monkeypatch.setattr(AsyncHTTPClient, "json_post_with_retry", fake_json_post_with_retry)
+
+    adapter = AnthropicAdapter(_cfg())
+    out = await adapter.chat_completion(
+        messages=[{"role": "user", "content": "hi"}],
+        max_tokens=128,
+        temperature=0.5,
+    )
+
+    # Output is OpenAI-format ChatCompletion shape.
+    assert out["choices"][0]["message"]["content"] == "Hello there"
+    assert out["choices"][0]["finish_reason"] == "stop"
+    assert out["usage"]["prompt_tokens"] == 10
+    assert out["usage"]["completion_tokens"] == 3
+
+    # Verify upstream request shape.
+    assert captured["url"] == "https://api.anthropic.com/v1/messages"
+    assert captured["json"]["model"] == "claude-opus-4-7"
+    assert captured["json"]["max_tokens"] == 128
+    assert captured["json"]["messages"][0]["role"] == "user"
+    assert captured["headers"]["x-api-key"] == "sk-ant-test"
+    assert captured["headers"]["anthropic-version"]
+
+
+@pytest.mark.asyncio
 async def test_messages_identity_passthrough(monkeypatch):
     body_in = {
         "model": "claude-opus-4.7",

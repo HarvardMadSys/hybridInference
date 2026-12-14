@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from routing.engine_wait import FirstTokenWatch
 from routing.offload import OFFLOAD_ENGINE_WAIT, OffloadPolicy
 from routing.routers import FixedRouter
 from serving.adapters.base import BaseAdapter, ModelConfig
@@ -291,6 +292,31 @@ class _SlowThenFailing(_Engine):
             self.fail_with = RuntimeError("engine 503")
         async for chunk in super().stream_chat_completion(messages, **params):
             yield chunk
+
+
+async def test_a_stream_cut_short_goes_back_to_its_engine_when_the_offload_route_fails():
+    engine = _Engine("engine", answered=True, delay=0.2)
+    reserved = _Engine("reserved", route_id="offload", fail_with=RuntimeError("upstream 503"))
+    router = _router([(engine, 1.0), (reserved, 1.0)], _policy(wait_seconds=0.05))
+
+    chunks = await _collect(router.stream_chat_completion(MODEL, MESSAGES))
+
+    assert _content(chunks) == "engine"
+    assert engine.calls == 2
+    assert engine.cancelled == 1
+    first_watch, retry_watch = engine.watches
+    assert isinstance(first_watch, FirstTokenWatch)
+    # With nowhere left to go, the retry waits as long as the engine needs.
+    assert retry_watch is None
+    served = _routing(chunks)[-1]
+    assert served["endpoint_id"] == "m:engine-api"
+    assert served["fallback"] is True
+    assert served["offload"] == OFFLOAD_ENGINE_WAIT
+    assert served["offload_endpoint_id"] == "m:reserved-api"
+    assert [(a["endpoint_id"], a["error_type"]) for a in served["failed_attempts"]] == [
+        ("m:engine-api", "EngineWaitExpired"),
+        ("m:reserved-api", "RuntimeError"),
+    ]
 
 
 async def test_a_stream_whose_retry_fails_reports_the_engines_own_error():

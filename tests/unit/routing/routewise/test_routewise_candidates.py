@@ -7,6 +7,9 @@ from types import SimpleNamespace
 import pytest
 
 from routing.routewise.candidates import (
+    ProviderCandidate,
+    ProviderType,
+    QuotaSource,
     build_provider_candidates,
     endpoint_id_for_adapter,
 )
@@ -70,6 +73,72 @@ def _adapter(
             pricing={"prompt": prompt, "completion": completion},
         )
     )
+
+
+@pytest.mark.unit
+def test_build_provider_candidates_preserves_routewise_metadata():
+    quota = _adapter(
+        provider="chutes",
+        endpoint_id="glm-test:chutes-api",
+        provider_type="quota",
+        routewise_pool="glm-paid-pool",
+        quota_pool="chutes-glm-daily",
+        quota_source={
+            "provider": "chutes",
+            "usage_label": "Daily requests",
+            "unit": "requests",
+        },
+        quota={"limit": 5000},
+    )
+    concurrency = _adapter(
+        provider="featherless",
+        endpoint_id="glm-test:featherless-api",
+        provider_type="concurrency",
+        routewise_pool="glm-paid-pool",
+        concurrency_pool="featherless-glm",
+        concurrency={"limit": 4},
+    )
+    api = _adapter(
+        provider="zai",
+        endpoint_id="glm-test:zai-api",
+        provider_type="on_demand",
+        routewise_pool="glm-paid-pool",
+    )
+
+    candidates = build_provider_candidates(
+        "glm-test",
+        [(quota, 1.0), (concurrency, 2.0), (api, 3.0)],
+    )
+
+    assert [c.endpoint_id for c in candidates] == [
+        "glm-test:chutes-api",
+        "glm-test:featherless-api",
+        "glm-test:zai-api",
+    ]
+
+    by_id: dict[str, ProviderCandidate] = {c.endpoint_id: c for c in candidates}
+    quota_candidate = by_id["glm-test:chutes-api"]
+    assert quota_candidate.provider_type is ProviderType.QUOTA
+    assert quota_candidate.routewise_pool == "glm-paid-pool"
+    assert quota_candidate.quota_pool == "chutes-glm-daily"
+    assert quota_candidate.quota_source == QuotaSource(
+        provider="chutes",
+        usage_label="Daily requests",
+        unit="requests",
+    )
+    assert quota_candidate.quota_policy is not None
+    assert quota_candidate.quota_policy.limit == 5000
+
+    concurrency_candidate = by_id["glm-test:featherless-api"]
+    assert concurrency_candidate.provider_type is ProviderType.CONCURRENCY
+    assert concurrency_candidate.concurrency_pool == "featherless-glm"
+    assert concurrency_candidate.concurrency_policy is not None
+    assert concurrency_candidate.concurrency_policy.limit == 4
+
+    api_candidate = by_id["glm-test:zai-api"]
+    assert api_candidate.provider_type is ProviderType.ON_DEMAND
+    assert api_candidate.pricing.prompt == pytest.approx(1.2)
+    assert api_candidate.pricing.completion == pytest.approx(4.0)
 
 
 @pytest.mark.unit
