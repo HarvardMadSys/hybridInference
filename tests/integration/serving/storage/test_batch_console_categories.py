@@ -24,7 +24,7 @@ from httpx import ASGITransport, AsyncClient
 
 from serving.batch import config as batch_config_module
 from serving.batch.config import batch_config
-from serving.batch.renderers import CATEGORIES, display_category, display_status
+from serving.batch.renderers import CATEGORIES, FINISHED, display_category, display_status
 from serving.servers.deps import AppServices, get_current_user
 from serving.servers.routers import batch_console
 from serving.servers.routers.batches import batch_object
@@ -242,6 +242,20 @@ async def test_every_state_falls_in_exactly_one_category_alike_in_python_and_sql
         assert display_category(row) == category, name
         assert await _sql_category(store, row["id"]) == category, name
     assert {case[3] for case in CASES} == set(CATEGORIES)
+
+
+async def test_the_finished_filter_lists_every_state_outside_processing(store):
+    user = _user(store)
+    expected = set()
+    for name, columns, _status, category in CASES:
+        row = await _batch(store, user, name, **columns)
+        if category != "processing":
+            expected.add(row["id"])
+
+    rows = await store.list_batches(user_id=user, limit=len(CASES) + 1, category=FINISHED)
+
+    assert {row["id"] for row in rows} == expected
+    assert expected and len(expected) < len(CASES)
 
 
 async def test_the_public_api_status_of_a_partly_failed_batch_is_unchanged(store):

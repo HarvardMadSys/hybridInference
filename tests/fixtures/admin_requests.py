@@ -79,6 +79,9 @@ class _Pool:
         conn.fetch = AsyncMock(side_effect=self._fetch)
         conn.fetchrow = AsyncMock(side_effect=self._fetchrow)
         conn.execute = AsyncMock(return_value="OK")
+        #: The one connection every ``acquire()`` yields: its ``execute`` calls
+        #: are the settings a read ran under.
+        self.conn = conn
         acquire = MagicMock()
         acquire.__aenter__ = AsyncMock(return_value=conn)
         acquire.__aexit__ = AsyncMock(return_value=None)

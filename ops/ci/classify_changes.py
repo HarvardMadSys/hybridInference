@@ -72,9 +72,11 @@ BACKEND_EXAMPLE_PREFIX = "distributions/example/"
 # The router tutorial states the example's commands and pins its model id,
 # sentinel and published port, and tests assert all three. Classifying it as
 # plain docs would let the page most likely to be read rot on a docs-only
-# change. Named file rather than a prefix: only this page makes claims CI can
-# check, and it still gates the Sphinx build as ordinary docs-site source.
-BACKEND_TUTORIAL_FILES = frozenset({"docs/operator/router-tutorial.md"})
+# change. Named files rather than a prefix: only these pages make claims CI
+# can check. ROUTING.md does the same for the RouteWise demo (its commands,
+# ports and replies), which the backend tests run. The tutorial still gates the
+# Sphinx build as ordinary docs-site source.
+BACKEND_TUTORIAL_FILES = frozenset({"docs/operator/router-tutorial.md", "ROUTING.md"})
 # The full runnable tutorial exercises the example's orchestration plus the
 # complete backend and frontend applications. Their internal imports are not a
 # stable public boundary: a shared UI primitive, analytics helper, or logging

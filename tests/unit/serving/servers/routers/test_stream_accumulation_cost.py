@@ -8,9 +8,17 @@ a closure variable or a dict item, which CPython copies whole on every append:
 
 Each test below drives one path's real accumulator through as many pieces as a
 very long generation sends, then checks what it kept. The time bounds are
-generous -- many times what the list needs on a busy machine -- and the old
-string appends overshoot them several times over, so only a return to copying
-on every piece can fail them.
+generous -- many times what the list needs -- and the old string appends
+overshoot them several times over, so only a return to copying on every piece
+can fail them.
+
+The time is this thread's CPU time, not the wall clock: every accumulator runs
+in the test's thread (the adapter's event loop included), and the copying it
+guards against is CPU work there. The timed and memory tests run without the
+coverage tracer (the ``untraced`` fixture), which made these loops about seven
+times slower; the others keep it, so their paths still count toward coverage.
+Together with CI's runners, which stretch even CPU time about as much again,
+that took a 0.09 s run past 3 s (#2099).
 """
 
 from __future__ import annotations
@@ -33,6 +41,32 @@ PIECES = 60_000  # 2.4 MB per field; the old appends copied ~70 GB to build it
 BOUND_S = 2.5
 
 
+@pytest.mark.usefixtures("untraced")
+def test_the_chat_stream_session_accumulates_in_linear_time():
+    session = _make_session()
+    content = {"choices": [{"index": 0, "delta": {"content": PIECE}}]}
+    reasoning = {"choices": [{"index": 0, "delta": {"reasoning_content": PIECE}}]}
+    arguments = {
+        "choices": [
+            {"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"arguments": PIECE}}]}}
+        ]
+    }
+
+    start = time.thread_time()
+    for _ in range(PIECES):
+        session._accumulate_state_from_chunk(content)
+        session._accumulate_state_from_chunk(reasoning)
+        session._accumulate_state_from_chunk(arguments)
+    response = session._build_response_for_db()
+    elapsed = time.thread_time() - start
+
+    message = response["choices"][0]["message"]
+    assert message["content"] == PIECE * PIECES
+    assert message["reasoning_content"] == PIECE * PIECES
+    assert message["tool_calls"][0]["function"]["arguments"] == PIECE * PIECES
+    assert elapsed < BOUND_S, f"{3 * PIECES} deltas took {elapsed:.2f}s to accumulate"
+
+
 def test_a_non_string_content_delta_still_fails_at_its_chunk():
     """What the string append raised, the chunk that carried it still raises."""
     session = _make_session()
@@ -43,6 +77,43 @@ def test_a_non_string_content_delta_still_fails_at_its_chunk():
 
 def _event(event_type: str, payload: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     return event_type, payload
+
+
+@pytest.mark.usefixtures("untraced")
+def test_the_messages_accumulator_accumulates_in_linear_time():
+    acc = amod._apply_sse_payload(
+        None,
+        "message_start",
+        {"message": {"id": "m", "role": "assistant", "usage": {"input_tokens": 3}}},
+    )
+    starts = [
+        (0, {"type": "thinking", "thinking": ""}),
+        (1, {"type": "text", "text": ""}),
+        (2, {"type": "tool_use", "id": "t", "name": "write"}),
+    ]
+    for idx, block in starts:
+        acc = amod._apply_sse_payload(
+            acc, "content_block_start", {"index": idx, "content_block": block}
+        )
+    deltas = [
+        {"index": 0, "delta": {"type": "thinking_delta", "thinking": PIECE}},
+        {"index": 1, "delta": {"type": "text_delta", "text": PIECE}},
+        {"index": 2, "delta": {"type": "input_json_delta", "partial_json": PIECE}},
+    ]
+
+    start = time.thread_time()
+    for _ in range(PIECES):
+        for delta in deltas:
+            acc = amod._apply_sse_payload(acc, "content_block_delta", delta)
+    final = amod._finalize_response_acc(acc)
+    elapsed = time.thread_time() - start
+
+    thinking, text, tool = final["content"]
+    assert thinking == {"type": "thinking", "thinking": PIECE * PIECES}
+    assert text == {"type": "text", "text": PIECE * PIECES}
+    # Not JSON, so it is kept raw, as before; the sentinel is gone either way.
+    assert tool["input"] == PIECE * PIECES and "_partial_json" not in tool
+    assert elapsed < BOUND_S, f"{3 * PIECES} deltas took {elapsed:.2f}s to accumulate"
 
 
 def test_a_messages_block_keeps_text_it_started_with_and_drops_bad_deltas():
@@ -103,6 +174,7 @@ def _line(delta: dict[str, Any], finish_reason: str | None = None) -> str:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("untraced")
 async def test_the_adapter_accumulates_in_linear_time(monkeypatch):
     """A long answer through the adapter's per-chunk path, usage estimated at the end.
 
@@ -117,12 +189,12 @@ async def test_the_adapter_accumulates_in_linear_time(monkeypatch):
     lines += [_line({}, finish_reason="stop"), "data: [DONE]"]
     adapter = _adapter(lines)
 
-    start = time.perf_counter()
+    start = time.thread_time()
     last = None
     async for chunk in adapter.stream_chat_completion([{"role": "user", "content": "hi"}]):
         if chunk.startswith("data: {"):
             last = chunk
-    elapsed = time.perf_counter() - start
+    elapsed = time.thread_time() - start
 
     assert json.loads(last[6:])["usage"]["completion_tokens"] == len(piece) * chunks
     assert elapsed < 8.0, f"{chunks} chunks took {elapsed:.2f}s through the adapter"
@@ -133,16 +205,17 @@ async def test_the_adapter_accumulates_in_linear_time(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("untraced")
 def test_a_claude_tool_call_accumulates_in_linear_time():
     from serving.adapters.claude_format import ToolCallAccumulator as ClaudeToolCalls
 
     acc = ClaudeToolCalls()
     acc.start_tool("toolu_1", "write_file")
-    start = time.perf_counter()
+    start = time.thread_time()
     for _ in range(3 * PIECES):
         acc.accumulate_json(PIECE)
     acc.finish_tool()
-    elapsed = time.perf_counter() - start
+    elapsed = time.thread_time() - start
 
     (call,) = acc.get_completed()
     assert call["function"] == {"name": "write_file", "arguments": PIECE * 3 * PIECES}
@@ -151,6 +224,7 @@ def test_a_claude_tool_call_accumulates_in_linear_time():
         acc.accumulate_json(None)
 
 
+@pytest.mark.usefixtures("untraced")
 def test_a_responses_stream_accumulates_in_linear_time():
     from serving.protocols.responses_translator import ResponsesStreamTranslator
 
@@ -167,7 +241,7 @@ def test_a_responses_stream_accumulates_in_linear_time():
     ]
     call = {"index": 0, "id": "call_1", "function": {"name": "f", "arguments": piece}}
 
-    start = time.perf_counter()
+    start = time.thread_time()
     for _ in range(pieces):
         for chunk in chunks:
             for _event in translator._process_obj(chunk):
@@ -179,7 +253,7 @@ def test_a_responses_stream_accumulates_in_linear_time():
             pass
     for _event in translator.finalize():
         pass
-    elapsed = time.perf_counter() - start
+    elapsed = time.thread_time() - start
 
     message = translator.assistant_message
     assert message["content"] == piece * pieces
@@ -195,3 +269,68 @@ def test_a_responses_stream_accumulates_in_linear_time():
 # A list of the pieces kept one string object per token in each layer: about
 # 60 bytes for a token of four characters, fifteen times the text. Each layer
 # now holds about a byte per character (``serving.stream.StreamText``).
+
+TOKEN = "abcd"
+TOKENS = 100_000
+#: Bytes held per character of text; the lists held about 15.
+HELD_PER_CHAR = 3
+#: One chunk as the stream carries it: parsed afresh for each token, as the
+#: stream parses it, so that every piece is a string object of its own.
+CHUNK = json.dumps({"choices": [{"index": 0, "delta": {"content": TOKEN, "reasoning": TOKEN}}]})
+DELTA = json.dumps({"index": 0, "delta": {"type": "text_delta", "text": TOKEN}})
+
+
+def _held(build) -> int:
+    """Bytes still allocated after *build* runs, while its result is kept."""
+    import tracemalloc
+
+    tracemalloc.start()
+    try:
+        before = tracemalloc.get_traced_memory()[0]
+        kept = build()
+        held = tracemalloc.get_traced_memory()[0] - before
+    finally:
+        tracemalloc.stop()
+    assert kept is not None
+    return held
+
+
+@pytest.mark.usefixtures("untraced")
+def test_the_chat_stream_session_holds_about_a_byte_per_character():
+    def build():
+        session = _make_session()
+        for _ in range(TOKENS):
+            session._accumulate_state_from_chunk(json.loads(CHUNK))
+        return session
+
+    assert _held(build) < HELD_PER_CHAR * 2 * TOKENS * len(TOKEN)
+
+
+@pytest.mark.usefixtures("untraced")
+def test_the_messages_accumulator_holds_about_a_byte_per_character():
+    def build():
+        acc = amod._apply_sse_payload(None, "message_start", {"message": {"id": "m"}})
+        acc = amod._apply_sse_payload(
+            acc, "content_block_start", {"index": 0, "content_block": {"type": "text"}}
+        )
+        for _ in range(TOKENS):
+            acc = amod._apply_sse_payload(acc, "content_block_delta", json.loads(DELTA))
+        return acc
+
+    assert _held(build) < HELD_PER_CHAR * TOKENS * len(TOKEN)
+
+
+@pytest.mark.usefixtures("untraced")
+def test_the_responses_translator_holds_about_a_byte_per_character():
+    from serving.protocols.responses_translator import ResponsesStreamTranslator
+
+    def build():
+        translator = ResponsesStreamTranslator(
+            response_id="resp_1", created_at=0, model="m", request_body={}
+        )
+        for _ in range(TOKENS):
+            for _event in translator._process_obj(json.loads(CHUNK)):
+                pass
+        return translator
+
+    assert _held(build) < HELD_PER_CHAR * 2 * TOKENS * len(TOKEN)

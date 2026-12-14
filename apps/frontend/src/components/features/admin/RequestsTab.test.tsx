@@ -29,7 +29,7 @@ import {
   getRequestMetrics,
   listRecentRequests,
 } from '@/lib/api/admin';
-import { chooseOption } from '@/test-utils/select';
+import { chooseOption, openOptions, optionLabels } from '@/test-utils/select';
 import { SiteConfigProvider } from '@/components/providers/SiteConfigProvider';
 import { buildTimeSiteConfig } from '@/config/site-config';
 
@@ -821,7 +821,7 @@ describe('RequestsTab sources', () => {
 
     await screen.findByText('gpt-4o-mini');
     expect(sourceFilterOfLastList()).toEqual({ source: 'interactive', batchId: undefined });
-    expect(screen.getByRole('link', { name: 'Batches → Requests' })).toHaveAttribute(
+    expect(screen.getByRole('link', { name: 'Batches → Request log' })).toHaveAttribute(
       'href',
       '/dashboard/admin/batches/requests',
     );
@@ -837,7 +837,16 @@ describe('RequestsTab sources', () => {
       source: 'batch',
       batchId: 'batch_0123456789abcdef',
     });
-    expect(screen.getByRole('heading', { name: 'Batch requests' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Batch request log' })).toBeInTheDocument();
+    // What runs or waits now is not logged yet: the pages that show it are named.
+    expect(screen.getByRole('link', { name: 'Batches' })).toHaveAttribute(
+      'href',
+      '/dashboard/admin/batches',
+    );
+    expect(screen.getByRole('link', { name: 'Models' })).toHaveAttribute(
+      'href',
+      '/dashboard/admin/batches/models',
+    );
     // What describes interactive traffic stays on Recent Requests.
     expect(screen.queryByText('Request volume')).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Clear errors…' })).toBeNull();
@@ -871,11 +880,190 @@ describe('RequestsTab sources', () => {
     expect(getRecentRequestContent).not.toHaveBeenCalled();
   });
 
-  it('names the batch in the expanded row', async () => {
+  it('shows the columns that tell batch attempts apart, time first', async () => {
+    render(<RequestsTab source="batch" />);
+    await screen.findByText('gpt-4o-mini');
+
+    // No user, client, decode or turns: the batch worker is the client, never
+    // streams, and its batch leads to the owner.
+    expect(screen.getAllByRole('columnheader').map((th) => th.textContent)).toEqual([
+      'Time',
+      'Batch',
+      'Model',
+      'Status',
+      'Latency',
+      'Tokens',
+      'Cost',
+    ]);
+    const cells = screen.getAllByRole('row')[1].querySelectorAll('td');
+    expect(cells).toHaveLength(7);
+    expect(cells[1]).toHaveTextContent('batch_0123…cdef');
+    expect(cells[2]).toHaveTextContent('gpt-4o-mini');
+    expect(cells[2]).toHaveTextContent('openai');
+  });
+
+  it('keeps every column on Recent Requests', async () => {
+    render(<RequestsTab />);
+    await screen.findByText('gpt-4o-mini');
+
+    expect(screen.getAllByRole('columnheader').map((th) => th.textContent)).toEqual([
+      'Model',
+      'User',
+      'Client',
+      'Status',
+      'Latency',
+      'Decode',
+      'Tokens',
+      'Turns',
+      'Cost',
+      'Time',
+    ]);
+  });
+
+  it('links the expanded row to the batch, without the fields batch work never changes', async () => {
     render(<RequestsTab source="batch" />);
 
     fireEvent.click(await screen.findByText('gpt-4o-mini'));
     expect(await screen.findByText('Batch:')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'batch_0123456789abcdef' })).toHaveAttribute(
+      'href',
+      '/dashboard/admin/batches?batch=batch_0123456789abcdef',
+    );
+    // The owner is reached from here, with no user column above.
+    expect(screen.getByRole('link', { name: 'Ada' })).toHaveAttribute(
+      'href',
+      expect.stringContaining('/dashboard/admin/users'),
+    );
+    expect(screen.getByText('Cached:')).toBeInTheDocument();
+    for (const label of ['TTFT:', 'Stream:', 'User IP:', 'User agent:', 'Referer:']) {
+      expect(screen.queryByText(label)).toBeNull();
+    }
+  });
+
+  it('offers the outcomes that mean something for batch work', async () => {
+    render(<RequestsTab source="batch" />);
+    await screen.findByText('gpt-4o-mini');
+
+    // The worker never streams, so no caller hangs up on it.
+    openOptions(screen.getByRole('combobox', { name: 'Filter by outcome' }));
+    expect(optionLabels()).toEqual(['All', 'Errors', 'Waiting for a GPU']);
+    chooseOption('Filter by outcome', 'Waiting for a GPU');
+    await waitFor(() =>
+      expect(vi.mocked(listRecentRequests).mock.calls.at(-1)?.[4]).toBe('model_queued'),
+    );
+  });
+
+  it('opens the batch list on the errors of the model the address names', async () => {
+    render(<RequestsTab source="batch" initialModel="gemma-3-4b" initialOutcome="errors" />);
+    await screen.findByText('gpt-4o-mini');
+
+    // Filtered from the first read on, as the filters show.
+    const [first] = vi.mocked(listRecentRequests).mock.calls;
+    expect(first[3]).toBe('gemma-3-4b');
+    expect(first[4]).toBe('errors');
+    // That one model, not every model whose id contains it.
+    expect(first[9]).toEqual({ source: 'batch', batchId: undefined, modelExact: true });
+    expect(screen.getByPlaceholderText('Filter by model…')).toHaveValue('gemma-3-4b');
+    expect(screen.getByRole('combobox', { name: 'Filter by outcome' })).toHaveTextContent('Errors');
+  });
+
+  it('matches the model the address names exactly only while the filter shows it', async () => {
+    vi.mocked(exportRequests).mockResolvedValue(undefined);
+    render(<RequestsTab source="batch" initialModel="gemma-3-4b" initialOutcome="errors" />);
+    await screen.findByText('gpt-4o-mini');
+
+    // Its export takes the same model as the list.
+    fireEvent.click(screen.getByRole('button', { name: 'Export JSONL' }));
+    fireEvent.change(screen.getByLabelText('Start date'), { target: { value: '2026-09-01' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Export' }));
+    await waitFor(() =>
+      expect(exportRequests).toHaveBeenCalledWith(
+        expect.objectContaining({ modelId: 'gemma-3-4b', modelExact: true }),
+      ),
+    );
+
+    // A model typed instead matches every id that contains it, as on Recent Requests.
+    fireEvent.change(screen.getByPlaceholderText('Filter by model…'), {
+      target: { value: 'gemma' },
+    });
+    await waitFor(() => expect(vi.mocked(listRecentRequests).mock.calls.at(-1)?.[3]).toBe('gemma'));
+    expect(vi.mocked(listRecentRequests).mock.calls.at(-1)?.[9]?.modelExact).toBeUndefined();
+  });
+
+  it('follows the address to another model or outcome, and ignores one it does not offer', async () => {
+    const { rerender } = render(
+      <RequestsTab
+        source="batch"
+        initialBatchId="batch_0123456789abcdef"
+        initialOutcome="errors"
+      />,
+    );
+    await screen.findByText('gpt-4o-mini');
+    expect(vi.mocked(listRecentRequests).mock.calls[0][4]).toBe('errors');
+
+    rerender(
+      <RequestsTab source="batch" initialModel="gemma-3-4b" initialOutcome="model_queued" />,
+    );
+    await waitFor(() => {
+      const last = vi.mocked(listRecentRequests).mock.calls.at(-1)!;
+      expect([last[3], last[4], last[9]]).toEqual([
+        'gemma-3-4b',
+        'model_queued',
+        { source: 'batch', batchId: undefined, modelExact: true },
+      ]);
+    });
+
+    // Client disconnects are no outcome of batch work: every outcome instead.
+    rerender(<RequestsTab source="batch" initialOutcome="client_disconnect" />);
+    await waitFor(() => {
+      const last = vi.mocked(listRecentRequests).mock.calls.at(-1)!;
+      expect([last[3], last[4]]).toEqual([undefined, 'all']);
+    });
+  });
+
+  it('leaves Recent Requests unfiltered by a model or outcome given to the batch list', async () => {
+    render(<RequestsTab initialModel="gemma-3-4b" initialOutcome="errors" />);
+    await screen.findByText('gpt-4o-mini');
+
+    const last = vi.mocked(listRecentRequests).mock.calls.at(-1)!;
+    expect([last[3], last[4]]).toEqual([undefined, 'all']);
+    expect(screen.getByPlaceholderText('Filter by model…')).toHaveValue('');
+  });
+
+  it('names a GPU wait and a stop by the worker in batch words', async () => {
+    vi.mocked(listRecentRequests).mockResolvedValue({
+      requests: [
+        makeRequest({
+          request_id: 'req_queued',
+          batch_job_id: 'batch_0123456789abcdef',
+          status_code: 503,
+          error: "UpstreamModelQueued: 503, message='Service Unavailable'",
+        }),
+        makeRequest({
+          request_id: 'req_stopped',
+          batch_job_id: 'batch_0123456789abcdef',
+          status_code: 499,
+          terminal_state: 'client_disconnect',
+        }),
+      ],
+      total: 2,
+      limit: 50,
+      offset: 0,
+      total_exact: true,
+      has_more: false,
+    });
+    render(<RequestsTab source="batch" />);
+
+    const queued = await screen.findByTitle(/^Waiting for a GPU: /);
+    expect(queued).toHaveTextContent('503 · waiting for a GPU');
+    expect(queued.className).toContain('violet');
+    const stopped = screen.getByTitle(/^The batch worker stopped this attempt/);
+    expect(stopped).toHaveTextContent('499');
+    expect(stopped.className).toContain('amber');
+    expect(screen.queryByTitle('Client disconnected before the stream completed')).toBeNull();
+
+    fireEvent.click(queued);
+    expect(await screen.findByText('Waiting for a GPU (not a failure):')).toBeInTheDocument();
   });
 
   it('exports the batch requests of the selected batch', async () => {
@@ -892,6 +1080,24 @@ describe('RequestsTab sources', () => {
         expect.objectContaining({ source: 'batch', batchId: 'batch_0123456789abcdef' }),
       ),
     );
+  });
+
+  it('says when there is no batch request', async () => {
+    vi.mocked(listRecentRequests).mockResolvedValue({
+      requests: [],
+      total: 0,
+      limit: 50,
+      offset: 0,
+      total_exact: true,
+      has_more: false,
+    });
+    render(<RequestsTab source="batch" />);
+
+    expect(await screen.findByText('No batch requests found')).toBeInTheDocument();
+    // Why a batch's own link can open empty.
+    expect(
+      screen.getByText(/requests still waiting or running are not listed/),
+    ).toBeInTheDocument();
   });
 });
 

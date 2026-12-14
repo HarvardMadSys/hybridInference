@@ -47,6 +47,27 @@ def _isolate_caches():
         cache.clear()
 
 
+@pytest.mark.parametrize(
+    ("query", "clause", "bound"),
+    [
+        # Typed into the filter: any model whose id contains the text.
+        ("model_id=qwen4_35b", "l.model_id ILIKE '%' || $2 || '%'", "qwen4\\_35b"),
+        # From a model's "See the errors" link: that model's requests only, and
+        # its id bound as it is, an underscore included.
+        ("model_id=qwen4_35b&model_exact=true", "l.model_id = $2", "qwen4_35b"),
+    ],
+)
+async def test_the_list_and_its_total_match_the_model_exactly_only_when_asked(query, clause, bound):
+    pool = _Pool([_row("batch_abc")])
+    async with _client(_app(pool)) as client:
+        resp = await client.get(f"/admin/recent-requests?source=batch&{query}")
+
+    assert resp.status_code == 200, resp.text
+    for sql, args in pool.statements():
+        assert clause in sql
+        assert args[1] == bound
+
+
 @pytest.mark.parametrize("path", SUMMARIES)
 async def test_the_summaries_take_the_source_and_cache_each_apart(path):
     pool = _Pool()

@@ -1831,6 +1831,7 @@ async def test_user_detail_shows_usage_only_while_the_user_holds_a_key(admin_cli
             "usage_month_usd": 9.5,
             "usage_month_requests": 40,
             "models_used": ["a-model"],
+            "models_used_capped": True,
             "last_request_at": "2025-06-15T00:00:00+00:00",
             "avg_turns": 5.0,
         }
@@ -1852,12 +1853,14 @@ async def test_user_detail_shows_usage_only_while_the_user_holds_a_key(admin_cli
     assert with_key["usage_today_usd"] == pytest.approx(1.25)
     assert with_key["usage_month_requests"] == 40
     assert with_key["models_used"] == ["a-model"]
+    assert with_key["models_used_capped"] is True
     assert with_key["last_request_at"] is not None
 
     assert without_key["has_key"] is False
     assert without_key["usage_month_usd"] == 0
     assert without_key["usage_today_requests"] == 0
     assert without_key["models_used"] == []
+    assert without_key["models_used_capped"] is False
     assert without_key["last_request_at"] is None
     # Turn averages come from api_logs by user_id, so they stay visible.
     assert without_key["avg_turns"] == pytest.approx(5.0)

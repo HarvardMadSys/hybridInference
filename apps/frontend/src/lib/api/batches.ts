@@ -104,6 +104,33 @@ export interface ConsoleBatch {
     | 'organization_suspended'
     | string
     | null;
+  /**
+   * In the administrators' list only: what the open requests of an open batch
+   * are doing now; null once the batch has finished, and missing from a
+   * gateway older than this field.
+   */
+  activity?: BatchActivity | null;
+}
+
+/**
+ * An open batch's open requests now. `running` run under a live lease;
+ * `stalled` were left running by a worker that stopped (the next claim takes
+ * them back); `queued` wait to run, `deferred` of them until a retry or
+ * capacity delay is over, the earliest at `next_attempt_at` (epoch seconds;
+ * null when none is deferred).
+ */
+export interface BatchActivity {
+  running: number;
+  stalled: number;
+  queued: number;
+  deferred: number;
+  next_attempt_at: number | null;
+  /**
+   * `queued` and `deferred` by model, for each model the batch has open
+   * (queued or running) requests of; missing from a gateway older than this
+   * field.
+   */
+  models?: Record<string, { queued: number; deferred: number }>;
 }
 
 /** A source file's state for its owner. */
@@ -571,7 +598,13 @@ interface AdminBatchFilters {
   userId?: string;
   /** A status as the list shows it (a file batch being sealed is `finalizing`). */
   status?: BatchStatus | '';
+  /**
+   * A group of statuses (see `BatchCategory`), or `finished` for every group
+   * but `processing`; empty: every batch.
+   */
+  category?: BatchCategory | 'finished' | '';
   after?: string | null;
+  /** Batches per page: 50 by default, at most 500 (every open batch at once). */
   limit?: number;
 }
 
@@ -580,6 +613,7 @@ export async function listAllBatches(filters: AdminBatchFilters = {}): Promise<C
   const params = new URLSearchParams({ limit: String(filters.limit ?? 50) });
   if (filters.userId) params.set('user_id', filters.userId);
   if (filters.status) params.set('status', filters.status);
+  if (filters.category) params.set('category', filters.category);
   if (filters.after) params.set('after', filters.after);
   const resp = await fetchWithAuth(API_BASE, `/admin/batch/jobs?${params.toString()}`);
   return jsonOrThrow<ConsoleBatchPage>(resp);
@@ -692,6 +726,18 @@ export interface BatchHealthModel {
   effective_concurrency: number;
   /** How many more batch requests the model may start now: its cap, less interactive load and what runs. */
   room: number;
+  /**
+   * It runs batch work only on lab machines, and those are switched off for
+   * batch work now; missing from a gateway older than this field.
+   */
+  lab_paused?: boolean;
+  /**
+   * Its batch work may run on a lab machine (a lab route its router serves and
+   * its batch choice allows, switched on or not), so a wait for a GPU may be a
+   * lab machine's batch engine that is not running; missing from a gateway
+   * older than this field.
+   */
+  lab_routes?: boolean;
 }
 
 export interface BatchHealthWorker {
@@ -717,6 +763,14 @@ export interface BatchHealthOutcome {
   attempts: number;
 }
 
+/** Why the worker of the process that answered claims none of an owner's requests now. */
+export interface BatchOwnerHold {
+  user_id: string;
+  reason: 'plan' | 'project' | 'project_busy' | 'spend';
+  running: number;
+  limit: number | null;
+}
+
 /** What only the worker of the process that answered knows. */
 export interface BatchWorkerSnapshot {
   worker_id: string;
@@ -729,9 +783,24 @@ export interface BatchWorkerSnapshot {
   /** Models it gives no new claims until `until`: after failures in a row, or queued upstream. */
   model_holds: { model_id: string; reason: 'failures' | 'queued'; until: number }[];
   models_waiting_for_capacity: { model_id: string; since: number }[];
+  /**
+   * Models it tries with one request at a time after such a wait, until one
+   * succeeds; missing from a gateway older than this field.
+   */
+  probing?: string[];
   failure_streaks: Record<string, number>;
   cooldown_failures: number;
   owners_held: number;
+  /**
+   * Owners whose requests it claims none of now, and why: as many run here as
+   * their plan's quota or their project's cap allows (`plan`, `project`, with
+   * that `limit`), what their running requests may still cost fills their
+   * quota or budget (`spend`), or their project had no slot free at their
+   * last try, its interactive requests and other members sharing it
+   * (`project_busy`, `limit` its cap if known). `running`: their requests
+   * running in this process. Missing from a gateway older than this field.
+   */
+  owner_holds?: BatchOwnerHold[];
   shared_load_unavailable: boolean;
 }
 
@@ -843,7 +912,7 @@ export function isCancellable(batch: ConsoleBatch): boolean {
 }
 
 // ----------------------------------------------------------------------------
-// Model queue — an on-demand model host's scheduler queue (Admin → Batches)
+// Model queue — an on-demand model host's scheduler queue (Admin → Batches → Models)
 // ----------------------------------------------------------------------------
 
 /** One scheduler job serving, or waiting to serve, a model. Times are epoch seconds. */

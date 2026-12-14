@@ -405,7 +405,11 @@ export interface UserDetail {
   usage_month?: number;
   usage_month_usd: number;
   usage_month_requests: number;
+  // The models of the account's newest requests of the last 30 days, at most
+  // a bounded number of them (the gateway's window, 10,000): `models_used_capped`
+  // says the account made more than that, the older ones unread.
   models_used: string[];
+  models_used_capped?: boolean;
   disabled_models: string[];
   last_request_at: string | null;
   max_concurrent_requests: number | null;
@@ -1186,7 +1190,7 @@ export type RequestOutcome =
 
 // Who ran a logged request. `interactive` is every request a caller made
 // directly (API, console, Playground) and is what Recent Requests lists;
-// `batch` is the batch worker's, listed under Batches → Requests. The backend
+// `batch` is the batch worker's, listed under Batches → Request log. The backend
 // tells them apart by `api_logs.batch_job_id`.
 export type RequestSource = 'interactive' | 'batch';
 
@@ -1200,6 +1204,13 @@ interface RequestSourceFilter {
 function setSourceParams(params: URLSearchParams, filter: RequestSourceFilter = {}): void {
   if (filter.source) params.set('source', filter.source);
   if (filter.batchId) params.set('batch_id', filter.batchId);
+}
+
+// The request list's scope: its source filter, and whether the model filter
+// names one model exactly (a link to one model's requests) rather than every
+// model whose id contains the text, as a typed filter does.
+interface RequestListScope extends RequestSourceFilter {
+  modelExact?: boolean;
 }
 
 // One stretch of time, as ISO 8601 instants: from `start` (inclusive) to `end`
@@ -1224,15 +1235,22 @@ export async function listRecentRequests(
   // Count the total again instead of reusing the one the backend counted for
   // these filters moments ago. Set by an explicit Refresh, not by paging.
   refresh = false,
-  // Interactive or batch requests, or one batch's. Omitted: both sources.
-  sourceFilter: RequestSourceFilter = {},
+  // Interactive or batch requests, or one batch's; and whether `modelId` is
+  // matched exactly. Omitted: both sources, and the model as a substring.
+  sourceFilter: RequestListScope = {},
   // Only the requests of one stretch (a clicked Request volume bar). The
   // backend widens `days` to reach its start.
   window: RequestWindow | null = null,
+  // One account's requests: its exact id, not the substring search `userId`
+  // runs over ids, names and emails. The backend reads them through that
+  // account's own rows, where the search reads every account's of the lookback.
+  accountId?: string,
 ): Promise<AdminRecentRequestsResponse> {
   const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
   if (userId) params.set('user_id', userId);
+  if (accountId) params.set('account_id', accountId);
   if (modelId) params.set('model_id', modelId);
+  if (modelId && sourceFilter.modelExact) params.set('model_exact', 'true');
   if (outcome !== 'all') params.set('outcome', outcome);
   if (requestType) params.set('request_type', requestType);
   if (days != null) params.set('days', String(days));
@@ -2278,6 +2296,8 @@ interface ExportRequestsParams {
   // session-scoped list must download that session and not a superset of it.
   sessionId?: string;
   modelId?: string;
+  // Match `modelId` exactly, as the list does for a link to one model.
+  modelExact?: boolean;
   outcome?: RequestOutcome;
   requestType?: 'chat' | 'embedding';
   // Interactive or batch requests, or one batch's, as on the list.
@@ -2310,6 +2330,7 @@ export async function exportRequests(params: ExportRequestsParams): Promise<void
   if (params.userId) qs.set('user_id', params.userId);
   if (params.sessionId) qs.set('session_id', params.sessionId);
   if (params.modelId) qs.set('model_id', params.modelId);
+  if (params.modelId && params.modelExact) qs.set('model_exact', 'true');
   if (params.outcome && params.outcome !== 'all') qs.set('outcome', params.outcome);
   if (params.requestType) qs.set('request_type', params.requestType);
   setSourceParams(qs, { source: params.source, batchId: params.batchId });

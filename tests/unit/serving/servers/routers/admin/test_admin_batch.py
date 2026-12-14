@@ -14,6 +14,7 @@ from serving.batch import config as batch_config_module
 from serving.batch.model_limits import BatchModelLimits
 from serving.servers.deps import AppServices
 from serving.servers.routers import admin as admin_router
+from serving.servers.routers.admin import batch as admin_batch
 
 ADMIN = {"Authorization": "Bearer test-admin"}
 
@@ -39,6 +40,14 @@ class _FakeBatchStore:
         }
         #: What ``item_diagnostics`` answers, whatever it is asked.
         self.diagnostics: list[dict] = []
+        #: What ``list_batches`` answers, and the filters it was last asked with.
+        self.batches: list[dict] = [
+            {"id": "batch_a", "user_id": "u-named", "status": "completed"},
+            {"id": "batch_b", "user_id": "u-gone", "status": "completed"},
+        ]
+        self.list_filters: dict | None = None
+        #: The open requests of each batch, for ``batch_activity``; none by default.
+        self.activity: dict[str, dict] = {}
 
     async def list_model_limits(self) -> dict[str, int]:
         return dict(self.limits)
@@ -65,11 +74,24 @@ class _FakeBatchStore:
         self.writes.append(("cancel", batch_id))
         return {"id": batch_id, "user_id": "u-owner"} if batch_id == "batch_1" else None
 
-    async def list_batches(self, **_filters) -> list[dict]:
-        return [
-            {"id": "batch_a", "user_id": "u-named"},
-            {"id": "batch_b", "user_id": "u-gone"},
-        ]
+    async def list_batches(self, **filters) -> list[dict]:
+        self.list_filters = filters
+        return [dict(row) for row in self.batches]
+
+    async def batch_activity(self, batch_ids: list[str]) -> dict[str, dict]:
+        # Like the store: no read for no batch, and a row for every one asked.
+        if not batch_ids:
+            return {}
+        self.writes.append(("activity", tuple(batch_ids)))
+        none_open = {
+            "running": 0,
+            "stalled": 0,
+            "queued": 0,
+            "deferred": 0,
+            "next_attempt_at": None,
+            "models": {},
+        }
+        return {batch_id: dict(self.activity.get(batch_id, none_open)) for batch_id in batch_ids}
 
     async def get_batch(self, batch_id: str) -> dict | None:
         return {"id": batch_id, "user_id": "u-owner"} if batch_id == "batch_1" else None
@@ -375,7 +397,7 @@ async def test_the_batch_list_names_each_owner(admin_client, monkeypatch):
     client, store = admin_client
     monkeypatch.setattr(
         "serving.servers.routers.batch_console.batch_view",
-        lambda row: {"id": row["id"], "user_id": row["user_id"]},
+        lambda row: {"id": row["id"], "user_id": row["user_id"], "status": "completed"},
     )
 
     response = await client.get("/admin/batch/jobs", headers=ADMIN)
@@ -386,14 +408,119 @@ async def test_the_batch_list_names_each_owner(admin_client, monkeypatch):
         {
             "id": "batch_a",
             "user_id": "u-named",
+            "status": "completed",
             "user_name": "Ada",
             "user_email": "ada@example.test",
+            "activity": None,
         },
         # An owner with no account (or no name) still lists, by id.
-        {"id": "batch_b", "user_id": "u-gone", "user_name": None, "user_email": None},
+        {
+            "id": "batch_b",
+            "user_id": "u-gone",
+            "status": "completed",
+            "user_name": None,
+            "user_email": None,
+            "activity": None,
+        },
     ]
-    # One lookup for the page, not one per batch.
+    # One lookup for the page, not one per batch; finished batches need no
+    # count of their open requests.
     assert store.writes == [("labels", ("u-named", "u-gone"))]
+
+
+async def test_the_batch_list_says_how_each_open_batchs_requests_stand(admin_client):
+    client, store = admin_client
+    store.batches = [
+        {"id": "batch_open", "user_id": "u-named", "status": "in_progress"},
+        # Expired while requests still run: it shows in progress until they end.
+        {
+            "id": "batch_draining",
+            "user_id": "u-named",
+            "status": "expired",
+            "phase": "runnable",
+            "schema_version": 2,
+        },
+        {"id": "batch_done", "user_id": "u-named", "status": "completed"},
+    ]
+    by_model = {
+        "model-a": {"queued": 4, "deferred": 1},
+        # Only running on this model: no request of it waits.
+        "model-b": {"queued": 0, "deferred": 0},
+        "model-c": {"queued": 1, "deferred": 0},
+    }
+    store.activity = {
+        "batch_open": {
+            "running": 2,
+            "stalled": 1,
+            "queued": 5,
+            "deferred": 1,
+            "next_attempt_at": _T,
+            "models": by_model,
+        }
+    }
+
+    response = await client.get("/admin/batch/jobs", headers=ADMIN)
+
+    assert response.status_code == 200
+    data = {batch["id"]: batch for batch in response.json()["data"]}
+    # The totals, and each model's waiting requests as the store counts them.
+    assert data["batch_open"]["activity"] == {
+        "running": 2,
+        "stalled": 1,
+        "queued": 5,
+        "deferred": 1,
+        "next_attempt_at": int(_T.timestamp()),
+        "models": by_model,
+    }
+    # Open with no open request left: zeros and no model, not None.
+    assert data["batch_draining"]["status"] == "in_progress"
+    assert data["batch_draining"]["activity"] == {
+        "running": 0,
+        "stalled": 0,
+        "queued": 0,
+        "deferred": 0,
+        "next_attempt_at": None,
+        "models": {},
+    }
+    assert data["batch_done"]["activity"] is None
+    # One read for the page's open batches, and only them.
+    assert ("activity", ("batch_open", "batch_draining")) in store.writes
+    assert sum(write[0] == "activity" for write in store.writes) == 1
+
+
+async def test_the_batch_list_filters_by_group_and_pages_up_to_500(admin_client):
+    client, store = admin_client
+
+    response = await client.get(
+        "/admin/batch/jobs?category=processing&limit=500&user_id=u-named", headers=ADMIN
+    )
+
+    assert response.status_code == 200
+    assert store.list_filters == {
+        "user_id": "u-named",
+        "limit": 501,
+        "after": None,
+        "status": None,
+        "category": "processing",
+    }
+    default = await client.get("/admin/batch/jobs", headers=ADMIN)
+    assert default.status_code == 200
+    assert (store.list_filters["category"], store.list_filters["limit"]) == (None, 51)
+    # Every finished batch, whatever its group: the store's own filter.
+    finished = await client.get("/admin/batch/jobs?category=finished", headers=ADMIN)
+    assert finished.status_code == 200
+    assert store.list_filters["category"] == "finished"
+
+
+@pytest.mark.parametrize("query", ["category=open", "category=", "limit=501", "limit=0"])
+async def test_the_batch_list_refuses_an_unknown_group_or_page_size(admin_client, query):
+    client, store = admin_client
+    store.list_filters = None
+
+    response = await client.get(f"/admin/batch/jobs?{query}", headers=ADMIN)
+
+    assert response.status_code == 422
+    assert store.list_filters is None
 
 
 async def test_the_summary_totals_cached_input_and_names_each_owner(admin_client):
@@ -607,6 +734,9 @@ async def test_health_sizes_each_models_room_as_a_worker_claims(admin_client, st
     capped = models["provider/model"]
     assert (capped["max_concurrency"], capped["effective_concurrency"]) == (4, 4)
     assert capped["room"] == 0
+    # Neither model has a lab route.
+    assert (alias["lab_paused"], capped["lab_paused"]) == (False, False)
+    assert (alias["lab_routes"], capped["lab_routes"]) == (False, False)
     assert body["workers"][0]["lease_expires_at"] == int(_T.timestamp())
     assert body["workers"][0]["seen_at"] is None
     assert body["paused"] == [
@@ -632,6 +762,131 @@ async def test_health_room_ignores_interactive_load_when_batch_work_does_not_yie
 
     assert body["yield_to_interactive"] is False
     assert _by_id(body)["public-model"]["room"] == 54
+
+
+async def test_health_says_which_models_wait_for_a_lab_machine(admin_client, monkeypatch):
+    client, store = admin_client
+    store.health_rows["models"] = [
+        _health_model("public-model-alias", ready=3),
+        _health_model("provider/model", ready=1),
+        _health_model("gone-model", ready=1),
+    ]
+    asked: list[str] = []
+
+    def paused(_services, model_id: str) -> bool:
+        asked.append(model_id)
+        if model_id == "gone-model":
+            raise RuntimeError("route table mid-reload")
+        return model_id == "public-model"
+
+    monkeypatch.setattr(admin_batch, "batch_route_paused", paused)
+
+    response = await client.get("/admin/batch/health", headers=ADMIN)
+
+    assert response.status_code == 200
+    models = _by_id(response.json())
+    # Asked under the canonical id: an alias shares its model's routes.
+    assert models["public-model-alias"]["lab_paused"] is True
+    assert models["provider/model"]["lab_paused"] is False
+    # A model the check fails for is reported as not waiting; the view still answers.
+    assert models["gone-model"]["lab_paused"] is False
+    assert asked == ["public-model", "provider/model", "gone-model"]
+
+
+_LAB_ROUTE_ID = "lab-model:lab-1"
+
+
+def _with_lab_route(client, *, machine_on: bool = True, choice: bool | None = None):
+    """Give ``lab-model`` (alias ``lab-alias``) an ordinary route and one on ``lab-1``.
+
+    A GPU wait of such a model may be either. *machine_on* is ``lab-1``'s switch,
+    *choice* the lab route's stored batch choice (None: its default, allowed).
+    """
+    from serving.config.batch_routes import BatchRouteResolver
+    from serving.config.lab_machines import LabMachine, LabMachineResolver, LabMachinesDocument
+
+    lab = _make_adapter("lab-model")
+    lab.config.route_metadata = {"lab_machine": "lab-1", "route_id": _LAB_ROUTE_ID}
+    router = client.app.state.services.router
+    router.register_route(
+        "lab-model", [(_make_adapter("lab-model"), 1.0), (lab, 1.0)], aliases=["lab-alias"]
+    )
+    switches = LabMachineResolver(store=None)
+    switches.set_document(
+        LabMachinesDocument(enabled=True, machines={"lab-1": LabMachine(enabled=machine_on)})
+    )
+    resolver = BatchRouteResolver(store=None, lab_machines=switches)
+    if choice is not None:
+        resolver.set_choice("lab-model", _LAB_ROUTE_ID, choice)
+    router.batch_route_resolver = resolver
+    return router
+
+
+async def test_health_says_which_models_have_lab_routes(admin_client, monkeypatch):
+    client, store = admin_client
+    # Switched off for batch work: still a lab route its batch work may use.
+    _with_lab_route(client, machine_on=False)
+    store.health_rows["models"] = [
+        _health_model("lab-alias", ready=3),
+        _health_model("public-model", ready=1),
+        _health_model("gone-model", ready=1),
+    ]
+    monkeypatch.setattr(admin_batch, "batch_route_paused", lambda _services, _model_id: False)
+    real = admin_batch.batch_may_use_lab_route
+    asked: list[str] = []
+
+    def may_use(services, model_id: str) -> bool:
+        asked.append(model_id)
+        if model_id == "gone-model":
+            raise RuntimeError("route table mid-reload")
+        return real(services, model_id)
+
+    monkeypatch.setattr(admin_batch, "batch_may_use_lab_route", may_use)
+
+    response = await client.get("/admin/batch/health", headers=ADMIN)
+
+    assert response.status_code == 200
+    models = _by_id(response.json())
+    # Asked under the canonical id: an alias shares its model's routes.
+    assert models["lab-alias"]["lab_routes"] is True
+    assert models["public-model"]["lab_routes"] is False
+    # A model the check fails for is reported without one; the view still answers.
+    assert models["gone-model"]["lab_routes"] is False
+    assert asked == ["lab-model", "public-model", "gone-model"]
+    # Having a lab route is not waiting for one.
+    assert models["lab-alias"]["lab_paused"] is False
+
+
+class _OtherRouterRegistry:
+    """A model router registry that routes every model with another strategy."""
+
+    def get_router_name(self, model_id: str) -> str:
+        return "routewise"
+
+    def get_router(self, model_id: str) -> object:
+        return object()
+
+
+@pytest.mark.parametrize(
+    "unusable",
+    ["another strategy", "refused by its choice", "no switches"],
+)
+async def test_health_leaves_out_lab_routes_batch_work_never_uses(admin_client, unusable):
+    """A GPU wait of such a model is never its lab machine's batch engine."""
+    client, store = admin_client
+    router = _with_lab_route(client, choice=False if unusable == "refused by its choice" else None)
+    if unusable == "another strategy":
+        client.app.state.services.model_router_registry = _OtherRouterRegistry()
+    elif unusable == "no switches":
+        router.batch_route_resolver = None
+    store.health_rows["models"] = [_health_model("lab-model", ready=3)]
+
+    response = await client.get("/admin/batch/health", headers=ADMIN)
+
+    assert response.status_code == 200
+    row = _by_id(response.json())["lab-model"]
+    assert row["lab_routes"] is False
+    assert row["lab_paused"] is False
 
 
 # --- a batch's requests, without content ---------------------------------------------------

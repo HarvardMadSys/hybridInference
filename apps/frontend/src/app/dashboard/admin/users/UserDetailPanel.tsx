@@ -1148,7 +1148,19 @@ export function UserDetailPanel(props: UserDetailPanelProps) {
         )}
         {detail.models_used.length > 0 && (
           <div className="flex flex-wrap items-center gap-1.5 border-t border-gray-100 px-4 py-2.5">
-            <span className="mr-1 text-[11px] font-medium text-gray-500">Models used</span>
+            <span
+              className="mr-1 text-[11px] font-medium text-gray-500"
+              title={
+                detail.models_used_capped
+                  ? 'Models of the newest requests only: this account made more requests in the last 30 days than the list reads.'
+                  : undefined
+              }
+            >
+              Models used
+              {detail.models_used_capped && (
+                <span className="font-normal text-gray-400"> · latest requests</span>
+              )}
+            </span>
             {detail.models_used.map((m) => (
               <span
                 key={m}

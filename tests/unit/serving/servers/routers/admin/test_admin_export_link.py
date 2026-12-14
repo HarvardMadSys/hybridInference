@@ -281,3 +281,29 @@ async def test_a_link_that_names_no_account_is_refused_as_invalid(app, log):
 
     assert download.status_code == 401
     assert log.queries == []
+
+
+@pytest.mark.parametrize("flag", ["include_content", "research_consent", "model_exact"])
+def test_only_a_json_true_turns_a_flag_on(flag):
+    claims = export.ExportFilters(
+        start_time=datetime(2024, 1, 1, tzinfo=UTC), end_time=datetime(2024, 12, 31, tzinfo=UTC)
+    ).to_claims()
+
+    assert getattr(export.ExportFilters.from_claims({**claims, flag: True}), flag) is True
+    for written in ("false", "true", 1, None):
+        filters = export.ExportFilters.from_claims({**claims, flag: written})
+        assert getattr(filters, flag) is False
+
+
+def test_a_link_keeps_the_exact_model_filter_it_was_issued_with():
+    filters = export.ExportFilters(
+        start_time=datetime(2024, 1, 1, tzinfo=UTC),
+        end_time=datetime(2024, 12, 31, tzinfo=UTC),
+        model_id="qwen4-35b-a3b",
+        model_exact=True,
+    )
+    assert export.ExportFilters.from_claims(filters.to_claims()) == filters
+
+    # A link issued before the claim existed matched the model as a substring.
+    older = {k: v for k, v in filters.to_claims().items() if k != "model_exact"}
+    assert export.ExportFilters.from_claims(older).model_exact is False

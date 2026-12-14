@@ -55,7 +55,7 @@ class TestRouteWiseExampleRegistry:
 
     `config/examples/models.routewise.json` is the reference an operator reads
     to learn what RouteWise can be tuned to do, and the runnable demo the
-    README points at. The FreeInference overlay used to carry that block and a
+    ROUTING.md points at. The FreeInference overlay used to carry that block and a
     guard for it; both left with the overlay, so the guard now protects the
     public example instead.
     """
@@ -145,7 +145,7 @@ class TestRouteWiseExampleBehaviour:
     """How the LP responds to latency evidence, with the evidence handed to it.
 
     Samples go straight into `_latency_profiles`, so this proves the policy
-    half of the README's claim and nothing about how the measurements get
+    half of ROUTING.md's claim and nothing about how the measurements get
     there. The probe that actually produces them, the app that starts it, and
     the restart in between are covered end to end by
     `tests/unit/serving/servers/test_routewise_example_runtime.py` -- which is where a

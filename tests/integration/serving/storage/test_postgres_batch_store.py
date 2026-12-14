@@ -2742,6 +2742,117 @@ async def test_health_counts_only_a_batch_that_would_run_as_paused(pool, store):
     assert health["paused"] == []
 
 
+async def test_batch_activity_counts_each_batchs_open_requests_by_state(pool, store):
+    model, running, retry_at = await _health_scene(pool, store)
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT DISTINCT b.user_id, b.id FROM batch_jobs b "
+            "JOIN batch_items i ON i.batch_id = b.id "
+            "WHERE i.model_id = $1 AND b.user_id <> 'alice'",
+            model,
+        )
+    others = {row["user_id"]: row["id"] for row in rows}
+    paused, held = others["bob"], others["carol"]
+    finished_model = _model()
+    finished = await _create(store, _items(finished_model, 1))
+    (item,) = await _claim(store, finished_model)
+    assert await _complete(store, item)
+    due_model = _model()
+    due = await _create(store, _items(due_model, 1))
+    (item,) = await _claim(store, due_model)
+    assert await _retry(store, item)  # its next try was a second ago: due again
+    # A batch of two models: on the first one request runs and one backs off
+    # for 10 min; on the second one of two backs off for 20 min. The store
+    # reads the models in id order, so the earlier try comes first.
+    first_model, second_model = sorted([_model(), _model()])
+    mixed = await _create(
+        store, _items(first_model, 2, prefix="f") + _items(second_model, 2, prefix="s")
+    )
+    _, first_retry = await _claim(store, first_model, limit=2)
+    first_at = datetime.now(UTC) + timedelta(minutes=10)
+    assert await _retry(store, first_retry, when=first_at)
+    (second_retry,) = await _claim(store, second_model, limit=1)
+    assert await _retry(store, second_retry, when=datetime.now(UTC) + timedelta(minutes=20))
+
+    activity = await store.batch_activity(
+        [
+            running["id"],
+            paused,
+            held,
+            finished["id"],
+            due["id"],
+            mixed["id"],
+            running["id"],
+            "batch_missing",
+        ]
+    )
+
+    # Each id once, whether or not it has an open request (or exists).
+    assert set(activity) == {
+        running["id"],
+        paused,
+        held,
+        finished["id"],
+        due["id"],
+        mixed["id"],
+        "batch_missing",
+    }
+    counts = activity[running["id"]]
+    # Six requests: one running, one whose lease ran out, one backing off
+    # after a 429 and three due.
+    assert {key: counts[key] for key in ("running", "stalled", "queued", "deferred")} == {
+        "running": 1,
+        "stalled": 1,
+        "queued": 4,
+        "deferred": 1,
+    }
+    assert abs(counts["next_attempt_at"] - retry_at) < timedelta(seconds=1)
+    assert counts["models"] == {model: {"queued": 4, "deferred": 1}}
+    none_open = {
+        "running": 0,
+        "stalled": 0,
+        "queued": 0,
+        "deferred": 0,
+        "next_attempt_at": None,
+        "models": {},
+    }
+    # A retry already due waits like any queued request: neither deferred nor
+    # giving a next try in the past.
+    assert activity[due["id"]] == {
+        **none_open,
+        "queued": 1,
+        "models": {due_model: {"queued": 1, "deferred": 0}},
+    }
+    # A batch paused for its owner, or being deleted, keeps its requests
+    # queued: the counts are of the requests, not of the batch's state.
+    assert activity[paused] == {
+        **none_open,
+        "queued": 2,
+        "models": {model: {"queued": 2, "deferred": 0}},
+    }
+    assert activity[held] == {
+        **none_open,
+        "queued": 1,
+        "models": {model: {"queued": 1, "deferred": 0}},
+    }
+    # The totals add up the models; the next try is the earliest of any model.
+    counts = activity[mixed["id"]]
+    assert {key: counts[key] for key in ("running", "stalled", "queued", "deferred")} == {
+        "running": 1,
+        "stalled": 0,
+        "queued": 3,
+        "deferred": 2,
+    }
+    assert abs(counts["next_attempt_at"] - first_at) < timedelta(seconds=1)
+    assert counts["models"] == {
+        first_model: {"queued": 1, "deferred": 1},
+        second_model: {"queued": 2, "deferred": 1},
+    }
+    assert activity[finished["id"]] == none_open
+    assert activity["batch_missing"] == none_open
+    assert await store.batch_activity([]) == {}
+
+
 async def test_item_diagnostics_page_a_batchs_requests_without_their_content(pool, store):
     _, running, retry_at = await _health_scene(pool, store)
 

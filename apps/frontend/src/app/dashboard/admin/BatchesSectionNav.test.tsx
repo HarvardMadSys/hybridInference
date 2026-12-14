@@ -24,14 +24,30 @@ describe('BatchesSectionNav', () => {
     cleanup();
   });
 
+  it('links to the batches, the models, the lab machines and the request log', () => {
+    render(<BatchesSectionNav />);
+
+    const nav = screen.getByRole('navigation', { name: 'Batches sections' });
+    expect(
+      within(nav)
+        .getAllByRole('link')
+        .map((link) => [link.textContent, link.getAttribute('href')]),
+    ).toEqual([
+      ['Batches', '/dashboard/admin/batches'],
+      ['Models', '/dashboard/admin/batches/models'],
+      ['Lab machines', '/dashboard/admin/batches/lab'],
+      ['Request log', '/dashboard/admin/batches/requests'],
+    ]);
+  });
+
   it('marks only the page being shown', () => {
     for (const [path, shown] of [
       ['/dashboard/admin/batches', 'Batches'],
-      ['/dashboard/admin/batches/requests', 'Requests'],
-      // A batch's address under Requests is still Requests.
-      ['/dashboard/admin/batches/requests/anything', 'Requests'],
-      ['/dashboard/admin/batches/queue', 'Model queue'],
+      ['/dashboard/admin/batches/models', 'Models'],
       ['/dashboard/admin/batches/lab', 'Lab machines'],
+      ['/dashboard/admin/batches/requests', 'Request log'],
+      // An address under the request log is still the request log.
+      ['/dashboard/admin/batches/requests/anything', 'Request log'],
     ]) {
       pathname = path;
       render(<BatchesSectionNav />);
