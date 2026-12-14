@@ -884,6 +884,7 @@ def _build_recent_requests_filters(
     account_id: str | None = None,
     session_id: str | None = None,
     model_id: str | None = None,
+    model_exact: bool = False,
     status_code: int | None = None,
     outcome: str | None = None,
     request_type: str | None = None,
@@ -955,7 +956,12 @@ def _build_recent_requests_filters(
         params.append(session_id)
         clauses.append(f"l.session_id = ${len(params)}")
 
-    if model_id:
+    if model_id and model_exact:
+        # One model's requests and no other's, as a link to them means: a
+        # substring would take in every model whose id contains this one.
+        params.append(model_id)
+        clauses.append(f"l.model_id = ${len(params)}")
+    elif model_id:
         params.append(_escape_ilike_substring_term(model_id))
         clauses.append(f"l.model_id ILIKE '%' || ${len(params)} || '%' ESCAPE '\\'")
 
@@ -1046,6 +1052,7 @@ async def admin_list_recent_requests(
     account_id: str | None = None,
     session_id: str | None = None,
     model_id: str | None = None,
+    model_exact: bool = False,
     status_code: int | None = None,
     outcome: str | None = None,
     request_type: str | None = None,
@@ -1076,7 +1083,9 @@ async def admin_list_recent_requests(
       (:mod:`serving.storage.account_rows`), however the planner estimates it,
       under a statement timeout past which the list answers a 503
     - session_id: Filter to one session (exact match on ``api_logs.session_id``)
-    - model_id: Filter by model ID
+    - model_id: Filter by model ID (substring match)
+    - model_exact: Match ``model_id`` exactly instead: one model's requests,
+      as the Request log opens them from a model's "See the errors" link
     - status_code: Filter by HTTP status code
     - outcome: Outcome class to show — ``"all"``, ``"errors"`` (every non-2xx/3xx
       or errored row, client disconnects included), ``"client_disconnect"``
@@ -1113,6 +1122,7 @@ async def admin_list_recent_requests(
         account_id=account_id,
         session_id=session_id,
         model_id=model_id,
+        model_exact=model_exact,
         status_code=status_code,
         outcome=outcome,
         request_type=request_type,

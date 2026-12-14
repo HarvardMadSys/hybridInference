@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { fetchWithAuth } from '../client';
-import { listMyBatches } from '../batches';
+import { listAllBatches, listMyBatches } from '../batches';
 
 vi.mock('../client', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../client')>();
@@ -47,5 +47,19 @@ describe('listMyBatches', () => {
     vi.mocked(fetchWithAuth).mockResolvedValueOnce(answer(null));
     await listMyBatches(null, 20, { category: '', q: '  ' });
     expect(sentParams()).toEqual({ limit: '20' });
+  });
+});
+
+describe('listAllBatches', () => {
+  it('asks for every open batch of one owner at once', async () => {
+    vi.mocked(fetchWithAuth).mockResolvedValueOnce(answer('processing'));
+    await listAllBatches({ userId: 'u1', category: 'processing', limit: 500 });
+    expect(sentParams()).toEqual({ limit: '500', user_id: 'u1', category: 'processing' });
+  });
+
+  it('asks for no category when none is chosen', async () => {
+    vi.mocked(fetchWithAuth).mockResolvedValueOnce(answer(null));
+    await listAllBatches({ category: '', after: 'batch_9' });
+    expect(sentParams()).toEqual({ limit: '50', after: 'batch_9' });
   });
 });

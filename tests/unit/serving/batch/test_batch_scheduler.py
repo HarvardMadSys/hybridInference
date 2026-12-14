@@ -1743,6 +1743,8 @@ async def test_a_waiting_model_is_probed_with_one_item_until_it_answers(worker, 
     await until(lambda: len(dispatch.calls) >= first_burst + 5)
 
     assert dispatch.peak["m1"] == 1
+    # The console is told, so it can say why one request runs at a time.
+    assert scheduler.status_snapshot()["probing"] == ["m1"]
     gate = dispatch.hold("m1")
     dispatch.results["m1"] = OK
     await until(lambda: dispatch.running["m1"] == 1)
@@ -1750,6 +1752,7 @@ async def test_a_waiting_model_is_probed_with_one_item_until_it_answers(worker, 
     del dispatch.gates["m1"]
     await until(lambda: store.count("completed") == 8)
     assert store.calls["retry_item"] == 0
+    assert scheduler.status_snapshot()["probing"] == []
 
 
 async def test_only_a_success_ends_probing_a_waiting_model(worker, dispatch):
@@ -1828,6 +1831,7 @@ async def test_the_status_snapshot_names_each_model_held_back_here_and_why(worke
         0,
     )
     assert snapshot["model_holds"] == []
+    assert snapshot["probing"] == []
     assert snapshot["cooldown_failures"] == 3
 
     # Two failures in a row are a streak; the third holds the model back.

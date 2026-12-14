@@ -1,7 +1,7 @@
 /**
  * Words for what the batch worker reports to administrators: attempt
- * outcomes, pause reasons and short times. Shared by the live health section
- * and a batch's diagnostics panel.
+ * outcomes, pause reasons, counts and short times. Shared by the Batches
+ * pages (see batchLiveState.ts) and a batch's diagnostics panel.
  */
 
 import { durationText } from '@/components/features/admin/batchUsage';
@@ -24,8 +24,8 @@ export const OUTCOME_TEXT: Record<string, { label: string; help: string; tone: s
     tone: 'bg-red-50 text-red-700',
   },
   released: {
-    label: 'handed back',
-    help: 'Handed back before it was sent upstream (a quota or budget pause, a held model, a worker stopping); not billed.',
+    label: 'not sent',
+    help: 'Put back in the queue before it was sent upstream (a quota or budget pause, a held model, a worker stopping); not billed.',
     tone: 'bg-gray-100 text-gray-700',
   },
   abandoned: {
@@ -93,13 +93,34 @@ export function relativeText(epoch: number, now: number): string {
   return delta >= 0 ? `in ${spanText(delta)}` : `${spanText(-delta)} ago`;
 }
 
-/** A clock time with seconds, for what changes by the second. */
-export function clockText(epoch: number): string {
-  return new Date(epoch * 1000).toLocaleTimeString('en-US', {
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-  });
+/**
+ * A time to show on a page: relative words ("3 d ago", "in 2 h", "just now"
+ * within two seconds either way), never a clock time, and the full date and
+ * time for its `title`.
+ */
+export function relativeTime(epoch: number, now: number): { text: string; title: string } {
+  return {
+    text: Math.abs(epoch - now) < 2 ? 'just now' : relativeText(epoch, now),
+    title: exactText(epoch),
+  };
+}
+
+/**
+ * When something comes next: "in 2 min", or "soon" once that time has come,
+ * since a snapshot ages between refreshes and "3 s ago" would read as missed.
+ */
+export function untilText(epoch: number, now: number): string {
+  return epoch - now >= 1 ? `in ${spanText(epoch - now)}` : 'soon';
+}
+
+/** How long a state has lasted: "for 2 h". */
+export function forText(since: number, now: number): string {
+  return `for ${spanText(now - since)}`;
+}
+
+/** A count with its unit: "1,192 requests", "1 batch". */
+export function countText(value: number, one: string, many: string): string {
+  return `${value.toLocaleString('en-US')} ${value === 1 ? one : many}`;
 }
 
 /** A full date and time, for hover text. */

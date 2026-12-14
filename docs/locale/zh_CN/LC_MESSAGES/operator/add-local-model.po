@@ -9,7 +9,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: HybridInference \n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-12 21:40+0000\n"
+"POT-Creation-Date: 2026-12-13 17:18-0500\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: zh_CN\n"
@@ -706,17 +706,24 @@ msgstr "访问该地址用的 bearer key；为空时发送 `LOCAL_API_KEY`"
 
 #: ../operator/add-local-model.md:543
 msgid ""
-"**Admin → Batches → Model queue** then lists each proxy model's state, "
-"jobs, gateway models and waiting batch requests. Routes whose `base_url` "
+"**Admin → Batches → Models** then lists the host's GPU jobs. For each "
+"proxy model with a job or with batch requests waiting, it says whether "
+"the job waits for a node and why, is starting or serves, since when, and "
+"when the scheduler expects a waiting job to start; it also lists the "
+"nodes the host avoids after a failed job. A gateway model whose batch "
+"requests wait for such a job shows **Waiting for a GPU**, with where the "
+"job stands; see [Models](batches.md#models). Routes whose `base_url` "
 "shares the status address's scheme, host and port belong to the proxy. "
 "The gateway follows no redirect, and an unreadable status shows as a "
 "failure on the page, not in requests."
 msgstr ""
-"之后 **Admin → Batches → Model queue** "
-"会列出代理每个模型的状态、作业、网关模型和正在等待的批处理请求。`base_url` 与状态地址的 "
+"之后 **Admin → Batches → Models** 会列出该主机的 GPU "
+"作业。对每个有作业或有批处理请求在等待的代理模型，它显示作业是在等待节点（及原因）、正在启动还是正在服务，从何时开始，以及调度器预计等待中的作业何时开始；它还列出该主机因作业失败而避开的节点。批处理请求正在等待这类作业的网关模型显示为"
+" **Waiting for a GPU**，并说明作业进展到哪一步；见 "
+"[Models](batches.md#models)。`base_url` 与状态地址的 "
 "scheme、主机和端口相同的路由属于该代理。网关不跟随重定向，读取不到状态时会在页面上显示失败，而不会让请求失败。"
 
-#: ../operator/add-local-model.md:549
+#: ../operator/add-local-model.md:554
 msgid ""
 "The status is JSON with times in epoch seconds. Each model needs only "
 "`model` (the name the proxy serves) and `state` (`serving`, `loading`, "
@@ -725,7 +732,7 @@ msgstr ""
 "状态是 JSON，时间以 epoch 秒表示。每个模型只需要 `model`（代理提供的名称）和 "
 "`state`（`serving`、`loading`、`queued` 或 `idle`）；其他字段可选，未知字段会被忽略："
 
-#: ../operator/add-local-model.md:583
+#: ../operator/add-local-model.md:588
 msgid ""
 "`refreshed_at` is when the proxy last read the scheduler's queue. A "
 "running job has `nodes`, `started_at` and `ends_at`; `expected_start_at` "
@@ -734,15 +741,15 @@ msgstr ""
 "`refreshed_at` 是代理最近一次读取调度器队列的时间。运行中的作业有 `nodes`、`started_at` 和 "
 "`ends_at`；`expected_start_at` 是调度器对排队作业开始时间的估计。"
 
-#: ../operator/add-local-model.md:587
+#: ../operator/add-local-model.md:592
 msgid "Server-specific settings"
 msgstr "与服务器相关的设置"
 
-#: ../operator/add-local-model.md:589
+#: ../operator/add-local-model.md:594
 msgid "Prioritizing decode on an sglang route"
 msgstr "在 sglang 路由上优先保障解码"
 
-#: ../operator/add-local-model.md:591
+#: ../operator/add-local-model.md:596
 msgid ""
 "For an sglang server started with `--enable-priority-scheduling`, set "
 "`priority_scheduling: true` on its route. The gateway then sends a "
@@ -751,7 +758,7 @@ msgstr ""
 "对于以 `--enable-priority-scheduling` 启动的 sglang 服务器，在它的路由上设置 "
 "`priority_scheduling: true`。网关随后会发送 `priority`，让巨大的预填充排在交互式流量之后："
 
-#: ../operator/add-local-model.md:617
+#: ../operator/add-local-model.md:622
 msgid ""
 "Tiers follow the estimated *uncached* prefill: interactive 20, large 15, "
 "elephant 0. A client's own `priority` is dropped. `/v1/chat/completions` "
@@ -763,11 +770,11 @@ msgstr ""
 "会被丢弃。`/v1/chat/completions` 和 `/v1/messages` 都会设置它；`router: routewise` "
 "上的模型不会。只对以该参数启动的服务器设置：严格校验请求体的远程 provider 可能拒绝这个字段。"
 
-#: ../operator/add-local-model.md:622
+#: ../operator/add-local-model.md:627
 msgid "Recording a prefix-cache miss on an sglang route"
 msgstr "在 sglang 路由上记录前缀缓存未命中"
 
-#: ../operator/add-local-model.md:624
+#: ../operator/add-local-model.md:629
 #, python-brace-format
 msgid ""
 "sglang with `--enable-cache-report` reports a cache miss as "
@@ -780,7 +787,7 @@ msgstr ""
 "null`，而不是 `{\"cached_tokens\": 0}`。网关会把它在 `api_logs.cache_read_tokens` "
 "中存为 `NULL`，与无法报告缓存的 provider 一样，于是实测的未命中会从命中率中消失。要改存为 `0`："
 
-#: ../operator/add-local-model.md:645
+#: ../operator/add-local-model.md:650
 msgid ""
 "**Verify before setting it.** sglang without `--enable-cache-report`, and"
 " vLLM without `--enable-prompt-tokens-details`, send that null on every "
@@ -793,7 +800,7 @@ msgstr ""
 "project/vllm#44377](https://github.com/vllm-"
 "project/vllm/issues/44377)），所以这个标志会把每个请求都记为未命中。把同一个全新的长提示词发送两次："
 
-#: ../operator/add-local-model.md:655
+#: ../operator/add-local-model.md:660
 #, python-brace-format
 msgid ""
 "The route qualifies only if the first call returns `null` and the second "
@@ -803,11 +810,11 @@ msgstr ""
 "只有第一次调用返回 `null`、第二次返回 `{\"cached_tokens\": N}` 且 `N > 0` "
 "时，这条路由才符合条件。这个标志只能写在路由上，且必须是真正的布尔值；加了引号的 `\"false\"` 属于配置错误。"
 
-#: ../operator/add-local-model.md:659
+#: ../operator/add-local-model.md:664
 msgid "Media URLs on a self-hosted route"
 msgstr "自托管路由上的媒体 URL"
 
-#: ../operator/add-local-model.md:661
+#: ../operator/add-local-model.md:666
 msgid ""
 "vLLM and SGLang fetch image, video and audio URLs from their own machine,"
 " which would let callers make your server read addresses on its network. "
@@ -820,7 +827,7 @@ msgstr ""
 "发给引擎。在 `/v1/messages` 上，来源为 URL 的 Anthropic 图像会以 base64 发送，来源为 URL 的文档则得到"
 " `400`。"
 
-#: ../operator/add-local-model.md:667
+#: ../operator/add-local-model.md:672
 msgid ""
 "A route counts as self-hosted with `deployment_type: self_hosted`, or, "
 "with `deployment_type` omitted in the catalog, if its host is loopback or"
@@ -834,7 +841,7 @@ msgstr ""
 "`sglang`、或者主机不是公网地址（局域网或集群地址，或解析到这类地址或无法解析的名称）的路由，也算作自托管。对公网地址上使用其他标签的引擎，请声明"
 " `self_hosted`；`provider_api` 会为转发到 provider 的代理关闭这一行为。"
 
-#: ../operator/add-local-model.md:674
+#: ../operator/add-local-model.md:679
 msgid ""
 "The gateway fetches only `http` and `https` URLs on public addresses, up "
 "to 20 MiB per file and 32 MiB per request, within 30 seconds, from "
@@ -852,11 +859,11 @@ msgstr ""
 "`data:` URL 或重试。获取需要出站互联网访问，且不经过 HTTP 代理。`data:` URL 原样通过，provider "
 "路由则照常转发 URL。"
 
-#: ../operator/add-local-model.md:683
+#: ../operator/add-local-model.md:688
 msgid "Troubleshooting"
 msgstr "故障排查"
 
-#: ../operator/add-local-model.md:685
+#: ../operator/add-local-model.md:690
 msgid ""
 "**Model missing from `/v1/models`.** See [Troubleshooting](adding-"
 "models.md#troubleshooting) for the startup log lines."
@@ -864,7 +871,7 @@ msgstr ""
 "**模型没有出现在 `/v1/models` 中。** 要检查的启动日志行见[故障排查](adding-"
 "models.md#troubleshooting)。"
 
-#: ../operator/add-local-model.md:688
+#: ../operator/add-local-model.md:693
 msgid ""
 "**Gateway can't reach the server.** Use `host.docker.internal` from "
 "Docker, make the server listen on `0.0.0.0`, and test with `curl "
@@ -873,7 +880,7 @@ msgstr ""
 "**网关无法访问服务器。** 在 Docker 中使用 `host.docker.internal`，让服务器监听 "
 "`0.0.0.0`，并在后端所在的环境中用 `curl <base_url>/v1/models` 测试。"
 
-#: ../operator/add-local-model.md:692
+#: ../operator/add-local-model.md:697
 msgid ""
 "**Requests fail after registration.** `provider_model_id` doesn't match "
 "the served name, or `supported_params`, `supports_tools` or "

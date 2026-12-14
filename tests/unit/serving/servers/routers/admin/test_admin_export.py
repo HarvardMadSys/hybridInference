@@ -316,6 +316,43 @@ def test_export_applies_a_filter_and_audits_it(name, value, predicates):
     assert db.log_admin_action.await_args.kwargs["details"][name] == value
 
 
+def test_export_matches_the_model_exactly_when_asked():
+    """``model_exact`` exports one model's requests, as the list it mirrors shows them.
+
+    A substring would take in every model whose id contains this one, so the
+    file would hold errors of models the Request log left out.
+    """
+    from serving.servers.app import app
+    from serving.servers.deps import get_admin_audit_actor, get_db_logger
+
+    db = _make_mock_db([[_make_mock_row()], []])
+    app.dependency_overrides[get_admin_audit_actor] = lambda: ADMIN_ACTOR
+    app.dependency_overrides[get_db_logger] = lambda: db
+    try:
+        client = TestClient(app)
+        resp = client.get(
+            "/admin/export/requests",
+            params={
+                "start_time": "2024-01-01T00:00:00Z",
+                "end_time": "2024-12-31T23:59:59Z",
+                # An underscore is a LIKE wildcard: an exact match binds it as is.
+                "model_id": "qwen4_35b",
+                "model_exact": "true",
+            },
+        )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert resp.status_code == 200
+    call_args = db.pool.acquire.return_value.__aenter__.return_value.fetch.call_args
+    query = call_args[0][0]
+    assert "l.model_id = $3" in query
+    assert "model_id ILIKE" not in query
+    assert call_args[0][3] == "qwen4_35b"
+    details = db.log_admin_action.await_args.kwargs["details"]
+    assert (details["model_id"], details["model_exact"]) == ("qwen4_35b", True)
+
+
 def test_export_applies_session_id_filter():
     """The export mirrors the tab's session filter, exactly and on the column.
 

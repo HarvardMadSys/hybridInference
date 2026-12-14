@@ -1,4 +1,4 @@
-"""Admin view of an on-demand model host's queue: Admin -> Batches -> Model queue.
+"""Admin view of an on-demand model host's queue: Admin -> Batches -> Models.
 
 An on-demand host serves a model only once its scheduler gives the model's job
 a GPU (a Slurm cluster's queue, for example), and until then answers its

@@ -3799,6 +3799,83 @@ class BatchStore:
             row["model_id"]: {"running": row["running"], "queued": row["queued"]} for row in rows
         }
 
+    async def batch_activity(self, batch_ids: list[str]) -> dict[str, dict[str, Any]]:
+        """How the open requests of each of *batch_ids* stand now, for the admin console.
+
+        Meant for the open batches of one page: it reads every open item of
+        each (through ``idx_batch_items_open``), so ask only about open ones.
+
+        Returns:
+            ``{batch_id: counts}`` for every id asked about: ``running`` (live
+            leases), ``stalled`` (running, lease run out: the next claim takes
+            it back), ``queued`` (waiting, the deferred ones included; for a
+            batch still in phase ``validating``, the items staged so far,
+            which nothing claims until it is published), ``deferred`` (queued
+            but not due yet: handed back with a delay after a retryable error,
+            a capacity wait, an owner's slot, spend or account check, or lab
+            routes switched off for batch work), ``next_attempt_at`` (when
+            the first deferred one is due; None without one) and ``models``
+            (``{model_id: {"queued": n, "deferred": n}}`` for each model the
+            batch has an open item of, so the console can tell which of a
+            batch's models it waits on). A batch with no open item has zeros
+            and no model.
+        """
+        ids = list(dict.fromkeys(batch_ids))
+        if not ids:
+            return {}
+        async with self._pool.acquire() as conn:
+            # By batch and model in one read (the index's leading columns);
+            # the batch totals are summed below.
+            rows = await conn.fetch(
+                """
+                SELECT batch_id,
+                       model_id,
+                       count(*) FILTER (
+                           WHERE status = 'running' AND lease_expires_at > now()
+                       ) AS running,
+                       count(*) FILTER (
+                           WHERE status = 'running' AND lease_expires_at <= now()
+                       ) AS stalled,
+                       count(*) FILTER (WHERE status = 'queued') AS queued,
+                       count(*) FILTER (
+                           WHERE status = 'queued' AND next_attempt_at > now()
+                       ) AS deferred,
+                       min(next_attempt_at) FILTER (
+                           WHERE status = 'queued' AND next_attempt_at > now()
+                       ) AS next_attempt_at
+                FROM batch_items
+                WHERE batch_id = ANY($1::text[]) AND status IN ('queued', 'running')
+                GROUP BY batch_id, model_id
+                ORDER BY batch_id, model_id
+                """,
+                ids,
+            )
+        activity: dict[str, dict[str, Any]] = {
+            batch_id: {
+                "running": 0,
+                "stalled": 0,
+                "queued": 0,
+                "deferred": 0,
+                "next_attempt_at": None,
+                "models": {},
+            }
+            for batch_id in ids
+        }
+        for row in rows:
+            counts = activity[row["batch_id"]]
+            for key in ("running", "stalled", "queued", "deferred"):
+                counts[key] += row[key]
+            due = row["next_attempt_at"]
+            if due is not None and (
+                counts["next_attempt_at"] is None or due < counts["next_attempt_at"]
+            ):
+                counts["next_attempt_at"] = due
+            counts["models"][row["model_id"]] = {
+                "queued": row["queued"],
+                "deferred": row["deferred"],
+            }
+        return activity
+
     async def health(
         self, *, recent_seconds: float, seen_seconds: float, load_ttl_seconds: float
     ) -> dict[str, Any]:

@@ -359,7 +359,7 @@ async def test_the_link_names_the_download_route_wherever_the_router_is_mounted(
     assert download.status_code == 200
 
 
-@pytest.mark.parametrize("flag", ["include_content", "research_consent"])
+@pytest.mark.parametrize("flag", ["include_content", "research_consent", "model_exact"])
 def test_only_a_json_true_turns_a_flag_on(flag):
     claims = export.ExportFilters(
         start_time=datetime(2024, 1, 1, tzinfo=UTC), end_time=datetime(2024, 12, 31, tzinfo=UTC)
@@ -383,3 +383,17 @@ def test_a_link_keeps_the_research_filter_it_was_issued_with():
     # what it was issued for, every account's requests.
     older = {k: v for k, v in filters.to_claims().items() if k != "research_consent"}
     assert export.ExportFilters.from_claims(older).research_consent is False
+
+
+def test_a_link_keeps_the_exact_model_filter_it_was_issued_with():
+    filters = export.ExportFilters(
+        start_time=datetime(2024, 1, 1, tzinfo=UTC),
+        end_time=datetime(2024, 12, 31, tzinfo=UTC),
+        model_id="qwen4-35b-a3b",
+        model_exact=True,
+    )
+    assert export.ExportFilters.from_claims(filters.to_claims()) == filters
+
+    # A link issued before the claim existed matched the model as a substring.
+    older = {k: v for k, v in filters.to_claims().items() if k != "model_exact"}
+    assert export.ExportFilters.from_claims(older).model_exact is False

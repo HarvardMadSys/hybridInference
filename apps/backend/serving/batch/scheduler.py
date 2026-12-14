@@ -420,8 +420,9 @@ class BatchScheduler:
         (``BatchStore.health``). What only a worker knows is here: a model it
         gives no new claims for a while, after ``cooldown_failures`` retryable
         failures in a row (``failures``) or because the model's upstream queued
-        it for capacity (``queued``), and each model's current failure streak.
-        Times are epoch seconds.
+        it for capacity (``queued``), the models it is ``probing`` after such a
+        wait (one item at a time until one succeeds), and each model's current
+        failure streak. Times are epoch seconds.
         """
         now = self._clock()
         offset = time.time() - now
@@ -447,6 +448,7 @@ class BatchScheduler:
             "models_running": dict(sorted(self._running.items())),
             "model_holds": holds,
             "models_waiting_for_capacity": waiting,
+            "probing": sorted(self._queued_probing),
             "failure_streaks": dict(sorted(self._failure_streak.items())),
             "cooldown_failures": self._timings.cooldown_failures,
             "owners_held": sum(1 for until in self._owner_held.values() if until > now),

@@ -7,14 +7,29 @@ import {
   sharePercent,
   summaryOutcomeCounts,
   usd,
+  usdExact,
 } from './batchUsage';
 
 describe('usd', () => {
-  it('shows cents from a dollar up, and small costs to four decimals', () => {
+  it('shows every amount of a cent or more to the cent', () => {
     expect(usd(0)).toBe('$0.00');
-    expect(usd(0.0012)).toBe('$0.0012');
-    expect(usd(0.25)).toBe('$0.2500');
+    expect(usd(0.01)).toBe('$0.01');
+    expect(usd(0.71)).toBe('$0.71');
+    expect(usd(0.4249)).toBe('$0.42');
+    expect(usd(4.12)).toBe('$4.12');
     expect(usd(1234.567)).toBe('$1,234.57');
+  });
+
+  it('shows a positive amount under a cent as less than one, never as nothing', () => {
+    expect(usd(0.0012)).toBe('<$0.01');
+    expect(usd(0.0099)).toBe('<$0.01');
+  });
+});
+
+describe('usdExact', () => {
+  it('gives the amount to the millionth, for a title', () => {
+    expect(usdExact(0.0012)).toBe('$0.001200');
+    expect(usdExact(0.71)).toBe('$0.710000');
   });
 });
 
