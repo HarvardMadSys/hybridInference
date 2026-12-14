@@ -51,8 +51,8 @@ export const BatchHealthContext = createContext<BatchHealthState | null>(null);
 /**
  * Reads what batch work is doing now for every Batches page, once for the
  * section: the layout renders it, and a layout stays mounted from one of its
- * pages to the next. Reads again every 15 seconds while the page is visible,
- * and at once on coming back to it after longer.
+ * pages to the next. Reads again every 15 seconds while the page is visible
+ * and no read is out, and at once on coming back to it after longer.
  */
 export function BatchHealthProvider({ children }: { children: ReactNode }) {
   const [health, setHealth] = useState<BatchHealth | null>(null);
@@ -62,10 +62,14 @@ export function BatchHealthProvider({ children }: { children: ReactNode }) {
   // Only the latest read may land: an earlier one answering late is dropped.
   const generation = useRef(0);
   const askedAt = useRef(0);
+  // Whether the latest read is still out. The timer waits for it rather than
+  // replacing it: were every read slower than the timer, none would land.
+  const reading = useRef(false);
 
   const refresh = useCallback(async () => {
     const mine = ++generation.current;
     askedAt.current = Date.now();
+    reading.current = true;
     setLoading(true);
     try {
       const next = await getBatchHealth();
@@ -76,18 +80,22 @@ export function BatchHealthProvider({ children }: { children: ReactNode }) {
     } catch (err) {
       if (mine === generation.current) setError(getErrorMessage(err));
     } finally {
-      if (mine === generation.current) setLoading(false);
+      if (mine === generation.current) {
+        reading.current = false;
+        setLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
     void refresh();
     const timer = setInterval(() => {
-      if (document.visibilityState !== 'hidden') void refresh();
+      if (document.visibilityState !== 'hidden' && !reading.current) void refresh();
     }, BATCH_HEALTH_REFRESH_MS);
     const onVisible = () => {
       if (
         document.visibilityState !== 'hidden' &&
+        !reading.current &&
         Date.now() - askedAt.current >= BATCH_HEALTH_REFRESH_MS
       ) {
         void refresh();

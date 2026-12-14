@@ -182,6 +182,9 @@ def display_status(row: dict[str, Any]) -> str:
 CATEGORIES = ("processing", "completed", "issues", "cancelled")
 #: Display statuses of a batch whose work or results are not final yet.
 PROCESSING_STATUSES = frozenset({"validating", "in_progress", "finalizing", "cancelling"})
+#: Not a category of its own: every batch outside ``processing``, for the
+#: administrators' list of finished batches (``BatchStore.list_batches``).
+FINISHED = "finished"
 
 
 def display_category(row: dict[str, Any]) -> str:

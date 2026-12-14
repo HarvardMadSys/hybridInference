@@ -174,6 +174,7 @@ function health(overrides: Partial<BatchHealth> = {}): BatchHealth {
       failure_streaks: {},
       cooldown_failures: 5,
       owners_held: 0,
+      owner_holds: [],
       shared_load_unavailable: false,
     },
     ...overrides,
@@ -322,20 +323,20 @@ describe('Open and finished batches', () => {
     expect(listAllBatches).toHaveBeenCalledWith(
       expect.objectContaining({ userId: '', category: 'processing', limit: 500 }),
     );
-    expect(listAllBatches).toHaveBeenCalledWith({ userId: '', after: null });
+    expect(listAllBatches).toHaveBeenCalledWith({ userId: '', category: 'finished', after: null });
   });
 
-  it('leaves open batches out of every finished batch, reading on past pages of open ones only', async () => {
-    vi.mocked(listAllBatches).mockImplementation(async (filters) => {
-      if (filters?.category === 'processing') return page([batch('open-1')]);
-      return filters?.after === 'open-1' ? page([done('done-1')]) : page([batch('open-1')], true);
-    });
+  it('asks the gateway for finished batches only, in one read', async () => {
+    lists([batch('open-1')], [done('done-1')]);
     renderTab();
 
     expect(
       await within(section('Finished batches')).findByTestId('batch-done-1'),
     ).toBeInTheDocument();
     expect(within(section('Finished batches')).queryByTestId('batch-open-1')).toBeNull();
+    expect(
+      vi.mocked(listAllBatches).mock.calls.filter(([f]) => f?.category !== 'processing'),
+    ).toEqual([[{ userId: '', category: 'finished', after: null }]]);
   });
 
   it('lists one kind of finished batch at a time', async () => {
@@ -521,7 +522,11 @@ describe('Why an open batch waits', () => {
         activity: activity({ queued: 500, models: { y: { queued: 500, deferred: 0 } } }),
       }),
       // Another owner's batch on the same model, with nothing of theirs running.
-      batch('c', { user_id: 'v', models: ['y'], activity: activity({ queued: 10 }) }),
+      batch('c', {
+        user_id: 'v',
+        models: ['y'],
+        activity: activity({ queued: 10 }),
+      }),
     ]);
     renderTab(
       {},
@@ -532,6 +537,10 @@ describe('Why an open batch waits', () => {
             model({ model_id: 'x', running: 8, room: 56 }),
             model({ model_id: 'y', ready: 510, room: 64 }),
           ],
+          this_worker: {
+            ...health().this_worker!,
+            owner_holds: [{ user_id: 'u', reason: 'plan', running: 8, limit: 8 }],
+          },
         }),
       },
     );
@@ -539,7 +548,7 @@ describe('Why an open batch waits', () => {
     const waiting = await screen.findByTestId('batch-b');
     expect(within(waiting).getByText('Waiting for its owner’s limit')).toBeInTheDocument();
     expect(waiting.textContent).toContain(
-      'Its owner already runs 8 requests in other batches, up to their plan’s batch limit; this batch starts as those end',
+      'Its owner runs 8 batch requests in this gateway process, as many as their plan allows (8); this batch starts as those end',
     );
     const other = screen.getByTestId('batch-c');
     expect(within(other).getByText('Waiting to start')).toBeInTheDocument();
@@ -658,7 +667,11 @@ describe('Owner filter', () => {
         expect.objectContaining({ userId: 'owner-1', category: 'processing' }),
       ),
     );
-    expect(listAllBatches).toHaveBeenCalledWith({ userId: 'owner-1', after: null });
+    expect(listAllBatches).toHaveBeenCalledWith({
+      userId: 'owner-1',
+      category: 'finished',
+      after: null,
+    });
     expect(ada).toHaveAttribute('aria-pressed', 'true');
     // Each list says whose batches it shows.
     for (const title of ['Open batches', 'Finished batches']) {
@@ -1028,7 +1041,8 @@ describe('Reading the lists again', () => {
   const processingReads = () =>
     vi.mocked(listAllBatches).mock.calls.filter(([f]) => f?.category === 'processing').length;
   const finishedFirstReads = () =>
-    vi.mocked(listAllBatches).mock.calls.filter(([f]) => !f?.category && !f?.after).length;
+    vi.mocked(listAllBatches).mock.calls.filter(([f]) => f?.category === 'finished' && !f?.after)
+      .length;
 
   it('keeps the finished pages read with Show more when an open batch finishes', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
@@ -1102,6 +1116,83 @@ describe('Reading the lists again', () => {
       expect(
         vi.mocked(getAdminBatchItems).mock.calls.filter(([id]) => id === 'old-open'),
       ).toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('waits for a slow read of the open batches rather than replacing it', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const slow = deferred<ConsoleBatchPage>();
+      let reads = 0;
+      vi.mocked(listAllBatches).mockImplementation((filters) => {
+        if (filters?.category !== 'processing') return Promise.resolve(page([]));
+        reads += 1;
+        return reads === 2 ? slow.promise : Promise.resolve(page([batch(`open-${reads}`)]));
+      });
+      renderTab();
+      await screen.findByTestId('batch-open-1');
+
+      await act(async () => {
+        vi.advanceTimersByTime(BATCH_HEALTH_REFRESH_MS);
+      });
+      expect(processingReads()).toBe(2);
+      // Slower than the timer: no tick starts another read meanwhile.
+      await act(async () => {
+        vi.advanceTimersByTime(3 * BATCH_HEALTH_REFRESH_MS);
+      });
+      expect(processingReads()).toBe(2);
+
+      await act(async () => {
+        slow.resolve(page([batch('open-2')]));
+        await slow.promise;
+      });
+      expect(await screen.findByTestId('batch-open-2')).toBeInTheDocument();
+      await act(async () => {
+        vi.advanceTimersByTime(BATCH_HEALTH_REFRESH_MS);
+      });
+      await waitFor(() => expect(processingReads()).toBe(3));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not replace a slow first read or a slow Refresh with a timer read', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const slow = [deferred<ConsoleBatchPage>(), deferred<ConsoleBatchPage>()];
+      let reads = 0;
+      vi.mocked(listAllBatches).mockImplementation((filters) => {
+        if (filters?.category !== 'processing') return Promise.resolve(page([]));
+        reads += 1;
+        // The first read on opening the page, and the read Refresh asks for.
+        if (reads === 1) return slow[0].promise;
+        if (reads === 2) return slow[1].promise;
+        return Promise.resolve(page([batch(`open-${reads}`)]));
+      });
+      renderTab();
+      await act(async () => {
+        vi.advanceTimersByTime(3 * BATCH_HEALTH_REFRESH_MS);
+      });
+      expect(processingReads()).toBe(1);
+      await act(async () => {
+        slow[0].resolve(page([batch('open-1')]));
+        await slow[0].promise;
+      });
+      expect(await screen.findByTestId('batch-open-1')).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+      await waitFor(() => expect(processingReads()).toBe(2));
+      await act(async () => {
+        vi.advanceTimersByTime(3 * BATCH_HEALTH_REFRESH_MS);
+      });
+      expect(processingReads()).toBe(2);
+      await act(async () => {
+        slow[1].resolve(page([batch('open-2')]));
+        await slow[1].promise;
+      });
+      expect(await screen.findByTestId('batch-open-2')).toBeInTheDocument();
     } finally {
       vi.useRealTimers();
     }

@@ -26,7 +26,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from serving.audit import AuditActor, AuditTarget
 from serving.batch.config import batch_config
 from serving.batch.interactive_load import LOAD_TTL_SECONDS
-from serving.batch.renderers import CATEGORIES, PROCESSING_STATUSES
+from serving.batch.renderers import CATEGORIES, FINISHED, PROCESSING_STATUSES
 from serving.batch.schemas import BatchStatus
 from serving.config.batch_routes import batch_may_use_lab_route, batch_route_paused
 from serving.schemas_admin import (
@@ -54,8 +54,9 @@ logger = get_logger(__name__)
 
 #: The statuses a batch shows; the overview filters on these, not the stored ones.
 _STATUS_PATTERN = f"^({'|'.join(get_args(BatchStatus))})$"
-#: The console's groups of those statuses (``renderers.display_category``).
-_CATEGORY_PATTERN = f"^({'|'.join(CATEGORIES)})$"
+#: The console's groups of those statuses (``renderers.display_category``),
+#: and every finished batch whatever its group.
+_CATEGORY_PATTERN = f"^({'|'.join((*CATEGORIES, FINISHED))})$"
 
 
 def _is_canonical_model(model_id: str, route: Any) -> bool:
@@ -187,7 +188,10 @@ async def list_all_batches(
     category: str | None = Query(
         None,
         pattern=_CATEGORY_PATTERN,
-        description="Only batches in this group: processing, completed, issues or cancelled",
+        description=(
+            "Only batches in this group: processing, completed, issues or cancelled; "
+            "or finished, every batch outside processing"
+        ),
     ),
     # Up to 500, so the console lists every open batch on one page.
     limit: int = Query(50, ge=1, le=500),

@@ -595,6 +595,10 @@ async def test_the_batch_list_filters_by_group_and_pages_up_to_500(admin_client)
     default = await client.get("/admin/batch/jobs", headers=ADMIN)
     assert default.status_code == 200
     assert (store.list_filters["category"], store.list_filters["limit"]) == (None, 51)
+    # Every finished batch, whatever its group: the store's own filter.
+    finished = await client.get("/admin/batch/jobs?category=finished", headers=ADMIN)
+    assert finished.status_code == 200
+    assert store.list_filters["category"] == "finished"
 
 
 @pytest.mark.parametrize("query", ["category=open", "category=", "limit=501", "limit=0"])

@@ -24,6 +24,7 @@ import {
 import type {
   BatchHealth,
   BatchHealthModel,
+  BatchOwnerHold,
   ConsoleBatch,
   ModelQueue,
   ModelQueueJob,
@@ -439,9 +440,9 @@ export function modelLiveState(
       kind: 'starting',
       label: 'Starting',
       detail:
-        'Requests start at the next claim, except those whose owners already run their plan’s limit in other batches',
+        'Requests start at the next claim, except those of owners the worker holds at their plan’s or project’s limit, or their budget',
       help: limits
-        ? `Each owner runs at most their plan’s batch limit at a time: ${limits}.`
+        ? `Each gateway process runs at most an owner’s plan quota of their batch requests at a time (${limits}), or their project’s cap when it is lower.`
         : undefined,
       tone: 'waiting',
     };
@@ -588,29 +589,10 @@ function blockedText(
 
 /**
  * What the Batches page knows of an open batch beyond the batch itself:
- * `ownerRunningElsewhere`, the requests its owner runs now in their other
- * open batches (`ownerRunningElsewhereByBatch`), which count toward their plan's
- * batch limit; and `queue`, the on-demand GPU host's jobs, when read.
+ * `queue`, the on-demand GPU host's jobs, when read.
  */
 export interface BatchLiveContext {
-  ownerRunningElsewhere?: number;
   queue?: ModelQueue | null;
-}
-
-/**
- * For each open batch, by id, the requests its owner runs now in their other
- * open batches: the `ownerRunningElsewhere` of `batchLiveState`.
- */
-export function ownerRunningElsewhereByBatch(batches: ConsoleBatch[]): Record<string, number> {
-  const byOwner = new Map<string, number>();
-  for (const { user_id: owner, activity } of batches) {
-    if (owner) byOwner.set(owner, (byOwner.get(owner) ?? 0) + (activity?.running ?? 0));
-  }
-  const elsewhere: Record<string, number> = {};
-  for (const { id, user_id: owner, activity } of batches) {
-    elsewhere[id] = owner ? (byOwner.get(owner) ?? 0) - (activity?.running ?? 0) : 0;
-  }
-  return elsewhere;
 }
 
 /** One of a batch's models, its state and how many of the batch's requests wait on it. */
@@ -620,6 +602,49 @@ interface WaitingModel {
   state: ModelLiveState;
   /** The batch's queued requests of the model; 0 when the gateway does not say. */
   queued: number;
+}
+
+/** A batch's wait while the worker holds its owner, in words. */
+function ownerHoldText(
+  hold: BatchOwnerHold,
+  health: BatchHealth | null,
+): { label: string; detail: string; help: string } {
+  const here = 'in this gateway process';
+  const running = countText(hold.running, 'batch request', 'batch requests');
+  const limits = health ? roleLimitsText(health.role_concurrency) : null;
+  const limitHelp = `Each gateway process runs at most an owner’s plan quota of their batch requests at a time${
+    limits ? ` (${limits})` : ''
+  }, or their project’s cap when it is lower. A project’s slots are shared with its interactive requests.`;
+  switch (hold.reason) {
+    case 'plan':
+    case 'project':
+      return {
+        label: 'Waiting for its owner’s limit',
+        detail: `Its owner runs ${running} ${here}, as many as their ${hold.reason} allows${
+          hold.limit !== null ? ` (${n(hold.limit)})` : ''
+        }; this batch starts as those end`,
+        help: limitHelp,
+      };
+    case 'project_busy':
+      return {
+        label: 'Waiting for its owner’s limit',
+        detail: `Its owner’s project has no request slot free${
+          hold.limit !== null ? ` (it allows ${n(hold.limit)} at once)` : ''
+        }: ${
+          hold.running > 0
+            ? `its owner runs ${running} ${here}, and its interactive requests and other members take the rest`
+            : 'its interactive requests and other members use them'
+        }; this batch starts as one frees`,
+        help: limitHelp,
+      };
+    default:
+      return {
+        label: 'Waiting for its owner’s budget',
+        detail:
+          'What its owner’s running requests may still cost fills their quota or budget; this batch starts as those end',
+        help: 'Each request is admitted against its owner’s quotas and budgets together with what their running requests may still cost. Once those end and their cost is known, the next one starts.',
+      };
+  }
 }
 
 /** Why an open batch with nothing running waits: the state of its models, or its own delays. */
@@ -690,21 +715,12 @@ function waitingState(
   }
   const speaker = most(models);
   const facts = speaker ? { model: speaker.row.model_id, modelState: speaker.state } : {};
-  // Its owner's other batches take their plan's limit: the worker claims none
-  // of this one's requests until those end, room or not.
-  const elsewhere = context.ownerRunningElsewhere ?? 0;
-  if (elsewhere > 0 && activity.queued > activity.deferred) {
-    const limits = health ? roleLimitsText(health.role_concurrency) : null;
-    return {
-      ...base,
-      ...facts,
-      label: 'Waiting for its owner’s limit',
-      detail: `Its owner already runs ${countText(elsewhere, 'request', 'requests')} in other batches, up to their plan’s batch limit; this batch starts as those end`,
-      help: limits
-        ? `Each owner runs at most their plan’s batch limit at a time: ${limits}.`
-        : 'Each owner runs at most their plan’s batch limit at a time.',
-      tone: 'waiting',
-    };
+  // The worker holds its owner (their plan's quota, their project's cap, what
+  // their running requests may cost): it claims none of this batch's
+  // requests, room or not.
+  const hold = health?.this_worker?.owner_holds?.find((entry) => entry.user_id === batch.user_id);
+  if (hold && batch.user_id && activity.queued > activity.deferred) {
+    return { ...base, ...facts, ...ownerHoldText(hold, health), tone: 'waiting' };
   }
   if (speaker && health) {
     // The model runs or has room; this batch's requests are next in line.
@@ -916,7 +932,7 @@ export function batchProblems(health: BatchHealth): BatchProblem[] {
     problems.push({
       kind: 'several_workers',
       tone: 'note',
-      text: `${n(workers)} gateway processes run batch work; holds and error streaks shown are those of the process that answered.`,
+      text: `${n(workers)} gateway processes run batch work; GPU waits, error pauses and owners held at their limit or budget are those of the process that answered.`,
     });
   }
   return problems;

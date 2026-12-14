@@ -598,8 +598,11 @@ interface AdminBatchFilters {
   userId?: string;
   /** A status as the list shows it (a file batch being sealed is `finalizing`). */
   status?: BatchStatus | '';
-  /** A group of statuses (see `BatchCategory`); empty: every batch. */
-  category?: BatchCategory | '';
+  /**
+   * A group of statuses (see `BatchCategory`), or `finished` for every group
+   * but `processing`; empty: every batch.
+   */
+  category?: BatchCategory | 'finished' | '';
   after?: string | null;
   /** Batches per page: 50 by default, at most 500 (every open batch at once). */
   limit?: number;
@@ -760,6 +763,14 @@ export interface BatchHealthOutcome {
   attempts: number;
 }
 
+/** Why the worker of the process that answered claims none of an owner's requests now. */
+export interface BatchOwnerHold {
+  user_id: string;
+  reason: 'plan' | 'project' | 'project_busy' | 'spend';
+  running: number;
+  limit: number | null;
+}
+
 /** What only the worker of the process that answered knows. */
 export interface BatchWorkerSnapshot {
   worker_id: string;
@@ -780,6 +791,16 @@ export interface BatchWorkerSnapshot {
   failure_streaks: Record<string, number>;
   cooldown_failures: number;
   owners_held: number;
+  /**
+   * Owners whose requests it claims none of now, and why: as many run here as
+   * their plan's quota or their project's cap allows (`plan`, `project`, with
+   * that `limit`), what their running requests may still cost fills their
+   * quota or budget (`spend`), or their project had no slot free at their
+   * last try, its interactive requests and other members sharing it
+   * (`project_busy`, `limit` its cap if known). `running`: their requests
+   * running in this process. Missing from a gateway older than this field.
+   */
+  owner_holds?: BatchOwnerHold[];
   shared_load_unavailable: boolean;
 }
 

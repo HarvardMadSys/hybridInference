@@ -7,7 +7,6 @@ import {
   gpuJobState,
   liveWorkerCount,
   modelLiveState,
-  ownerRunningElsewhereByBatch,
   pendingReasonText,
   queueModelFor,
 } from './batchLiveState';
@@ -15,6 +14,7 @@ import type {
   BatchActivity,
   BatchHealth,
   BatchHealthModel,
+  BatchOwnerHold,
   BatchWorkerSnapshot,
   ConsoleBatch,
   ModelQueue,
@@ -62,6 +62,7 @@ function worker(overrides: Partial<BatchWorkerSnapshot> = {}): BatchWorkerSnapsh
     failure_streaks: {},
     cooldown_failures: 5,
     owners_held: 0,
+    owner_holds: [],
     shared_load_unavailable: false,
     ...overrides,
   };
@@ -679,8 +680,8 @@ describe('modelLiveState', () => {
       kind: 'starting',
       label: 'Starting',
       detail:
-        'Requests start at the next claim, except those whose owners already run their plan’s limit in other batches',
-      help: 'Each owner runs at most their plan’s batch limit at a time: free 8.',
+        'Requests start at the next claim, except those of owners the worker holds at their plan’s or project’s limit, or their budget',
+      help: 'Each gateway process runs at most an owner’s plan quota of their batch requests at a time (free 8), or their project’s cap when it is lower.',
       tone: 'waiting',
     });
     expect(
@@ -1209,62 +1210,78 @@ describe('batchLiveState', () => {
       );
     });
 
-    it('says it waits for its owner’s limit while the owner runs other batches', () => {
-      // Alice runs 8 on qwen in batch A; batch B's 500 gemma requests stay ready.
-      const a = batch({
-        id: 'a',
-        user_id: 'alice',
-        models: ['qwen'],
-        activity: activity({ running: 8, queued: 100 }),
-      });
+    it('says why the worker holds its owner, in the worker’s own numbers', () => {
+      // Batch B's 500 gemma requests stay ready while the worker holds Alice.
       const b = batch({
         id: 'b',
         user_id: 'alice',
         models: ['gemma'],
         activity: activity({ queued: 500 }),
       });
-      const other = batch({
-        id: 'c',
-        user_id: 'bob',
-        models: ['qwen'],
-        activity: activity({ running: 20 }),
-      });
-      const elsewhere = ownerRunningElsewhereByBatch([a, b, other]);
-      expect(elsewhere).toEqual({ a: 0, b: 8, c: 0 });
-      const snapshot = health({ models: [model({ model_id: 'gemma', ready: 500, room: 64 })] });
-      const state = batchLiveState(b, snapshot, NOW, { ownerRunningElsewhere: elsewhere.b });
+      const held = (hold: Partial<BatchOwnerHold>) =>
+        health({
+          models: [model({ model_id: 'gemma', ready: 500, room: 64 })],
+          this_worker: worker({
+            owner_holds: [{ user_id: 'alice', reason: 'plan', running: 8, limit: 8, ...hold }],
+          }),
+        });
+      const state = batchLiveState(b, held({}), NOW);
       expect(state).toMatchObject({
         kind: 'waiting',
         label: 'Waiting for its owner’s limit',
         detail:
-          'Its owner already runs 8 requests in other batches, up to their plan’s batch limit; this batch starts as those end',
-        help: 'Each owner runs at most their plan’s batch limit at a time: free 8.',
+          'Its owner runs 8 batch requests in this gateway process, as many as their plan allows (8); this batch starts as those end',
+        help: 'Each gateway process runs at most an owner’s plan quota of their batch requests at a time (free 8), or their project’s cap when it is lower. A project’s slots are shared with its interactive requests.',
         tone: 'waiting',
         group: 'waiting',
         model: 'gemma',
       });
       expect(state.modelState?.kind).toBe('starting');
-      // Without the owner's other batches, it waits to start.
-      expect(batchLiveState(b, snapshot, NOW).label).toBe('Waiting to start');
+      expect(batchLiveState(b, held({ reason: 'project', running: 2, limit: 2 }), NOW).detail).toBe(
+        'Its owner runs 2 batch requests in this gateway process, as many as their project allows (2); this batch starts as those end',
+      );
+      expect(
+        batchLiveState(b, held({ reason: 'project_busy', running: 0, limit: 4 }), NOW).detail,
+      ).toBe(
+        'Its owner’s project has no request slot free (it allows 4 at once): its interactive requests and other members use them; this batch starts as one frees',
+      );
+      expect(
+        batchLiveState(b, held({ reason: 'project_busy', running: 3, limit: 4 }), NOW).detail,
+      ).toBe(
+        'Its owner’s project has no request slot free (it allows 4 at once): its owner runs 3 batch requests in this gateway process, and its interactive requests and other members take the rest; this batch starts as one frees',
+      );
+      expect(
+        batchLiveState(b, held({ reason: 'spend', running: 3, limit: null }), NOW),
+      ).toMatchObject({
+        label: 'Waiting for its owner’s budget',
+        detail:
+          'What its owner’s running requests may still cost fills their quota or budget; this batch starts as those end',
+      });
+      // Not held, it waits to start, however much its owner runs elsewhere.
+      expect(batchLiveState(b, held({ user_id: 'bob' }), NOW).label).toBe('Waiting to start');
+      // A gateway that does not say whom it holds says nothing of the owner.
+      const older = health({
+        models: [model({ model_id: 'gemma', ready: 500, room: 64 })],
+        this_worker: worker({ owner_holds: undefined }),
+      });
+      expect(batchLiveState(b, older, NOW).label).toBe('Waiting to start');
+      // A batch with no owner id is never taken for a held owner's.
+      expect(batchLiveState({ ...b, user_id: null }, held({}), NOW).label).toBe('Waiting to start');
       // Its model's block, or its own delay, comes first.
       expect(
         batchLiveState(
           b,
-          health({ models: [model({ model_id: 'gemma', ready: 500, lab_paused: true })] }),
+          {
+            ...held({}),
+            models: [model({ model_id: 'gemma', ready: 500, lab_paused: true })],
+          },
           NOW,
-          { ownerRunningElsewhere: 8 },
         ).label,
       ).toBe('Waiting for lab machines');
       expect(
-        batchLiveState(
-          { ...b, activity: activity({ queued: 500, deferred: 500 }) },
-          snapshot,
-          NOW,
-          { ownerRunningElsewhere: 8 },
-        ).label,
+        batchLiveState({ ...b, activity: activity({ queued: 500, deferred: 500 }) }, held({}), NOW)
+          .label,
       ).toBe('Retrying');
-      // Without a batch of its own an owner has nothing elsewhere.
-      expect(ownerRunningElsewhereByBatch([batch({ user_id: null })])).toEqual({ batch_1: 0 });
     });
 
     it('says it waits to start when its model has room', () => {
@@ -1430,7 +1447,7 @@ describe('batchProblems', () => {
       {
         kind: 'several_workers',
         tone: 'note',
-        text: '2 gateway processes run batch work; holds and error streaks shown are those of the process that answered.',
+        text: '2 gateway processes run batch work; GPU waits, error pauses and owners held at their limit or budget are those of the process that answered.',
       },
     ]);
   });

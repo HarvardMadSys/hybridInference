@@ -87,6 +87,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 import asyncpg
 
+from serving.batch.renderers import FINISHED
 from serving.storage.pools import SingleConnectionPool
 from serving.utils.logging import get_logger
 
@@ -1866,7 +1867,9 @@ class BatchStore:
             status: Only batches showing this status (:func:`display_status_sql`,
                 the status the API and the console report), not the stored one.
             category: Only batches in this console category
-                (:func:`display_category_sql`), applied before the page is cut.
+                (:func:`display_category_sql`), applied before the page is cut;
+                ``finished`` (``renderers.FINISHED``) for every category but
+                ``processing``.
             query: Only batches whose id is exactly this, or whose console
                 name contains it (case-insensitive, taken literally).
 
@@ -1879,7 +1882,9 @@ class BatchStore:
             "j.delete_requested_at IS NULL",
             f"($3::text IS NULL OR {display_status_sql('j')} = $3)",
         ]
-        if category:
+        if category == FINISHED:
+            conditions.append(f"{display_category_sql('j')} <> 'processing'")
+        elif category:
             args.append(category)
             conditions.append(f"{display_category_sql('j')} = ${len(args)}")
         if query:

@@ -25,11 +25,7 @@ import {
   sortOpenBatches,
   type FinishedFilter,
 } from '@/components/features/admin/batchListText';
-import {
-  batchLiveState,
-  modelLiveState,
-  ownerRunningElsewhereByBatch,
-} from '@/components/features/admin/batchLiveState';
+import { batchLiveState, modelLiveState } from '@/components/features/admin/batchLiveState';
 import { useConfirmAction } from '@/components/features/admin/confirm/useConfirmAction';
 import { OwnerUsageTable } from '@/components/features/admin/OwnerUsageTable';
 import { usePagedBatches } from '@/components/features/batches/usePagedBatches';
@@ -52,23 +48,13 @@ const OPEN_LIMIT = 500;
 /** The Open batches section, which selecting an owner under usage scrolls to. */
 const OPEN_SECTION_ID = 'open-batches';
 
-/**
- * A page of finished batches, newest first. The list API takes one category,
- * so with none it lists every batch and leaves the open ones out, reading on
- * past pages that held open batches only.
- */
-async function listFinishedBatches(
+/** A page of finished batches, newest first: of one category, or of every one but processing. */
+function listFinishedBatches(
   userId: string,
   filter: FinishedFilter,
   after: string | null,
 ): Promise<ConsoleBatchPage> {
-  if (filter) return listAllBatches({ userId, category: filter, after });
-  for (let cursor = after; ; ) {
-    const page = await listAllBatches({ userId, after: cursor });
-    const data = page.data.filter((batch) => batch.category !== 'processing');
-    if (data.length > 0 || !page.has_more || page.last_id === null) return { ...page, data };
-    cursor = page.last_id;
-  }
+  return listAllBatches({ userId, category: filter || 'finished', after });
 }
 
 /** Whether a model of these batches waits for a GPU, which the GPU host's jobs explain. */
@@ -223,8 +209,12 @@ export function BatchesTab({ initialBatchId = '' }: { initialBatchId?: string })
 
   // What the open batches' requests do changes by the second: read them as
   // often as the health state they are shown against, and at once on coming
-  // back to the page after longer, as the health state is.
+  // back to the page after longer, as the health state is. Never while a read
+  // is out, whoever asked for it: were every read slower than the timer, the
+  // timer would replace each one and none would land.
   const reloadOpen = openBatches.reload;
+  const openLoading = useRef(openBatches.loading);
+  openLoading.current = openBatches.loading;
   useEffect(() => {
     let askedAt = Date.now();
     const read = () => {
@@ -232,11 +222,12 @@ export function BatchesTab({ initialBatchId = '' }: { initialBatchId?: string })
       void reloadOpen();
     };
     const timer = setInterval(() => {
-      if (document.visibilityState !== 'hidden') read();
+      if (document.visibilityState !== 'hidden' && !openLoading.current) read();
     }, BATCH_HEALTH_REFRESH_MS);
     const onVisible = () => {
       if (
         document.visibilityState !== 'hidden' &&
+        !openLoading.current &&
         Date.now() - askedAt >= BATCH_HEALTH_REFRESH_MS
       ) {
         read();
@@ -265,20 +256,13 @@ export function BatchesTab({ initialBatchId = '' }: { initialBatchId?: string })
   );
   const gpuWait = useMemo(() => waitsForGpu(openShown, health), [openShown, health]);
   const queue = useGpuJobs(gpuWait);
-  const openRows = useMemo(() => {
-    // What each owner runs in their other open batches counts toward their
-    // plan's limit, which may be why a batch with room on its model waits.
-    const elsewhere = ownerRunningElsewhereByBatch(openShown);
-    return sortOpenBatches(
-      openShown.map((batch) => ({
-        batch,
-        state: batchLiveState(batch, health, now, {
-          ownerRunningElsewhere: elsewhere[batch.id],
-          queue,
-        }),
-      })),
-    );
-  }, [openShown, health, now, queue]);
+  const openRows = useMemo(
+    () =>
+      sortOpenBatches(
+        openShown.map((batch) => ({ batch, state: batchLiveState(batch, health, now, { queue }) })),
+      ),
+    [openShown, health, now, queue],
+  );
   const finishedRows = useMemo<BatchRow[]>(
     () =>
       finishedBatches.batches.map((batch) => ({
