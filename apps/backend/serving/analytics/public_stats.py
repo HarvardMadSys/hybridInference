@@ -344,9 +344,17 @@ def week_start(day: date) -> date:
 
 
 def weeks_between(start: datetime, end: datetime) -> list[date]:
-    """Return the Monday of every week that overlaps ``[start, end)``."""
+    """Return the Monday of every week that overlaps ``[start, end)``.
+
+    A window that holds no time still has the week it starts in, the week the
+    next hour's window shows. The snapshot's window ends at the hour, so in the
+    first hour of a week it holds no time when nothing was logged before that
+    hour, or when ``lookback_weeks`` is 1: it starts at the Monday's midnight,
+    or after it at a request of the hour under way.
+    """
     weeks = []
-    w, last = week_start(start.date()), week_start((end - timedelta(microseconds=1)).date())
+    w = week_start(start.date())
+    last = max(w, week_start((end - timedelta(microseconds=1)).date()))
     while w <= last:
         weeks.append(w)
         w += timedelta(weeks=1)
