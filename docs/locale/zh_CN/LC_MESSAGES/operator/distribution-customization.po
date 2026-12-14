@@ -4,7 +4,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version:  HybridInference\n"
 "Report-Msgid-Bugs-To: EMAIL@ADDRESS\n"
-"POT-Creation-Date: 2026-12-12 21:43+0000\n"
+"POT-Creation-Date: 2026-12-14 13:01+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: zh_CN\n"
@@ -410,10 +410,27 @@ msgstr ""
 "读取它，所以修改后不需要新镜像。你可以通过 `SITE_ASSETS_DIR` 以只读方式挂载公开图片。"
 
 #: ../operator/distribution-customization.md:125
+msgid ""
+"When `logo_url` or `favicon_url` is empty, the console uses a "
+"conventionally named file from `SITE_ASSETS_DIR` instead, if `/site-"
+"assets` serves it: the first of `logo.svg`, `logo.png` and `logo.webp` "
+"for the logo, and of `favicon.svg`, `favicon.ico` and `favicon.png` for "
+"the favicon. A URL set in `SITE_BRANDING` always wins, and the image's "
+"own assets don't count, so a deployment that mounts neither file keeps a "
+"text-only header and the browser's default icon. The console notices a "
+"file added or removed within 30 seconds."
+msgstr ""
+"当 `logo_url` 或 `favicon_url` 为空时，如果 `/site-assets` 能提供对应文件，控制台会改用 "
+"`SITE_ASSETS_DIR` 中按约定命名的文件：logo 取 `logo.svg`、`logo.png`、`logo.webp` "
+"中第一个存在的，favicon 取 `favicon.svg`、`favicon.ico`、`favicon.png` "
+"中第一个存在的。`SITE_BRANDING` 中设置的 URL 始终优先，镜像自带的资源不计在内，所以两个文件都没有挂载的部署仍然只显示文字页眉和浏览器默认图标。文件增删后，控制台会在 "
+"30 秒内察觉。"
+
+#: ../operator/distribution-customization.md:133
 msgid "The example distribution"
 msgstr "示例发行版"
 
-#: ../operator/distribution-customization.md:127
+#: ../operator/distribution-customization.md:135
 msgid ""
 "`make up DISTRIBUTION=example` selects the local tutorial overlay and "
 "seeds its JSON settings; `make demo DISTRIBUTION=example` adds PostgreSQL"
@@ -425,11 +442,11 @@ msgstr ""
 "DISTRIBUTION=example` 再加上 PostgreSQL 和控制台，此后以存储的设置为准。它的 `EXAMPLE_OVERLAY`"
 " 标记让它不会被自动发现，所以请按名称选择它。"
 
-#: ../operator/distribution-customization.md:132
+#: ../operator/distribution-customization.md:140
 msgid "Upgrade checklist"
 msgstr "升级检查清单"
 
-#: ../operator/distribution-customization.md:134
+#: ../operator/distribution-customization.md:142
 msgid ""
 "Upstream maintains the application and its published interfaces: "
 "configuration, Site UI modules and backend extensions. You maintain your "
@@ -437,57 +454,57 @@ msgid ""
 " when to upgrade."
 msgstr "上游维护应用本身及其对外发布的接口：配置、Site UI 模块和后端扩展。你维护自己发行版的配置、模块、部署以及可能有的 fork，并决定何时升级。"
 
-#: ../operator/distribution-customization.md:139
+#: ../operator/distribution-customization.md:147
 msgid "An existing source fork"
 msgstr "已有的源码 fork"
 
-#: ../operator/distribution-customization.md:141
+#: ../operator/distribution-customization.md:149
 msgid ""
 "Sort your local changes by route and behavior into branding values, "
 "public-page presentation, shared-console changes and backend logic."
 msgstr "按路由和行为把你的本地修改分成品牌值、公开页面展示、共享控制台修改和后端逻辑。"
 
-#: ../operator/distribution-customization.md:143
+#: ../operator/distribution-customization.md:151
 msgid ""
 "Optionally move values into configuration and public-page presentation "
 "into a Site UI module; otherwise you keep the fork's merge and "
 "verification work."
 msgstr "可选：把各项取值移到配置中，把公开页面的展示移到 Site UI 模块中；否则你要继续承担 fork 的合并和验证工作。"
 
-#: ../operator/distribution-customization.md:145
+#: ../operator/distribution-customization.md:153
 msgid ""
 "List what remains as source changes. A console redesign, extra routes or "
 "new authentication don't become supported module features by moving into "
 "the module directory."
 msgstr "列出剩下的源码修改。控制台重新设计、额外的路由或新的认证方式，即使移到模块目录里，也不会成为受支持的模块功能。"
 
-#: ../operator/distribution-customization.md:148
+#: ../operator/distribution-customization.md:156
 msgid ""
 "Merge upstream in a separate branch, resolve conflicts against the "
 "behavior you need, and build the exact frontend and backend pair."
 msgstr "在单独的分支中合并上游版本，按你需要的行为解决冲突，并构建配套的前端和后端。"
 
-#: ../operator/distribution-customization.md:150
+#: ../operator/distribution-customization.md:158
 msgid ""
 "Verify in staging before you promote; a clean merge or green upstream CI "
 "doesn't verify your fork's pages or flows."
 msgstr "推广之前先在预发布环境中验证；干净的合并或上游 CI 通过，并不能验证你的 fork 的页面和流程。"
 
-#: ../operator/distribution-customization.md:153
+#: ../operator/distribution-customization.md:161
 msgid "Before promotion"
 msgstr "上线前"
 
-#: ../operator/distribution-customization.md:155
+#: ../operator/distribution-customization.md:163
 msgid ""
 "Pin the upstream version and, for a custom UI, the module version and "
 "image digest, and keep the matching configuration and assets recoverable."
 msgstr "固定上游版本；对于自定义 UI，还要固定模块版本和镜像摘要，并确保能找回配套的配置和静态资源。"
 
-#: ../operator/distribution-customization.md:157
+#: ../operator/distribution-customization.md:165
 msgid "Read the target version's configuration and API migration notes."
 msgstr "阅读目标版本的配置和 API 迁移说明。"
 
-#: ../operator/distribution-customization.md:158
+#: ../operator/distribution-customization.md:166
 msgid ""
 "Check the image's `/app/site-ui-manifest.json` for a standard or custom "
 "build, and test packaged and mounted assets over HTTP."
@@ -495,7 +512,7 @@ msgstr ""
 "检查镜像中的 `/app/site-ui-manifest.json`，确认它是标准构建还是自定义构建，并通过 HTTP "
 "测试打包的和挂载的静态资源。"
 
-#: ../operator/distribution-customization.md:160
+#: ../operator/distribution-customization.md:168
 msgid ""
 "Against the deployed candidate, check public routes, configured links, "
 "narrow and wide layouts, keyboard access, form validation, loading and "
@@ -506,8 +523,9 @@ msgstr ""
 "在已部署的候选版本上，检查公开路由、配置的链接、窄屏和宽屏布局、键盘操作、表单校验、加载和错误状态、登录和退出、注册策略、登录后的控制台、用户和管理员权限、一次推理请求，以及"
 " fork 的所有行为。"
 
-#: ../operator/distribution-customization.md:164
+#: ../operator/distribution-customization.md:172
 msgid ""
 "Promote the tested image and configuration together, and keep the "
 "previous pair for rollback."
 msgstr "只把一起测试过的镜像和配置一并推广，并保留上一对以便回滚。"
+

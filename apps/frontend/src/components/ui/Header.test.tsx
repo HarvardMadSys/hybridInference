@@ -77,6 +77,19 @@ describe('Header', () => {
     );
   });
 
+  it('aligns the organization name with the app name, not the logo', () => {
+    // jsdom has no layout, so this pins the rule rather than the pixels. A flex
+    // container's baseline comes from a baseline-aligned item, else its first
+    // item, and an image's baseline is its bottom edge: without this, the
+    // organization name lined up with the logo's bottom.
+    render(<Header />);
+
+    // A console page's compact bar: a 28px logo and a 28px line.
+    const name = screen.getByText('Example Inference', { selector: 'span' });
+    expect(name).toHaveClass('self-baseline', 'leading-7');
+    expect(screen.getByRole('img', { name: 'Example Inference logo' })).toHaveClass('h-7');
+  });
+
   it('shows a distribution nav link to guests', () => {
     render(<Header />);
 

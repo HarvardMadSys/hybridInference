@@ -1,3 +1,7 @@
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { buildTimeSiteConfig } from './site-config';
@@ -23,6 +27,7 @@ describe('loadRuntimeSiteConfig', () => {
     vi.stubEnv('OPENINFRA_PUBLIC_URL', '');
     vi.stubEnv('AGENT_WEB_INTERNAL_URL', '');
     vi.stubEnv('AGENT_CONTROL_PLANE_INTERNAL_URL', '');
+    vi.stubEnv('SITE_ASSETS_DIR', '');
   });
 
   afterEach(() => {
@@ -44,6 +49,26 @@ describe('loadRuntimeSiteConfig', () => {
       expect(console.error).toHaveBeenCalledWith(expect.stringContaining(`HTTP ${status}`));
     },
   );
+
+  it("shows the deployment's own logo and favicon files when branding names none", async () => {
+    const assets = await mkdtemp(path.join(tmpdir(), 'hybrid-default-assets-'));
+    try {
+      await writeFile(path.join(assets, 'logo.svg'), '<svg xmlns="http://www.w3.org/2000/svg"/>');
+      await writeFile(path.join(assets, 'favicon.ico'), Buffer.from([0, 0, 1, 0]));
+      vi.stubEnv('SITE_ASSETS_DIR', assets);
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockResolvedValue({ ok: true, json: async () => runtimeDocument }),
+      );
+
+      const resolved = await loadRuntimeSiteConfig();
+
+      expect(resolved.branding.logoUrl).toBe('/site-assets/logo.svg');
+      expect(resolved.branding.faviconUrl).toBe('/site-assets/favicon.ico');
+    } finally {
+      await rm(assets, { recursive: true, force: true });
+    }
+  });
 
   it('links to the local proxy when both private destinations exist', async () => {
     vi.stubGlobal(
