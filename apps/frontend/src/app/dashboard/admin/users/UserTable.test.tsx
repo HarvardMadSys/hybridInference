@@ -934,6 +934,41 @@ describe('UserDetailPanel activity stats gating', () => {
   });
 });
 
+describe('UserDetailPanel models used', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(listModelVisibility).mockResolvedValue({ models: [], applications: [] });
+  });
+
+  afterEach(cleanup);
+
+  it('says when the models are those of the newest requests only', async () => {
+    vi.mocked(getUserDetail).mockResolvedValueOnce(
+      detailFixture({ models_used: ['org/model-a'], models_used_capped: true }),
+    );
+
+    renderTable(baseUser);
+    fireEvent.click(screen.getByText('user@example.com'));
+
+    expect(await screen.findByText('model-a')).toBeInTheDocument();
+    const label = screen.getByText('Models used', { exact: false });
+    expect(label).toHaveTextContent('Models used · latest requests');
+    expect(label).toHaveAttribute('title', expect.stringContaining('newest requests only'));
+  });
+
+  it('labels the models of all the recent requests plainly', async () => {
+    vi.mocked(getUserDetail).mockResolvedValueOnce(detailFixture({ models_used: ['model-a'] }));
+
+    renderTable(baseUser);
+    fireEvent.click(screen.getByText('user@example.com'));
+
+    expect(await screen.findByText('model-a')).toBeInTheDocument();
+    const label = screen.getByText('Models used', { exact: false });
+    expect(label).toHaveTextContent(/^Models used$/);
+    expect(label).not.toHaveAttribute('title');
+  });
+});
+
 describe('UserDetailPanel two-factor authentication', () => {
   beforeEach(() => {
     vi.clearAllMocks();

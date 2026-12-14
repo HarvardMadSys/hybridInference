@@ -55,7 +55,7 @@ from typing import TYPE_CHECKING, Any
 import asyncpg
 
 from serving.exceptions import not_model_queued_log_sql
-from serving.storage import user_usage_rollup
+from serving.storage import account_rows, user_usage_rollup
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -91,20 +91,17 @@ DECODE_MIN_WINDOW_MS = 2000
 DECODE_MIN_TOKENS = 8
 
 # Set for the breakdown, in its read-only transaction: the statement timeout,
-# no JIT compilation, and the one plan that keeps the read inside its window,
-# as for the Requests page's reads (``_RECENT_REQUESTS_READ_SETTINGS`` in
-# ``serving.servers.routers.user_routes``). With sorts and bitmap scans off,
-# only ``idx_api_logs_user_cost`` read backwards within the account produces
-# the window's order; left to its estimates, the planner may walk the
-# timestamp index across every account's rows instead, or read all of the
-# account's rows of the period to sort them. (Grouping the window still
-# sorts it: every plan has those sorts, of at most the window's rows.)
+# no JIT compilation, and the one plan that keeps the read inside its window:
+# the account's own range of ``idx_api_logs_user_cost``, newest first
+# (:mod:`serving.storage.account_rows`), as for the Requests page's reads.
+# Left to its estimates, the planner may walk the timestamp index across every
+# account's rows instead, or read all of the account's rows of the period to
+# sort them. (Grouping the window still sorts it: every plan has those sorts,
+# of at most the window's rows.)
 _BREAKDOWN_READ_SETTINGS = (
     f"SET LOCAL statement_timeout = '{int(BREAKDOWN_STATEMENT_TIMEOUT_SEC * 1000)}ms'; "
     "SET LOCAL jit = off; "
-    "SET LOCAL enable_sort = off; "
-    "SET LOCAL enable_incremental_sort = off; "
-    "SET LOCAL enable_bitmapscan = off"
+    f"{account_rows.NEWEST_FIRST_READ_SETTINGS}"
 )
 
 # Set for the days before the period, in their read-only transaction: the

@@ -75,6 +75,19 @@ function renderUsers() {
   );
 }
 
+it('reads the list once, at the page size saved earlier', async () => {
+  // Read in an effect after the first render, the saved size fetched the
+  // list twice: first at the default size, then at the saved one.
+  localStorage.setItem('admin.users.pageSize', '250');
+  vi.mocked(getBulkUsageTotals).mockResolvedValue({ totals: {} });
+
+  renderUsers();
+
+  expect(await screen.findByText('Fixture user')).toBeInTheDocument();
+  expect(listUsers).toHaveBeenCalledTimes(1);
+  expect(listUsers).toHaveBeenCalledWith(expect.objectContaining({ limit: 250, offset: 0 }));
+});
+
 it('shows the real table while lifetime totals are pending, then fills them in', async () => {
   let resolve!: (value: Awaited<ReturnType<typeof getBulkUsageTotals>>) => void;
   vi.mocked(getBulkUsageTotals).mockImplementation(

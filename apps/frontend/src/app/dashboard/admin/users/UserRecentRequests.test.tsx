@@ -82,6 +82,19 @@ describe('UserRecentRequests paging', () => {
     expect(screen.getByRole('button', { name: 'Next' })).toBeDisabled();
   });
 
+  it("asks for the account's requests by its exact id, not the search", async () => {
+    mockPage({ total: 3, has_more: false });
+
+    render(<UserRecentRequests userId="user_1" />);
+
+    await screen.findByText('3 total');
+    const call = vi.mocked(listRecentRequests).mock.calls.at(-1);
+    // The search (3rd argument) matched any id, name or email containing it,
+    // reading every account's requests of the week; accountId is the 12th.
+    expect(call?.[2]).toBeUndefined();
+    expect(call?.[11]).toBe('user_1');
+  });
+
   it('asks for a fresh total on Refresh only', async () => {
     mockPage({ total: 3, has_more: false });
 

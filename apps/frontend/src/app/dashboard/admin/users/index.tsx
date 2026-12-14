@@ -46,6 +46,21 @@ const PAGE_SIZE_KEY = 'admin.users.pageSize';
 const HIDDEN_COLUMNS_KEY = 'admin.users.hiddenColumns';
 const DEFAULT_PAGE_SIZE = PAGE_SIZE_OPTIONS[1]; // 100
 
+/**
+ * The page size saved in an earlier session, or the default. Read as the tab
+ * first renders, before the list is fetched: read after it, a saved size
+ * other than the default fetched the list twice, first at the default size.
+ * The tab renders only in the browser (behind `ProtectedRoute`); the guard
+ * keeps a render without `window` at the default.
+ */
+function savedPageSize(): number {
+  if (typeof window === 'undefined') return DEFAULT_PAGE_SIZE;
+  const saved = Number(window.localStorage.getItem(PAGE_SIZE_KEY));
+  return PAGE_SIZE_OPTIONS.includes(saved as (typeof PAGE_SIZE_OPTIONS)[number])
+    ? saved
+    : DEFAULT_PAGE_SIZE;
+}
+
 /** Up to three names, then how many more: "a, b, c and 4 more". */
 function listLabels(labels: string[]): string {
   return labels.length <= 3
@@ -79,7 +94,7 @@ export default function UsersTab() {
   // Pagination state. `page` is zero-based; `pageSize` is persisted across
   // sessions like `density`. Filter changes reset back to the first page.
   const [page, setPage] = useState(0);
-  const [pageSize, setPageSize] = useState<number>(DEFAULT_PAGE_SIZE);
+  const [pageSize, setPageSize] = useState<number>(savedPageSize);
 
   // In Next.js App Router, useSearchParams() is reactive: it returns a new
   // object on every URL change (including browser back/forward). Sync
@@ -129,13 +144,7 @@ export default function UsersTab() {
     localStorage.setItem(DENSITY_KEY, density);
   }, [density]);
 
-  // Persisted page size
-  useEffect(() => {
-    const saved = Number(localStorage.getItem(PAGE_SIZE_KEY));
-    if (PAGE_SIZE_OPTIONS.includes(saved as (typeof PAGE_SIZE_OPTIONS)[number])) {
-      setPageSize(saved);
-    }
-  }, []);
+  // Persisted page size (read by `savedPageSize` as the tab first renders)
   useEffect(() => {
     localStorage.setItem(PAGE_SIZE_KEY, String(pageSize));
   }, [pageSize]);

@@ -306,6 +306,7 @@ async def test_get_api_key_detail_success(admin_client):
         "today": {"cost_usd": 20.0, "requests": 5},
         "this_month": {"cost_usd": 50.0, "requests": 12},
         "models_used": ["model-a"],
+        "models_used_capped": True,
         "last_request_at": created_at,
     }
 
@@ -319,6 +320,7 @@ async def test_get_api_key_detail_success(admin_client):
     assert payload["user_id"] == "alice"
     assert payload["usage"]["today"]["quota_remaining_usd"] == 80.0
     assert payload["usage"]["models_used"] == ["model-a"]
+    assert payload["usage"]["models_used_capped"] is True
     # A USD ledger answers with exactly the fields it always had, nested ones
     # included: no native ``cost`` or ``quota_remaining``, no ``currency``.
     for window in ("today", "this_month"):

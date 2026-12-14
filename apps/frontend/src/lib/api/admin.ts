@@ -405,7 +405,11 @@ export interface UserDetail {
   usage_month?: number;
   usage_month_usd: number;
   usage_month_requests: number;
+  // The models of the account's newest requests of the last 30 days, at most
+  // a bounded number of them (the gateway's window, 10,000): `models_used_capped`
+  // says the account made more than that, the older ones unread.
   models_used: string[];
+  models_used_capped?: boolean;
   disabled_models: string[];
   last_request_at: string | null;
   max_concurrent_requests: number | null;
@@ -1229,9 +1233,14 @@ export async function listRecentRequests(
   // Only the requests of one stretch (a clicked Request volume bar). The
   // backend widens `days` to reach its start.
   window: RequestWindow | null = null,
+  // One account's requests: its exact id, not the substring search `userId`
+  // runs over ids, names and emails. The backend reads them through that
+  // account's own rows, where the search reads every account's of the lookback.
+  accountId?: string,
 ): Promise<AdminRecentRequestsResponse> {
   const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
   if (userId) params.set('user_id', userId);
+  if (accountId) params.set('account_id', accountId);
   if (modelId) params.set('model_id', modelId);
   if (outcome !== 'all') params.set('outcome', outcome);
   if (requestType) params.set('request_type', requestType);

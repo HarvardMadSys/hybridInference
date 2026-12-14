@@ -93,7 +93,7 @@ from serving.servers.deps import (
 )
 from serving.servers.routers.models import _build_model_list_async
 from serving.servers.routers.reauth import confirm_account_owner
-from serving.storage import user_active_hours, user_activity
+from serving.storage import account_rows, user_active_hours, user_activity
 from serving.storage.base import USER_PREFERENCES_MAX_BYTES, PasswordChangedError
 from serving.storage.utils import coerce_json_object
 from serving.user_tags import (
@@ -151,22 +151,19 @@ RECENT_REQUESTS_WINDOW = 10_000
 RECENT_REQUESTS_STATEMENT_TIMEOUT_SEC = 5.0
 
 # Set for its reads, in their read-only transaction: the statement timeout, and
-# the one plan that keeps a read inside the window. The window is the newest
-# rows by (timestamp, cost_usd), the order of ``idx_api_logs_user_cost`` read
-# backwards within the account; with sorts and bitmap scans off, nothing else
-# can produce it. Left to its estimates, the planner walks ``idx_api_logs_timestamp``
-# instead for a heavy account -- across every account's rows back to its last
-# request, half the table for one that stopped a month ago -- and reads all of
-# a light account's rows to sort them.
+# the one plan that keeps a read inside the window. The window is the account's
+# newest rows, read through its own range of ``idx_api_logs_user_cost``
+# (:mod:`serving.storage.account_rows`): left to its estimates, the planner
+# walks ``idx_api_logs_timestamp`` instead for a heavy account -- across every
+# account's rows back to its last request, half the table for one that stopped
+# a month ago -- and reads all of a light account's rows to sort them.
 _RECENT_REQUESTS_READ_SETTINGS = (
     f"SET LOCAL statement_timeout = '{int(RECENT_REQUESTS_STATEMENT_TIMEOUT_SEC * 1000)}ms'; "
-    "SET LOCAL enable_sort = off; "
-    "SET LOCAL enable_incremental_sort = off; "
-    "SET LOCAL enable_bitmapscan = off"
+    f"{account_rows.NEWEST_FIRST_READ_SETTINGS}"
 )
 
 #: The window's order, newest first.
-_RECENT_ORDER_SQL = "timestamp DESC, cost_usd DESC"
+_RECENT_ORDER_SQL = account_rows.newest_first()
 
 # Bounded in-process TTL cache for the per-user ``api_logs`` row count
 # powering ``/user/recent-requests``. The dashboard polls every 60s, so caching
