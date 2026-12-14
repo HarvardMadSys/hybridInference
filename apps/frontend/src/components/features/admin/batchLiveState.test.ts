@@ -500,7 +500,7 @@ describe('modelLiveState', () => {
         link: { href: '/dashboard/admin/batches/lab', label: 'Lab machines' },
       });
       expect(state.help).toBe(
-        'A lab machine gives its GPUs back when its owners need them. Its requests wait without failing or being charged, and start once its batch engine is up.',
+        'A lab machine’s batch engine stops whenever its owners need its GPUs. Its requests wait without failing or being charged, and start once the engine is up again.',
       );
     });
 

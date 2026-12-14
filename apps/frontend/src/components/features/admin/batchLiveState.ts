@@ -212,7 +212,7 @@ const GPU_WAIT_HELP =
 
 /** How a GPU wait works for a model whose batch work may wait for a lab machine. */
 const LAB_WAIT_HELP =
-  'A lab machine gives its GPUs back when its owners need them. Its requests wait without failing or being charged, and start once its batch engine is up.';
+  'A lab machine’s batch engine stops whenever its owners need its GPUs. Its requests wait without failing or being charged, and start once the engine is up again.';
 
 /** The alternative a model with lab routes adds to its GPU job's state. */
 const LAB_ENGINE_DOWN = 'its lab machine’s batch engine is not running';

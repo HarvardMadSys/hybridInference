@@ -300,7 +300,7 @@ describe('BatchModelsTab: models with batch work', () => {
       'href',
       LAB_MACHINES_PATH,
     );
-    expect(screen.getAllByText(/^A lab machine gives its GPUs back/)).toHaveLength(1);
+    expect(screen.getAllByText(/^A lab machine’s batch engine stops/)).toHaveLength(1);
     expect(screen.getAllByText(/^A model runs only while a GPU serves it/)).toHaveLength(1);
   });
 

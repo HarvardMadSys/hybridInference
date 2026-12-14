@@ -116,7 +116,7 @@ Batch requests stay on batch-allowed routes through selection, retries, fallback
 
 ## Lab machines
 
-A lab machine is a GPU host lent to batch work, whose owners take its GPUs back whenever they need them. Its routes serve batch work only. A catalog route becomes a lab route when its `route_metadata` names the machine:
+A lab machine is a GPU host lent to batch work. Its batch engines stop whenever its owners need the GPUs. Its routes serve batch work only. A catalog route becomes a lab route when its `route_metadata` names the machine:
 
 ```json
 {"kind": "sglang", "base_url": "${LAB_A_URL}", "weight": 1.0,
@@ -138,7 +138,7 @@ Two switches, both off by default, decide whether lab routes take batch work: on
 | `PUT /admin/batch/lab-machines/{machine_id}` | Configures one machine, `{"enabled": true, "label": "...", "status_url": "http://.../admin/status"}` |
 | `DELETE /admin/batch/lab-machines/{machine_id}` | Removes a machine's entry, which switches it off |
 
-The page has the switch for all machines at the top. While that switch is off, each machine's own switch is marked as overridden. Each machine's headline says what it does now: running batch requests, starting its engine, having given its GPUs back, idle, or running nothing while requests wait, with a link to **Models**, which says why. Other headlines say that the machine is off, isn't configured, has no route that takes batch work, has no readable status, or has a proxy that refuses batch engines. A line under the headline counts the batch requests waiting for the models the machine serves, as in "4,603 batch requests wait for qwen4-35b-a3b (on all its routes)". Since the count covers every route of those models, the same number shows on each machine that serves one. Where the headline already explains the wait, as **Off** does, the count stands beside it instead. Below come the machine's engines, what holds each GPU, and its routes with whether each may take batch work. **Forget settings** removes the machine's entry, and the machine stays listed, as not configured, while a route names it.
+The page has the switch for all machines at the top. While that switch is off, each machine's own switch is marked as overridden. Each machine's headline says what it does now: running batch requests, starting its engine, waiting for its GPUs after its engine was stopped for other work, idle, or running nothing while requests wait, with a link to **Models**, which says why. Other headlines say that the machine is off, isn't configured, has no route that takes batch work, has no readable status, or has a proxy that refuses batch engines. A line under the headline counts the batch requests waiting for the models the machine serves, as in "4,603 batch requests wait for qwen4-35b-a3b (on all its routes)". Since the count covers every route of those models, the same number shows on each machine that serves one. Where the headline already explains the wait, as **Off** does, the count stands beside it instead. Below come the machine's engines, what holds each GPU, and its routes with whether each may take batch work. **Forget settings** removes the machine's entry, and the machine stays listed, as not configured, while a route names it.
 
 Writes are audited and reach other processes within ten seconds. Restoring a configuration that changes `batch_lab_machines` requires the administrator's password.
 

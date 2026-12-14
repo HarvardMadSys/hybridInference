@@ -147,10 +147,10 @@ export function preemptReasonText(reason: string): string {
   return reason.replace(/_/g, ' ');
 }
 
-/** "Gave its GPUs back 10 min ago: another process started on its GPUs". */
+/** "Stopped 10 min ago: another process started on its GPUs". */
 function preemptionText(preempted: { reason: string; at: number | null }, now: number): string {
   const when = preempted.at !== null ? ` ${agoText(preempted.at, now)}` : '';
-  return `Gave its GPUs back${when}: ${preemptReasonText(preempted.reason)}`;
+  return `Stopped${when}: ${preemptReasonText(preempted.reason)}`;
 }
 
 // -- a route ------------------------------------------------------------------------
@@ -192,7 +192,7 @@ export interface EngineState {
   /** "Ready", "Starting", "Stopped", or the proxy's own word for another state. */
   label: string;
   tone: LiveTone;
-  /** "Gave its GPUs back 10 min ago: …", only while it is stopped. */
+  /** "Stopped 10 min ago: …", why the proxy stopped it, only while it is stopped. */
   detail?: string;
   /** The proxy's own words, for a title. */
   title: string;
@@ -267,7 +267,7 @@ export function gpuLine(gpu: GpuView, engines: EngineView[], now: number): GpuLi
       gpu.foreign === 1 ? 'used by another process' : `used by ${n(gpu.foreign)} other processes`,
     );
   }
-  // A hold or another process is what makes a batch engine give its GPUs back.
+  // A hold or another process is what makes the proxy stop a batch engine.
   if (gpu.held || (gpu.foreign ?? 0) > 0) use = 'taken';
 
   let text: string;
@@ -556,8 +556,8 @@ function doingNow(
     const at = preempted.preempted.at;
     return {
       kind: 'preempted',
-      label: 'Gave its GPUs back',
-      detail: `${at !== null ? `Preempted ${agoText(at, now)}` : 'Preempted'}: ${preemptReasonText(preempted.preempted.reason)}`,
+      label: 'Waiting for its GPUs',
+      detail: `Its engine stopped${at !== null ? ` ${agoText(at, now)}` : ''}: ${preemptReasonText(preempted.preempted.reason)}`,
       help: PREEMPT_HELP,
       tone: 'waiting',
     };

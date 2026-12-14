@@ -674,8 +674,8 @@ function SyncFailures({
 }
 
 /**
- * Admin → Batches → Lab machines: lab GPUs that serve batch requests only and
- * give their GPUs back on demand. A global switch and one per machine decide
+ * Admin → Batches → Lab machines: lab GPUs that serve batch requests only,
+ * whose batch engines stop when their owners need them. A global switch and one per machine decide
  * whether they may take batch work; each machine's headline says what it does
  * now and what waits for its models, then its engines, GPUs and routes. Reads
  * the machines again every 15 seconds while the page is shown.
@@ -877,9 +877,9 @@ export function LabMachinesTab() {
 
   const description = (
     <>
-      Lab GPUs that serve batch requests only. A batch engine there gives its GPUs back at once when
-      a lab member or an interactive model needs them, and its requests go back to the queue without
-      counting as failures.
+      Lab GPUs that serve batch requests only. A batch engine there stops as soon as a lab member or
+      an interactive model needs its GPUs, and its requests go back to the queue without counting as
+      failures.
     </>
   );
 

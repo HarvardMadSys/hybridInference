@@ -201,9 +201,7 @@ describe('LabMachinesTab', () => {
     const preempted = screen.getByTestId('lab-engine-sarvam-105b');
     expect(within(preempted).getByText('Stopped')).toBeInTheDocument();
     expect(
-      within(preempted).getByText(
-        'Gave its GPUs back 10 min ago: another process started on its GPUs',
-      ),
+      within(preempted).getByText('Stopped 10 min ago: another process started on its GPUs'),
     ).toBeInTheDocument();
     // A stopped interactive engine takes no GPU, so it is left out.
     expect(screen.queryByTestId('lab-engine-llama-3.3-70b')).not.toBeInTheDocument();
@@ -290,7 +288,7 @@ describe('LabMachinesTab', () => {
       '40 batch requests wait for alia-40b-instruct (on all its routes)',
     );
     expect(headline('box-preempted')).toHaveTextContent(
-      'Gave its GPUs backPreempted 5 min ago: a lab member held its GPUs',
+      'Waiting for its GPUsIts engine stopped 5 min ago: a lab member held its GPUs',
     );
     expect(
       within(headline('box-waiting')).getByText('No batch request running'),

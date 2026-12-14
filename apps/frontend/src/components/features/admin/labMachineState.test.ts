@@ -220,7 +220,7 @@ describe('machineState', () => {
     });
   });
 
-  it('says it gave its GPUs back while requests wait for it', () => {
+  it('says it waits for its GPUs while requests wait for it', () => {
     const preempted = backend({
       state: 'stopped',
       gpus: [],
@@ -235,8 +235,8 @@ describe('machineState', () => {
       ),
     ).toMatchObject({
       kind: 'preempted',
-      label: 'Gave its GPUs back',
-      detail: 'Preempted 10 min ago: another process started on its GPUs',
+      label: 'Waiting for its GPUs',
+      detail: 'Its engine stopped 10 min ago: another process started on its GPUs',
       tone: 'waiting',
     });
   });
@@ -382,7 +382,7 @@ describe('engineState', () => {
     const preempted = { reason: 'interactive_demand', at: NOW - 120 };
     expect(engineState(engine({ state: 'stopped', preempted }), NOW)).toMatchObject({
       label: 'Stopped',
-      detail: 'Gave its GPUs back 2 min ago: an interactive model needed its GPUs',
+      detail: 'Stopped 2 min ago: an interactive model needed its GPUs',
     });
     expect(engineState(engine({ preempted }), NOW).detail).toBeUndefined();
     expect(engineState(engine({ state: 'draining' }), NOW)).toMatchObject({
