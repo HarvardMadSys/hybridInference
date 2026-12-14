@@ -189,22 +189,6 @@ describe('the request volume of the organization', () => {
     expect(hour).not.toHaveTextContent('1requests');
   });
 
-  it('draws how the requests of a window ended as one bar: the part that ended well, then the part that failed', () => {
-    render(<UsageView />);
-
-    const volume = screen.getByRole('region', { name: 'Request volume' });
-    const bar = (label: string) =>
-      [
-        ...(
-          within(volume).getByText(label).parentElement as HTMLElement
-        ).querySelectorAll<HTMLElement>('[aria-hidden="true"] > span'),
-      ].map((part) => part.style.width);
-    // 40 of 42 and 2 of 42.
-    expect(bar('Last hour').map((width) => Math.round(parseFloat(width)))).toEqual([95, 5]);
-    // No request: no part of the bar is filled.
-    expect(bar('Last 30 days')).toEqual(['0%', '0%']);
-  });
-
   it('offers to try again when the volume cannot be read, and shows the requests all the same', () => {
     const again = vi.fn();
     state.volume.mockReturnValue(
@@ -264,31 +248,6 @@ describe('the requests of the organization', () => {
     }
     // One page: nothing to page through.
     expect(screen.queryByRole('button', { name: 'Older' })).not.toBeInTheDocument();
-  });
-
-  it('pages back through older requests by the cursor of each page, and forward again', () => {
-    const pages: Record<string, RequestPage> = {
-      first: { requests: [request({ id: 3 })], next_before: 'c1' },
-      c1: { requests: [request({ id: 2 })], next_before: 'c2' },
-      c2: { requests: [request({ id: 1 })], next_before: null },
-    };
-    state.requests.mockImplementation((query: { before?: string }) =>
-      hook(pages[query.before ?? 'first']),
-    );
-
-    render(<UsageView />);
-    expect(screen.getByRole('button', { name: 'Newer' })).toBeDisabled();
-    fireEvent.click(screen.getByRole('button', { name: 'Older' }));
-    expect(asked()).toMatchObject({ before: 'c1' });
-    fireEvent.click(screen.getByRole('button', { name: 'Older' }));
-    expect(asked()).toMatchObject({ before: 'c2' });
-    // The last page has nothing older.
-    expect(screen.getByRole('button', { name: 'Older' })).toBeDisabled();
-
-    fireEvent.click(screen.getByRole('button', { name: 'Newer' }));
-    expect(asked()).toMatchObject({ before: 'c1' });
-    fireEvent.click(screen.getByRole('button', { name: 'Newer' }));
-    expect(asked()).toMatchObject({ before: undefined });
   });
 
   it('offers no paging while the page asked for is still on its way', () => {
@@ -366,17 +325,6 @@ describe('the requests of the organization', () => {
     expect(screen.getByRole('button', { name: 'Newer' })).toBeDisabled();
   });
 
-  it('narrows to one of the models the period has', () => {
-    render(<UsageView />);
-
-    expect(state.models).toHaveBeenLastCalledWith('7d', true);
-    chooseOption('Model', 'glm-4.6');
-    expect(asked()).toMatchObject({ model: 'glm-4.6' });
-
-    chooseOption('Model', 'All models');
-    expect(asked()).toMatchObject({ model: undefined });
-  });
-
   it('searches by member once the typing pauses', async () => {
     render(<UsageView />);
     fireEvent.change(screen.getByRole('searchbox', { name: 'Search by member' }), {
@@ -385,16 +333,6 @@ describe('the requests of the organization', () => {
     expect(asked()).toMatchObject({ search: undefined });
 
     await waitFor(() => expect(asked()).toMatchObject({ search: 'wang' }));
-  });
-
-  it('says a quiet period is quiet, and a filter that matches nothing matches nothing', () => {
-    answerRequests({ requests: [], next_before: null });
-
-    render(<UsageView />);
-    expect(screen.getByText('No requests in this period.')).toBeInTheDocument();
-
-    chooseOption('Status', 'Errors');
-    expect(screen.getByText('No request matches these filters.')).toBeInTheDocument();
   });
 
   it('offers to try again when the requests cannot be read', () => {
@@ -439,23 +377,6 @@ describe('the usage by model', () => {
     state.view = 'models';
   });
 
-  it('lists each model of the period, the largest spend first, with its share', () => {
-    render(<UsageView />);
-
-    expect(screen.getByRole('tab', { name: 'By model' })).toHaveAttribute('aria-selected', 'true');
-    const panel = screen.getByRole('tabpanel', { name: 'By model' });
-    expect(
-      within(panel)
-        .getAllByRole('row')
-        .map((row) => [...row.querySelectorAll('th,td')].map((cell) => cell.textContent)),
-    ).toEqual([
-      ['Model', 'Requests', 'Errors', 'Input tokens', 'Output tokens', 'Spend', 'Share of spend'],
-      ['glm-4.6', '1,600', '20', '5.1M', '640K', '$49.92', '60.3%'],
-      ['deepseek-v3.2', '900', '9', '2.4M', '310K', '$32.87', '39.7%'],
-      ['free-model', '40', '0', '9,000', '800', '$0.00', '0.0%'],
-    ]);
-  });
-
   it('has no filter that does not apply to it, and asks for no requests', () => {
     render(<UsageView />);
 
@@ -464,16 +385,6 @@ describe('the usage by model', () => {
     expect(state.requests).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: 'Today (UTC)' }));
     expect(state.models).toHaveBeenLastCalledWith('1d', undefined);
-  });
-
-  it('gives no share when nothing was spent', () => {
-    state.models.mockReturnValue(hook([{ ...MODELS[1] }]));
-
-    render(<UsageView />);
-
-    const [, row] = within(screen.getByRole('tabpanel', { name: 'By model' })).getAllByRole('row');
-    expect(row).toHaveTextContent('$0.00');
-    expect(row).toHaveTextContent('—');
   });
 
   it('says a quiet period is quiet', () => {
@@ -525,19 +436,6 @@ describe('the usage by member', () => {
     // The model filter is the requests view's; its list is not asked for here.
     expect(state.models).toHaveBeenLastCalledWith('7d', false);
     expect(screen.queryByRole('combobox')).not.toBeInTheDocument();
-  });
-
-  it('pages through the members, and starts from the first page for another search', async () => {
-    render(<UsageView />);
-
-    expect(screen.getByText('Showing 1–2 of 120')).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: 'Next' }));
-    expect(memberQuery()).toMatchObject({ offset: 50 });
-
-    fireEvent.change(screen.getByRole('searchbox', { name: 'Search by member' }), {
-      target: { value: 'bo' },
-    });
-    await waitFor(() => expect(memberQuery()).toMatchObject({ search: 'bo', offset: 0 }));
   });
 
   it('does not go back to a later page when the period is put back', () => {

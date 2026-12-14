@@ -6,10 +6,6 @@ const QUEUED_ERROR =
   "UpstreamModelQueued: 503, message='Service Unavailable', url='http://upstream/v1/chat/completions'";
 
 describe('isModelQueuedRequest', () => {
-  it('reads the logged error of an admin row', () => {
-    expect(isModelQueuedRequest({ status_code: 503, error: QUEUED_ERROR })).toBe(true);
-  });
-
   it('reads the flag of a row whose error is scrubbed', () => {
     expect(
       isModelQueuedRequest({

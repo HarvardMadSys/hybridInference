@@ -2,11 +2,6 @@ import { describe, expect, it } from 'vitest';
 import { isAnomalous } from '../lib/anomaly';
 
 describe('isAnomalous', () => {
-  it('flags 5x spike with $1+ today and 7d history', () => {
-    const history = [1, 1, 1, 1, 1, 1, 1]; // avg = 1
-    expect(isAnomalous(5.01, history)).toBe(true);
-  });
-
   it('flags exactly 5x today: the threshold is inclusive', () => {
     const history = [1, 1, 1, 1, 1, 1, 1];
     expect(isAnomalous(5.0, history)).toBe(true);

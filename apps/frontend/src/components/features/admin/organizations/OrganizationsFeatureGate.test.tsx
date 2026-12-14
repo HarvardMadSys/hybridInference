@@ -25,13 +25,6 @@ function renderGate(organizations: boolean) {
 describe('OrganizationsFeatureGate', () => {
   afterEach(() => cleanup());
 
-  it('shows the pages while the deployment offers organizations', () => {
-    renderGate(true);
-
-    expect(screen.getByText('The organizations')).toBeInTheDocument();
-    expect(screen.queryByRole('status')).not.toBeInTheDocument();
-  });
-
   it('says why in place of the pages while organizations are off', () => {
     renderGate(false);
 

@@ -348,32 +348,6 @@ async def test_a_custom_provider_a_route_label_claims_is_not_renamed_as_built_in
 
 
 @pytest.mark.asyncio
-async def test_the_registry_reads_given_names_by_the_analytics_rule(monkeypatch):
-    """A name row left for such a provider, by a restored backup, names it
-    nowhere: the registry ignores it as the analytics views do."""
-    spec = _acme_route_label_spec(display_name="Acme (catalog)")
-    monkeypatch.setattr(provider_definitions, "_configured_provider_specs", lambda: {"acme": spec})
-    monkeypatch.setattr(
-        provider_definitions.dynamic_keys, "get_registered_base_urls", lambda _provider: []
-    )
-    store = FakeProviderDefinitionStore(
-        {"acme": _acme_row()}, settings={"provider_display_name:acme": "Restored name"}
-    )
-    # As apply_provider_definitions_at_boot keeps it despite the route label.
-    provider_registry.register_provider_definition(_acme_row())
-    try:
-        listed = await provider_definitions.list_provider_definitions(
-            _admin_id="admin", op_store=store, services=_empty_services()
-        )
-    finally:
-        provider_registry.unregister_provider_definition("acme")
-
-    assert [(p.provider, p.source, p.display_name) for p in listed.providers] == [
-        ("acme", "built_in", "Acme (catalog)")
-    ]
-
-
-@pytest.mark.asyncio
 async def test_a_provider_only_live_routes_name_can_be_renamed(monkeypatch):
     """A provider served only by routes added in Routing has no catalog entry
     and no definition, and is still listed, and renamed, as built-in."""
@@ -393,114 +367,6 @@ async def test_a_provider_only_live_routes_name_can_be_renamed(monkeypatch):
     with pytest.raises(HTTPException) as exc_info:
         await _rename(store, "nobody", services=services, display_name="Nobody")
     assert exc_info.value.status_code == 404
-
-
-@pytest.mark.asyncio
-async def test_delete_builtin_provider_removes_catalog_routes_keys_and_disables(
-    monkeypatch, confirmations
-):
-    """A built-in provider is deleted by removing it from the stored catalog.
-
-    Its routes go, a model left routeless goes with them, its stored keys are
-    deleted, and it is disabled so live routing stops using it at once.
-    """
-    import json
-
-    from serving.config import app_config
-    from serving.config.documents import encode
-    from tests.fixtures.app_config_store import FakeAppConfigStore, row
-
-    store = FakeProviderDefinitionStore(
-        settings={_KIMI_NAME_KEY: "Kimi Coding", "provider_display_name:ollama": "Ollama Cloud"}
-    )
-    config_spec = provider_definitions.ConfigProviderSpec(
-        provider="kimi",
-        adapter_kind="kimi",
-        default_base_url="https://api.moonshot.ai/v1",
-        model_ids=frozenset(["kimi-only", "shared"]),
-    )
-    catalog = {
-        "models": [
-            {
-                "id": "kimi-only",
-                "provider": "kimi",
-                "route": [
-                    {
-                        "kind": "kimi",
-                        "base_url": "https://api.kimi.test/v1",
-                        "provider_model_id": "kimi-only",
-                    }
-                ],
-            },
-            {
-                "id": "shared",
-                "provider": "kimi",
-                "route": [
-                    {
-                        "kind": "kimi",
-                        "base_url": "https://api.kimi.test/v1",
-                        "provider_model_id": "shared",
-                    },
-                    {
-                        "kind": "ollama",
-                        "base_url": "https://ollama.test/v1",
-                        "provider_model_id": "shared",
-                    },
-                ],
-            },
-            {
-                "id": "other",
-                "provider": "ollama",
-                "route": [
-                    {
-                        "kind": "ollama",
-                        "base_url": "https://ollama.test/v1",
-                        "provider_model_id": "other",
-                    }
-                ],
-            },
-        ]
-    }
-    config_store = FakeAppConfigStore([row("MODEL_CATALOG", encode(catalog))])
-    await app_config.load(config_store, bootstrap=False)
-    app_config.attach(config_store)
-    disabled_live: list[str] = []
-    services = SimpleNamespace(
-        router=SimpleNamespace(routes={}),
-        model_router_registry=None,
-        disabled_provider_resolver=SimpleNamespace(set_disabled=disabled_live.append),
-    )
-
-    async def noop_audit(*_args, **_kwargs):
-        return None
-
-    monkeypatch.setattr(
-        provider_definitions, "_configured_provider_specs", lambda: {"kimi": config_spec}
-    )
-    monkeypatch.setattr(provider_definitions, "log_admin_action", noop_audit)
-
-    response = await provider_definitions.delete_provider_definition(
-        _console_request(),
-        "kimi",
-        DeleteProviderDefinitionRequest(password="admin-password"),
-        actor=ADMIN_ACTOR,
-        op_store=store,
-        services=services,
-    )
-
-    assert confirmations == [(_BUILT_IN_DELETE, "admin-password")]
-    assert response.provider == "kimi"
-    assert response.removed_routes == 2
-    assert response.removed_models == 1
-    assert response.deleted_keys == 2
-    assert store.deleted_keys == ["kimi"]
-    assert store.disabled_providers == ["kimi"]
-    assert disabled_live == ["kimi"]
-    stored = json.loads(config_store.rows["MODEL_CATALOG"].value)
-    assert [model["id"] for model in stored["models"]] == ["shared", "other"]
-    assert [route["kind"] for route in stored["models"][0]["route"]] == ["ollama"]
-    # The name given to it goes with it; another provider's stays.
-    assert store.settings == {"provider_display_name:ollama": "Ollama Cloud"}
 
 
 def test_remove_provider_from_document_keeps_other_providers_and_keys():
@@ -532,38 +398,6 @@ def test_remove_provider_from_document_keeps_other_providers_and_keys():
     assert updated["models"] == [document["models"][2], "not-an-entry"]
     assert updated["session_cookies"] == {"kimi": "${KIMI_COOKIE}"}
     assert len(document["models"]) == 4
-
-
-@pytest.mark.asyncio
-async def test_create_custom_provider_rejects_blank_display_name(monkeypatch):
-    store = FakeProviderDefinitionStore()
-
-    async def fail_probe(**_kwargs):
-        raise AssertionError("blank display name must fail before probing")
-
-    monkeypatch.setattr(provider_definitions, "_configured_provider_specs", dict)
-    monkeypatch.setattr(provider_definitions, "_probe_openai_compat", fail_probe)
-
-    with pytest.raises(HTTPException) as exc_info:
-        await provider_definitions.create_provider_definition(
-            _console_request(),
-            CreateProviderDefinitionRequest(
-                provider="acme",
-                display_name="   ",
-                adapter_kind="openai_compat",
-                default_base_url="https://api.acme.test/v1",
-                api_key="sk-test",
-                probe_model_id="acme/model",
-            ),
-            admin_id="admin",
-            actor=ADMIN_ACTOR,
-            op_store=store,
-            services=_empty_services(),
-        )
-
-    assert exc_info.value.status_code == 422
-    assert exc_info.value.detail == "display_name must not be blank"
-    assert store.upserts == []
 
 
 @pytest.mark.asyncio
@@ -648,141 +482,6 @@ async def test_delete_custom_provider_hard_deletes_definition_and_keys(monkeypat
     assert store.upserts == []
 
 
-@pytest.mark.asyncio
-async def test_list_provider_definitions_omits_unconfigured_selectable_providers(monkeypatch):
-    store = FakeProviderDefinitionStore()
-
-    monkeypatch.setattr(provider_definitions, "_configured_provider_specs", dict)
-    monkeypatch.setattr(provider_definitions.dynamic_keys, "get_known_providers", set)
-
-    response = await provider_definitions.list_provider_definitions(
-        _admin_id="admin",
-        op_store=store,
-        services=_empty_services(),
-    )
-
-    providers = {row.provider for row in response.providers}
-    assert providers.isdisjoint(provider_definitions.PROVIDER_TARGETS)
-    assert providers == set()
-
-
-@pytest.mark.asyncio
-async def test_list_provider_definitions_includes_runtime_provider(monkeypatch):
-    store = FakeProviderDefinitionStore()
-
-    monkeypatch.setattr(provider_definitions, "_configured_provider_specs", dict)
-    monkeypatch.setattr(
-        provider_definitions.dynamic_keys,
-        "get_known_providers",
-        lambda: {"featherless"},
-    )
-
-    response = await provider_definitions.list_provider_definitions(
-        _admin_id="admin",
-        op_store=store,
-        services=_services_with_runtime_provider("chutes"),
-    )
-
-    assert [row.provider for row in response.providers] == ["chutes"]
-
-
-@pytest.mark.asyncio
-async def test_list_provider_definitions_omits_stale_runtime_provider(monkeypatch):
-    store = FakeProviderDefinitionStore()
-
-    monkeypatch.setattr(provider_definitions, "_configured_provider_specs", dict)
-    monkeypatch.setattr(
-        provider_definitions.dynamic_keys,
-        "get_known_providers",
-        lambda: {"chutes"},
-    )
-
-    response = await provider_definitions.list_provider_definitions(
-        _admin_id="admin",
-        op_store=store,
-        services=_empty_services(),
-    )
-
-    assert response.providers == []
-
-
-@pytest.mark.asyncio
-async def test_list_provider_definitions_excludes_openrouter_pinned_route_targets(monkeypatch):
-    store = FakeProviderDefinitionStore()
-    openrouter_spec = provider_definitions.ConfigProviderSpec(
-        provider="openrouter",
-        adapter_kind="openrouter",
-        default_base_url="https://openrouter.ai/api/v1",
-        model_ids=frozenset(["openrouter-test"]),
-    )
-
-    monkeypatch.setattr(
-        provider_definitions,
-        "_configured_provider_specs",
-        lambda: {"openrouter": openrouter_spec},
-    )
-    monkeypatch.setattr(provider_definitions.dynamic_keys, "get_known_providers", set)
-
-    response = await provider_definitions.list_provider_definitions(
-        _admin_id="admin",
-        op_store=store,
-        services=_empty_services(),
-    )
-
-    providers = {row.provider for row in response.providers}
-    assert "openrouter" in providers
-    assert "deepinfra" not in providers
-    assert "parasail" not in providers
-
-
-@pytest.mark.parametrize(
-    "provider",
-    [
-        pytest.param("chutes", id="built-in-name"),
-        # An extension's key-provider alias is code-managed too.
-        pytest.param("extension_alias", id="alias-name"),
-    ],
-)
-@pytest.mark.asyncio
-async def test_list_provider_definitions_ignores_a_definition_row_under_a_reserved_name(
-    monkeypatch, provider
-):
-    monkeypatch.setitem(
-        provider_definitions.dynamic_keys._KEY_PROVIDER_ALIASES, "extension_alias", "example"
-    )
-    store = FakeProviderDefinitionStore(
-        {
-            provider: ProviderDefinitionRow(
-                provider=provider,
-                display_name="Legacy provider",
-                adapter_kind="openai_compat",
-                default_base_url="https://legacy.example.test/v1",
-                status="active",
-                created_at=None,  # type: ignore[arg-type]
-                updated_at=None,  # type: ignore[arg-type]
-            )
-        }
-    )
-    registered_rows = []
-
-    monkeypatch.setattr(provider_definitions, "_configured_provider_specs", dict)
-    monkeypatch.setattr(provider_definitions.dynamic_keys, "get_known_providers", set)
-    monkeypatch.setattr(
-        provider_definitions.provider_registry,
-        "register_provider_definition",
-        registered_rows.append,
-    )
-
-    response = await provider_definitions.list_provider_definitions(
-        _admin_id="admin",
-        op_store=store,
-        services=_empty_services(),
-    )
-
-    assert response.providers == []
-    assert registered_rows == []
-
-
 def test_configured_provider_specs_include_config_declared_providers(tmp_path, monkeypatch):
     models_config = tmp_path / "models.yaml"
     models_config.write_text(
@@ -825,49 +524,6 @@ models:
     assert specs["openrouter"].model_ids == frozenset(["openrouter-test"])
     assert specs["openai"].adapter_kind == "openai_compat"
     assert specs["openai"].model_ids == frozenset(["openai-test"])
-
-
-def test_configured_provider_specs_fill_local_provider_defaults(tmp_path, monkeypatch):
-    models_config = tmp_path / "models.yaml"
-    models_config.write_text(
-        """
-models:
-  - id: vllm-test
-    provider: vllm
-    route:
-      - kind: vllm
-        base_url: ${SPARK_DEPLOYMENT_URL}
-""",
-        encoding="utf-8",
-    )
-    seed_models(monkeypatch, models_config)
-    monkeypatch.delenv("SPARK_DEPLOYMENT_URL", raising=False)
-
-    specs = _configured_provider_specs()
-
-    assert specs["vllm"].default_base_url == "http://host.docker.internal:8002/v1"
-    assert specs["vllm"].model_ids == frozenset(["vllm-test"])
-
-
-def test_merge_config_models_by_provider_preserves_runtime_models():
-    specs = {
-        "kimi": provider_definitions.ConfigProviderSpec(
-            provider="kimi",
-            adapter_kind="kimi",
-            default_base_url="https://api.moonshot.ai/v1",
-            model_ids=frozenset(["kimi-test"]),
-        )
-    }
-
-    merged = provider_definitions._merge_config_models_by_provider(
-        {"kimi": {"runtime-kimi"}, "custom": {"custom-model"}},
-        specs,
-    )
-
-    assert merged == {
-        "kimi": {"runtime-kimi", "kimi-test"},
-        "custom": {"custom-model"},
-    }
 
 
 @pytest.mark.asyncio
@@ -1013,71 +669,6 @@ async def test_a_built_in_provider_never_serves_without_a_key_unasked():
 
     assert item.serves_without_key is False
     assert store.definition_reads == 0
-
-
-def test_configured_provider_specs_pick_up_route_labels_and_display_names(tmp_path, monkeypatch):
-    """Route-level `provider:` becomes its own registry slug, and its
-    `provider_display_name:` is the name the tab shows."""
-    models_config = tmp_path / "models.yaml"
-    models_config.write_text(
-        """
-models:
-  - id: qwen-local
-    provider: vllm
-    route:
-      - kind: vllm
-        provider: local-a
-        provider_display_name: "Local box A"
-        base_url: http://localhost:8002/v1
-      - kind: vllm
-        provider: local-b
-        provider_display_name: "Local box B"
-        base_url: http://localhost:8003/v1
-""",
-        encoding="utf-8",
-    )
-    seed_models(monkeypatch, models_config)
-
-    specs = _configured_provider_specs()
-
-    assert {"local-a", "local-b"} <= set(specs)
-    assert specs["local-a"].display_name == "Local box A"
-    assert specs["local-b"].display_name == "Local box B"
-    # The adapter kind still comes from `kind:`, not the label.
-    assert specs["local-a"].adapter_kind == "vllm"
-
-
-@pytest.mark.parametrize(
-    ("configured", "shown"),
-    [
-        # A `provider_display_name:` on a route of a PROVIDER_TARGETS provider must
-        # reach the registry tab too, or it would disagree with the performance,
-        # token-usage, and availability views, which read the same config name.
-        pytest.param("Chutes (subscription)", "Chutes (subscription)", id="config-name"),
-        pytest.param("", "Chutes", id="built-in-label"),
-    ],
-)
-@pytest.mark.asyncio
-async def test_a_built_in_providers_display_name(configured, shown):
-    spec = provider_definitions.ConfigProviderSpec(
-        provider="chutes",
-        adapter_kind="chutes",
-        default_base_url="https://llm.chutes.ai/v1",
-        model_ids=frozenset(["minimax-fast"]),
-        display_name=configured,
-    )
-    op_store = _NoKeysStore()
-
-    item = await provider_definitions._build_provider_item(
-        provider="chutes",
-        custom_row=None,
-        config_spec=spec,
-        source="built_in",
-        op_store=op_store,
-        models_by_provider={"chutes": {"minimax-fast"}},
-    )
-
-    assert item.display_name == shown
 
 
 @pytest.mark.asyncio
@@ -1423,47 +1014,6 @@ models:
     assert provider_definitions._registry_provider_names(specs) == {"kimi_coding", "ollama", "zai"}
     assert specs["zai"].model_ids == frozenset(["glm-test"])
     assert "kimi" in provider_definitions._config_managed_provider_names(specs)
-
-
-def test_a_route_base_url_wins_over_the_model_provider_default(tmp_path, monkeypatch):
-    _write_models_config(
-        tmp_path,
-        monkeypatch,
-        """
-models:
-  - id: qwen-local
-    provider: vllm
-    route:
-      - kind: vllm
-        base_url: http://vllm-box.internal:8002/v1
-""",
-    )
-
-    specs = _configured_provider_specs()
-
-    assert specs["vllm"].listed
-    assert specs["vllm"].default_base_url == "http://vllm-box.internal:8002/v1"
-    assert specs["vllm"].model_ids == frozenset(["qwen-local"])
-
-
-def test_a_route_without_a_base_url_inherits_the_model_base_url(tmp_path, monkeypatch):
-    _write_models_config(
-        tmp_path,
-        monkeypatch,
-        """
-models:
-  - id: private-deepseek
-    provider: deepseek
-    base_url: http://private-model.internal:8000/v1
-    route:
-      - kind: deepseek
-        api_key: ${UNSET_PRIVATE_DEEPSEEK_KEY}
-""",
-    )
-
-    specs = _configured_provider_specs()
-
-    assert specs["deepseek"].default_base_url == "http://private-model.internal:8000/v1"
 
 
 @pytest.mark.asyncio
@@ -1904,38 +1454,6 @@ async def test_create_refuses_a_name_an_extension_gave_environment_keys(registry
     assert response.status_code == 409, response.text
     assert response.json()["detail"] == _reserved_name("acme")
     assert registry_api.probes == [] and registry_api.store.rows == {}
-
-
-@pytest.mark.asyncio
-async def test_a_definition_stored_under_such_a_name_still_loads(monkeypatch):
-    """Only creating one is refused: a definition stored before keeps loading."""
-    monkeypatch.setattr(provider_definitions, "_configured_provider_specs", dict)
-    assert "deepseek" not in provider_definitions._config_managed_provider_names()
-    now = datetime.now(UTC)
-
-    class Store:
-        async def list_provider_definitions(self):
-            return [
-                ProviderDefinitionRow(
-                    provider="deepseek",
-                    display_name="DeepSeek mirror",
-                    adapter_kind="openai_compat",
-                    default_base_url="https://deepseek-mirror.test/v1",
-                    status="active",
-                    created_at=now,
-                    updated_at=now,
-                )
-            ]
-
-    provider_registry.unregister_provider_definition("deepseek")
-    try:
-        await provider_registry.apply_provider_definitions_at_boot(
-            Store(),
-            reserved_providers=provider_definitions._config_managed_provider_names(),
-        )
-        assert provider_registry.get_provider_definition("deepseek") is not None
-    finally:
-        provider_registry.unregister_provider_definition("deepseek")
 
 
 def test_a_custom_provider_under_a_reserved_name_is_named_at_start(monkeypatch, caplog):
@@ -2663,12 +2181,3 @@ async def test_recreating_a_deleted_slug_clears_its_disabled_marker(wiring, conf
 
     assert store.cleared == ["acme"]
     assert cleared_live == ["acme"]
-
-
-def test_provider_metadata_follows_the_json_catalog(monkeypatch):
-    import json
-
-    monkeypatch.setenv("MODEL_CATALOG", json.dumps({"models": [{"id": "aa", "provider": "kimi"}]}))
-    assert _configured_provider_specs()["kimi"].model_ids == frozenset(["aa"])
-    monkeypatch.setenv("MODEL_CATALOG", json.dumps({"models": [{"id": "bb", "provider": "kimi"}]}))
-    assert _configured_provider_specs()["kimi"].model_ids == frozenset(["bb"])

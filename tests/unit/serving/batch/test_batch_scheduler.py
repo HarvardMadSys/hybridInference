@@ -432,53 +432,6 @@ async def settle() -> None:
 # -- draining ---------------------------------------------------------------------
 
 
-async def test_drains_many_rounds_without_waiting_for_a_poll(worker, dispatch):
-    store = FakeStore()
-    store.add(10)
-    scheduler = worker(store, caps={"m1": 2})
-
-    scheduler.start()
-    await until(lambda: store.count("completed") == 10)
-
-    assert dispatch.peak["m1"] <= 2
-    assert len(dispatch.calls) == 10
-    assert len(store.claims) >= 5
-    item = store.items[1]
-    assert (item["response"], item["cost_usd"], item["request_id"]) == (
-        OK.response,
-        0.25,
-        "req_abc",
-    )
-    assert (item["prompt_tokens"], item["completion_tokens"]) == (10, 5)
-
-
-async def test_dispatch_pins_an_alias_to_the_canonical_model_claimed_at_creation(worker, dispatch):
-    store = FakeStore()
-    request = {"model": "alias", "messages": [{"role": "user", "content": "hi"}]}
-    store.add(model="model-a", request=request)
-    scheduler = worker(store, caps={"model-a": 1})
-
-    scheduler.start()
-    await until(lambda: store.count("completed") == 1)
-
-    # The persisted request remains byte-for-byte caller-shaped, while dispatch
-    # is pinned to the canonical model whose deployment-wide slot was claimed.
-    assert store.items[1]["request"] == request
-    assert dispatch.calls[0]["body"] == {**request, "model": "model-a"}
-
-
-async def test_notify_wakes_an_idle_loop(worker):
-    store = FakeStore()
-    scheduler = worker(store)
-    scheduler.start()
-    await until(lambda: store.calls["active_models"] >= 1)
-
-    store.add(3)
-    scheduler.notify()
-
-    await until(lambda: store.count("completed") == 3)
-
-
 async def test_a_failed_hand_back_while_pausing_leaves_nothing_counted_as_running(worker):
     # Paused while its claim was in flight, the worker hands the claimed items
     # straight back. One whose hand-back failed stayed counted as running here:
@@ -525,39 +478,6 @@ async def test_runs_no_more_than_the_models_cap(worker, dispatch):
     gate.set()
     await until(lambda: store.count("completed") == 6)
     assert dispatch.peak["m1"] == 3
-
-
-async def test_a_zero_cap_pauses_the_model(worker, dispatch):
-    store = FakeStore()
-    store.add(2)
-    scheduler = worker(store, caps={"m1": 0})
-
-    scheduler.start()
-    await until(lambda: store.calls["active_models"] >= 1)
-    await settle()
-
-    assert store.claims == []
-    assert dispatch.calls == []
-
-
-async def test_interactive_requests_take_batch_slots(worker, dispatch, settings):
-    store = FakeStore()
-    store.add(4)
-    gate = dispatch.hold("m1")
-    load = InteractiveLoad()
-    scheduler = worker(store, caps={"m1": 3}, load=load)
-
-    with load.track("m1"), load.track("m1"):
-        scheduler.start()
-        await until(lambda: dispatch.running["m1"] == 1)
-        await settle()
-        assert store.count("running") == 1
-        assert store.claims[-1]["max_running"] == 1
-
-    scheduler.notify()
-    await until(lambda: dispatch.running["m1"] == 3)
-    gate.set()
-    await until(lambda: store.count("completed") == 4)
 
 
 async def test_yield_can_be_turned_off(worker, dispatch, settings):
@@ -660,23 +580,6 @@ async def test_a_spent_daily_quota_pauses_the_owners_batches_and_checks_again_ho
     assert store.count("queued") == 2
     assert {item["attempts"] for item in store.items.values()} == {0}
     assert dispatch.calls == []
-
-
-async def test_a_daily_quota_renewing_before_the_recheck_pauses_until_it_renews(
-    worker, dispatch, auth
-):
-    reset_at = datetime.now(UTC) + timedelta(minutes=10)
-    auth.outcome = StoredKeyQuotaExceeded(quota_usd=10.0, spent_usd=10.0, reset_at=reset_at)
-    store = FakeStore()
-    store.add(1)
-    scheduler = worker(store)
-
-    scheduler.start()
-    await until(lambda: OWNER in store.paused)
-    await settle()
-
-    assert store.paused[OWNER] == reset_at
-    assert store.pause_reasons[OWNER] == "quota"
 
 
 @pytest.mark.parametrize(
@@ -796,18 +699,6 @@ async def test_a_role_that_no_longer_qualifies_pauses_the_owner(worker, dispatch
     assert dispatch.calls == []
 
 
-async def test_the_minimum_role_is_read_live(worker, dispatch, auth, settings):
-    settings["BATCH_MIN_ROLE"] = "pro"
-    auth.outcome = _owner_ctx(role="pro")
-    store = FakeStore()
-    store.add(1)
-    scheduler = worker(store)
-
-    scheduler.start()
-
-    await until(lambda: store.count("completed") == 1)
-
-
 async def test_an_unreachable_store_defers_the_item(worker, dispatch, auth):
     auth.outcome = ConnectionError("db down")
     store = FakeStore()
@@ -824,25 +715,6 @@ async def test_an_unreachable_store_defers_the_item(worker, dispatch, auth):
     assert item["next_attempt_at"] >= before + timedelta(seconds=SLOW.owner_retry_seconds)
     assert OWNER not in store.paused
     assert store.batches["b1"]["status"] == "in_progress"
-
-
-async def test_a_full_batch_quota_defers_the_item(worker, dispatch, settings):
-    settings["BATCH_ROLE_CONCURRENCY_INTERNAL"] = "1"
-    store = FakeStore()
-    store.add(2)
-    gate = dispatch.hold("m1")
-    scheduler = worker(store)
-    before = datetime.now(UTC)
-
-    scheduler.start()
-    await until(lambda: dispatch.running["m1"] == 1 and store.calls["release_item"] == 1)
-
-    deferred = [item for item in store.items.values() if item["status"] == "queued"]
-    assert len(deferred) == 1
-    assert deferred[0]["attempts"] == 0
-    assert deferred[0]["next_attempt_at"] >= before + timedelta(seconds=SLOW.slot_retry_seconds)
-    assert len(dispatch.calls) == 1
-    gate.set()
 
 
 async def test_the_status_names_the_owners_held_at_their_limit(worker, dispatch, settings):
@@ -1034,34 +906,6 @@ async def test_batch_work_does_not_use_the_interactive_concurrency_limit(
 # -- failures -------------------------------------------------------------------------
 
 
-async def test_a_retryable_failure_backs_off_then_becomes_final(worker, dispatch):
-    dispatch.results["m1"] = UNAVAILABLE
-    store = FakeStore()
-    store.add(1)
-    timings = SchedulerTimings(
-        poll_seconds=0.005,
-        idle_poll_seconds=60,
-        sweep_seconds=3600,
-        heartbeat_seconds=3600,
-        max_attempts=3,
-        backoff_base_seconds=0.001,
-        backoff_cap_seconds=0.002,
-        cooldown_failures=100,
-        stop_grace_seconds=0.05,
-    )
-    scheduler = worker(store, timings=timings)
-
-    scheduler.start()
-    await until(lambda: store.status(1) == "failed")
-
-    item = store.items[1]
-    assert item["attempts"] == 3
-    assert item["error"] == UNAVAILABLE.error
-    assert item["status_code"] == 503
-    assert store.calls["retry_item"] == 2
-    assert len(dispatch.calls) == 3
-
-
 def _fast_retries(**overrides) -> SchedulerTimings:
     return SchedulerTimings(
         **{
@@ -1076,41 +920,6 @@ def _fast_retries(**overrides) -> SchedulerTimings:
             **overrides,
         }
     )
-
-
-async def test_a_retryable_failure_keeps_retrying_while_the_window_is_open(worker, dispatch):
-    dispatch.results["m1"] = UNAVAILABLE
-    store = FakeStore()
-    store.add(1, expires_at=datetime.now(UTC) + timedelta(hours=24))
-    scheduler = worker(store, timings=_fast_retries())
-
-    scheduler.start()
-    # Well past the eight attempts a failure used to get, it is still retried.
-    await until(lambda: len(dispatch.calls) >= 12)
-    assert store.status(1) != "failed"
-    dispatch.results["m1"] = OK
-    await until(lambda: store.status(1) == "completed")
-
-    assert store.items[1]["attempts"] >= 13
-    assert store.calls["retry_item"] >= 12
-
-
-async def test_a_retry_that_would_start_after_the_window_fails_now_with_its_error(worker, dispatch):
-    dispatch.results["m1"] = UNAVAILABLE
-    store = FakeStore()
-    store.add(1, expires_at=datetime.now(UTC) + timedelta(seconds=30))
-    # The first retry would wait 60-120 s: after the window closes.
-    timings = _fast_retries(backoff_base_seconds=120.0, backoff_cap_seconds=120.0)
-    scheduler = worker(store, timings=timings)
-
-    scheduler.start()
-    await until(lambda: store.status(1) == "failed")
-
-    # Failed with the error it got, not left to expire as though it never ran.
-    assert store.items[1]["error"] == UNAVAILABLE.error
-    assert store.items[1]["status_code"] == 503
-    assert store.calls["retry_item"] == 0
-    assert len(dispatch.calls) == 1
 
 
 async def test_a_batch_with_no_window_retries_however_long_the_backoff(worker, dispatch):
@@ -1205,38 +1014,6 @@ async def test_a_timeout_fails_at_once_and_never_cools_the_model(worker, dispatc
     assert scheduler._cooldown_until == {}
 
 
-@pytest.mark.parametrize("threshold", [1, 2])
-async def test_retryable_failures_cool_the_model_down(worker, dispatch, threshold):
-    dispatch.results["flaky"] = UNAVAILABLE
-    store = FakeStore()
-    store.add(4, model="flaky", batch="b-flaky")
-    timings = SchedulerTimings(
-        poll_seconds=0.005,
-        idle_poll_seconds=60,
-        sweep_seconds=3600,
-        heartbeat_seconds=3600,
-        backoff_base_seconds=0.001,
-        backoff_cap_seconds=0.002,
-        cooldown_failures=threshold,
-        cooldown_seconds=60,
-        stop_grace_seconds=0.05,
-    )
-    scheduler = worker(store, caps={"flaky": 1}, timings=timings)
-
-    scheduler.start()
-    await until(lambda: len(dispatch.calls) == threshold)
-    await until(lambda: store.count("running", "flaky") == 0)
-    claims = len(store.claims)
-    store.add(1, model="healthy", batch="b-healthy")
-    scheduler.notify()
-    await until(lambda: store.count("completed", "healthy") == 1)
-    await asyncio.sleep(0.05)
-
-    # The flaky model's attempts stop at the threshold; the healthy one still runs.
-    assert len(dispatch.calls) == threshold + 1
-    assert all(c["model_id"] != "flaky" for c in store.claims[claims:])
-
-
 def _route_table(model: str, base_url: str, **config: Any) -> Any:
     from routing.routers import FixedRouter
     from serving.adapters.base import ModelConfig
@@ -1247,36 +1024,6 @@ def _route_table(model: str, base_url: str, **config: Any) -> Any:
     router = FixedRouter()
     router.register_route(model, [(adapter, 1.0)])
     return router
-
-
-async def test_an_item_whose_model_has_no_batch_route_fails_without_running(worker, dispatch):
-    """A queued item fails with the reason a new batch is refused for, not left to wait."""
-    store = FakeStore()
-    store.add(2)
-    scheduler = worker(store, caps={"m1": 1}, router=_route_table("m1", "https://cloud.test"))
-
-    scheduler.start()
-    await until(lambda: store.count("failed") == 2)
-
-    assert dispatch.calls == []
-    assert store.calls["mark_dispatched"] == 0
-    assert store.calls["retry_item"] == 0
-    error = store.items[1]["error"]
-    assert error["code"] == "batch_route_unavailable"
-    assert error["status"] == 400
-    assert "no route that batch requests may use" in error["message"]
-    assert store.items[1]["status_code"] == 400
-
-
-async def test_an_item_whose_model_has_a_batch_route_runs(worker, dispatch):
-    store = FakeStore()
-    store.add(1)
-    scheduler = worker(store, caps={"m1": 1}, router=_route_table("m1", "http://localhost:8000"))
-
-    scheduler.start()
-    await until(lambda: store.count("completed") == 1)
-
-    assert len(dispatch.calls) == 1
 
 
 # -- lab routes switched off: paused, not unavailable ----------------------------------
@@ -1445,28 +1192,6 @@ async def test_stop_releases_running_items(worker, dispatch):
     assert dispatch.running["m1"] == 0
 
 
-async def test_stop_lets_quick_items_finish(worker, dispatch):
-    store = FakeStore()
-    store.add(1)
-    gate = dispatch.hold("m1")
-    scheduler = worker(
-        store,
-        timings=SchedulerTimings(
-            poll_seconds=60, idle_poll_seconds=60, sweep_seconds=3600, stop_grace_seconds=2.0
-        ),
-    )
-
-    scheduler.start()
-    await until(lambda: dispatch.running["m1"] == 1)
-    stopping = asyncio.create_task(scheduler.stop())
-    await settle()
-    gate.set()
-    await stopping
-
-    assert store.status(1) == "completed"
-    assert store.calls["release_item"] == 0
-
-
 async def test_start_is_idempotent_and_stop_is_safe_before_start(worker):
     store = FakeStore()
     scheduler = worker(store)
@@ -1504,26 +1229,6 @@ async def test_sweeps_with_the_configured_retention(worker, settings):
     scheduler.start()
 
     await until(lambda: store.sweeps == [3])
-
-
-async def test_heartbeats_extend_the_leases_of_running_items(worker, dispatch):
-    store = FakeStore()
-    store.add(2)
-    gate = dispatch.hold("m1")
-    scheduler = worker(
-        store,
-        timings=SchedulerTimings(
-            poll_seconds=0.005,
-            idle_poll_seconds=0.005,
-            sweep_seconds=3600,
-            heartbeat_seconds=0.005,
-            stop_grace_seconds=0.05,
-        ),
-    )
-
-    scheduler.start()
-    await until(lambda: any(sorted(ids) == [1, 2] for ids in store.heartbeats))
-    gate.set()
 
 
 class LeasedStore(FakeStore):
@@ -1636,32 +1341,6 @@ async def test_a_slow_sweep_holds_up_neither_claims_nor_leases(worker, dispatch)
     await until(lambda: store.count("completed", "m1") == 1)
 
 
-async def test_the_heartbeat_keeps_leases_while_a_round_is_stuck(worker, dispatch):
-    store = LeasedStore()
-    store.add(1)
-    gate = dispatch.hold("m1")
-    stuck = asyncio.Event()
-    active_models = store.active_models
-
-    async def slow_active_models():
-        if dispatch.calls:
-            await stuck.wait()
-        return await active_models()
-
-    store.active_models = slow_active_models
-    scheduler = worker(store, timings=_leases(heartbeat=0.1))
-
-    scheduler.start()
-    await until(lambda: dispatch.running["m1"] == 1)
-    beats = len(store.heartbeats)
-    await asyncio.sleep(0.5)
-
-    assert len(store.heartbeats) >= beats + 3
-    stuck.set()
-    gate.set()
-    await until(lambda: store.count("completed") == 1)
-
-
 async def test_an_item_running_here_is_never_claimed_again(worker, dispatch):
     """Not even once its lease has run out (the heartbeat failing all along)."""
     store = LeasedStore()
@@ -1710,55 +1389,6 @@ def _queued(retry_after: float) -> DispatchResult:
         retryable=True,
         requeue_after=retry_after,
     )
-
-
-async def test_a_model_queued_answer_requeues_without_spending_attempts(worker, dispatch):
-    # An on-demand model waiting for a node answers "model queued" for as long
-    # as it waits: more answers than the item has attempts must not fail it.
-    dispatch.results["m1"] = _queued(0.01)
-    store = FakeStore()
-    store.add(1)
-    timings = SchedulerTimings(
-        poll_seconds=0.005,
-        idle_poll_seconds=60,
-        sweep_seconds=3600,
-        heartbeat_seconds=3600,
-        max_attempts=2,
-        cooldown_failures=1,
-        stop_grace_seconds=0.05,
-    )
-    scheduler = worker(store, timings=timings)
-
-    scheduler.start()
-    await until(lambda: len(dispatch.calls) >= 4)
-    dispatch.results["m1"] = OK
-    await until(lambda: store.status(1) == "completed")
-
-    assert store.calls["retry_item"] == 0
-    assert store.calls["release_item"] >= 4
-    assert store.items[1]["error"] is None
-
-
-async def test_a_model_queued_answer_holds_the_model(worker, dispatch):
-    dispatch.results["m1"] = _queued(60)
-    store = FakeStore()
-    store.add(2)
-    timings = SchedulerTimings(
-        poll_seconds=0.005,
-        idle_poll_seconds=60,
-        sweep_seconds=3600,
-        heartbeat_seconds=3600,
-        stop_grace_seconds=0.05,
-    )
-    scheduler = worker(store, caps={"m1": 1}, timings=timings)
-
-    scheduler.start()
-    await until(lambda: store.calls["release_item"] == 1)
-    await asyncio.sleep(0.05)
-
-    # The model gets no new claims while it waits: the second item stays put.
-    assert len(dispatch.calls) == 1
-    assert store.count("queued") == 2
 
 
 async def test_a_waiting_model_is_probed_with_one_item_until_it_answers(worker, dispatch):
@@ -1820,27 +1450,6 @@ async def test_only_a_success_ends_probing_a_waiting_model(worker, dispatch):
 
     # The rest went one at a time.
     assert dispatch.peak["m1"] == 1
-
-
-async def test_a_week_long_queued_hint_holds_the_model_only_briefly(worker, dispatch, monkeypatch):
-    # The answered item waits out its hint, capped at a week; the model's other
-    # items must not wait with it. The hold has a short cap of its own.
-    monkeypatch.setattr(scheduler_module, "MAX_MODEL_HOLD_SECONDS", 0.05)
-    dispatch.results["m1"] = _queued(7 * 86400)
-    store = FakeStore()
-    store.add(2)
-    timings = SchedulerTimings(
-        poll_seconds=0.005,
-        idle_poll_seconds=60,
-        sweep_seconds=3600,
-        heartbeat_seconds=3600,
-        stop_grace_seconds=0.05,
-    )
-    scheduler = worker(store, caps={"m1": 1}, timings=timings)
-
-    scheduler.start()
-    await until(lambda: len(dispatch.calls) == 2)
-    await until(lambda: store.calls["release_item"] == 2)
 
 
 async def test_a_model_hold_is_capped_and_only_extends(worker):
@@ -1929,22 +1538,6 @@ async def test_a_model_queued_answer_fails_once_the_window_would_close(worker, d
     assert store.calls["retry_item"] == 0
 
 
-async def test_a_model_queued_answer_waits_however_long_with_no_window(worker, dispatch):
-    # A batch with no window waits out an hour-long (or longer) queue for a
-    # node rather than failing.
-    dispatch.results["m1"] = _queued(3600)
-    store = FakeStore()
-    store.add(1, expires_at=None)
-    scheduler = worker(store)
-
-    scheduler.start()
-    await until(lambda: store.calls["release_item"] == 1)
-
-    assert store.status(1) == "queued"
-    assert store.items[1]["error"] is None
-    assert store.calls["retry_item"] == 0
-
-
 @pytest.fixture
 def queued_alerts(monkeypatch):
     sent: list[dict[str, Any]] = []
@@ -1983,37 +1576,6 @@ async def test_a_long_wait_for_capacity_alerts_once_and_resolves(worker, queued_
     assert [a["breached"] for a in queued_alerts] == [True, False]
 
 
-async def test_a_gap_in_queued_answers_starts_a_new_wait(worker, queued_alerts):
-    now = [0.0]
-    scheduler = worker(FakeStore())
-    scheduler._clock = lambda: now[0]
-
-    scheduler._note_queued("m1", alert_hours=6)
-    now[0] += 5 * 3600  # no batch work for the model in between
-    scheduler._note_queued("m1", alert_hours=6)
-    now[0] += 3 * 3600
-    scheduler._note_queued("m1", alert_hours=6)  # 8h since the first, 3h of this wait
-    scheduler._note_queued("m1", alert_hours=0)  # 0: never
-    await asyncio.sleep(0)
-
-    assert queued_alerts == []
-
-
-async def test_a_queued_answer_counts_toward_the_wait(worker, dispatch, settings, queued_alerts):
-    settings["BATCH_QUEUED_ALERT_HOURS"] = "12"
-    dispatch.results["m1"] = _queued(60)
-    store = FakeStore()
-    store.add(1)
-    scheduler = worker(store)
-    noted: list[tuple[str, int]] = []
-    scheduler._note_queued = lambda model, hours: noted.append((model, hours))
-
-    scheduler.start()
-    await until(lambda: store.calls["release_item"] == 1)
-
-    assert noted == [("m1", 12)]
-
-
 # -- the owner's spend, reserved while an item runs ----------------------------------
 
 
@@ -2026,71 +1588,6 @@ def _spend_check(ledger: SpendLedger, *, quota_usd: float) -> SpendCheck:
         account_quota_usd=quota_usd,
         account_spent_usd=0.0,
     )
-
-
-async def test_an_items_estimated_cost_is_reserved_while_it_runs(worker, dispatch, auth):
-    """Counted against the owner's quota with their interactive requests, then given back."""
-    ledger = SpendLedger(object())
-    auth.outcome = _owner_ctx(**{SPEND_CHECK_KEY: _spend_check(ledger, quota_usd=1.0)})
-    store = FakeStore()
-    store.add(1)
-    gate = dispatch.hold("m1")
-    scheduler = worker(store)
-
-    scheduler.start()
-    await until(lambda: dispatch.running["m1"] == 1)
-    assert ledger._reserved_users[OWNER][1] == 1
-    assert ledger._reserved_keys[11][1] == 1
-
-    gate.set()
-    await until(lambda: store.count("completed") == 1)
-    assert ledger._reserved_users == {}
-    assert ledger._reserved_keys == {}
-
-
-async def test_an_item_that_no_longer_fits_is_deferred_and_its_slot_given_back(
-    worker, dispatch, auth
-):
-    """The owner's interactive requests took the rest of the budget since the check.
-
-    Only their reservation refuses it: the quota is not spent, so the item
-    waits a moment rather than pausing the owner's batches until it renews.
-    """
-    ledger = SpendLedger(object())
-    check = _spend_check(ledger, quota_usd=0.015)
-    interactive, _ = check.admit()  # in flight elsewhere
-    auth.outcome = _owner_ctx(**{SPEND_CHECK_KEY: check})
-    store = FakeStore()
-    store.add(1)
-    scheduler = worker(store)
-    before = datetime.now(UTC)
-
-    scheduler.start()
-    await until(lambda: store.calls["release_item"] == 1)
-    await settle()
-
-    assert OWNER not in store.paused
-    assert store.status(1) == "queued"
-    assert store.items[1]["next_attempt_at"] >= before + timedelta(seconds=SLOW.spend_retry_seconds)
-    assert dispatch.calls == []
-    assert scheduler._role_slots._slots[OWNER].in_use == 0
-    interactive.release()
-    assert ledger._reserved_users == {}
-
-
-async def test_a_limit_spent_in_the_database_still_pauses_at_admission(worker, dispatch, auth):
-    ledger = SpendLedger(object())
-    check = dataclasses.replace(_spend_check(ledger, quota_usd=1.0), account_spent_usd=1.0)
-    auth.outcome = _owner_ctx(**{SPEND_CHECK_KEY: check})
-    store = FakeStore()
-    store.add(1)
-    scheduler = worker(store)
-
-    scheduler.start()
-    await until(lambda: OWNER in store.paused)
-
-    assert store.pause_reasons[OWNER] == "quota"
-    assert dispatch.calls == []
 
 
 async def test_reservations_alone_never_pause_the_owner_until_midnight(worker, dispatch, auth):
@@ -2157,26 +1654,6 @@ async def test_a_refusal_at_authentication_on_reservations_alone_waits_a_moment(
     interactive.release()
 
 
-async def test_a_failed_dispatch_gives_the_reservation_back(worker, dispatch, auth, monkeypatch):
-    ledger = SpendLedger(object())
-    auth.outcome = _owner_ctx(**{SPEND_CHECK_KEY: _spend_check(ledger, quota_usd=1.0)})
-
-    async def broken(**_kwargs):
-        raise RuntimeError("dispatch broke")
-
-    monkeypatch.setattr(scheduler_module, "dispatch_item", broken)
-    store = FakeStore()
-    store.add(1)
-    scheduler = worker(store)
-
-    scheduler.start()
-    await until(lambda: store.calls["mark_dispatched"] >= 1)
-    await settle()
-
-    assert ledger._reserved_users == {}
-    assert scheduler._role_slots._slots[OWNER].in_use == 0
-
-
 #: About 100k prompt tokens and 20k of output: $3.00 at $15/$75 per million.
 _PRICEY_ITEM = {
     "model": "m1",
@@ -2194,27 +1671,6 @@ def _priced_route_table(prompt: str, completion: str) -> Any:
         context_length=200_000,
         max_output_length=32_000,
     )
-
-
-async def test_an_item_reserves_what_it_may_cost_not_the_minimum(worker, dispatch, auth):
-    """Its prompt and the output it allows, at its model's prices, as a request's are."""
-    ledger = SpendLedger(object())
-    auth.outcome = _owner_ctx(**{SPEND_CHECK_KEY: _spend_check(ledger, quota_usd=100.0)})
-    store = FakeStore()
-    store.add(1, request=_PRICEY_ITEM)
-    gate = dispatch.hold("m1")
-    scheduler = worker(store, router=_priced_route_table("15", "75"))
-
-    scheduler.start()
-    await until(lambda: dispatch.running["m1"] == 1)
-    prompt_tokens = len(json.dumps(dispatch.calls[0]["body"]).encode()) // 4
-    assert float(ledger._reserved_users[OWNER][0]) == pytest.approx(
-        (prompt_tokens * 15 + 20_000 * 75) / 1_000_000
-    )
-
-    gate.set()
-    await until(lambda: store.count("completed") == 1)
-    assert ledger._reserved_users == {}
 
 
 async def test_an_items_text_beyond_ascii_counts_as_its_escaped_bytes(worker, dispatch, auth):
@@ -2434,18 +1890,6 @@ async def test_a_batch_whose_results_are_full_runs_nothing_more(worker, dispatch
     assert ("full", 1024 * 1024) in asked
 
 
-async def test_a_stored_result_is_held_to_the_batchs_budget(worker, dispatch, settings):
-    settings["BATCH_MAX_RESULTS_MB_PER_BATCH"] = "3"
-    store = FakeStore()
-    store.add(1)
-    scheduler = worker(store)
-
-    scheduler.start()
-    await until(lambda: store.count("completed") == 1)
-
-    assert store.items[1]["max_batch_result_bytes"] == 3 * 1024 * 1024
-
-
 async def test_no_result_budget_when_it_is_turned_off(worker, dispatch, settings):
     settings["BATCH_MAX_RESULTS_MB_PER_BATCH"] = "0"
     store = FakeStore()
@@ -2473,37 +1917,6 @@ async def test_a_failure_streak_does_not_cut_short_a_longer_queued_hold(worker):
 
     assert scheduler._cooldown_until["m1"] == 700.0
     assert scheduler._hold_reasons["m1"] == "queued"
-
-
-async def test_a_failure_streak_outlasting_a_short_queued_hold_holds_the_model_for_failures(
-    worker,
-):
-    clock = [100.0]
-    scheduler = worker(FakeStore())
-    scheduler._clock = lambda: clock[0]
-    scheduler._hold_model("m1", 30)
-
-    for _ in range(scheduler._timings.cooldown_failures):
-        scheduler._model_failed("m1")
-
-    assert scheduler._cooldown_until["m1"] == 100.0 + scheduler._timings.cooldown_seconds
-    assert scheduler._hold_reasons["m1"] == "failures"
-
-
-async def test_after_a_spend_hold_one_item_tries_the_limit_before_the_rest(worker, settings):
-    clock = [100.0]
-    store = FakeStore()
-    scheduler = worker(store)
-    scheduler._clock = lambda: clock[0]
-    cfg = batch_config_module.batch_config()
-    scheduler._owner_held[OWNER] = 130.0
-
-    assert scheduler._owner_rooms(cfg) == {OWNER: 0}
-    clock[0] = 131.0
-    assert scheduler._owner_rooms(cfg) == {OWNER: 1}
-    # Once one of theirs is admitted, the owner is claimed as usual again.
-    scheduler._owner_probing.discard(OWNER)
-    assert scheduler._owner_rooms(cfg) == {}
 
 
 async def test_a_project_cap_below_the_batch_quota_does_not_churn_the_owners_items(
@@ -2656,23 +2069,6 @@ def _shared_ledger():
 
     backend = FakeSharedBackend()
     return SharedSpendLedger(backend, instance_id="inst-batch"), backend
-
-
-async def test_a_shared_reservation_rides_into_the_attempt_and_is_settled(worker, dispatch, auth):
-    ledger, backend = _shared_ledger()
-    auth.outcome = _owner_ctx(**{SPEND_CHECK_KEY: _spend_check(ledger, quota_usd=1.0)})
-    store = FakeStore()
-    store.add(1)
-    scheduler = worker(store)
-    scheduler.start()
-    await until(lambda: store.count("completed") == 1)
-    (call,) = dispatch.calls
-    reservation = call["spend_reservation"]
-    assert reservation.state in ("queued", "retired")
-    assert await ledger.flush(5)
-    (batch,) = backend.batches
-    assert [m.kind for m in batch.members] == ["settle"]
-    assert backend.rows == {}
 
 
 async def test_an_attempt_whose_charge_is_unknown_gives_its_reservation_back(

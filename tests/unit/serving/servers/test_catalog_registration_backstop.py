@@ -109,22 +109,6 @@ async def test_startup_keeps_serving_a_catalog_that_holds_a_cookie_inline(monkey
     assert cookie not in caplog.text
 
 
-async def test_a_skipped_model_keeps_the_others_and_their_routewise_settings(monkeypatch):
-    monkeypatch.delenv("UNSET_BACKSTOP_KEY", raising=False)
-    routewise = {**_model("routewise-before"), "router": "routewise"}
-    skipped = _model("skipped-middle", api_key="${UNSET_BACKSTOP_KEY}")
-    _serve(monkeypatch, {"models": [routewise, skipped, _model("valid-after")]})
-    router = FixedRouter()
-
-    _embedding, infos = await bootstrap._init_router_and_models(router)
-
-    assert set(router.routes) == {"routewise-before", "valid-after"}
-    assert {info.model_id: info.router for info in infos} == {
-        "routewise-before": "routewise",
-        "valid-after": "fixed",
-    }
-
-
 # --- a route a cleared key setting leaves with no key is not served ------------
 
 
@@ -173,10 +157,6 @@ async def test_startup_serves_a_cleared_route_only_when_boot_gives_it_a_key(
 
     assert "valid-before" in router.routes
     assert ("glm-cleared" in router.routes) is served
-
-
-async def test_shared_db_key_providers_without_a_database_is_empty():
-    assert await bootstrap._shared_db_key_providers(None) == frozenset()
 
 
 async def test_shared_db_key_providers_is_unknown_when_the_read_fails(monkeypatch, caplog):

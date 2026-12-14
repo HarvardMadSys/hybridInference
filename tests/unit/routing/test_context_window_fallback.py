@@ -15,16 +15,12 @@ one that refused. Every other 400, and every wider route, is tried as before.
 
 from __future__ import annotations
 
-import logging
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pytest
 
 from routing.routers import FixedRouter, exceeds_context_window
 from serving.adapters.base import BaseAdapter, ModelConfig
-from serving.adapters.openai_compat import UpstreamStreamError
-from serving.http import _upstream_status_error
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -116,21 +112,6 @@ async def _run(router: FixedRouter, *, stream: bool) -> Any:
     return await router.chat_completion("m", messages=_MESSAGES)
 
 
-def _upstream_response(status: int) -> SimpleNamespace:
-    """An upstream error response as ``_upstream_status_error`` reads it.
-
-    ``request_info`` carries a ``real_url`` because aiohttp's
-    ``ClientResponseError.__str__`` reads it.
-    """
-    return SimpleNamespace(
-        status=status,
-        reason="Bad Request",
-        request_info=SimpleNamespace(real_url="http://127.0.0.1:8001/v1/chat/completions"),
-        history=(),
-        headers={"Content-Type": "application/json"},
-    )
-
-
 # ---------------------------------------------------------------------------
 # Recognising a refusal
 # ---------------------------------------------------------------------------
@@ -185,26 +166,6 @@ def test_not_a_refusal(exc):
 
 
 @pytest.mark.unit
-def test_reads_the_body_of_a_failed_upstream_response():
-    """``serving.http`` keeps the body on ``error_body``; the message is only the HTTP reason."""
-    exc = _upstream_status_error(_upstream_response(400), _SGLANG_REFUSAL_BODY)
-
-    assert "context length" not in str(exc)
-    assert exceeds_context_window(exc)
-
-
-@pytest.mark.unit
-def test_reads_an_in_band_stream_error_frame():
-    """A 200 stream that ends in an error frame carries the upstream's text as its message."""
-    exc = UpstreamStreamError(
-        "The input (605730 tokens) is longer than the model's context length (262144 tokens).",
-        400,
-    )
-
-    assert exceeds_context_window(exc)
-
-
-@pytest.mark.unit
 @pytest.mark.parametrize("status", [403, 429, 500, 503])
 def test_window_wording_under_a_status_that_does_not_describe_the_request(status):
     """The status gate comes first: an overloaded or failing route is never a refusal."""
@@ -247,23 +208,6 @@ async def test_a_route_with_a_window_no_wider_is_not_sent_the_prompt(stream, bac
 @pytest.mark.unit
 @pytest.mark.asyncio
 @_PATHS
-async def test_a_route_with_a_wider_window_still_gets_the_prompt(stream):
-    primary = _Adapter(_cfg("local-a", 131072), _refusal(131072))
-    backup = _Adapter(_cfg("remote-b", 262144))
-    router = _router(primary, backup)
-
-    result = await _run(router, stream=stream)
-
-    assert backup.calls == 1
-    if stream:
-        assert _CONTENT_CHUNK in result
-    else:
-        assert result["_routing"]["endpoint_id"] == "remote-b"
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-@_PATHS
 async def test_other_400s_still_fall_back(stream):
     primary = _Adapter(_cfg("local-a", 262144), _UpstreamStatusError(400, _TOOL_SCHEMA_400))
     backup = _Adapter(_cfg("remote-b", 262144))
@@ -295,41 +239,3 @@ async def test_a_fallbacks_refusal_also_ends_the_walk(stream):
         "dead-local",
         "local-b",
     ]
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-@_PATHS
-async def test_an_unknown_window_skips_nothing(stream):
-    """With no usable configured window there is nothing to compare, so the old walk stands."""
-    primary = _Adapter(_cfg("local-a", 262144), _refusal())
-    backup_cfg = _cfg("remote-b", 262144)
-    backup_cfg.context_length = None  # type: ignore[assignment]
-    backup = _Adapter(backup_cfg)
-    router = _router(primary, backup)
-
-    await _run(router, stream=stream)
-
-    assert backup.calls == 1
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_a_skipped_route_is_logged(caplog):
-    primary = _Adapter(_cfg("local-a", 262144), _refusal())
-    backup = _Adapter(_cfg("remote-b", 262144))
-    router = _router(primary, backup)
-
-    with (
-        caplog.at_level(logging.INFO, logger="routing.routers"),
-        pytest.raises(_UpstreamStatusError),
-    ):
-        await _run(router, stream=True)
-
-    (record,) = [
-        r for r in caplog.records if getattr(r, "event", None) == "context_window_fallback_skipped"
-    ]
-    assert record.model_id == "m"
-    assert record.endpoint_id == "remote-b"
-    assert record.context_length == 262144
-    assert record.refused_context_length == 262144

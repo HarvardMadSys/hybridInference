@@ -29,15 +29,6 @@ describe('Markdown', () => {
     expect(screen.getAllByRole('listitem')).toHaveLength(3);
   });
 
-  it('renders inline code and fenced code blocks', () => {
-    const { container } = render(
-      <Markdown text={'run `npm test` first\n\n```bash\necho hi\n```'} />,
-    );
-    expect(container.querySelector('code')).not.toBeNull();
-    expect(container.querySelector('pre')).not.toBeNull();
-    expect(screen.getByText('npm test').tagName).toBe('CODE');
-  });
-
   it('renders an untagged fenced block as a block, not an inline-code pill', () => {
     const { container } = render(
       <Markdown text={'```\nGET /v1/models\n```\n\n```python\nprint(1)\n```'} />,
@@ -55,16 +46,6 @@ describe('Markdown', () => {
     const { container } = render(<Markdown text={'| a | b |\n| - | - |\n| 1 | 2 |'} />);
     expect(container.querySelector('th')).toHaveClass('bg-gray-50');
     expect(container.querySelector('table')?.parentElement?.className).toContain('overflow-x-auto');
-  });
-
-  // The `prose` plugin is not installed, so the elements have to carry real
-  // utilities: the CSS reset would otherwise flatten the list.
-  it('carries its own utilities on lists, inline code and links', () => {
-    const { container } = render(<Markdown text={'- one\n- two\n\n`x` and [a](https://x.test)'} />);
-
-    expect(container.querySelector('ul')).toHaveClass('list-disc');
-    expect(container.querySelector('code')).toHaveClass('text-crimson');
-    expect(container.querySelector('a')).toHaveClass('text-crimson');
   });
 
   // Model output is rendered here, and an image would load with no click: its

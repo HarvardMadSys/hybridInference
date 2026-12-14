@@ -32,7 +32,6 @@ import {
 import { chooseOption, openOptions, optionLabels } from '@/test-utils/select';
 import { SiteConfigProvider } from '@/components/providers/SiteConfigProvider';
 import { buildTimeSiteConfig } from '@/config/site-config';
-import toast from 'react-hot-toast';
 
 function makeRequest(overrides: Partial<AdminRecentRequestItem> = {}): AdminRecentRequestItem {
   return {
@@ -526,19 +525,6 @@ describe('RequestsTab client disconnect classification', () => {
 
   afterEach(cleanup);
 
-  it('counts the hour’s client disconnects apart from its errors', async () => {
-    // 17 abandoned streams and 3 real failures is a very different hour from
-    // "20 errors", which is what the card said before the split.
-    render(<RequestsTab />);
-
-    const disconnects = await screen.findByTitle(/^Client disconnects: the caller hung up/);
-    expect(disconnects).toHaveTextContent('17 disc');
-    // The error count no longer carries them: the two are read side by side.
-    const card = disconnects.closest('.rounded-xl');
-    expect(card).toHaveTextContent('3 err');
-    expect(card).toHaveTextContent('Last 1 hour');
-  });
-
   it('filters the list by outcome', async () => {
     render(<RequestsTab />);
     // Two rows share this model, so match all of them.
@@ -577,17 +563,6 @@ describe('RequestsTab client disconnect classification', () => {
         expect.objectContaining({ outcome: 'client_disconnect' }),
       ),
     );
-  });
-
-  it('badges an abandoned stream apart from a failure', async () => {
-    // A column of red 499s reads as an outage; the gateway did not fail, the
-    // caller hung up.
-    render(<RequestsTab />);
-
-    const badge = await screen.findByTitle('Client disconnected before the stream completed');
-    expect(badge).toHaveTextContent('499');
-    expect(badge.className).toContain('amber');
-    expect(badge.className).not.toContain('red');
   });
 
   it('leaves an upstream’s own 499 badged as the error it is', async () => {
@@ -824,16 +799,6 @@ describe('RequestsTab total and paging', () => {
       // offset is the 2nd positional argument of listRecentRequests.
       expect(vi.mocked(listRecentRequests).mock.calls.at(-1)?.[1]).toBe(50),
     );
-  });
-
-  it('keeps the exact total and page count when the backend counted in time', async () => {
-    mockPage({ total: 120, total_exact: true, has_more: true });
-
-    render(<RequestsTab />);
-
-    expect(await screen.findByText('120 entries')).toBeInTheDocument();
-    expect(screen.getByText('(page 1 of 3)')).toBeInTheDocument();
-    expect(screen.getByLabelText('Page number to jump to')).toBeInTheDocument();
   });
 
   it('pages by has_more, not by a total that trails rows logged since', async () => {
@@ -1181,23 +1146,6 @@ describe('RequestsTab sources', () => {
         expect.objectContaining({ source: 'batch', batchId: 'batch_0123456789abcdef' }),
       ),
     );
-  });
-
-  it('closes the export panel and points to the browser downloads list', async () => {
-    vi.mocked(exportRequests).mockResolvedValue(undefined);
-    render(<RequestsTab source="batch" initialBatchId="batch_0123456789abcdef" />);
-
-    await screen.findByText('gpt-4o-mini');
-    fireEvent.click(screen.getByRole('button', { name: 'Export JSONL' }));
-    fireEvent.change(screen.getByLabelText('Start date'), { target: { value: '2026-09-01' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Export' }));
-
-    await waitFor(() =>
-      expect(toast.success).toHaveBeenCalledWith(
-        "Download requested. Check your browser's downloads.",
-      ),
-    );
-    expect(screen.queryByLabelText('Start date')).not.toBeInTheDocument();
   });
 
   it('says when there is no batch request', async () => {

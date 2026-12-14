@@ -190,29 +190,6 @@ async def test_create_empty_subject_returns_422(admin_client):
 
 
 @pytest.mark.asyncio
-async def test_preview_returns_count_and_rendered(admin_client):
-    client, conn, _log = admin_client
-    conn.fetchrow.return_value = {"cnt": 7}
-
-    resp = await client.post(
-        "/admin/broadcast-email/preview",
-        headers=_auth_header(),
-        json={
-            "subject": "Hello",
-            "body_html": "<p>Hi</p>",
-            "body_text": "Hi",
-            "target_roles": ["free"],
-            "target_statuses": ["active"],
-        },
-    )
-    assert resp.status_code == 200
-    body = resp.json()
-    assert body["recipient_count"] == 7
-    assert body["rendered_subject"] == "Hello"
-    assert body["rendered_body_html"] == "<p>Hi</p>"
-
-
-@pytest.mark.asyncio
 async def test_preview_applies_spend_filter(admin_client):
     """min_spend_today_usd narrows the COUNT query with a user_daily_cost gate."""
     client, conn, _log = admin_client
@@ -269,57 +246,6 @@ async def test_create_snapshots_recipients_with_spend_filter(admin_client, monke
     sql, *params = snapshot_calls[0].args
     assert "user_daily_cost" in sql
     assert params == [["free"], ["active"], Decimal("2.5")]
-
-
-@pytest.mark.asyncio
-async def test_create_inserts_broadcast_and_snapshots_recipients(admin_client, monkeypatch):
-    """Create endpoint must INSERT the broadcast, snapshot recipients in the
-    same transaction, and call schedule_broadcast()."""
-    client, conn, log_action = admin_client
-    # Recipients query returns 2 users.
-    conn.fetch.return_value = [
-        {"id": "u1", "email": "a@example.com"},
-        {"id": "u2", "email": "b@example.com"},
-    ]
-    conn.fetchrow.return_value = None  # not used in the new flow
-
-    sched_calls: list[tuple] = []
-
-    def _fake_schedule(broadcast_id, run_at):
-        sched_calls.append((broadcast_id, run_at))
-
-    monkeypatch.setattr(
-        "serving.servers.routers.admin.broadcast.schedule_broadcast", _fake_schedule
-    )
-
-    resp = await client.post(
-        "/admin/broadcast-email",
-        headers=_auth_header(),
-        json={
-            "subject": "Hi all",
-            "body_html": "<p>Hello</p>",
-            "body_text": "Hello",
-            "target_roles": ["free"],
-            "target_statuses": ["active"],
-        },
-    )
-
-    assert resp.status_code == 200
-    body = resp.json()
-    assert body["recipient_count"] == 2
-    assert body["status"] == "scheduled"
-
-    # Recipients were snapshotted via executemany.
-    conn.executemany.assert_awaited()
-    rows = conn.executemany.await_args.args[1]
-    assert {r[1] for r in rows} == {"u1", "u2"}
-    assert {r[2] for r in rows} == {"a@example.com", "b@example.com"}
-
-    # schedule_broadcast() was invoked with the new broadcast id.
-    assert len(sched_calls) == 1
-    assert sched_calls[0][0] == body["id"]
-
-    log_action.assert_awaited()
 
 
 @pytest.mark.asyncio

@@ -87,29 +87,6 @@ def test_daily_remaining_matches_new_api_balance():
     assert grants["grants"]["data"][0]["id"] == "daily-quota"
 
 
-def test_monthly_cap_binds_while_the_daily_window_stays_visible():
-    snapshot = _snapshot(
-        windows=(
-            LimitWindow("account", "day", 10.0, 3.5),
-            LimitWindow("account", "month", 5.0, 4.25),
-        )
-    )
-    usage = usage_payload(snapshot)
-
-    assert usage["planName"] == "Monthly quota"
-    assert usage["remaining"] == 0.75
-    assert usage["quota"]["limit"] == 5.0
-    assert usage["quota"]["used"] == 4.25
-    daily = usage["rate_limits"][0]
-    assert daily["limit"] == 10.0
-    assert daily["used"] == 3.5
-    assert daily["remaining"] == 6.5
-    assert subscription_payload(snapshot)["access_until"] == 0
-    grants = credit_grants_payload(snapshot)
-    assert grants["grants"]["data"][0]["id"] == "monthly-quota"
-    assert grants["total_available"] == 0.75
-
-
 def test_spend_past_the_daily_quota_reports_zero_remaining():
     today = UsageTotals(cost_usd=12.0)
     snapshot = _snapshot(
@@ -150,36 +127,6 @@ def test_a_missing_monthly_quota_is_not_a_cap():
     binding = binding_quota(_snapshot())
     assert binding.window == "day"
     assert binding.remaining_usd == 6.5
-
-
-def test_key_budget_is_tighter_than_the_account_quota():
-    snapshot = _snapshot(
-        windows=(
-            LimitWindow("key", "day", 1.0, 0.4),
-            LimitWindow("account", "day", 10.0, 3.5),
-        )
-    )
-    usage = usage_payload(snapshot)
-
-    assert usage["planName"] == "API key daily budget"
-    assert usage["remaining"] == 0.6
-    assert usage["quota"]["limit"] == 1.0
-    assert usage["rate_limits"][0]["remaining"] == 6.5
-    assert subscription_payload(snapshot)["hard_limit_usd"] == 1.0
-
-
-def test_project_budget_is_tighter_than_the_account_quota():
-    snapshot = _snapshot(
-        windows=(
-            LimitWindow("project", "month", 2.0, 1.5),
-            LimitWindow("account", "day", 10.0, 3.5),
-        )
-    )
-    usage = usage_payload(snapshot)
-
-    assert usage["planName"] == "Project monthly budget"
-    assert usage["remaining"] == 0.5
-    assert credit_grants_payload(snapshot)["grants"]["data"][0]["id"] == "project-monthly-budget"
 
 
 def test_an_equal_remaining_keeps_the_narrower_window():

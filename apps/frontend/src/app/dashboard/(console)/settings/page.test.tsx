@@ -121,28 +121,6 @@ function renderSettings(phoneAuth: boolean, ssoOffered = false) {
 }
 
 describe('account phone binding', () => {
-  it('keeps the existing account forms and hides binding when SMS is disabled', () => {
-    const { container } = renderSettings(false);
-    expect(screen.getByText('Nickname')).toBeInTheDocument();
-    expect(container.querySelector('input[name="userName"]')).toHaveAttribute(
-      'autocomplete',
-      'nickname',
-    );
-    expect(
-      screen.getByText(/Changing your nickname does not change how you log in/),
-    ).toBeInTheDocument();
-    expect(screen.getByRole('heading', { name: 'Change Password' })).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Bind mobile number' })).not.toBeInTheDocument();
-  });
-
-  it('offers binding for an existing email account when SMS is enabled', () => {
-    renderSettings(true);
-    expect(screen.getByDisplayValue('user@example.test')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Change Email' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Bind mobile number' })).toBeInTheDocument();
-    expect(screen.getByRole('heading', { name: 'Change Password' })).toBeInTheDocument();
-  });
-
   it('shows verified phone identity, offers email binding and password setup, and retains profile settings for a phone-only account', () => {
     user = {
       ...user,

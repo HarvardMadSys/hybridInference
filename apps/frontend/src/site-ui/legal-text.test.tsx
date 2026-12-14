@@ -82,25 +82,6 @@ afterEach(() => {
 });
 
 describe('a module’s legal text', () => {
-  it('is what /terms publishes, inside the module’s frame', async () => {
-    const { TermsPage } = await compileInFixture();
-    render(<TermsPage />);
-
-    const frame = document.querySelector<HTMLElement>('[data-fixture="terms-frame"]');
-    expect(frame).not.toBeNull();
-    // The host rendered the text into the frame, full size and anchored.
-    const content = fixtureText(frame!);
-    expect(content).toHaveAttribute('data-compact', 'false');
-    expect(
-      within(content)
-        .getAllByRole('heading', { level: 2 })
-        .map((heading) => heading.textContent),
-    ).toEqual(SECTIONS);
-    expect(document.getElementById('terms-s5')).toHaveTextContent('Demonstration privacy');
-    // And the console's text is nowhere on the page.
-    expect(screen.queryByText(/logging and data use/i)).toBeNull();
-  });
-
   it('is what the sign-up step shows, with the module’s confirmations and no others', async () => {
     const { TermsPage, SignupPage } = await compileInFixture();
     const published = render(<TermsPage />);

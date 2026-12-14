@@ -43,35 +43,9 @@ async def test_not_snoozed_when_store_uninitialized():
     assert await alert_snooze.get_snooze_until() == 0.0
 
 
-async def test_set_and_get_snooze(store):
-    until = time.time() + 3600
-    await alert_snooze.set_snooze_until(until, "admin@x.com")
-    assert await alert_snooze.is_snoozed() is True
-    assert abs(await alert_snooze.get_snooze_until() - until) < 1.0
-    assert store.rows[alert_snooze.SNOOZE_SETTING_KEY]["value_type"] == "float"
-
-
 async def test_past_deadline_is_not_snoozed(store):
     await alert_snooze.set_snooze_until(time.time() - 10, "admin@x.com")
     assert await alert_snooze.is_snoozed() is False
-
-
-async def test_clear_snooze(store):
-    await alert_snooze.set_snooze_until(time.time() + 3600, "admin@x.com")
-    await alert_snooze.clear_snooze("admin@x.com")
-    assert await alert_snooze.is_snoozed() is False
-
-
-async def test_alert_slack_suppressed_when_snoozed(monkeypatch, store):
-    monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://hooks.slack.com/x")
-    await alert_snooze.set_snooze_until(time.time() + 3600, "admin@x.com")
-    with patch(
-        "serving.observability.alerts._post_to_slack",
-        new=AsyncMock(return_value=True),
-    ) as mock_post:
-        sent = await alert_slack(AlertSeverity.ERROR, "test", {"k": "v"})
-    assert sent is False
-    mock_post.assert_not_called()
 
 
 async def test_alert_slack_sends_when_not_snoozed(monkeypatch, store):

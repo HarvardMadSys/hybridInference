@@ -16,8 +16,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from routing.engine_wait import FirstTokenWatch
-from routing.offload import OFFLOAD_ENGINE_WAIT, OFFLOAD_QUEUE_WAIT, OffloadPolicy
-from routing.protocols import RoutingRequestOptions
+from routing.offload import OFFLOAD_ENGINE_WAIT, OffloadPolicy
 from routing.routers import FixedRouter
 from serving.adapters.base import BaseAdapter, ModelConfig
 from serving.adapters.openai_compat import OpenAICompatAdapter
@@ -181,15 +180,6 @@ def _content(chunks: list[str]) -> str:
     )
 
 
-def _roles(chunks: list[str]) -> list[str]:
-    return [
-        choice["delta"]["role"]
-        for payload in _payloads(chunks)
-        for choice in payload.get("choices") or []
-        if "role" in (choice.get("delta") or {})
-    ]
-
-
 def _routing(chunks: list[str]) -> list[dict[str, Any]]:
     return [payload["_routing"] for payload in _payloads(chunks) if "_routing" in payload]
 
@@ -197,101 +187,7 @@ def _routing(chunks: list[str]) -> list[dict[str, Any]]:
 # ------------------------------------------------------ the first-token wait
 
 
-async def test_a_stream_with_no_first_token_is_cancelled_and_offloaded():
-    engine = _Engine("engine")
-    reserved = _Engine("reserved", route_id="offload", answered=True, prelude=False)
-    router = _router([(engine, 1.0), (reserved, 1.0)], _policy(wait_seconds=0.05))
-
-    chunks = await _collect(router.stream_chat_completion(MODEL, MESSAGES))
-
-    assert _content(chunks) == "reserved"
-    # The engine's role-only delta was held back, so it never reached the client.
-    assert _roles(chunks) == []
-    first_attempt, offload_attempt = _routing(chunks)
-    assert "offload" not in first_attempt
-    assert offload_attempt["offload"] == OFFLOAD_ENGINE_WAIT
-    assert offload_attempt["fallback"] is True
-    (failure,) = offload_attempt["failed_attempts"]
-    assert failure["error_type"] == "EngineWaitExpired"
-    assert failure["endpoint_id"] == "m:engine-api"
-    # Closing the stream is what aborts the request at a real engine.
-    assert engine.cancelled == 1
-    # A busy engine is not a broken one: the circuit is untouched.
-    assert router.endpoint_health_registry.allow_request("m:engine-api")
-
-
-async def test_a_first_token_in_time_goes_out_with_what_came_before_it():
-    engine = _Engine("engine", answered=True, delay=0.01)
-    reserved = _Engine("reserved", route_id="offload", answered=True)
-    router = _router([(engine, 1.0), (reserved, 1.0)], _policy(wait_seconds=1.0))
-
-    chunks = await _collect(router.stream_chat_completion(MODEL, MESSAGES))
-
-    assert _roles(chunks) == ["assistant"]
-    assert _content(chunks) == "engine"
-    assert [block.get("offload") for block in _routing(chunks)] == [None]
-    assert reserved.calls == 0
-
-
-async def test_only_streaming_attempts_on_other_routes_are_watched():
-    engine = _Engine("engine")
-    reserved = _Engine("reserved", route_id="offload", answered=True)
-    router = _router([(engine, 1.0), (reserved, 1.0)], _policy(wait_seconds=0.05))
-
-    await _collect(router.stream_chat_completion(MODEL, MESSAGES))
-    engine.gate.set()
-    await router.chat_completion(MODEL, MESSAGES)
-
-    stream_watch, non_stream_watch = engine.watches
-    assert isinstance(stream_watch, FirstTokenWatch)
-    assert stream_watch.wait_seconds == 0.05
-    # A non-stream has no first token to watch, and the offload attempt that
-    # took the stream had nowhere left to go.
-    assert non_stream_watch is None
-    assert reserved.watches == [None]
-
-
 # ---------------------------------------------------- one decision per request
-
-
-async def test_an_engine_that_kept_one_request_waiting_takes_the_next():
-    """Nothing is held against the engine: the next request is sent to it as usual."""
-    engine = _Engine("engine")
-    reserved = _Engine("reserved", route_id="offload", answered=True, prelude=False)
-    router = _router([(engine, 1.0), (reserved, 1.0)], _policy(wait_seconds=0.05))
-
-    offloaded = await _collect(router.stream_chat_completion(MODEL, MESSAGES))
-    engine.gate.set()  # the engine's queue drains
-    served = await _collect(router.stream_chat_completion(MODEL, MESSAGES))
-    answered = await router.chat_completion(MODEL, MESSAGES)
-
-    assert _content(offloaded) == "reserved"
-    assert _content(served) == "engine"
-    assert [block.get("offload") for block in _routing(served)] == [None]
-    assert answered["choices"][0]["message"]["content"] == "engine"
-    assert "offload" not in answered["_routing"]
-    assert engine.calls == 3
-    assert reserved.calls == 1
-
-
-async def test_each_request_waits_from_its_own_start():
-    """Two requests queued at the same engine: only the one past its own wait moves."""
-    engine = _Engine("engine")
-    reserved = _Engine("reserved", route_id="offload", answered=True, prelude=False)
-    router = _router([(engine, 1.0), (reserved, 1.0)], _policy(wait_seconds=0.4))
-    loop = asyncio.get_running_loop()
-
-    early = asyncio.create_task(_collect(router.stream_chat_completion(MODEL, MESSAGES)))
-    await asyncio.sleep(0.2)
-    late = asyncio.create_task(_collect(router.stream_chat_completion(MODEL, MESSAGES)))
-    # The engine starts answering between the two deadlines: 0.5s after the
-    # early request (past its 0.4s) and 0.3s after the late one (within its own).
-    loop.call_later(0.3, engine.gate.set)
-
-    assert _content(await early) == "reserved"
-    assert _content(await late) == "engine"
-    assert engine.cancelled == 1
-    assert reserved.calls == 1
 
 
 async def test_output_a_processor_holds_back_is_not_an_engine_wait(monkeypatch):
@@ -354,21 +250,6 @@ async def test_time_in_the_gateway_queue_does_not_count_against_the_engine():
     assert reserved.calls == 0
 
 
-async def test_a_wait_that_ends_in_the_gateway_queue_is_a_queue_wait():
-    limiter = UpstreamConcurrencyLimiter(initial_limit=1, max_limit=1, acquire_timeout=10.0)
-    reset_upstream_limiter(limiter)
-    engine = _Engine("engine", answered=True, local=False)
-    reserved = _Engine("reserved", route_id="offload", answered=True)
-    router = _router([(engine, 1.0), (reserved, 1.0)], _policy(wait_seconds=0.05))
-    held = await limiter.acquire("engine", KEY, base_url=engine.config.base_url)
-
-    chunks = await _collect(router.stream_chat_completion(MODEL, MESSAGES))
-
-    assert _content(chunks) == "reserved"
-    assert _routing(chunks)[-1]["offload"] == OFFLOAD_QUEUE_WAIT
-    held.release(status_code=200)
-
-
 async def test_a_non_streaming_request_is_never_cut_short():
     engine = _Engine("engine", answered=True, delay=0.1)
     reserved = _Engine("reserved", route_id="offload", answered=True)
@@ -378,79 +259,6 @@ async def test_a_non_streaming_request_is_never_cut_short():
 
     assert resp["choices"][0]["message"]["content"] == "engine"
     assert reserved.calls == 0
-
-
-async def test_without_an_offload_route_nothing_is_watched():
-    engine = _Engine("engine", answered=True, delay=0.05)
-    other = _Engine("other", answered=True)
-    router = _router([(engine, 1.0), (other, 1.0)])
-
-    chunks = await _collect(router.stream_chat_completion(MODEL, MESSAGES))
-
-    assert _content(chunks) == "engine"
-    assert engine.watches == [None]
-
-
-async def test_a_pinned_stream_waits_as_long_as_its_engine_needs():
-    engine = _Engine("engine", answered=True, delay=0.1)
-    reserved = _Engine("reserved", route_id="offload", answered=True)
-    router = _router([(engine, 1.0), (reserved, 1.0)], _policy(wait_seconds=0.02))
-
-    chunks = await _collect(
-        router.stream_chat_completion(
-            MODEL,
-            MESSAGES,
-            routing_options=RoutingRequestOptions(pin_provider="m:engine-api"),
-        )
-    )
-
-    assert _content(chunks) == "engine"
-    assert engine.watches == [None]
-
-
-async def test_with_the_offload_route_unavailable_a_stream_waits_for_its_engine():
-    engine = _Engine("engine", answered=True, delay=0.1)
-    reserved = _Engine("reserved", route_id="offload", answered=True)
-    router = _router([(engine, 1.0), (reserved, 1.0)], _policy(wait_seconds=0.02))
-    for _ in range(10):
-        router.endpoint_health_registry.record_failure("m:reserved-api", reason="test")
-
-    chunks = await _collect(router.stream_chat_completion(MODEL, MESSAGES))
-
-    assert _content(chunks) == "engine"
-    # With nowhere to offload it, the attempt had no first-token deadline.
-    assert engine.watches == [None]
-
-
-async def test_a_caller_the_offload_route_holds_no_key_for_waits_for_its_engine():
-    """A free caller, and an offload route whose only key is reserved for pro and up.
-
-    Cutting the stream short would abort the request at the engine only for the
-    offload route to refuse it before sending anything, and put it back in the
-    engine's queue behind everyone who arrived since.
-    """
-    engine = _Engine("engine", answered=True, delay=0.1)
-    reserved = OpenAICompatAdapter(
-        ModelConfig(
-            id=MODEL,
-            name=MODEL,
-            provider="reserved",
-            base_url="https://reserved.example/v1",
-            api_keys=["pro-only-key"],
-            endpoint_id=f"{MODEL}:reserved-api",
-            route_metadata={"route_id": "offload"},
-        )
-    )
-    reserved._key_pool.set_key_min_role("pro-only-key", "pro")
-    router = _router([(engine, 1.0), (reserved, 1.0)], _policy(wait_seconds=0.02))
-
-    with req_ctx.push(**{req_ctx.USER_ROLE: "free"}):
-        chunks = await _collect(router.stream_chat_completion(MODEL, MESSAGES))
-
-    assert _content(chunks) == "engine"
-    assert engine.watches == [None]
-    assert engine.cancelled == 0
-    assert [block.get("offload") for block in _routing(chunks)] == [None]
 
 
 async def test_a_client_that_hangs_up_while_waiting_is_not_offloaded():

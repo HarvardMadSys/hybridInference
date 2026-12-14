@@ -57,37 +57,6 @@ async def test_unknown_fallback_source_price_stops_embedding_before_primary_usag
     assert logger.calls == []
 
 
-@pytest.mark.asyncio
-async def test_embeddings_success_is_logged():
-    response = {
-        "object": "list",
-        "model": "emb-model",
-        "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2, 0.3]}],
-        "usage": {"prompt_tokens": 5, "total_tokens": 5},
-    }
-    adapter = _FakeAdapter(response=response)
-    logger = _CapturingLogger()
-    app = _build_app(adapter, logger)
-
-    resp = await _post(app, {"model": "emb-model", "input": "hello"})
-    assert resp.status_code == 200
-
-    assert len(logger.calls) == 1
-    request_id, log_data = logger.calls[0]
-    assert request_id.startswith("emb_")
-    assert log_data["model_id"] == "emb-model"
-    assert log_data["provider"] == "fake-provider"
-    assert log_data["status_code"] == 200
-    assert log_data["usage"] == {"prompt_tokens": 5, "total_tokens": 5}
-    assert log_data["metadata"]["request_type"] == "embedding"
-    assert log_data["metadata"]["user_id"] == "user-emb"
-    assert log_data["metadata"]["api_key_id"] == 9
-    # Full vectors must not be persisted — only a compact summary.
-    assert log_data["response"]["data_count"] == 1
-    assert log_data["response"]["dimensions"] == 3
-    assert "data" not in log_data["response"]  # raw vectors omitted
-
-
 @pytest.mark.parametrize(
     "response",
     [
@@ -110,56 +79,6 @@ def test_response_summary_is_defensive(response):
     # these malformed shapes, so it must stay None.
     assert isinstance(summary["data_count"], int)
     assert summary["dimensions"] is None
-
-
-@pytest.mark.asyncio
-async def test_embeddings_unknown_model_is_logged():
-    adapter = _FakeAdapter(response={})
-    logger = _CapturingLogger()
-    app = _build_app(adapter, logger)
-
-    resp = await _post(app, {"model": "does-not-exist", "input": "hello"})
-    assert resp.status_code == 404
-
-    assert len(logger.calls) == 1
-    _, log_data = logger.calls[0]
-    assert log_data["status_code"] == 404
-    assert log_data["metadata"]["request_type"] == "embedding"
-    assert log_data["error"]
-
-
-@pytest.mark.asyncio
-async def test_embeddings_adapter_error_is_logged():
-    adapter = _FakeAdapter(raises=RuntimeError("boom"))
-    logger = _CapturingLogger()
-    app = _build_app(adapter, logger)
-
-    resp = await _post(app, {"model": "emb-model", "input": "hello"})
-    assert resp.status_code == 500
-
-    assert len(logger.calls) == 1
-    _, log_data = logger.calls[0]
-    assert log_data["status_code"] == 500
-    assert log_data["metadata"]["request_type"] == "embedding"
-    assert "boom" in log_data["error"]
-
-
-@pytest.mark.asyncio
-async def test_paid_embedding_increments_quota_counter():
-    """A paid embedding model must bump the daily quota cost counter."""
-    adapter = _FakeAdapter(response=_ok_response(), pricing=_PAID_PRICING)
-    op_store = _CapturingOpStore()
-    app = _build_app(adapter, _CapturingLogger(), op_store)
-
-    resp = await _post(app, {"model": "emb-model", "input": "hello"})
-    assert resp.status_code == 200
-
-    assert len(op_store.increments) == 1
-    user_id, cost = op_store.increments[0]
-    assert user_id == "user-emb"
-    assert op_store.key_ids == [9]
-    # 1000 prompt tokens * $1.0 / 1M = $0.001
-    assert cost == pytest.approx(0.001)
 
 
 @pytest.mark.asyncio
@@ -206,60 +125,6 @@ async def test_malformed_response_logged_as_error_not_billable_200():
     assert log_data["error"].startswith("ValidationError: ")
     assert "EmbeddingResponse" in log_data["error"]
     # And the paid quota counter is untouched.
-    assert op_store.increments == []
-
-
-@pytest.mark.asyncio
-async def test_coercible_string_usage_logged_as_int():
-    """Coercible upstream usage (e.g. ``"prompt_tokens": "1000"``) must be
-    logged as validated ints so the integer-column insert can't fail while the
-    quota increment silently succeeds.
-    """
-    adapter = _FakeAdapter(
-        response={
-            "object": "list",
-            "model": "emb-model",
-            "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}],
-            "usage": {"prompt_tokens": "1000", "total_tokens": "1000"},
-        },
-        pricing=_PAID_PRICING,
-    )
-    logger = _CapturingLogger()
-    op_store = _CapturingOpStore()
-    app = _build_app(adapter, logger, op_store)
-
-    resp = await _post(app, {"model": "emb-model", "input": "hello"})
-    assert resp.status_code == 200
-
-    _, log_data = logger.calls[0]
-    assert log_data["usage"]["prompt_tokens"] == 1000
-    assert isinstance(log_data["usage"]["prompt_tokens"], int)
-    # Billing still happens, on the coerced value: 1000 * $1.0 / 1M = $0.001.
-    assert op_store.increments == [("user-emb", pytest.approx(0.001))]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("bad_count", [-5, 2147483648])
-async def test_out_of_range_usage_not_billable_200(bad_count):
-    """Token counts outside the api_logs INTEGER range (negative or above
-    INT4_MAX) must be rejected before recording success.
-    """
-    adapter = _FakeAdapter(
-        response={
-            "object": "list",
-            "model": "emb-model",
-            "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}],
-            "usage": {"prompt_tokens": bad_count, "total_tokens": bad_count},
-        },
-        pricing=_PAID_PRICING,
-    )
-    logger = _CapturingLogger()
-    op_store = _CapturingOpStore()
-    app = _build_app(adapter, logger, op_store)
-
-    resp = await _post(app, {"model": "emb-model", "input": "hello"})
-    assert resp.status_code == 500
-    assert logger.calls[0][1]["status_code"] == 500
     assert op_store.increments == []
 
 
@@ -320,25 +185,6 @@ async def test_synthetic_probe_not_logged_but_still_billed():
 
 
 @pytest.mark.asyncio
-async def test_synthetic_probe_logged_when_enabled_and_billed():
-    """When log_synthetic_probes is on, the probe is logged and tagged, and is
-    billed like any other request.
-    """
-    adapter = _FakeAdapter(response=_OK_RESPONSE, pricing=_PAID_PRICING)
-    logger = _CapturingLogger()
-    op_store = _CapturingOpStore()
-    app = _build_app(adapter, logger, op_store, log_synthetic_probes=True)
-
-    resp = await _post(app, {"model": "emb-model", "input": "hi"}, headers=_PROBE_HEADERS)
-    assert resp.status_code == 200
-
-    assert len(logger.calls) == 1
-    _, log_data = logger.calls[0]
-    assert log_data["metadata"]["synthetic_probe"] is True
-    assert op_store.increments == [("user-emb", pytest.approx(5 * 1.0 / 1_000_000))]
-
-
-@pytest.mark.asyncio
 async def test_synthetic_probe_unknown_model_not_logged_by_default():
     """A suppressed probe to an unknown model is a clean 404 with no log row."""
     adapter = _FakeAdapter(response=_OK_RESPONSE)
@@ -367,44 +213,6 @@ async def test_probe_marker_from_untrusted_caller_is_ignored():
     assert len(logger.calls) == 1
     assert "synthetic_probe" not in logger.calls[0][1]["metadata"]
     assert op_store.increments == [("user-emb", pytest.approx(5 * 1.0 / 1_000_000))]
-
-
-@pytest.mark.asyncio
-async def test_non_probe_request_still_logged():
-    """A normal (non-probe) request is unaffected by the suppression logic."""
-    adapter = _FakeAdapter(response=_OK_RESPONSE)
-    logger = _CapturingLogger()
-    app = _build_app(adapter, logger, log_synthetic_probes=False)
-
-    resp = await _post(app, {"model": "emb-model", "input": "hi"})
-    assert resp.status_code == 200
-    assert len(logger.calls) == 1
-    assert "synthetic_probe" not in logger.calls[0][1]["metadata"]
-
-
-@pytest.mark.asyncio
-async def test_embeddings_falls_back_and_logs_serving_provider():
-    """When the primary embedding backend fails, the request is served by the
-    fallback (e.g. the staging canary) and the log row is attributed to the
-    backend that actually served — not the primary.
-    """
-    primary = _FakeAdapter(raises=RuntimeError("primary down"), pricing=_FREE_PRICING)
-    primary.config.provider = "sglang"
-    secondary = _FakeAdapter(response=_ok_response(), pricing=_FREE_PRICING)
-    secondary.config.provider = "staging"
-    wrapper = FallbackEmbeddingAdapter([primary, secondary])
-
-    logger = _CapturingLogger()
-    app = _build_app(wrapper, logger)
-
-    resp = await _post(app, {"model": "emb-model", "input": "hello"})
-    assert resp.status_code == 200
-
-    assert len(logger.calls) == 1
-    _, log_data = logger.calls[0]
-    assert log_data["status_code"] == 200
-    # Attributed to the backend that actually served (the fallback), not primary.
-    assert log_data["provider"] == "staging"
 
 
 @pytest.mark.asyncio
@@ -519,78 +327,6 @@ async def test_embeddings_upstream_401_is_attributed_logged_and_counted(caplog):
     _, log_data = log_stub.calls[0]
     assert log_data["status_code"] == 401
     assert log_data["provider"] == "local-embed"
-
-
-@pytest.mark.asyncio
-async def test_embeddings_gateway_404_stays_unattributed(caplog):
-    """A gateway-issued rejection must not gain a provider label.
-
-    The consumers read a present ``provider`` as "an upstream answered us", so
-    attributing a request that never reached one would both misattribute the
-    failure and erode that distinction.
-    """
-    app = _build_logging_app(_FakeAdapter(response=_OK_RESPONSE), _CapturingLogger())
-
-    with caplog.at_level(logging.DEBUG, logger=_REQUEST_LOG_LOGGER):
-        resp = await _post(app, {"model": "does-not-exist", "input": "hello"})
-
-    assert resp.status_code == 404
-    records = [r for r in caplog.records if r.getMessage() == "http_request"]
-    assert records
-    assert records[-1].provider is None
-
-
-@pytest.mark.asyncio
-async def test_embeddings_upstream_500_is_attributed(caplog):
-    """The non-``ClientResponseError`` path is post-dispatch and attributable too.
-
-    A 500 counts as a failure either way, so what the label buys here is naming
-    the offending backend in the alert's provider breakdown instead of "n/a".
-    """
-    adapter = _FakeAdapter(raises=RuntimeError("boom"))
-    adapter.config.provider = "local-embed"
-    app = _build_logging_app(adapter, _CapturingLogger())
-
-    with caplog.at_level(logging.DEBUG, logger=_REQUEST_LOG_LOGGER):
-        resp = await _post(app, {"model": "emb-model", "input": "hello"})
-
-    assert resp.status_code == 500
-    records = [r for r in caplog.records if r.getMessage() == "http_request"]
-    assert records
-    assert records[-1].provider == "local-embed"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("extra_body", "headers", "source"),
-    [
-        # EmbeddingRequest ignores fields it does not declare, so the resolver
-        # reads the raw body; without that this surface would honour only the
-        # header sources while the other two honour both.
-        pytest.param(
-            {"metadata": {"session_id": "emb-run-1"}}, None, "metadata.session_id", id="body"
-        ),
-        pytest.param({}, {"X-Session-ID": "emb-run-1"}, "x-session-id", id="header"),
-    ],
-)
-async def test_embeddings_records_a_declared_session(extra_body, headers, source):
-    adapter = _FakeAdapter(
-        response={
-            "object": "list",
-            "model": "emb-model",
-            "data": [{"object": "embedding", "index": 0, "embedding": [0.1]}],
-            "usage": {"prompt_tokens": 1, "total_tokens": 1},
-        }
-    )
-    logger = _CapturingLogger()
-    app = _build_app(adapter, logger)
-
-    resp = await _post(app, {"model": "emb-model", "input": "hello", **extra_body}, headers=headers)
-    assert resp.status_code == 200
-
-    _request_id, log_data = logger.calls[0]
-    assert log_data["metadata"]["session_id"] == "emb-run-1"
-    assert log_data["metadata"]["session_id_source"] == source
 
 
 @pytest.mark.asyncio

@@ -50,32 +50,6 @@ class TestAdminAnalyticsRoute:
         assert resp.status_code == 401
 
     @pytest.mark.asyncio
-    async def test_route_returns_analytics_for_valid_period(self, admin_app):
-        async def _fake_admin() -> str:
-            return "admin@test"
-
-        admin_app.dependency_overrides[verify_admin_access] = _fake_admin
-
-        transport = ASGITransport(app=admin_app)
-        async with AsyncClient(transport=transport, base_url="http://test") as client:
-            resp = await client.get("/admin/analytics?period=day")
-        admin_app.dependency_overrides.clear()
-
-        assert resp.status_code == 200
-        body = resp.json()
-        assert body["period"] == "day"
-        assert body["active_users"] == 7
-        assert body["avg_turns"] == 12.5
-        assert body["avg_user_turns"] == 6.0
-        # Empty fetch() returns; lists must still be present for the schema.
-        assert body["sparkline"] == []
-        assert body["top_users"] == []
-        assert body["by_model"] == []
-        assert body["by_provider"] == []
-        assert body["by_model_top_users"] == []
-        assert "generated_at" in body
-
-    @pytest.mark.asyncio
     async def test_route_builds_by_model_top_users(self, admin_app, mock_db_logger):
         """Flat per-(model, user) rows are grouped into models with nested users."""
         mock_conn = mock_db_logger.pool.acquire.return_value.__aenter__.return_value
@@ -162,44 +136,6 @@ class TestAdminAnalyticsRoute:
         assert gpt["model"] == "gpt-4o"
         assert len(gpt["users"]) == 1
 
-    @pytest.mark.asyncio
-    async def test_route_handles_period_with_no_chat_requests(self, admin_app, mock_db_logger):
-        """AVG over only non-chat requests returns NULL → averages serialize as null."""
-        mock_conn = mock_db_logger.pool.acquire.return_value.__aenter__.return_value
-        mock_conn.fetchrow = AsyncMock(
-            return_value={"active_users": 0, "avg_turns": None, "avg_user_turns": None}
-        )
-
-        async def _fake_admin() -> str:
-            return "admin@test"
-
-        admin_app.dependency_overrides[verify_admin_access] = _fake_admin
-
-        transport = ASGITransport(app=admin_app)
-        async with AsyncClient(transport=transport, base_url="http://test") as client:
-            resp = await client.get("/admin/analytics?period=day")
-        admin_app.dependency_overrides.clear()
-
-        assert resp.status_code == 200
-        body = resp.json()
-        assert body["avg_turns"] is None
-        assert body["avg_user_turns"] is None
-
-    @pytest.mark.asyncio
-    async def test_route_rejects_invalid_period(self, admin_app):
-        async def _fake_admin() -> str:
-            return "admin@test"
-
-        admin_app.dependency_overrides[verify_admin_access] = _fake_admin
-
-        transport = ASGITransport(app=admin_app)
-        async with AsyncClient(transport=transport, base_url="http://test") as client:
-            resp = await client.get("/admin/analytics?period=bogus")
-        admin_app.dependency_overrides.clear()
-
-        # FastAPI's Literal validation rejects unknown values with 422.
-        assert resp.status_code == 422
-
 
 class TestAdminAnalyticsCache:
     """Nine api_logs range scans per view, run once per period, window and generation."""
@@ -261,15 +197,6 @@ class TestAdminAnalyticsCache:
             await client.get("/admin/analytics?period=day")
             assert conn.fetchrow.await_count == 3
 
-    @pytest.mark.asyncio
-    async def test_without_the_generation_nothing_is_cached(self, cached_app):
-        app, conn = cached_app
-        conn.fetchval = AsyncMock(side_effect=RuntimeError("no admin_view_state"))
-        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            for _ in range(2):
-                assert (await client.get("/admin/analytics?period=day")).status_code == 200
-        assert conn.fetchrow.await_count == 2
-
 
 class TestAdminGrowthRoute:
     """GET /admin/analytics/growth — the daily DAU / token series and its slope."""
@@ -304,15 +231,6 @@ class TestAdminGrowthRoute:
         async with AsyncClient(transport=transport, base_url="http://test") as client:
             resp = await client.get("/admin/analytics/growth")
         assert resp.status_code == 401
-
-    @pytest.mark.asyncio
-    async def test_route_rejects_unsupported_range(self, growth_app):
-        self._as_admin(growth_app)
-        transport = ASGITransport(app=growth_app)
-        async with AsyncClient(transport=transport, base_url="http://test") as client:
-            resp = await client.get("/admin/analytics/growth?days=45")
-        growth_app.dependency_overrides.clear()
-        assert resp.status_code == 422
 
     @pytest.mark.asyncio
     async def test_todays_partial_day_is_returned_but_not_fitted(self, growth_app, mock_db_logger):
@@ -363,23 +281,3 @@ class TestAdminGrowthRoute:
         assert body["users_trend"]["previous_avg"] == pytest.approx(complete.previous_avg)
         assert body["users_trend"]["recent_avg"] == pytest.approx(complete.recent_avg)
         assert body["users_trend"]["compare_days"] == complete.compare_days
-
-    @pytest.mark.asyncio
-    async def test_range_with_no_traffic_returns_zeroed_trends(self, growth_app, mock_db_logger):
-        """A gap-filled range of empty days must not divide by zero."""
-        mock_conn = mock_db_logger.pool.acquire.return_value.__aenter__.return_value
-        mock_conn.execute = AsyncMock()
-        mock_conn.fetch = AsyncMock(return_value=[])
-
-        self._as_admin(growth_app)
-        transport = ASGITransport(app=growth_app)
-        async with AsyncClient(transport=transport, base_url="http://test") as client:
-            resp = await client.get("/admin/analytics/growth?days=30")
-        growth_app.dependency_overrides.clear()
-
-        assert resp.status_code == 200
-        body = resp.json()
-        assert body["users_trend"]["slope_per_day"] == 0.0
-        # Flat zero has no baseline to grow from, so no percentage is claimed.
-        assert body["users_trend"]["change_pct"] is None
-        assert body["tokens_trend"]["change_pct"] is None

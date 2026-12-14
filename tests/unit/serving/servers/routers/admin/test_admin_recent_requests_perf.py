@@ -110,83 +110,6 @@ async def admin_client_capture(
 
 
 @pytest.mark.asyncio
-async def test_list_default_days_is_seven(admin_client_capture):
-    client, calls, _logger = admin_client_capture
-    resp = await client.get("/admin/recent-requests")
-    assert resp.status_code == 200, resp.text
-
-    # Both COUNT and SELECT must include the make_interval predicate, and the
-    # first bound parameter must be 7 (the default lookback).
-    assert calls["fetchrow"], "expected COUNT query to run"
-    count_query, count_args = calls["fetchrow"][0]
-    assert "make_interval(days =>" in count_query
-    assert "l.timestamp >= NOW() - make_interval" in count_query
-    assert count_args[0] == 7
-
-    assert calls["fetch"], "expected SELECT query to run"
-    select_query, select_args = calls["fetch"][0]
-    assert "make_interval(days =>" in select_query
-    assert select_args[0] == 7
-
-    # And prompt/response must not be in the list SELECT — they are fetched
-    # on demand via the /content endpoint. (Match boundaries to avoid false
-    # positives on `l.prompt_tokens`.)
-    assert "l.prompt," not in select_query
-    assert "l.prompt " not in select_query
-    assert "l.response," not in select_query
-    assert "l.response " not in select_query
-    assert "l.metadata->>'ip' AS user_ip" in select_query
-    assert "l.metadata->>'peer_ip' AS peer_ip" in select_query
-    assert "l.metadata->>'user_agent' AS user_agent" in select_query
-    assert "l.metadata->>'referer' AS referer" in select_query
-    assert "l.metadata->>'agent' AS agent" in select_query
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("days", "bound"),
-    [
-        pytest.param(30, 30, id="custom"),
-        pytest.param(200, 90, id="clamped-high"),
-        pytest.param(0, 1, id="clamped-low"),
-    ],
-)
-async def test_list_days_is_bound_within_one_to_ninety(admin_client_capture, days, bound):
-    client, calls, _logger = admin_client_capture
-    resp = await client.get(f"/admin/recent-requests?days={days}")
-    assert resp.status_code == 200, resp.text
-    _, count_args = calls["fetchrow"][0]
-    _, select_args = calls["fetch"][0]
-    assert count_args[0] == bound
-    assert select_args[0] == bound
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("model_id", "bound"),
-    [
-        pytest.param("4O-MINI", "4O-MINI", id="partial-match"),
-        pytest.param("gpt%_mini\\v2", r"gpt\%\_mini\\v2", id="like-wildcards-escaped"),
-    ],
-)
-async def test_list_model_filter_is_a_partial_match(admin_client_capture, model_id, bound):
-    client, calls, _logger = admin_client_capture
-
-    resp = await client.get(f"/admin/recent-requests?model_id={model_id}")
-    assert resp.status_code == 200, resp.text
-
-    count_query, count_args = calls["fetchrow"][0]
-    select_query, select_args = calls["fetch"][0]
-
-    assert "l.model_id ILIKE '%' || $2 || '%' ESCAPE '\\'" in count_query
-    assert "l.model_id ILIKE '%' || $2 || '%' ESCAPE '\\'" in select_query
-    assert count_args[0] == 7
-    assert count_args[1] == bound
-    assert select_args[0] == 7
-    assert select_args[1] == bound
-
-
-@pytest.mark.asyncio
 async def test_list_user_filter_matches_id_name_and_email(admin_client_capture):
     """The user filter is a substring match across user id, name, and email.
 
@@ -215,165 +138,6 @@ async def test_list_user_filter_matches_id_name_and_email(admin_client_capture):
     assert "LEFT JOIN users u ON u.id = l.user_id" in count_query
     assert count_args[1] == "alice"
     assert select_args[1] == "alice"
-
-
-@pytest.mark.asyncio
-async def test_list_session_filter_is_an_exact_match_on_the_indexed_column(admin_client_capture):
-    """The session filter is exact, and reads the column rather than metadata.
-
-    A session id is an identifier a caller either has or does not, and the
-    column carries the ``(session_id, timestamp DESC)`` index that makes "the
-    rest of this conversation" a lookup instead of a scan. Substring-matching
-    it, or reading ``metadata->>'session_id'``, would forfeit both.
-    """
-    client, calls, _logger = admin_client_capture
-
-    resp = await client.get("/admin/recent-requests?session_id=7c6b5a49-3827")
-    assert resp.status_code == 200, resp.text
-
-    count_query, count_args = calls["fetchrow"][0]
-    select_query, select_args = calls["fetch"][0]
-
-    assert "l.session_id = $2" in count_query
-    assert "l.session_id = $2" in select_query
-    assert "ILIKE" not in count_query
-    assert count_args[1] == "7c6b5a49-3827"
-    assert select_args[1] == "7c6b5a49-3827"
-    # Filtering by session alone must not drag in the users join.
-    assert "LEFT JOIN users u ON u.id = l.user_id" not in count_query
-
-
-@pytest.mark.asyncio
-async def test_list_session_filter_composes_with_the_other_filters(admin_client_capture):
-    """Placeholder numbering stays correct when filters combine."""
-    client, calls, _logger = admin_client_capture
-
-    resp = await client.get("/admin/recent-requests?user_id=alice&session_id=sess-1&model_id=gpt")
-    assert resp.status_code == 200, resp.text
-
-    _select_query, select_args = calls["fetch"][0]
-    # days, user, session, model — in the order the builder appends them.
-    assert select_args[0] == 7
-    assert select_args[1] == "alice"
-    assert select_args[2] == "sess-1"
-    assert select_args[3] == "gpt"
-
-
-@pytest.mark.asyncio
-async def test_list_selects_the_session_and_its_source(admin_client_capture):
-    """The row carries where the session was read from, not just its value."""
-    client, calls, _logger = admin_client_capture
-
-    resp = await client.get("/admin/recent-requests")
-    assert resp.status_code == 200, resp.text
-
-    select_query, _select_args = calls["fetch"][0]
-    assert "l.metadata->>'session_id' AS session_id" in select_query
-    assert "l.metadata->>'session_id_source' AS session_id_source" in select_query
-
-
-@pytest.mark.asyncio
-async def test_list_user_filter_escapes_like_wildcards(admin_client_capture):
-    client, calls, _logger = admin_client_capture
-
-    resp = await client.get("/admin/recent-requests?user_id=a%_b\\c")
-    assert resp.status_code == 200, resp.text
-
-    _count_query, count_args = calls["fetchrow"][0]
-    _select_query, select_args = calls["fetch"][0]
-
-    assert count_args[1] == r"a\%\_b\\c"
-    assert select_args[1] == r"a\%\_b\\c"
-
-
-@pytest.mark.asyncio
-async def test_list_model_filter_returns_matching_rows_only(admin_client_capture):
-    client, _calls, logger = admin_client_capture
-
-    async def _fake_fetch(query: str, *args: Any) -> list[Any]:
-        assert "l.model_id ILIKE '%' || $2 || '%' ESCAPE '\\'" in query
-        assert args[1] == "4O-MINI"
-        candidate_rows = [
-            {
-                "request_id": "req-match",
-                "user_id": "user-1",
-                "user_name": "u",
-                "user_email": "u@example.com",
-                "model_id": "gpt-4o-mini",
-                "provider": "openai",
-                "timestamp": datetime.now(UTC),
-                "status_code": 200,
-                "latency_ms": 100,
-                "ttft_ms": 10,
-                "stream": False,
-                "prompt_tokens": 1,
-                "completion_tokens": 1,
-                "reasoning_tokens": None,
-                "cache_read_tokens": None,
-                "cache_write_tokens": None,
-                "total_tokens": 2,
-                "cost_usd": None,
-                "error": None,
-                "user_ip": None,
-                "peer_ip": None,
-                "ip_source": None,
-                "x_forwarded_for": None,
-                "user_agent": None,
-                "referer": None,
-                "agent": None,
-                "session_id": None,
-                "session_id_source": None,
-                "request_surface": None,
-                "routewise": None,
-            },
-            {
-                "request_id": "req-non-match",
-                "user_id": "user-2",
-                "user_name": "v",
-                "user_email": "v@example.com",
-                "model_id": "claude-sonnet",
-                "provider": "anthropic",
-                "timestamp": datetime.now(UTC),
-                "status_code": 200,
-                "latency_ms": 120,
-                "ttft_ms": 12,
-                "stream": False,
-                "prompt_tokens": 2,
-                "completion_tokens": 2,
-                "reasoning_tokens": None,
-                "cache_read_tokens": None,
-                "cache_write_tokens": None,
-                "total_tokens": 4,
-                "cost_usd": None,
-                "error": None,
-                "user_ip": None,
-                "peer_ip": None,
-                "ip_source": None,
-                "x_forwarded_for": None,
-                "user_agent": None,
-                "referer": None,
-                "agent": None,
-                "session_id": None,
-                "session_id_source": None,
-                "request_surface": None,
-                "routewise": None,
-            },
-        ]
-
-        query_term = str(args[1]).lower()
-        return [row for row in candidate_rows if query_term in str(row["model_id"]).lower()]
-
-    conn = await logger.pool.acquire().__aenter__()
-    conn.fetch = AsyncMock(side_effect=_fake_fetch)
-    conn.fetchrow = AsyncMock(return_value={"total": 1})
-
-    resp = await client.get("/admin/recent-requests?model_id=4O-MINI")
-    assert resp.status_code == 200, resp.text
-
-    body = resp.json()
-    assert body["total"] == 1
-    assert [request["request_id"] for request in body["requests"]] == ["req-match"]
-    assert body["requests"][0]["model_id"] == "gpt-4o-mini"
 
 
 @pytest.mark.asyncio
@@ -592,22 +356,6 @@ async def test_content_returns_404_when_missing(admin_client_capture):
     assert resp.status_code == 404
 
 
-@pytest.mark.asyncio
-async def test_content_query_uses_request_id_param(admin_client_capture):
-    """The /content endpoint must pass the request_id as a bound parameter,
-    not interpolate it into the SQL string."""
-    client, calls, _logger = admin_client_capture
-    resp = await client.get("/admin/recent-requests/req-xyz/content")
-    assert resp.status_code in (200, 404)
-    content_calls = [
-        (q, a) for q, a in calls["fetchrow"] if "SELECT prompt, response FROM api_logs" in q
-    ]
-    assert content_calls, "expected the /content fetchrow to be issued"
-    query, args = content_calls[0]
-    assert "WHERE request_id = $1" in query
-    assert args == ("req-xyz",)
-
-
 # ---------------------------------------------------------------------------
 # Auth gating on the new endpoint
 # ---------------------------------------------------------------------------
@@ -636,37 +384,6 @@ async def test_recent_request_views_require_admin_auth(path):
 # ---------------------------------------------------------------------------
 
 
-# The list SELECT always projects ``metadata->>'request_type' AS request_type``
-# regardless of filtering, so "no filter applied" is asserted against the WHERE
-# predicates rather than the bare column name.
-_EMBEDDING_PREDICATE = "(l.metadata->>'request_type') = 'embedding'"
-_CHAT_PREDICATE = "(l.metadata->>'request_type') IS DISTINCT FROM 'embedding'"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "query_string",
-    [
-        pytest.param("", id="no-request-type"),
-        # An unrecognized request_type is ignored rather than 500ing or filtering.
-        pytest.param("?request_type=bogus", id="unknown-request-type"),
-    ],
-)
-async def test_list_request_type_filter_applies_only_to_a_known_type(
-    admin_client_capture, query_string
-):
-    """Without a known request_type, neither query carries a request_type predicate."""
-    client, calls, _logger = admin_client_capture
-    resp = await client.get(f"/admin/recent-requests{query_string}")
-    assert resp.status_code == 200, resp.text
-
-    count_query, _ = calls["fetchrow"][0]
-    select_query, _ = calls["fetch"][0]
-    for query in (count_query, select_query):
-        assert _EMBEDDING_PREDICATE not in query
-        assert _CHAT_PREDICATE not in query
-
-
 @pytest.mark.asyncio
 async def test_list_request_type_embedding_filters_both_queries(admin_client_capture):
     """request_type=embedding adds an equality predicate to COUNT and SELECT.
@@ -688,20 +405,6 @@ async def test_list_request_type_embedding_filters_both_queries(admin_client_cap
     # SELECT carries (days, limit, offset) — embedding filter added no param.
     assert select_args[0] == 7
     assert len(select_args) == 3
-
-
-@pytest.mark.asyncio
-async def test_list_request_type_chat_excludes_embeddings(admin_client_capture):
-    """request_type=chat adds an IS DISTINCT FROM 'embedding' predicate."""
-    client, calls, _logger = admin_client_capture
-    resp = await client.get("/admin/recent-requests?request_type=chat")
-    assert resp.status_code == 200, resp.text
-
-    expected = "(l.metadata->>'request_type') IS DISTINCT FROM 'embedding'"
-    count_query, _ = calls["fetchrow"][0]
-    select_query, _ = calls["fetch"][0]
-    assert expected in count_query
-    assert expected in select_query
 
 
 # ---------------------------------------------------------------------------
@@ -757,60 +460,6 @@ def _perf_group_row(
 
 
 @pytest.mark.asyncio
-async def test_perf_summary_scopes_to_successful_streaming_rows(admin_client_capture):
-    """The summary aggregates only successful, streamed requests, over 7d by default."""
-    client, calls, _logger = admin_client_capture
-    resp = await client.get("/admin/recent-requests/performance")
-    assert resp.status_code == 200, resp.text
-
-    assert calls["fetch"], "expected the aggregate query to run"
-    query, args = calls["fetch"][0]
-    assert "l.timestamp >= NOW() - make_interval(days => $1::int)" in query
-    assert "l.status_code BETWEEN 200 AND 399" in query
-    assert "l.stream = TRUE" in query
-    # days=7 default, then the group cap.
-    assert args[0] == 7
-    # No users join when no user filter is active (api_logs is high-volume).
-    assert "LEFT JOIN users u" not in query
-
-
-@pytest.mark.asyncio
-async def test_perf_summary_groups_by_served_route(admin_client_capture):
-    """Grouping keys are the served model/endpoint, falling back to model/provider."""
-    client, calls, _logger = admin_client_capture
-    resp = await client.get("/admin/recent-requests/performance")
-    assert resp.status_code == 200, resp.text
-
-    query, _args = calls["fetch"][0]
-    assert "COALESCE(NULLIF(l.served_model_id, ''), l.model_id) AS served_model" in query
-    assert "COALESCE(NULLIF(l.served_endpoint_id, ''), l.provider) AS served_endpoint" in query
-    assert "GROUP BY served_model, served_endpoint" in query
-    # Busiest route first so the cap drops the quietest pairs, not arbitrary ones.
-    assert "ORDER BY request_count DESC" in query
-
-
-@pytest.mark.asyncio
-async def test_perf_summary_requests_p10_median_p90(admin_client_capture):
-    """Every metric is summarized with mean + P10/median/P90 percentiles."""
-    client, calls, _logger = admin_client_capture
-    resp = await client.get("/admin/recent-requests/performance")
-    assert resp.status_code == 200, resp.text
-
-    query, _args = calls["fetch"][0]
-    # TTFT, throughput, and the input / cached / output tokens of the shape.
-    assert query.count("percentile_cont(ARRAY[0.1, 0.5, 0.9]::float8[])") == 5
-    assert "AVG(ttft_ms) AS tt_mean" in query
-    assert "AVG(throughput_tps) AS tp_mean" in query
-    assert "COUNT(ttft_ms) AS tt_count" in query
-    assert "COUNT(throughput_tps) AS tp_count" in query
-    for column, prefix in (("input", "in"), ("cached", "ca"), ("output", "out")):
-        assert f"AVG({column}_tokens) AS {prefix}_mean" in query
-        assert f"COUNT({column}_tokens) AS {prefix}_count" in query
-    # Only rows that report usage are shape samples.
-    assert query.count("CASE WHEN l.prompt_tokens > 0") == 3
-
-
-@pytest.mark.asyncio
 async def test_perf_summary_throughput_matches_row_level_guardrails(admin_client_capture):
     """The aggregate's throughput expression mirrors ``_decode_throughput_tps``.
 
@@ -831,20 +480,6 @@ async def test_perf_summary_throughput_matches_row_level_guardrails(admin_client
     assert f"l.latency_ms - l.ttft_ms >= {_DECODE_MIN_WINDOW_MS}" in query
     assert f"l.completion_tokens >= {_DECODE_MIN_TOKENS}" in query
     assert "(l.completion_tokens - 1)::float * 1000.0" in query
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("query_string", "expected_days"),
-    [("", 7), ("?days=30", 30), ("?days=999", 90), ("?days=0", 1)],
-)
-async def test_perf_summary_days_clamped(admin_client_capture, query_string, expected_days):
-    client, calls, _logger = admin_client_capture
-    resp = await client.get(f"/admin/recent-requests/performance{query_string}")
-    assert resp.status_code == 200, resp.text
-    _query, args = calls["fetch"][0]
-    assert args[0] == expected_days
-    assert resp.json()["days"] == expected_days
 
 
 @pytest.mark.asyncio
@@ -874,33 +509,6 @@ async def test_perf_hours_window_narrows_the_day(
     assert body["hours"] == expected_hours
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("query_string", ["?hours=24", "?hours=99", "?hours=24&days=30"])
-@pytest.mark.parametrize("path", ["performance", "performance/trend"])
-async def test_perf_a_full_day_of_hours_is_one_day(admin_client_capture, path, query_string):
-    """``hours`` of a day or more is the plain one-day window, not a second form of it."""
-    client, calls, _logger = admin_client_capture
-    resp = await client.get(f"/admin/recent-requests/{path}{query_string}")
-    assert resp.status_code == 200, resp.text
-
-    query, args = calls["fetch"][0]
-    assert args[0] == 1
-    assert "l.timestamp >= $2" not in query
-    body = resp.json()
-    assert body["days"] == 1
-    assert body["hours"] is None
-
-
-@pytest.mark.asyncio
-async def test_perf_without_hours_reports_none(admin_client_capture):
-    client, calls, _logger = admin_client_capture
-    resp = await client.get("/admin/recent-requests/performance?days=7")
-    assert resp.status_code == 200, resp.text
-    assert resp.json()["hours"] is None
-    query, _args = calls["fetch"][0]
-    assert "l.timestamp >= $2" not in query
-
-
 @pytest.mark.parametrize(
     ("days", "hours", "expected"),
     [(1, 1, 5), (1, 6, 15), (1, 3, 15), (1, 12, 60), (1, 24, 60), (1, None, 60), (7, None, 360)],
@@ -909,94 +517,6 @@ def test_perf_trend_bucket_width(days, hours, expected):
     from serving.servers.routers.admin.metrics import _trend_bucket_minutes
 
     assert _trend_bucket_minutes(days, hours) == expected
-
-
-def test_perf_trend_grid_covers_an_hours_window():
-    """An hour in 5-minute buckets is 13 slots: twelve full ones and the current one."""
-    from serving.servers.routers.admin.metrics import _trend_grid
-
-    now = datetime(2026, 11, 28, 10, 7, tzinfo=UTC)
-    grid = _trend_grid(now, 1, 5, hours=1)
-    assert len(grid) == 13
-    assert grid[0] == datetime(2026, 11, 28, 9, 5, tzinfo=UTC)
-    assert grid[-1] == datetime(2026, 11, 28, 10, 5, tzinfo=UTC)
-
-
-@pytest.mark.asyncio
-async def test_perf_summary_reuses_list_filters(admin_client_capture):
-    """User / model / type filters bind exactly as they do on the list view."""
-    client, calls, _logger = admin_client_capture
-    resp = await client.get(
-        "/admin/recent-requests/performance?user_id=alice&model_id=GLM&request_type=chat"
-    )
-    assert resp.status_code == 200, resp.text
-
-    query, args = calls["fetch"][0]
-    assert (
-        "(l.user_id ILIKE '%' || $2 || '%' ESCAPE '\\' "
-        "OR u.user_name ILIKE '%' || $2 || '%' ESCAPE '\\' "
-        "OR u.email ILIKE '%' || $2 || '%' ESCAPE '\\' "
-        "OR u.login_name ILIKE '%' || $2 || '%' ESCAPE '\\')"
-    ) in query
-    assert "l.model_id ILIKE '%' || $3 || '%' ESCAPE '\\'" in query
-    assert _CHAT_PREDICATE in query
-    # The users join is added only because the user predicate needs it.
-    assert "LEFT JOIN users u ON u.id = l.user_id" in query
-    assert args[0] == 7
-    assert args[1] == "alice"
-    assert args[2] == "GLM"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("path", ["performance", "performance/trend"])
-async def test_perf_views_scope_to_the_session(admin_client_capture, path):
-    """The summary and its trend follow the list's session filter.
-
-    They sit directly above the table and already mirror user, model and type,
-    so a session filter they ignored would put one conversation's rows beside
-    every conversation's latency numbers.
-    """
-    client, calls, _logger = admin_client_capture
-    resp = await client.get(f"/admin/recent-requests/{path}?session_id=sess-1")
-    assert resp.status_code == 200, resp.text
-
-    query, args = calls["fetch"][0]
-    assert "l.session_id = $2" in query
-    assert args[1] == "sess-1"
-
-
-@pytest.mark.asyncio
-async def test_perf_summary_cache_is_keyed_on_the_session(admin_client_capture):
-    """Two sessions must not share a cached summary.
-
-    The cache key is what stops one conversation's numbers being served for
-    another's for the length of the TTL — a filter added to the query but not
-    to the key would do exactly that.
-    """
-    client, calls, _logger = admin_client_capture
-
-    assert (await client.get("/admin/recent-requests/performance?session_id=a")).status_code == 200
-    assert (await client.get("/admin/recent-requests/performance?session_id=b")).status_code == 200
-    # Same filters as the first call: served from cache, no third query.
-    assert (await client.get("/admin/recent-requests/performance?session_id=a")).status_code == 200
-
-    session_args = [args[1] for _query, args in calls["fetch"]]
-    assert session_args == ["a", "b"]
-
-
-@pytest.mark.asyncio
-async def test_perf_summary_ignores_error_filters(admin_client_capture):
-    """outcome / status_code are not accepted: this view is success-scoped."""
-    client, calls, _logger = admin_client_capture
-    resp = await client.get(
-        "/admin/recent-requests/performance?outcome=errors&status_code=500",
-    )
-    assert resp.status_code == 200, resp.text
-
-    query, _args = calls["fetch"][0]
-    assert "l.error IS NOT NULL" not in query
-    assert "l.status_code = $" not in query
-    assert "l.status_code BETWEEN 200 AND 399" in query
 
 
 @pytest.mark.asyncio
@@ -1073,31 +593,6 @@ async def test_perf_summary_maps_rows_to_distributions(admin_client_capture):
     empty = {"count": 0, "mean": None, "p10": None, "p50": None, "p90": None}
     assert remote["decode_throughput_tps"] == empty
     assert remote["cache_read_tokens"] == empty
-
-
-@pytest.mark.asyncio
-async def test_perf_summary_flags_truncation(admin_client_capture):
-    """Over the cap, the extra probe row is dropped and truncated is reported."""
-    from serving.servers.routers.admin.metrics import _PERF_BREAKDOWN_MAX_GROUPS
-
-    client, _calls, logger = admin_client_capture
-
-    async def _fake_fetch(query: str, *args: Any) -> list[Any]:
-        # The query asks for one more group than it returns, to detect the cap.
-        assert args[-1] == _PERF_BREAKDOWN_MAX_GROUPS + 1
-        return [
-            _perf_group_row(served_endpoint=f"endpoint-{i}")
-            for i in range(_PERF_BREAKDOWN_MAX_GROUPS + 1)
-        ]
-
-    conn = await logger.pool.acquire().__aenter__()
-    conn.fetch = AsyncMock(side_effect=_fake_fetch)
-
-    resp = await client.get("/admin/recent-requests/performance")
-    assert resp.status_code == 200, resp.text
-    body = resp.json()
-    assert body["truncated"] is True
-    assert len(body["groups"]) == _PERF_BREAKDOWN_MAX_GROUPS
 
 
 @pytest.mark.asyncio

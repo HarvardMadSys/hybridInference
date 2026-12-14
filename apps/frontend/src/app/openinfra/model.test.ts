@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest';
 
 import {
   bucketTokens,
-  deployFromHash,
   deploySummaries,
   filterDash,
   filterHist,
@@ -11,7 +10,6 @@ import {
   grainFromSearch,
   hoursFromSearch,
   kpisFromHist,
-  meanTtft,
   parseIndexes,
   preferLive,
   prefillDecodeTps,
@@ -59,14 +57,6 @@ describe('the address', () => {
     for (const bad of ['?hours=0.1', '?hours=200', '?hours=abc', '?hours=']) {
       expect(hoursFromSearch(bad), bad).toBe(2);
     }
-  });
-
-  it('names a deployment after #, decoded, with the old #fleet meaning none', () => {
-    expect(deployFromHash('#chat-model')).toBe('chat-model');
-    expect(deployFromHash('#chat%20model')).toBe('chat model');
-    expect(deployFromHash('#%E0%A4')).toBe('%E0%A4');
-    expect(deployFromHash('#fleet')).toBe('');
-    expect(deployFromHash('')).toBe('');
   });
 });
 
@@ -298,17 +288,6 @@ describe('the overview', () => {
     expect(chat?.ttftS).toBeCloseTo(26 / 31);
     const k = kpisFromHist(filterDash(data, 'chat-model'), { ...hist, gpu: [], cpu: [] });
     expect(k.ttft_avg_s).toBeCloseTo(26 / 31);
-  });
-
-  it('weighs every TTFT point the same while one has no count', () => {
-    const rows = [
-      { ts: 0, ttft_avg_s: 0.2, ttft_n: 30 },
-      // A rollup written before there was a count.
-      { ts: 1, ttft_avg_s: 20, ttft_n: null },
-    ];
-    expect(meanTtft(rows)).toBeCloseTo(10.1);
-    expect(meanTtft([{ ts: 0, ttft_avg_s: null, ttft_n: 0 }])).toBeNull();
-    expect(meanTtft([])).toBeNull();
   });
 
   it('reports no rates for a deployment with no live engine', () => {

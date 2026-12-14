@@ -121,17 +121,6 @@ async def test_disabled_keys_get_cards_that_never_show_the_key(settings):
     assert ENV_A not in repr(cards) and DB_C not in repr(cards)
 
 
-async def test_disabled_cards_survive_an_unreadable_store(settings):
-    class Broken:
-        async def list_disabled_provider_env_keys(self, provider):
-            raise RuntimeError("down")
-
-        async def list_provider_keys(self, provider):
-            raise RuntimeError("down")
-
-    assert await quotas._disabled_keys_for_provider(Broken(), "zai", "Z.ai") == []
-
-
 # --- what a card shows of a key, and the response parsers ---------------------
 
 

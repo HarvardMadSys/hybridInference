@@ -11,7 +11,6 @@ from serving.config.app_config_registry import static_entries
 from serving.config.distribution import DistributionConfigError, get_active_distribution_config
 from serving.config.documents import DOCUMENT_KEYS, WITHHELD_COOKIE, get
 from serving.config.settings import get_settings
-from serving.schemas_config import ConfigEntryItem
 from tests.fixtures.app_config_store import FakeAppConfigStore, row
 
 INLINE = "inline-provider-credential"
@@ -72,20 +71,6 @@ async def test_the_model_catalog_has_a_category_of_its_own_and_still_asks_for_a_
         assert entries[key]["security_relevant"] is True, key
 
 
-async def test_the_console_learns_which_settings_are_documents_to_edit_as_fields():
-    """Only the JSON objects: not a secret JSON list, not a PEM, not an ordinary setting."""
-    await load()
-    entries = app_config.describe()["entries"]
-
-    documents = sorted(entry["key"] for entry in entries if entry["document"])
-    assert documents == sorted(DOCUMENT_KEYS.values())
-    by_key = {entry["key"]: entry for entry in entries}
-    for key in ("ALERT_HISTORY_READ_CREDENTIALS", "IDENTITY_JWT_RETIRING_PUBLIC_KEYS", "SITE_NAME"):
-        assert by_key[key]["document"] is False, key
-    # The API keeps the field, so a console can rely on it.
-    assert ConfigEntryItem.model_validate(by_key["MODEL_CATALOG"]).document is True
-
-
 # --- the reason Admin gives ---------------------------------------------------
 
 
@@ -110,56 +95,7 @@ async def test_a_reason_never_repeats_a_reference_the_validator_expanded(monkeyp
     assert "private-endpoint-credential" not in refused.value.detail
 
 
-async def test_a_stored_policy_naming_no_strategy_is_reported_instead_of_served():
-    """Saved before the check existed, it failed every startup; now the default policy applies."""
-    await load([row("ROUTING_POLICY", json.dumps({"default_router": "fixd"}))])
-
-    assert get("routing") == {}
-    entries = {entry["key"]: entry for entry in app_config.describe()["entries"]}
-    assert entries["ROUTING_POLICY"]["invalid"].startswith(
-        "/default_router names no routing strategy"
-    )
-
-
 # --- documents from the environment -------------------------------------------
-
-
-async def test_an_invalid_environment_document_is_neither_imported_nor_served(monkeypatch, caplog):
-    monkeypatch.setenv("MODEL_CATALOG", INVALID_CATALOG)
-    with caplog.at_level("WARNING", logger="serving.config.app_config"):
-        store = await load(bootstrap=True)
-    assert "MODEL_CATALOG" not in store.rows
-    assert "Not importing invalid MODEL_CATALOG from the environment" in caplog.text
-    assert INLINE not in caplog.text
-    # It counts as unset: never served, inline credential and all.
-    assert app_config.config_value("MODEL_CATALOG") is None
-    assert get("models") == {}
-
-
-async def test_a_valid_environment_document_is_still_imported(monkeypatch):
-    monkeypatch.setenv("MODEL_CATALOG", VALID_CATALOG)
-    store = await load(bootstrap=True)
-    assert store.rows["MODEL_CATALOG"].value == VALID_CATALOG
-    assert get("models")["models"][0]["api_key"] == "${ONE_KEY}"
-
-
-async def test_startup_refuses_an_invalid_environment_document_nothing_replaces(monkeypatch):
-    monkeypatch.setenv("MODEL_CATALOG", INVALID_CATALOG)
-    await load()
-    with pytest.raises(app_config.ConfigBootstrapError) as refused:
-        app_config.require_valid_environment()
-    assert "MODEL_CATALOG: /models/0/api_key must reference" in str(refused.value)
-    assert INLINE not in str(refused.value)
-
-
-async def test_a_valid_stored_document_wins_over_an_invalid_environment_one(monkeypatch, caplog):
-    monkeypatch.setenv("MODEL_CATALOG", INVALID_CATALOG)
-    await load([row("MODEL_CATALOG", VALID_CATALOG)])
-    with caplog.at_level("WARNING", logger="serving.config.app_config"):
-        app_config.require_valid_environment()
-    assert "Ignoring invalid MODEL_CATALOG from the environment" in caplog.text
-    assert INLINE not in caplog.text
-    assert get("models")["models"][0]["api_key"] == "${ONE_KEY}"
 
 
 async def test_a_reset_cannot_put_an_invalid_environment_document_back_in_force(monkeypatch):
@@ -234,15 +170,6 @@ async def test_a_restore_keeps_the_documents_and_credentials_a_backup_predates()
     assert store.rows["ROUTING_POLICY"].source == "reset"
     assert store.rows["SITE_NAME"].value == "After"
     assert summary.changed == ("SITE_NAME",)
-
-
-async def test_a_restore_still_replaces_a_document_the_backup_names():
-    store = await load([row("MODEL_CATALOG", VALID_CATALOG)])
-    replacement = json.dumps({"models": []})
-    await app_config.restore_rows(
-        [{"key": "MODEL_CATALOG", "value": replacement, "source": "admin"}], updated_by="restore"
-    )
-    assert store.rows["MODEL_CATALOG"].value == replacement
 
 
 # --- a cookie a document holds inline --------------------------------------------

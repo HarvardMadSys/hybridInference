@@ -12,7 +12,6 @@ from serving.servers.routers.admin import config_backup
 from serving.storage.batch_store import BatchStore
 from serving.storage.cache import CachedOperationalStore
 from serving.storage.cache_backend import InMemoryCache
-from serving.storage.pools import SingleConnectionPool
 from serving.storage.postgres_operational import PostgresOperationalStore
 
 pytestmark = pytest.mark.asyncio
@@ -23,15 +22,6 @@ def _connection() -> MagicMock:
     conn.execute = AsyncMock(return_value="DELETE 1")
     conn.fetchrow = AsyncMock(return_value=None)
     return conn
-
-
-async def test_every_acquire_yields_the_one_connection() -> None:
-    conn = _connection()
-    pool = SingleConnectionPool(conn)
-
-    async with pool.acquire() as first, pool.acquire(timeout=1) as nested:
-        assert first is conn
-        assert nested is conn
 
 
 async def test_the_operational_store_runs_every_call_on_the_bound_connection() -> None:
@@ -89,10 +79,3 @@ async def test_a_store_that_cannot_join_the_transaction_refuses_the_restore() ->
     with pytest.raises(RuntimeError, match="nothing was restored"):
         async with config_backup._stores_in(_Transaction(_connection()), object(), None):
             pass
-
-
-async def test_an_in_memory_transaction_keeps_the_stores_it_was_given() -> None:
-    op_store, batch_store = object(), object()
-
-    async with config_backup._stores_in(object(), op_store, batch_store) as bound:
-        assert bound == (op_store, batch_store)

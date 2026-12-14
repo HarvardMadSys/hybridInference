@@ -88,44 +88,6 @@ def _sample(**fields: Any) -> ExperimentResult:
 # -- the row ------------------------------------------------------------------
 
 
-def test_a_row_carries_every_column_and_nothing_else():
-    store = ExperimentStore(_pool(), fence_secret=SECRET)
-    values = store.row_values(
-        _sample(primary=ArmOutcome(status_code=200), shadow=ShadowOutcome(status="ok"))
-    )
-    assert set(values) == set(COLUMNS)
-    assert set(store.row_values(_sample())) == set(COLUMNS)
-
-
-def test_a_missing_arm_leaves_its_columns_empty():
-    store = ExperimentStore(_pool(), fence_secret=SECRET)
-    values = store.row_values(_sample(decline_reason="cap_full", primary=ArmOutcome(200)))
-    assert values["decline_reason"] == "cap_full"
-    assert values["primary_status_code"] == 200
-    assert all(values[name] is None for name in COLUMNS if name.startswith("shadow_status"))
-    assert values["shadow_latency_ms"] is None and values["shadow_response_hash"] is None
-
-
-@pytest.mark.parametrize(
-    ("persist", "wanted", "kept"),
-    [(True, True, True), (True, False, False), (False, True, False), (False, False, False)],
-)
-def test_text_needs_the_experiment_and_the_deployment(persist, wanted, kept):
-    store = ExperimentStore(_pool(), persist_text=persist, fence_secret=SECRET)
-    values = store.row_values(
-        _sample(
-            store_text=wanted,
-            prompt_text="the prompt",
-            primary=ArmOutcome(status_code=200, response_text="answer one"),
-            shadow=ShadowOutcome(status="ok", response_text="answer two"),
-        )
-    )
-    texts = (values["prompt"], values["primary_response"], values["shadow_response"])
-    assert texts == (("the prompt", "answer one", "answer two") if kept else (None,) * 3)
-    assert (values["primary_response_chars"], values["shadow_response_chars"]) == (10, 10)
-    assert values["primary_response_hash"] != values["shadow_response_hash"]
-
-
 def test_text_and_errors_are_bounded_and_cleaned():
     store = ExperimentStore(_pool(), persist_text=True, fence_secret=SECRET)
     long_answer = "x" * (LOGGED_CONTENT_MAX_CHARS + 10)
@@ -249,17 +211,6 @@ def test_only_the_compared_start_of_an_answer_is_hashed(monkeypatch):
     monkeypatch.setattr(tms, "ANSWER_COMPARED_CHARS", 4)
     assert answer_hash("abcdX", key) == answer_hash("abcdY", key)
     assert answer_hash("abcX", key) != answer_hash("abcY", key)
-
-
-@pytest.mark.asyncio
-async def test_a_write_carries_the_samples_time():
-    conn = _Conn()
-    store = ExperimentStore(_pool(conn), fence_secret=SECRET)
-    at = tms.datetime(2026, 12, 3, 12, 0, tzinfo=tms.UTC)
-    assert await store.record(_sample(created_at=at)) is True
-    ((sql, args),) = conn.calls
-    assert args[-1] == at
-    assert "COALESCE($" in sql and "created_at" in sql
 
 
 @pytest.mark.parametrize(

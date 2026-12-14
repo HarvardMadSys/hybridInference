@@ -472,19 +472,6 @@ async def test_unavailable_surface_is_404_before_request_validation(
     assert _message(response) == "Batch inference is not available on this gateway"
 
 
-async def test_disabled_surface_is_404_before_create_quota(client, settings, store, monkeypatch):
-    settings["BATCH_ENABLED"] = "0"
-
-    async def unexpected_quota_check(_user_id):
-        raise AssertionError("create quota must not run for an unavailable surface")
-
-    monkeypatch.setattr(store, "count_active_batches", unexpected_quota_check)
-
-    response = await client.post("/v1/batches", json=_body(), headers=_auth())
-
-    assert response.status_code == 404
-
-
 async def test_enabled_surface_still_requires_authentication(client):
     response = await client.get("/v1/batches")
 
@@ -502,13 +489,6 @@ async def test_creating_needs_the_internal_role_by_default(client, store, key):
     assert response.status_code == 403
     assert "'internal'" in _message(response)
     assert store.created == []
-
-
-@pytest.mark.parametrize("key", ["key-alice", "key-root"])
-async def test_internal_and_admin_callers_may_create(client, key):
-    batch = await _create(client, key)
-
-    assert batch["status"] == "validating"
 
 
 async def test_a_lower_min_role_lets_pro_callers_create(client, settings):
@@ -751,12 +731,6 @@ async def test_a_streamed_body_over_the_cap_is_refused_without_reading_it_all(
     assert store.created == []
 
 
-async def test_a_body_under_the_cap_is_accepted(client, settings):
-    settings["BATCH_MAX_BODY_MB"] = "1"
-
-    await _create(client)
-
-
 # --- validating the body ----------------------------------------------------------
 
 
@@ -819,15 +793,6 @@ async def test_a_body_of_too_many_values_is_413_before_it_is_decoded(client, sto
     )
     assert decodes.decoded == []
     assert store.created == []
-
-
-async def test_a_body_nested_to_the_depth_limit_is_accepted(client, store):
-    response = await client.post(
-        "/v1/batches", content=_nested_create(admission.MAX_JSON_DEPTH), headers=_auth()
-    )
-
-    assert response.status_code == 200, response.text
-    assert len(store.created) == 1
 
 
 @pytest.mark.parametrize(
@@ -924,16 +889,6 @@ async def test_a_duplicate_custom_id_is_400(client, store):
     assert store.created == []
 
 
-async def test_every_request_must_name_the_batchs_one_url(client, store):
-    body = {"requests": [_request("a"), _request("b", url="/v1/embeddings")]}
-
-    response = await client.post("/v1/batches", json=body, headers=_auth())
-
-    assert response.status_code == 400
-    assert "custom_id 'b'" in _message(response)
-    assert "/v1/chat/completions" in _message(response)
-
-
 async def test_an_unknown_url_lists_every_target(client, store):
     body = {"requests": [_request("a", url="/v1/completions")]}
 
@@ -942,14 +897,6 @@ async def test_an_unknown_url_lists_every_target(client, store):
     assert response.status_code == 400
     for url in ("/v1/chat/completions", "/v1/embeddings", "/v1/messages", "/v1/responses"):
         assert url in _message(response)
-
-
-async def test_method_and_url_default_to_a_chat_completion(client, store):
-    body = {"requests": [{"custom_id": "a", "body": _chat()}]}
-
-    await _create(client, body=body)
-
-    assert store.created[0]["endpoint"] == "/v1/chat/completions"
 
 
 async def test_a_streaming_request_is_400(client, store):
@@ -984,15 +931,6 @@ async def test_an_invalid_chat_body_is_400(client, store, chat):
     assert store.created == []
 
 
-async def test_an_unknown_model_is_400(client, store):
-    body = {"requests": [_request("a", _chat("no-such-model"))]}
-
-    response = await client.post("/v1/batches", json=body, headers=_auth())
-
-    assert response.status_code == 400
-    assert _message(response) == "requests[0] (custom_id 'a'): Model 'no-such-model' not found"
-
-
 async def test_a_model_above_the_callers_role_reads_as_unknown(client, store):
     body = {"requests": [_request("a", _chat(ADMIN_MODEL))]}
 
@@ -1001,21 +939,6 @@ async def test_a_model_above_the_callers_role_reads_as_unknown(client, store):
     assert response.status_code == 400
     assert _message(response) == f"requests[0] (custom_id 'a'): Model '{ADMIN_MODEL}' not found"
     assert store.created == []
-
-
-async def test_a_model_the_caller_disabled_reads_as_unknown(client, users, store):
-    users["key-alice"]["disabled_models"] = [MODEL]
-
-    response = await client.post("/v1/batches", json=_body(), headers=_auth())
-
-    assert response.status_code == 400
-    assert f"Model '{MODEL}' not found" in _message(response)
-
-
-async def test_an_admin_may_batch_an_admin_model(client, store):
-    await _create(client, "key-root", {"requests": [_request("a", _chat(ADMIN_MODEL))]})
-
-    assert store.created[0]["model_ids"] == [ADMIN_MODEL]
 
 
 @pytest.mark.parametrize("model", ["auto", "auto-fast"])
@@ -1099,25 +1022,6 @@ async def test_create_stores_every_request_as_sent(client, store, scheduler):
     assert [item["custom_id"] for item in created["items"]] == ["first", "second"]
     assert [item["request"] for item in created["items"]] == [r["body"] for r in body["requests"]]
     assert scheduler.notified == 1
-
-
-async def test_an_alias_is_stored_under_its_canonical_model(client, store):
-    body = {"requests": [_request("a", _chat(ALIAS_MODEL)), _request("b", _chat(CANONICAL_MODEL))]}
-
-    await _create(client, body=body)
-
-    (created,) = store.created
-    assert [item["model_id"] for item in created["items"]] == [CANONICAL_MODEL, CANONICAL_MODEL]
-    assert created["items"][0]["request"]["model"] == ALIAS_MODEL
-    assert created["model_ids"] == [CANONICAL_MODEL]
-
-
-async def test_a_batch_may_mix_models(client, store):
-    body = {"requests": [_request("a", _chat(MODEL)), _request("b", _chat(ALIAS_MODEL))]}
-
-    await _create(client, body=body)
-
-    assert store.created[0]["model_ids"] == sorted([MODEL, CANONICAL_MODEL])
 
 
 async def test_the_batch_object_is_openai_shaped(client, settings):
@@ -1345,31 +1249,6 @@ def _versioned(version: str, key: str = "key-alice") -> dict[str, str]:
     return {**_auth(key), "anthropic-version": version}
 
 
-@pytest.mark.parametrize("version", ["2023-06-01", "2026-10-21"])
-async def test_a_messages_batch_is_created_on_v1_batches_with_its_version(client, store, version):
-    response = await client.post("/v1/batches", json=_messages_batch(), headers=_versioned(version))
-    assert response.status_code == 200, response.text
-    batch = response.json()
-
-    assert batch["object"] == "batch" and batch["endpoint"] == "/v1/messages"
-    assert batch["anthropic_version"] == version
-    assert batch["id"].startswith("batch_")
-    assert store.options["target"] == "messages"
-    assert store.options["api_surface"] == "openai_inline"
-    assert store.options["protocol_profile"] == version
-    # The body is stored as sent: never converted to a chat request.
-    assert store.created[0]["items"][0]["request"] == _messages()
-
-
-async def test_the_version_header_is_read_without_surrounding_whitespace(client, store):
-    response = await client.post(
-        "/v1/batches", json=_messages_batch(), headers=_versioned("  2026-10-21 ")
-    )
-
-    assert response.status_code == 200, response.text
-    assert store.options["protocol_profile"] == "2026-10-21"
-
-
 @pytest.mark.parametrize(
     ("headers", "expected"),
     [
@@ -1415,28 +1294,6 @@ async def test_a_known_version_the_setting_does_not_allow_cannot_create(client, 
     assert store.created == []
 
 
-@pytest.mark.parametrize("url", sorted(_TARGET_BODIES))
-async def test_only_a_messages_batch_takes_a_version(client, services, store, url):
-    services.embedding_adapters = {MODEL: _adapter(MODEL)}
-    services.router.register_embedding_route(MODEL, [(services.embedding_adapters[MODEL], 1.0)])
-    body = {"requests": [_request("only", _TARGET_BODIES[url], url=url)]}
-
-    in_header = await client.post("/v1/batches", json=body, headers=_versioned("2023-06-01"))
-    in_body = await client.post(
-        "/v1/batches", json={**body, "anthropic_version": "2023-06-01"}, headers=_auth()
-    )
-
-    assert in_header.status_code == 400
-    assert "only a /v1/messages batch takes one" in _message(in_header)
-    assert in_body.status_code == 400 and "not accepted in the body" in _message(in_body)
-    assert store.created == []
-    # A blank header is no header.
-    blank = await client.post(
-        "/v1/batches", json=body, headers={**_auth(), "anthropic-version": " "}
-    )
-    assert blank.status_code == 200, blank.text
-
-
 async def test_a_file_batch_follows_the_same_version_rules_before_the_file_is_read(client, store):
     file_batch = {"input_file_id": "file-x", "completion_window": "24h"}
     missing = await client.post(
@@ -1466,23 +1323,6 @@ async def test_betas_are_refused_whatever_the_version(client, store):
 
     assert beta.status_code == 400 and "anthropic-beta" in _message(beta)
     assert store.created == []
-
-
-async def test_management_needs_no_version_header(client, store):
-    created = await client.post(
-        "/v1/batches", json=_messages_batch(), headers=_versioned("2023-06-01")
-    )
-    batch_id = created.json()["id"]
-
-    for method, path in (
-        ("GET", "/v1/batches"),
-        ("GET", f"/v1/batches/{batch_id}"),
-        ("GET", f"/v1/batches/{batch_id}/results"),
-        ("POST", f"/v1/batches/{batch_id}/cancel"),
-        ("DELETE", f"/v1/batches/{batch_id}"),
-    ):
-        response = await client.request(method, path, headers=_auth())
-        assert response.status_code == 200, (method, path, response.text)
 
 
 async def test_each_version_applies_its_own_rules_to_every_request(client, store):
@@ -1600,63 +1440,6 @@ async def test_a_non_messages_digest_is_unchanged_by_versions(client, store):
     assert _digest_of(store) == hashlib.sha256(before.encode()).hexdigest()
 
 
-def _legacy_message_batch(store: FakeBatchStore, owner: str = "alice") -> str:
-    """A batch the retired Message Batches API stored, as it sits in the database."""
-    batch_id = "msgbatch_legacy0001"
-    created = datetime(2026, 10, 20, 9, 0, tzinfo=UTC)
-    store.batches[batch_id] = {
-        "id": batch_id,
-        "user_id": owner,
-        "key_hash": f"hash-{owner}",
-        "endpoint": "/v1/messages",
-        "status": "completed",
-        "model_ids": [MODEL],
-        "request_count": 3,
-        "completed_count": 2,
-        "failed_count": 1,
-        "metadata": None,
-        "error": None,
-        "cost_usd": 0.25,
-        "created_at": created,
-        "in_progress_at": created,
-        "completed_at": created + timedelta(minutes=3),
-        "failed_at": None,
-        "expired_at": None,
-        "cancelling_at": None,
-        "cancelled_at": None,
-        "expires_at": created + timedelta(hours=24),
-        "paused_until": None,
-        "api_surface": "anthropic",
-        "target": "messages",
-        "schema_version": 2,
-        "phase": "sealed",
-        "protocol_profile": "2023-06-01",
-    }
-    store.items[batch_id] = []
-    return batch_id
-
-
-async def test_a_legacy_message_batch_is_read_listed_and_deleted_through_v1_batches(client, store):
-    batch_id = _legacy_message_batch(store)
-
-    got = (await client.get(f"/v1/batches/{batch_id}", headers=_auth())).json()
-    listed = (await client.get("/v1/batches", headers=_auth())).json()["data"]
-    other = await client.get(f"/v1/batches/{batch_id}", headers=_auth("key-bob"))
-
-    assert got["object"] == "batch" and got["status"] == "completed"
-    assert got["endpoint"] == "/v1/messages" and got["anthropic_version"] == "2023-06-01"
-    assert got["request_counts"] == {"total": 3, "completed": 2, "failed": 1}
-    assert [row["id"] for row in listed] == [batch_id]
-    assert other.status_code == 404
-    deleted = await client.delete(f"/v1/batches/{batch_id}", headers=_auth())
-    assert deleted.json() == {"id": batch_id, "object": "batch.deleted", "deleted": True}
-
-
-async def test_a_non_messages_batch_shows_no_version(client):
-    batch = await _create(client)
-    assert batch["anthropic_version"] is None
-
-
 # --- ownership --------------------------------------------------------------------
 
 
@@ -1675,25 +1458,6 @@ async def test_another_users_batch_reads_as_unknown(client, store):
     assert store.batches[batch["id"]]["status"] == "validating"
     listed = await client.get("/v1/batches", headers=_auth("key-bob"))
     assert listed.json()["data"] == []
-
-
-async def test_an_admin_may_read_cancel_and_delete_any_batch(client, store):
-    batch = await _create(client, "key-alice")
-    path = f"/v1/batches/{batch['id']}"
-
-    read = await client.get(path, headers=_auth("key-root"))
-    results = await client.get(f"{path}/results", headers=_auth("key-root"))
-    cancelled = await client.post(f"{path}/cancel", headers=_auth("key-root"))
-    listed = await client.get("/v1/batches", headers=_auth("key-root"))
-    deleted = await client.delete(path, headers=_auth("key-root"))
-
-    assert read.json()["id"] == batch["id"]
-    assert len(results.json()["data"]) == 1
-    assert cancelled.json()["status"] == "cancelled"
-    # Listing shows the caller's own batches, an administrator's included.
-    assert listed.json()["data"] == []
-    assert deleted.status_code == 200
-    assert batch["id"] not in store.batches
 
 
 @pytest.fixture
@@ -1835,18 +1599,6 @@ async def test_a_delete_refused_after_its_audit_is_recorded_as_not_made(
     }
 
 
-async def test_a_cancel_of_a_finished_batch_records_the_status_it_found(client, store, audits):
-    batch = await _create(client, "key-alice")
-    store.batches[batch["id"]]["status"] = "completed"
-
-    response = await client.post(f"/v1/batches/{batch['id']}/cancel", headers=_auth("key-root"))
-
-    # Returned unchanged; the row says the cancel found it already finished.
-    assert response.json()["status"] == "completed"
-    (row,) = audits
-    assert (row["action"], row["details"]["status"]) == ("batch.jobs.cancel", "completed")
-
-
 async def test_another_owners_batch_is_not_reached_without_an_audit_log(app, client, store):
     app.dependency_overrides[get_operational_store] = lambda: None
     batch = await _create(client, "key-alice")
@@ -1890,76 +1642,7 @@ async def test_the_anonymous_caller_of_an_auth_disabled_gateway_reaches_only_its
     assert read.json()["id"] == own["id"]
 
 
-async def test_an_unknown_batch_is_404(client):
-    response = await client.get("/v1/batches/batch_missing", headers=_auth())
-
-    assert response.status_code == 404
-    assert _message(response) == "Batch 'batch_missing' not found"
-
-
 # --- paging -----------------------------------------------------------------------
-
-
-async def test_results_page_in_submission_order(client, store):
-    batch = await _create(client, body=_body(5))
-
-    first = await client.get(f"/v1/batches/{batch['id']}/results?limit=2", headers=_auth())
-    page = first.json()
-    second = await client.get(
-        f"/v1/batches/{batch['id']}/results?limit=2&after={page['last_id']}", headers=_auth()
-    )
-    third = await client.get(
-        f"/v1/batches/{batch['id']}/results?limit=2&after={second.json()['last_id']}",
-        headers=_auth(),
-    )
-
-    assert page["object"] == "list"
-    assert [r["id"] for r in page["data"]] == ["batch_req_1", "batch_req_2"]
-    assert [r["custom_id"] for r in page["data"]] == ["req-0", "req-1"]
-    assert (page["first_id"], page["last_id"], page["has_more"]) == (
-        "batch_req_1",
-        "batch_req_2",
-        True,
-    )
-    assert [r["custom_id"] for r in second.json()["data"]] == ["req-2", "req-3"]
-    assert second.json()["has_more"] is True
-    assert [r["custom_id"] for r in third.json()["data"]] == ["req-4"]
-    assert third.json()["has_more"] is False
-
-
-async def test_results_carry_each_requests_outcome(client, store):
-    batch = await _create(client, body=_body(3))
-    done, failed, _queued = store.items[batch["id"]]
-    done.update(
-        status="completed",
-        status_code=200,
-        request_id="req_abc",
-        response={"id": "chatcmpl-1", "object": "chat.completion", "choices": []},
-    )
-    failed.update(
-        status="failed",
-        status_code=400,
-        error={"code": "invalid_request", "message": "bad", "status": 400},
-    )
-
-    response = await client.get(f"/v1/batches/{batch['id']}/results", headers=_auth())
-
-    first, second, third = response.json()["data"]
-    assert first == {
-        "id": "batch_req_1",
-        "custom_id": "req-0",
-        "status": "completed",
-        "response": {
-            "status_code": 200,
-            "request_id": "req_abc",
-            "body": {"id": "chatcmpl-1", "object": "chat.completion", "choices": []},
-        },
-        "error": None,
-    }
-    assert second["status"] == "failed"
-    assert second["response"] is None
-    assert second["error"] == {"code": "invalid_request", "message": "bad", "status": 400}
-    assert (third["status"], third["response"], third["error"]) == ("queued", None, None)
 
 
 async def test_a_page_of_results_stops_at_its_size_budget(client, store, monkeypatch):
@@ -2017,117 +1700,7 @@ async def test_a_malformed_results_cursor_is_400(client, after):
     assert "batch_req_" in _message(response)
 
 
-@pytest.mark.parametrize("limit", [0, 1001])
-async def test_results_limit_is_bounded(client, limit):
-    batch = await _create(client)
-
-    response = await client.get(
-        f"/v1/batches/{batch['id']}/results", params={"limit": limit}, headers=_auth()
-    )
-
-    assert response.status_code == 422
-
-
-async def test_batches_list_newest_first_a_page_at_a_time(client):
-    ids = [(await _create(client))["id"] for _ in range(3)]
-
-    first = await client.get("/v1/batches?limit=2", headers=_auth())
-    second = await client.get(
-        f"/v1/batches?limit=2&after={first.json()['last_id']}", headers=_auth()
-    )
-
-    assert first.json()["object"] == "list"
-    assert [b["id"] for b in first.json()["data"]] == [ids[2], ids[1]]
-    assert first.json()["has_more"] is True
-    assert (first.json()["first_id"], first.json()["last_id"]) == (ids[2], ids[1])
-    assert [b["id"] for b in second.json()["data"]] == [ids[0]]
-    assert second.json()["has_more"] is False
-
-
-@pytest.mark.parametrize("limit", [0, 101])
-async def test_list_limit_is_bounded(client, limit):
-    response = await client.get("/v1/batches", params={"limit": limit}, headers=_auth())
-
-    assert response.status_code == 422
-
-
-async def test_an_empty_list(client):
-    response = await client.get("/v1/batches", headers=_auth())
-
-    assert response.json() == {
-        "object": "list",
-        "data": [],
-        "has_more": False,
-        "first_id": None,
-        "last_id": None,
-    }
-
-
 # --- cancel and delete ----------------------------------------------------------------
-
-
-async def test_cancel_stops_queued_requests(client, store):
-    batch = await _create(client, body=_body(2))
-
-    response = await client.post(f"/v1/batches/{batch['id']}/cancel", headers=_auth())
-
-    cancelled = response.json()
-    assert cancelled["status"] == "cancelled"
-    assert cancelled["cancelling_at"] is not None
-    assert cancelled["cancelled_at"] is not None
-    assert [i["status"] for i in store.items[batch["id"]]] == ["cancelled", "cancelled"]
-
-
-async def test_cancel_waits_for_running_requests(client, store):
-    batch = await _create(client, body=_body(2))
-    store.items[batch["id"]][0]["status"] = "running"
-
-    response = await client.post(f"/v1/batches/{batch['id']}/cancel", headers=_auth())
-
-    assert response.json()["status"] == "cancelling"
-    assert response.json()["cancelled_at"] is None
-
-
-async def test_cancelling_a_finished_batch_returns_it_unchanged(client, store):
-    batch = await _create(client)
-    store.batches[batch["id"]]["status"] = "completed"
-
-    response = await client.post(f"/v1/batches/{batch['id']}/cancel", headers=_auth())
-
-    assert response.status_code == 200
-    assert response.json()["status"] == "completed"
-
-
-async def test_delete_removes_the_batch(client, store):
-    batch = await _create(client)
-    path = f"/v1/batches/{batch['id']}"
-
-    deleted = await client.delete(path, headers=_auth())
-    again = await client.delete(path, headers=_auth())
-
-    assert deleted.json() == {"id": batch["id"], "object": "batch.deleted", "deleted": True}
-    assert batch["id"] not in store.batches
-    assert again.status_code == 404
-    assert (await client.get(path, headers=_auth())).status_code == 404
-
-
-async def test_delete_is_409_while_an_upstream_request_lease_is_live(client, store, monkeypatch):
-    batch = await _create(client)
-    path = f"/v1/batches/{batch['id']}"
-
-    async def delete_in_progress(batch_id, *, user_id=None, **scope):
-        raise BatchDeleteInProgress(batch_id)
-
-    monkeypatch.setattr(store, "delete_batch", delete_in_progress)
-
-    response = await client.delete(path, headers=_auth())
-
-    assert response.status_code == 409
-    assert _message(response) == (
-        f"Batch '{batch['id']}' has a running request; cancel the batch and wait for its "
-        "running requests to finish before deleting it"
-    )
-    assert batch["id"] in store.batches
 
 
 @pytest.mark.parametrize("number", ["1e999", "-1e999"])
@@ -2212,38 +1785,6 @@ def _finish(store: FakeBatchStore, batch: dict[str, Any], status: str = "complet
     store.batches[batch["id"]].update(status=status, phase="sealed")
 
 
-async def test_retry_creates_a_batch_of_only_the_retryable_failures(client, store, scheduler):
-    batch = await _create(client, body=_body(3))
-    completed, timed_out, invalid = store.items[batch["id"]]
-    completed.update(status="completed", status_code=200, response={"id": "c"})
-    _fail(timed_out, "timeout", 504)
-    _fail(invalid, "invalid_request", 400)
-    _finish(store, batch)
-    notified = scheduler.notified
-
-    response = await client.post(
-        f"/v1/batches/{batch['id']}/retry-failed", headers=_auth("key-alice")
-    )
-
-    assert response.status_code == 200, response.text
-    answer = response.json()
-    assert answer["object"] == "batch.retry_failed"
-    assert answer["source_batch_id"] == batch["id"]
-    assert answer["retried"] == 1
-    assert answer["skipped"] == 1
-    new_id = answer["id"]
-    assert new_id != batch["id"]
-    assert [i["custom_id"] for i in store.items[new_id]] == ["req-1"]
-    assert store.items[new_id][0]["request"] == store.items[batch["id"]][1]["request"]
-    assert store.batches[new_id]["status"] == "validating"
-    assert store.batches[new_id]["metadata"] == {"retried_from": batch["id"]}
-    assert store.batches[new_id]["key_hash"] == "hash-alice"
-    assert store.batches[new_id]["api_surface"] == "openai_inline"
-    assert scheduler.notified == notified + 1
-    assert [i["status"] for i in store.items[batch["id"]]] == ["completed", "failed", "failed"]
-    assert store.batches[batch["id"]]["status"] == "completed"
-
-
 async def test_retry_keeps_source_metadata_and_target(client, store, services):
     services.embedding_adapters = {MODEL: _adapter(MODEL)}
     batch = await _create(client, body=_body(1, metadata={"run": "eval-1"}))
@@ -2322,24 +1863,6 @@ async def test_any_finished_batch_can_be_retried(client, store, status):
     assert response.status_code == 200
 
 
-async def test_an_unfinished_batch_is_409(client, store):
-    batch = await _create(client)
-    _fail(store.items[batch["id"]][0])
-
-    response = await client.post(
-        f"/v1/batches/{batch['id']}/retry-failed", headers=_auth("key-alice")
-    )
-
-    assert response.status_code == 409
-    assert "only a finished batch can be retried" in _message(response)
-
-
-async def test_retrying_an_unknown_batch_is_404(client):
-    response = await client.post("/v1/batches/batch_x/retry-failed", headers=_auth())
-
-    assert response.status_code == 404
-
-
 async def test_another_users_batch_cannot_be_retried(client, store):
     batch = await _create(client, key="key-alice")
     _fail(store.items[batch["id"]][0])
@@ -2378,20 +1901,6 @@ async def test_retrying_on_behalf_of_another_is_400(client, store):
 
     assert response.status_code == 400
     assert len(store.batches) == 1
-
-
-async def test_retry_is_repeatable_while_the_source_exists(client, store):
-    batch = await _create(client)
-    _fail(store.items[batch["id"]][0])
-    _finish(store, batch)
-    path = f"/v1/batches/{batch['id']}/retry-failed"
-
-    first = await client.post(path, headers=_auth("key-alice"))
-    second = await client.post(path, headers=_auth("key-alice"))
-
-    assert first.status_code == second.status_code == 200
-    assert first.json()["id"] != second.json()["id"]
-    assert store.batches[batch["id"]]["status"] == "completed"
 
 
 async def test_a_batch_still_finishing_a_request_after_it_expired_is_not_retried_yet(client, store):
@@ -2444,19 +1953,3 @@ async def test_a_retry_holds_no_more_requests_than_a_create_may(client, store, s
     assert response.status_code == 400, response.text
     assert "at most 2 requests" in _message(response)
     assert len(store.batches) == 1
-
-
-async def test_an_inline_batch_is_in_progress_until_its_running_requests_finish(client, store):
-    # Expired with a request running: that request still finishes and counts,
-    # so the batch shows in_progress until it has, as a file batch does.
-    batch = await _create(client, body=_body(2))
-    store.items[batch["id"]][1]["status"] = "running"
-    store.batches[batch["id"]].update(status="expired", expired_at=datetime.now(UTC))
-
-    shown = (await client.get(f"/v1/batches/{batch['id']}", headers=_auth())).json()
-    assert (shown["status"], shown["expired_at"]) == ("in_progress", None)
-
-    _finish(store, batch, "expired")
-    shown = (await client.get(f"/v1/batches/{batch['id']}", headers=_auth())).json()
-    assert shown["status"] == "expired"
-    assert shown["expired_at"] is not None

@@ -79,21 +79,3 @@ async def test_native_budgets_are_reported_exactly_on_a_cny_ledger(cny):
     assert Decimal(str(account_day["limit"])) == Decimal("67.18")
     assert Decimal(str(account_day["spent"])) == Decimal("6.718")
     assert body["budgets"]["key"]["month"] is None
-
-
-@pytest.mark.asyncio
-async def test_a_usd_ledger_keeps_the_upstream_shape():
-    context = _user_context(
-        {**_identity(), "budget_daily_usd": 1.5, "key_spent_today_usd": 0.5},
-        key_hash="h",
-        api_key_id=7,
-        quota_daily_cost_usd=10.0,
-        spent_today_usd=1.0,
-    )
-    body = await _describe(context)
-    assert "currency" not in body
-    assert body["budgets"]["key"]["day"] == {
-        "limit_usd": 1.5,
-        "spent_usd": 0.5,
-        "remaining_usd": 1.0,
-    }

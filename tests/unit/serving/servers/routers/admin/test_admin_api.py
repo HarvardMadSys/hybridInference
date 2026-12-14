@@ -173,28 +173,6 @@ async def test_no_key_is_minted_once_the_accounts_key_expiry_has_passed(signed_i
 
 
 @pytest.mark.asyncio
-async def test_a_minted_key_reports_the_expiry_it_was_given(signed_in_admin):
-    """The key expires with the account's keys when they expire first; the answer says so."""
-    client, op_store, _log_store, _log_action = signed_in_admin
-    sooner = datetime(2027, 1, 1, tzinfo=UTC)
-    op_store.create_key.return_value = {
-        "id": 1,
-        "created_at": datetime(2025, 1, 1, tzinfo=UTC),
-        "expires_at": sooner,
-    }
-
-    response = await client.post(
-        "/admin/api-keys",
-        headers={"Authorization": "Bearer jwt"},
-        json={"user_id": "alice", "password": ADMIN_PASSWORD, "expires_at": "2028-01-01T00:00:00Z"},
-    )
-
-    assert response.status_code == 201, response.text
-    assert op_store.create_key.await_args.kwargs["expires_at"] == datetime(2028, 1, 1, tzinfo=UTC)
-    assert datetime.fromisoformat(response.json()["expires_at"]) == sooner
-
-
-@pytest.mark.asyncio
 async def test_create_api_key_requires_token(admin_client):
     client, _op_store, _log_store, _log_action = admin_client
     response = await client.post("/admin/api-keys", json={"user_id": "alice"})

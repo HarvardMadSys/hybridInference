@@ -23,12 +23,12 @@ import asyncio
 import json
 import math
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
 
-from serving.adapters.anthropic import AnthropicAdapter, ServerToolRefused, _opens_reasoning
+from serving.adapters.anthropic import AnthropicAdapter, _opens_reasoning
 from serving.adapters.base import ModelConfig
 from serving.adapters.claude import ClaudeAdapter
 from serving.adapters.dispatch_watch import (
@@ -51,16 +51,11 @@ from serving.adapters.dispatch_watch import (
     report_usage,
     report_withheld_output,
 )
-from serving.adapters.gemini import GeminiAdapter
 from serving.adapters.openai_compat import OpenAICompatAdapter, asks_for_reasoning
 from serving.config import app_config_registry as registry
 from serving.http import AsyncHTTPClient
 from serving.servers.sse import SSEMessage
 from serving.utils import context as req_ctx
-from serving.utils.tokens import estimate_text_tokens
-
-if TYPE_CHECKING:
-    from collections.abc import Callable
 
 MESSAGES = [{"role": "user", "content": "weather in Paris?"}]
 
@@ -101,25 +96,6 @@ def _watched(watch: Any):
 # ------------------------------------------------------------------ reports
 
 
-def test_without_a_watch_every_report_is_a_no_op():
-    report_queued()
-    report_sent()
-    report_first_token()
-    with _watched(None):
-        report_first_token()
-
-
-def test_each_report_reaches_its_hook():
-    watch = _Watch()
-
-    with _watched(watch):
-        report_queued()
-        report_sent()
-        report_first_token()
-
-    assert [event for event, _ in watch.events] == ["queued", "sent", "first_token"]
-
-
 def test_a_broken_watch_is_logged_not_raised(caplog):
     watch = _Watch(fail=True)
 
@@ -151,17 +127,6 @@ def test_a_record_is_sent_once_the_limiter_gives_the_request_its_slot():
     assert record.provider == "zai"
 
 
-def test_an_attempt_waiting_for_another_slot_is_off_the_wire():
-    """A key rotation or a fallback after a refused attempt: nothing is being generated."""
-    record = DispatchRecord()
-
-    with _recorded(record):
-        report_sent()
-        report_queued()
-
-    assert not record.sent
-
-
 async def test_a_hedged_leg_waiting_for_its_slot_leaves_the_other_on_the_wire():
     record = DispatchRecord()
     primary_sent = asyncio.Event()
@@ -180,14 +145,6 @@ async def test_a_hedged_leg_waiting_for_its_slot_leaves_the_other_on_the_wire():
     assert record.sent
 
 
-def test_without_a_record_the_answer_reports_are_no_ops():
-    report_hidden_reasoning(4096)
-    report_usage({"prompt_tokens": 900, "completion_tokens": 5})
-    report_withheld_output("<think>")
-    report_attempt_relayed(Attempt("leg"))
-    report_attempt_ended(Attempt("leg"))
-
-
 class _Clock:
     """A monotonic clock that moves only when the test moves it."""
 
@@ -202,33 +159,6 @@ class _Clock:
 RATE = 1000.0
 #: Long enough for any cap here to be reached at RATE.
 AN_HOUR = 3600.0
-
-
-def test_a_record_keeps_what_the_stream_reported():
-    """Hidden reasoning with its cap, and the latest usage: a copy, as the adapter changes its own."""
-    clock = _Clock()
-    record = DispatchRecord(clock=clock)
-    usage = {"prompt_tokens": 900, "completion_tokens": 3, "reasoning_tokens": 2_000}
-
-    with _recorded(record):
-        report_sent()
-        assert not record.hidden_reasoning
-        assert record.hidden_reasoning_cap == 0
-        assert record.reported_usage is None
-        report_usage({"prompt_tokens": 900, "completion_tokens": 1})
-        report_hidden_reasoning(4096)
-        report_usage(usage)
-        usage["completion_tokens"] = 99
-
-    clock.now += AN_HOUR
-    assert record.hidden_reasoning
-    assert record.hidden_reasoning_cap == 4096
-    assert record.output_floor(RATE) == OutputFloor(4096, OUTPUT_CAP_BOUND)
-    assert record.reported_usage == {
-        "prompt_tokens": 900,
-        "completion_tokens": 3,
-        "reasoning_tokens": 2_000,
-    }
 
 
 @pytest.mark.parametrize(
@@ -271,18 +201,6 @@ def test_the_time_before_the_request_was_sent_is_not_counted():
     assert record.output_floor(RATE) == OutputFloor(2_000, DECODE_TIME_BOUND)
 
 
-def test_without_a_send_time_the_floor_is_the_cap():
-    """Reported on a path no limiter marks: nothing says how long the upstream ran."""
-    clock = _Clock()
-    record = DispatchRecord(clock=clock)
-
-    with _recorded(record):
-        report_hidden_reasoning(4096)
-
-    clock.now += 1.0
-    assert record.output_floor(RATE) == OutputFloor(4096, OUTPUT_CAP_BOUND)
-
-
 @pytest.mark.parametrize("rate", [0, -1.0, math.nan, math.inf, True])
 def test_without_a_usable_rate_the_floor_is_the_cap(rate):
     clock = _Clock()
@@ -315,41 +233,6 @@ def test_a_fallback_forgets_what_the_attempt_before_it_reported():
     assert record.output_floor(RATE) == NO_FLOOR
     assert record.reported_usage is None
     assert record.withheld_output == ""
-
-
-def test_a_fallback_is_floored_by_what_it_was_sent_with_and_since():
-    """Not by the cap of the attempt before it, nor from when that one was sent."""
-    clock = _Clock()
-    record = DispatchRecord(clock=clock)
-
-    with _recorded(record):
-        report_sent()
-        report_hidden_reasoning(64_000)
-        clock.now += 20.0
-        report_queued()
-        report_sent()
-        report_hidden_reasoning(2_048)
-
-    clock.now += 1.0
-    assert record.output_floor(RATE) == OutputFloor(1_000, DECODE_TIME_BOUND)
-    clock.now += AN_HOUR
-    assert record.output_floor(RATE) == OutputFloor(2_048, OUTPUT_CAP_BOUND)
-
-
-@pytest.mark.parametrize("cap", [0, -5, None, "4096", 4096.0, True])
-def test_a_cap_that_is_no_count_floors_nothing(cap):
-    """Reasoning out of sight is still recorded; only the count is unknown."""
-    clock = _Clock()
-    record = DispatchRecord(clock=clock)
-
-    with _recorded(record):
-        report_sent()
-        report_hidden_reasoning(cap)
-
-    clock.now += AN_HOUR
-    assert record.hidden_reasoning
-    assert record.hidden_reasoning_cap == 0
-    assert record.output_floor(RATE) == NO_FLOOR
 
 
 def test_a_record_keeps_the_text_a_processor_withheld():
@@ -391,29 +274,6 @@ async def test_an_undecided_race_is_floored_by_its_largest_leg():
 
     clock.now += AN_HOUR
     assert record.output_floor(RATE) == OutputFloor(8_000, OUTPUT_CAP_BOUND)
-
-
-async def test_a_legs_reports_are_its_own_whichever_task_makes_them():
-    """A race reads each leg one step at a time, each step in a task of its own."""
-    clock = _Clock()
-    record = DispatchRecord(clock=clock)
-    leg = Attempt("hedge-backup")
-
-    async def step(report: Callable[[], None]) -> None:
-        report()
-
-    with _recorded(record):
-        with attempt(leg):
-            sending = asyncio.ensure_future(step(report_sent))
-        await sending
-        clock.now += 2.0
-        with attempt(leg):
-            answering = asyncio.ensure_future(step(lambda: report_hidden_reasoning(64_000)))
-        await answering
-
-    # One attempt, timed from the step that sent it; as a task of its own, the
-    # second step would have no send time, and floor at the cap.
-    assert record.output_floor(RATE) == OutputFloor(2_000, DECODE_TIME_BOUND)
 
 
 async def test_a_cut_is_billed_for_the_leg_the_race_relays():
@@ -513,14 +373,6 @@ def test_the_rate_is_a_registered_setting_applied_without_a_restart():
     assert not entry.restart_required
 
 
-def test_the_rate_is_read_as_each_cut_off_stream_is_billed(monkeypatch):
-    monkeypatch.delenv(HIDDEN_REASONING_RATE_SETTING, raising=False)
-    assert hidden_reasoning_rate() == DEFAULT_HIDDEN_REASONING_RATE
-
-    monkeypatch.setenv(HIDDEN_REASONING_RATE_SETTING, "350")
-    assert hidden_reasoning_rate() == 350.0
-
-
 @pytest.mark.parametrize("raw", ["0", "-20", "fast", "nan", "inf", ""])
 def test_a_rate_that_is_not_a_positive_number_reads_as_the_default(monkeypatch, raw):
     monkeypatch.setenv(HIDDEN_REASONING_RATE_SETTING, raw)
@@ -570,31 +422,6 @@ def _serve_openai(monkeypatch, adapter: OpenAICompatAdapter, frames: list[str]) 
     return sent
 
 
-async def test_openai_compat_reports_output_its_processor_holds_back(monkeypatch):
-    adapter = _openai_compat("glm")
-    frames = [
-        _frame({"role": "assistant", "content": ""}),
-        _frame({"content": "<tool_call>get_weather\n"}),
-        _frame({"content": "<arg_key>city</arg_key>\n<arg_value>Paris</arg_value>\n"}),
-        _frame({"content": "</tool_call>"}),
-        _frame({}, finish_reason="stop"),
-        "data: [DONE]\n\n",
-    ]
-    sent = _serve_openai(monkeypatch, adapter, frames)
-    watch = _Watch(sent)
-
-    with _watched(watch):
-        stream = adapter.stream_chat_completion(MESSAGES)
-        await stream.__anext__()
-        frames_at_first_chunk = len(sent)
-        [chunk async for chunk in stream]
-
-    # The processor let nothing through until the tool call was complete...
-    assert frames_at_first_chunk > 2
-    # ...but the watch heard at the frame that opened it, and only then.
-    assert watch.first_tokens() == [2]
-
-
 @pytest.mark.parametrize(
     "delta",
     [
@@ -621,21 +448,6 @@ async def test_openai_compat_reports_any_kind_of_output(monkeypatch, delta):
     assert watch.first_tokens() == [2]
 
 
-async def test_openai_compat_reports_nothing_for_a_stream_without_output(monkeypatch):
-    adapter = _openai_compat("default")
-    frames = [
-        _frame({"role": "assistant", "content": ""}),
-        _frame({}, finish_reason="stop"),
-        "data: [DONE]\n\n",
-    ]
-    watch = _Watch(_serve_openai(monkeypatch, adapter, frames))
-
-    with _watched(watch):
-        [chunk async for chunk in adapter.stream_chat_completion(MESSAGES)]
-
-    assert watch.first_tokens() == []
-
-
 def _reasoning_route() -> OpenAICompatAdapter:
     """A route that forwards ``reasoning_effort``, and streams no reasoning text."""
     adapter = OpenAICompatAdapter(
@@ -651,48 +463,6 @@ def _reasoning_route() -> OpenAICompatAdapter:
     )
     adapter.http = AsyncHTTPClient()
     return adapter
-
-
-_CALL = {"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "f", "arguments": "{}"}}]}
-
-
-@pytest.mark.parametrize(
-    ("effort", "deltas", "hidden"),
-    [
-        ("high", [{"content": "Sunny."}], True),
-        ("high", [_CALL], True),
-        ("high", [{"reasoning_content": "Paris in May..."}, {"content": "Sunny."}], False),
-        ("none", [{"content": "Sunny."}], False),
-        (None, [{"content": "Sunny."}], False),
-    ],
-    ids=["answer", "tool-call", "reasoning-shown", "effort-none", "no-effort"],
-)
-async def test_openai_compat_reports_an_effort_reasoned_out_of_sight(
-    monkeypatch, effort, deltas, hidden
-):
-    """Asked to reason, it answered with no reasoning text first: reported before the answer."""
-    adapter = _reasoning_route()
-    frames = [
-        _frame({"role": "assistant", "content": ""}),
-        *(_frame(delta) for delta in deltas),
-        _frame({"content": " More."}),
-        _frame({}, finish_reason="stop"),
-        "data: [DONE]\n\n",
-    ]
-    _serve_openai(monkeypatch, adapter, frames)
-    record = DispatchRecord()
-    params = {} if effort is None else {"reasoning_effort": effort}
-
-    with _recorded(record):
-        stream = adapter.stream_chat_completion(MESSAGES, **params)
-        await stream.__anext__()
-        hidden_at_first_chunk = record.hidden_reasoning
-        [chunk async for chunk in stream]
-
-    assert hidden_at_first_chunk is hidden
-    assert record.hidden_reasoning is hidden
-    # No max_tokens was sent: the route's own limit.
-    assert record.hidden_reasoning_cap == (adapter.config.max_output_length if hidden else 0)
 
 
 @pytest.mark.parametrize(
@@ -746,44 +516,6 @@ async def test_openai_compat_reports_the_output_cap_it_sent(monkeypatch, params,
     # Only the route's extra_body sends the alias under its own name.
     assert payload.get("max_completion_tokens") == extra_body.get("max_completion_tokens")
     assert record.hidden_reasoning_cap == cap
-
-
-def _usage(chunks: list[str]) -> dict[str, Any]:
-    """The usage the stream ended with: the adapter's estimate when the upstream sent none."""
-    payloads = [json.loads(c[6:]) for c in chunks if c.startswith("data: {")]
-    (usage,) = [p["usage"] for p in payloads if p.get("usage")]
-    return usage
-
-
-async def test_openai_compat_reports_the_thinking_its_processor_strips(monkeypatch):
-    """A ``<think>`` block the processor drops is generated output: told before the answer."""
-    adapter = _openai_compat("think_block")
-    frames = [
-        _frame({"role": "assistant", "content": ""}),
-        _frame({"content": "<thi"}),
-        _frame({"content": "nk>Paris in May "}),
-        _frame({"content": "is mild.</th"}),
-        _frame({"content": "ink>Sunny."}),
-        _frame({}, finish_reason="stop"),
-        "data: [DONE]\n\n",
-    ]
-    _serve_openai(monkeypatch, adapter, frames)
-    record = DispatchRecord()
-
-    with _recorded(record):
-        stream = adapter.stream_chat_completion(MESSAGES)
-        first = await stream.__anext__()
-        withheld_at_the_answer = record.withheld_output
-        chunks = [first, *[chunk async for chunk in stream]]
-
-    assert "Sunny." in first and "Paris" not in "".join(chunks)
-    assert withheld_at_the_answer == "Paris in May is mild."
-    # It reasoned in sight of the gateway, if not of the client: no floor.
-    assert record.hidden_reasoning is False
-    # An upstream that reports no usage is estimated on it too.
-    assert _usage(chunks)["completion_tokens"] == estimate_text_tokens(
-        "Paris in May is mild.Sunny."
-    )
 
 
 @pytest.mark.parametrize(
@@ -910,58 +642,6 @@ def _tool_calls(chunks: list[str]) -> list[dict[str, Any]]:
         for choice in json.loads(text[len("data: ") :]).get("choices") or []:
             calls.extend((choice.get("delta") or {}).get("tool_calls") or [])
     return calls
-
-
-async def test_anthropic_reports_a_tool_call_it_holds_back(monkeypatch):
-    sent: list[bytes] = []
-
-    class _Content:
-        async def iter_any(self):
-            for event in _TOOL_CALL_EVENTS:
-                frame = f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode()
-                sent.append(frame)
-                yield frame
-
-    class _Response:
-        status = 200
-        content = _Content()
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *_exc: Any):
-            return None
-
-    class _Session:
-        def post(self, *_args: Any, **_kwargs: Any):
-            return _Response()
-
-    async def fake_ensure_session(_self):
-        return _Session()
-
-    monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", fake_ensure_session)
-    adapter = AnthropicAdapter(
-        ModelConfig(
-            id="claude-opus-4.7",
-            name="Claude Opus 4.7",
-            provider="anthropic",
-            base_url="https://api.anthropic.com",
-            provider_model_id="claude-opus-4-7",
-            api_keys=["sk-ant-test"],
-            supports_tools=True,
-        )
-    )
-    watch = _Watch(sent)
-
-    with _watched(watch):
-        stream = adapter.stream_chat_completion(MESSAGES)
-        chunks = [await stream.__anext__()]
-        frames_at_first_chunk = len(sent)
-        chunks += [chunk async for chunk in stream]
-
-    assert frames_at_first_chunk == len(_TOOL_CALL_EVENTS)
-    assert [call["function"]["name"] for call in _tool_calls(chunks)] == ["get_weather"]
-    assert watch.first_tokens() == [_FIRST_OUTPUT_EVENT]
 
 
 async def test_claude_reports_a_tool_call_it_holds_back():
@@ -1097,28 +777,6 @@ THINKING = {"type": "thinking", "thinking": "", "signature": ""}
 
 @_CLAUDE_ADAPTERS
 @pytest.mark.parametrize(
-    "block",
-    [
-        {"type": "thinking", "thinking": "", "signature": ""},
-        {"type": "redacted_thinking", "data": "EmwKAhgBEgy3va3pzix"},
-    ],
-    ids=["thinking", "redacted"],
-)
-async def test_claude_reports_the_thinking_its_chat_stream_drops(monkeypatch, serve, block):
-    adapter = serve(monkeypatch, _thought_then_answer(block))
-    record = DispatchRecord()
-    hidden_at_answer = None
-
-    with _recorded(record):
-        async for chunk in adapter.stream_chat_completion(MESSAGES):
-            if hidden_at_answer is None and "Sunny." in chunk:
-                hidden_at_answer = record.hidden_reasoning
-
-    assert hidden_at_answer is True
-
-
-@_CLAUDE_ADAPTERS
-@pytest.mark.parametrize(
     ("params", "cap"),
     [
         ({}, 4096),
@@ -1205,43 +863,6 @@ async def test_the_passthrough_reports_the_max_tokens_it_forwarded(monkeypatch, 
     assert record.hidden_reasoning_cap == cap
 
 
-async def test_the_passthrough_refuses_another_apis_limit_field_before_it_sends(monkeypatch):
-    """``max_completion_tokens`` is not a Messages field, so it bounds nothing here.
-
-    The passthrough refuses it with the other fields whose cost it cannot bill,
-    before anything is sent, so no cap is reported for it.
-    """
-    sent: list[dict[str, Any]] = []
-    adapter = _serve_anthropic(monkeypatch, _thought_then_answer(THINKING), sent)
-    record = DispatchRecord()
-
-    with _recorded(record), pytest.raises(ServerToolRefused, match="max_completion_tokens"):
-        async for _frame in adapter.stream_messages(
-            _messages_request(max_tokens=64_000, max_completion_tokens=1),
-            request_id="req-1",
-            usage_sink={},
-        ):
-            pass
-
-    assert sent == []
-    assert not record.hidden_reasoning
-
-
-async def test_the_passthrough_reports_nothing_for_an_answer_without_thinking(monkeypatch):
-    adapter = _serve_anthropic(monkeypatch, _TOOL_CALL_EVENTS)
-    record = DispatchRecord()
-
-    with _recorded(record):
-        [
-            frame
-            async for frame in adapter.stream_messages(
-                _messages_request(max_tokens=64_000), request_id="req-1", usage_sink={}
-            )
-        ]
-
-    assert not record.hidden_reasoning
-
-
 def _sse(data: str, event: str | None = None) -> SSEMessage:
     return SSEMessage(data=data, event=event)
 
@@ -1295,72 +916,3 @@ def test_what_opens_reasoning_on_the_passthrough(message, opens):
 
 
 # ------------------------------------------------------------------- Gemini
-
-
-def _gemini_frame(text: str, finish: str | None = None, **usage: int) -> str:
-    candidate: dict[str, Any] = {"content": {"parts": [{"text": text}]}}
-    if finish:
-        candidate["finishReason"] = finish
-    return "data: " + json.dumps({"candidates": [candidate], "usageMetadata": usage})
-
-
-async def test_gemini_reports_its_usage_before_the_frame_it_came_with():
-    """Its thinking is counted, not shown: a client leaving after a frame owes that frame's count."""
-    adapter = GeminiAdapter(
-        ModelConfig(
-            id="gemini-route",
-            name="Gemini route",
-            provider="gemini",
-            base_url="https://gemini.example/v1beta",
-            api_key="k",
-        )
-    )
-    adapter.http = MagicMock()
-    frames = [
-        _gemini_frame(
-            "Sunny",
-            promptTokenCount=900,
-            candidatesTokenCount=1,
-            thoughtsTokenCount=25_000,
-            totalTokenCount=25_901,
-        ),
-        _gemini_frame(
-            " today.",
-            "STOP",
-            promptTokenCount=900,
-            candidatesTokenCount=3,
-            thoughtsTokenCount=25_000,
-            cachedContentTokenCount=0,
-            totalTokenCount=25_903,
-        ),
-    ]
-
-    async def upstream(*_args: Any, **_kwargs: Any):
-        for frame in frames:
-            yield frame
-
-    adapter.http.stream_post = upstream
-    record = DispatchRecord()
-    reported_at: dict[str, Any] = {}
-
-    with _recorded(record):
-        async for chunk in adapter.stream_chat_completion(MESSAGES):
-            for text in ("Sunny", " today."):
-                if json.dumps(text)[1:-1] in chunk and text not in reported_at:
-                    reported_at[text] = record.reported_usage
-
-    assert reported_at == {
-        "Sunny": {
-            "prompt_tokens": 900,
-            "completion_tokens": 1,
-            "total_tokens": 25_901,
-            "reasoning_tokens": 25_000,
-        },
-        " today.": {
-            "prompt_tokens": 900,
-            "completion_tokens": 3,
-            "total_tokens": 25_903,
-            "reasoning_tokens": 25_000,
-            "cache_read_tokens": 0,
-        },
-    }

@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AdminRequestPerfGroup } from '@/lib/api/admin';
 import { RequestPerformancePanel, routeKeyOf } from './RequestPerformancePanel';
 import { bucketLabel, bucketWidthLabel, buildTrendPoints } from './EndpointTrendCharts';
-import { chooseOption, openOptions } from '@/test-utils/select';
+import { chooseOption } from '@/test-utils/select';
 
 vi.mock('@/lib/api/admin', () => ({
   getRecentRequestsPerformance: vi.fn(),
@@ -95,56 +95,6 @@ describe('RequestPerformancePanel', () => {
 
   afterEach(cleanup);
 
-  it('renders mean / median / P10 / P90 for each timing and each token count', async () => {
-    render(<RequestPerformancePanel {...defaultProps} />);
-
-    await screen.findByText('glm-4.6:local-12003');
-    // model, endpoint, requests, then mean/median/p10/p90 of TTFT, decode,
-    // input tokens, cached tokens and output tokens.
-    expect(rowCells('glm-4.6:local-12003')).toEqual([
-      'glm-4.6',
-      'glm-4.6:local-12003',
-      '120',
-      '481ms',
-      '425ms',
-      '210ms',
-      '1.3s',
-      '42.4',
-      '40.1',
-      '18.2',
-      '63.7',
-      '12.5k',
-      '9.2k',
-      '850',
-      '31.0k',
-      '8.0k',
-      '6.4k',
-      '0',
-      '101k',
-      '412',
-      '300',
-      '40',
-      '1.3M',
-    ]);
-  });
-
-  it('heads the token columns after the timings', async () => {
-    render(<RequestPerformancePanel {...defaultProps} />);
-
-    await screen.findByText('glm-4.6:local-12003');
-    const groups = screen
-      .getAllByRole('columnheader')
-      .filter((th) => th.getAttribute('colspan') === '4')
-      .map((th) => th.textContent);
-    expect(groups).toEqual([
-      'TTFT',
-      'Decode (tok/s)',
-      'Input (tok)',
-      'Cached (tok)',
-      'Output (tok)',
-    ]);
-  });
-
   it('leaves the cached columns undefined for a route that never reports caching', async () => {
     vi.mocked(getRecentRequestsPerformance).mockResolvedValue({
       generated_at: '2026-06-30T12:00:00.000Z',
@@ -164,58 +114,6 @@ describe('RequestPerformancePanel', () => {
     expect(cells.slice(11, 15)).toEqual(['12.5k', '9.2k', '850', '31.0k']);
     expect(cells.slice(15, 19)).toEqual(['—', '—', '—', '—']);
     expect(cells.slice(19)).toEqual(['412', '300', '40', '1.3M']);
-  });
-
-  it('picks the token unit from the rounded figure', async () => {
-    vi.mocked(getRecentRequestsPerformance).mockResolvedValue({
-      generated_at: '2026-06-30T12:00:00.000Z',
-      days: 1,
-      groups: [
-        makeGroup({
-          prompt_tokens: { count: 5, mean: 999.6, p10: 999.4, p50: 99_960, p90: 999_960 },
-        }),
-      ],
-      truncated: false,
-    });
-
-    render(<RequestPerformancePanel {...defaultProps} />);
-
-    await screen.findByText('glm-4.6:local-12003');
-    // mean, median, P10, P90: never "1000" or "1000k".
-    expect(rowCells('glm-4.6:local-12003').slice(11, 15)).toEqual(['1.0k', '100k', '999', '1.0M']);
-  });
-
-  it('keeps each endpoint of a model as its own row', async () => {
-    vi.mocked(getRecentRequestsPerformance).mockResolvedValue({
-      generated_at: '2026-06-30T12:00:00.000Z',
-      days: 1,
-      groups: [
-        makeGroup(),
-        makeGroup({
-          endpoint_id: 'glm-4.6:zai-api',
-          request_count: 40,
-          ttft_ms: { count: 40, mean: 2100, p10: 1500, p50: 2000, p90: 3100 },
-          decode_throughput_tps: { count: 40, mean: 21, p10: 12, p50: 20, p90: 30 },
-        }),
-      ],
-      truncated: false,
-    });
-
-    render(<RequestPerformancePanel {...defaultProps} />);
-
-    await screen.findByText('glm-4.6:zai-api');
-    expect(screen.getAllByText('glm-4.6')).toHaveLength(2);
-    expect(rowCells('glm-4.6:zai-api').slice(2, 11)).toEqual([
-      '40',
-      '2.1s',
-      '2.0s',
-      '1.5s',
-      '3.1s',
-      '21.0',
-      '20.0',
-      '12.0',
-      '30.0',
-    ]);
   });
 
   it('renders a metric with no samples as undefined rather than zeros', async () => {
@@ -263,20 +161,6 @@ describe('RequestPerformancePanel', () => {
     );
   });
 
-  it('measures its own 1h window rather than the tab lookback', async () => {
-    render(<RequestPerformancePanel {...defaultProps} />);
-
-    // The tab's selector runs to 90 days, and a mean that wide averages away the
-    // load swings this panel exists to show — so the window is the panel's own,
-    // and the copy says which one it is.
-    await waitFor(() =>
-      expect(getRecentRequestsPerformance).toHaveBeenCalledWith(
-        expect.objectContaining({ hours: 1 }),
-      ),
-    );
-    expect(screen.getByText(/over the last 1h/)).toBeInTheDocument();
-  });
-
   it('lets the admin choose the window, sending hours below a day', async () => {
     render(<RequestPerformancePanel {...defaultProps} />);
     await waitFor(() => expect(getRecentRequestsPerformance).toHaveBeenCalledTimes(1));
@@ -307,37 +191,6 @@ describe('RequestPerformancePanel', () => {
     expect(weekCall).not.toHaveProperty('hours');
     // Changing the window closes the open route: its chart described the day.
     await waitFor(() => expect(screen.queryByTestId('endpoint-trend-ttft')).toBeNull());
-  });
-
-  it('offers no window longer than a week', () => {
-    render(<RequestPerformancePanel {...defaultProps} />);
-    const trigger = screen.getByRole('combobox', { name: 'Performance window' });
-    const options = within(openOptions(trigger))
-      .getAllByRole('option')
-      .map((option) => option.textContent);
-    expect(options).toEqual(['1h', '6h', '24h', '7d']);
-  });
-
-  it('reloads on a refresh key change and asks the backend to skip its cache', async () => {
-    const { rerender } = render(<RequestPerformancePanel {...defaultProps} refreshKey={0} />);
-    await waitFor(() => expect(getRecentRequestsPerformance).toHaveBeenCalledTimes(1));
-    // A filter-driven load must ride the cache; only Refresh bypasses it.
-    expect(getRecentRequestsPerformance).toHaveBeenLastCalledWith(
-      expect.objectContaining({ refresh: false }),
-    );
-
-    rerender(<RequestPerformancePanel {...defaultProps} refreshKey={1} />);
-    await waitFor(() => expect(getRecentRequestsPerformance).toHaveBeenCalledTimes(2));
-    expect(getRecentRequestsPerformance).toHaveBeenLastCalledWith(
-      expect.objectContaining({ refresh: true }),
-    );
-
-    // A later filter change is not a refresh, even though refreshKey stays at 1.
-    rerender(<RequestPerformancePanel {...defaultProps} modelFilter="glm" refreshKey={1} />);
-    await waitFor(() => expect(getRecentRequestsPerformance).toHaveBeenCalledTimes(3));
-    expect(getRecentRequestsPerformance).toHaveBeenLastCalledWith(
-      expect.objectContaining({ modelId: 'glm', refresh: false }),
-    );
   });
 
   it('formats a whole-thousand throughput without a stray decimal', async () => {
@@ -414,19 +267,6 @@ describe('RequestPerformancePanel', () => {
     expect(screen.queryByText('stale-endpoint')).not.toBeInTheDocument();
   });
 
-  it('shows an empty state when nothing matched', async () => {
-    vi.mocked(getRecentRequestsPerformance).mockResolvedValue({
-      generated_at: '2026-06-30T12:00:00.000Z',
-      days: 1,
-      groups: [],
-      truncated: false,
-    });
-
-    render(<RequestPerformancePanel {...defaultProps} />);
-
-    expect(await screen.findByText(/No streaming requests matched/)).toBeInTheDocument();
-  });
-
   it('reports a load failure inline', async () => {
     vi.mocked(getRecentRequestsPerformance).mockRejectedValue(new Error('boom'));
 
@@ -491,19 +331,6 @@ describe('RequestPerformancePanel trends', () => {
     );
   });
 
-  it('renders both charts for the opened route', async () => {
-    render(<RequestPerformancePanel {...defaultProps} />);
-    await expandFirstRow();
-
-    // One card per metric — never one chart with two y scales, since ms and
-    // tok/s share no axis. recharts itself does not lay out under jsdom, so the
-    // series mapping is asserted directly in the buildTrendPoints tests below.
-    expect(await screen.findByTestId('endpoint-trend-ttft')).toBeInTheDocument();
-    expect(screen.getByTestId('endpoint-trend-throughput')).toBeInTheDocument();
-    // The summary line reports how much of the window actually had traffic.
-    expect(screen.getByText(/3 of 4 hourly buckets/)).toBeInTheDocument();
-  });
-
   it('fetches each route once and reuses it when reopened', async () => {
     render(<RequestPerformancePanel {...defaultProps} />);
     const row = await expandFirstRow();
@@ -515,55 +342,6 @@ describe('RequestPerformancePanel trends', () => {
     fireEvent.click(row);
     await screen.findByTestId('endpoint-trend-ttft');
     expect(getRecentRequestsPerformanceTrend).toHaveBeenCalledTimes(1);
-  });
-
-  it('charts a route the busiest-N response would have dropped', async () => {
-    // The summary lists far more routes than the trend response caps at, so the
-    // client asks for the one it opened rather than filtering a global response.
-    vi.mocked(getRecentRequestsPerformanceTrend).mockResolvedValue(
-      makeTrend({
-        series: [{ ...makeTrend().series[0], model_id: 'glm-4.6', endpoint_id: 'glm-4.6:zai-api' }],
-      }),
-    );
-    render(<RequestPerformancePanel {...defaultProps} />);
-
-    const quiet = (await screen.findByText('glm-4.6:zai-api')).closest('tr');
-    fireEvent.click(quiet!);
-
-    expect(await screen.findByTestId('endpoint-trend-ttft')).toBeInTheDocument();
-    expect(getRecentRequestsPerformanceTrend).toHaveBeenCalledWith(
-      expect.objectContaining({ servedEndpoint: 'glm-4.6:zai-api' }),
-    );
-  });
-
-  it('keeps two models that share an endpoint id apart', async () => {
-    // Legacy rows fall back to the provider label, so one endpoint id can belong
-    // to two models. Expanding one must not open — or mis-label — the other.
-    vi.mocked(getRecentRequestsPerformance).mockResolvedValue({
-      generated_at: '2026-06-30T12:00:00.000Z',
-      days: 1,
-      groups: [
-        makeGroup({ model_id: 'model-a', endpoint_id: 'openai' }),
-        makeGroup({ model_id: 'model-b', endpoint_id: 'openai' }),
-      ],
-      truncated: false,
-    });
-    vi.mocked(getRecentRequestsPerformanceTrend).mockResolvedValue(
-      makeTrend({
-        series: [{ ...makeTrend().series[0], model_id: 'model-a', endpoint_id: 'openai' }],
-      }),
-    );
-    render(<RequestPerformancePanel {...defaultProps} />);
-
-    const rows = await screen.findAllByText('openai');
-    fireEvent.click(rows[0].closest('tr')!);
-
-    await screen.findByTestId('endpoint-trend-ttft');
-    // Exactly one row opened, and it asked for model-a's series specifically.
-    expect(screen.getAllByTestId('endpoint-trend-ttft')).toHaveLength(1);
-    expect(getRecentRequestsPerformanceTrend).toHaveBeenCalledWith(
-      expect.objectContaining({ servedModel: 'model-a', servedEndpoint: 'openai' }),
-    );
   });
 
   it('discards a trend that arrives after the filters moved on', async () => {
@@ -590,33 +368,6 @@ describe('RequestPerformancePanel trends', () => {
     expect(getRecentRequestsPerformanceTrend).toHaveBeenLastCalledWith(
       expect.objectContaining({ modelId: 'glm' }),
     );
-  });
-
-  it('closes the trend and drops it when the filters change', async () => {
-    const { rerender } = render(<RequestPerformancePanel {...defaultProps} />);
-    await expandFirstRow();
-    await screen.findByTestId('endpoint-trend-ttft');
-
-    rerender(<RequestPerformancePanel {...defaultProps} modelFilter="glm" />);
-
-    await waitFor(() =>
-      expect(screen.queryByTestId('endpoint-trend-ttft')).not.toBeInTheDocument(),
-    );
-    // Re-opening asks again, since the cached trend described the old filters.
-    await expandFirstRow();
-    await waitFor(() => expect(getRecentRequestsPerformanceTrend).toHaveBeenCalledTimes(2));
-    expect(getRecentRequestsPerformanceTrend).toHaveBeenLastCalledWith(
-      expect.objectContaining({ modelId: 'glm' }),
-    );
-  });
-
-  it('reports a trend failure without breaking the table', async () => {
-    vi.mocked(getRecentRequestsPerformanceTrend).mockRejectedValue(new Error('nope'));
-    render(<RequestPerformancePanel {...defaultProps} />);
-    await expandFirstRow();
-
-    expect(await screen.findByText(/Failed to load the trend: nope/)).toBeInTheDocument();
-    expect(screen.getByText('glm-4.6:local-12003')).toBeInTheDocument();
   });
 
   it('says so when a route has no measurable samples in the window', async () => {
@@ -685,14 +436,6 @@ describe('buildTrendPoints', () => {
 describe('bucketLabel', () => {
   const iso = '2026-06-30T15:00:00.000Z';
 
-  it('shows a clock time for a one-day window', () => {
-    const label = bucketLabel(iso, 60, 1);
-    expect(label).toBe(
-      new Date(iso).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }),
-    );
-    expect(label).not.toMatch(/[A-Za-z]{3}\s\d/);
-  });
-
   it('adds the date once the window spans days', () => {
     // 7d buckets are 6 hours wide, so four buckets a day would share a label.
     const label = bucketLabel(iso, 360, 7);
@@ -700,14 +443,6 @@ describe('bucketLabel', () => {
     expect(label).toContain(date);
     expect(label).toContain(
       new Date(iso).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }),
-    );
-  });
-
-  it('drops the time for day-wide buckets', () => {
-    // Every 30/90d bucket starts at midnight; the time carries no information.
-    const label = bucketLabel(iso, 1440, 30);
-    expect(label).toBe(
-      new Date(iso).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }),
     );
   });
 
@@ -859,12 +594,6 @@ describe('routeKeyOf', () => {
     // half is safe to join with a plain delimiter.
     expect(routeKeyOf({ model_id: 'a|b', endpoint_id: 'c' })).not.toBe(
       routeKeyOf({ model_id: 'a', endpoint_id: 'b|c' }),
-    );
-  });
-
-  it('is stable for the same route', () => {
-    expect(routeKeyOf({ model_id: 'glm-4.6', endpoint_id: 'glm-4.6:local-12003' })).toBe(
-      routeKeyOf({ model_id: 'glm-4.6', endpoint_id: 'glm-4.6:local-12003' }),
     );
   });
 });

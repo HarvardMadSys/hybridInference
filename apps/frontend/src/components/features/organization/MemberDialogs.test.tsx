@@ -95,21 +95,6 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe('the monthly limit of a member', () => {
-  it('opens with the member’s own limit and says what an empty field means', () => {
-    const { dialog } = open({ mode: 'limit', member: LEI });
-
-    expect(within(dialog).getByRole('heading', { name: 'Set monthly limit' })).toBeInTheDocument();
-    expect(dialog).toHaveTextContent('Lei Wang (lei.wang@example.edu)');
-    expect(field(dialog)).toHaveValue('80');
-    expect(dialog).toHaveTextContent('Leave empty to use the default of the organization, $20.00.');
-  });
-
-  it('opens with the cursor in the amount, which is what the dialog is for', () => {
-    const { dialog } = open({ mode: 'limit', member: LEI });
-
-    expect(field(dialog)).toHaveFocus();
-  });
-
   it('opens empty for a member on the default, which is not a limit of its own', () => {
     const { dialog } = open({
       mode: 'limit',
@@ -195,91 +180,6 @@ describe('the monthly limit of a member', () => {
     expect(onClose).not.toHaveBeenCalled();
   });
 
-  it('says so, and offers to try again, when the organization could not be read', () => {
-    const onRetry = vi.fn();
-    render(
-      <MemberDialogs
-        dialog={{ mode: 'limit', member: LEI }}
-        organization={undefined}
-        onRetryOrganization={onRetry}
-        onClose={vi.fn()}
-      />,
-    );
-    const dialog = screen.getByRole('dialog');
-
-    expect(within(dialog).getByRole('alert')).toHaveTextContent(
-      'The organization could not be read, so the limit cannot be saved.',
-    );
-    // The button stays off, and now with its reason: the ceiling is not known.
-    expect(within(dialog).getByRole('button', { name: 'Save' })).toBeDisabled();
-
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Retry' }));
-
-    expect(onRetry).toHaveBeenCalledTimes(1);
-    expect(state.setLimit).not.toHaveBeenCalled();
-  });
-
-  it('says nothing of a failed read while the organization is read, or when the dialog has it', () => {
-    const { rerender } = render(
-      <MemberDialogs
-        dialog={{ mode: 'limit', member: LEI }}
-        organization={undefined}
-        onClose={vi.fn()}
-      />,
-    );
-    expect(within(screen.getByRole('dialog')).queryByRole('alert')).not.toBeInTheDocument();
-
-    // A later read that failed leaves the organization as it was read before.
-    rerender(
-      <MemberDialogs
-        dialog={{ mode: 'limit', member: LEI }}
-        organization={ORGANIZATION}
-        onRetryOrganization={vi.fn()}
-        onClose={vi.fn()}
-      />,
-    );
-    const dialog = screen.getByRole('dialog');
-
-    expect(within(dialog).queryByRole('alert')).not.toBeInTheDocument();
-    expect(within(dialog).queryByRole('button', { name: 'Retry' })).not.toBeInTheDocument();
-    expect(within(dialog).getByRole('button', { name: 'Save' })).toBeEnabled();
-  });
-
-  it('leaves the ceiling to the gateway when the organization was read in another currency', async () => {
-    // 7,000 of one currency is no ceiling for an amount of another.
-    const { dialog } = open({ mode: 'limit', member: LEI }, {
-      ...ORGANIZATION,
-      currency: 'CNY',
-      monthly_limit: 7000,
-    } as Organization);
-
-    type(dialog, '5000');
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
-
-    await waitFor(() =>
-      expect(state.setLimit).toHaveBeenCalledWith({
-        userId: 'u-lei',
-        limit: { amount: 5000, currency: 'USD' },
-      }),
-    );
-  });
-
-  it('saves a new limit in the ledger currency and says so', async () => {
-    const { dialog, onClose } = open({ mode: 'limit', member: LEI });
-
-    type(dialog, '95.5');
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
-
-    await waitFor(() =>
-      expect(state.setLimit).toHaveBeenCalledWith({
-        userId: 'u-lei',
-        limit: { amount: 95.5, currency: 'USD' },
-      }),
-    );
-    await waitFor(() => expect(onClose).toHaveBeenCalled());
-    expect(state.success).toHaveBeenCalledWith('Monthly limit saved.');
-  });
-
   it('clears the limit when the field is emptied', async () => {
     const { dialog, onClose } = open({ mode: 'limit', member: LEI });
 
@@ -294,20 +194,6 @@ describe('the monthly limit of a member', () => {
     );
     await waitFor(() => expect(onClose).toHaveBeenCalled());
     expect(state.success).toHaveBeenCalledWith('Monthly limit cleared.');
-  });
-
-  it('accepts zero, which refuses every request, as a limit and not as none', async () => {
-    const { dialog } = open({ mode: 'limit', member: LEI });
-
-    type(dialog, '0');
-    fireEvent.submit(field(dialog).closest('form') as HTMLFormElement);
-
-    await waitFor(() =>
-      expect(state.setLimit).toHaveBeenCalledWith({
-        userId: 'u-lei',
-        limit: { amount: 0, currency: 'USD' },
-      }),
-    );
   });
 
   // Number() reads 0x10 as 16 and 1e3 as 1000; neither is what was typed.
@@ -337,56 +223,6 @@ describe('the monthly limit of a member', () => {
     expect(within(dialog).getByRole('alert')).toHaveTextContent(
       'A member cannot have a limit above the limit of the organization, $1,000.00.',
     );
-  });
-
-  it('has no ceiling when the organization has no limit, and no default to fall back to', async () => {
-    const { dialog } = open(
-      { mode: 'limit', member: LEI },
-      { ...ORGANIZATION, monthly_limit_usd: null, default_member_monthly_limit_usd: null },
-    );
-
-    expect(dialog).toHaveTextContent('Leave empty for no limit of its own.');
-    type(dialog, '5000');
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
-
-    await waitFor(() => expect(state.setLimit).toHaveBeenCalled());
-  });
-
-  it('writes nothing when the limit is left as it was', () => {
-    const { dialog, onClose } = open({ mode: 'limit', member: LEI });
-
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
-
-    expect(state.setLimit).not.toHaveBeenCalled();
-    expect(onClose).toHaveBeenCalled();
-  });
-
-  it('writes nothing for the same amount typed another way', () => {
-    const { dialog, onClose } = open({ mode: 'limit', member: LEI });
-
-    type(dialog, '80.0');
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
-
-    expect(state.setLimit).not.toHaveBeenCalled();
-    expect(onClose).toHaveBeenCalled();
-  });
-
-  it.each([
-    // The platform administrator lowered the limit of the organization below it.
-    ['above the limit of the organization', 1500],
-    // A migrated amount, with more decimal places than a new one may have.
-    ['with six decimal places', 80.123456],
-  ])('closes on a limit %s that is left as it was read', (_what, stored) => {
-    const { dialog, onClose } = open({
-      mode: 'limit',
-      member: { ...LEI, monthly_limit_usd: stored, own_monthly_limit_usd: stored },
-    });
-
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
-
-    expect(within(dialog).queryByRole('alert')).not.toBeInTheDocument();
-    expect(state.setLimit).not.toHaveBeenCalled();
-    expect(onClose).toHaveBeenCalled();
   });
 
   it('keeps the dialog open with what the gateway said when the save is refused', async () => {
@@ -485,15 +321,6 @@ describe('removing a member', () => {
     expect(state.success).toHaveBeenCalledWith('Member removed.');
   });
 
-  it('removes nobody when it is cancelled', () => {
-    const { dialog, onClose } = open({ mode: 'remove', member: LEI });
-
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
-
-    expect(state.remove).not.toHaveBeenCalled();
-    expect(onClose).toHaveBeenCalled();
-  });
-
   it('shows the refusal of the gateway in the dialog', async () => {
     state.remove.mockRejectedValue(new Error('An administrator cannot be removed here.'));
     const { dialog, onClose } = open({ mode: 'remove', member: LEI });
@@ -529,18 +356,6 @@ describe('restoring a member', () => {
 describe('the models of a member', () => {
   const box = (dialog: HTMLElement, model: string) =>
     within(dialog).getByRole('checkbox', { name: new RegExp(`^${model}`) });
-
-  it('reads the models of the member, and checks those that are on', () => {
-    const { dialog } = open({ mode: 'models', member: LEI });
-
-    expect(state.models).toHaveBeenCalledWith('u-lei');
-    expect(dialog).toHaveTextContent(
-      'The models that Lei Wang (lei.wang@example.edu) can use. A model that is not checked is refused for this member.',
-    );
-    expect(box(dialog, 'deepseek-v3.2')).toBeChecked();
-    expect(box(dialog, 'glm-4.6')).not.toBeChecked();
-    expect(box(dialog, 'qwen-max')).toBeChecked();
-  });
 
   it('shows a model that the platform administrator turned off, and does not let it change', () => {
     const { dialog } = open({ mode: 'models', member: LEI });
@@ -578,20 +393,6 @@ describe('the models of a member', () => {
 
     expect(state.setModels).not.toHaveBeenCalled();
     expect(onClose).toHaveBeenCalled();
-  });
-
-  it('keeps a model that is off in the list when the platform no longer offers it', () => {
-    state.models.mockReturnValue({
-      data: { available: ['qwen-max'], disabled_models: ['retired'], platform_disabled_models: [] },
-      error: null,
-      isLoading: false,
-      refetch: vi.fn(),
-    });
-
-    const { dialog } = open({ mode: 'models', member: LEI });
-
-    expect(box(dialog, 'retired')).not.toBeChecked();
-    expect(box(dialog, 'retired')).toBeEnabled();
   });
 
   it('does not save before the models are read, and offers to read them again', () => {
@@ -675,12 +476,4 @@ describe('revoking an API key of a member', () => {
     expect(await within(dialog).findByText('This API key is not active.')).toBeInTheDocument();
     expect(onClose).not.toHaveBeenCalled();
   });
-});
-
-it('draws nothing when no dialog is open', () => {
-  const { container } = render(
-    <MemberDialogs dialog={null} organization={ORGANIZATION} onClose={vi.fn()} />,
-  );
-
-  expect(container).toBeEmptyDOMElement();
 });

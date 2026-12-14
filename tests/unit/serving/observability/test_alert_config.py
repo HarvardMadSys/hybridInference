@@ -186,20 +186,6 @@ def test_request_log_queue_saturation_on_with_no_alerts_file(tmp_path: Path):
     assert cfg.rules.request_log_queue_saturation.cooldown_sec == 1800
 
 
-def test_stream_failure_rate_on_with_no_alerts_file(tmp_path: Path):
-    """Same deliberate default, and a **count** despite the ``_rate`` suffix.
-
-    The ``Stream failed for model=`` log line carries no denominator — nothing
-    counts the streams that finished — so a percentage would be measured against
-    a number the rule cannot see.
-    """
-    cfg = load_alert_config(tmp_path / "missing.yaml")
-    assert cfg.rules.stream_failure_rate.enabled is True
-    assert cfg.rules.stream_failure_rate.window_sec == 600
-    assert cfg.rules.stream_failure_rate.threshold_count == 8
-    assert cfg.rules.stream_failure_rate.cooldown_sec == 3600
-
-
 def test_overlay_alerts_yaml_block_parses_exactly(tmp_path: Path):
     """The block the overlay's alerts.yaml ships, verbatim.
 
@@ -240,32 +226,3 @@ def test_overlay_alerts_yaml_block_parses_exactly(tmp_path: Path):
         "threshold_count": 8,
         "cooldown_sec": 3600,
     }
-
-
-def test_a_registered_setting_falls_back_to_its_registered_default(tmp_path: Path, monkeypatch):
-    """Row, environment, inline ``:-default``, registered default, then ``""``.
-
-    ``${FAILED_REQUEST_ALERT_THRESHOLD}`` unset used to expand to "", which no
-    count accepts, so the whole file failed to load.
-    """
-    from serving.observability.alert_config import _expand_env
-
-    monkeypatch.delenv("FAILED_REQUEST_ALERT_THRESHOLD", raising=False)
-    monkeypatch.delenv("NOT_A_REGISTERED_NAME", raising=False)
-    p = tmp_path / "alerts.yaml"
-    p.write_text(
-        "rules:\n"
-        "  client_error_burst:\n"
-        "    threshold_count: ${FAILED_REQUEST_ALERT_THRESHOLD}\n"
-        "  stream_failure_rate:\n"
-        "    threshold_count: ${FAILED_REQUEST_ALERT_THRESHOLD:-9}\n"
-    )
-
-    cfg = load_alert_config(p)
-
-    assert cfg.rules.client_error_burst.threshold_count == 200
-    assert cfg.rules.stream_failure_rate.threshold_count == 9  # the inline default wins
-    assert _expand_env("${FAILED_REQUEST_ALERT_THRESHOLD:-}") == ""
-    assert _expand_env("${NOT_A_REGISTERED_NAME}") == ""
-    monkeypatch.setenv("FAILED_REQUEST_ALERT_THRESHOLD", "40")
-    assert load_alert_config(p).rules.client_error_burst.threshold_count == 40

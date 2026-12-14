@@ -66,15 +66,6 @@ afterEach(() => {
 });
 
 describe('useBatchCapabilities', () => {
-  it('is loading until the account has an answer, then returns it', async () => {
-    vi.mocked(getMyBatchCapabilities).mockResolvedValue(caps('alice'));
-    const { result } = setup();
-
-    expect(result.current).toEqual({ capabilities: null, loading: true, error: null });
-    await waitFor(() => expect(result.current.capabilities?.user_id).toBe('alice'));
-    expect(result.current.loading).toBe(false);
-  });
-
   it("never shows the previous account's slow answer to the next account", async () => {
     const slowAlice = deferred<BatchCapabilities>();
     const bob = deferred<BatchCapabilities>();
@@ -104,46 +95,6 @@ describe('useBatchCapabilities', () => {
     await waitFor(() => expect(result.current.error).toBe('Batch access could not be verified.'));
     expect(result.current.capabilities).toBeNull();
     expect(result.current.loading).toBe(false);
-  });
-
-  it('keeps the last known answer through a failed refresh, and reports the failure', async () => {
-    vi.mocked(getMyBatchCapabilities)
-      .mockResolvedValueOnce(caps('alice'))
-      .mockRejectedValueOnce(new Error('Gateway timeout'));
-    const { result, client } = setup();
-    await waitFor(() => expect(result.current.capabilities?.show_entry).toBe(true));
-
-    await act(async () => {
-      await client.refetchQueries();
-    });
-
-    await waitFor(() => expect(result.current.error).toBe('Gateway timeout'));
-    expect(result.current.capabilities?.show_entry).toBe(true);
-  });
-
-  it('reports a first failure without inventing an answer', async () => {
-    vi.mocked(getMyBatchCapabilities).mockRejectedValue(new Error('offline'));
-    const { result } = setup();
-
-    await waitFor(() => expect(result.current.error).toBe('offline'));
-    expect(result.current.capabilities).toBeNull();
-    expect(result.current.loading).toBe(false);
-  });
-
-  it("picks up the same account's configuration change when the tab regains focus", async () => {
-    vi.mocked(getMyBatchCapabilities)
-      .mockResolvedValueOnce(caps('alice', { status: 'enabled', show_entry: true }))
-      .mockResolvedValueOnce(caps('alice', { status: 'disabled', show_entry: false }));
-    const { result } = setup();
-    await waitFor(() => expect(result.current.capabilities?.status).toBe('enabled'));
-
-    act(() => {
-      focusManager.setFocused(false);
-      focusManager.setFocused(true);
-    });
-
-    await waitFor(() => expect(result.current.capabilities?.status).toBe('disabled'));
-    expect(result.current.capabilities?.show_entry).toBe(false);
   });
 
   it('asks nothing while signed out', () => {

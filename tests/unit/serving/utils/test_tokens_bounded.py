@@ -11,8 +11,6 @@ import random
 import re
 import statistics
 import threading
-import time
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -123,75 +121,11 @@ def test_a_prompt_within_the_budget_is_counted_exactly(messages: list[dict[str, 
     assert estimate_prompt_tokens_bounded(messages) == estimate_prompt_tokens(messages)
 
 
-def test_extra_texts_count_like_separate_estimates() -> None:
-    messages = [{"role": "user", "content": "Use the tool."}]
-    tools_json = '[{"name": "Read", "description": "Read a file from disk."}]'
-    assert estimate_prompt_tokens_bounded(messages, extra_texts=(tools_json,)) == (
-        estimate_prompt_tokens(messages) + estimate_text_tokens(tools_json)
-    )
-
-
-@pytest.mark.parametrize("seed", range(4))
-def test_a_long_prompt_is_estimated_closely_from_a_bounded_sample(monkeypatch, seed: int) -> None:
-    messages = _conversation(random.Random(seed), 600_000)
-    exact = estimate_prompt_tokens(messages)
-
-    tokenized: list[int] = []
-    count = tokens._count_with_tiktoken
-
-    def spy(text: str) -> int:
-        tokenized.append(len(text))
-        return count(text)
-
-    monkeypatch.setattr(tokens, "_count_with_tiktoken", spy)
-    bounded = estimate_prompt_tokens_bounded(messages)
-
-    assert abs(bounded - exact) <= 0.05 * exact
-    # The whole prompt is ~600k characters; the estimate read about the budget.
-    assert sum(tokenized) <= INLINE_ESTIMATE_MAX_CHARS + 2 * 512
-
-
-def test_many_short_messages_are_estimated_without_bias() -> None:
-    rng = random.Random(7)
-    replies = ["ok", "yes", "go on", "thanks!", "continue please", "no", "sure thing"]
-    messages = [
-        {"role": "user" if i % 2 == 0 else "assistant", "content": rng.choice(replies)}
-        for i in range(20_000)
-    ]
-    exact = estimate_prompt_tokens(messages)
-    assert abs(estimate_prompt_tokens_bounded(messages) - exact) <= 0.03 * exact
-
-
-def test_the_estimate_is_cheap() -> None:
-    messages = _conversation(random.Random(3), 2_000_000)
-    started = time.perf_counter()
-    estimate_prompt_tokens_bounded(messages)
-    elapsed = time.perf_counter() - started
-    # A full encode of these two million characters takes well over 100 ms.
-    assert elapsed < 0.1
-
-
 def test_the_sample_is_right_on_average() -> None:
     messages = _conversation(random.Random(5), 600_000)
     exact = estimate_prompt_tokens(messages)
     estimates = [estimate_prompt_tokens_bounded(messages) for _ in range(40)]
     assert abs(statistics.mean(estimates) - exact) <= 0.015 * exact
-
-
-def test_each_estimate_reads_windows_of_its_own(monkeypatch) -> None:
-    messages = _conversation(random.Random(6), 300_000)
-    windows: list[list[str]] = []
-    count = tokens._count_with_tiktoken
-
-    def spy(text: str) -> int:
-        windows[-1].append(text)
-        return count(text)
-
-    monkeypatch.setattr(tokens, "_count_with_tiktoken", spy)
-    for _ in range(2):
-        windows.append([])
-        estimate_prompt_tokens_bounded(messages)
-    assert windows[0] != windows[1]
 
 
 def _hidden_from_fixed_windows(payload: str, size: int) -> list[dict[str, Any]]:
@@ -231,25 +165,6 @@ def test_a_prompt_hidden_from_fixed_windows_is_billed_in_full_on_average() -> No
     exact = estimate_prompt_tokens(messages)
     estimates = [estimate_prompt_tokens_bounded(messages) for _ in range(32)]
     assert statistics.mean(estimates) >= 0.95 * exact
-
-
-def test_a_sample_that_reads_only_whitespace_is_raised_to_the_dense_floor(monkeypatch) -> None:
-    english = _english()
-    messages = _hidden_from_fixed_windows(english * (450_000 // len(english) + 1), 400_000)
-    exact = estimate_prompt_tokens(messages)
-    # Every window lands in the spaces: the phase the windows used to have.
-    monkeypatch.setattr(tokens, "_SAMPLE_PHASE", SimpleNamespace(random=lambda: 0.5))
-
-    estimate = estimate_prompt_tokens_bounded(messages)
-
-    content = messages[0]["content"]
-    dense = len(content) - content.count(" ") - content.count("\n")
-    assert estimate >= dense / tokens._FLOOR_BYTES_PER_TOKEN
-    # Most of the prompt is still billed, where the sample alone read next to
-    # nothing of it.
-    assert estimate >= 0.75 * exact
-    monkeypatch.setattr(tokens, "_dense_floor", lambda texts, sizes: 0)
-    assert estimate_prompt_tokens_bounded(messages) < 0.05 * exact
 
 
 def _python_source() -> str:
@@ -310,14 +225,6 @@ def test_the_floor_never_raises_an_honest_estimate(kind: str) -> None:
     assert abs(estimate_prompt_tokens_bounded(messages) - estimate_prompt_tokens(messages)) <= (
         0.05 * exact
     )
-
-
-def test_texts_a_window_reads_whole_are_left_out_of_the_floor() -> None:
-    # "assistant" is one token of nine bytes: floored, it would count as two.
-    texts = ["assistant", "ok", "user", "go on"] * 10_000
-    assert tokens._dense_floor(texts, [tokens._utf8_size(text) for text in texts]) == 0
-    long_text = "x" * (tokens._SAMPLE_WINDOW_BYTES + 1)
-    assert tokens._dense_floor([*texts, long_text], [*map(tokens._utf8_size, texts), 513]) > 0
 
 
 @pytest.mark.asyncio

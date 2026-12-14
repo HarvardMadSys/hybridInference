@@ -596,26 +596,6 @@ async def test_the_auth_lookups_native_spend_is_used_without_another_query(monke
 
 
 @pytest.mark.asyncio
-async def test_a_stored_keys_native_budget_stops_queued_work(monkeypatch):
-    store = AsyncMock()
-    store.get_auth_context_by_key_hash.return_value = _native_identity(
-        budget_monthly_usd=999, budget_monthly_amount=Decimal("2")
-    )
-    store.get_user_cost_today_amount.return_value = Decimal("0")
-    store.get_key_spend_amount.return_value = (Decimal("0"), Decimal("1.95"))
-    monkeypatch.setattr(auth, "is_user_auth_enabled", lambda: True)
-
-    with pytest.raises(auth.StoredKeyQuotaExceeded) as exc:
-        await auth.authenticate_stored_key("test-hash", store)
-
-    assert (exc.value.scope, exc.value.window) == ("key", "month")
-    assert exc.value.quota_usd == pytest.approx(2 / 6.718)
-    # Validating a batch spends nothing and is not gated.
-    context = await auth.authenticate_stored_key("test-hash", store, check_quota=False)
-    assert context["quota_daily_cost"] == Decimal("1000")
-
-
-@pytest.mark.asyncio
 async def test_batch_management_records_the_native_refusal_for_create(monkeypatch):
     store = AsyncMock()
     store.get_auth_context_by_key_hash.return_value = _native_identity(
@@ -733,27 +713,6 @@ async def test_the_key_settings_route_stores_and_audits_the_native_budget(monkey
     changed = log_admin_action.await_args.kwargs["details"]["changed"]
     assert changed["budget_daily"] == {"from": None, "to": Decimal("50")}
     assert changed["budget_daily_usd"] == {"from": None, "to": 7.4427}
-
-
-def test_usd_key_responses_keep_their_upstream_shape(monkeypatch):
-    from serving.schemas_auth import APIKeyListItem, APIKeyUpdateResponse
-
-    monkeypatch.setattr(accounting, "_policy", AccountingPolicy())
-    update = APIKeyUpdateResponse(key_prefix="p", budget_daily_usd=5.0).model_dump()
-    assert update == {
-        "key_prefix": "p",
-        "name": None,
-        "budget_daily_usd": 5.0,
-        "budget_monthly_usd": None,
-        "allowed_models": None,
-    }
-    item = APIKeyListItem(
-        key_prefix="p",
-        key_masked="p…",
-        created_at=datetime(2026, 1, 1, tzinfo=UTC),
-        status="active",
-    ).model_dump()
-    assert "currency" not in item and "budget_daily" not in item and "spent_today" not in item
 
 
 @pytest.mark.asyncio

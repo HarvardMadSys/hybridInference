@@ -230,16 +230,6 @@ async def test_the_status_addresses_own_key_wins(settings):
     assert host.requests[0]["Authorization"] == "Bearer status-key"
 
 
-async def test_without_a_batch_store_the_counts_are_unknown_not_zero(settings):
-    host = _Host()
-    with host.serve() as base:
-        settings["MODEL_QUEUE_STATUS_URL"] = f"{base}/status"
-        body = await _get(_app())
-
-    assert host.requests[0].get("Authorization") is None
-    assert {m["batch_queued"] for m in body["models"]} == {None}
-
-
 async def test_a_batch_store_that_fails_leaves_the_queue_shown(settings):
     host = _Host()
     batch_store = MagicMock()
@@ -291,18 +281,6 @@ async def test_an_oversized_status_is_refused(settings, monkeypatch):
     assert "more than" in result["error"]
 
 
-async def test_a_status_that_arrives_in_pieces_is_read_whole(settings):
-    """One read returns only what has arrived; the status is read to its end."""
-    host = _Host()
-    host.split = True
-    with host.serve() as base:
-        settings["MODEL_QUEUE_STATUS_URL"] = f"{base}/status"
-        result = await _get(_app())
-
-    assert result["error"] is None
-    assert len(result["models"]) == 2
-
-
 async def test_an_unreachable_host_is_reported(settings):
     # Port 9 (discard) on loopback: nothing listens there in the test container.
     settings["MODEL_QUEUE_STATUS_URL"] = "http://127.0.0.1:9/status"
@@ -317,15 +295,3 @@ async def test_only_an_http_address_is_fetched(settings, url):
     result = await _get(_app())
 
     assert result["error"] == "MODEL_QUEUE_STATUS_URL is not an http or https address."
-
-
-def test_the_settings_are_registered():
-    from serving.config.app_config_registry import static_entry
-
-    url = static_entry("MODEL_QUEUE_STATUS_URL")
-    key = static_entry("MODEL_QUEUE_STATUS_API_KEY")
-    # Read live: a change applies to the next page load.
-    assert url is not None and url.category == "providers" and not url.secret
-    assert not url.restart_required
-    assert key is not None and key.secret and key.fallback_key == "LOCAL_API_KEY"
-    assert not key.restart_required

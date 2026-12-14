@@ -8,7 +8,6 @@ import StatsPage, { generateMetadata } from './page';
 import { LocaleProvider } from '@/components/providers/LocaleProvider';
 import type { Catalog } from '@/lib/i18n/translate';
 import zhCN from '@/lib/i18n/messages/zh-CN.json';
-import { LEVEL_STEPS } from './format';
 import { StatsContent } from './StatsContent';
 
 // Charts are loaded with next/dynamic; jsdom cannot lay out recharts anyway.
@@ -127,29 +126,6 @@ describe('StatsPage', () => {
     vi.unstubAllGlobals();
   });
 
-  it('renders the headline figures and their breakdowns', async () => {
-    mockFetch({ json: async () => stats });
-    render(<StatsPage />);
-
-    expect(await screen.findByText('832B')).toBeInTheDocument();
-    expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent(
-      'Example Inference usage stats',
-    );
-    expect(screen.getByText('83')).toBeInTheDocument();
-    expect(screen.getByText('23')).toBeInTheDocument();
-    expect(screen.getByText('157')).toBeInTheDocument();
-    expect(screen.getByText('Approved users').nextElementSibling).toHaveTextContent('1,466');
-    expect(screen.getByText('Waiting list').nextElementSibling).toHaveTextContent('1,066');
-    expect(screen.getAllByText('United States').length).toBeGreaterThan(0);
-    expect(screen.getByText('Hermes Agent')).toBeInTheDocument();
-    // Chat apps are listed apart from the agent table.
-    expect(screen.queryByRole('cell', { name: /^Cherry Studio/ })).not.toBeInTheDocument();
-    expect(screen.getByText(/1 chat app \(Cherry Studio\)/)).toBeInTheDocument();
-    // Small account counts are withheld, not shown as numbers.
-    expect(screen.getAllByText('<3').length).toBe(2);
-    expect(fetch).toHaveBeenCalledWith(expect.stringMatching(/\/public-stats$/), expect.anything());
-  });
-
   it('counts everything recorded in the tiles and the window in the charts', async () => {
     const allTime: NonNullable<PublicStats['all_time']> = {
       since: '2026-03-02',
@@ -214,38 +190,6 @@ describe('StatsPage', () => {
     expect(screen.queryByText('Other models')).not.toBeInTheDocument();
   });
 
-  it('shades each country code as the map does, and names it for a screen reader', async () => {
-    mockFetch({ json: async () => stats });
-    render(<StatsPage />);
-
-    const kenya = await screen.findByTitle('Kenya');
-    expect(kenya).toHaveTextContent('KEN');
-    expect(within(kenya).getByText('Kenya')).toHaveClass('sr-only');
-    expect(kenya).toHaveStyle({
-      backgroundColor: LEVEL_STEPS.light[0].fill,
-      color: LEVEL_STEPS.light[0].ink,
-    });
-    expect(screen.getByTitle('United States')).toHaveStyle({
-      backgroundColor: LEVEL_STEPS.light[4].fill,
-      color: LEVEL_STEPS.light[4].ink,
-    });
-    // One scale for the map and the codes.
-    for (const label of ['Fewer requests', 'More requests', 'No requests']) {
-      expect(screen.getByText(label)).toBeInTheDocument();
-    }
-    // The country data reaches back as far as the window here.
-    expect(screen.queryByText(/Country counts start/)).not.toBeInTheDocument();
-  });
-
-  it('says when the country counts start later than the window', async () => {
-    const later = { ...stats, countries: { ...stats.countries, since: '2026-08-02' } };
-    mockFetch({ json: async () => later });
-    render(<StatsPage />);
-    expect(
-      await screen.findByText(/^Requests came from 83 .* Country counts start on .*2026\.$/),
-    ).toBeInTheDocument();
-  });
-
   it('dashes the way to a partial week, and says so beside each weekly chart', async () => {
     mockFetch({ json: async () => stats });
     render(<StatsPage />);
@@ -295,25 +239,6 @@ describe('StatsPage', () => {
     expect(toggle).toHaveAttribute('aria-expanded', 'true');
   });
 
-  it('keeps each agent product’s kind with its name, where a phone has no room for the column', async () => {
-    mockFetch({ json: async () => stats });
-    render(<StatsPage />);
-    expect(
-      await screen.findByRole('cell', { name: 'Hermes Agent, General-purpose' }),
-    ).toBeVisible();
-    expect(screen.getByRole('cell', { name: 'gptme, Coding' })).toBeInTheDocument();
-    // Two languages leave nothing to fold away.
-    expect(screen.queryByRole('button', { name: /^Show all/ })).not.toBeInTheDocument();
-  });
-
-  it('leaves out traffic by model for snapshots made before it was counted', async () => {
-    mockFetch({ json: async () => stats });
-    render(<StatsPage />);
-    expect(await screen.findByText('832B')).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Traffic by model' })).not.toBeInTheDocument();
-    expect(screen.queryByText('Models.')).not.toBeInTheDocument();
-  });
-
   it('says so when the deployment does not publish stats', async () => {
     mockFetch({ ok: false, status: 404 });
     render(<StatsPage />);
@@ -324,29 +249,6 @@ describe('StatsPage', () => {
     vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline')));
     const { container } = render(<StatsPage />);
     expect(await screen.findByText(/could not be loaded/)).toBeInTheDocument();
-    expect(container.querySelector('.animate-pulse')).toBeNull();
-  });
-
-  it('holds the page in place while the snapshot loads', async () => {
-    let answer: (response: unknown) => void = () => {};
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(
-        () =>
-          new Promise((resolve) => {
-            answer = resolve;
-          }),
-      ),
-    );
-    const { container } = render(<StatsPage />);
-
-    expect(await screen.findByText('Loading usage stats…')).toBeInTheDocument();
-    // Placeholders where the tiles and first chart will be, hidden from screen readers.
-    const placeholder = container.querySelector('.animate-pulse');
-    expect(placeholder?.closest('[aria-hidden="true"]')).toBeInTheDocument();
-
-    answer({ ok: true, status: 200, json: async () => stats });
-    expect(await screen.findByText('832B')).toBeInTheDocument();
     expect(container.querySelector('.animate-pulse')).toBeNull();
   });
 

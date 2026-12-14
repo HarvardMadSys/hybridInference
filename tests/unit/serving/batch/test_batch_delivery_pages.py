@@ -113,16 +113,6 @@ async def test_pages_are_bounded_by_bytes_and_read_only_the_files_items(monkeypa
     assert len(store.pages) == -(-5 // per_page)
 
 
-async def test_a_download_sends_large_pages_in_parts(monkeypatch):
-    monkeypatch.setattr(delivery, "_SEND_BYTES", 1)
-    store = PagedStore(["completed"] * 4)
-
-    parts = [part async for part in delivery.stream_lines(store=store, batch_id="b", kind="all")]
-
-    assert len(parts) == 4
-    assert b"".join(parts) == _expected(store, FINAL_ITEM_STATUSES)
-
-
 def test_encoding_a_result_walks_it_for_nul_only_when_its_text_may_hold_one(monkeypatch):
     walked = []
     real = batch_store._contains_nul

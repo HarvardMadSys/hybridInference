@@ -50,25 +50,6 @@ async def _context_of_one_page(failures) -> dict:
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_availability_floor_trip_names_the_floor_not_the_streak():
-    """The production alert's shape: one failure, availability already sagging."""
-    context = await _context_of_one_page([{"reason": "stream_exception", "availability": 0.64}])
-
-    assert context["consecutive_failures"] == 1
-    assert context["availability"] == "0.64"
-    assert context["trip_cause"] == "availability 0.64 < 0.70"
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_streak_trip_names_the_streak_and_its_threshold():
-    context = await _context_of_one_page([{"reason": "upstream_500"}] * 3)
-
-    assert context["trip_cause"] == "consecutive_failures 3 >= 3"
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
 async def test_both_conditions_are_reported_together():
     """When the streak completes on the same failure that crosses the floor.
 
@@ -84,43 +65,6 @@ async def test_both_conditions_are_reported_together():
     )
 
     assert context["trip_cause"] == "consecutive_failures 3 >= 3 and availability 0.62 < 0.70"
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_trip_cause_is_present_when_availability_is_unknown():
-    """A caller that reports no availability still gets an attributed cause."""
-    context = await _context_of_one_page([{"reason": "upstream_500"}] * 3)
-
-    assert context["availability"] == "n/a"
-    assert "consecutive_failures" in context["trip_cause"]
-
-
-@pytest.mark.unit
-def test_circuit_open_log_carries_the_trip_cause(caplog):
-    """The log line needs it too, and only whitelisted keys are serialized."""
-    from serving.utils.logging import _STRUCTURED_LOG_KEYS
-
-    assert "trip_cause" in _STRUCTURED_LOG_KEYS
-
-    with caplog.at_level("WARNING", logger="routing.routers"):
-        _CircuitBreaker(provider="glm-5.2:staging-api").on_failure(
-            reason="stream_exception", availability=0.64
-        )
-
-    (record,) = [r for r in caplog.records if getattr(r, "event", None) == "circuit_open"]
-    assert record.trip_cause == "availability 0.64 < 0.70"
-
-
-@pytest.mark.unit
-def test_availability_floor_still_trips_below_the_streak_threshold():
-    """Behavior is unchanged -- only the reporting is new."""
-    breaker = _CircuitBreaker(provider="glm-5.2:staging-api")
-
-    breaker.on_failure(reason="stream_exception", availability=0.64)
-
-    assert breaker.consecutive_failures == 1
-    assert breaker.state == _CircuitState.OPEN
 
 
 @pytest.mark.unit

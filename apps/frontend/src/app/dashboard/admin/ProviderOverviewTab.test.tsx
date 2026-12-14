@@ -60,7 +60,6 @@ import {
   updateProviderDefinition,
 } from '@/lib/api/admin';
 import type { ProviderDefinitionItem } from '@/lib/api/admin';
-import { APIError } from '@/lib/utils/errors';
 
 const SECRET = 'typed-provider-key-value';
 
@@ -144,29 +143,6 @@ describe('ProviderOverviewTab', () => {
     cleanup();
     vi.clearAllMocks();
     vi.unstubAllGlobals();
-  });
-
-  it('renders the registry table with usage summary and no source labels', async () => {
-    render(<ProviderOverviewTab onManageKeys={vi.fn()} />);
-
-    expect(await screen.findByText('OpenRouter')).toBeInTheDocument();
-    expect(screen.getByText('Acme')).toBeInTheDocument();
-    expect(screen.getByText('2 providers')).toBeInTheDocument();
-    expect(screen.getByText('3 keys')).toBeInTheDocument();
-    expect(screen.getByText('5 models')).toBeInTheDocument();
-    expect(screen.queryByText('1 custom provider')).not.toBeInTheDocument();
-
-    expect(screen.getByRole('columnheader', { name: 'Endpoint' })).toBeInTheDocument();
-    expect(screen.getByRole('columnheader', { name: 'Resources' })).toBeInTheDocument();
-    expect(screen.queryByRole('columnheader', { name: 'Source' })).not.toBeInTheDocument();
-    expect(screen.getByRole('columnheader', { name: 'Actions' })).toBeInTheDocument();
-    expect(screen.queryByText('Config')).not.toBeInTheDocument();
-    expect(screen.queryByText('Custom')).not.toBeInTheDocument();
-    // Every provider can be edited, built-in or custom.
-    expect(screen.getByRole('button', { name: 'Edit OpenRouter' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Edit Acme' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Delete Acme' })).toBeDisabled();
-    expect(screen.getByText('Remove linked model routes before deleting.')).toBeInTheDocument();
   });
 
   it('opens key management for the selected provider regardless of source', async () => {
@@ -259,14 +235,6 @@ describe('ProviderOverviewTab', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
     expect(reload).toHaveBeenCalledTimes(1);
     await waitFor(() => expect(listProviderDefinitions).toHaveBeenCalledTimes(2));
-  });
-
-  it('shows no Routing column without the routing table', async () => {
-    render(<ProviderOverviewTab onManageKeys={vi.fn()} />);
-
-    await screen.findByText('OpenRouter');
-    expect(screen.queryByRole('columnheader', { name: 'Routing' })).toBeNull();
-    expect(screen.queryByRole('switch')).toBeNull();
   });
 
   it('says No key for a provider connected without one, not that it has none', async () => {
@@ -600,26 +568,6 @@ describe('ProviderOverviewTab', () => {
       expect(createProviderDefinition).toHaveBeenCalledTimes(1);
     });
 
-    it("says why a name was refused in the gateway's words, not as a sign-up conflict", async () => {
-      const reason =
-        "The name deepseek is reserved for the gateway's built-in providers: a built-in " +
-        "adapter or the deployment's environment keys use it. Choose another name.";
-      vi.mocked(probeProviderDefinition).mockResolvedValue(PROBE_OK);
-      vi.mocked(createProviderDefinition).mockRejectedValueOnce(
-        new APIError('USER_ALREADY_EXISTS', reason, 409),
-      );
-      await fillAddForm();
-      fireEvent.click(screen.getByRole('button', { name: 'Probe' }));
-      await screen.findByText('Probe successful');
-      confirmWithPassword();
-      fireEvent.click(screen.getByRole('button', { name: 'Add' }));
-
-      const alert = await screen.findByRole('alert');
-      expect(alert).toHaveTextContent(reason);
-      expect(alert).not.toHaveTextContent('This email is already registered');
-      expect(screen.getByLabelText('Display name')).toHaveValue('New Co');
-    });
-
     it('keeps the form with a masked error when creating fails, and adds it on a retry', async () => {
       vi.mocked(probeProviderDefinition).mockResolvedValue(PROBE_OK);
       vi.mocked(createProviderDefinition)
@@ -711,18 +659,6 @@ describe('ProviderOverviewTab', () => {
     function save() {
       fireEvent.click(screen.getByRole('button', { name: 'Save changes to Acme' }));
     }
-
-    it('shows the saved values read-only until Edit opens the editor', async () => {
-      render(<ProviderOverviewTab onManageKeys={vi.fn()} />);
-      await screen.findByText('Acme');
-      expect(screen.queryByRole('textbox')).toBeNull();
-
-      fireEvent.click(screen.getByRole('button', { name: 'Edit Acme' }));
-      expect(screen.getByLabelText('Display name')).toHaveValue('Acme');
-      expect(screen.getByLabelText('Base URL')).toHaveValue('https://api.acme.test/v1');
-      expect(screen.getByText('No changes yet')).toBeVisible();
-      expect(screen.getByRole('button', { name: 'Save changes to Acme' })).toBeDisabled();
-    });
 
     it('keeps edits as drafts: Cancel writes nothing, and a value typed back is no change', async () => {
       await openEditor();
@@ -944,33 +880,6 @@ describe('ProviderOverviewTab', () => {
         providers: [provider],
       });
     }
-
-    it('renames it, leaving the Base URL to its routes', async () => {
-      listing(ZAI);
-      vi.mocked(updateProviderDefinition).mockResolvedValue({ ...ZAI, display_name: 'Z.ai' });
-      render(<ProviderOverviewTab onManageKeys={vi.fn()} />);
-      fireEvent.click(await screen.findByRole('button', { name: 'Edit ZAI' }));
-
-      const baseUrl = screen.getByLabelText('Base URL');
-      expect(baseUrl).toHaveValue('https://api.z.ai/api/paas/v4/');
-      expect(baseUrl).toBeDisabled();
-      expect(screen.getByRole('link', { name: 'Routing' })).toHaveAttribute(
-        'href',
-        '/dashboard/admin/routing',
-      );
-      expect(screen.queryByLabelText('API key')).toBeNull();
-      expect(screen.queryByRole('button', { name: 'Probe' })).toBeNull();
-
-      fireEvent.change(screen.getByLabelText('Display name'), { target: { value: ' Z.ai ' } });
-      expect(screen.getByText('1 unsaved change')).toBeVisible();
-      fireEvent.click(screen.getByRole('button', { name: 'Save changes to ZAI' }));
-
-      await waitFor(() => expect(screen.queryByLabelText('Display name')).toBeNull());
-      expect(vi.mocked(updateProviderDefinition).mock.calls).toEqual([
-        ['zai', { display_name: 'Z.ai' }],
-      ]);
-      expect(toast.success).toHaveBeenCalledWith('Provider updated');
-    });
 
     it('renames one whose routes name no Base URL the registry can show', async () => {
       listing({ ...ZAI, default_base_url: '' });

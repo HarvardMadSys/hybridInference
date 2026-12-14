@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import time
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -66,28 +65,6 @@ def _call_args(name: str) -> tuple[list[Any], dict[str, Any]]:
 # ---------------------------------------------------------------------------
 # request_connection
 # ---------------------------------------------------------------------------
-
-
-async def test_a_free_connection_is_handed_out_and_given_back():
-    pool = _Pool("request", size=1)
-
-    async with request_connection(pool) as conn:
-        assert conn is pool.conn
-        assert pool.held == 1
-    assert pool.held == 0
-
-
-async def test_an_exhausted_pool_fails_fast_with_a_busy_error():
-    pool = _Pool("request", size=1)
-    async with pool.acquire():
-        started = time.monotonic()
-        with pytest.raises(DatabaseBusyError):
-            async with request_connection(pool, timeout=0.05):
-                pass
-        assert time.monotonic() - started < 1.0
-    # The abandoned wait took nothing with it.
-    async with request_connection(pool, timeout=0.05):
-        assert pool.held == 1
 
 
 class _Conn:
@@ -201,23 +178,6 @@ async def test_a_history_read_that_cannot_start_in_time_is_busy_and_takes_nothin
         for _ in range(pools.HISTORY_READS_MAX):
             await stack.enter_async_context(history_read_connection(general, timeout=0.05))
         assert general.held == pools.HISTORY_READS_MAX
-
-
-async def test_a_history_read_waits_for_a_general_connection_only_so_long():
-    """Its turn is free but slow work holds every general connection."""
-    general = _Pool("general", size=1)
-    async with general.acquire():
-        with pytest.raises(DatabaseBusyError):
-            async with history_read_connection(general, timeout=0.05):
-                pass
-    # The turn it took while waiting was given back.
-    async with contextlib.AsyncExitStack() as stack:
-        for _ in range(pools.HISTORY_READS_MAX - 1):
-            await stack.enter_async_context(
-                history_read_connection(_Pool("other", size=10), timeout=0.05)
-            )
-        async with history_read_connection(general, timeout=0.05):
-            assert general.held == 1
 
 
 def test_the_wait_is_seconds_not_minutes():

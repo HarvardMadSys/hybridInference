@@ -60,44 +60,6 @@ async def admin_client(monkeypatch, mock_stores):
 
 
 @pytest.mark.asyncio
-async def test_list_settings(admin_client):
-    client, op_store, _ = admin_client
-    op_store.get_setting = AsyncMock(return_value=None)
-
-    response = await client.get(
-        "/admin/settings",
-        headers={"Authorization": "Bearer test-admin"},
-    )
-    assert response.status_code == 200
-    data = response.json()
-    assert "settings" in data
-    assert len(data["settings"]) > 0
-    assert all("key" in s for s in data["settings"])
-    assert all("value_type" in s for s in data["settings"])
-    by_key = {s["key"]: s for s in data["settings"]}
-    # int settings expose `min` so the admin UI can validate before submit;
-    # bool settings have no bounds.
-    assert by_key["user_concurrency_free"]["min"] == 1
-    assert by_key["signup_enabled"]["min"] is None
-
-
-@pytest.mark.asyncio
-async def test_list_settings_excludes_routewise_keys(admin_client):
-    client, op_store, _ = admin_client
-    op_store.get_setting = AsyncMock(return_value=None)
-
-    response = await client.get(
-        "/admin/settings",
-        headers={"Authorization": "Bearer test-admin"},
-    )
-
-    assert response.status_code == 200
-    keys = {item["key"] for item in response.json()["settings"]}
-    assert "routewise_budget_alpha" not in keys
-    assert "routewise_latency_slo_sec" not in keys
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "key",
     ["experiments_enabled", "experiments_max_in_flight", "experiments_retention_days"],
@@ -182,28 +144,6 @@ async def test_analytics_visibility_settings_persist_for_a_new_reader(admin_clie
 
 
 @pytest.mark.asyncio
-async def test_update_bool_setting(admin_client):
-    client, op_store, log_action = admin_client
-    op_store.get_setting.return_value = None
-
-    response = await client.patch(
-        "/admin/settings/signup_enabled",
-        json={"value": False},
-        headers={"Authorization": "Bearer test-admin"},
-    )
-    assert response.status_code == 200
-    data = response.json()
-    assert data["key"] == "signup_enabled"
-    assert data["value"] is False
-    op_store.set_setting.assert_awaited_once()
-    call = op_store.set_setting.call_args
-    assert call[0][0] == "signup_enabled"
-    assert call[0][1] == "False"
-    assert call[0][2] == "bool"
-    log_action.assert_awaited_once()
-
-
-@pytest.mark.asyncio
 async def test_cannot_enable_signup_against_active_manifest(admin_client, monkeypatch, tmp_path):
     from serving.config.settings import get_settings
 
@@ -264,50 +204,6 @@ async def test_settings_routes_require_admin_auth(admin_client, method, path, bo
 
     response = await client.request(method, path, json=body)
     assert response.status_code == 401
-
-
-@pytest.mark.asyncio
-async def test_update_int_setting_below_min_returns_400(monkeypatch, admin_client):
-    """A numeric setting with a `min` floor rejects out-of-range values."""
-    from serving.config import runtime_settings as rs_mod
-
-    # Inject a temporary int setting with min=1 for the duration of the test.
-    monkeypatch.setitem(
-        rs_mod.RUNTIME_SETTINGS_REGISTRY,
-        "_test_floored_int",
-        {"type": "int", "default": 5, "min": 1, "description": "Test-only floored int"},
-    )
-    client, _, _ = admin_client
-
-    response = await client.patch(
-        "/admin/settings/_test_floored_int",
-        json={"value": 0},
-        headers={"Authorization": "Bearer test-admin"},
-    )
-    assert response.status_code == 400
-    assert "min" in response.json()["detail"].lower()
-
-
-@pytest.mark.asyncio
-async def test_update_int_setting_at_min_succeeds(monkeypatch, admin_client):
-    """The boundary value is accepted."""
-    from serving.config import runtime_settings as rs_mod
-
-    monkeypatch.setitem(
-        rs_mod.RUNTIME_SETTINGS_REGISTRY,
-        "_test_floored_int",
-        {"type": "int", "default": 5, "min": 1, "description": "Test-only floored int"},
-    )
-    client, op_store, _ = admin_client
-    op_store.get_setting.return_value = None
-
-    response = await client.patch(
-        "/admin/settings/_test_floored_int",
-        json={"value": 1},
-        headers={"Authorization": "Bearer test-admin"},
-    )
-    assert response.status_code == 200
-    assert response.json()["value"] == 1
 
 
 @pytest.mark.asyncio

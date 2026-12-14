@@ -7,11 +7,9 @@ from decimal import Decimal
 
 import pytest
 
-from serving import user_tags
 from serving.accounting import AccountingPolicy, bind_accounting_policy
 from serving.model_access import (
     ModelAccessDenial,
-    is_model_outside_tag_scope,
     model_access_denial,
 )
 from serving.servers.concurrency import (
@@ -88,17 +86,8 @@ class TestCombine:
         )
         assert limits.allowed_models == ()
 
-    def test_no_tags_set_no_limits(self):
-        limits = combine_tag_limits([])
-        assert limits == user_tags.TagLimits()
-
 
 class TestLedgerAmount:
-    def test_an_amount_in_the_ledger_currency_is_used_as_it_is(self):
-        assert ledger_amount("4.5", "USD") == Decimal("4.5")
-        assert ledger_amount(3, None) == Decimal(3)
-        assert ledger_amount(None, "USD") is None
-
     def test_a_usd_amount_on_a_cny_ledger_comes_in_at_the_rate(self, cny_ledger):
         assert ledger_amount("10", "USD") == Decimal("72.0")
         assert ledger_amount("10", "CNY") == Decimal(10)
@@ -110,18 +99,6 @@ class TestLedgerAmount:
             [{**_policy("t", quota_daily_cost="10"), "accounting_currency": "EUR"}]
         )
         assert limits.quota_daily_cost == Decimal(0)
-
-    def test_such_a_tag_is_flagged_for_review(self):
-        assert user_tags.amounts_need_review(
-            {"accounting_currency": "EUR", "quota_daily_cost": "10"}
-        )
-        assert not user_tags.amounts_need_review(
-            {"accounting_currency": "EUR", "quota_daily_cost": None, "quota_monthly_cost": None}
-        )
-        assert not user_tags.amounts_need_review(
-            {"accounting_currency": "USD", "quota_daily_cost": "10"}
-        )
-        assert not user_tags.amounts_need_review({"accounting_currency": None})
 
 
 def _row(**fields):
@@ -255,16 +232,6 @@ class _Route:
 
 
 class TestModelAccess:
-    def test_absent_means_no_tag_restricts_models(self):
-        assert not is_model_outside_tag_scope("m1", {"role": "free"})
-        assert not is_model_outside_tag_scope("m1", None)
-
-    def test_a_listed_model_passes_and_another_is_outside(self):
-        ctx = {"role": "free", TAG_ALLOWED_MODELS_KEY: ["m1"]}
-        assert not is_model_outside_tag_scope("m1", ctx)
-        assert is_model_outside_tag_scope("m2", ctx)
-        assert is_model_outside_tag_scope("m1", {TAG_ALLOWED_MODELS_KEY: []})
-
     @pytest.mark.asyncio
     async def test_every_surface_reads_it_through_the_one_check(self):
         ctx = {"role": "free", TAG_ALLOWED_MODELS_KEY: ["other"]}

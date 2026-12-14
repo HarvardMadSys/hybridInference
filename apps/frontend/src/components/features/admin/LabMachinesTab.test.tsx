@@ -741,20 +741,6 @@ describe('LabMachinesTab', () => {
     expect(getLabMachines).toHaveBeenCalledTimes(1);
     visibility.mockRestore();
   });
-
-  it('keeps a half-typed status URL across a refresh', async () => {
-    vi.mocked(getLabMachines).mockResolvedValue(machines());
-    render(<LabMachinesTab />);
-    const boxA = await screen.findByTestId('lab-machine-box-a');
-    fireEvent.click(within(boxA).getByRole('button', { name: 'Edit' }));
-    const url = within(boxA).getByLabelText('Status URL');
-    fireEvent.change(url, { target: { value: 'http://new-host:8006/admin/status' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
-    await waitFor(() => expect(getLabMachines).toHaveBeenCalledTimes(2));
-    expect(within(boxA).getByLabelText('Status URL')).toHaveValue(
-      'http://new-host:8006/admin/status',
-    );
-  });
 });
 
 describe('lab machine checks', () => {

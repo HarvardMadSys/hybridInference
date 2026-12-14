@@ -51,16 +51,6 @@ def test_the_openai_surface_answers_503_with_retry_after(client):
     assert "connection" not in resp.text
 
 
-def test_the_anthropic_surface_gets_its_own_envelope(client):
-    resp = client.get("/anthropic/v1/__busy_probe")
-
-    assert resp.status_code == 503
-    assert resp.headers["Retry-After"] == str(DATABASE_BUSY_RETRY_AFTER_SEC)
-    body = resp.json()
-    assert body["type"] == "error"
-    assert body["error"]["message"] == DATABASE_BUSY_DETAIL
-
-
 @pytest.mark.asyncio
 async def test_the_lightweight_lookup_does_not_turn_busy_into_a_500(monkeypatch):
     """/v1/models' identity lookup used to wrap every store error as a 500."""

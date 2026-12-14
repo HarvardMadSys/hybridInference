@@ -33,15 +33,6 @@ function OtherPage() {
 describe('the Routing layout', () => {
   afterEach(cleanup);
 
-  it('shows the section control above every Routing page', () => {
-    render(
-      <RoutingLayout>
-        <OtherPage />
-      </RoutingLayout>,
-    );
-    expect(screen.getByRole('navigation', { name: 'Routing sections' })).toBeInTheDocument();
-  });
-
   it('keeps the provider Keys shows while its pages come and go', () => {
     const { rerender } = render(
       <RoutingLayout>

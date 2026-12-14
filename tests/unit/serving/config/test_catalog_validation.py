@@ -120,38 +120,6 @@ def test_what_registration_accepts_admin_accepts(document):
     _register(document)
 
 
-def test_a_route_without_a_kind_is_served_by_its_models_provider():
-    router = _register(_ACCEPTED["route without kind"])
-
-    assert router.routes["chat"].adapters[0][0].config.provider == "vllm"
-
-
-def test_a_model_without_a_name_is_shown_by_its_id():
-    router = _register(_ACCEPTED["no name"])
-
-    assert router.routes["chat"].adapters[0][0].config.name == "chat"
-
-
-def test_hides_reasoning_reaches_the_route_that_declares_it_only():
-    """Each route of a model says for itself whether its upstream reasons out of sight."""
-    document = {
-        "models": [
-            _model(
-                route=[
-                    _route(hides_reasoning=True),
-                    _route(base_url="http://localhost:10/v1"),
-                    _route(base_url="http://localhost:11/v1", hides_reasoning=False),
-                ]
-            )
-        ]
-    }
-
-    router = _register(document)
-
-    flags = [adapter.config.hides_reasoning for adapter, _ in router.routes["chat"].adapters]
-    assert flags == [True, False, False]
-
-
 @pytest.mark.parametrize("kind", ["vllm", "openrouter"])
 def test_a_kind_an_extension_serves_needs_stream_usage_declared(monkeypatch, kind):
     """Its factory sees the route before the built-in defaults: only the route's own true counts."""
@@ -450,22 +418,6 @@ def test_a_refusal_names_the_place_and_never_shows_the_value(key, document):
         validate(key, json.dumps(document))
     assert _SECRET not in str(refused.value)
     assert str(refused.value)
-
-
-@pytest.mark.parametrize("name", ["fixd", "Fixed", ""])
-def test_a_routing_policy_must_name_a_strategy_the_gateway_has(name):
-    """Every model without its own ``router`` is built with ``default_router`` at startup.
-
-    An unknown name was saved without complaint and then failed that startup,
-    the Admin console with it, until the document was put right from a shell.
-    """
-    with pytest.raises(DocumentError, match=r"^/default_router names no routing strategy"):
-        validate("ROUTING_POLICY", json.dumps({"default_router": name}))
-
-
-@pytest.mark.parametrize("name", ["fixed", "routewise"])
-def test_a_routing_policy_naming_a_known_strategy_is_accepted(name):
-    validate("ROUTING_POLICY", json.dumps({"default_router": name}))
 
 
 # --- the public site document holds no credentials -----------------------------

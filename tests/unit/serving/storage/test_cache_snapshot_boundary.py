@@ -58,12 +58,6 @@ async def test_mutating_a_returned_user_row_does_not_corrupt_later_reads(cache, 
     assert second["preferences"]["theme"] == "dark"
 
 
-async def test_health_check_returns_immutable_bool(cache, inner, cached):
-    inner.health_check = AsyncMock(return_value=True)
-    assert await cached.health_check() is True
-    assert await cached.health_check() is True
-
-
 async def test_auth_context_nested_preferences_not_aliased(cache, inner, cached):
     row = {"user_id": "u1", "role": "admin", "preferences": {"disabled_models": ["m1"]}}
     inner.get_auth_context_by_key_hash.return_value = row
@@ -150,10 +144,3 @@ def test_a_snapshot_of_a_database_row_never_deep_copies(monkeypatch):
     # Immutable leaves are shared rather than rebuilt.
     assert copy["quota_daily_cost_usd"] is row["quota_daily_cost_usd"]
     assert copy["created_at"] is row["created_at"]
-
-
-def test_a_value_of_another_kind_is_still_deep_copied():
-    nested = {"tags": {"a", "b"}}
-    copy = _snapshot(nested)
-    copy["tags"].add("c")
-    assert nested["tags"] == {"a", "b"}

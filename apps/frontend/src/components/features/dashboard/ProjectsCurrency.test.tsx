@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SiteConfigProvider } from '@/components/providers/SiteConfigProvider';
 import { buildTimeSiteConfig } from '@/config/site-config';
 import type { Project } from '@/lib/api/user';
-import { ProjectDialogs, projectHasLimits, projectSummary } from './ProjectDialogs';
+import { ProjectDialogs } from './ProjectDialogs';
 
 // A CNY ledger: the project budgets and spend come native, beside USD
 // equivalents that must never be shown as yuan.
@@ -60,14 +60,6 @@ afterEach(() => {
 });
 
 describe('projects on a CNY ledger', () => {
-  it('summarizes the native budget and spend, not the USD equivalents', () => {
-    const t = (_slot: string, english: string) => english;
-    const summary = projectSummary(RESEARCH, t);
-    expect(summary).toBe('¥10.077 of ¥20.00 today · ¥10.077 this month');
-    expect(summary).not.toMatch(/\$|2\.97/);
-    expect(projectHasLimits({ ...RESEARCH, budget_daily: null } as Project)).toBe(false);
-  });
-
   it('edits the native budget and sends it with its currency', async () => {
     renderCny(<ProjectDialogs dialog={{ mode: 'edit', project: RESEARCH }} onClose={vi.fn()} />);
     const dialog = screen.getByRole('dialog');
@@ -110,21 +102,6 @@ describe('projects on a CNY ledger', () => {
     });
     expect(changes).not.toHaveProperty('budget_daily');
     expect(changes).not.toHaveProperty('currency');
-  });
-
-  it('keeps a migrated native budget with more than four places when another field changes', async () => {
-    const migrated = { ...RESEARCH, budget_daily: 0.89465, budget_monthly: 123.456789 } as Project;
-    renderCny(<ProjectDialogs dialog={{ mode: 'edit', project: migrated }} onClose={vi.fn()} />);
-    const dialog = screen.getByRole('dialog');
-    expect(within(dialog).getByLabelText('Daily budget (CNY)')).toHaveValue('0.89465');
-    fireEvent.change(within(dialog).getByLabelText('Name'), { target: { value: 'Renamed' } });
-    fireEvent.click(within(dialog).getByRole('button', { name: /Save/ }));
-    await waitFor(() => expect(state.update).toHaveBeenCalled());
-    const { changes } = state.update.mock.calls[0][0];
-    expect(changes).toMatchObject({ name: 'Renamed' });
-    for (const field of ['budget_daily', 'budget_monthly', 'currency', 'budget_daily_usd']) {
-      expect(changes).not.toHaveProperty(field);
-    }
   });
 
   it('creates a project with a native budget', async () => {

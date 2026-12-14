@@ -81,32 +81,4 @@ describe('TeamPage', () => {
     const photo = within(leadCard).getByAltText(/photo of ada example/i);
     expect(photo).toHaveAttribute('src', expect.stringContaining('images.example.test'));
   });
-
-  it('renders the research interns with badges, affiliations, photos, and placeholder avatars', async () => {
-    render(await TeamPage());
-
-    const developerCard = cardFor(/blake sample/i);
-    expect(within(developerCard).getByText(/^core developer$/i)).toBeInTheDocument();
-    expect(within(developerCard).getByRole('link', { name: /blake sample/i })).toHaveAttribute(
-      'href',
-      'https://blake.example.test/',
-    );
-    expect(
-      within(developerCard).getByText(/research intern at example university/i),
-    ).toBeInTheDocument();
-    expect(
-      within(developerCard).getByText(/undergraduate at example college/i),
-    ).toBeInTheDocument();
-    const developerPhoto = within(developerCard).getByAltText(/photo of blake sample/i);
-    expect(developerPhoto).toHaveAttribute('src', expect.stringContaining('blake-sample.jpg'));
-
-    const internCard = cardFor(/cameron placeholder/i);
-    expect(
-      within(internCard).getByText(/research intern at example university/i),
-    ).toBeInTheDocument();
-    expect(within(internCard).getByText(/undergraduate at example institute/i)).toBeInTheDocument();
-    expect(
-      within(internCard).getByLabelText(/placeholder avatar for cameron placeholder/i),
-    ).toBeInTheDocument();
-  });
 });

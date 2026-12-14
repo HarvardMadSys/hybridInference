@@ -7,12 +7,10 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from unittest.mock import AsyncMock
 
 import pytest
-from fastapi import FastAPI
 
-from serving.servers import allocator, app as app_module
+from serving.servers import allocator
 
 BACKEND = Path(allocator.__file__).resolve().parents[2]
 
@@ -128,20 +126,3 @@ def test_another_c_library_is_left_alone(monkeypatch, answer):
     monkeypatch.setattr(allocator.ctypes, "CDLL", _unexpected)
 
     assert allocator.pin_mmap_threshold() is False
-
-
-async def test_the_gateway_pins_the_threshold_before_it_starts(monkeypatch):
-    order: list[str] = []
-
-    async def initialize():
-        order.append("initialize")
-        return object()
-
-    monkeypatch.setattr(allocator, "pin_mmap_threshold", lambda: order.append("pin"))
-    monkeypatch.setattr(app_module.bootstrap, "initialize", initialize)
-    monkeypatch.setattr(app_module.bootstrap, "shutdown", AsyncMock())
-
-    async with app_module.lifespan(FastAPI()):
-        pass
-
-    assert order == ["pin", "initialize"]

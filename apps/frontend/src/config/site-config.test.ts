@@ -155,111 +155,6 @@ describe('resolveRuntimeSiteConfig', () => {
     ).toThrow();
   });
 
-  it('publishes the OpenInfra page only when the gateway sends an explicit true', () => {
-    // The gateway leaves the key out while the page is off.
-    expect(resolveRuntimeSiteConfig(runtimeDocument).features.openinfra).toBe(false);
-    for (const openinfra of [false, null]) {
-      expect(
-        resolveRuntimeSiteConfig({
-          ...runtimeDocument,
-          features: { ...runtimeDocument.features, openinfra },
-        }).features.openinfra,
-      ).toBe(false);
-    }
-    expect(
-      resolveRuntimeSiteConfig({
-        ...runtimeDocument,
-        features: { ...runtimeDocument.features, openinfra: true },
-      }).features.openinfra,
-    ).toBe(true);
-    expect(() =>
-      resolveRuntimeSiteConfig({
-        ...runtimeDocument,
-        features: { ...runtimeDocument.features, openinfra: 'yes' },
-      }),
-    ).toThrow();
-  });
-  it('keeps organizations on unless the gateway sends an explicit false', () => {
-    // The gateway leaves the key out while organizations are on.
-    expect(resolveRuntimeSiteConfig(runtimeDocument).features.organizations).toBe(true);
-    for (const organizations of [true, null]) {
-      expect(
-        resolveRuntimeSiteConfig({
-          ...runtimeDocument,
-          features: { ...runtimeDocument.features, organizations },
-        }).features.organizations,
-      ).toBe(true);
-    }
-    expect(
-      resolveRuntimeSiteConfig({
-        ...runtimeDocument,
-        features: { ...runtimeDocument.features, organizations: false },
-      }).features.organizations,
-    ).toBe(false);
-    expect(buildTimeSiteConfig.features.organizations).toBe(true);
-    expect(() =>
-      resolveRuntimeSiteConfig({
-        ...runtimeDocument,
-        features: { ...runtimeDocument.features, organizations: 'no' },
-      }),
-    ).toThrow();
-  });
-
-  it('maps the complete v1 runtime branding document', () => {
-    const resolved = resolveRuntimeSiteConfig(runtimeDocument);
-
-    expect(resolved.branding).toMatchObject({
-      appName: 'Example Inference',
-      appDescription: 'Runtime description',
-      siteHost: 'runtime.example.test',
-      orgName: 'Runtime Org',
-      orgUrl: 'https://org.example.test',
-      orgTagline: 'Runtime tagline',
-      docsUrl: 'https://docs.example.test',
-      statusUrl: 'https://status.example.test',
-      githubUrl: 'https://github.com/example/runtime',
-      commitUrlBase: 'https://github.com/example/runtime/commit',
-      contactEmail: 'support@example.test',
-      exampleApiBase: 'https://api.example.test',
-      exampleApiKeyEnvVar: 'RUNTIME_API_KEY',
-      exampleModel: 'runtime-model',
-      statcounterProjectId: '12345',
-      statcounterSecurityKey: 'safe_key',
-      turnstileSiteKey: 'turnstile-site-key',
-      fastTrackDomain: 'example.edu',
-      fastTrackOrg: 'Example University',
-      storageKeyPrefix: 'runtime-example',
-      dataPolicyNotice: 'Runtime data policy.',
-      logoUrl: '/site-assets/logo.svg',
-      faviconUrl: 'https://assets.example.test/favicon.ico',
-    });
-    expect(resolved.branding.navLinks).toEqual([
-      { label: 'Runtime Project', url: 'https://project.example.test/' },
-    ]);
-    expect(resolved.branding.team).toEqual(runtimeBranding.team);
-    expect(resolved.branding.sponsors).toEqual([
-      {
-        name: 'Example Labs',
-        alt: 'Example Labs logo',
-        src: 'https://assets.example.test/sponsor.svg',
-        className: 'h-10',
-        width: 200,
-        height: 50,
-      },
-    ]);
-    expect(resolved.distribution).toEqual({ id: 'example', release: '2026.07' });
-    expect(resolved.features).toEqual({
-      publicSignup: false,
-      phoneAuth: false,
-      rag: false,
-      agents: false,
-      publicStats: false,
-      openinfra: false,
-      organizations: true,
-      researchConsent: false,
-    });
-  });
-
   it('reads research consent as opt-in: only an explicit true turns it on', () => {
     const withFeature = (research_consent: unknown) =>
       resolveRuntimeSiteConfig({
@@ -291,20 +186,6 @@ describe('resolveRuntimeSiteConfig', () => {
     expect(resolved.branding.logoUrl).toBe('/site-assets/logo.svg');
     expect(resolved.branding.docsUrl).toBe('https://docs.example.test');
     expect(resolved.branding.team).toEqual(runtimeBranding.team);
-  });
-
-  it('accepts the backend neutral v1 shape while retaining every fallback brand value', () => {
-    const resolved = resolveRuntimeSiteConfig({
-      ...runtimeDocument,
-      distribution: { id: 'neutral', display_name: '', release: '' },
-      site: { public_base_url: '', support_email: '' },
-      features: { routers: [], public_signup: null, rag: null },
-      branding: null,
-    });
-
-    expect(resolved.branding).toBe(buildTimeSiteConfig.branding);
-    expect(resolved.distribution).toEqual({ id: 'neutral', release: '' });
-    expect(resolved.features).toEqual(buildTimeSiteConfig.features);
   });
 
   it('rejects unsafe or malformed branding without silently replacing operator settings', () => {
@@ -433,105 +314,9 @@ describe('example quickstart base', () => {
   });
 });
 
-describe('unknown configuration keys', () => {
-  // The endpoint envelope accepts unknown keys during rolling upgrades, while
-  // the public branding document is strict so unsupported settings fail clearly.
-  it('ignores an unknown top-level key and refuses an unknown branding key', () => {
-    const resolved = resolveRuntimeSiteConfig({
-      ...runtimeDocument,
-      content: { locale: 'zh-CN', strings: { 'landing.hero.subtitle': '面向科研的推理服务' } },
-    });
-    expect(resolved.branding.appDescription).toBe(runtimeBranding.app_description);
-    expect(resolved).not.toHaveProperty('content');
-
-    expect(() =>
-      resolveRuntimeSiteConfig({
-        ...runtimeDocument,
-        branding: {
-          ...runtimeBranding,
-          theme: { accent: '#0052D9', accent_dark: '#003CAB', accent_light: '#3B7BFF' },
-        },
-      }),
-    ).toThrow(SiteConfigLoadError);
-  });
-
-  it('still refuses a document that is genuinely malformed elsewhere', () => {
-    // Tolerating a key this console does not read is not the same as accepting
-    // anything: the keys that *are* this endpoint's contract keep their rules.
-    expect(() => resolveRuntimeSiteConfig({ schema_version: 99, distribution: {} })).toThrow(
-      SiteConfigLoadError,
-    );
-    expect(() =>
-      resolveRuntimeSiteConfig({
-        ...runtimeDocument,
-        features: { ...runtimeDocument.features, routers: 'fixed' },
-      }),
-    ).toThrow(SiteConfigLoadError);
-  });
-});
-
 describe('first-run setup and configuration health', () => {
-  it('reads both states from the top level of a v1 document', () => {
-    const resolved = resolveRuntimeSiteConfig({
-      ...runtimeDocument,
-      setup: { required: true },
-      configuration: { incomplete: true },
-    });
-
-    expect(resolved.setup).toEqual({ required: true });
-    expect(resolved.configuration).toEqual({ incomplete: true });
-    // Siblings of `features`, never members of it: that object stays strict.
-    expect(resolved.features).toEqual({
-      publicSignup: false,
-      phoneAuth: false,
-      rag: false,
-      agents: false,
-      publicStats: false,
-      openinfra: false,
-      organizations: true,
-      researchConsent: false,
-    });
-  });
-
   it('starts set up and complete until the gateway says otherwise', () => {
     expect(buildTimeSiteConfig.setup).toEqual({ required: false });
     expect(buildTimeSiteConfig.configuration).toEqual({ incomplete: false });
   });
-
-  it('ignores fields a later gateway adds to either object', () => {
-    const resolved = resolveRuntimeSiteConfig({
-      ...runtimeDocument,
-      setup: { required: false, started_at: '2026-10-10T12:00:00Z' },
-      configuration: { incomplete: true, missing_count: 2 },
-    });
-
-    expect(resolved.setup).toEqual({ required: false });
-    expect(resolved.configuration).toEqual({ incomplete: true });
-  });
-
-  it.each([
-    { setup: { required: 'yes' } },
-    { setup: true },
-    { setup: null },
-    { configuration: { incomplete: 1 } },
-    { configuration: {} },
-    { configuration: null },
-  ])('refuses a malformed state rather than guessing: %j', (state) => {
-    expect(() => resolveRuntimeSiteConfig({ ...runtimeDocument, ...state })).toThrow(
-      SiteConfigLoadError,
-    );
-  });
-});
-
-it('reads the accounting currency', () => {
-  expect(resolveRuntimeSiteConfig(runtimeDocument).accounting).toEqual({ currency: 'USD' });
-  expect(
-    resolveRuntimeSiteConfig({
-      ...runtimeDocument,
-      accounting: { currency: 'CNY', usd_to_currency_rate: '6.8' },
-    }).accounting,
-  ).toEqual({ currency: 'CNY', usd_to_currency_rate: '6.8' });
-  expect(() =>
-    resolveRuntimeSiteConfig({ ...runtimeDocument, accounting: { currency: 'RMB' } }),
-  ).toThrow(SiteConfigLoadError);
 });

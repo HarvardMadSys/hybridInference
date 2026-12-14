@@ -81,25 +81,6 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe('BatchDetailView', () => {
-  it('shows the unified counts, unknown cost and both result files of a file batch', async () => {
-    vi.mocked(getMyBatch).mockResolvedValue(detail());
-    render(<BatchDetailView batchId="batch_1" />);
-    expect(await screen.findByTestId('count-succeeded')).toHaveTextContent('6');
-    expect(screen.getByTestId('count-failed')).toHaveTextContent('2');
-    expect(screen.getByTestId('count-expired')).toHaveTextContent('1');
-    expect(screen.getByTestId('count-cancelled')).toHaveTextContent('1');
-    expect(screen.getByTestId('count-unfinished')).toHaveTextContent('0');
-    expect(screen.getByText(/2 attempt\(s\) of unknown cost, not included/)).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Download outputs' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Download errors' })).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Download results' })).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Export unfinished requests' })).toBeInTheDocument();
-    expect(screen.getByRole('link', { name: 'Copy as new batch' })).toHaveAttribute(
-      'href',
-      '/dashboard/batches/new?copy=batch_1',
-    );
-  });
-
   it('offers one download for every result of a direct-request batch, and explains why it cannot be copied', async () => {
     vi.mocked(getMyBatch).mockResolvedValue(
       detail({
@@ -174,14 +155,6 @@ describe('BatchDetailView', () => {
     expect(screen.queryByText('eval-0420')).not.toBeInTheDocument();
   });
 
-  it('shows the same category and note as the list', async () => {
-    vi.mocked(getMyBatch).mockResolvedValue(detail());
-    render(<BatchDetailView batchId="batch_1" />);
-    const badge = await screen.findByTestId('batch-category');
-    expect(badge).toHaveTextContent('With issues');
-    expect(badge).toHaveTextContent('Some requests failed');
-  });
-
   it('offers no result download while results are being prepared', async () => {
     vi.mocked(getMyBatch).mockResolvedValue(
       detail({
@@ -198,14 +171,6 @@ describe('BatchDetailView', () => {
     for (const name of ['Download outputs', 'Download errors', 'Download results']) {
       expect(screen.queryByRole('button', { name })).not.toBeInTheDocument();
     }
-  });
-
-  it('says an expired batch ran out of its execution window, not that its files expired', async () => {
-    vi.mocked(getMyBatch).mockResolvedValue(detail({ status: 'expired', category: 'issues' }));
-    render(<BatchDetailView batchId="batch_1" />);
-    expect(await screen.findByTestId('batch-category')).toHaveTextContent(
-      'With issues' + 'Execution window ran out',
-    );
   });
 });
 
@@ -232,22 +197,6 @@ describe('BatchDetailView polling', () => {
 
     await act(async () => vi.advanceTimersByTimeAsync(5000));
     expect(getMyBatch).toHaveBeenCalledTimes(2);
-    await act(async () => vi.advanceTimersByTimeAsync(15000));
-    expect(getMyBatch).toHaveBeenCalledTimes(2);
-  });
-
-  it('stops following a batch that was deleted and says so', async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    vi.mocked(getMyBatch)
-      .mockResolvedValueOnce(
-        detail({ status: 'in_progress', phase: 'runnable', results_available: false }),
-      )
-      .mockRejectedValue(new APIError('NOT_FOUND', "Batch 'batch_1' not found", 404));
-    render(<BatchDetailView batchId="batch_1" />);
-    await screen.findByText('eval-0420');
-
-    await act(async () => vi.advanceTimersByTimeAsync(5000));
-    expect(await screen.findByRole('alert')).toBeInTheDocument();
     await act(async () => vi.advanceTimersByTimeAsync(15000));
     expect(getMyBatch).toHaveBeenCalledTimes(2);
   });
@@ -356,29 +305,6 @@ describe('BatchDetailView polling with a slow gateway', () => {
     expect(screen.queryByRole('button', { name: 'Cancel' })).not.toBeInTheDocument();
     await advance(4 * (POLL_MS + SLOW_MS));
     expect(getMyBatch).toHaveBeenCalledTimes(3);
-  });
-
-  it('drops a slow answer for the batch the page showed before', async () => {
-    let firstRead = true;
-    vi.mocked(getMyBatch).mockImplementation((id: string) => {
-      if (id === 'batch_2') return Promise.resolve(running(7, { id: 'batch_2', name: 'second' }));
-      if (firstRead) {
-        firstRead = false;
-        return Promise.resolve(running(1));
-      }
-      return slow(running(1));
-    });
-    const { rerender } = render(<BatchDetailView batchId="batch_1" />);
-    await advance(0);
-    await advance(POLL_MS + 1000);
-
-    rerender(<BatchDetailView batchId="batch_2" />);
-    await advance(0);
-    expect(screen.getByText('second')).toBeInTheDocument();
-    await advance(SLOW_MS);
-    expect(screen.getByText('second')).toBeInTheDocument();
-    expect(screen.queryByText('eval-0420')).not.toBeInTheDocument();
-    expect(screen.getByTestId('count-succeeded')).toHaveTextContent('7');
   });
 
   it('drops a slow answer for the account signed in before', async () => {

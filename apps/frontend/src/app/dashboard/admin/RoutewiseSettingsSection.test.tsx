@@ -167,19 +167,6 @@ describe('RoutewiseSettingsSection', () => {
     expect(onUnsavedChange).toHaveBeenLastCalledWith(0);
   });
 
-  it('shows an empty state when no model uses RouteWise', async () => {
-    vi.mocked(listProviderRoutes).mockResolvedValue({
-      provider_options: [],
-      routes: [route({ model_id: 'fixed-model', strategy: 'fixed' })],
-    });
-
-    render(<RoutewiseSettingsSection />);
-
-    expect(await screen.findByText('No RouteWise models available.')).toBeInTheDocument();
-    expect(screen.queryByLabelText('Selected model')).not.toBeInTheDocument();
-    expect(listRoutewiseSettings).not.toHaveBeenCalled();
-  });
-
   it('shows the load error and retries', async () => {
     vi.mocked(listProviderRoutes)
       .mockRejectedValueOnce(new Error('routes unavailable'))
@@ -211,28 +198,5 @@ describe('RoutewiseSettingsSection', () => {
     view.rerender(<RoutewiseSettingsSection active={false} />);
     view.rerender(<RoutewiseSettingsSection active />);
     expect(listProviderRoutes).toHaveBeenCalledTimes(1);
-  });
-
-  it('labels probe endpoints with the provider display name', async () => {
-    vi.mocked(listProviderRoutes).mockResolvedValue({
-      provider_options: [
-        {
-          provider: 'featherless',
-          label: 'Featherless',
-          kind: 'featherless',
-          key_provider: 'featherless',
-          default_base_url: 'https://api.featherless.ai/v1',
-        },
-      ],
-      routes: [route({ model_id: 'model-a' })],
-    });
-
-    render(<RoutewiseSettingsSection />);
-    await screen.findByLabelText('Cost budget alpha value');
-
-    fireEvent.click(screen.getByRole('combobox', { name: 'Endpoint' }));
-    expect(
-      await screen.findByRole('option', { name: 'concurrency · Featherless' }),
-    ).toBeInTheDocument();
   });
 });

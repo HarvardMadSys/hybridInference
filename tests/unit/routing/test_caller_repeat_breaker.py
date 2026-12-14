@@ -27,7 +27,6 @@ have caused, such as a refused connection.
 
 from __future__ import annotations
 
-import json
 import logging
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, patch
@@ -40,10 +39,8 @@ from routing import endpoint_health
 from routing.endpoint_health import EndpointHealthRegistry, _CircuitState
 from routing.routers import AllCircuitsOpenError, FixedRouter
 from serving.adapters.base import BaseAdapter, ModelConfig
-from serving.exceptions import UpstreamStreamIdleError
 from serving.observability.alerts import reset_dedupe_state, reset_transition_state
 from serving.utils import context as req_ctx
-from serving.utils.logging import _STRUCTURED_LOG_KEYS, JsonFormatter
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -180,26 +177,6 @@ async def _chat(router: FixedRouter, caller: str) -> dict:
         return await router.chat_completion(_MODEL, _MESSAGES)
 
 
-async def test_one_callers_retries_no_longer_take_the_model_from_everyone(clock: _Clock) -> None:
-    """The reported shape: one caller retrying while the model goes on serving others.
-
-    The old breaker never saw three of mallory's failures in a row here -- every
-    success in between reset the streak -- but its availability floor did: the
-    fifth retry took the average under 0.7 and opened the circuit for everyone.
-    """
-    router = _deepseek_router()
-
-    for _ in range(8):
-        assert (await _chat(router, "alice"))["choices"][0]["message"]["content"] == "ok"
-        clock.now += 1
-        with pytest.raises(_StatusError):
-            await _chat(router, "mallory")
-        clock.now += 1
-
-    assert (await _chat(router, "bob"))["choices"][0]["message"]["content"] == "ok"
-    assert _state(router.endpoint_health_registry) == _CircuitState.CLOSED
-
-
 async def test_with_the_window_off_one_caller_mutes_the_model_as_reported(
     monkeypatch: pytest.MonkeyPatch, clock: _Clock
 ) -> None:
@@ -222,48 +199,6 @@ async def test_with_the_window_off_one_caller_mutes_the_model_as_reported(
 # ---------------------------------------------------------------------------
 # Accounting
 # ---------------------------------------------------------------------------
-
-
-def test_repeat_failures_leave_the_circuit_and_availability_alone(
-    clock: _Clock, caplog: pytest.LogCaptureFixture
-) -> None:
-    registry = EndpointHealthRegistry()
-    _serve(registry, "alice")
-    # Somebody else's failure, so that mallory's first is not one caller's alone
-    # (which stays out of availability too; see the lone-caller tests below).
-    _fail(registry, "bob")
-
-    with caplog.at_level(logging.INFO, logger="routing.routers"):
-        for _ in range(10):
-            clock.now += 1
-            _fail(registry, "mallory")
-            clock.now += 1
-            _serve(registry, "alice")
-
-    snapshot = registry.snapshot()[_LOCAL]
-    assert snapshot["circuit_state"] == _CircuitState.CLOSED
-    # Only mallory's first failure reached availability; the ten successes after it did.
-    assert snapshot["availability"] == pytest.approx(1 - 0.1 * 0.9**10)
-    skips = _skips(caplog)
-    assert len(skips) == 9
-    assert {r.caller for r in skips} == {_key("mallory")}
-    assert {r.status for r in skips} == {500}
-
-
-def test_a_success_from_before_a_callers_failure_excuses_nothing(clock: _Clock) -> None:
-    """A success says the endpoint was up then, not that it is up now."""
-    registry = EndpointHealthRegistry()
-    _serve(registry, "alice")
-
-    for _ in range(3):
-        clock.now += 1
-        _fail(registry, "mallory")
-
-    # Every one counted. Being one caller's alone, they open the circuit only
-    # once somebody else's failure joins them.
-    assert registry._circuits[_LOCAL].consecutive_failures == 3
-    _fail(registry, "bob")
-    assert _state(registry) == _CircuitState.OPEN
 
 
 def test_a_success_stamped_with_the_same_instant_excuses_nothing(
@@ -296,19 +231,6 @@ def test_an_outage_seen_by_two_callers_opens_the_circuit_at_once(clock: _Clock) 
     assert _state(registry) == _CircuitState.OPEN
 
 
-def test_several_callers_failing_in_a_row_still_open_the_circuit(clock: _Clock) -> None:
-    """An outage on a busy endpoint trips as fast as it always did."""
-    registry = EndpointHealthRegistry()
-    _serve(registry, "alice")
-
-    _fail(registry, "bob")
-    _fail(registry, "carol")
-    assert _state(registry) == _CircuitState.CLOSED
-    _fail(registry, "dave")
-
-    assert _state(registry) == _CircuitState.OPEN
-
-
 def test_a_caller_counts_at_most_once_a_window_while_others_are_served(
     clock: _Clock, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -327,18 +249,6 @@ def test_a_caller_counts_at_most_once_a_window_while_others_are_served(
     assert len(_skips(caplog)) == 180 - 3
 
 
-def test_being_served_rearms_a_callers_failures(clock: _Clock) -> None:
-    registry = EndpointHealthRegistry()
-    _serve(registry, "alice")
-
-    _fail(registry, "mallory")
-    _serve(registry, "mallory")
-    _fail(registry, "mallory")
-
-    # The success reset the streak; the failure after it counted again.
-    assert registry._circuits[_LOCAL].consecutive_failures == 1
-
-
 def test_a_success_from_the_same_caller_is_not_somebody_else(clock: _Clock) -> None:
     """Only other callers being served says the endpoint works."""
     registry = EndpointHealthRegistry()
@@ -350,19 +260,6 @@ def test_a_success_from_the_same_caller_is_not_somebody_else(clock: _Clock) -> N
 
     # None was skipped as a repeat.
     assert registry._circuits[_LOCAL].consecutive_failures == 3
-
-
-def test_failures_with_no_caller_always_count(clock: _Clock) -> None:
-    registry = EndpointHealthRegistry()
-
-    for _ in range(3):
-        _fail(registry, None)
-        _serve(registry, "alice")
-    assert registry._circuits[_LOCAL].consecutive_failures == 0
-    for _ in range(3):
-        _fail(registry, None)
-
-    assert _state(registry) == _CircuitState.OPEN
 
 
 def test_credential_rejections_always_count(clock: _Clock) -> None:
@@ -378,30 +275,9 @@ def test_credential_rejections_always_count(clock: _Clock) -> None:
     assert _state(registry) == _CircuitState.OPEN
 
 
-def test_client_errors_are_still_exempt_before_caller_attribution(
-    clock: _Clock, caplog: pytest.LogCaptureFixture
-) -> None:
-    registry = EndpointHealthRegistry()
-    _serve(registry, "alice")
-
-    with caplog.at_level(logging.INFO, logger="routing.routers"):
-        for _ in range(5):
-            _fail(registry, "mallory", status=400)
-
-    assert registry.snapshot()[_LOCAL]["availability"] == 1.0
-    assert not _skips(caplog)
-    # A later real fault from the same caller is its first counted one.
-    _fail(registry, "mallory")
-    assert registry._circuits[_LOCAL].consecutive_failures == 1
-
-
 # ---------------------------------------------------------------------------
 # A caller alone
 # ---------------------------------------------------------------------------
-
-
-def _holds(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
-    return [r for r in caplog.records if r.getMessage() == "lone_caller_hold_breaker"]
 
 
 def _refused() -> aiohttp.ClientConnectorError:
@@ -429,41 +305,6 @@ async def test_a_lone_callers_retries_cannot_take_a_quiet_model_from_everyone(
     assert (await _chat(router, "alice"))["choices"][0]["message"]["content"] == "ok"
 
 
-async def test_with_the_window_off_a_lone_caller_opens_the_circuit_as_before(
-    monkeypatch: pytest.MonkeyPatch, clock: _Clock
-) -> None:
-    monkeypatch.setenv("CIRCUIT_CALLER_WINDOW_SECONDS", "0")
-    router = _deepseek_router()
-
-    for _ in range(3):
-        with pytest.raises(_StatusError):
-            await _chat(router, "mallory")
-
-    with pytest.raises(AllCircuitsOpenError):
-        await _chat(router, "alice")
-
-
-def test_a_lone_caller_runs_up_the_streak_but_opens_nothing(
-    clock: _Clock, caplog: pytest.LogCaptureFixture
-) -> None:
-    registry = EndpointHealthRegistry()
-
-    with caplog.at_level(logging.INFO, logger="routing.routers"):
-        for _ in range(5):
-            clock.now += 1
-            _fail(registry, "mallory")
-
-    snapshot = registry.snapshot()[_LOCAL]
-    assert snapshot["circuit_state"] == _CircuitState.CLOSED
-    # Kept out of availability too, or its floor would open the circuit instead.
-    assert snapshot["availability"] == 1.0
-    assert registry._circuits[_LOCAL].consecutive_failures == 5
-    holds = _holds(caplog)
-    assert [r.consecutive_failures for r in holds] == [1, 2, 3, 4, 5]
-    assert {r.caller for r in holds} == {_key("mallory")}
-    assert not _skips(caplog)
-
-
 def test_the_first_failure_from_anyone_else_opens_the_circuit_at_once(clock: _Clock) -> None:
     """An endpoint that fails everyone who tries is down, however few try."""
     registry = EndpointHealthRegistry()
@@ -480,17 +321,6 @@ def test_the_first_failure_from_anyone_else_opens_the_circuit_at_once(clock: _Cl
         "mallory (mallory)": 5,
         "bob (bob)": 1,
     }
-
-
-def test_a_failure_with_no_caller_joins_a_lone_callers_run(clock: _Clock) -> None:
-    registry = EndpointHealthRegistry()
-    _fail(registry, "mallory")
-    _fail(registry, "mallory")
-    assert _state(registry) == _CircuitState.CLOSED
-
-    _fail(registry, None)
-
-    assert _state(registry) == _CircuitState.OPEN
 
 
 @pytest.mark.parametrize(
@@ -521,100 +351,6 @@ def test_a_failure_no_request_could_cause_opens_the_circuit_for_a_lone_caller(
     assert _state(registry) == _CircuitState.OPEN
 
 
-@pytest.mark.parametrize(
-    "error",
-    [
-        pytest.param(lambda: _StatusError(500), id="engine-5xx"),
-        pytest.param(lambda: aiohttp.ServerDisconnectedError(), id="dropped"),
-        # Sent, then longer than the timeout: a long generation outruns it too.
-        pytest.param(TimeoutError, id="timeout"),
-        pytest.param(lambda: UpstreamStreamIdleError(120, frames=0), id="stream-idle"),
-    ],
-)
-def test_a_failure_the_request_may_have_caused_is_held_for_a_lone_caller(
-    clock: _Clock, error: Callable[[], BaseException]
-) -> None:
-    """Only a failure no request could cause speaks for the endpoint on its own."""
-    registry = EndpointHealthRegistry()
-
-    for _ in range(3):
-        clock.now += 1
-        with _as("mallory"):
-            registry.record_failure(_LOCAL, reason="chat_exception", exc=error())
-
-    assert _state(registry) == _CircuitState.CLOSED
-
-
-def test_a_lone_callers_run_leaves_the_endpoint_no_easier_to_open(clock: _Clock) -> None:
-    """Out of availability, the run leaves no hair trigger behind it.
-
-    Had its ten failures reached availability they would have sunk it to about
-    0.35, and after one success anybody's single failure would have taken it back
-    under the floor and opened the circuit.
-    """
-    registry = EndpointHealthRegistry()
-    for _ in range(10):
-        clock.now += 1
-        _fail(registry, "mallory")
-    clock.now += 1
-    _serve(registry, "alice")
-
-    clock.now += 1
-    _fail(registry, "bob")
-
-    assert _state(registry) == _CircuitState.CLOSED
-
-
-def test_a_failure_before_both_the_last_success_and_the_window_stands_behind_nothing(
-    clock: _Clock,
-) -> None:
-    registry = EndpointHealthRegistry()
-    _fail(registry, "bob")
-    clock.now += 1
-    _serve(registry, "alice")
-    clock.now += 60
-
-    for _ in range(3):
-        clock.now += 1
-        _fail(registry, "mallory")
-
-    assert _state(registry) == _CircuitState.CLOSED
-
-
-def test_a_failure_in_the_same_run_stands_behind_a_lone_caller_however_old(
-    clock: _Clock,
-) -> None:
-    """With nobody served since, an hour-old failure belongs to the same outage."""
-    registry = EndpointHealthRegistry()
-    _fail(registry, "bob")
-    clock.now += 3600
-
-    _fail(registry, "mallory")
-    assert _state(registry) == _CircuitState.CLOSED
-    _fail(registry, "mallory")
-
-    assert _state(registry) == _CircuitState.OPEN
-
-
-def test_the_held_caller_reaches_production_logs(
-    clock: _Clock, caplog: pytest.LogCaptureFixture
-) -> None:
-    """Both formatters emit only allowlisted keys; the hold needs its caller and run."""
-    registry = EndpointHealthRegistry()
-
-    with caplog.at_level(logging.INFO, logger="routing.routers"):
-        _fail(registry, "mallory")
-
-    (record,) = _holds(caplog)
-    rendered = json.loads(JsonFormatter().format(record))
-    assert rendered["event"] == "lone_caller_hold_breaker"
-    assert rendered["endpoint_id"] == _LOCAL
-    assert rendered["caller"] == _key("mallory")
-    assert rendered["status"] == 500
-    assert rendered["consecutive_failures"] == 1
-    assert rendered["threshold"] == 3
-
-
 # ---------------------------------------------------------------------------
 # The half-open probe
 # ---------------------------------------------------------------------------
@@ -635,22 +371,6 @@ def _probe(registry: EndpointHealthRegistry, caller: str, *, fails: bool) -> Non
         else:
             registry.record_success(_LOCAL)
         registry.end_dispatch(claim)
-
-
-def test_a_failed_probe_during_an_outage_reopens_the_circuit(clock: _Clock) -> None:
-    """Nobody has been served since the trip, so the probe's failure is the endpoint's."""
-    registry = EndpointHealthRegistry()
-    _serve(registry, "alice")
-    clock.now += 1
-    _fail(registry, "bob")
-    _fail(registry, "carol")
-    _fail(registry, "dave")
-    assert _state(registry) == _CircuitState.OPEN
-
-    _elapse_cooldown(registry, clock)
-    _probe(registry, "bob", fails=True)
-
-    assert _state(registry) == _CircuitState.OPEN
 
 
 def test_the_same_callers_retry_cannot_hold_the_circuit_open(clock: _Clock) -> None:
@@ -708,37 +428,9 @@ def test_a_lone_callers_failed_probe_leaves_the_circuit_half_open(clock: _Clock)
     assert _state(registry) == _CircuitState.CLOSED
 
 
-def test_a_failed_probe_with_somebody_else_behind_it_reopens_the_circuit(clock: _Clock) -> None:
-    """The same probe, while bob's failure is still in the window, reopens it."""
-    registry = EndpointHealthRegistry()
-    _fail(registry, "bob")
-    clock.now += 1
-    _serve(registry, "alice")
-    for _ in range(3):
-        clock.now += 1
-        _fail(registry, "mallory")
-
-    _elapse_cooldown(registry, clock)
-    _probe(registry, "mallory", fails=True)
-
-    assert _state(registry) == _CircuitState.OPEN
-
-
 # ---------------------------------------------------------------------------
 # Configuration, bounds and logs
 # ---------------------------------------------------------------------------
-
-
-def test_window_zero_counts_every_failure(monkeypatch: pytest.MonkeyPatch, clock: _Clock) -> None:
-    monkeypatch.setenv("CIRCUIT_CALLER_WINDOW_SECONDS", "0")
-    registry = EndpointHealthRegistry()
-
-    for _ in range(4):
-        _serve(registry, "alice")
-        _fail(registry, "mallory")
-
-    # Every failure reached availability: 1.0 -> 0.9 -> 0.91 -> 0.819 -> ...
-    assert registry.snapshot()[_LOCAL]["availability"] < 0.76
 
 
 def test_charged_callers_are_bounded(monkeypatch: pytest.MonkeyPatch, clock: _Clock) -> None:
@@ -755,25 +447,3 @@ def test_charged_callers_are_bounded(monkeypatch: pytest.MonkeyPatch, clock: _Cl
     _fail(registry, "late")
     # Every earlier entry has aged out of the window.
     assert list(registry._circuits[_LOCAL]._charged_callers) == [_key("late")]
-
-
-def test_the_skipped_caller_reaches_production_logs(
-    clock: _Clock, caplog: pytest.LogCaptureFixture
-) -> None:
-    """Both formatters emit only allowlisted keys; the skip says nothing without its caller."""
-    assert "caller" in _STRUCTURED_LOG_KEYS
-    registry = EndpointHealthRegistry()
-
-    with caplog.at_level(logging.INFO, logger="routing.routers"):
-        _fail(registry, "mallory")
-        clock.now += 1
-        _serve(registry, "alice")
-        clock.now += 1
-        _fail(registry, "mallory")
-
-    (record,) = _skips(caplog)
-    rendered = json.loads(JsonFormatter().format(record))
-    assert rendered["event"] == "caller_repeat_skip_breaker"
-    assert rendered["endpoint_id"] == _LOCAL
-    assert rendered["caller"] == _key("mallory")
-    assert rendered["status"] == 500

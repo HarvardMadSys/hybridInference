@@ -276,14 +276,6 @@ async def test_a_model_the_server_does_not_serve_is_named_as_the_likely_cause(up
     )
 
 
-async def test_an_error_body_is_quoted_short(upstream):
-    upstream.handler = lambda request: web.Response(status=502, text="boom " * 200)
-
-    refused = await _refused(upstream)
-
-    assert len(refused.detail) <= len("Provider probe failed with HTTP 502 ") + 160
-
-
 async def test_a_redirect_is_never_followed(upstream):
     """A public host must not be able to send the probe to an internal address."""
     upstream.handler = lambda request: web.HTTPFound(

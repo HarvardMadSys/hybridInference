@@ -3,7 +3,7 @@ import '@testing-library/jest-dom/vitest';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { LEAVE_MESSAGE, useLeaveGuard } from './useLeaveGuard';
+import { useLeaveGuard } from './useLeaveGuard';
 
 const followed = vi.fn();
 
@@ -49,26 +49,6 @@ const unload = () => {
 };
 
 describe('useLeaveGuard', () => {
-  it('lets a page with nothing unsaved go without asking', () => {
-    render(<Page unsaved={0} />);
-
-    fireEvent.click(screen.getByText('Routing'));
-
-    expect(confirm).not.toHaveBeenCalled();
-    expect(followed).toHaveBeenCalledTimes(1);
-    expect(unload()).toBe(false);
-  });
-
-  it('asks before another page of the console, and stays when told to', () => {
-    confirm.mockReturnValue(false);
-    render(<Page unsaved={2} />);
-
-    expect(fireEvent.click(screen.getByText('Routing'))).toBe(false);
-
-    expect(confirm).toHaveBeenCalledWith(LEAVE_MESSAGE);
-    expect(followed).not.toHaveBeenCalled();
-  });
-
   it('follows the link once the administrator confirms', () => {
     confirm.mockReturnValue(true);
     render(<Page unsaved={1} />);

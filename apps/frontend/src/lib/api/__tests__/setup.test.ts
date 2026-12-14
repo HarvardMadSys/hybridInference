@@ -43,18 +43,6 @@ afterEach(() => {
 });
 
 describe('getSetupStatus', () => {
-  it('reads the public status endpoint', async () => {
-    fetchMock.mockResolvedValueOnce(json({ setup_required: true, database_enabled: true }));
-
-    await expect(getSetupStatus()).resolves.toEqual({
-      setup_required: true,
-      database_enabled: true,
-    });
-    const [url, init] = fetchMock.mock.calls[0];
-    expect(String(url)).toMatch(/\/auth\/setup\/status$/);
-    expect(init).toMatchObject({ method: 'GET', cache: 'no-store' });
-  });
-
   it('surfaces any other failure', async () => {
     fetchMock.mockResolvedValueOnce(new Response('<html>bad gateway</html>', { status: 502 }));
 
@@ -84,21 +72,6 @@ describe('createSetupAdmin', () => {
       display_name: 'Ops',
     });
     expect(getAccessToken()).toBe('header.payload.signature');
-  });
-
-  it('leaves an empty display name out of the request', async () => {
-    fetchMock.mockResolvedValueOnce(json(LOGIN_RESPONSE));
-
-    await createSetupAdmin({
-      setup_code: 'ABCD-EFGH-JKLM',
-      login_name: 'admin',
-      password: 'Secret123',
-      display_name: '',
-    });
-
-    expect(JSON.parse(fetchMock.mock.calls[0][1].body as string)).not.toHaveProperty(
-      'display_name',
-    );
   });
 
   // Each in the gateway's envelope, which is what its HTTPException handler

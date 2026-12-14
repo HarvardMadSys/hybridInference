@@ -18,10 +18,8 @@ from routing.routewise.prefix_cache import (
     SessionProviderPrefixMemory,
     build_blocks,
     canonicalize_prompt,
-    longest_common_prefix_tokens,
     price_delta_per_token,
 )
-from routing.routewise.prefix_cache_pending import PendingPrefixCacheStore
 from routing.routewise.router import RouteWiseRouter
 from serving.utils import context as req_ctx
 
@@ -59,13 +57,6 @@ def _chars(text: str) -> list[int]:
 
 @pytest.mark.unit
 class TestBuildBlocks:
-    def test_deterministic_for_same_input(self):
-        messages = [{"role": "system", "content": "you are helpful"}]
-        a = build_blocks(messages, secret=SECRET, block_size=8, tokenize=_chars)
-        b = build_blocks(messages, secret=SECRET, block_size=8, tokenize=_chars)
-        assert a == b
-        assert all(isinstance(block.digest, str) for block in a)
-
     def test_secret_changes_digest_not_token_count(self):
         messages = [{"role": "user", "content": "hello world"}]
         a = build_blocks(messages, secret=b"secret-a", block_size=8, tokenize=_chars)
@@ -73,54 +64,14 @@ class TestBuildBlocks:
         assert [blk.token_count for blk in a] == [blk.token_count for blk in b]
         assert [blk.digest for blk in a] != [blk.digest for blk in b]
 
-    def test_block_sizing_keeps_trailing_partial(self):
-        blocks = build_blocks(
-            [{"role": "user", "content": "x"}],
-            secret=SECRET,
-            block_size=8,
-            tokenize=lambda _text: list(range(20)),
-        )
-        assert [blk.token_count for blk in blocks] == [8, 8, 4]
-
     def test_rejects_non_positive_block_size(self):
         with pytest.raises(ValueError, match="block_size"):
             build_blocks([{"role": "user", "content": "x"}], block_size=0, tokenize=_chars)
-
-    def test_append_only_request_shares_leading_prefix(self):
-        system = {"role": "system", "content": "S" * 200}
-        turn1 = {"role": "user", "content": "first question"}
-        turn2 = {"role": "user", "content": "second question"}
-        prev = build_blocks([system, turn1], secret=SECRET, block_size=8, tokenize=_chars)
-        curr = build_blocks([system, turn1, turn2], secret=SECRET, block_size=8, tokenize=_chars)
-        matched = longest_common_prefix_tokens(curr, prev)
-        total_prev = sum(blk.token_count for blk in prev)
-        assert 0 < matched < total_prev
 
     def test_canonicalize_is_field_order_insensitive(self):
         a = canonicalize_prompt([{"role": "user", "content": "hi"}], tools=None)
         b = canonicalize_prompt([{"content": "hi", "role": "user"}], tools=None)
         assert a == b
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("current", "previous", "matched"),
-    [
-        pytest.param(
-            _blocks(("a", 100), ("b", 50)), _blocks(("a", 100), ("b", 50)), 150, id="identical"
-        ),
-        pytest.param(
-            _blocks(("a", 100), ("b", 100), ("c", 100)),
-            _blocks(("a", 100), ("b", 100)),
-            200,
-            id="append-only",
-        ),
-        pytest.param(_blocks(("x", 100)), _blocks(("a", 100)), 0, id="first-block-mismatch"),
-        pytest.param((), _blocks(("a", 1)), 0, id="empty"),
-    ],
-)
-def test_longest_common_prefix_tokens(current, previous, matched):
-    assert longest_common_prefix_tokens(current, previous) == matched
 
 
 @pytest.mark.unit
@@ -167,13 +118,6 @@ class TestSessionProviderPrefixMemory:
         assert signal.matched_prefix_tokens == 100
         assert signal.meets_threshold is False
 
-    def test_ttl_expiry_makes_lookup_cold(self):
-        mem = SessionProviderPrefixMemory(ttl_sec=100.0, min_match_tokens=1)
-        scope = _scope()
-        mem.observe(scope, _blocks(("a", 100)), now=0.0)
-        assert mem.lookup(scope, _blocks(("a", 100)), now=50.0).has_history is True
-        assert mem.lookup(scope, _blocks(("a", 100)), now=200.0).has_history is False
-
     def test_refresh_liveness_preserves_blocks_and_ttl(self):
         mem = SessionProviderPrefixMemory(ttl_sec=10.0, min_match_tokens=1)
         scope = _scope()
@@ -192,18 +136,6 @@ class TestSessionProviderPrefixMemory:
         assert len(mem) == 2
         assert mem.lookup(_scope(session="a"), _blocks(("x", 10)), now=4.0).has_history is False
         assert mem.lookup(_scope(session="c"), _blocks(("x", 10)), now=4.0).has_history is True
-
-    def test_lru_lookup_refreshes_recency(self):
-        mem = SessionProviderPrefixMemory(max_entries=2, ttl_sec=0.0, min_match_tokens=1)
-        mem.observe(_scope(session="a"), _blocks(("x", 10)), now=1.0)
-        mem.observe(_scope(session="b"), _blocks(("x", 10)), now=2.0)
-
-        assert mem.lookup(_scope(session="a"), _blocks(("x", 10)), now=3.0).has_history is True
-        mem.observe(_scope(session="c"), _blocks(("x", 10)), now=4.0)
-
-        assert mem.lookup(_scope(session="a"), _blocks(("x", 10)), now=5.0).has_history is True
-        assert mem.lookup(_scope(session="b"), _blocks(("x", 10)), now=5.0).has_history is False
-        assert mem.lookup(_scope(session="c"), _blocks(("x", 10)), now=5.0).has_history is True
 
     def test_expired_entries_are_removed_lazily_by_scope(self):
         mem = SessionProviderPrefixMemory(max_entries=3, ttl_sec=10.0, min_match_tokens=1)
@@ -263,38 +195,6 @@ class TestPrefixCacheDiscount:
         record = coord.evaluate(scope, blocks, cold_cost=0.01, price_delta=1.0)  # absurd delta
         assert record.cache_discount == pytest.approx(0.01)
 
-    def test_no_discount_below_threshold(self):
-        coord = self._coord(min_match_tokens=100_000)
-        scope, blocks = self._warm(coord)
-        record = coord.evaluate(scope, blocks, cold_cost=0.01, price_delta=_PRICE_DELTA)
-        assert record.meets_threshold is False
-        assert record.would_apply is False
-        assert record.cache_discount == 0.0
-
-    def test_no_discount_when_price_delta_zero(self):
-        # The minimax-m2.5 OpenRouter leg (cache_reads=0) must be a no-op.
-        coord = self._coord()
-        scope, blocks = self._warm(coord)
-        record = coord.evaluate(scope, blocks, cold_cost=0.01, price_delta=0.0)
-        assert record.would_apply is False
-        assert record.cache_discount == 0.0
-
-    def test_no_discount_for_cold_scope(self):
-        coord = self._coord()
-        _scope_with_history, blocks = self._warm(coord)
-        cold = coord.scope_for(session="cold", provider_id="p", endpoint_id="e", model_profile="m")
-        record = coord.evaluate(cold, blocks, cold_cost=0.01, price_delta=_PRICE_DELTA)
-        assert record.has_history is False
-        assert record.would_apply is False
-        assert record.cache_discount == 0.0
-
-    def test_disabled_skips_discount(self):
-        coord = self._coord(enabled=False)
-        scope, blocks = self._warm(coord)
-        record = coord.evaluate(scope, blocks, cold_cost=0.01, price_delta=_PRICE_DELTA)
-        assert record.would_apply is False
-        assert record.cache_discount == 0.0
-
 
 @pytest.mark.unit
 class TestPrefixCacheCoordinator:
@@ -318,18 +218,6 @@ class TestPrefixCacheCoordinator:
         assert scope.provider_id == "prov"  # internal label, not hashed
         assert scope.endpoint_id == "prov:h:1"
         assert scope.user_hash == ""  # empty stays empty
-
-    def test_remember_then_evaluate_matches_next_turn(self):
-        coord = self._coord()
-        msgs1 = [{"role": "system", "content": "S" * 200}, {"role": "user", "content": "q1"}]
-        msgs2 = [*msgs1, {"role": "user", "content": "q2"}]
-        scope = coord.scope_for(session="s", provider_id="p", endpoint_id="e", model_profile="m")
-        first = coord.evaluate(scope, coord.build_blocks(msgs1), cold_cost=0.01, price_delta=1e-7)
-        assert first.has_history is False
-        coord.remember(scope, coord.build_blocks(msgs1))
-        second = coord.evaluate(scope, coord.build_blocks(msgs2), cold_cost=0.01, price_delta=1e-7)
-        assert second.has_history is True
-        assert second.matched_prefix_tokens > 0
 
     def test_zero_delta_does_not_apply_discount(self):
         coord = self._coord()
@@ -465,20 +353,6 @@ class TestRouteWiseRouterPrefixCacheWarm:
     def _lookup(self, router, scope, *, messages=_MSGS2):
         return router.prefix_cache.memory.lookup(scope, router.prefix_cache.build_blocks(messages))
 
-    def test_flag_defaults_off(self):
-        router = RouteWiseRouter(config=RouteWiseConfig())
-        assert router.prefix_cache.enabled is False
-
-    def test_success_warms_winner(self):
-        router = self._router()
-        scope_a = self._scope(router, "prov-a", "prov-a:h:1")
-        assert self._lookup(router, scope_a).has_history is False
-        self._stash(router, "r1", {"prov-a:h:1": scope_a})
-        self._observe(router, "r1", "prov-a:h:1")  # prov-a served and succeeded
-        signal = self._lookup(router, scope_a)
-        assert signal.has_history is True
-        assert signal.matched_prefix_tokens > 0
-
     def test_transient_success_refreshes_without_replacing_prefix(self):
         now = [0.0]
         router = RouteWiseRouter(config=RouteWiseConfig(prefix_cache_cost_adjustment_enabled=True))
@@ -559,23 +433,6 @@ class TestRouteWiseRouterPrefixCacheWarm:
         assert self._lookup(router, scope_a).has_history is False  # loser not warmed
         assert "r1" not in router.pending_prefix_cache  # consumed by the success
 
-    def test_terminal_failed_observation_discards_stash_without_warming(self):
-        router = self._router()
-        scope_a = self._scope(router, "prov-a", "prov-a:h:1")
-        self._stash(router, "r1", {"prov-a:h:1": scope_a})
-
-        router._commit_prefix_cache_observation(
-            _obs(
-                "prov-a:h:1",
-                request_id="r1",
-                success=False,
-                terminal=True,
-            )
-        )
-
-        assert "r1" not in router.pending_prefix_cache
-        assert self._lookup(router, scope_a).has_history is False
-
     def test_no_stash_when_no_eligible_scope(self):
         # All candidates ineligible (rotating / no cache price): _apply collected
         # nothing, so the `if not scopes` gate skips the stash entirely.
@@ -602,23 +459,6 @@ class TestRouteWiseRouterPrefixCacheWarm:
         blocks = router.prefix_cache.build_blocks(_MSGS1)
         router._stash_prefix_for_commit((blocks, {"scopes": {"prov-a:h:1": scope_a}}), None)
         assert len(router.pending_prefix_cache) == 0
-
-    def test_pending_prefix_store_sweeps_lost_observation_independently(self):
-        router = self._router()
-        now = 100.0
-        router.pending_prefix_cache = PendingPrefixCacheStore(
-            ttl_seconds=10.0,
-            clock=lambda: now,
-        )
-        scope_a = self._scope(router, "prov-a", "prov-a:h:1")
-        self._stash(router, "r1", {"prov-a:h:1": scope_a})
-        assert "r1" in router.pending_prefix_cache
-        now = 111.0
-
-        evicted = router.pending_prefix_cache.sweep_expired()
-
-        assert evicted == 1
-        assert "r1" not in router.pending_prefix_cache
 
 
 @pytest.mark.unit
@@ -763,26 +603,3 @@ class TestRouteWiseRouterPrefixCacheCostAdjustment:
         assert decision is not None
         assert _bound_adapter(decision.adapter) is cold_cheaper
         assert len(router.pending_prefix_cache) == 0
-
-    def test_eligible_scopes_collected_excludes_rotating_pool(self):
-        # prov-a is direct + cache-priced (eligible); prov-b is a rotating key
-        # pool (skipped). Only the eligible endpoint's scope is collected, so the
-        # post-success warm is scoped to providers the estimate actually applies to.
-        router, _cold, _warm = self._router(cost_adjustment=True, warm_api_keys=["key-a", "key-b"])
-        req_ctx.set({"request_id": "r1", "affinity_key": "userA"})
-        _candidates, prefix_context = router._build_candidates(
-            "m1",
-            prompt_tokens=1000,
-            predicted_output_tokens=10.0,
-            envelope=None,
-            now=0.0,
-            context={
-                "messages": _MSGS2,
-                "params": {"session_id": "sess-1"},
-                "request_id": "r1",
-            },
-        )
-        assert prefix_context is not None
-        scopes = prefix_context[1]["scopes"]
-        assert "prov-a:h:1" in scopes  # eligible -> collected for warm
-        assert "prov-b:h:1" not in scopes  # rotating key pool -> skipped

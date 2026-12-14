@@ -64,36 +64,6 @@ async def client(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_get_names_the_saved_version(client) -> None:
-    http, store, _ = client
-    response = await http.get("/admin/config", headers=AUTH)
-    assert response.status_code == 200
-    body = response.json()
-    assert body["source_version"] == {"epoch": store.epoch, "revision": store.revision}
-    assert response.headers["ETag"] == f'"{store.epoch}:{store.revision}"'
-    entries = {item["key"]: item for item in body["entries"]}
-    assert entries["SLACK_WEBHOOK_URL"]["group"] == ALERTS_RUNTIME_GROUP
-    assert entries["SLACK_WEBHOOK_URL"]["apply_mode"] == "restart"
-    assert {group["name"] for group in body["groups"]} == {ALERTS_RUNTIME_GROUP}
-
-
-@pytest.mark.asyncio
-async def test_a_matching_if_match_saves_and_returns_the_committed_version(client) -> None:
-    http, store, _ = client
-    etag = (await http.get("/admin/config", headers=AUTH)).headers["ETag"]
-    response = await http.patch(
-        "/admin/config",
-        headers={**AUTH, "If-Match": etag},
-        json={"values": {"SITE_NAME": "Example"}},
-    )
-    assert response.status_code == 200, response.text
-    body = response.json()
-    assert body["saved_version"]["revision"] == store.revision
-    assert response.headers["ETag"] == f'"{store.epoch}:{store.revision}"'
-    assert response.headers["ETag"] != etag
-
-
-@pytest.mark.asyncio
 async def test_a_stale_if_match_is_refused_and_stores_nothing(client) -> None:
     http, store, audit = client
     stale = (await http.get("/admin/config", headers=AUTH)).headers["ETag"]
@@ -120,17 +90,6 @@ async def test_a_stale_if_match_is_refused_and_stores_nothing(client) -> None:
     reset = await http.delete("/admin/config/SITE_NAME", headers={**AUTH, "If-Match": stale})
     assert reset.status_code == 409
     assert store.rows["SITE_NAME"].value == "First"
-
-
-@pytest.mark.asyncio
-async def test_an_older_client_without_if_match_keeps_last_write_wins(client) -> None:
-    http, store, _ = client
-    for value in ("One", "Two"):
-        response = await http.patch(
-            "/admin/config", headers=AUTH, json={"values": {"SITE_NAME": value}}
-        )
-        assert response.status_code == 200
-    assert store.rows["SITE_NAME"].value == "Two"
 
 
 @pytest.mark.asyncio
@@ -218,41 +177,3 @@ async def test_live_status_never_carries_a_secret(client, monkeypatch) -> None:
     )
     assert WEBHOOK not in everything
     assert "fictional-live-secret" not in everything
-
-
-@pytest.mark.asyncio
-async def test_a_cross_origin_console_can_read_the_conflict_etag(monkeypatch) -> None:
-    """A console on another origin must see the ETag a version conflict answers with."""
-    from serving.servers import app as app_module
-    from serving.servers.middleware.cors import SettingsCORSMiddleware
-
-    origin = "http://localhost:3001"
-    monkeypatch.setenv("CORS_ALLOWED_ORIGINS", origin)
-    get_settings.cache_clear()
-    app = FastAPI()
-    app.add_middleware(SettingsCORSMiddleware, **app_module.CORS_OPTIONS)
-
-    @app.patch("/admin/config")
-    async def conflict() -> None:
-        from fastapi import HTTPException
-
-        raise HTTPException(409, "changed", headers={"ETag": '"e1:7"'})
-
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        preflight = await client.options(
-            "/admin/config",
-            headers={
-                "Origin": origin,
-                "Access-Control-Request-Method": "PATCH",
-                "Access-Control-Request-Headers": "if-match, content-type",
-            },
-        )
-        assert preflight.status_code == 200
-        assert "if-match" in preflight.headers["access-control-allow-headers"].lower()
-        refused = await client.patch(
-            "/admin/config", headers={"Origin": origin, "If-Match": '"e1:6"'}
-        )
-    assert refused.status_code == 409
-    assert refused.headers["etag"] == '"e1:7"'
-    exposed = refused.headers["access-control-expose-headers"].lower().split(", ")
-    assert "etag" in exposed

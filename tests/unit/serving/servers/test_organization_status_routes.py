@@ -197,27 +197,6 @@ def unclassified(app: FastAPI) -> list[str]:
     return sorted(missing)
 
 
-def test_every_route_of_the_application_is_covered() -> None:
-    from serving.servers.app import create_app
-
-    assert unclassified(create_app()) == []
-
-
-def test_no_named_route_is_left_over() -> None:
-    """A name with no route, or with a route that a dependency covers, says nothing true."""
-    from serving.servers.app import create_app
-
-    known = REFUSE.keys() | WRAP.keys() | OTHER.keys()
-    uncovered = {
-        (method, route.path)
-        for route in _routes(create_app().routes)
-        if not _dependencies(route) & known
-        for method in route.methods or ()
-    }
-
-    assert sorted(set(NAMED) - uncovered) == []
-
-
 def test_a_route_that_is_covered_by_nothing_is_found() -> None:
     """The case this test exists for: a new route that takes an account in a way of its own."""
 

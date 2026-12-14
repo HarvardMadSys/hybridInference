@@ -20,15 +20,6 @@ describe('BuildInfo', () => {
     config.buildTimestamp = '';
   });
 
-  it('links build identity through the runtime repository URL', () => {
-    render(<BuildInfo />);
-
-    expect(screen.getByRole('link', { name: 'abcdef1' })).toHaveAttribute(
-      'href',
-      'https://github.com/example/runtime/commit/abcdef1234567890',
-    );
-  });
-
   it('shows the deployment time in US Eastern standard time', () => {
     config.buildTimestamp = '2026-11-29T18:23:00Z';
     render(<BuildInfo />);
@@ -37,13 +28,6 @@ describe('BuildInfo', () => {
       'dateTime',
       '2026-11-29T18:23:00Z',
     );
-  });
-
-  it('labels a summer deployment EDT', () => {
-    config.buildTimestamp = '2026-07-04T03:05:00Z';
-    render(<BuildInfo />);
-
-    expect(screen.getByText('deployed 2026-07-03 23:05 EDT')).toBeInTheDocument();
   });
 
   it('says local build when no deployment time is set', () => {

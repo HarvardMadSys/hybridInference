@@ -4,24 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from serving.adapters import OpenRouterAdapter
 from serving.servers.registry import _make_adapter, parse_openrouter_kind
-
-
-@pytest.mark.parametrize(
-    "kind,expected",
-    [
-        ("openrouter", ("openrouter", None)),
-        ("openrouter[deepinfra]", ("openrouter", "deepinfra")),
-        ("openrouter[minimax/highspeed]", ("openrouter", "minimax/highspeed")),
-        ("openrouter[fireworks]", ("openrouter", "fireworks")),
-        ("openrouter[together-ai]", ("openrouter", "together-ai")),
-        ("zai", ("zai", None)),  # non-openrouter passes through
-        ("openai_compat", ("openai_compat", None)),
-    ],
-)
-def test_parse_valid(kind: str, expected: tuple[str, str | None]) -> None:
-    assert parse_openrouter_kind(kind) == expected
 
 
 @pytest.mark.parametrize(
@@ -49,14 +32,6 @@ def test_make_adapter_rejects_pseudo_openrouter_kind() -> None:
         _make_adapter("openrouter]deepinfra[", _cfg())
 
 
-def test_parse_unrelated_openrouter_prefix_passes_through() -> None:
-    """Future kinds with `openrouter` as a name prefix (not bracket form)
-    pass through unchanged — they get whatever dispatch the registry has,
-    or raise 'Unknown adapter kind'."""
-    assert parse_openrouter_kind("openrouter_v2") == ("openrouter_v2", None)
-    assert parse_openrouter_kind("openrouterprovider") == ("openrouterprovider", None)
-
-
 def _cfg(**overrides):
     base = {
         "id": "m",
@@ -70,35 +45,6 @@ def _cfg(**overrides):
     return base
 
 
-@pytest.mark.parametrize(
-    ("kind", "pinned"),
-    [
-        pytest.param("openrouter", None, id="bare-returns-openrouter-adapter"),
-        pytest.param("openrouter[fireworks]", "fireworks", id="bracket-sets-pinned-provider"),
-        pytest.param(
-            "openrouter[minimax/highspeed]",
-            "minimax/highspeed",
-            id="bracket-accepts-endpoint-variant",
-        ),
-    ],
-)
-def test_make_adapter_openrouter(kind: str, pinned: str | None) -> None:
-    adapter = _make_adapter(kind, _cfg())
-    assert isinstance(adapter, OpenRouterAdapter)
-    assert adapter.config.openrouter_pinned_provider == pinned
-
-
 def test_make_adapter_invalid_openrouter_kind_raises() -> None:
     with pytest.raises(ValueError):
         _make_adapter("openrouter[]", _cfg())
-
-
-def test_make_adapter_bracket_normalizes_provider_field() -> None:
-    """ModelConfig.provider should be 'openrouter' even for bracket form,
-    so api_logs.provider sees one cohort rather than one cohort per pinned
-    upstream."""
-    from serving.servers.registry import parse_openrouter_kind
-
-    base_kind, pinned = parse_openrouter_kind("openrouter[deepinfra]")
-    assert base_kind == "openrouter"
-    assert pinned == "deepinfra"

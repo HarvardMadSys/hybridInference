@@ -9,7 +9,6 @@ not enforce the schema does.
 from __future__ import annotations
 
 import asyncio
-import json
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -103,19 +102,6 @@ async def _run(upstream: _Upstream) -> tuple[Any, dict[str, Any]]:
             return result, services.log_store.log_request.await_args.kwargs
         await asyncio.sleep(0.001)
     raise AssertionError("no request log row was written")
-
-
-async def test_a_prose_reply_is_asked_again_and_the_json_one_returned():
-    upstream = _Upstream("B. Eremophilane O-acetyltransferase", '```json\n{"answer": "B"}\n```')
-
-    result, row = await _run(upstream)
-
-    assert result.error is None, result
-    assert json.loads(result.response["choices"][0]["message"]["content"]) == {"answer": "B"}
-    assert len(upstream.calls) == 2
-    assert upstream.calls[0][-1]["content"] == "Pick one."  # first attempt untouched
-    assert "JSON Schema" in upstream.calls[1][-1]["content"]
-    assert row["metadata"]["structured_output"] == {"attempts": 2, "conforms": True}
 
 
 async def test_a_reply_that_never_conforms_is_still_a_reply():

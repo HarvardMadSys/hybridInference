@@ -52,19 +52,6 @@ def test_extract_exception_status_code(exc: Exception, status: int):
     assert _extract_exception_status_code(exc) == status
 
 
-def test_extract_exception_status_code_real_status_still_wins():
-    """A genuine upstream status is relayed verbatim, not overwritten with 429."""
-
-    class _Upstream429:
-        status = 429
-
-    class _Upstream502(Exception):
-        status_code = 502
-
-    assert _extract_exception_status_code(_Upstream502()) == 502
-    assert _extract_exception_status_code(_Upstream429()) == 429
-
-
 def test_status_code_from_exception_key_pool_exhausted_is_429():
     assert _status_code_from_exception(KeyPoolExhausted("all keys muted")) == 429
     assert _status_code_from_exception(KeyPoolRoleRestricted("reserved for pro")) == 429

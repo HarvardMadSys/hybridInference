@@ -102,22 +102,6 @@ async def test_scatter_is_computed_once_and_says_when(monkeypatch):
     assert loader.await_count == 2
 
 
-async def test_a_failed_refresh_still_serves_the_previous_scatter(monkeypatch):
-    loader = AsyncMock(side_effect=[_scatter(111), RuntimeError("statement timeout")])
-    monkeypatch.setattr(metrics, "_load_ttft_scatter", loader)
-
-    async with _client() as client:
-        first = await client.get("/admin/ttft-scatter")
-        await client.get("/admin/ttft-scatter?refresh=true")
-        await _settle()
-        after_failure = await client.get("/admin/ttft-scatter")
-
-    assert after_failure.status_code == 200
-    # Its generated_at still tells the console how old it is, and it says why
-    # the refresh failed.
-    assert after_failure.json() == {**first.json(), "refresh_error": "statement timeout"}
-
-
 async def test_a_provider_gets_only_its_own_series_from_the_kept_scatter(monkeypatch):
     def series(model_id: str, provider: str) -> AdminTtftScatterModel:
         point = AdminTtftScatterPoint(

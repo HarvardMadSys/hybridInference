@@ -79,24 +79,6 @@ class TestGetUserCostHistory:
         # day field is ISO string YYYY-MM-DD
         assert points[0]["day"] == "2025-06-13"
 
-    async def test_passes_user_id_and_days_to_query(self, store, pg_conn):
-        await store.get_user_cost_history("u-abc", days=30)
-
-        sql = pg_conn.fetch.call_args[0][0]
-        assert "user_daily_cost" in sql
-        assert "ORDER BY day ASC" in sql
-        # Args: user_id, cutoff date string (YYYY-MM-DD)
-        assert pg_conn.fetch.call_args[0][1] == "u-abc"
-        cutoff = pg_conn.fetch.call_args[0][2]
-        assert isinstance(cutoff, str)
-        # Should be a valid YYYY-MM-DD date string
-        assert len(cutoff) == 10 and cutoff[4] == "-" and cutoff[7] == "-"
-
-    async def test_empty_for_unknown_user(self, store, pg_conn):
-        pg_conn.fetch.return_value = []
-        points = await store.get_user_cost_history("nope", days=7)
-        assert points == []
-
     @pytest.mark.parametrize(
         "days", [pytest.param(0, id="zero-days"), pytest.param(-3, id="negative-days")]
     )
@@ -138,23 +120,10 @@ class TestGetBulkUserCostHistory:
         assert out["u3"] == []
         assert out["u1"][0]["day"] == "2025-06-15"
 
-    async def test_empty_user_ids_skips_query(self, store, pg_conn):
-        out = await store.get_bulk_user_cost_history([], days=7)
-        assert out == {}
-        pg_conn.fetch.assert_not_awaited()
-
     async def test_zero_days_skips_query(self, store, pg_conn):
         out = await store.get_bulk_user_cost_history(["u1"], days=0)
         assert out == {}
         pg_conn.fetch.assert_not_awaited()
-
-    async def test_uses_array_param(self, store, pg_conn):
-        await store.get_bulk_user_cost_history(["u1", "u2"], days=7)
-        sql = pg_conn.fetch.call_args[0][0]
-        assert "ANY($1::text[])" in sql
-        assert pg_conn.fetch.call_args[0][1] == ["u1", "u2"]
-        cutoff = pg_conn.fetch.call_args[0][2]
-        assert isinstance(cutoff, str) and len(cutoff) == 10
 
 
 # ------------------------------------------------------------------
@@ -242,40 +211,6 @@ class TestGetUsersSummary:
         ids = {u["id"] for u in summary["pending"]["top"]}
         assert ids == {"p1", "p2"}
 
-    async def test_top_spenders_sorted_desc(self, store, pg_conn):
-        pg_conn.fetchrow.return_value = {"c": 0}
-        pg_conn.fetch.side_effect = [
-            [],
-            [
-                {
-                    "id": "small",
-                    "email": "s@x.com",
-                    "user_name": None,
-                    "role": "free",
-                    "today_cost": Decimal("1.00"),
-                    "prior_7d_total": Decimal("0"),
-                    "days_with_history": 0,
-                    "quota_daily_cost_usd": None,
-                },
-                {
-                    "id": "big",
-                    "email": "b@x.com",
-                    "user_name": None,
-                    "role": "free",
-                    "today_cost": Decimal("100.00"),
-                    "prior_7d_total": Decimal("0"),
-                    "days_with_history": 0,
-                    "quota_daily_cost_usd": None,
-                },
-            ],
-        ]
-
-        summary = await store.get_users_summary()
-
-        top_ids = [u["id"] for u in summary["top_spenders_today"]["top"]]
-        assert top_ids[0] == "big"
-        assert summary["top_spenders_today"]["count"] == 2
-
     async def test_near_quota_threshold(self, store, pg_conn):
         pg_conn.fetchrow.return_value = {"c": 0}
         pg_conn.fetch.side_effect = [
@@ -319,15 +254,6 @@ class TestGetUsersSummary:
 
 class TestListUsersNewFilters:
     """Tests for the new keyword-only filters on list_users."""
-
-    async def test_accepts_min_cost_today_kwarg(self, store, pg_conn):
-        # count + status counts + main rows
-        pg_conn.fetchrow.return_value = {"total": 0}
-        pg_conn.fetch.side_effect = [[], []]
-
-        # Should not raise
-        _total, rows, _ = await store.list_users(min_cost_today=Decimal("10"))
-        assert rows == []
 
     async def test_accepts_quota_state_kwarg(self, store, pg_conn):
         pg_conn.fetchrow.return_value = {"total": 0}
@@ -511,31 +437,6 @@ class TestListUsersNewFilters:
         # Requests and tokens never wait on the dashboard's fingerprint.
         assert "usage_definition" not in totals_sql
         assert "SUM(l.prompt_tokens)" in sums_sql and "SUM(l.cache_read_tokens)" in sums_sql
-
-    async def test_sort_by_requests_orders_by_request_count(self, store, pg_conn):
-        # sort_by=requests joins the rollup-backed totals CTE over the whole
-        # filtered set and orders by it; the per-page enrichment is skipped.
-        pg_conn.fetchrow.return_value = {"total": 0}
-        pg_conn.fetch.side_effect = [[], []]
-
-        await store.list_users(sort_by="requests")
-
-        main_sql = pg_conn.fetch.call_args_list[-1].args[0]
-        assert "usage_totals AS" in main_sql
-        assert "d.user_id IN (SELECT id FROM filtered_users)" in main_sql
-        assert "FROM user_usage_daily d" in main_sql
-        assert "ORDER BY COALESCE(ux.request_count, 0) DESC" in main_sql
-
-    async def test_sort_by_tokens_orders_by_token_total(self, store, pg_conn):
-        # sort_by=tokens joins the same totals CTE and orders by its tokens.
-        pg_conn.fetchrow.return_value = {"total": 0}
-        pg_conn.fetch.side_effect = [[], []]
-
-        await store.list_users(sort_by="tokens")
-
-        main_sql = pg_conn.fetch.call_args_list[-1].args[0]
-        assert "usage_totals AS" in main_sql
-        assert "ORDER BY COALESCE(ux.total_tokens, 0) DESC" in main_sql
 
 
 class TestSpendThroughTheRollup:

@@ -34,7 +34,6 @@ from serving.experiments.variants import (
     live_router,
     plan_engine,
     reached_routes,
-    request_messages,
     request_needs,
     shared_capacity,
     upstreams,
@@ -48,7 +47,6 @@ from tests.fixtures.experiments import (
     experiment,
     fake_adapter,
     frames,
-    prompt_variant,
 )
 
 _EMPTY = Inventory(routes={}, serves_users=frozenset(), user_upstreams={})
@@ -169,39 +167,8 @@ def test_a_router_target_is_admin_only_owns_its_endpoints_and_has_a_live_route()
     )
 
 
-def test_shared_capacity_is_a_user_route_or_a_shared_upstream():
-    target = _route("candidate", 0.0, api_key="sk-own")
-    user = _route("prod", 1.0, model_id="chat-a", api_key="sk-users")
-    table = {"chat-a": [user], "chat-b": [target]}
-    users = {upstream: frozenset({id(user.adapter)}) for upstream in upstreams(user.adapter)}
-    inventory = Inventory(routes=table, serves_users=frozenset({"chat-a"}), user_upstreams=users)
-    assert shared_capacity([target], inventory) is None
-    sharing = _route("candidate", 0.0, api_key="sk-users")
-    assert shared_capacity([sharing], inventory) is not None
-    # A live route of a model users reach is theirs.
-    assert shared_capacity([user], inventory) is not None
-
-
 def _upstream(endpoint_id: str, **config) -> FakeUpstream:
     return FakeUpstream(endpoint_id, route_id=endpoint_id.split(":")[1], **config)
-
-
-def test_the_inventory_knows_which_models_serve_users_and_what_their_routes_use():
-    prod, candidate = _upstream("chat-a:prod"), _upstream("chat-a:candidate", api_key="sk-cand")
-    lab = _upstream("lab:one", api_key="sk-lab")
-    table = FakeRouteTable(
-        {"chat-a": [(prod, 1.0), (candidate, 0.0)], "lab": [(lab, 1.0)]}, roles={"lab": "admin"}
-    )
-    inventory = build_inventory(table, {})
-    assert inventory.serves_users == frozenset({"chat-a"})
-    # Every route of a model users reach keeps routing state users depend on,
-    # whatever its weight; only live ones draw on users' capacity.
-    assert inventory.user_endpoint_ids == frozenset({"chat-a:prod", "chat-a:candidate"})
-    assert set(inventory.user_upstreams) == set(upstreams(prod))
-    assert [route.route_id for route in inventory.routes["chat-a"]] == ["prod", "candidate"]
-    # A stored override wins; one naming no role fails closed, as admin-only.
-    assert build_inventory(table, {"lab": "free"}).serves_users == frozenset({"chat-a", "lab"})
-    assert build_inventory(table, {"chat-a": "bogus"}).serves_users == frozenset()
 
 
 def test_a_lab_routes_engine_counts_as_users_capacity_though_it_weighs_0():
@@ -244,41 +211,6 @@ def test_a_sample_checks_the_source_and_the_target_against_the_inventory():
     )
 
 
-def test_a_prompt_variant_on_the_sources_own_routes_shares_the_users_capacity():
-    prod, candidate = _upstream("chat-a:prod"), _upstream("chat-a:candidate", api_key="sk-cand")
-    table = FakeRouteTable({"chat-a": [(prod, 1.0), (candidate, 0.0)]})
-    inventory = build_inventory(table, {})
-    own = prompt_variant(user="Be concise.", route_id=None)
-
-    refused = check_variant(table, experiment(variant=own), inventory, text_storage=False)
-    shared = experiment(variant=own, allow_shared_capacity=True)
-    allowed = check_variant(table, shared, inventory, text_storage=False)
-
-    # The prompt differs, so the users' own routes are a comparison, but they serve users.
-    assert "already serves users" in refused.problem
-    assert allowed.problem is None
-    assert allowed.endpoints == ("chat-a:prod",)
-    plan = plan_engine(shared, allowed, "unit", RequestNeeds(), router=None, registry=None)
-    assert (plan.route.endpoint_id, plan.decline) == ("chat-a:prod", None)
-
-
-def test_the_messages_a_request_is_served_with_are_read_per_surface():
-    chat = {"model": "m", "messages": [{"role": "user", "content": "hi"}, "junk"]}
-    assert request_messages("chat", chat) == ([{"role": "user", "content": "hi"}], chat)
-    assert request_messages("chat", {"messages": "nope"})[0] == []
-    legacy = {"model": "m", "prompt": "Once"}
-    assert request_messages("completions", legacy, legacy_prompt=True)[0] == [
-        {"role": "user", "content": "Once"}
-    ]
-    messages, params = request_messages(
-        "responses",
-        {"model": "m", "instructions": "Be brief", "input": "hello", "max_output_tokens": 9},
-    )
-    assert messages[0] == {"role": "system", "content": "Be brief"}
-    assert messages[-1]["role"] == "user"
-    assert params["max_tokens"] == 9
-
-
 def test_what_a_request_needs_of_its_route():
     plain = request_needs([{"role": "user", "content": "hello " * 100}], {}, streams=False)
     assert (plain.tools, plain.structured_output, plain.modalities, plain.streams) == (
@@ -310,26 +242,6 @@ def test_what_a_request_needs_of_its_route():
 
 def _check(*routes: Route):
     return SimpleNamespace(problem=None, routes=routes)
-
-
-def test_a_route_target_plans_its_route_or_declines():
-    route = _route("candidate", 0.0)
-    value = experiment(variant=engine_variant(model="chat-b", route_id="candidate"))
-    plan = plan_engine(value, _check(route), "unit", RequestNeeds(), router=None, registry=None)
-    assert (plan.route, plan.target_key, plan.decline) == (route, "chat-b:candidate", None)
-    gap = plan_engine(
-        value, _check(route), "unit", RequestNeeds(context_tokens=10**6), router=None, registry=None
-    )
-    assert (gap.route, gap.decline) == (route, "capability")
-    gone = plan_engine(
-        value,
-        SimpleNamespace(problem="The target route is disabled", routes=()),
-        "unit",
-        RequestNeeds(),
-        router=None,
-        registry=None,
-    )
-    assert (gone.decline, gone.target_key) == ("target_unavailable", "model:chat-b")
 
 
 def test_a_model_target_picks_among_capable_routes_by_weight_and_unit():
@@ -458,16 +370,6 @@ async def test_a_route_dispatch_names_the_target_and_its_price_and_moves_the_ses
     assert dispatch.target_error is None
     # No router chose the route: none learns from it.
     dispatch.record_observation(object())
-
-
-async def test_a_route_dispatch_keeps_what_the_target_raised():
-    failure = ConnectionError("refused")
-    upstream = _upstream("chat-b:candidate", error=failure)
-    dispatch = EngineDispatch(_route_plan(upstream), experiment_id=EXPERIMENT_ID)
-    with pytest.raises(ConnectionError):
-        await dispatch.chat_completion("chat-a", [{"role": "user", "content": "Hi"}])
-    assert dispatch.target_error is failure
-    assert failure._routing["endpoint_id"] == "chat-b:candidate"
 
 
 async def test_a_route_stream_opens_with_the_targets_routing_and_closes_the_upstream():

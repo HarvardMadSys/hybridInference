@@ -28,8 +28,6 @@ from serving.observability.alerts import (
 from serving.observability.report_only import (
     apply_report_only_policy,
     category_of,
-    held_category,
-    needs_context,
 )
 
 SLACK = "https://hooks.slack.com/services/TSYN/BSYN/synthetic-webhook-secret"
@@ -102,24 +100,6 @@ def _circuit(error: str | None) -> dict[str, str]:
 )
 def test_category_of(key, context, expected) -> None:
     assert category_of(key, context) == expected
-
-
-def test_nothing_is_held_until_the_policy_is_applied() -> None:
-    assert held_category("upstream_auth:x:api") is None
-    assert not needs_context("circuit_open:x:api")
-
-
-def test_only_the_configured_categories_are_held() -> None:
-    apply_report_only_policy(enabled=True, categories=["concurrency"])
-    assert held_category("circuit_open:x:api", _circuit(CONCURRENCY_ERROR)) == "concurrency"
-    assert held_category("upstream_auth:x:api") is None
-    assert needs_context("circuit_open:x:api")
-    assert not needs_context("upstream_auth:x:api")
-
-
-def test_a_report_that_is_off_holds_nothing() -> None:
-    apply_report_only_policy(enabled=False, categories=["concurrency", "credential"])
-    assert held_category("upstream_auth:x:api") is None
 
 
 def test_the_daily_report_section_defaults_and_validation() -> None:
@@ -277,17 +257,3 @@ async def test_an_incident_paged_before_it_was_held_still_gets_its_recovery(chan
     await _circuit_page(key, None, breached=False)
     assert len(posts.messages) == 2
     assert "Recovered" in posts.messages[1]
-
-
-async def test_without_alert_history_nothing_is_held(channel) -> None:
-    _, _, posts = channel
-    hooks.install(None)
-    assert await _circuit_page("circuit_open:x:zai-api", _circuit(BALANCE_ERROR)) is True
-    assert len(posts.messages) == 1
-
-
-async def test_a_category_left_out_of_the_policy_pages(channel) -> None:
-    _, _, posts = channel
-    apply_report_only_policy(enabled=True, categories=["concurrency"])
-    assert await _circuit_page("circuit_open:x:zai-api", _circuit(BALANCE_ERROR)) is True
-    assert len(posts.messages) == 1

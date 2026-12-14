@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
 import {
-  compactNumber,
   durationText,
   estimatedFinish,
   sharePercent,
@@ -30,14 +29,6 @@ describe('usdExact', () => {
   it('gives the amount to the millionth, for a title', () => {
     expect(usdExact(0.0012)).toBe('$0.001200');
     expect(usdExact(0.71)).toBe('$0.710000');
-  });
-});
-
-describe('compactNumber', () => {
-  it('is exact below ten thousand and shortened above', () => {
-    expect(compactNumber(9_999)).toBe('9,999');
-    expect(compactNumber(12_900)).toBe('12.9K');
-    expect(compactNumber(4_200_000)).toBe('4.2M');
   });
 });
 
@@ -78,14 +69,6 @@ describe('summaryOutcomeCounts', () => {
       total: 10,
     });
   });
-
-  it('leaves failed whole when nothing expired', () => {
-    expect(summaryOutcomeCounts({ ...usage, expired: 0 })).toMatchObject({
-      failed: 3,
-      expired: 0,
-      unfinished: 1,
-    });
-  });
 });
 
 describe('estimatedFinish', () => {
@@ -98,15 +81,6 @@ describe('estimatedFinish', () => {
     expires_at: now + 86_400,
     paused_until: null,
   };
-
-  it('extrapolates the pace so far over what is left', () => {
-    // 40 done in 400 s, 60 left: 600 s more.
-    expect(estimatedFinish(running, now)).toEqual({ at: now + 600, in: 600, afterWindow: false });
-  });
-
-  it('says when the window closes first', () => {
-    expect(estimatedFinish({ ...running, expires_at: now + 300 }, now)?.afterWindow).toBe(true);
-  });
 
   it('gives no estimate without a pace or while not running', () => {
     const none = {

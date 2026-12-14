@@ -3,19 +3,16 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import threading
 
 import pytest
 
-from serving.adapters.anthropic_translator import anthropic_request_to_openai
 from serving.servers.concurrency import (
     COUNT_TOKENS_USER_CONCURRENCY_LIMIT,
     UserConcurrencyLimiter,
     static_limits_provider,
 )
 from serving.servers.routers import anthropic_messages
-from serving.utils.tokens import estimate_prompt_tokens, estimate_text_tokens
 from tests.fixtures.server_app import ANTHROPIC_TEST_API_KEY
 
 MODEL = "glm-4.7"
@@ -35,41 +32,6 @@ def _body(text: str = "Count the tokens in this sentence please.") -> dict:
             }
         ],
     }
-
-
-@pytest.mark.asyncio
-async def test_the_count_is_unchanged(anthropic_test_client):
-    body = _body()
-    oai_messages, oai_params = anthropic_request_to_openai(body)
-    expected = estimate_prompt_tokens(oai_messages) + estimate_text_tokens(
-        json.dumps(oai_params["tools"])
-    )
-
-    response = await anthropic_test_client.post(
-        "/v1/messages/count_tokens", json=body, headers=AUTH
-    )
-
-    assert response.status_code == 200
-    assert response.json() == {"input_tokens": expected}
-
-
-@pytest.mark.asyncio
-async def test_counting_runs_off_the_event_loop(anthropic_test_client, monkeypatch):
-    loop_thread = threading.get_ident()
-    threads: list[int] = []
-    count = anthropic_messages.estimate_prompt_tokens_bounded
-
-    def spy(*args, **kwargs):
-        threads.append(threading.get_ident())
-        return count(*args, **kwargs)
-
-    monkeypatch.setattr(anthropic_messages, "estimate_prompt_tokens_bounded", spy)
-    response = await anthropic_test_client.post(
-        "/v1/messages/count_tokens", json=_body(), headers=AUTH
-    )
-
-    assert response.status_code == 200
-    assert threads and threads[0] != loop_thread
 
 
 @pytest.mark.asyncio

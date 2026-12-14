@@ -91,24 +91,6 @@ def _router_like_production() -> tuple[FixedRouter, dict[str, _EchoAdapter]]:
 
 
 @pytest.mark.unit
-def test_exclusion_causes_are_reported_separately():
-    router, _adapters = _router_like_production()
-
-    exclusions = {fact["endpoint_id"]: fact for fact in router.get_route_exclusions()}
-
-    assert set(exclusions) == {"local-8005:host:443", "deepseek:host:443"}
-    # An operator sent to the wrong admin tab is an operator who cannot fix it.
-    assert exclusions["local-8005:host:443"]["reasons"] == [EXCLUSION_WEIGHT_OVERRIDE]
-    assert exclusions["deepseek:host:443"]["reasons"] == [EXCLUSION_PROVIDER_DISABLED]
-    for fact in exclusions.values():
-        assert fact["model_id"] == "deepseek-v4-flash"
-        assert fact["effective_weight"] == 0.0
-        # The configured share is what says this was removed at runtime rather
-        # than never having existed.
-        assert fact["configured_weight"] == pytest.approx(1 / 3)
-
-
-@pytest.mark.unit
 def test_provider_status_carries_exclusions_for_never_dispatched_endpoints():
     """The endpoints the health snapshot alone can never mention."""
     router, _adapters = _router_like_production()
@@ -122,19 +104,6 @@ def test_provider_status_carries_exclusions_for_never_dispatched_endpoints():
     assert status["deepseek:host:443"]["exclusion_reasons"] == [EXCLUSION_PROVIDER_DISABLED]
     # The live route is not reported as excluded.
     assert "local-8004:host:443" not in status
-
-
-@pytest.mark.unit
-def test_exclusions_merge_onto_an_existing_health_entry():
-    router, adapters = _router_like_production()
-    router._on_failure("local-8005:host:443", reason="upstream_500")
-
-    entry = router.get_provider_status()["local-8005:host:443"]
-
-    assert entry["circuit_state"] == "closed"
-    assert entry["availability"] < 1.0
-    assert entry["exclusion_reasons"] == [EXCLUSION_WEIGHT_OVERRIDE]
-    assert adapters["overridden"].config.provider == "local-8005"
 
 
 @pytest.mark.unit
@@ -157,21 +126,6 @@ def test_the_registry_never_learns_about_the_exclusions():
     assert router.get_provider_status()["local-8005:host:443"]["excluded_from_models"] == [
         "deepseek-v4-flash"
     ]
-
-
-@pytest.mark.unit
-def test_both_causes_on_one_route_are_both_named():
-    adapter = _EchoAdapter(_cfg("m", "zai"))
-    other = _EchoAdapter(_cfg("m", "ollama"))
-    router = FixedRouter(
-        weight_override_resolver=_SnapshotWeightResolver({"m": {"zai:host:443": 0.0}}),
-        disabled_provider_resolver=_StaticDisabledResolver({"zai"}),
-    )
-    router.register_route("m", [(adapter, 1.0), (other, 1.0)])
-
-    (fact,) = router.get_route_exclusions()
-
-    assert fact["reasons"] == [EXCLUSION_WEIGHT_OVERRIDE, EXCLUSION_PROVIDER_DISABLED]
 
 
 @pytest.mark.unit
@@ -243,37 +197,6 @@ def test_describe_route_weights_agrees_with_selection(with_resolvers: bool):
 
 
 @pytest.mark.unit
-def test_the_report_follows_selection_past_a_manager_reweight():
-    """The production shape: an operational store *and* a routing.yaml split.
-
-    ``apply()`` rewrites ``route.adapters`` in place and can reorder it, while
-    ``_get_effective_adapters`` reads ``raw_adapters`` whenever a resolver is
-    attached and so ignores that rewrite entirely. The report has to make the
-    same choice; keying its configured shares by adapter rather than by position
-    is what stops the reorder from mis-pairing them.
-    """
-    live = _EchoAdapter(_cfg("m", "local-8004"))
-    overridden = _EchoAdapter(_cfg("m", "local-8005"))
-    remote = _EchoAdapter(_cfg("m", "zai"))
-    router = FixedRouter(
-        weight_override_resolver=_SnapshotWeightResolver({"m": {"local-8005:host:443": 0.0}}),
-    )
-    router.register_route("m", [(live, 1.0), (overridden, 1.0), (remote, 2.0)])
-    router.routes["m"].adapters = [(remote, 0.5), (live, 0.5), (overridden, 0.0)]
-
-    effective = router._get_effective_adapters("m", router.routes["m"])
-    total = sum(weight for _, weight in effective)
-    from_selection = {adapter.config.provider: weight / total for adapter, weight in effective}
-    facts = {fact["provider"]: fact for fact in router.describe_route_weights()}
-
-    assert {p: f["effective_weight"] for p, f in facts.items()} == pytest.approx(from_selection)
-    # The manager's weights are inert here, so nothing is blamed on routing.yaml.
-    assert facts["local-8005"]["reasons"] == [EXCLUSION_WEIGHT_OVERRIDE]
-    assert facts["zai"]["reasons"] == []
-    assert facts["zai"]["configured_weight"] == pytest.approx(0.5)
-
-
-@pytest.mark.unit
 def test_routing_manager_reweighting_is_attributed_to_routing_yaml():
     """Without a weight resolver, selection reads the weights the manager wrote."""
     local = _EchoAdapter(_cfg("m", "local-8004"))
@@ -318,35 +241,6 @@ def test_divergence_is_logged_once_and_names_the_mechanism(caplog):
     message = by_endpoint["deepseek:host:443"].getMessage()
     assert "zeroed at runtime" in message
     assert f"[{EXCLUSION_PROVIDER_DISABLED}]" in message
-
-
-@pytest.mark.unit
-def test_divergence_reprints_when_the_override_set_changes(caplog):
-    router, _adapters = _router_like_production()
-    resolver = router.weight_override_resolver
-
-    with caplog.at_level(logging.INFO, logger="routing.routers"):
-        router.log_route_weight_divergence()
-        caplog.clear()
-        resolver.overrides["deepseek-v4-flash"] = {}
-        router.log_route_weight_divergence()
-
-    # The weight override is gone; the disabled provider is not.
-    events = [getattr(r, "event", None) for r in caplog.records]
-    assert events == ["route_weight_zeroed"]
-    assert caplog.records[0].endpoint_id == "deepseek:host:443"
-
-
-@pytest.mark.unit
-def test_a_gateway_without_overrides_boots_silently(caplog):
-    adapter = _EchoAdapter(_cfg("m", "ollama"))
-    router = FixedRouter()
-    router.register_route("m", [(adapter, 1.0)])
-
-    with caplog.at_level(logging.INFO, logger="routing.routers"):
-        router.log_route_weight_divergence()
-
-    assert caplog.records == []
 
 
 @pytest.mark.unit

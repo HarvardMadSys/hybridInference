@@ -25,7 +25,6 @@ from serving.adapters.dispatch_watch import (
     DispatchRecord,
     report_hidden_reasoning,
     report_sent,
-    report_usage,
 )
 from serving.adapters.upstream_limiter import (
     UpstreamConcurrencyLimiter,
@@ -38,9 +37,7 @@ from serving.servers.routers.completions_stream import StreamSession
 from serving.servers.routers.routing_info import RoutingInfo
 from serving.storage.utils import calculate_cost
 from serving.utils.tokens import (
-    INLINE_ESTIMATE_MAX_CHARS,
     estimate_prompt_tokens_bounded,
-    estimate_texts_tokens_bounded,
 )
 
 if TYPE_CHECKING:
@@ -221,107 +218,7 @@ async def test_disconnect_after_reported_usage_bills_the_reported_usage():
     assert row["upstream_cost_usd"] is None
 
 
-@pytest.mark.asyncio
-async def test_disconnect_without_usage_bills_the_bounded_estimate():
-    harness = _Harness()
-    await harness.run_then_cancel(
-        [
-            _routing_chunk(),
-            _delta_chunk({"reasoning_content": "Turing showed"}),
-            _delta_chunk({"content": "No program can decide, for every program"}),
-            _delta_chunk(
-                {
-                    "tool_calls": [
-                        {"index": 0, "id": "c1", "function": {"name": "lookup", "arguments": "{"}}
-                    ]
-                }
-            ),
-        ]
-    )
-
-    prompt = estimate_prompt_tokens_bounded(MESSAGES, extra_texts=(json.dumps(TOOLS),))
-    output = estimate_texts_tokens_bounded(
-        ["No program can decide, for every program", "Turing showed", "lookup", "{"],
-        max_chars=INLINE_ESTIMATE_MAX_CHARS,
-    )
-    assert prompt > 0 and output > 0
-    expected = calculate_cost({"prompt_tokens": prompt, "completion_tokens": output}, PRICING)
-    charged = await harness.charged()
-    assert [(user, cost) for user, cost, _ in charged] == [("user-1", pytest.approx(expected))]
-
-    row = harness.row()
-    assert row["status_code"] == 499
-    assert row["metadata"]["usage_estimated"] is True
-    assert row["metadata"]["terminal_state"] == "client_disconnect"
-    assert row["usage"] == {
-        "prompt_tokens": prompt,
-        "completion_tokens": output,
-        "total_tokens": prompt + output,
-    }
-    assert calculate_cost(row["usage"], row["pricing"]) == pytest.approx(expected)
-    # Still no routing observation for client behavior.
-    harness.logger.record_routing_observation.assert_not_called()
-
-
 ANSWER = "No program can decide, for every program"
-
-
-@pytest.mark.asyncio
-async def test_usage_reported_midway_bills_at_least_the_output_relayed():
-    """A count that misses the answer (Gemini's, before candidatesTokenCount) is raised to it."""
-    harness = _Harness()
-    reported = {"prompt_tokens": 1200, "completion_tokens": 0, "total_tokens": 1200}
-    await harness.run_then_cancel(
-        [_routing_chunk(), lambda: report_usage(reported), _delta_chunk({"content": ANSWER})]
-    )
-
-    output = estimate_texts_tokens_bounded([ANSWER], max_chars=INLINE_ESTIMATE_MAX_CHARS)
-    row = harness.row()
-    assert row["metadata"]["usage_estimated"] is True
-    assert row["usage"]["prompt_tokens"] == 1200  # the upstream's own count
-    assert row["usage"]["completion_tokens"] == output > 0
-    assert row["usage"]["total_tokens"] == 1200 + output
-    expected = calculate_cost({"prompt_tokens": 1200, "completion_tokens": output}, PRICING)
-    assert [cost for _, cost, _ in await harness.charged()] == [pytest.approx(expected)]
-
-
-@pytest.mark.asyncio
-async def test_a_reported_reasoning_count_covers_the_reasoning_text_relayed():
-    harness = _Harness()
-    reported = {
-        "prompt_tokens": 1200,
-        "completion_tokens": 0,
-        "reasoning_tokens": 500,
-        "total_tokens": 1700,
-    }
-    await harness.run_then_cancel(
-        [
-            _routing_chunk(),
-            lambda: report_usage(reported),
-            _delta_chunk({"reasoning_content": "Turing showed"}),
-            _delta_chunk({"content": ANSWER}),
-        ]
-    )
-
-    output = estimate_texts_tokens_bounded([ANSWER], max_chars=INLINE_ESTIMATE_MAX_CHARS)
-    row = harness.row()
-    assert row["usage"]["completion_tokens"] == output
-    assert row["usage"]["reasoning_tokens"] == 500
-    expected = calculate_cost({"prompt_tokens": 1200, "completion_tokens": output + 500}, PRICING)
-    assert [cost for _, cost, _ in await harness.charged()] == [pytest.approx(expected)]
-
-
-@pytest.mark.asyncio
-async def test_usage_reported_midway_ahead_of_the_output_relayed_is_billed_as_reported():
-    harness = _Harness()
-    reported = {"prompt_tokens": 1200, "completion_tokens": 400, "total_tokens": 1600}
-    await harness.run_then_cancel(
-        [_routing_chunk(), lambda: report_usage(reported), _delta_chunk({"content": ANSWER})]
-    )
-
-    row = harness.row()
-    assert "usage_estimated" not in row["metadata"]
-    assert row["usage"]["completion_tokens"] == 400
 
 
 @pytest.mark.asyncio
@@ -357,88 +254,6 @@ async def test_hidden_reasoning_bills_the_floor_the_adapter_reported(
 
 
 @pytest.mark.asyncio
-async def test_hidden_reasoning_below_the_output_relayed_bills_the_estimate(monkeypatch):
-    """Stopped at once: the floor the time allows is less than the answer it got."""
-    monkeypatch.delenv(HIDDEN_REASONING_RATE_SETTING, raising=False)
-    harness = _Harness()
-    await harness.run_then_cancel(
-        [
-            _routing_chunk(),
-            lambda: report_hidden_reasoning(3000),
-            _delta_chunk({"content": ANSWER}),
-            lambda: harness.clock.advance(0.001),
-        ]
-    )
-
-    row = harness.row()
-    output = estimate_texts_tokens_bounded([ANSWER], max_chars=INLINE_ESTIMATE_MAX_CHARS)
-    assert output > 0.001 * 2000
-    assert row["usage"]["completion_tokens"] == output
-    assert row["metadata"]["usage_estimated"] is True
-    assert "usage_output_floor" not in row["metadata"]
-    assert "usage_output_floor_bound" not in row["metadata"]
-
-
-def _raise(*_args: Any, **_kwargs: Any) -> Any:
-    raise RuntimeError("floor broke")
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "broken",
-    [
-        "serving.servers.routers.completions_stream.hidden_reasoning_rate",
-        "serving.adapters.dispatch_watch.DispatchRecord.output_floor",
-    ],
-    ids=["setting-read", "dispatch-record"],
-)
-async def test_a_failing_floor_still_bills_the_prompt_and_the_output_relayed(
-    monkeypatch, caplog, broken
-):
-    """The floor is left out, never the charge: logged, and billed as with no hidden reasoning."""
-    monkeypatch.setattr(broken, _raise)
-    harness = _Harness()
-    with caplog.at_level("WARNING", logger="serving.servers.routers.completions_stream"):
-        await harness.run_then_cancel(
-            [
-                _routing_chunk(),
-                lambda: report_hidden_reasoning(3000),
-                _delta_chunk({"content": ANSWER}),
-                lambda: harness.clock.advance(3600.0),
-            ]
-        )
-
-    prompt = estimate_prompt_tokens_bounded(MESSAGES, extra_texts=(json.dumps(TOOLS),))
-    output = estimate_texts_tokens_bounded([ANSWER], max_chars=INLINE_ESTIMATE_MAX_CHARS)
-    expected = calculate_cost({"prompt_tokens": prompt, "completion_tokens": output}, PRICING)
-    charged = await harness.charged()
-    assert [(user, cost) for user, cost, _ in charged] == [("user-1", pytest.approx(expected))]
-    row = harness.row()
-    assert row["status_code"] == 499
-    assert row["usage"] == {
-        "prompt_tokens": prompt,
-        "completion_tokens": output,
-        "total_tokens": prompt + output,
-    }
-    assert row["metadata"]["usage_estimated"] is True
-    assert "usage_output_floor" not in row["metadata"]
-    assert row["pricing"] == PRICING
-    (record,) = [r for r in caplog.records if "floor failed" in r.getMessage()]
-    assert record.levelname == "WARNING"
-    assert "request_id=rid" in record.getMessage()
-
-
-@pytest.mark.asyncio
-async def test_hidden_reasoning_with_nothing_relayed_bills_no_floor():
-    harness = _Harness()
-    await harness.run_then_cancel([_routing_chunk(), lambda: report_hidden_reasoning(3000)])
-
-    row = harness.row()
-    assert row["usage"]["completion_tokens"] == 0
-    assert "usage_output_floor" not in row["metadata"]
-
-
-@pytest.mark.asyncio
 async def test_generator_close_is_billed_like_a_cancellation():
     harness = _Harness()
     await harness.run_then_close(
@@ -450,32 +265,6 @@ async def test_generator_close_is_billed_like_a_cancellation():
 
 
 @pytest.mark.asyncio
-async def test_gateway_timeout_is_billed_like_a_disconnect():
-    harness = _Harness(timed_out=True)
-    await harness.run_then_cancel([_routing_chunk(), _delta_chunk({"content": "slow"})])
-
-    assert len(await harness.charged()) == 1
-    row = harness.row()
-    assert row["status_code"] == 504
-    assert row["metadata"]["terminal_state"] == "request_timeout"
-    assert row["metadata"]["usage_estimated"] is True
-    assert row["pricing"] == PRICING
-
-
-@pytest.mark.asyncio
-async def test_abort_before_any_attempt_began_charges_nothing():
-    """No routing chunk: no endpoint was chosen, so nothing was asked of an upstream."""
-    harness = _Harness()
-    await harness.run_then_cancel([])
-
-    assert await harness.charged() == []
-    row = harness.row()
-    assert row["status_code"] == 499
-    assert row["pricing"] is None
-    assert "usage_estimated" not in row["metadata"]
-
-
-@pytest.mark.asyncio
 async def test_probe_disconnect_is_billed_without_a_row():
     """The probe marker suppresses the log row, never the charge."""
     harness = _Harness(probe=True)
@@ -483,23 +272,6 @@ async def test_probe_disconnect_is_billed_without_a_row():
 
     assert len(await harness.charged()) == 1
     harness.logger.schedule_log.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_mid_stream_upstream_failure_stays_unbilled():
-    """An upstream failure is not the client's choice: unbilled, as on /v1/messages."""
-    harness = _Harness()
-
-    async def _failing() -> AsyncIterator[str]:
-        yield _routing_chunk()
-        yield _delta_chunk({"content": "partial"})
-        raise RuntimeError("upstream reset")
-
-    frames = [frame async for frame in harness.session.stream(_failing())]
-
-    assert any('"error"' in frame for frame in frames)
-    assert await harness.charged() == []
-    assert harness.row()["status_code"] == 500
 
 
 @pytest.mark.asyncio

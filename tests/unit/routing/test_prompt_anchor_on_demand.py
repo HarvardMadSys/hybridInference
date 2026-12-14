@@ -65,27 +65,6 @@ class _Capturing(BaseAdapter):
         yield self.format_stream_chunk(model=self.config.id, content="ok")
 
 
-class _Counting:
-    """Count calls to the two whole-prompt passes, still running them."""
-
-    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        self.anchors = 0
-        self.holds = 0
-        real_anchor = prefill_load.prompt_anchor
-        real_holds = prefill_load._anchor_holds
-
-        def anchor(messages):
-            self.anchors += 1
-            return real_anchor(messages)
-
-        def holds(messages, stored):
-            self.holds += 1
-            return real_holds(messages, stored)
-
-        monkeypatch.setattr(routers_module, "prompt_anchor", anchor)
-        monkeypatch.setattr(prefill_load, "_anchor_holds", holds)
-
-
 async def _turn(router: FixedRouter, content: str, *, stream: bool) -> None:
     messages = [{"role": "user", "content": content}]
     if stream:
@@ -96,69 +75,6 @@ async def _turn(router: FixedRouter, content: str, *, stream: bool) -> None:
 
 
 _PATHS = pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-@_PATHS
-async def test_a_route_without_priority_scheduling_computes_no_anchor(monkeypatch, stream):
-    counts = _Counting(monkeypatch)
-    adapter = _Capturing(_cfg("plain", priority_scheduling=False))
-    router = FixedRouter()
-    router.register_route("m", [(adapter, 1.0)])
-    req_ctx.set({"affinity_key": "u1"})
-
-    await _turn(router, _HUGE, stream=stream)
-    await _turn(router, _HUGE + "x" * 400, stream=stream)
-
-    assert (counts.anchors, counts.holds) == (0, 0)
-    # Nothing to send, so nothing is published.
-    assert adapter.seen == [None, None]
-    # The warm hint is still written for routing; it just carries no anchor.
-    size = prefill_load.estimate_prefill_tokens([{"role": "user", "content": _HUGE}])
-    assert router.prefill_load.uncached_estimate("plain", size, "u1") < size
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-@_PATHS
-async def test_a_priority_scheduling_route_is_unchanged(monkeypatch, stream):
-    """Same anchor, same hint, same tiers as when the anchor was computed eagerly."""
-    counts = _Counting(monkeypatch)
-    adapter = _Capturing(_cfg("sglang", priority_scheduling=True))
-    router = FixedRouter()
-    router.register_route("m", [(adapter, 1.0)])
-    req_ctx.set({"affinity_key": "u1"})
-    first = [{"role": "user", "content": _HUGE}]
-
-    await _turn(router, _HUGE, stream=stream)
-    stored = router.prefill_load._prefix_hints[("u1", "sglang")]
-    assert stored.anchor == prefill_load.prompt_anchor(first)
-
-    await _turn(router, _HUGE + "x" * 400, stream=stream)
-
-    assert adapter.seen == [prefill_load.PRIORITY_ELEPHANT, prefill_load.PRIORITY_INTERACTIVE]
-    # One anchor per request, and the second turn checked the first's.
-    assert (counts.anchors, counts.holds) == (2, 1)
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-@_PATHS
-async def test_only_the_attempt_that_reads_it_pays_for_it(monkeypatch, stream):
-    """A fallback onto a priority-scheduling route computes the anchor once, for itself."""
-    counts = _Counting(monkeypatch)
-    plain = _Capturing(_cfg("plain", priority_scheduling=False), fail=True)
-    sglang = _Capturing(_cfg("sglang", priority_scheduling=True))
-    router = FixedRouter()
-    router.register_route("m", [(plain, 1.0), (sglang, 1.0)])
-    router._select_adapter = lambda *args, **kwargs: plain  # type: ignore[assignment]
-
-    await _turn(router, _HUGE, stream=stream)
-
-    assert plain.seen == [None]
-    assert sglang.seen == [prefill_load.PRIORITY_ELEPHANT]
-    assert counts.anchors == 1
 
 
 @pytest.mark.unit

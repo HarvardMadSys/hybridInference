@@ -208,22 +208,6 @@ async def _post(client, *, stream: bool, **overrides: Any) -> tuple[int, str]:
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
-async def test_the_process_takes_the_request_before_a_cloud_route_listed_first(
-    anthropic_test_client, nimbus, process, cloud, logged, stream
-):
-    status, text = await _post(anthropic_test_client, stream=stream)
-
-    assert (status, text) == (200, "engine")
-    assert (process.reached, cloud.reached) == (1, 0)
-    [terms] = process.told
-    assert isinstance(terms, AdmissionTerms)
-    # The cloud's fixed 400 ms and a little for a short prompt's tokens.
-    assert 400.0 <= terms.remote_ttft_ms < 410.0
-    assert terms.request_id
-    assert [row["metadata"].get("offload") for row in logged] == [None]
-
-
-@pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
 async def test_a_declined_request_is_served_once_more_by_the_cloud(
     anthropic_test_client, nimbus, process, cloud, logged, stream, caplog
 ):

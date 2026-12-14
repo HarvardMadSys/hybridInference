@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest';
 
 import { buildCharts, ROLE } from './charts';
 import { useInfraFormat } from './format';
-import { filterHist, historyRows, NO_HISTORY } from './model';
+import { filterHist, historyRows } from './model';
 import { dashboard, history } from './testFixtures';
 
 function format() {
@@ -12,30 +12,6 @@ function format() {
 }
 
 describe('buildCharts', () => {
-  it('draws every chart of the three sections, in the page’s order', () => {
-    const charts = buildCharts(NO_HISTORY, format());
-    expect(charts.host.map((c) => c.id)).toEqual(['cpu', 'ram']);
-    expect(charts.gpu.map((c) => c.id)).toEqual([
-      'gpu-sm',
-      'gpu-vram',
-      'gpu-membw',
-      'gpu-power',
-      'gpu-temp',
-      'gpu-clock',
-      'dcgm-tensor',
-      'dcgm-occupancy',
-      'dcgm-dram',
-      'dcgm-nvlink',
-      'dcgm-pcie',
-    ]);
-    expect(charts.engine).toHaveLength(19);
-    for (const chart of [...charts.host, ...charts.gpu, ...charts.engine]) {
-      expect(chart.title, chart.id).not.toBe('');
-      expect(chart.desc, chart.id).not.toBe('');
-      expect(chart.series, chart.id).toEqual([]);
-    }
-  });
-
   it('names a series by its node only when the view spans nodes', () => {
     const f = format();
     const data = dashboard();

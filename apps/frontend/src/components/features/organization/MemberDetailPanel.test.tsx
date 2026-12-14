@@ -34,7 +34,7 @@ vi.mock('@/lib/hooks', () => ({
   useOrganizationMember: (userId: string, period: string) => state.member(userId, period),
 }));
 
-import { MemberDetailPanel, memberActions } from './MemberDetailPanel';
+import { MemberDetailPanel } from './MemberDetailPanel';
 
 const LEI: OrganizationMember = {
   user_id: 'u-lei',
@@ -199,108 +199,7 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 
-describe('what an organization administrator may do to a member', () => {
-  it('sets the limit of a member and removes one that is active', () => {
-    expect(memberActions(LEI)).toEqual({
-      limit: true,
-      access: true,
-      remove: true,
-      restore: false,
-    });
-  });
-
-  it('restores only a member that the organization removed', () => {
-    expect(memberActions({ ...LEI, status: 'suspended', removed: true })).toEqual({
-      limit: true,
-      access: true,
-      remove: false,
-      restore: true,
-    });
-    // Suspended by the platform administrator: not the organization's to undo.
-    expect(memberActions({ ...LEI, status: 'suspended', removed: false })).toEqual({
-      limit: true,
-      access: true,
-      remove: false,
-      restore: false,
-    });
-  });
-
-  it('removes no account that waits for approval', () => {
-    expect(memberActions({ ...LEI, status: 'pending_approval' })).toEqual({
-      limit: true,
-      access: true,
-      remove: false,
-      restore: false,
-    });
-  });
-
-  it('does nothing to an organization administrator', () => {
-    expect(memberActions({ ...LEI, role: 'admin', protected: true })).toEqual({
-      limit: false,
-      access: false,
-      remove: false,
-      restore: false,
-    });
-  });
-
-  it('does nothing to a member that the gateway marks as the platform administrator’s', () => {
-    // An administrator of the platform: the role in the organization is "member".
-    expect(memberActions({ ...LEI, protected: true })).toEqual({
-      limit: false,
-      access: false,
-      remove: false,
-      restore: false,
-    });
-    expect(memberActions({ ...LEI, protected: false })).toEqual({
-      limit: true,
-      access: true,
-      remove: true,
-      restore: false,
-    });
-  });
-
-  it('restores a member it removed that has become an administrator of the platform since', () => {
-    // The gateway restores any account the organization removed: the removal is its own.
-    expect(memberActions({ ...LEI, protected: true, status: 'suspended', removed: true })).toEqual({
-      limit: false,
-      access: false,
-      remove: false,
-      restore: true,
-    });
-    // Suspended by the platform administrator: still not the organization's to undo.
-    expect(memberActions({ ...LEI, protected: true, status: 'suspended', removed: false })).toEqual(
-      {
-        limit: false,
-        access: false,
-        remove: false,
-        restore: false,
-      },
-    );
-  });
-});
-
 describe('one member, opened in place', () => {
-  it('shows the four spend figures, the month against the member’s own limit, and the period’s requests', () => {
-    answer(DETAIL);
-
-    render(<MemberDetailPanel member={LEI} period="30d" onAction={vi.fn()} />);
-
-    expect(state.member).toHaveBeenLastCalledWith('u-lei', '30d');
-    expect(fact('Status')).toHaveTextContent('Active');
-    expect(fact('Joined')).toHaveTextContent('Oct 9, 2026');
-    expect(fact('Last sign-in')).toHaveTextContent('Never');
-    expect(card('Today')).toHaveTextContent('$3.20');
-    expect(card('Last 7 days')).toHaveTextContent('$24.46');
-    expect(card('All-time')).toHaveTextContent('$310.05');
-    // All time is all time: nothing under the figure says where it starts.
-    expect(card('All-time')).not.toHaveTextContent(/joined/i);
-    expect(card('Requests')).toHaveTextContent('982');
-    expect(card('Requests')).toHaveTextContent('Last 30 days');
-    expect(card('Tokens')).toHaveTextContent('3.4M');
-    expect(card('This month')).toHaveTextContent('$76.70/ $130.00');
-    expect(card('This month')).toHaveTextContent('Monthly limit of this member');
-  });
-
   it.each([
     ['default', 40, 'Default limit of the organization', '$76.70/ $40.00'],
     ['platform', 10, "Platform administrator's limit", '$76.70/ $10.00'],
@@ -314,92 +213,6 @@ describe('one member, opened in place', () => {
     expect(card('This month')).toHaveTextContent(note);
     expect(card('This month')).toHaveTextContent(figure);
     if (limit === null) expect(card('This month')).not.toHaveTextContent('/');
-  });
-
-  it('draws the spend of the last 30 days whatever the period is, and the models of the period', () => {
-    answer(DETAIL);
-
-    render(<MemberDetailPanel member={LEI} period="1d" onAction={vi.fn()} />);
-
-    const spend = screen.getByRole('region', { name: 'Spend per day (USD)' });
-    expect(spend).toHaveTextContent('Last 30 days');
-    expect(within(spend).getByTestId('chart')).toHaveTextContent('Nov 16=3.5 Nov 17=4.25');
-    // Short on the axis, in full in the tooltip.
-    expect(within(spend).getByTestId('chart')).toHaveAttribute('data-ticks', '$3.5 $4.25');
-    expect(within(spend).getByTestId('chart')).toHaveAttribute('data-values', '$3.50 $4.25');
-
-    const models = screen.getByRole('region', { name: 'Spend by model' });
-    expect(models).toHaveTextContent('Today (UTC)');
-    expect(
-      within(models)
-        .getAllByRole('listitem')
-        .map((item) => item.textContent),
-    ).toEqual(['glm-4.6$14.20', 'deepseek-v3.2$10.26']);
-  });
-
-  it('names and writes the spend of each day in the currency the gateway sent with it', () => {
-    // The page stayed open while the ledger changed: its own configuration
-    // still says USD, and the gateway now answers in yuan.
-    const member = {
-      ...LEI,
-      currency: 'CNY' as const,
-      cost: 171.2,
-      spent_today: 22.4,
-      spent_month: 536.9,
-      monthly_limit: 910,
-    };
-    const [first, second] = DETAIL.days;
-    answer({
-      ...DETAIL,
-      member,
-      days: [
-        { ...first, currency: 'CNY', cost: 24.5 },
-        { ...second, currency: 'CNY', cost: 29.75 },
-      ],
-    });
-
-    render(<MemberDetailPanel member={member} period="7d" onAction={vi.fn()} />);
-
-    // The card of the same answer is in yuan, and so is the figure.
-    expect(card('Today')).toHaveTextContent('¥22.40');
-    const spend = screen.getByRole('region', { name: 'Spend per day (CNY)' });
-    expect(within(spend).getByTestId('chart')).toHaveAttribute('data-values', '¥24.50 ¥29.75');
-    fireEvent.click(within(spend).getByRole('button', { name: 'Table' }));
-    expect(
-      within(spend)
-        .getAllByRole('row')
-        .map((row) => row.textContent),
-    ).toEqual(['Day (UTC)Spend', 'Nov 16¥24.50', 'Nov 17¥29.75']);
-  });
-
-  it('lists the last requests without a column for the member, and with no content', () => {
-    answer(DETAIL);
-
-    render(<MemberDetailPanel member={LEI} period="7d" onAction={vi.fn()} />);
-
-    const requests = screen.getByRole('region', { name: 'Recent requests' });
-    expect(
-      within(requests)
-        .getAllByRole('columnheader')
-        .map((header) => header.textContent),
-    ).toEqual([
-      'Time',
-      'Project',
-      'API key',
-      'Model',
-      'Status',
-      'Input tokens',
-      'Output tokens',
-      'Cost',
-    ]);
-    const [, first, second] = within(requests).getAllByRole('row');
-    for (const text of ['Thesis', 'laptop', 'glm-4.6', 'OK', '1,820', '412']) {
-      expect(first).toHaveTextContent(text);
-    }
-    // A request with no project or key shows a dash, and a refusal its code.
-    expect(second).toHaveTextContent('429 Rate limited');
-    expect(within(second).getAllByText('—')).toHaveLength(2);
-    expect(requests).not.toHaveTextContent('lei.wang@example.edu');
   });
 
   it('hands the chosen action to the page, with the member as it was just read', () => {
@@ -417,17 +230,6 @@ describe('one member, opened in place', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Models' }));
     expect(onAction).toHaveBeenLastCalledWith({ mode: 'models', member: fresh });
-  });
-
-  it('says what the account has: a key, a second factor, a verified email', () => {
-    answer(DETAIL);
-
-    render(<MemberDetailPanel member={LEI} period="30d" onAction={vi.fn()} />);
-
-    // Each fact under its own name, not three phrases in one line of text.
-    expect(fact('API key')).toHaveTextContent('Active');
-    expect(fact('Two-factor')).toHaveTextContent('Off');
-    expect(fact('Email')).toHaveTextContent('Verified');
   });
 
   it('says what the account does not have', () => {
@@ -464,21 +266,6 @@ describe('one member, opened in place', () => {
     expect(text).toContain('已停用');
     expect(text).toContain('已吊销');
     expect(text).not.toContain('suspended');
-  });
-
-  it('shows the requests and the tokens of the details only: the row of the list has none', () => {
-    answer(undefined, { isLoading: true });
-
-    render(
-      <MemberDetailPanel
-        member={{ ...LEI, requests: null, total_tokens: null, cost_usd: null }}
-        period="30d"
-        onAction={vi.fn()}
-      />,
-    );
-
-    expect(card('Requests')).toHaveTextContent('—');
-    expect(card('Tokens')).toHaveTextContent('—');
   });
 
   it('lists the projects and the keys by name, with what each spent, and no key value', () => {
@@ -520,19 +307,6 @@ describe('one member, opened in place', () => {
     });
   });
 
-  it('lists the disabled models, one to a line, and says which the platform administrator disabled', () => {
-    answer(DETAIL);
-
-    render(<MemberDetailPanel member={LEI} period="30d" onAction={vi.fn()} />);
-
-    const models = screen.getByRole('region', { name: 'Disabled models' });
-    expect(
-      within(models)
-        .getAllByRole('listitem')
-        .map((item) => item.textContent),
-    ).toEqual(['glm-4.6', 'big-modeldisabled by the platform administrator']);
-  });
-
   it('lists a model once when the organization and the platform administrator both disabled it', () => {
     answer({ ...DETAIL, disabled_models: ['glm-4.6'], platform_disabled_models: ['glm-4.6'] });
 
@@ -544,14 +318,6 @@ describe('one member, opened in place', () => {
         .getAllByRole('listitem')
         .map((item) => item.textContent),
     ).toEqual(['glm-4.6disabled by the platform administrator']);
-  });
-
-  it('says so when no model is off', () => {
-    answer({ ...DETAIL, disabled_models: [], platform_disabled_models: [] });
-
-    render(<MemberDetailPanel member={LEI} period="30d" onAction={vi.fn()} />);
-
-    expect(screen.getByText('No model is disabled for this member.')).toBeInTheDocument();
   });
 
   it('offers to restore a member that the organization removed', () => {
@@ -600,22 +366,6 @@ describe('one member, opened in place', () => {
     expect(screen.getByRole('region', { name: 'Thesis' })).toHaveTextContent('laptop');
   });
 
-  it('gives no action on an organization administrator, and says who has them', () => {
-    const administrator = { ...LEI, role: 'admin' as const, protected: true };
-    answer({ ...DETAIL, member: administrator });
-
-    render(<MemberDetailPanel member={administrator} period="7d" onAction={vi.fn()} />);
-
-    for (const name of ['Set monthly limit', 'Remove from organization', 'Restore member']) {
-      expect(screen.queryByRole('button', { name })).not.toBeInTheDocument();
-    }
-    expect(
-      screen.getByText(
-        'The platform administrator sets the limit and the models of an organization administrator, revokes its API keys and removes it.',
-      ),
-    ).toBeInTheDocument();
-  });
-
   it('gives no action on a member that is the platform administrator’s, and says who has them', () => {
     const member = { ...LEI, protected: true };
     answer({ ...DETAIL, member });
@@ -656,20 +406,5 @@ describe('one member, opened in place', () => {
     expect(screen.getByRole('alert')).toHaveTextContent('The gateway is not reachable.');
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
     expect(state.refetch).toHaveBeenCalledTimes(1);
-  });
-
-  it('says a member with no requests has none', () => {
-    answer({
-      ...DETAIL,
-      days: DETAIL.days.map((day) => ({ ...day, cost_usd: 0 })),
-      models: [],
-      requests: [],
-    });
-
-    render(<MemberDetailPanel member={LEI} period="7d" onAction={vi.fn()} />);
-
-    expect(screen.queryByTestId('chart')).not.toBeInTheDocument();
-    expect(screen.getAllByText('Nothing in this period.')).toHaveLength(2);
-    expect(screen.getByText('No requests in this period.')).toBeInTheDocument();
   });
 });

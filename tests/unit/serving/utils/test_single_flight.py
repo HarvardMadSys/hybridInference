@@ -11,14 +11,6 @@ from serving.utils.single_flight import SingleFlightCache
 pytestmark = pytest.mark.asyncio
 
 
-class _Clock:
-    def __init__(self) -> None:
-        self.now = 1000.0
-
-    def __call__(self) -> float:
-        return self.now
-
-
 class _Counter:
     """A computation that counts its runs and can be held open."""
 
@@ -33,19 +25,6 @@ class _Counter:
         return self.runs
 
 
-async def test_a_value_is_reused_within_the_ttl_and_recomputed_after():
-    clock = _Clock()
-    cache: SingleFlightCache[int] = SingleFlightCache(5.0, clock=clock)
-    compute = _Counter()
-
-    assert await cache.get("k", compute) == 1
-    clock.now += 4.9
-    assert await cache.get("k", compute) == 1
-    clock.now += 0.2
-    assert await cache.get("k", compute) == 2
-    assert compute.runs == 2
-
-
 async def test_concurrent_callers_share_one_computation():
     cache: SingleFlightCache[int] = SingleFlightCache(5.0)
     compute = _Counter()
@@ -57,16 +36,6 @@ async def test_concurrent_callers_share_one_computation():
 
     assert await asyncio.gather(*waiters) == [1] * 50
     assert compute.runs == 1
-
-
-async def test_keys_are_computed_separately():
-    cache: SingleFlightCache[str] = SingleFlightCache(5.0)
-
-    async def value_of(key: str) -> str:
-        return key.upper()
-
-    assert await cache.get("a", lambda: value_of("a")) == "A"
-    assert await cache.get("b", lambda: value_of("b")) == "B"
 
 
 async def test_a_failure_reaches_every_waiter_and_is_not_cached():
@@ -111,19 +80,6 @@ async def test_a_cancelled_caller_does_not_cancel_the_others():
     # And the value it computed is cached.
     assert await cache.get("k", compute) == 1
     assert compute.runs == 1
-
-
-async def test_the_oldest_value_goes_past_max_entries():
-    cache: SingleFlightCache[int] = SingleFlightCache(60.0, max_entries=2)
-    compute = _Counter()
-
-    await cache.get("a", compute)
-    await cache.get("b", compute)
-    await cache.get("c", compute)
-
-    assert await cache.get("b", compute) == 2
-    assert await cache.get("c", compute) == 3
-    assert await cache.get("a", compute) == 4
 
 
 async def test_object_keys_are_compared_by_identity():

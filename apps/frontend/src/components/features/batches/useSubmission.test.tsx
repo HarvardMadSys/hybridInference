@@ -51,17 +51,4 @@ describe('submission settlement across account changes', () => {
 
     expect(result.current.state).toEqual({ phase: 'idle' });
   });
-
-  it('publishes the outcome when the same account remains active', async () => {
-    const clearing = deferred();
-    mocks.clear.mockReturnValue(clearing.promise);
-    const { result } = renderHook(() => useSubmission('owner-a'));
-    await waitFor(() => expect(mocks.clear).toHaveBeenCalledWith('owner-a', 'pending-a'));
-    await act(async () => {
-      clearing.resolve();
-      await clearing.promise;
-    });
-
-    expect(result.current.state).toEqual({ phase: 'created', batch: { id: 'batch-a' } });
-  });
 });

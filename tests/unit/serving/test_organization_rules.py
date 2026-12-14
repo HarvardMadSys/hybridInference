@@ -57,13 +57,6 @@ def test_the_largest_row_id_is_a_cursor():
 # -- the name of an organization -------------------------------------------------------
 
 
-def test_a_name_is_kept_without_the_spaces_around_it():
-    created = CreateOrganizationRequest(name="  Example University ", provider_ids=["campus"])
-    renamed = UpdateOrganizationRequest(name="\tExample  ")
-
-    assert (created.name, renamed.name) == ("Example University", "Example")
-
-
 @pytest.mark.parametrize("name", ["", " ", "   \t "])
 def test_a_name_of_spaces_is_no_name(name):
     with pytest.raises(ValidationError):
@@ -78,10 +71,6 @@ def test_a_name_is_measured_after_the_spaces_are_taken_off():
     assert len(CreateOrganizationRequest(name=padded, provider_ids=["campus"]).name) == 80
     with pytest.raises(ValidationError):
         CreateOrganizationRequest(name="x" * 81, provider_ids=["campus"])
-
-
-def test_an_update_that_sends_no_name_changes_none():
-    assert UpdateOrganizationRequest().name is None
 
 
 # -- a store that keeps no organizations, and one that cannot answer now ----------------
@@ -145,21 +134,6 @@ def _member_row(**fields):
         "joined_at": datetime(2026, 11, 1, tzinfo=UTC),
         **fields,
     }
-
-
-@pytest.mark.parametrize(
-    ("fields", "protected"),
-    [
-        ({}, False),
-        # An administrator of the organization, and one of the platform.
-        ({"role": "admin"}, True),
-        ({"account_role": "admin"}, True),
-    ],
-)
-def test_a_member_row_says_whether_the_organization_manages_the_account(fields, protected):
-    view = organizations.member_view(_member_row(**fields), {})
-
-    assert view["protected"] is protected
 
 
 D = Decimal

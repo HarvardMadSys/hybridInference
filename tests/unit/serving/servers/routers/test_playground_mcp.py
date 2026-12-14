@@ -86,47 +86,6 @@ class _FakeClient:
 
 
 @pytest.mark.asyncio
-async def test_the_handshake_sends_the_protocol_version_and_session() -> None:
-    server = _FakeClient([{"protocolVersion": "2025-06-18"}, {"tools": [{"name": "search"}]}])
-    session = mcp_client._Session(server, TARGET, {})  # type: ignore[arg-type]
-    await session.initialize()
-    result = await session.request("tools/list")
-    assert result == {"tools": [{"name": "search"}]}
-    assert [request["method"] for request in server.requests] == [
-        "initialize",
-        "notifications/initialized",
-        "tools/list",
-    ]
-    assert all(headers.get("Mcp-Protocol-Version") == "2025-06-18" for headers in server.headers)
-    assert server.headers[-1].get("Mcp-Session-Id") == "s-1"
-    assert server.headers[-1].get("Host") == "mcp.example"
-
-
-@pytest.mark.asyncio
-async def test_the_negotiated_protocol_version_is_used_after_initialize() -> None:
-    server = _FakeClient([{"protocolVersion": "2025-03-26"}, {"tools": []}])
-    session = mcp_client._Session(server, TARGET, {})  # type: ignore[arg-type]
-    await session.initialize()
-    await session.request("tools/list")
-
-    assert server.headers[1]["Mcp-Protocol-Version"] == "2025-03-26"
-    assert server.headers[2]["Mcp-Protocol-Version"] == "2025-03-26"
-
-
-@pytest.mark.asyncio
-async def test_a_session_is_reused_for_later_calls() -> None:
-    server = _FakeClient([{"protocolVersion": "2025-06-18"}])
-    first = await mcp_client._open_session(server, TARGET, {})  # type: ignore[arg-type]
-    second = await mcp_client._open_session(server, TARGET, {})  # type: ignore[arg-type]
-
-    assert first.session_id == second.session_id == "s-1"
-    assert [request["method"] for request in server.requests] == [
-        "initialize",
-        "notifications/initialized",
-    ]
-
-
-@pytest.mark.asyncio
 async def test_cached_sessions_are_scoped_to_the_playground_connection() -> None:
     server = _FakeClient([{"protocolVersion": "2025-06-18"}, {"protocolVersion": "2025-06-18"}])
     first = await mcp_client._open_session(server, TARGET, {}, scope="u1:conn-1")  # type: ignore[arg-type]

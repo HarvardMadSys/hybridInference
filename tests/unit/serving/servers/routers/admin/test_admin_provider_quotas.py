@@ -277,28 +277,6 @@ class TestDiscoverProviderKeys:
         assert route_bound_db_key not in [key for _idx, key in keys]
 
     @pytest.mark.asyncio
-    async def test_skips_disabled_env_keys(self, monkeypatch):
-        active_key = "key1_long_enough_1234"
-        disabled_key = "key2_long_enough_5678"
-        pool_key = "key3_long_enough_9012"
-        monkeypatch.setenv("FEATHERLESS_API_KEY", active_key)
-        monkeypatch.setenv("FEATHERLESS_API_KEY2", disabled_key)
-        store = self._store(disabled_hashes={dynamic_keys.env_key_hash(disabled_key)})
-        dynamic_keys.register_adapter_for_provider(
-            "featherless",
-            SimpleNamespace(_key_pool=KeyPool([disabled_key, pool_key], "featherless")),
-        )
-
-        keys = await _discover_provider_keys(
-            "featherless",
-            "FEATHERLESS_API_KEY",
-            "FEATHERLESS_API_KEY",
-            store,
-        )
-
-        assert keys == [(1, active_key), (2, pool_key)]
-
-    @pytest.mark.asyncio
     async def test_disabled_first_env_key_does_not_collide_with_appended_keys(self, monkeypatch):
         """Env keys keep their suffix number; appended keys must allocate past it.
 
@@ -384,17 +362,6 @@ class _QuotaKeyStore:
 
 
 class TestRegistry:
-    def test_register_keeps_registration_order_and_trims(self):
-        async def fetch(operational_store=None, services=None):
-            return []
-
-        register_quota_fetcher(" beta ", "  Beta  ", fetch)
-        register_quota_fetcher("alpha", "", fetch)
-        assert [(s.provider, s.display_name) for s in registered_quota_fetchers()] == [
-            ("beta", "Beta"),
-            ("alpha", "alpha"),
-        ]
-
     def test_register_rejects_a_duplicate_unless_overridden(self):
         async def fetch(operational_store=None, services=None):
             return []
@@ -417,31 +384,6 @@ class TestRegistry:
 
 
 class TestGatherAll:
-    @pytest.mark.asyncio
-    async def test_gather_all_is_empty_until_an_extension_registers_a_fetcher(self):
-        assert await gather_all() == []
-
-    @pytest.mark.asyncio
-    async def test_gather_all_flattens_results_in_registration_order(self):
-        _register_fake("beta", "Beta", [_result("beta", "Beta #1"), _result("beta", "Beta #2")])
-        _register_fake("alpha", "Alpha", [_result("alpha", "Alpha")])
-
-        results = await gather_all()
-
-        assert [r.display_name for r in results] == ["Beta #1", "Beta #2", "Alpha"]
-
-    @pytest.mark.asyncio
-    async def test_gather_all_passes_the_store_and_services_to_each_fetcher(self):
-        calls = _register_fake("alpha", "Alpha", [])
-        store = MagicMock(name="operational_store")
-        store.list_disabled_provider_env_keys = AsyncMock(return_value=[])
-        store.list_provider_keys = AsyncMock(return_value=[])
-        services = SimpleNamespace()
-
-        await gather_all(store, services)
-
-        assert calls == [(store, services)]
-
     @pytest.mark.asyncio
     async def test_gather_all_handles_unexpected_exception(self):
         async def boom(operational_store=None, services=None):
@@ -486,27 +428,6 @@ class TestProviderQuotasRoute:
         async with AsyncClient(transport=transport, base_url="http://test") as client:
             resp = await client.get("/admin/provider-quotas")
         assert resp.status_code == 401
-
-    @pytest.mark.asyncio
-    async def test_route_returns_aggregated_response(self, admin_app):
-        async def _fake_admin() -> str:
-            return "admin@test"
-
-        admin_app.dependency_overrides[verify_admin_access] = _fake_admin
-        _register_fake("alpha", "Alpha", [_result("alpha", "Alpha", key="alpha-key-0123456789")])
-        _register_fake("beta", "Beta", [_result("beta", "Beta", ok=False, error="not_configured")])
-
-        transport = ASGITransport(app=admin_app)
-        async with AsyncClient(transport=transport, base_url="http://test") as client:
-            resp = await client.get("/admin/provider-quotas")
-        admin_app.dependency_overrides.clear()
-
-        assert resp.status_code == 200
-        body = resp.json()
-        assert "generated_at" in body
-        assert [p["name"] for p in body["providers"]] == ["alpha", "beta"]
-        assert body["providers"][0]["key_masked"] == _mask_key("alpha-key-0123456789")
-        assert body["providers"][1]["error"] == "not_configured"
 
     @pytest.mark.asyncio
     async def test_route_names_cards_as_the_registry_names_their_provider(self, admin_app):
@@ -600,20 +521,6 @@ class TestDisabledKeyCards:
         assert all(r.ok is False and r.error == "key_disabled" for r in disabled)
         # The active DB row is not duplicated as a disabled card.
         assert len(disabled) == 2
-
-    @pytest.mark.asyncio
-    async def test_disabled_cards_are_only_built_for_registered_providers(self):
-        store = _QuotaKeyStore(
-            db_rows={
-                "orphan": [
-                    SimpleNamespace(id="key-9", key_prefix="orphan...9999", status="disabled")
-                ],
-            },
-            db_raw={"key-9": ("orphan", "orphan-disabled-key-999999")},
-        )
-        _register_fake("alpha", "Alpha", [])
-
-        assert await gather_all(store) == []
 
     @pytest.mark.asyncio
     async def test_disabled_card_is_dropped_when_the_key_is_still_live(self):

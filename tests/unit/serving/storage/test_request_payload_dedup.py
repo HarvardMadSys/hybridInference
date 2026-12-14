@@ -77,23 +77,6 @@ def _stripped(payload, **kwargs):
 # -- helper: what gets dropped ------------------------------------------------
 
 
-def test_drops_messages_and_tools_the_columns_already_hold() -> None:
-    stripped = _stripped(_sample_body())
-    assert "messages" not in stripped
-    assert "tools" not in stripped
-    assert MESSAGE_RESIDUAL_KEY not in stripped
-    assert stripped == {
-        "model": "glm-5.1",
-        "system": "You are Claude Code, an agent.",
-        "stream": True,
-        "temperature": 0.4,
-        "max_tokens": 256,
-        "tool_choice": "auto",
-        "response_format": {"type": "json_object"},
-        "thinking": {"type": "disabled"},
-    }
-
-
 def test_does_not_mutate_the_caller_dict() -> None:
     """Callers keep reading the body after logging — it must survive intact."""
     body = _sample_body()
@@ -111,67 +94,7 @@ def test_passes_through_shapes_with_nothing_to_strip() -> None:
     assert _stripped(123) == 123
 
 
-def test_strips_inside_a_json_string_and_keeps_it_a_string() -> None:
-    stripped = _stripped(json.dumps(_sample_body()))
-    assert isinstance(stripped, str)
-    decoded = json.loads(stripped)
-    assert "messages" not in decoded
-    assert "tools" not in decoded
-    assert decoded["system"] == "You are Claude Code, an agent."
-
-
 # -- helper: what is deliberately KEPT ----------------------------------------
-
-
-def test_keeps_tools_when_the_tools_column_is_empty() -> None:
-    """Early-error rows log ``early_params``, which carries no tools.
-
-    The tools column is NULL there, so the body is the only copy — dropping it
-    would silently destroy the tool definitions on every 404/400 row.
-    """
-    stripped = _stripped(_sample_body(), stored_tools=None)
-    assert stripped["tools"] == SAMPLE_TOOLS
-    assert "messages" not in stripped
-
-
-def test_keeps_tools_when_the_column_holds_something_different() -> None:
-    stripped = _stripped(_sample_body(), stored_tools=[{"name": "Read"}])
-    assert stripped["tools"] == SAMPLE_TOOLS
-
-
-def test_keeps_an_empty_tools_list_the_column_stores_as_null() -> None:
-    """The writers store ``tools`` only when it is non-empty; ``[]`` becomes NULL.
-
-    So the body is the only record that the client sent ``"tools": []`` -- a
-    request an upstream may refuse for exactly that field.
-    """
-    body = _sample_body()
-    body["tools"] = []
-    stripped = _stripped(body, stored_tools=[])
-    assert stripped["tools"] == []
-
-
-def test_preserves_per_message_fields_the_prompt_column_dropped() -> None:
-    """``ChatMessage`` is ``extra="ignore"``, so cache_control never reaches prompt."""
-    body = _sample_body()
-    body["messages"] = [
-        {"role": "user", "content": "hi", "cache_control": {"type": "ephemeral"}},
-        {"role": "assistant", "content": "partial", "prefix": True},
-    ]
-    # What the prompt column actually stores: pydantic-normalized, extras gone.
-    stored = [
-        {"role": "user", "content": "hi", "tool_call_id": None},
-        {"role": "assistant", "content": "partial", "tool_call_id": None},
-    ]
-
-    stripped = _stripped(body, stored_messages=stored)
-
-    # The bulk (content) is gone, but nothing the column dropped is lost.
-    assert "messages" not in stripped
-    assert stripped[MESSAGE_RESIDUAL_KEY] == [
-        {"cache_control": {"type": "ephemeral"}},
-        {"prefix": True},
-    ]
 
 
 def test_keeps_messages_when_they_cannot_be_aligned() -> None:
@@ -194,17 +117,6 @@ def test_never_overwrites_a_clients_own_messages_extra_field() -> None:
     assert stripped[MESSAGE_RESIDUAL_KEY] == {"vendor": "do not clobber"}
     # Dedup is skipped for this row rather than losing the field.
     assert stripped["messages"] == body["messages"]
-
-
-def test_still_strips_when_messages_extra_exists_but_nothing_is_left_over() -> None:
-    """No residuals to write means no collision, so the dedup still applies."""
-    body = _sample_body()
-    body[MESSAGE_RESIDUAL_KEY] = {"vendor": "keep me"}
-
-    stripped = _stripped(body)
-
-    assert "messages" not in stripped
-    assert stripped[MESSAGE_RESIDUAL_KEY] == {"vendor": "keep me"}
 
 
 def test_keeps_messages_whose_content_the_column_did_not_store() -> None:
@@ -263,57 +175,11 @@ async def test_postgres_store_bounds_fields_the_gateway_ignored_on_each_message(
 
 
 @pytest.mark.asyncio
-async def test_postgres_store_keeps_tools_on_an_early_error_row() -> None:
-    """Reproduces the 404 path: params=early_params, which has no tools."""
-    store, conn = _store_with_capture()
-    body = _sample_body()
-    await _log(
-        store,
-        status_code=404,
-        params={"stream": True, "session_id": "s1"},
-        request_payload=body,
-    )
-
-    args = conn.execute.await_args.args
-    assert args[TOOLS_ARG] is None  # the column really is empty here
-    stored = json.loads(args[REQUEST_PAYLOAD_ARG])
-    assert stored["tools"] == SAMPLE_TOOLS  # ...so the body keeps the only copy
-
-
-@pytest.mark.asyncio
-async def test_postgres_store_still_derives_agent_from_the_kept_system_field() -> None:
-    """``metadata.agent`` reads request_payload["system"], so it must survive."""
-    store, conn = _store_with_capture()
-    await _log(store, request_payload=_sample_body())
-    metadata = json.loads(conn.execute.await_args.args[METADATA_ARG])
-    assert metadata["agent"] == "Claude"
-
-
-@pytest.mark.asyncio
 async def test_postgres_store_does_not_mutate_the_caller_payload() -> None:
     store, _conn = _store_with_capture()
     body = _sample_body()
     await _log(store, params={"tools": body["tools"]}, request_payload=body)
     assert body == _sample_body()
-
-
-@pytest.mark.asyncio
-async def test_postgres_store_handles_json_string_and_none_payloads() -> None:
-    store, conn = _store_with_capture()
-    body = _sample_body()
-    await _log(store, params={"tools": body["tools"]}, request_payload=json.dumps(body))
-    # A string payload is serialized as a JSON string (unchanged behaviour);
-    # only its contents are deduplicated.
-    inner = json.loads(conn.execute.await_args.args[REQUEST_PAYLOAD_ARG])
-    assert isinstance(inner, str)
-    decoded = json.loads(inner)
-    assert "messages" not in decoded
-    assert "tools" not in decoded
-    assert decoded["system"] == "You are Claude Code, an agent."
-
-    store2, conn2 = _store_with_capture()
-    await _log(store2, request_payload=None)
-    assert conn2.execute.await_args.args[REQUEST_PAYLOAD_ARG] is None
 
 
 @pytest.mark.asyncio

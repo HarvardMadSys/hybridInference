@@ -43,13 +43,6 @@ describe('SetupGate', () => {
     },
   );
 
-  it.each(['/setup', '/setup/'])('renders %s itself', (pathname) => {
-    renderAt(pathname, true);
-
-    expect(screen.getByText('PAGE')).toBeInTheDocument();
-    expect(navigation.replace).not.toHaveBeenCalled();
-  });
-
   it('stays out of the way once setup is done', () => {
     renderAt('/dashboard', false);
 

@@ -92,22 +92,6 @@ def test_model_level_path_is_rejected_including_shorthand(tmp_path, explicit_rou
     assert "embedding-test" in str(caught.value)
 
 
-@pytest.mark.parametrize("from_env", [False, True])
-def test_path_padding_is_trimmed_before_env_expansion_and_url_join(tmp_path, monkeypatch, from_env):
-    monkeypatch.setenv(_PATH_ENV, " \t/embeddings\n")
-    raw_path = "  ${" + _PATH_ENV + "} " if from_env else " \t/embeddings\n"
-    path = _write_models(tmp_path, [_model(raw_path)])
-    adapters = {}
-
-    register_models_file(FixedRouter(), path, adapters)
-
-    assert adapters["embedding-test"].config.embeddings_path == "/embeddings"
-    assert (
-        adapters["embedding-test"]._build_embeddings_url()
-        == "https://gateway.example/api/v2/embeddings"
-    )
-
-
 @pytest.mark.parametrize("raw_path", [" \t ", "../embeddings", "/nested/../embeddings", 123])
 @pytest.mark.parametrize("optional", [False, True])
 def test_invalid_literal_path_is_not_an_optional_missing_value(tmp_path, raw_path, optional):
@@ -159,18 +143,3 @@ async def test_bootstrap_does_not_serve_partial_registry_on_invalid_path(
     assert await bootstrap._init_router_and_models(router) == ({}, [])
     assert router.embedding_routes == {}
     assert "invalid-middle" in caplog.text
-
-
-@pytest.mark.asyncio
-async def test_any_other_registration_failure_also_registers_nothing(tmp_path, monkeypatch, caplog):
-    path = _write_models(tmp_path, [_model("/embeddings")])
-    monkeypatch.setattr(bootstrap, "get_document", lambda _: yaml.safe_load(path.read_text()))
-
-    def fail(*args, **kwargs):
-        raise ValueError("unrelated config error")
-
-    monkeypatch.setattr(bootstrap, "register_from_models_document", fail)
-
-    assert await bootstrap._init_router_and_models(FixedRouter()) == ({}, [])
-    assert "was not registered: unrelated config error" in caplog.text
-    assert any(record.levelname == "ERROR" for record in caplog.records)

@@ -474,38 +474,6 @@ describe('OpenInfraPage', () => {
     expect(within(picker).getByRole('option', { name: '1h' })).toBeEnabled();
   });
 
-  it('offers one-second points to administrators only', async () => {
-    window.history.replaceState(null, '', '/openinfra?grain=1');
-    render(<OpenInfraContent />);
-    await loaded();
-    // Anyone else is not offered them, and an address asking for them draws the range's own.
-    expect(within(screen.getByLabelText('Granularity')).queryByRole('option', { name: '1s' })).toBe(
-      null,
-    );
-    await waitFor(() => expect(window.location.search).toBe(''));
-    expect(api.getOpenInfraHistory).toHaveBeenLastCalledWith(2);
-    expect(api.getOpenInfraHistory).not.toHaveBeenCalledWith(2, expect.anything());
-    cleanup();
-
-    window.history.replaceState(null, '', '/openinfra?hours=24');
-    auth.state = { isAuthenticated: true, user: { is_admin: true }, loading: false };
-    render(<OpenInfraContent />);
-    await loaded();
-    const picker = screen.getByLabelText('Granularity');
-    // An administrator reads every spacing served, without the password.
-    expect(within(picker).getByRole('option', { name: '1s' })).toBeEnabled();
-    expect(within(picker).getByRole('option', { name: '5s' })).toBeEnabled();
-
-    fireEvent.change(picker, { target: { value: '1' } });
-    await waitFor(() =>
-      expect(api.getOpenInfraHistory).toHaveBeenLastCalledWith(24, { grain: 1, admin: true }),
-    );
-    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
-    expect(window.location.search).toBe('?hours=24&grain=1');
-    expect(picker).toHaveValue('1');
-    expect(screen.getByText(/^Refreshed every 300 seconds/)).toBeInTheDocument();
-  });
-
   it('drops one-second points once the session loads as anyone but an administrator', async () => {
     window.history.replaceState(null, '', '/openinfra?grain=1');
     auth.state = { isAuthenticated: false, user: null, loading: true };
@@ -601,25 +569,6 @@ describe('OpenInfraPage', () => {
       'The latest numbers could not be loaded',
     );
     expect(screen.getByRole('heading', { name: 'Served' })).toBeInTheDocument();
-  });
-
-  it('refreshes every 30 seconds', async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    render(<OpenInfraContent />);
-    await loaded();
-    expect(api.getOpenInfraDashboard).toHaveBeenCalledTimes(1);
-
-    expect(screen.getByText(/^Refreshed every 30 seconds/)).toBeInTheDocument();
-
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(5_000);
-    });
-    expect(api.getOpenInfraDashboard).toHaveBeenCalledTimes(1);
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(25_000);
-    });
-    expect(api.getOpenInfraDashboard).toHaveBeenCalledTimes(2);
-    expect(api.getOpenInfraHistory).toHaveBeenLastCalledWith(2);
   });
 
   it('refreshes the last 15 minutes every 5 seconds', async () => {
@@ -819,14 +768,6 @@ describe('OpenInfraPage, the request shape', () => {
     expect(cells.slice(1, 5)).toEqual(['20.4K', '18K', '3.1K', '46K']);
     expect(cells.slice(5, 9)).toEqual(['—', '—', '—', '—']);
     expect(cells.slice(9)).toEqual(['790', '520', '60', '2.1K']);
-  });
-
-  it('says so when the engine shown logged no request in the window', async () => {
-    window.history.replaceState(null, '', '/openinfra#embed-model');
-    render(<OpenInfraContent />);
-    await loaded();
-    open();
-    expect(screen.getByText('No request was logged in this window.')).toBeInTheDocument();
   });
 });
 

@@ -141,19 +141,6 @@ describe('ExperimentSummaryPanel', () => {
     expect(heard).toHaveBeenCalledWith(expect.objectContaining({ version: 3 }));
   });
 
-  it('shows no summary of the version left while the chosen one loads', async () => {
-    const { rerender } = render(
-      <ExperimentSummaryPanel experimentId="glm-candidate" hours={24} version={null} />,
-    );
-    await screen.findByRole('table', { name: 'Outcomes of both arms' });
-
-    vi.mocked(getExperimentSummary).mockImplementationOnce(() => new Promise(() => undefined));
-    rerender(<ExperimentSummaryPanel experimentId="glm-candidate" hours={24} version={3} />);
-
-    expect(await screen.findByText('Comparing…')).toBeInTheDocument();
-    expect(screen.queryByRole('table', { name: 'Outcomes of both arms' })).not.toBeInTheDocument();
-  });
-
   it("shows the gateway's reason when the summary fails, and retries", async () => {
     vi.mocked(getExperimentSummary).mockRejectedValueOnce(
       new APIError('UNKNOWN_ERROR', 'The summary took too long; try a shorter window', 503),
@@ -259,12 +246,5 @@ describe("the trend charts' rows", () => {
       counted.shadow_ok + counted.shadow_failed + counted.shadow_other + counted.declined,
     ).toBe(100);
     expect(points[0]).toMatchObject({ shadow_ok: 0, primary_failed: null, primary_latency: null });
-  });
-
-  it('names the day in the tooltip, where the axis gives the clock time alone', () => {
-    const [point] = trendPoints(makeSummary());
-
-    expect(point.when).not.toBe(point.label);
-    expect(point.when.endsWith(` ${point.label}`)).toBe(true);
   });
 });

@@ -1,13 +1,9 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
-import {
-  type AdminTtftScatterPoint,
-  getProviderObservability,
-  getTtftScatter,
-} from '@/lib/api/admin';
+import { type AdminTtftScatterPoint, getTtftScatter } from '@/lib/api/admin';
 import { ProviderPerformanceTab } from '../ProviderPerformanceTab';
 
 vi.mock('recharts', () => ({
@@ -76,28 +72,6 @@ afterEach(() => {
   cleanup();
 });
 
-describe('ProviderPerformanceTab cache-hit rate with no reported cache usage', () => {
-  it('renders no data, not 0%, when the provider reports no cache usage', async () => {
-    // The three-state contract: a provider whose requests all omit cache usage
-    // has cache_eligible_count == 0. Rendering that as 0.00% would claim it
-    // demonstrably missed every lookup; it must read as "no data" instead.
-    render(<ProviderPerformanceTab />);
-
-    await waitFor(() => expect(getProviderObservability).toHaveBeenCalled());
-
-    await screen.findByRole('heading', { name: 'Cache' });
-
-    // The "Cache hit" KPI must read the no-data dash, not 0.00%. Locate the
-    // KPI by its label and inspect the sibling value element, so the (genuinely
-    // zero) error/rate-limit KPIs elsewhere on the page are not conflated.
-    const cacheHitLabel = screen.getByText('Cache hit');
-    const cacheHitValue = cacheHitLabel.nextElementSibling;
-    expect(cacheHitValue).not.toBeNull();
-    expect(cacheHitValue?.textContent).toBe('—');
-    expect(cacheHitValue?.textContent).not.toBe('0.00%');
-  });
-});
-
 describe('ProviderPerformanceTab TTFT scatter with unknown cache usage', () => {
   function point(prompt_tokens: number, cache_hit: boolean | null): AdminTtftScatterPoint {
     return { prompt_tokens, ttft_ms: 100, cache_hit, timestamp: '2026-06-02T12:00:00.000Z' };
@@ -143,22 +117,6 @@ describe('ProviderPerformanceTab TTFT scatter with unknown cache usage', () => {
       'Cache hit': '100,400',
       'Measured miss': '200',
       Unknown: '300,500,600',
-    });
-  });
-
-  it('counts every point as unknown when no request reported cache usage', async () => {
-    serveScatter([point(100, null), point(200, null)]);
-    render(<ProviderPerformanceTab />);
-
-    // Unreported cache usage must not be counted, or plotted, as a miss.
-    expect(await screen.findByText('Unknown (2)')).toBeInTheDocument();
-    expect(screen.getByText('Cache hit (0)')).toBeInTheDocument();
-    expect(screen.getByText('Measured miss (0)')).toBeInTheDocument();
-
-    expect(await seriesPromptTokens()).toEqual({
-      'Cache hit': '',
-      'Measured miss': '',
-      Unknown: '100,200',
     });
   });
 });

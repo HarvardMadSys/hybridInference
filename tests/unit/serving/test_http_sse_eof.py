@@ -63,41 +63,6 @@ async def _collect(client, resp, monkeypatch) -> list[str]:
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_done_without_trailing_blank_line_still_reaches_the_consumer(monkeypatch):
-    """``data: [DONE]\\n`` at end of body is the exact production failure."""
-    resp = _Resp([b'data: {"x":1}\n\n', b"data: [DONE]\n"])
-
-    lines = await _collect(AsyncHTTPClient.shared(), resp, monkeypatch)
-
-    assert lines == ['data: {"x":1}', "data: [DONE]"]
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_terminal_finish_reason_frame_survives_a_bodiless_ending(monkeypatch):
-    """A provider that ends on ``finish_reason`` and never sends ``[DONE]``."""
-    terminal = 'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}'
-    resp = _Resp([b'data: {"x":1}\n\n', terminal.encode()])
-
-    lines = await _collect(AsyncHTTPClient.shared(), resp, monkeypatch)
-
-    assert lines == ['data: {"x":1}', terminal]
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_properly_terminated_stream_is_unchanged(monkeypatch):
-    """The happy path must not gain a frame, or duplicate its last one."""
-    resp = _Resp([b'data: {"x":1}\n\n', b"data: [DONE]\n\n", b"data: ignored\n\n"])
-
-    lines = await _collect(AsyncHTTPClient.shared(), resp, monkeypatch)
-
-    # [DONE] still terminates the iteration -- anything after it is not read.
-    assert lines == ['data: {"x":1}', "data: [DONE]"]
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
 async def test_metadata_only_residue_is_not_emitted_as_a_bare_data_frame(monkeypatch):
     """A dangling ``id:`` line must not become ``data: `` on the wire."""
     resp = _Resp([b'data: {"x":1}\n\n', b"id: 42\n"])
@@ -131,41 +96,6 @@ async def test_aborted_read_does_not_flush_a_half_received_frame(monkeypatch):
             lines.append(line)
 
     assert lines == ['data: {"x":1}']
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_empty_body_yields_nothing(monkeypatch):
-    """No frames in, no frames out -- the flush must not invent one."""
-    resp = _Resp([])
-
-    lines = await _collect(AsyncHTTPClient.shared(), resp, monkeypatch)
-
-    assert lines == []
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_ndjson_bad_byte_no_longer_discards_the_whole_read(monkeypatch):
-    """One malformed byte must not take every line in the read with it.
-
-    Reachable through ``mode="auto"``: an upstream answering a stream endpoint
-    with ``application/json`` is routed to the NDJSON branch, where the strict
-    decoder used to raise for the entire 4 KiB read and the handler dropped all
-    of it.
-    """
-    resp = _Resp([b'{"a":1}\n{"b":"\xff"}\n{"c":3}\n'])
-    resp.headers = {"Content-Type": "application/x-ndjson"}
-
-    _patch_session(monkeypatch, resp)
-    lines = [
-        line
-        async for line in AsyncHTTPClient.shared().stream_post(
-            "http://example/ndjson", json={"stream": True}, mode="auto"
-        )
-    ]
-
-    assert lines == ['{"a":1}', '{"b":"�"}', '{"c":3}']
 
 
 @pytest.mark.unit

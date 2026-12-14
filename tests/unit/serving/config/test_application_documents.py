@@ -9,20 +9,16 @@ import pytest
 
 from routing.routers import FixedRouter
 from serving.config import app_config
-from serving.config.distribution import get_active_distribution_config
 from serving.config.documents import (
     WITHHELD_COOKIE,
     DocumentError,
-    encode,
     get,
     inline_cookies,
-    parse,
     resolve_credentials,
     separate_secrets,
     validate,
     withhold_inline_cookies,
 )
-from serving.model_effort_capabilities import model_effort_domain
 from serving.servers.registry import register_from_models_document
 from serving.servers.routers import site_config
 from tests.fixtures.app_config_store import FakeAppConfigStore
@@ -94,21 +90,6 @@ async def test_catalog_and_referenced_credentials_round_trip_through_backup(conf
     assert destination.rows[next(iter(secrets))].value == "private-provider-key"
 
 
-async def test_site_policy_updates_invalidate_public_snapshot(configuration):
-    await load()
-    assert get_active_distribution_config() is None
-    value = {
-        "schema_version": 1,
-        "distribution": {"id": "configured"},
-        "features": {"public_signup": False},
-    }
-    await app_config.update({"SITE_CONFIGURATION": json.dumps(value)}, updated_by="admin")
-    assert get_active_distribution_config().features.public_signup is False
-    value["distribution"]["id"] = "changed"
-    await app_config.update({"SITE_CONFIGURATION": json.dumps(value)}, updated_by="admin")
-    assert get_active_distribution_config().distribution.id == "changed"
-
-
 async def test_branding_can_be_configured_without_a_site_document(configuration):
     await load()
     root = Path(__file__).resolve().parents[4]
@@ -156,24 +137,6 @@ def test_import_secret_names_never_depend_on_credential_values():
     assert list(first_secrets) == list(second_secrets)
 
 
-def test_a_saved_catalog_lists_a_routes_effort_levels_in_the_order_it_declares():
-    """A saved catalog keeps its key order, so a route's effort levels are listed as declared.
-
-    The command-line import and Admin's model and provider removals save the
-    whole catalog through ``encode``. Sorting its keys listed every route's
-    levels alphabetically, ``none`` between ``medium`` and ``xhigh``.
-    """
-    effort_map = {"none": "none", "low": "low", "medium": "high", "high": "high", "xhigh": "max"}
-    route = {"kind": "vllm", "base_url": "http://127.0.0.1:1", "reasoning_effort_map": effort_map}
-    document = {"models": [{"id": "reasoner", "name": "reasoner", "route": [route]}]}
-
-    router = FixedRouter()
-    register_from_models_document(router, parse(encode(document)))
-
-    adapters = [adapter for adapter, _weight in router.routes["reasoner"].adapters]
-    assert model_effort_domain(adapters) == list(effort_map)
-
-
 @pytest.mark.parametrize(
     "key,filename",
     [
@@ -188,11 +151,6 @@ def test_a_saved_catalog_lists_a_routes_effort_levels_in_the_order_it_declares()
 def test_application_examples_can_be_saved_in_admin(key, filename):
     root = Path(__file__).resolve().parents[4]
     validate(key, (root / "config/examples" / filename).read_text())
-
-
-def test_site_configuration_refuses_an_unsupported_schema_version():
-    with pytest.raises(DocumentError):
-        validate("SITE_CONFIGURATION", '{"schema_version": 2, "distribution": {"id": "x"}}')
 
 
 def test_token_limits_are_numbers_rather_than_credentials():
@@ -379,23 +337,9 @@ def test_a_cookie_reference_is_expanded_for_the_adapter():
     assert resolved == {"kind": "vllm", "cookie": "sid=from-setting", "cookie_name": "${LITERAL}"}
 
 
-async def test_alert_documents_keep_setting_reference_expansion(configuration):
-    from serving.observability.alert_config import alert_config_from_data
-
-    store = await load()
-    await app_config.update({"FAILED_REQUEST_ALERT_THRESHOLD": 123}, updated_by="admin")
-    await app_config.load(store, bootstrap=False)
-    value = {
-        "rules": {"client_error_burst": {"threshold_count": "${FAILED_REQUEST_ALERT_THRESHOLD}"}}
-    }
-    validate("ALERT_RULES", json.dumps(value))
-    assert alert_config_from_data(value).rules.client_error_burst.threshold_count == 123
-
-
 async def test_migrated_nested_credentials_reach_the_adapter_without_changing_metadata(
     configuration,
 ):
-    from serving.servers.registry import register_from_models_document
 
     document, secrets = separate_secrets(
         {

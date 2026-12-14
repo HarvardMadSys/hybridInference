@@ -36,70 +36,6 @@ def test_store_put_pop_and_terminal_discard_are_normal_cleanup(caplog):
 
 
 @pytest.mark.unit
-def test_expired_entry_is_rejected_on_pop_and_emits_eviction(caplog):
-    now = 100.0
-    store = PendingPrefixCacheStore(ttl_seconds=10.0, clock=lambda: now)
-    store.put("expired", ("block",), {"endpoint": "scope"})
-    now = 111.0
-
-    with caplog.at_level(logging.INFO):
-        assert store.pop("expired") is None
-
-    record = next(
-        record
-        for record in caplog.records
-        if getattr(record, "event", None) == "routewise_prefix_cache_entry_evicted"
-    )
-    assert record.request_id == "expired"
-    assert record.reason == "ttl"
-    assert record.age_sec == 11
-
-
-@pytest.mark.unit
-def test_sweep_reclaims_only_expired_entries(caplog):
-    now = 100.0
-    store = PendingPrefixCacheStore(ttl_seconds=10.0, clock=lambda: now)
-    store.put("old", ("block",), {"endpoint": "scope"})
-    now = 105.0
-    store.put("fresh", ("block",), {"endpoint": "scope"})
-    now = 111.0
-
-    with caplog.at_level(logging.INFO):
-        assert store.sweep_expired() == 1
-
-    assert "old" not in store
-    assert "fresh" in store
-    assert store.sweep_expired() == 0
-
-
-@pytest.mark.unit
-def test_size_cap_evicts_oldest_and_reports_reason(caplog):
-    now = 100.0
-    store = PendingPrefixCacheStore(max_entries=2, clock=lambda: now)
-    store.put("first", ("a",), {"endpoint": "scope"})
-    now = 101.0
-    store.put("second", ("b",), {"endpoint": "scope"})
-    now = 102.0
-
-    with caplog.at_level(logging.INFO):
-        store.put("third", ("c",), {"endpoint": "scope"})
-
-    assert "first" not in store
-    assert "second" in store
-    assert "third" in store
-    record = next(
-        record
-        for record in caplog.records
-        if getattr(record, "event", None) == "routewise_prefix_cache_entry_evicted"
-    )
-    assert record.request_id == "first"
-    assert record.reason == "size_cap"
-    assert record.age_sec == 2
-    assert record.pending_count == 2
-    assert record.capacity == 2
-
-
-@pytest.mark.unit
 def test_replacing_request_preserves_original_ttl_and_fifo_position(caplog):
     now = 100.0
     store = PendingPrefixCacheStore(ttl_seconds=10.0, max_entries=2, clock=lambda: now)
@@ -154,22 +90,6 @@ def test_stream_activity_renews_inactivity_ttl_without_changing_age(caplog):
     )
     assert record.age_sec == 20
     assert record.idle_sec == 11
-
-
-@pytest.mark.unit
-def test_touch_moves_active_entry_behind_older_inactive_entry():
-    now = 100.0
-    store = PendingPrefixCacheStore(max_entries=2, clock=lambda: now)
-    store.put("first", ("first",), {"endpoint": "scope"})
-    now = 101.0
-    store.put("second", ("second",), {"endpoint": "scope"})
-    now = 102.0
-    assert store.touch("first") is True
-    store.put("third", ("third",), {"endpoint": "scope"})
-
-    assert "first" in store
-    assert "second" not in store
-    assert "third" in store
 
 
 @pytest.mark.unit

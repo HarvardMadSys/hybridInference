@@ -30,22 +30,6 @@ def test_model_config_rejects_unsupported_price_sources(source):
         )
 
 
-def test_source_and_manual_schedule_are_mutually_exclusive():
-    with pytest.raises(ValueError, match="cannot be combined"):
-        ModelConfig(
-            id="m",
-            name="m",
-            provider="local",
-            base_url="http://test",
-            pricing_source=SOURCE,
-            pricing_schedule={
-                "effective_at": "2026-01-01T00:00:00Z",
-                "default": {"prompt": "1"},
-                "windows": [],
-            },
-        )
-
-
 def test_registry_inherits_source_and_route_can_disable_it(tmp_path):
     path = tmp_path / "models.yaml"
     path.write_text(

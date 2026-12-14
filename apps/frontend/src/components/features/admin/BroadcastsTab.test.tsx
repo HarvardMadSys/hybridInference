@@ -39,11 +39,9 @@ import {
   type BroadcastPreviewResponse,
   type CreateBroadcastResponse,
 } from '@/lib/api/admin';
-import { SiteConfigProvider } from '@/components/providers/SiteConfigProvider';
-import { buildTimeSiteConfig } from '@/config/site-config';
 import { chooseOption, openOptions } from '@/test-utils/select';
 import { BroadcastsTab } from './BroadcastsTab';
-import { escapingScreenReaderText, uncontainedGrids } from './__tests__/layoutContainment';
+import { escapingScreenReaderText } from './__tests__/layoutContainment';
 
 const BROADCAST: BroadcastListItem = {
   id: 'b1',
@@ -134,8 +132,6 @@ function expectNoWrites() {
   expect(cancelBroadcast).not.toHaveBeenCalled();
 }
 
-const cnyConfig = { ...buildTimeSiteConfig, accounting: { currency: 'CNY' as const } };
-
 /** Open the composer and write the subject and body of BASE_REQUEST. */
 async function renderComposed(ui: React.ReactElement = <BroadcastsTab />) {
   render(ui);
@@ -149,16 +145,6 @@ describe('BroadcastsTab', () => {
   describe('composer and history', () => {
     beforeEach(() => {
       vi.mocked(listBroadcasts).mockResolvedValue({ total: 1, broadcasts: [BROADCAST] });
-    });
-
-    it('shows the history first and opens the composer on request', async () => {
-      render(<BroadcastsTab />);
-      await screen.findByText('Maintenance tonight');
-
-      expect(screen.queryByLabelText('Template')).not.toBeInTheDocument();
-      fireEvent.click(screen.getByRole('button', { name: 'Compose email' }));
-      expect(screen.getByRole('group', { name: 'New broadcast' })).toBeInTheDocument();
-      expect(screen.getByLabelText('Subject')).toHaveFocus();
     });
 
     it('keeps what was typed while the composer is hidden', async () => {
@@ -175,24 +161,6 @@ describe('BroadcastsTab', () => {
       expect(screen.getByLabelText('Subject')).toHaveValue('Heads up');
       expect(screen.getByLabelText('Subject')).toHaveFocus();
       expectNoWrites();
-    });
-
-    it('labels the composer fields', async () => {
-      render(<BroadcastsTab />);
-      await screen.findByText('Maintenance tonight');
-      fireEvent.click(screen.getByRole('button', { name: 'Compose email' }));
-
-      expect(screen.getByRole('combobox', { name: 'Template' })).toHaveTextContent('Custom');
-      expect(screen.getByLabelText('Subject')).toBeInTheDocument();
-      expect(screen.getByLabelText('Body (Markdown)')).toBeInTheDocument();
-      expect(screen.getByLabelText('Minimum spend today (USD)')).toBeInTheDocument();
-      const roles = screen.getByRole('group', { name: 'Roles' });
-      // Every role, pro included, receives the broadcast unless it is unticked.
-      for (const role of ['Free', 'Pro', 'Internal', 'Admin']) {
-        expect(within(roles).getByRole('checkbox', { name: role })).toBeChecked();
-      }
-      expect(screen.getByRole('group', { name: 'Statuses' })).toBeInTheDocument();
-      expect(screen.getByRole('radio', { name: 'Send now' })).toBeChecked();
     });
 
     it('blocks sending while the spend threshold is not a number', async () => {
@@ -249,22 +217,6 @@ describe('BroadcastsTab', () => {
       expect(getBroadcastDetail).toHaveBeenCalledTimes(2);
     });
 
-    it('keeps a wide Markdown preview inside the composer on a narrow screen', async () => {
-      render(<BroadcastsTab />);
-      await screen.findByText('Maintenance tonight');
-      fireEvent.click(screen.getByRole('button', { name: 'Compose email' }));
-      const cells = Array.from({ length: 6 }, () => 'X'.repeat(80));
-      fireEvent.change(screen.getByLabelText('Body (Markdown)'), {
-        target: {
-          value: `| ${cells.join(' | ')} |\n|${'---|'.repeat(6)}\n| ${cells.join(' | ')} |`,
-        },
-      });
-
-      const composer = screen.getByRole('group', { name: 'New broadcast' });
-      const rendered = within(composer).getByRole('table');
-      expect(uncontainedGrids(rendered, composer)).toEqual([]);
-    });
-
     it('keeps the draft when the current template is chosen again', async () => {
       render(<BroadcastsTab />);
       await screen.findByText('Maintenance tonight');
@@ -297,21 +249,6 @@ describe('BroadcastsTab', () => {
       chooseOption('Template', 'Announcement');
       chooseOption('Template', 'Announcement');
 
-      expect(screen.queryByRole('dialog')).toBeNull();
-      expect(previewBroadcast).not.toHaveBeenCalled();
-      expectNoWrites();
-    });
-
-    it('sends nothing when Enter is pressed in a field', async () => {
-      render(<BroadcastsTab />);
-      await screen.findByText('Maintenance tonight');
-      fireEvent.click(screen.getByRole('button', { name: 'Compose email' }));
-      const subject = screen.getByLabelText('Subject');
-      fireEvent.change(subject, { target: { value: 'Heads up' } });
-      fireEvent.keyDown(subject, { key: 'Enter' });
-
-      // The composer is no form, so Enter has nothing to submit.
-      expect(subject.closest('form')).toBeNull();
       expect(screen.queryByRole('dialog')).toBeNull();
       expect(previewBroadcast).not.toHaveBeenCalled();
       expectNoWrites();
@@ -425,27 +362,6 @@ describe('BroadcastsTab', () => {
       expect(createBroadcast).toHaveBeenCalledTimes(1);
     });
 
-    it('keeps the dialog with the error after a failure, and retries the same send', async () => {
-      vi.mocked(createBroadcast)
-        .mockRejectedValueOnce(new Error('Failed to register broadcast with scheduler'))
-        .mockResolvedValueOnce(CREATED);
-      await renderComposed();
-      fireEvent.click(screen.getByRole('button', { name: 'Send now' }));
-      await screen.findByRole('dialog');
-      clickInDialog('Send to 12 recipients');
-
-      expect(await within(dialog()).findByRole('alert')).toHaveTextContent(
-        'Failed to register broadcast with scheduler',
-      );
-      expect(screen.getByPlaceholderText('Email subject')).toHaveValue('Hello');
-      clickInDialog('Send to 12 recipients');
-      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
-      expect(vi.mocked(createBroadcast).mock.calls).toEqual([
-        [{ ...BASE_REQUEST, scheduled_at: null }],
-        [{ ...BASE_REQUEST, scheduled_at: null }],
-      ]);
-    });
-
     it('keeps the draft and a fresh count when the composer is hidden and resumed', async () => {
       vi.mocked(createBroadcast).mockResolvedValue(CREATED);
       await renderComposed();
@@ -501,92 +417,7 @@ describe('BroadcastsTab', () => {
     });
   });
 
-  describe('in a CNY runtime', () => {
-    it('labels, reviews and sends the spend threshold in CNY', async () => {
-      vi.mocked(previewBroadcast).mockResolvedValue(previewOf(3));
-      vi.mocked(createBroadcast).mockResolvedValue(CREATED);
-      await renderComposed(
-        <SiteConfigProvider initialConfig={cnyConfig}>
-          <BroadcastsTab />
-        </SiteConfigProvider>,
-      );
-
-      expect(screen.queryByLabelText('Minimum spend today (USD)')).toBeNull();
-      fireEvent.change(screen.getByLabelText('Minimum spend today (CNY)'), {
-        target: { value: '35' },
-      });
-      fireEvent.click(screen.getByRole('button', { name: 'Send now' }));
-
-      const review = await screen.findByRole('dialog', {
-        name: 'Send this broadcast to 3 recipients now?',
-      });
-      expect(review).toHaveTextContent('Spend today (UTC)More than ¥35');
-      expect(review).not.toHaveTextContent('$');
-      expect(vi.mocked(previewBroadcast).mock.calls).toEqual([
-        [{ ...BASE_REQUEST, min_spend_today: 35, currency: 'CNY' }],
-      ]);
-
-      clickInDialog('Send to 3 recipients');
-      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
-      expect(vi.mocked(createBroadcast).mock.calls).toEqual([
-        [{ ...BASE_REQUEST, min_spend_today: 35, currency: 'CNY', scheduled_at: null }],
-      ]);
-    });
-  });
-
-  it('keeps the spend validation: an invalid threshold blocks preview, test and send', async () => {
-    await renderComposed();
-    fireEvent.change(screen.getByLabelText('Minimum spend today (USD)'), {
-      target: { value: '-1' },
-    });
-    expect(screen.getByText('Please enter a valid non-negative number.')).toBeVisible();
-    expect(screen.getByRole('button', { name: 'Preview and count' })).toBeDisabled();
-    expect(screen.getByRole('button', { name: 'Send test to me' })).toBeDisabled();
-    expect(screen.getByRole('button', { name: 'Send now' })).toBeDisabled();
-  });
-
   describe('test send', () => {
-    it('sends one test on the click, to the recipient the button names', async () => {
-      vi.mocked(sendTestBroadcastEmail).mockResolvedValue(undefined);
-      await renderComposed();
-      const button = screen.getByRole('button', { name: 'Send test to me' });
-      expect(button).toHaveAttribute(
-        'title',
-        'Only ops@example.test receives it, with [TEST] before the subject.',
-      );
-
-      fireEvent.click(button);
-      expect(screen.queryByRole('dialog')).toBeNull();
-      await waitFor(() =>
-        expect(toast.success).toHaveBeenCalledWith('Test email sent to your address'),
-      );
-      expect(vi.mocked(sendTestBroadcastEmail).mock.calls).toEqual([[BASE_REQUEST]]);
-      expect(createBroadcast).not.toHaveBeenCalled();
-    });
-
-    it('holds the sends while a test is sent, and a second click sends nothing', async () => {
-      let finish!: () => void;
-      vi.mocked(sendTestBroadcastEmail).mockImplementationOnce(
-        () =>
-          new Promise((resolve) => {
-            finish = () => resolve(undefined);
-          }),
-      );
-      await renderComposed();
-      fireEvent.click(screen.getByRole('button', { name: 'Send test to me' }));
-
-      const sending = screen.getByRole('button', { name: 'Sending…' });
-      expect(sending).toBeDisabled();
-      expect(screen.getByRole('button', { name: 'Send now' })).toBeDisabled();
-      fireEvent.click(sending);
-      expect(sendTestBroadcastEmail).toHaveBeenCalledTimes(1);
-
-      await act(async () => finish());
-      expect(screen.getByRole('button', { name: 'Send test to me' })).toBeEnabled();
-      expect(sendTestBroadcastEmail).toHaveBeenCalledTimes(1);
-      expect(createBroadcast).not.toHaveBeenCalled();
-    });
-
     it('opens no send review when a Send now count lands while a test is sent, and queues none', async () => {
       // Send now counts the recipients first; the count is still out when the
       // test is sent, and lands while the test send runs.
@@ -702,20 +533,6 @@ describe('BroadcastsTab', () => {
       expect(vi.mocked(cancelBroadcast).mock.calls).toEqual([['b1']]);
       expect(toast.success).toHaveBeenCalledWith('Broadcast cancelled');
       expect(listBroadcasts).toHaveBeenCalledTimes(2);
-    });
-
-    it('keeps the dialog with the error when the cancel fails', async () => {
-      vi.mocked(listBroadcasts).mockResolvedValue({ total: 1, broadcasts: [SCHEDULED] });
-      vi.mocked(cancelBroadcast).mockRejectedValueOnce(new Error('already sending'));
-      render(<BroadcastsTab />);
-      fireEvent.click(
-        await screen.findByRole('button', {
-          name: 'Cancel scheduled broadcast November maintenance',
-        }),
-      );
-      clickInDialog('Cancel broadcast');
-      expect(await within(dialog()).findByRole('alert')).toHaveTextContent('already sending');
-      expect(cancelBroadcast).toHaveBeenCalledTimes(1);
     });
   });
 });

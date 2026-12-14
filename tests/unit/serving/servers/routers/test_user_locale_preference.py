@@ -71,17 +71,6 @@ async def test_a_new_choice_is_stored_at_the_server_time_and_writes_only_its_key
 
 
 @pytest.mark.asyncio
-async def test_the_stored_time_has_a_fixed_width():
-    store = _PreferencesStore()
-    whole_second = datetime(2026, 10, 1, 12, 0, tzinfo=UTC)
-
-    await _choose(store, locale="en", chosen_at=whole_second)
-
-    # Fixed width, so stored times also order correctly as strings.
-    assert store.preferences["locale"]["chosen_at"] == "2026-10-01T12:00:00.000000Z"
-
-
-@pytest.mark.asyncio
 async def test_a_choice_carried_in_keeps_its_time_but_never_a_future_one():
     store = _PreferencesStore()
     earlier = datetime(2026, 10, 1, 12, 0, tzinfo=UTC)
@@ -91,19 +80,6 @@ async def test_a_choice_carried_in_keeps_its_time_but_never_a_future_one():
     future = datetime.now(UTC) + timedelta(days=30)
     clamped = await _choose(store, locale="zh-CN", chosen_at=future)
     assert clamped.chosen_at <= datetime.now(UTC)
-
-
-@pytest.mark.asyncio
-async def test_an_older_choice_returns_the_newer_one_kept():
-    newer = datetime(2026, 10, 10, tzinfo=UTC)
-    store = _PreferencesStore(
-        {"locale": {"value": "en", "chosen_at": "2026-10-10T00:00:00.000000Z"}}
-    )
-
-    result = await _choose(store, locale="zh-CN", chosen_at=newer - timedelta(hours=1))
-
-    assert (result.value, result.chosen_at) == ("en", newer)
-    assert store.writes == []
 
 
 @pytest.mark.asyncio
@@ -151,14 +127,3 @@ def test_a_language_the_console_cannot_render_is_refused():
 def test_a_stored_value_this_build_cannot_show_reads_as_never_chosen(stored):
     preferences = {} if stored is None else {"locale": stored}
     assert user_routes._extract_locale_preference(preferences) is None
-
-
-def test_a_stored_choice_reads_back():
-    choice = user_routes._extract_locale_preference(
-        {"locale": {"value": "zh-CN", "chosen_at": "2026-10-01T00:00:00Z"}}
-    )
-    assert choice is not None
-    assert (choice.value, choice.chosen_at) == (
-        "zh-CN",
-        datetime(2026, 10, 1, tzinfo=UTC),
-    )

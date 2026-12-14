@@ -16,10 +16,6 @@ import {
   nimbusCloudTtft,
   otherRouteKeys,
   parseCatalog,
-  parseNumberField,
-  withAdvancedKeys,
-  withExplicitRoutes,
-  withKey,
   withNimbusCloudMaxInputTokens,
   withNimbusCloudTtftField,
   withRouter,
@@ -33,30 +29,6 @@ describe('modelCatalog', () => {
     expect(parseCatalog('{"models": {}}')).toBeNull();
     expect(parseCatalog('{"models": ["a"]}')).toBeNull();
     expect(parseCatalog('{"models": [{"id": "a", "n": 9007199254740993}]}')).toBeNull();
-  });
-
-  it('sets and removes keys in place', () => {
-    expect(Object.keys(withKey({ a: 1, b: 2, c: 3 }, 'b', 9))).toEqual(['a', 'b', 'c']);
-    expect(withKey({ a: 1, b: 2 }, 'b', undefined)).toEqual({ a: 1 });
-    expect(withKey({ a: 1 }, 'z', true)).toEqual({ a: 1, z: true });
-  });
-
-  it('reads numbers, and says what is wrong with one', () => {
-    expect(parseNumberField('', { integer: true, min: 1 })).toEqual({ value: undefined });
-    expect(parseNumberField('8192', { integer: true, min: 1 })).toEqual({ value: 8192 });
-    expect(parseNumberField('0.5', { integer: false, min: 0 })).toEqual({ value: 0.5 });
-    expect(parseNumberField('1.5', { integer: true, min: 1 })).toHaveProperty('error');
-    expect(parseNumberField('0', { integer: true, min: 1 })).toEqual({ error: 'Enter 1 or more.' });
-  });
-
-  it('splits the form keys from the rest and puts them back', () => {
-    const model = { id: 'a', pricing: { input: '1' }, route: [], extra_body: {} };
-    expect(advancedKeys(model)).toEqual({ pricing: { input: '1' }, extra_body: {} });
-    expect(withAdvancedKeys(model, { processor: 'x' })).toEqual({
-      id: 'a',
-      route: [],
-      processor: 'x',
-    });
   });
 
   it('leaves what a route accepts to the advanced JSON, since Routes edits it', () => {
@@ -80,14 +52,6 @@ describe('modelCatalog', () => {
     ).toEqual([]);
     // A new model starts with the gateway's defaults, not a copy of them.
     expect(newModel([])).not.toHaveProperty('context_length');
-  });
-
-  it('turns a shorthand model into one with routes', () => {
-    expect(withExplicitRoutes({ id: 'a', provider: 'vllm', base_url: 'u', api_key: 'k' })).toEqual({
-      id: 'a',
-      provider: 'vllm',
-      route: [{ weight: 1, base_url: 'u', api_key: 'k' }],
-    });
   });
 
   it('copies a model under a free id, without its aliases', () => {

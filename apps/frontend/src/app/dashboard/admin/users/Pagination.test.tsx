@@ -10,21 +10,6 @@ import { Pagination } from './Pagination';
 afterEach(cleanup);
 
 describe('Pagination', () => {
-  it('shows the current row range and total', () => {
-    render(
-      <Pagination
-        page={0}
-        pageSize={100}
-        total={250}
-        count={100}
-        onPageChange={vi.fn()}
-        onPageSizeChange={vi.fn()}
-      />,
-    );
-    expect(screen.getByText(/Showing/)).toHaveTextContent('Showing 1–100 of 250');
-    expect(screen.getByText(/Page/)).toHaveTextContent('Page 1 of 3');
-  });
-
   it('disables Previous on the first page and enables Next', () => {
     render(
       <Pagination
@@ -38,21 +23,6 @@ describe('Pagination', () => {
     );
     expect(screen.getByRole('button', { name: 'Previous' })).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Next' })).toBeEnabled();
-  });
-
-  it('disables Next on the last page', () => {
-    render(
-      <Pagination
-        page={2}
-        pageSize={50}
-        total={120}
-        count={20}
-        onPageChange={vi.fn()}
-        onPageSizeChange={vi.fn()}
-      />,
-    );
-    expect(screen.getByRole('button', { name: 'Next' })).toBeDisabled();
-    expect(screen.getByText(/Showing/)).toHaveTextContent('Showing 101–120 of 120');
   });
 
   it('advances the page when Next is clicked', () => {

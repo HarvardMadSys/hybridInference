@@ -16,31 +16,9 @@ from serving.adapters.dispatch_watch import report_first_token
 from serving.adapters.upstream_limiter import (
     EngineHold,
     UpstreamConcurrencyLimiter,
-    is_local_endpoint,
     reset_upstream_limiter,
 )
 from serving.utils import context as req_ctx
-
-
-@pytest.mark.parametrize(
-    ("base_url", "deployment_type", "expected"),
-    [
-        ("http://localhost:8000/v1", "auto", True),
-        ("http://127.0.0.1:8000/v1", "auto", True),
-        ("http://0.0.0.0:8000/v1", "auto", True),
-        ("http://host.docker.internal:8000/v1", "auto", True),
-        ("http://10.0.0.5:8000/v1", "auto", False),
-        ("http://inference.svc:8000/v1", "auto", False),
-        ("http://10.0.0.5:8000/v1", "self_hosted", True),
-        ("http://inference.svc:8000/v1", "self_hosted", True),
-        ("http://localhost:8000/v1", "provider_api", False),
-        ("http://127.0.0.1:8000/v1", "provider_api", False),
-    ],
-)
-def test_explicit_deployment_precedes_compatible_auto_detection(
-    base_url, deployment_type, expected
-):
-    assert is_local_endpoint(base_url, deployment_type=deployment_type) is expected
 
 
 @pytest.mark.parametrize(

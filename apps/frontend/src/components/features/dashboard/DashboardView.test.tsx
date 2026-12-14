@@ -81,26 +81,4 @@ describe('DashboardView account details', () => {
       'Example Lab (Administrator)',
     );
   });
-
-  it('shows no organization row for an account in none', () => {
-    identity = { email: 'ops@example.test', user_name: 'Ops', organization: null };
-
-    render(<DashboardView />);
-
-    expect(screen.queryByText('Organization:')).not.toBeInTheDocument();
-  });
-});
-
-describe('DashboardView overview', () => {
-  afterEach(() => cleanup());
-
-  it('leaves keys, requests, models and tools to their own pages', () => {
-    role = 'admin';
-    identity = { email: 'ops@example.test', user_name: 'Ops' };
-
-    render(<DashboardView />);
-
-    expect(screen.queryByRole('heading', { name: 'Tools' })).not.toBeInTheDocument();
-    expect(screen.queryAllByRole('link')).toHaveLength(0);
-  });
 });

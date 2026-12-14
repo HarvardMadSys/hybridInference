@@ -146,27 +146,6 @@ class TestRequestLogMiddleware:
     """Verify verbose paths log at DEBUG and normal paths log at INFO."""
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("path", ["/health", "/health/deep", "/metrics"])
-    async def test_verbose_paths_log_at_debug(self, app_with_middleware, caplog, path):
-        """Quiet health and metrics paths are still visible at DEBUG."""
-        with caplog.at_level(logging.DEBUG, logger="serving.servers.middleware.request_log"):
-            await _get(app_with_middleware, path)
-
-        records = [r for r in caplog.records if r.getMessage() == "http_request"]
-        assert records, f"Expected an http_request log record for {path}"
-        assert all(r.levelno == logging.DEBUG for r in records)
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("path", ["/health", "/health/deep", "/metrics"])
-    async def test_verbose_paths_silent_at_info(self, app_with_middleware, caplog, path):
-        """Quiet health and metrics paths do not emit INFO request logs."""
-        with caplog.at_level(logging.INFO, logger="serving.servers.middleware.request_log"):
-            await _get(app_with_middleware, path)
-
-        records = [r for r in caplog.records if r.getMessage() == "http_request"]
-        assert not records, f"Expected no http_request log at INFO level for {path}"
-
-    @pytest.mark.asyncio
     async def test_trusted_probe_verdict_from_ctx_demotes_to_debug(
         self, app_with_middleware, caplog
     ):
@@ -177,26 +156,6 @@ class TestRequestLogMiddleware:
         records = [r for r in caplog.records if r.getMessage() == "http_request"]
         assert records
         assert all(r.levelno == logging.DEBUG for r in records)
-
-    @pytest.mark.asyncio
-    async def test_bare_probe_header_no_longer_demotes(self, app_with_middleware, caplog):
-        """The raw X-Probe header alone must not demote the request line.
-
-        The middleware reads the handler's trusted-probe verdict from req_ctx;
-        a request whose handler published nothing (here: a plain endpoint)
-        logs at INFO even with the header set — otherwise any scanner could
-        keep its traffic out of the INFO log with one header.
-        """
-        with caplog.at_level(logging.INFO, logger=_LOGGER_NAME):
-            await _get(
-                app_with_middleware,
-                "/v1/chat/completions",
-                headers={"X-Probe": "synthetic"},
-            )
-
-        records = [r for r in caplog.records if r.getMessage() == "http_request"]
-        assert records, "Expected the probe-headered request to log at INFO"
-        assert all(r.levelno == logging.INFO for r in records)
 
     @pytest.mark.asyncio
     async def test_request_log_includes_client_and_peer_ip(

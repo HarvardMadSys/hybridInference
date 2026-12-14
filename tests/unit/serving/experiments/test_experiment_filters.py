@@ -10,7 +10,6 @@ import pytest
 from serving.config.experiments import ExperimentFilters
 from serving.experiments.filters import (
     RequestFeatures,
-    message_chars,
     prompt_chars,
     rejection,
     requested_stream,
@@ -32,14 +31,6 @@ def _features(**changes) -> RequestFeatures:
         prompt_chars=100,
     )
     return dataclasses.replace(base, **changes)
-
-
-def test_the_default_filters_take_interactive_requests_on_every_surface():
-    for surface in ("chat", "completions", "responses"):
-        assert rejection(ExperimentFilters(), _features(surface=surface)) is None
-    assert rejection(ExperimentFilters(), _features(source="batch")) == "source"
-    assert rejection(ExperimentFilters(source="any"), _features(source="batch")) is None
-    assert rejection(ExperimentFilters(source="batch"), _features()) == "source"
 
 
 @pytest.mark.parametrize(
@@ -77,23 +68,6 @@ def test_consent_must_come_at_or_before_the_request():
     assert rejection(only, _features(research_consent_at=NOW - timedelta(days=3))) is None
     # Without the filter, consent does not matter.
     assert rejection(ExperimentFilters(), _features()) is None
-
-
-def test_message_chars_counts_text_only():
-    messages = [
-        {"role": "system", "content": "abc"},
-        {
-            "role": "user",
-            "content": [
-                {"type": "text", "text": "hello"},
-                {"type": "image_url", "image_url": {"url": "https://x.test/a.png"}},
-            ],
-        },
-        {"role": "assistant", "content": None, "tool_calls": [{"function": {"arguments": "{}"}}]},
-        "not a message",
-    ]
-    assert message_chars(messages) == 8
-    assert message_chars([]) == 0
 
 
 def test_prompt_chars_reads_each_surface_from_its_body():

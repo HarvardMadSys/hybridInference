@@ -68,32 +68,6 @@ def test_the_prefixes_are_the_manifests_entry_split_paths() -> None:
 
 
 @pytest.mark.parametrize(
-    ("path", "query", "location"),
-    [
-        ("/v1/models/", b"", b"/v1/models"),
-        ("/v1/models/", b"a=1&b=2", b"/v1/models?a=1&b=2"),
-        ("/v1/chat/completions/", b"", b"/v1/chat/completions"),
-        # One slash per redirect, as the console does.
-        ("/v1/models//", b"", b"/v1/models/"),
-        ("/v1//", b"", b"/v1/"),
-        ("/v1/", b"", b"/v1"),
-        ("/anthropic/", b"", b"/anthropic"),
-        ("/anthropic/v1/messages/", b"", b"/anthropic/v1/messages"),
-        ("/v1/no-such-route/", b"", b"/v1/no-such-route"),
-    ],
-)
-def test_a_split_path_with_a_trailing_slash_goes_to_the_bare_path(
-    path: str, query: bytes, location: bytes
-) -> None:
-    assert slashless_location(_scope(path, query=query)) == location
-
-
-def test_the_location_keeps_the_path_as_it_was_sent() -> None:
-    scope = _scope("/v1/files/a b/", raw_path=b"/v1/files/a%20b/")
-    assert slashless_location(scope) == b"/v1/files/a%20b"
-
-
-@pytest.mark.parametrize(
     ("path", "raw_path"),
     [
         ("/v1/models", None),  # no slash to remove

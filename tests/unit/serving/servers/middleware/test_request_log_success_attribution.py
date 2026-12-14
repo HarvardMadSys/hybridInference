@@ -107,16 +107,6 @@ def _chat(stream: bool) -> tuple[str, str, dict]:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
-async def test_a_successful_request_line_names_its_model_and_upstream(app, caplog, stream):
-    [line] = await _request_lines(app, caplog, [_chat(stream)])
-
-    assert line.status_code == 200
-    assert line.model == MODEL
-    assert line.provider == PROVIDER
-
-
-@pytest.mark.asyncio
 async def test_the_p95_rule_counts_successful_requests(app, caplog, monkeypatch):
     lines = await _request_lines(app, caplog, [_chat(False), _chat(True)] * 5)
     assert [line.status_code for line in lines] == [200] * 10

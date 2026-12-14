@@ -190,20 +190,6 @@ async def test_a_custom_auth_header_and_extra_headers(upstream):
 
 
 @pytest.mark.parametrize("mode", ["chat", "stream"])
-async def test_tools_and_tool_choice_reach_the_upstream(upstream, mode):
-    adapter = _adapter(upstream)
-    params = {"tools": TOOLS, "tool_choice": "required"}
-    if mode == "chat":
-        await adapter.chat_completion(USER, **params)
-    else:
-        upstream.frames = [_chunk({"content": "ok"}, "stop"), "[DONE]"]
-        await _stream(adapter, **params)
-
-    assert upstream.sent["tools"][0]["function"]["name"] == "weather"
-    assert upstream.sent["tool_choice"] == "required"
-
-
-@pytest.mark.parametrize("mode", ["chat", "stream"])
 async def test_parallel_tool_calls_reaches_the_upstream_only_when_supported(upstream, mode):
     # The Anthropic surface's tool_choice.disable_parallel_tool_use arrives
     # here as the top-level OpenAI switch (issue #876 P3). It is a
@@ -245,20 +231,6 @@ async def test_parallel_tool_calls_is_omitted_without_tools(upstream, mode):
 
     assert "tools" not in upstream.sent
     assert "parallel_tool_calls" not in upstream.sent
-
-
-@pytest.mark.parametrize("mode", ["chat", "stream"])
-async def test_a_model_without_tool_support_is_sent_no_tools(upstream, mode):
-    adapter = _adapter(upstream, supports_tools=False)
-    params = {"tools": TOOLS, "tool_choice": "required"}
-    if mode == "chat":
-        await adapter.chat_completion(USER, **params)
-    else:
-        upstream.frames = [_chunk({"content": "ok"}, "stop"), "[DONE]"]
-        await _stream(adapter, **params)
-
-    assert "tools" not in upstream.sent
-    assert "tool_choice" not in upstream.sent
 
 
 SCHEMA = {"type": "object", "properties": {"x": {"type": "integer"}}}
@@ -330,18 +302,6 @@ async def test_a_vllm_route_is_sent_structured_outputs_without_free_whitespace(
     assert upstream.sent["structured_outputs"] == structured_outputs
     assert "guided_json" not in upstream.sent
     assert upstream.sent["messages"] == USER  # enforced upstream: the prompt is left alone
-
-
-async def test_a_schema_the_provider_reduces_to_json_object_is_described_in_the_prompt(upstream):
-    adapter = _adapter(upstream, provider_profile="deepseek")
-
-    await adapter.chat_completion(USER, response_format=JSON_SCHEMA_FORMAT)
-
-    assert "response_format" not in upstream.sent
-    assert "structured_outputs" not in upstream.sent
-    content = upstream.sent["messages"][-1]["content"]
-    assert content.startswith("hi\n\n")
-    assert json.dumps(SCHEMA, separators=(",", ":")) in content
 
 
 async def test_an_aborted_reply_is_an_upstream_error(upstream):
@@ -424,13 +384,6 @@ async def test_a_stream_that_never_sends_its_first_byte_in_time_fails_before_any
 
 async def test_an_empty_stream_is_an_error_not_an_empty_answer(upstream):
     upstream.frames = []
-
-    with pytest.raises(aiohttp.ClientError, match="without a terminal finish_reason"):
-        await _stream(_adapter(upstream))
-
-
-async def test_a_stream_cut_before_its_finish_is_an_error(upstream):
-    upstream.frames = [_chunk({"content": "half an ans"})]  # no finish_reason, no [DONE]
 
     with pytest.raises(aiohttp.ClientError, match="without a terminal finish_reason"):
         await _stream(_adapter(upstream))

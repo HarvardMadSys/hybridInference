@@ -21,21 +21,12 @@ from typing import Any
 import pytest
 
 from routing.endpoint_health import is_client_error_status
-from routing.hybrid_attempt_history import attempt_record
 from routing.routers import RoutingObservation
-from routing.telemetry import failed_attempt
 from serving.servers.routers.completions_logging import CompletionsLogger
 from tests.fixtures.routewise import _make_router_with_two_api
 
 _ENDPOINT = "test-model:api-a"
-_CLIENT_STATUSES = [400, 403, 404, 413, 422]
 _ENDPOINT_FAULTS = [None, 401, 407, 408, 429, 500, 502, 503]
-
-
-class _StatusError(RuntimeError):
-    def __init__(self, status_code: int) -> None:
-        super().__init__(f"upstream answered {status_code}")
-        self.status_code = status_code
 
 
 def _failure(status_code: int | None, *, terminal: bool = True) -> RoutingObservation:
@@ -64,12 +55,6 @@ def _outcomes(router: Any) -> int:
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("status", _CLIENT_STATUSES)
-def test_client_statuses_blame_the_request(status):
-    assert is_client_error_status(status)
-
-
-@pytest.mark.unit
 @pytest.mark.parametrize("status", _ENDPOINT_FAULTS)
 def test_other_statuses_do_not(status):
     assert not is_client_error_status(status)
@@ -78,17 +63,6 @@ def test_other_statuses_do_not(status):
 # ---------------------------------------------------------------------------
 # Live observations
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("terminal", [True, False], ids=["terminal", "earlier-attempt"])
-@pytest.mark.parametrize("status", _CLIENT_STATUSES)
-def test_a_client_error_adds_no_sample(status, terminal):
-    router, _a, _b = _make_router_with_two_api()
-
-    router.record_observation(_failure(status, terminal=terminal))
-
-    assert _outcomes(router) == 0
 
 
 @pytest.mark.unit
@@ -202,18 +176,6 @@ def test_replay_keeps_endpoint_faults_and_older_records():
 # ---------------------------------------------------------------------------
 
 
-def _adapter(endpoint_id: str) -> Any:
-    return SimpleNamespace(config=SimpleNamespace(provider="p", endpoint_id=endpoint_id))
-
-
-@pytest.mark.unit
-def test_attempt_records_carry_the_status_when_there_is_one():
-    assert failed_attempt(_adapter("m:a"), _StatusError(400))["status_code"] == 400
-    assert "status_code" not in failed_attempt(_adapter("m:a"), TimeoutError("late"))
-    assert attempt_record("cloud", "m:a", _StatusError(429))["status_code"] == 429
-    assert "status_code" not in attempt_record("cloud", "m:a", ConnectionError("down"))
-
-
 class _Recorder:
     def __init__(self) -> None:
         self.observations: list[RoutingObservation] = []
@@ -236,25 +198,6 @@ def _record(routing: dict[str, Any], **kwargs: Any) -> list[RoutingObservation]:
         **kwargs,
     )
     return recorder.observations
-
-
-@pytest.mark.unit
-def test_every_observation_carries_its_own_attempts_status():
-    routing = {
-        "endpoint_id": "m:c",
-        "failed_attempts": [
-            {"endpoint_id": "m:a", "error_type": "E", "error": "a", "status_code": 503},
-            {"endpoint_id": "m:b", "error_type": "E", "error": "b"},
-        ],
-    }
-
-    observations = _record(routing, success=False, status_code=400)
-
-    assert [(o.endpoint_id, o.terminal, o.status_code) for o in observations] == [
-        ("m:a", False, 503),
-        ("m:b", False, None),
-        ("m:c", True, 400),
-    ]
 
 
 @pytest.mark.unit

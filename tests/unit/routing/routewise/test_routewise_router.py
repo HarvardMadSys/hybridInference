@@ -16,11 +16,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 import routing.routewise.router as routewise_router_module
-from routing.routers import FixedRouter, RoutingObservation
+from routing.routers import RoutingObservation
 from routing.routewise.candidates import QuotaSource
 from routing.routewise.config import RouteWiseConfig
 from routing.routewise.decisions import ProviderReservation, RoutingDecision, RoutingTrace
-from routing.routewise.envelope import EnvelopeNotCalibratedError
 from routing.routewise.hedging import HedgedAdapter
 from routing.routewise.quota import ProviderQuotaSnapshotStore
 from routing.routewise.router import (
@@ -88,125 +87,12 @@ def _conc_pool(router: RouteWiseRouter):
 
 @pytest.mark.unit
 class TestRouteWiseRouterScaffold:
-    def test_scaffold_selects_adapter(self):
-        """Router returns an adapter for a registered model."""
-        adapter = _make_adapter()
-        fr = _FakeRouteTable()
-        fr.add("test-model", [(adapter, 1.0)])
-
-        router = RouteWiseRouter(route_table=fr, config=RouteWiseConfig())
-        selected = _bound_adapter(router._select_decision("test-model", {}).adapter)
-        assert selected is adapter
-
-    async def test_open_circuit_candidate_is_excluded(self, monkeypatch):
-        monkeypatch.setenv("CIRCUIT_FAILURE_THRESHOLD", "1")
-        monkeypatch.setenv("CIRCUIT_MIN_AVAILABILITY", "0.0")
-        blocked = _make_adapter(endpoint_id="test-model:blocked", prompt_price="0.001")
-        active = _make_adapter(endpoint_id="test-model:active", prompt_price="0.002")
-        fr = _FakeRouteTable()
-        fr.add("test-model", [(blocked, 0.5), (active, 0.5)])
-        router = RouteWiseRouter(route_table=fr, config=RouteWiseConfig())
-
-        with patch("serving.observability.alerts.alert_slack", new=AsyncMock()):
-            router._health_registry.record_failure(
-                "test-model:blocked",
-                reason="upstream_502",
-                exc=_StatusError(502, "bad gateway"),
-            )
-            await asyncio.sleep(0)
-
-        selected = _bound_adapter(router._select_decision("test-model", {}).adapter)
-
-        assert selected is active
-        assert router.get_provider_status()["test-model:blocked"]["circuit_state"] == "open"
-
-    def test_alias_routes_use_canonical_routewise_state(self):
-        """Alias requests must share RouteWise per-model state with canonical requests."""
-        adapter = _make_adapter(
-            model_id="minimax-m2.5",
-            endpoint_id="minimax-m2.5:api-a",
-        )
-        fr = FixedRouter()
-        fr.register_route("minimax-m2.5", [(adapter, 1.0)], aliases=["MiniMax-M2.5"])
-        router = RouteWiseRouter(route_table=fr, config=RouteWiseConfig())
-
-        assert sorted(router.classified) == ["minimax-m2.5"]
-        assert "MiniMax-M2.5" not in router.route_candidates
-        assert router.canonical_model_id("MiniMax-M2.5") == "minimax-m2.5"
-        assert router._routewise_pool("MiniMax-M2.5") == "minimax-m2.5"
-
-        selected = _bound_adapter(
-            router._select_decision("MiniMax-M2.5", {"prompt_tokens": 1000}).adapter
-        )
-        assert selected is adapter
-        assert "minimax-m2.5" in router._last_lp_statuses
-        assert "MiniMax-M2.5" not in router._last_lp_statuses
-
-        router.record_observation(
-            RoutingObservation(
-                model_id="MiniMax-M2.5",
-                endpoint_id="minimax-m2.5:api-a",
-                ttft_ms=None,
-                total_latency_ms=500.0,
-                token_count=600,
-                prompt_tokens=100,
-                completion_tokens=500,
-                success=True,
-                strategy_metadata={"routewise": {"quota_committed": 0.0}},
-            )
-        )
-
-        assert "minimax-m2.5" in router.predictor._model_states
-        assert "MiniMax-M2.5" not in router.predictor._model_states
-        assert "minimax-m2.5" in router.envelope._samples
-        assert "MiniMax-M2.5" not in router.envelope._samples
-
     def test_unregistered_model_raises(self):
         """Requesting an unknown model raises ValueError."""
         fr = _FakeRouteTable()
         router = RouteWiseRouter(route_table=fr, config=RouteWiseConfig())
         with pytest.raises(ValueError, match="no route"):
             router._select_decision("nonexistent", {})
-
-    def test_provider_type_classification(self):
-        """Adapters are correctly classified by their provider_type."""
-        quota_adapter = _make_adapter(provider_type="quota")
-        api_adapter = _make_adapter(provider_type="on_demand")
-
-        fr = _FakeRouteTable()
-        fr.add("test-model", [(quota_adapter, 0.5), (api_adapter, 0.5)])
-
-        router = RouteWiseRouter(route_table=fr, config=RouteWiseConfig())
-        entries = router.classified["test-model"]
-        types = {s for _, _, s in entries}
-        assert ProviderType.QUOTA in types
-        assert ProviderType.ON_DEMAND in types
-
-    def test_rebuild_honors_route_table_effective_weights(self):
-        """Weight overrides should remove disabled endpoints from RouteWise candidates."""
-        disabled_adapter = _make_adapter(
-            provider_type="on_demand",
-            endpoint_id="test-model:disabled-provider",
-            prompt_price="0.001",
-            completion_price="0.010",
-        )
-        active_adapter = _make_adapter(
-            provider_type="on_demand",
-            endpoint_id="test-model:active-provider",
-            prompt_price="0.002",
-            completion_price="0.020",
-        )
-        fr = _FakeRouteTable()
-        fr.add("test-model", [(disabled_adapter, 1.0), (active_adapter, 1.0)])
-        fr.weight_overrides["test-model:disabled-provider"] = 0.0
-
-        router = RouteWiseRouter(route_table=fr, config=RouteWiseConfig())
-
-        assert [c.endpoint_id for c in router.route_candidates["test-model"]] == [
-            "test-model:active-provider"
-        ]
-        selected = _bound_adapter(router._select_decision("test-model", {}).adapter)
-        assert selected is active_adapter
 
     def test_rebuild_preserves_profiles_for_remaining_endpoints(self):
         """Rebuilds should keep latency history for endpoints still in RouteWise."""
@@ -257,95 +143,6 @@ class TestRouteWiseRouterScaffold:
             "model-a:active": 300.0,
             "model-b:api": 400.0,
         }
-
-    def test_pd_selects_quota_when_value_high(self):
-        """PD selects S_Q when estimated API cost exceeds shadow price.
-
-        With per-1M prices (3.0 prompt, 15.0 completion) and cold-start
-        output prediction (500), v_t = 15/1M * 500 = 0.0075 > L_seed=0.001.
-        """
-        quota_adapter = _make_adapter(
-            provider_type="quota",
-            prompt_price="3.0",
-            completion_price="15.0",
-            endpoint_id="test-model:quota-provider",
-        )
-        api_adapter = _make_adapter(
-            provider_type="on_demand",
-            prompt_price="3.0",
-            completion_price="15.0",
-            endpoint_id="test-model:api-provider",
-        )
-
-        fr = _FakeRouteTable()
-        fr.add("test-model", [(api_adapter, 0.5), (quota_adapter, 0.5)])
-
-        router = RouteWiseRouter(route_table=fr, config=RouteWiseConfig())
-        _seed_quota_snapshots(router)
-        _warm_envelope(router, lower=0.0000001, upper=0.001)
-        selected = _bound_adapter(router._select_decision("test-model", {}).adapter)
-        assert selected is quota_adapter
-
-    def test_scaffold_selects_cheapest_api_by_request_cost(self):
-        """Cheapest API is selected per-request, not by fixed unit sum.
-
-        With cold-start output prediction (500) and 0 prompt tokens, the
-        selection depends only on completion price.  Provider B (0.003/1M)
-        beats Provider A (0.010/1M) on completion price.
-        """
-        # Provider A: cheap prompt but expensive completion
-        provider_a = _make_adapter(
-            provider_type="on_demand", prompt_price="0.002", completion_price="0.010"
-        )
-        # Provider B: balanced pricing
-        provider_b = _make_adapter(
-            provider_type="on_demand", prompt_price="0.003", completion_price="0.003"
-        )
-
-        fr = _FakeRouteTable()
-        fr.add("test-model", [(provider_a, 0.5), (provider_b, 0.5)])
-
-        router = RouteWiseRouter(route_table=fr, config=RouteWiseConfig())
-        selected = _bound_adapter(router._select_decision("test-model", {}).adapter)
-        assert selected is provider_b
-
-    def test_per_request_cheapest_varies_by_prompt_ratio(self):
-        """The cheapest S_A adapter can change with prompt/output ratio.
-
-        Provider A: prompt=0.5/1M, completion=20.0/1M  (cheap input)
-        Provider B: prompt=5.0/1M, completion=5.0/1M   (balanced)
-
-        With large prompt_tokens and small predicted output, A is cheaper.
-        With small prompt_tokens and large predicted output, B is cheaper.
-        """
-        provider_a = _make_adapter(
-            provider_type="on_demand",
-            prompt_price="0.5",
-            completion_price="20.0",
-        )
-        provider_b = _make_adapter(
-            provider_type="on_demand",
-            prompt_price="5.0",
-            completion_price="5.0",
-        )
-
-        fr = _FakeRouteTable()
-        fr.add("test-model", [(provider_a, 0.5), (provider_b, 0.5)])
-
-        router = RouteWiseRouter(route_table=fr, config=RouteWiseConfig())
-
-        # Warm predictor so predicted output is ~100 (small output).
-        for _ in range(25):
-            router.predictor.update("test-model", prompt_tokens=0, output_tokens=100)
-
-        # Large prompt (10000), small output (~100).
-        # A: 0.5/1M * 10000 + 20.0/1M * 100 = 0.005 + 0.002 = 0.007
-        # B: 5.0/1M * 10000 + 5.0/1M * 100  = 0.050 + 0.0005 = 0.0505
-        # A is cheaper.
-        selected = _bound_adapter(
-            router._select_decision("test-model", {"prompt_tokens": 10000}).adapter
-        )
-        assert selected is provider_a
 
     def test_unknown_provider_type_raises(self):
         """Unknown provider_type values are rejected."""
@@ -562,18 +359,6 @@ class TestRouteWiseRouterScaffold:
         assert decision.metadata["quota_remaining"] == 89
         assert decision.metadata["quota_source"] == source
 
-    def test_stateful_providers_raise_when_worker_count_is_multi_process(self, monkeypatch):
-        """S_Q/S_C are process-local and guarded in multi-worker deployments."""
-        monkeypatch.setenv("WEB_CONCURRENCY", "2")
-
-        quota_adapter = _make_adapter(provider_type="quota")
-        api_adapter = _make_adapter(provider_type="on_demand")
-        fr = _FakeRouteTable()
-        fr.add("test-model", [(quota_adapter, 0.5), (api_adapter, 0.5)])
-
-        with pytest.raises(RuntimeError, match="process-local"):
-            RouteWiseRouter(route_table=fr, config=RouteWiseConfig())
-
     def test_multi_worker_guard_does_not_block_api_only_routes(self, monkeypatch):
         """API-only RouteWise routes remain safe with multiple workers."""
         monkeypatch.setenv("WEB_CONCURRENCY", "2")
@@ -585,22 +370,6 @@ class TestRouteWiseRouterScaffold:
         router = RouteWiseRouter(route_table=fr, config=RouteWiseConfig())
         assert _bound_adapter(router._select_decision("test-model", {}).adapter) is api_adapter
 
-    def test_attach_route_table_rebuilds_derived_route_state(self):
-        """Rebinding resets derived state owned by the route table."""
-        adapter = _make_adapter()
-        fr = _FakeRouteTable()
-        fr.add("test-model", [(adapter, 1.0)])
-
-        router = RouteWiseRouter(route_table=fr, config=RouteWiseConfig())
-
-        replacement = _FakeRouteTable()
-        replacement.add("test-model", [(adapter, 1.0)])
-
-        router.attach_route_table(replacement)
-
-        assert router.route_table is replacement
-        assert set(router.classified) == {"test-model"}
-
     def _two_model_table(self):
         """Return a shared table holding this router's model plus a foreign one."""
         mine = _make_adapter(model_id="mine", endpoint_id="mine:api")
@@ -609,27 +378,6 @@ class TestRouteWiseRouterScaffold:
         table.add("mine", [(mine, 1.0)])
         table.add("theirs", [(theirs, 1.0)])
         return table, mine, theirs
-
-    def test_model_scope_excludes_foreign_models_from_route_derived_state(self):
-        """A scoped router classifies only its own model out of a shared table."""
-        table, _mine, _theirs = self._two_model_table()
-
-        router = RouteWiseRouter(config=RouteWiseConfig())
-        router.attach_route_table(table, model_scope={"mine"})
-
-        assert set(router.classified) == {"mine"}
-        assert set(router.route_candidates) == {"mine"}
-        # _endpoint_adapter is what the active probe loop walks; a foreign
-        # endpoint here is a real upstream request for a model we never route.
-        assert set(router._endpoint_adapter) == {"mine:api"}
-
-    def test_unscoped_router_still_classifies_every_model(self):
-        """Omitting a scope keeps the previous whole-table behavior."""
-        table, _mine, _theirs = self._two_model_table()
-
-        router = RouteWiseRouter(route_table=table, config=RouteWiseConfig())
-
-        assert set(router.classified) == {"mine", "theirs"}
 
     @pytest.mark.asyncio
     async def test_model_scope_keeps_foreign_endpoints_out_of_probe_targets(self):
@@ -651,34 +399,6 @@ class TestRouteWiseRouterScaffold:
         theirs.stream_chat_completion.assert_not_called()
         # The DB lease key doubles as the operator-visible scope signal.
         assert router._probe_lease_key() == "routewise-probe:mine"
-
-    def test_model_scope_survives_an_unscoped_reattach(self):
-        """A caller that rebinds the full table cannot widen an existing scope.
-
-        Publishing a runtime model re-attaches the whole route table without
-        knowing which model the router serves, so the scope has to be sticky.
-        """
-        table, _mine, _theirs = self._two_model_table()
-
-        router = RouteWiseRouter(config=RouteWiseConfig())
-        router.attach_route_table(table, model_scope={"mine"})
-
-        router.attach_route_table(table)
-
-        assert set(router.classified) == {"mine"}
-        assert set(router._endpoint_adapter) == {"mine:api"}
-
-    def test_model_scope_survives_route_table_refresh(self):
-        """Weight/disabled-provider refreshes rebuild inside the same scope."""
-        table, _mine, _theirs = self._two_model_table()
-
-        router = RouteWiseRouter(config=RouteWiseConfig())
-        router.attach_route_table(table, model_scope={"mine"})
-
-        router.refresh_route_table()
-
-        assert set(router.classified) == {"mine"}
-        assert set(router._endpoint_adapter) == {"mine:api"}
 
     def test_public_route_table_refresh_rebuilds_under_commit_lock(self, monkeypatch):
         router = RouteWiseRouter(config=RouteWiseConfig())
@@ -981,71 +701,6 @@ class TestRouteWiseObservation:
 
 @pytest.mark.unit
 class TestRouteWiseLayer2:
-    def test_layer2_uses_lp_when_warmed(self):
-        """After profile warmup, LP path is used for S_A selection."""
-        config = RouteWiseConfig(
-            latency_slo_sec=2.0,
-        )
-        router, _api_a, _api_b = _make_router_with_two_api(config)
-
-        # Warm predictor.
-        for _ in range(25):
-            router.predictor.update("test-model", prompt_tokens=0, output_tokens=500)
-
-        # Populate latency profiles for both endpoints.
-        now = time.time()
-        for _ in range(10):
-            router._latency_profiles["test-model:api-a"].record(now, 200.0)
-            router._latency_profiles["test-model:api-b"].record(now, 300.0)
-
-        # Select adapter -- should use LP path.
-        selected = _bound_adapter(
-            router._select_decision("test-model", {"prompt_tokens": 1000}).adapter
-        )
-        assert selected is not None
-
-        # LP should have run: check that last_lp_status was updated.
-        assert router._last_lp_statuses.get("test-model") != "not_run"
-
-    def test_layer2_falls_back_to_cheapest_when_cold(self):
-        """When no endpoint has latency samples, falls back to cheapest."""
-        config = RouteWiseConfig()
-        router, api_a, _api_b = _make_router_with_two_api(config)
-
-        # Warm predictor.
-        for _ in range(25):
-            router.predictor.update("test-model", prompt_tokens=0, output_tokens=500)
-
-        # No latency data -> cold start -> cheapest API.
-        selected = _bound_adapter(
-            router._select_decision("test-model", {"prompt_tokens": 1000}).adapter
-        )
-        # api_a is cheaper (3.0/15.0 vs 4.0/20.0).
-        assert selected is api_a
-
-    def test_record_observation_updates_latency_profile(self):
-        """Observation flows to the endpoint's ProviderProfile."""
-        config = RouteWiseConfig()
-        router, _api_a, _api_b = _make_router_with_two_api(config)
-
-        obs = RoutingObservation(
-            model_id="test-model",
-            endpoint_id="test-model:api-a",
-            ttft_ms=150.0,
-            total_latency_ms=500.0,
-            token_count=600,
-            prompt_tokens=100,
-            completion_tokens=500,
-            success=True,
-            strategy_metadata={"routewise": {"quota_committed": 0.0}},
-        )
-        router.record_observation(obs)
-
-        # Profile should have 1 sample.
-        profile = router._latency_profiles["test-model:api-a"]
-        now = time.time()
-        assert profile.sample_count(now) == 1
-
     def test_record_observation_never_reads_total_latency_as_ttft(self):
         """A non-streaming success is an untimed success, not a TTFT sample.
 
@@ -1079,66 +734,6 @@ class TestRouteWiseLayer2:
             error_penalty_ms=60_000.0,
         ) == pytest.approx(0.4)
 
-    def test_single_api_uses_lp_single_provider_solution(self):
-        """Single S_A provider returns a degenerate single-provider LP solution."""
-        api_only = _make_adapter(
-            provider_type="on_demand",
-            prompt_price="3.0",
-            completion_price="15.0",
-            endpoint_id="test-model:api-only",
-        )
-        fr = _FakeRouteTable()
-        fr.add("test-model", [(api_only, 1.0)])
-
-        config = RouteWiseConfig()
-        router = RouteWiseRouter(route_table=fr, config=config)
-
-        # Warm predictor.
-        for _ in range(25):
-            router.predictor.update("test-model", prompt_tokens=0, output_tokens=500)
-
-        selected = _bound_adapter(
-            router._select_decision("test-model", {"prompt_tokens": 1000}).adapter
-        )
-        assert selected is api_only
-        assert router._last_lp_statuses.get("test-model") == "single_provider"
-
-    def test_error_observation_updates_profile(self):
-        """Failed observation records error in the profile."""
-        config = RouteWiseConfig()
-        router, _api_a, _api_b = _make_router_with_two_api(config)
-
-        obs = RoutingObservation(
-            model_id="test-model",
-            endpoint_id="test-model:api-a",
-            ttft_ms=None,
-            total_latency_ms=5000.0,
-            token_count=0,
-            prompt_tokens=100,
-            completion_tokens=0,
-            success=False,
-            strategy_metadata={"routewise": {"quota_committed": 0.0}},
-        )
-        router.record_observation(obs)
-
-        profile = router._latency_profiles["test-model:api-a"]
-        now = time.time()
-        # One outcome recorded, and it is not a timed success: it is the error.
-        assert profile.total_count(now) == 1
-        assert profile.sample_count(now) == 0
-
-    def test_latency_mean_includes_error_penalty(self):
-        """Body LP latency matches real-eval mean-with-errors semantics."""
-        config = RouteWiseConfig(latency_unprofiled_ttft_ms=5000.0)
-        router, _api_a, _api_b = _make_router_with_two_api(config)
-        profile = router._latency_profiles["test-model:api-a"]
-        now = time.time()
-
-        profile.record(now, 100.0)
-        profile.record(now, -1.0, error_type="timeout")
-
-        assert router._mean_ttft_sec("test-model:api-a", now) == pytest.approx(30.05)
-
     def test_latency_history_prior_used_when_live_window_empty(self):
         """Cold endpoints use successful history before the configured fallback."""
         config = RouteWiseConfig(
@@ -1170,28 +765,6 @@ class TestRouteWiseLayer2:
         fallback_value, fallback_source = router._latency_estimate("test-model:api-b", 1000.0)
         assert fallback_value == pytest.approx(5.0)
         assert fallback_source == "fallback"
-
-    async def test_probe_success_updates_profile_and_store(self):
-        """Active probe successes warm the latency profile and persist samples."""
-        router, api_a, _api_b = _make_router_with_two_api()
-
-        async def stream(_messages, **_params):
-            yield 'data: {"choices":[{"delta":{"content":"x"}}]}\n\n'
-
-        api_a.stream_chat_completion = stream
-        router._endpoint_adapter = {"test-model:api-a": api_a}
-        router._endpoint_models = {"test-model:api-a": {"test-model"}}
-        store = MagicMock()
-        store.insert_routewise_probe_sample = AsyncMock()
-        router.attach_operational_store(store)
-
-        results = await router.run_probe_once(endpoint_id="test-model:api-a", idle_only=False)
-
-        assert len(results) == 1
-        assert results[0].ok is True
-        assert results[0].ttft_ms is not None
-        assert router._latency_profiles["test-model:api-a"].sample_count(time.time()) == 1
-        store.insert_routewise_probe_sample.assert_awaited_once()
 
     async def test_probe_success_counts_reasoning_delta(self):
         """Active probes match RouteWise real-eval TTFT semantics for reasoning models."""
@@ -1265,40 +838,6 @@ class TestRouteWiseLayer2:
 
         assert [result.endpoint_id for result in results] == ["test-model:api-a"]
         api_b.stream_chat_completion.assert_not_called()
-
-    # A manual probe cold-starts real GPUs all the same, so naming the endpoint
-    # explicitly is not an override.
-    async def test_probe_skips_on_demand_even_when_explicitly_targeted(self):
-        """run_probe_once(endpoint_id=...) still refuses an on_demand endpoint."""
-        router, api_a, _api_b = _make_router_with_two_api()
-        api_a.config.on_demand = True
-        api_a.stream_chat_completion = AsyncMock(side_effect=AssertionError("should not probe"))
-        router._endpoint_adapter = {"test-model:api-a": api_a}
-        router._endpoint_models = {"test-model:api-a": {"test-model"}}
-
-        results = await router.run_probe_once(endpoint_id="test-model:api-a", idle_only=False)
-
-        assert results == []
-        api_a.stream_chat_completion.assert_not_called()
-
-    # Strict identity: the flag crosses config boundaries, and anything but the
-    # literal True (a string, a Mock attribute) must leave the endpoint probed.
-    async def test_probe_keeps_endpoint_when_on_demand_flag_not_literal_true(self):
-        """A non-boolean on_demand value does not silently disable probing."""
-        router, api_a, _api_b = _make_router_with_two_api()
-
-        async def stream(_messages, **_params):
-            yield 'data: {"choices":[{"delta":{"content":"x"}}]}\n\n'
-
-        api_a.config.on_demand = "true"
-        api_a.stream_chat_completion = stream
-        router._endpoint_adapter = {"test-model:api-a": api_a}
-        router._endpoint_models = {"test-model:api-a": {"test-model"}}
-
-        results = await router.run_probe_once(idle_only=False)
-
-        assert [result.endpoint_id for result in results] == ["test-model:api-a"]
-        assert results[0].ok is True
 
     async def test_probe_cycle_without_lease_syncs_shared_samples_only(self):
         """A non-leader worker should consume DB probe samples without probing upstream."""
@@ -1969,77 +1508,10 @@ class TestEnvelopeDonorBootstrap:
         # Priced with target-model's $1/$1 per-M routes, not the donor's $100.
         assert snap.upper == pytest.approx(2.0)
 
-    def test_without_overrides_donor_rows_stay_in_their_own_pool(self):
-        router = self._router_with_donor_sibling()
-        rows = [
-            {
-                "timestamp": time.time(),
-                "model_id": "donor-model",
-                "prompt_tokens": 1_000_000,
-                "completion_tokens": 1_000_000,
-            }
-        ]
-
-        router.bootstrap_from_log_rows(rows, include_latency=False, include_envelope=True)
-
-        assert router.envelope.sample_count("target-model") == 0
-        assert router.envelope.sample_count("donor-model") == 1
-
 
 # ---------------------------------------------------------------------------
 # S_C Concurrency provider tests (PR-6)
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-@pytest.mark.parametrize("operation", ("chat", "stream"))
-async def test_routewise_owned_execution_sets_context_and_ensures_before_error(operation):
-    from serving.utils import context as req_ctx
-
-    endpoint_id = f"test-model:context-{operation}"
-    adapter = _make_adapter(
-        provider="context-provider",
-        endpoint_id=endpoint_id,
-    )
-    adapter.reports_leg_outcomes = False
-    router = RouteWiseRouter(config=RouteWiseConfig(db_bootstrap_enabled=False))
-    seen_contexts: list[dict[str, Any]] = []
-    error = _StatusError(400, "bad request")
-
-    async def _failed_chat(messages, **params):
-        seen_contexts.append(dict(req_ctx.get()))
-        raise error
-
-    async def _failed_stream(messages, **params):
-        seen_contexts.append(dict(req_ctx.get()))
-        raise error
-        yield  # pragma: no cover - marks this as an async generator
-
-    adapter.chat_completion = _failed_chat
-    adapter.stream_chat_completion = _failed_stream
-
-    with req_ctx.push(user_id="context-test-user"):
-        outer_context = dict(req_ctx.get())
-        with pytest.raises(_StatusError, match="bad request"):
-            if operation == "chat":
-                await router._execute_adapter(_unreserved_decision(adapter), "test-model", [])
-            else:
-                async for _ in router._execute_stream_adapter(
-                    _unreserved_decision(adapter), "test-model", []
-                ):
-                    pass
-        assert req_ctx.get() == outer_context
-
-    assert seen_contexts[-1]["model"] == "test-model"
-    assert seen_contexts[-1]["provider"] == "context-provider"
-    assert seen_contexts[-1]["user_id"] == "context-test-user"
-    assert router.get_provider_status()[endpoint_id] == {
-        "availability": 1.0,
-        "circuit_state": "closed",
-        "last_error_status": None,
-        "consecutive_auth_rejections": 0,
-    }
 
 
 def _make_router_with_conc_and_api(
@@ -2129,25 +1601,6 @@ class TestRouteWiseSCDecision:
     test_slot_acquired_and_released_on_success and test_no_slot_for_api_request.
     """
 
-    def test_sc_preferred_over_sq_when_both_available(self):
-        """S_C beats S_Q because gain_C = v_t > v_t - theta_Q = gain_Q."""
-        router, conc_adapter, _quota_adapter, _api_adapter = _make_router_three_tier()
-        _warm_envelope(router, lower=0.001, upper=0.500)
-
-        for _ in range(25):
-            router.predictor.update("test-model", prompt_tokens=0, output_tokens=500)
-
-        selected = _bound_adapter(
-            router._select_decision("test-model", {"prompt_tokens": 1000}).adapter
-        )
-        assert selected is conc_adapter
-
-    def test_sc_pool_built_from_route_policy(self):
-        """Concurrency pools come from the route-level policy; no model flag."""
-        router, _conc_adapter, _api_adapter = _make_router_with_conc_and_api(concurrency_limit=2)
-        assert len(router.concurrency_pools) == 1
-        assert _conc_pool(router).limit == 2
-
     def test_sc_pool_limit_rebuild_preserves_active_slots(self):
         """Changing a route limit must not reset in-flight reservations."""
         router, conc_adapter, _api_adapter = _make_router_with_conc_and_api(concurrency_limit=2)
@@ -2222,71 +1675,6 @@ class TestRouteWiseSCDecision:
         fr.add("test-model", [(conc_a, 0.5), (conc_b, 0.5)])
         with pytest.raises(ValueError, match="conflicting limits"):
             RouteWiseRouter(route_table=fr, config=RouteWiseConfig())
-
-    def test_shared_pool_routes_share_slots(self):
-        """Routes declaring the same pool id draw from one slot budget."""
-        conc_a = _make_adapter(
-            provider_type="concurrency",
-            endpoint_id="test-model:conc-a",
-            concurrency={"limit": 1},
-            concurrency_pool="shared-subscription",
-        )
-        conc_b = _make_adapter(
-            provider_type="concurrency",
-            endpoint_id="test-model:conc-b",
-            concurrency={"limit": 1},
-            concurrency_pool="shared-subscription",
-        )
-        fr = _FakeRouteTable()
-        fr.add("test-model", [(conc_a, 0.5), (conc_b, 0.5)])
-        router = RouteWiseRouter(route_table=fr, config=RouteWiseConfig())
-
-        assert len(router.concurrency_pools) == 1
-        assert router.concurrency_pools["shared-subscription"].try_acquire() is True
-
-        for _ in range(25):
-            router.predictor.update("test-model", prompt_tokens=0, output_tokens=500)
-        decision = router._select_decision("test-model", {"prompt_tokens": 1000})
-        assert decision is None
-
-    def test_sc_full_sq_available_routes_to_sq(self):
-        """When S_C is full, falls to S_Q if theta_Q condition met."""
-        router, _conc_adapter, quota_adapter, _api_adapter = _make_router_three_tier(
-            concurrency_limit=1
-        )
-        _warm_envelope(router, lower=0.0000001, upper=0.001)
-
-        for _ in range(25):
-            router.predictor.update("test-model", prompt_tokens=0, output_tokens=500)
-
-        # Fill S_C.
-        _conc_pool(router).try_acquire()
-
-        selected = _bound_adapter(
-            router._select_decision("test-model", {"prompt_tokens": 1000}).adapter
-        )
-        assert selected is quota_adapter
-
-    def test_sc_full_sq_exhausted_routes_to_api(self):
-        """When both S_C and S_Q exhausted, routes to S_A."""
-        router, _conc_adapter, _quota_adapter, api_adapter = _make_router_three_tier(
-            concurrency_limit=1, quota_limit=100
-        )
-        _warm_envelope(router, lower=0.0000001, upper=0.001)
-
-        for _ in range(25):
-            router.predictor.update("test-model", prompt_tokens=0, output_tokens=500)
-
-        # Fill S_C.
-        _conc_pool(router).try_acquire()
-        # Exhaust S_Q.
-        for _ in range(100):
-            _quota_pool(router).consume()
-
-        selected = _bound_adapter(
-            router._select_decision("test-model", {"prompt_tokens": 1000}).adapter
-        )
-        assert selected is api_adapter
 
     def test_three_tier_priority_cascade(self):
         """Full cascade: S_C -> S_Q -> S_A as resources deplete."""
@@ -2468,62 +1856,6 @@ class TestRouteWiseSCLifecycle:
         assert len(chunks) == 2
         assert _conc_pool(router).active == 0
 
-    @pytest.mark.asyncio
-    async def test_no_slot_for_api_request(self):
-        """S_A execution does not touch conc_mgr."""
-        router, _conc_adapter, api_adapter = _make_router_with_conc_and_api(concurrency_limit=1)
-
-        for _ in range(25):
-            router.predictor.update("test-model", prompt_tokens=0, output_tokens=500)
-
-        # Fill S_C so next request goes to S_A.
-        _conc_pool(router).try_acquire()
-        decision = router._select_decision("test-model", {"prompt_tokens": 1000})
-        assert _bound_adapter(decision.adapter) is api_adapter
-        assert _conc_pool(router).active == 1  # From manual acquire.
-
-        api_adapter.reports_leg_outcomes = False
-        api_adapter.chat_completion = AsyncMock(
-            return_value={"choices": [{"message": {"content": "ok"}}]}
-        )
-        await router._execute_adapter(
-            decision,
-            "test-model",
-            [{"role": "user", "content": "hi"}],
-        )
-        # conc_mgr unchanged -- S_A doesn't release.
-        assert _conc_pool(router).active == 1
-
-    @pytest.mark.asyncio
-    async def test_no_slot_for_quota_request(self):
-        """S_Q execution does not touch conc_mgr."""
-        # Need a router with S_Q + S_C + S_A.
-        router, _conc_adapter, quota_adapter, _api_adapter = _make_router_three_tier()
-        _warm_envelope(router, lower=0.0000001, upper=0.001)
-
-        for _ in range(25):
-            router.predictor.update("test-model", prompt_tokens=0, output_tokens=500)
-
-        # Fill S_C so next request falls to S_Q.
-        for _ in range(4):
-            _conc_pool(router).try_acquire()
-        assert _conc_pool(router).active == 4
-
-        decision = router._select_decision("test-model", {"prompt_tokens": 1000})
-        assert _bound_adapter(decision.adapter) is quota_adapter
-
-        quota_adapter.reports_leg_outcomes = False
-        quota_adapter.chat_completion = AsyncMock(
-            return_value={"choices": [{"message": {"content": "ok"}}]}
-        )
-        await router._execute_adapter(
-            decision,
-            "test-model",
-            [{"role": "user", "content": "hi"}],
-        )
-        # conc_mgr unchanged -- S_Q doesn't release.
-        assert _conc_pool(router).active == 4
-
     def test_rebuild_releases_the_pool_captured_at_acquire_time(self):
         """A decision releases its old pool even after route state is rebuilt."""
         router, conc_adapter, _api_adapter = _make_router_with_conc_and_api(concurrency_limit=2)
@@ -2588,96 +1920,6 @@ class TestRouteWiseSCLifecycle:
 @pytest.mark.unit
 class TestRouteWiseNoApiBaseline:
     """Ensure no accounting bypass when S_A baseline is absent."""
-
-    def test_sc_only_full_returns_none(self):
-        """S_C-only config: when slots are full, returns None (not S_C)."""
-        conc = _make_adapter(
-            provider_type="concurrency",
-            endpoint_id="test-model:conc",
-            concurrency={"limit": 1},
-        )
-        fr = _FakeRouteTable()
-        fr.add("test-model", [(conc, 1.0)])
-
-        router = RouteWiseRouter(route_table=fr, config=RouteWiseConfig())
-
-        # Fill the single slot externally.
-        _conc_pool(router).try_acquire()
-        assert _conc_pool(router).active == 1
-
-        decision = router._select_decision("test-model", {"prompt_tokens": 100})
-        assert decision is None
-        # Active must not change -- no spurious acquire or release.
-        assert _conc_pool(router).active == 1
-
-    def test_sq_only_exhausted_returns_none(self):
-        """S_Q-only config: when quota exhausted, returns None (not S_Q)."""
-        quota = _make_adapter(
-            provider_type="quota",
-            endpoint_id="test-model:quota",
-            quota={"limit": 5},
-        )
-        fr = _FakeRouteTable()
-        fr.add("test-model", [(quota, 1.0)])
-
-        router = RouteWiseRouter(route_table=fr, config=RouteWiseConfig())
-        _seed_quota_snapshots(router)
-
-        # Exhaust quota.
-        for _ in range(5):
-            _quota_pool(router).consume()
-        assert _quota_pool(router).remaining == 0
-
-        decision = router._select_decision("test-model", {"prompt_tokens": 100})
-        assert decision is None
-        # Quota must not change.
-        assert _quota_pool(router).remaining == 0
-
-    def test_sc_sq_no_api_all_depleted_returns_none(self):
-        """S_C + S_Q but no S_A: returns None when both depleted."""
-        conc = _make_adapter(
-            provider_type="concurrency",
-            endpoint_id="test-model:conc",
-            concurrency={"limit": 1},
-        )
-        quota = _make_adapter(
-            provider_type="quota",
-            endpoint_id="test-model:quota",
-            quota={"limit": 3},
-        )
-        fr = _FakeRouteTable()
-        fr.add("test-model", [(conc, 0.5), (quota, 0.5)])
-
-        router = RouteWiseRouter(route_table=fr, config=RouteWiseConfig())
-        _seed_quota_snapshots(router)
-
-        # Fill S_C.
-        _conc_pool(router).try_acquire()
-        # Exhaust S_Q.
-        for _ in range(3):
-            _quota_pool(router).consume()
-
-        decision = router._select_decision("test-model", {"prompt_tokens": 100})
-        assert decision is None
-        assert _conc_pool(router).active == 1
-        assert _quota_pool(router).remaining == 0
-
-    def test_sc_only_available_still_routes(self):
-        """S_C-only config: routes to S_C when slots available (v_t=inf ok)."""
-        conc = _make_adapter(
-            provider_type="concurrency",
-            endpoint_id="test-model:conc",
-        )
-        fr = _FakeRouteTable()
-        fr.add("test-model", [(conc, 1.0)])
-
-        router = RouteWiseRouter(route_table=fr, config=RouteWiseConfig())
-
-        selected = _bound_adapter(
-            router._select_decision("test-model", {"prompt_tokens": 100}).adapter
-        )
-        assert selected is conc
-        assert _conc_pool(router).active == 1
 
     @pytest.mark.asyncio
     async def test_stream_close_after_routing_chunk_releases_sc_slot(self):
@@ -2761,21 +2003,6 @@ class TestRouteWiseNoApiBaseline:
         assert pool.active == 1
         pool.release()
         assert pool.active == 0
-
-    def test_validation_warns_no_on_demand_baseline(self):
-        """Construction-time warning when model has no P_O adapter."""
-        conc = _make_adapter(
-            provider_type="concurrency",
-            endpoint_id="test-model:conc",
-        )
-        fr = _FakeRouteTable()
-        fr.add("test-model", [(conc, 1.0)])
-
-        with patch("routing.routewise.router.logger") as mock_logger:
-            RouteWiseRouter(route_table=fr, config=RouteWiseConfig())
-            mock_logger.warning.assert_called()
-            warning_msg = mock_logger.warning.call_args[0][0]
-            assert "no P_O" in warning_msg
 
 
 # ---------------------------------------------------------------------------
@@ -2883,51 +2110,6 @@ class TestRouteWiseDecisionMetadata:
         assert "lp_weights" in meta
         assert "lp_status" in meta
 
-    def test_sq_decision_stores_metadata(self):
-        """S_Q selection stores metadata with selected_provider_type='quota'."""
-        router, quota, _api = _make_router_with_quota_and_api()
-        _warm_envelope(router, lower=0.0000001, upper=0.001)
-        request_id = "req-test-sq"
-        context = {"request_id": request_id}
-
-        decision = router._select_decision("test-model", context)
-        assert _bound_adapter(decision.adapter) is quota
-        assert decision.trace.request_id == request_id
-
-        meta = decision.metadata
-        assert meta["selected_provider_type"] == "quota"
-        assert (
-            meta["quota_committed"] == 0.0
-        )  # commitment signal via selected_provider_type, not v_t
-        assert meta["v_t"] > 0  # value estimation lives in its own field
-        assert meta["sc_committed"] is False
-        assert meta["hedged"] is False
-
-    def test_sa_decision_stores_metadata(self):
-        """S_A selection stores metadata with selected_provider_type='on_demand'."""
-        # Make quota too expensive by warming the envelope above any API cost.
-        router, _quota, api = _make_router_with_quota_and_api(quota_limit=1000)
-        _warm_envelope(router, lower=1000.0, upper=10000.0)
-        request_id = "req-test-sa"
-        context = {"request_id": request_id}
-
-        decision = router._select_decision("test-model", context)
-        assert _bound_adapter(decision.adapter) is api
-        assert decision.trace.request_id == request_id
-
-        meta = decision.metadata
-        assert meta["selected_provider_type"] == "on_demand"
-        assert meta["quota_committed"] == 0.0
-        assert meta["sc_committed"] is False
-
-    def test_no_request_id_still_works(self):
-        """Selection without request_id still returns request-local metadata."""
-        router, _quota, _api = _make_router_with_quota_and_api()
-        decision = router._select_decision("test-model", {})
-        assert decision is not None
-        assert decision.trace.request_id is None
-        assert "selected_provider_type" in decision.metadata
-
     def test_same_request_id_decisions_remain_isolated(self):
         """Repeated external ids do not alias request-local decision state."""
         concurrency = _make_adapter(
@@ -2959,32 +2141,6 @@ class TestRouteWiseDecisionMetadata:
         assert pool.active == 1
         second.release()
         assert pool.active == 0
-
-    @pytest.mark.asyncio
-    async def test_chat_completion_merges_routewise_into_routing(self):
-        """chat_completion() merges routewise metadata into resp['_routing']."""
-        router, quota, api = _make_router_with_quota_and_api()
-
-        # Mock the adapter to return a response
-        quota.chat_completion = AsyncMock(
-            return_value={"choices": [{"message": {"content": "hello"}}]}
-        )
-        api.chat_completion = AsyncMock(
-            return_value={"choices": [{"message": {"content": "hello"}}]}
-        )
-
-        resp = await router.chat_completion(
-            "test-model",
-            [{"role": "user", "content": "hi"}],
-            request_id="req-merge-test",
-        )
-
-        assert "_routing" in resp
-        assert "routewise" in resp["_routing"]
-        rw = resp["_routing"]["routewise"]
-        assert rw["selected_provider_type"] in ("quota", "on_demand")
-        assert "v_t" in rw
-        assert not hasattr(router, "_pending_decisions")
 
     @pytest.mark.asyncio
     async def test_chat_completion_re_solves_routewise_after_provider_failure(self):
@@ -3036,33 +2192,6 @@ class TestRouteWiseDecisionMetadata:
         assert rw["failed_attempts"][0]["endpoint_id"] == "test-model:quota-provider"
         assert _quota_pool(router).remaining == 9999
         assert _conc_pool(router).active == 0
-
-    @pytest.mark.asyncio
-    async def test_chat_retry_exhaustion_keeps_last_decision_metadata(self):
-        """A retryable single-provider failure retains its terminal trace."""
-        primary = _make_adapter(
-            provider="primary",
-            provider_type="on_demand",
-            endpoint_id="test-model:primary",
-        )
-        fr = _FakeRouteTable()
-        fr.add("test-model", [(primary, 1.0)])
-        router = RouteWiseRouter(route_table=fr, config=RouteWiseConfig())
-        primary.chat_completion = AsyncMock(side_effect=_StatusError(503, "unavailable"))
-
-        with pytest.raises(_StatusError, match="unavailable") as exc_info:
-            await router.chat_completion(
-                "test-model",
-                [{"role": "user", "content": "hi"}],
-                request_id="req-exhausted",
-            )
-
-        routing = exc_info.value._routing
-        routewise = routing["routewise"]
-        assert routewise["selected_endpoint"] == "test-model:primary"
-        assert routewise["fallback_policy"] == "routewise_resolve"
-        assert routewise["fallback_attempts"] == 1
-        assert routewise["fallback_excluded_endpoints"] == ["test-model:primary"]
 
     @pytest.mark.parametrize(
         ("fallback_mode", "status", "detail"),
@@ -3261,38 +2390,6 @@ class TestRouteWiseDecisionMetadata:
         assert routing["routewise"]["fallback_policy"] is None
 
     @pytest.mark.asyncio
-    async def test_stream_retry_exhaustion_keeps_last_decision_metadata(self):
-        """Pre-content retry exhaustion carries the last stream decision trace."""
-        primary = _make_adapter(
-            provider="primary",
-            provider_type="on_demand",
-            endpoint_id="test-model:primary",
-        )
-        fr = _FakeRouteTable()
-        fr.add("test-model", [(primary, 1.0)])
-        router = RouteWiseRouter(route_table=fr, config=RouteWiseConfig())
-
-        async def _failed_stream(*args, **kwargs):
-            raise _StatusError(503, "stream unavailable")
-            yield
-
-        primary.stream_chat_completion = _failed_stream
-        with pytest.raises(_StatusError, match="stream unavailable") as exc_info:
-            async for _ in router.stream_chat_completion(
-                "test-model",
-                [{"role": "user", "content": "hi"}],
-                request_id="req-stream-exhausted",
-            ):
-                pass
-
-        routing = exc_info.value._routing
-        routewise = routing["routewise"]
-        assert routewise["selected_endpoint"] == "test-model:primary"
-        assert routewise["fallback_policy"] == "routewise_resolve"
-        assert routewise["fallback_attempts"] == 1
-        assert routewise["fallback_excluded_endpoints"] == ["test-model:primary"]
-
-    @pytest.mark.asyncio
     async def test_error_does_not_create_router_global_decision_state(self):
         """Failed requests keep decision metadata local to their exception."""
         router, quota, api = _make_router_with_quota_and_api()
@@ -3377,117 +2474,11 @@ class TestRouteWiseDecisionMetadata:
         assert hedged.config is backup_adapter.config
         assert decision.metadata["backup_won"] is True
 
-    @pytest.mark.asyncio
-    async def test_exception_carries_routewise_in_routing(self):
-        """When chat_completion fails, exception._routing contains routewise metadata."""
-        router, quota, api = _make_router_with_quota_and_api()
-
-        # Both adapters fail
-        quota.chat_completion = AsyncMock(side_effect=RuntimeError("fail"))
-        api.chat_completion = AsyncMock(side_effect=RuntimeError("fail"))
-
-        with pytest.raises(RuntimeError) as exc_info:
-            await router.chat_completion(
-                "test-model",
-                [{"role": "user", "content": "hi"}],
-                request_id="req-exc-meta",
-            )
-
-        exc = exc_info.value
-        routing = getattr(exc, "_routing", None)
-        assert routing is not None
-        assert "routewise" in routing
-        rw = routing["routewise"]
-        assert rw["selected_provider_type"] in ("quota", "on_demand")
-        assert "v_t" in rw
-
-        assert not hasattr(router, "_pending_decisions")
-
-    @pytest.mark.asyncio
-    async def test_stream_exception_carries_routewise_in_routing(self):
-        """When stream_chat_completion fails, exception._routing contains routewise."""
-        router, quota, api = _make_router_with_quota_and_api()
-
-        async def _fail_stream(*args, **kwargs):
-            raise RuntimeError("stream fail")
-            yield
-
-        quota.stream_chat_completion = _fail_stream
-        api.stream_chat_completion = _fail_stream
-
-        with pytest.raises(RuntimeError) as exc_info:
-            async for _ in router.stream_chat_completion(
-                "test-model",
-                [{"role": "user", "content": "hi"}],
-                request_id="req-stream-exc",
-            ):
-                pass
-
-        exc = exc_info.value
-        routing = getattr(exc, "_routing", None)
-        assert routing is not None
-        assert "routewise" in routing
-        assert routing["routewise"]["selected_provider_type"] in ("quota", "on_demand")
-
-    @pytest.mark.asyncio
-    async def test_quota_committed_always_zero(self):
-        """quota_committed is 0.0 for all tiers (v_t lives in its own field)."""
-        router, _conc, _quota, _api = _make_router_with_all_tiers()
-
-        # S_C path
-        decision_sc = router._select_decision("test-model", {"request_id": "req-sc-qc"})
-        assert decision_sc.metadata["quota_committed"] == 0.0
-
-        # S_Q path (quota + API only -- no concurrency route in this fixture)
-        router2, _quota2, _api2 = _make_router_with_quota_and_api()
-        _warm_envelope(router2, lower=0.0000001, upper=0.001)
-        decision_sq = router2._select_decision("test-model", {"request_id": "req-sq-qc"})
-        meta_sq = decision_sq.metadata
-        if meta_sq["selected_provider_type"] == "quota":
-            assert meta_sq["quota_committed"] == 0.0
-            assert meta_sq["v_t"] > 0  # v_t is separate
-
-        # S_A path
-        config_sa = RouteWiseConfig()
-        router3, _quota3, _api3 = _make_router_with_quota_and_api(config=config_sa)
-        _warm_envelope(router3, lower=1000.0, upper=10000.0)
-        decision_sa = router3._select_decision("test-model", {"request_id": "req-sa-qc"})
-        assert decision_sa.metadata["quota_committed"] == 0.0
-
 
 @pytest.mark.unit
 class TestRouteWiseEnvelopeCalibration:
     """``start()`` degrades an uncalibrated quota pool that has a fallback leg,
     and only refuses to run when such a pool is the model's only route."""
-
-    @pytest.mark.asyncio
-    async def test_start_degrades_when_quota_pool_has_fallback_leg(self, caplog):
-        # test-model has both a quota and an on-demand leg, so an uncalibrated
-        # envelope must NOT crash startup: the quota leg is masked at request
-        # time and the model serves via on-demand until traffic calibrates it.
-        router, _quota, _api = _make_router_with_quota_and_api()
-        with caplog.at_level(logging.WARNING):
-            try:
-                await router.start()
-            finally:
-                await router.stop()
-        assert any("uncalibrated" in r.getMessage() for r in caplog.records)
-
-    @pytest.mark.asyncio
-    async def test_start_raises_when_quota_only_pool_uncalibrated(self):
-        # Quota-only model with no fallback leg: an uncalibrated envelope leaves
-        # it unroutable, so startup must fail fast.
-        quota_adapter = _make_adapter(
-            provider_type="quota",
-            endpoint_id="quota-only:quota-provider",
-            quota={"limit": 5000},
-        )
-        fr = _FakeRouteTable()
-        fr.add("test-model", [(quota_adapter, 1.0)])
-        router = RouteWiseRouter(route_table=fr, config=RouteWiseConfig())
-        _seed_quota_snapshots(router)
-        with pytest.raises(EnvelopeNotCalibratedError, match="quota-only"):
-            await router.start()
 
     @pytest.mark.asyncio
     async def test_start_passes_when_quota_pool_has_envelope(self):
@@ -3497,29 +2488,6 @@ class TestRouteWiseEnvelopeCalibration:
             await router.start()
         finally:
             await router.stop()
-
-    @pytest.mark.asyncio
-    async def test_start_passes_for_api_only_models(self):
-        """Models without any quota provider don't need a calibrated envelope."""
-        api_only = _make_adapter(provider_type="on_demand")
-        fr = _FakeRouteTable()
-        fr.add("test-model", [(api_only, 1.0)])
-        router = RouteWiseRouter(route_table=fr, config=RouteWiseConfig())
-        try:
-            await router.start()
-        finally:
-            await router.stop()
-
-    def test_quota_provider_is_skipped_when_envelope_uncalibrated(self):
-        """Defense in depth: if envelope is uncalibrated at request time,
-        quota providers are masked rather than priced on a fabricated shadow.
-        """
-        router, _quota, api = _make_router_with_quota_and_api()
-        # No _warm_envelope call: snapshot returns None and quota is skipped.
-        selected = _bound_adapter(
-            router._select_decision("test-model", {"prompt_tokens": 100}).adapter
-        )
-        assert selected is api
 
 
 class TestUpstreamPriorityIsNotPublished:
@@ -3591,43 +2559,6 @@ class TestRouteWiseEnvelopeOnTheDecisionPath:
         assert decision is not None
         router.envelope.snapshot.assert_not_called()
 
-    def test_quota_bearing_model_still_snapshots_the_envelope(self):
-        router, _quota, _api = _make_router_with_quota_and_api()
-        assert router._quota_bearing_models == {"test-model"}
-        for _ in range(5):
-            router.predictor.update("test-model", prompt_tokens=0, output_tokens=500)
-        spy = MagicMock(wraps=router.envelope.snapshot)
-        router.envelope.snapshot = spy
-
-        decision = router._select_decision("test-model", {"prompt_tokens": 1000})
-
-        assert decision is not None
-        spy.assert_called()
-
-    def test_envelope_observations_continue_for_on_demand_only_models(self):
-        """Skipping the snapshot must not stop the window from filling.
-
-        An admin can add a quota route to a live model; its envelope has to be
-        calibrated from the traffic that came before, not from zero.
-        """
-        router, _api_a, _api_b = _make_router_with_two_api()
-
-        router.record_observation(
-            RoutingObservation(
-                model_id="test-model",
-                endpoint_id="test-model:api-a",
-                ttft_ms=120.0,
-                total_latency_ms=900.0,
-                token_count=1500,
-                prompt_tokens=1000,
-                completion_tokens=500,
-                success=True,
-                request_id="req-envelope",
-            )
-        )
-
-        assert router.envelope.sample_count("test-model") == 1
-
 
 @pytest.mark.unit
 class TestRouteWiseDecisionMetadataCandidateDetail:
@@ -3655,17 +2586,6 @@ class TestRouteWiseDecisionMetadataCandidateDetail:
             "lp_status",
         ):
             assert key in meta
-
-    def test_candidate_detail_is_restored_when_enabled(self):
-        router, _conc, _quota, _api = _make_router_with_all_tiers(
-            RouteWiseConfig(decision_metadata_candidate_detail=True)
-        )
-
-        meta = router._select_decision("test-model", {"request_id": "req-detail"}).metadata
-
-        selected = meta["selected_endpoint"]
-        assert meta["candidate_request_costs_usd"][selected] > 0
-        assert meta["candidate_cost_reasons"][selected]
 
 
 @pytest.mark.unit

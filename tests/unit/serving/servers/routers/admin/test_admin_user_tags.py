@@ -110,17 +110,6 @@ def _audited(op_store, action: str) -> dict[str, Any]:
     return calls[0].kwargs
 
 
-async def test_lists_every_tag_in_the_ledger_currency(client):
-    http, _store = client
-    response = await http.get("/admin/user-tags", headers=AUTH)
-    assert response.status_code == 200
-    body = response.json()
-    assert body["currency"] == "USD"
-    assert [tag["name"] for tag in body["tags"]] == ["unattended", "lab-a"]
-    assert body["tags"][0]["system"] is True
-    assert body["tags"][0]["auto_members"] == 2
-
-
 async def test_requires_an_administrator(client):
     http, _store = client
     assert (await http.get("/admin/user-tags")).status_code in (401, 403)

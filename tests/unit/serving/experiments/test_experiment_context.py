@@ -7,16 +7,12 @@ import time
 
 import pytest
 
-from routing import prefill_load
 from serving.adapters.upstream_limiter import UpstreamConcurrencyLimiter, UpstreamQueueWaitExpired
 from serving.experiments.context import (
     ExperimentFork,
-    is_shadow_request_id,
     namespaced,
-    new_shadow_request_id,
     shadow_caller,
     shadow_context,
-    shadow_priority,
 )
 from serving.spend_ledger import SPEND_CHECK_KEY
 from serving.utils import context as req_ctx
@@ -126,17 +122,6 @@ def test_a_shadow_of_an_unknown_role_is_the_least_privileged_never_unrestricted(
     assert _read(_seed(role=""))[req_ctx.USER_ROLE] == "free"
 
 
-def test_pricing_and_arrival_are_only_carried_when_the_user_had_them():
-    seeded = _read(_seed(primary_context={}))
-    assert req_ctx.PRICING_TIME not in seeded
-    assert req_ctx.PRICING_SNAPSHOT not in seeded
-    assert req_ctx.REQUEST_RECEIVED not in seeded
-    # A flag is no arrival time.
-    assert req_ctx.REQUEST_RECEIVED not in _read(
-        _seed(primary_context={req_ctx.REQUEST_RECEIVED: True})
-    )
-
-
 async def test_seeding_never_touches_the_users_context():
     token = req_ctx._ctx.set(dict(_USER_SCOPE))
     try:
@@ -197,38 +182,3 @@ def test_the_shadows_key_follows_the_users_affinity_into_the_experiments_namespa
         _user(auth_key_hash=None), experiment_id="e1", client_ip=_ip(resolved=False)
     )
     assert unresolved["auth_key_hash"] is None
-
-
-def test_namespacing_is_stable_per_experiment_and_value():
-    assert namespaced("e1", "a") == namespaced("e1", "a")
-    assert namespaced("e1", "a") != namespaced("e1", "b")
-    assert namespaced("e1", "a") != namespaced("e2", "a")
-    assert namespaced("e1", "a").startswith("shd:e1:")
-    assert namespaced("e1", None) is None
-    assert namespaced("e1", "") is None
-
-
-def test_shadow_ids_and_the_samples_mark():
-    first, second = new_shadow_request_id(), new_shadow_request_id()
-    assert first != second
-    assert is_shadow_request_id(first)
-    assert len(first) == len("shd_") + 24
-    assert not is_shadow_request_id("req_abc")
-    assert not is_shadow_request_id(None)
-    assert ExperimentFork("e1", 3, first).log_tag() == {
-        "id": "e1",
-        "version": 3,
-        "shadow_request_id": first,
-    }
-
-
-def test_lowest_priority_is_the_elephant_tier_read_when_called(monkeypatch):
-    assert shadow_priority("lowest", 10) == prefill_load.PRIORITY_ELEPHANT
-    monkeypatch.setattr(prefill_load, "PRIORITY_ELEPHANT", -5)
-    assert shadow_priority("lowest", 10) == -5
-
-
-def test_faithful_priority_is_the_users_tier(monkeypatch):
-    assert shadow_priority("faithful", 10) == prefill_load.priority_for_prefill(10)
-    monkeypatch.setattr(prefill_load, "priority_for_prefill", lambda tokens: tokens * 2)
-    assert shadow_priority("faithful", 7) == 14

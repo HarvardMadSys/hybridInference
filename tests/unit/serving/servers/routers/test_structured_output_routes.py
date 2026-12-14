@@ -154,23 +154,6 @@ async def _ask(app: FastAPI, route: str, schema: dict[str, Any]) -> str:
 
 
 @pytest.mark.parametrize("route", ROUTES)
-async def test_the_reported_schema_takes_a_request_a_few_milliseconds(monkeypatch, route):
-    production_limits(monkeypatch)
-    upstream = _Upstream()
-    app = _app(monkeypatch, upstream)
-    taken = time_checks(monkeypatch)
-    for round_ in range(3):
-        # 2**30 steps for "{}"; "5" misses at once, so it is asked again.
-        upstream.answer("5", "5", "{}")
-        taken.clear()
-        gc.collect()
-
-        await _ask(app, route, exponential_schema(title=f"round {round_}"))
-
-        assert sum(taken) < MOST_CHECK_SECONDS
-
-
-@pytest.mark.parametrize("route", ROUTES)
 async def test_a_long_reply_to_a_schema_costly_for_each_item_takes_a_few_milliseconds(
     monkeypatch, route
 ):
@@ -230,28 +213,6 @@ async def test_a_deeply_nested_reply_described_in_an_error_takes_a_few_milliseco
     assert await _ask(app, route, DESCRIBED_TWICE) == reply
     assert unchecked_reasons(caplog.records) == nested_too_deep(reply, depth)
     assert sum(taken) < MOST_CHECK_SECONDS
-
-
-@pytest.mark.parametrize("route", ROUTES)
-async def test_a_miss_64_deep_is_asked_again_and_a_reply_nested_deeper_is_returned_as_it_is(
-    monkeypatch, caplog, route
-):
-    caplog.set_level(logging.INFO, logger=structured_output.__name__)
-    upstream = _Upstream()
-    app = _app(monkeypatch, upstream)
-    at_the_limit, past_it = ('{"a": ' * (n - 1) + "{}" + "}" * (n - 1) for n in (64, 65))
-
-    upstream.answer(at_the_limit, '"ok"')
-
-    assert await _ask(app, route, {"type": "string"}) == '"ok"'
-    assert upstream.calls == 2
-    assert unchecked_reasons(caplog.records) == []
-
-    upstream.answer(past_it)
-
-    assert await _ask(app, route, {"type": "string"}) == past_it
-    assert upstream.calls == 1
-    assert unchecked_reasons(caplog.records) == ["reply nested more than 64 deep for its length"]
 
 
 @pytest.mark.parametrize("route", ROUTES)

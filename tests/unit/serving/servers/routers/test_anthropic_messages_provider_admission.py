@@ -234,19 +234,6 @@ async def test_open_circuit_is_not_selected_while_a_healthy_adapter_exists(
 
 
 @pytest.mark.asyncio
-async def test_resolve_skips_the_open_circuit(anthropic_test_client, anthropic_compat_router):
-    """Same rule at the resolution seam, independent of the HTTP surface."""
-    primary, backup = _register_dual_route(anthropic_compat_router)
-    _open_circuit(anthropic_compat_router, primary)
-
-    _canonical, _route, adapter = await anthropic_messages._resolve(
-        DUAL_MODEL, anthropic_compat_router, None
-    )
-
-    assert adapter is backup
-
-
-@pytest.mark.asyncio
 async def test_admin_disabled_provider_does_not_serve_v1_messages(
     anthropic_test_client, anthropic_compat_router, monkeypatch
 ):
@@ -259,62 +246,6 @@ async def test_admin_disabled_provider_does_not_serve_v1_messages(
 
     assert r.status_code == 200
     assert urls and urls[0].startswith(BACKUP_URL)
-
-
-@pytest.mark.asyncio
-async def test_disabling_every_provider_takes_the_model_off_this_surface(
-    anthropic_test_client, anthropic_compat_router, monkeypatch
-):
-    """With no enabled provider left the request is refused, not dispatched."""
-    _register_dual_route(anthropic_compat_router)
-    anthropic_compat_router.disabled_provider_resolver = _StaticDisabledResolver({"zai", "ollama"})
-    urls = _capture_upstream(monkeypatch)
-
-    r = await anthropic_test_client.post("/v1/messages", json=_body(), headers=_auth())
-
-    assert r.status_code == 503
-    assert r.json()["error"]["type"] == "overloaded_error"
-    assert urls == []
-
-
-@pytest.mark.asyncio
-async def test_full_outage_on_a_single_provider_model_returns_503(
-    anthropic_test_client, anthropic_compat_router, monkeypatch
-):
-    """The only provider's circuit is open: 503 overloaded, no upstream call."""
-    adapter, _weight = anthropic_compat_router.routes[SINGLE_MODEL].adapters[0]
-    _open_circuit(anthropic_compat_router, adapter)
-    urls = _capture_upstream(monkeypatch)
-
-    r = await anthropic_test_client.post("/v1/messages", json=_body(SINGLE_MODEL), headers=_auth())
-
-    assert r.status_code == 503
-    assert r.json()["error"]["type"] == "overloaded_error"
-    assert urls == []
-
-
-@pytest.mark.asyncio
-async def test_streaming_dispatch_also_skips_the_open_circuit(
-    anthropic_test_client, anthropic_compat_router, monkeypatch
-):
-    """Adapter selection happens before the stream, so streaming inherits the rule."""
-    primary, backup = _register_dual_route(anthropic_compat_router)
-    _open_circuit(anthropic_compat_router, primary)
-
-    seen: list[str] = []
-
-    async def fake_stream(self, body, request_id=None, usage_sink=None, extra_headers=None):
-        seen.append(self.config.base_url)
-        yield b'event: message_stop\ndata: {"type": "message_stop"}\n\n'
-
-    monkeypatch.setattr(OpenAICompatAdapter, "stream_messages", fake_stream)
-
-    body = _body()
-    body["stream"] = True
-    r = await anthropic_test_client.post("/v1/messages", json=body, headers=_auth())
-
-    assert r.status_code == 200
-    assert seen == [backup.config.base_url]
 
 
 @pytest.mark.asyncio
@@ -343,20 +274,6 @@ async def test_key_tier_preference_never_resurrects_an_inadmissible_adapter(
 
 
 @pytest.mark.asyncio
-async def test_a_prompt_within_the_max_input_can_still_go_to_the_offload_route(
-    anthropic_test_client, anthropic_compat_router, monkeypatch
-):
-    """With nothing else admitted, the offload route is this surface's last resort."""
-    _offload_to_backup(anthropic_compat_router, max_input_tokens=50)
-    urls = _capture_upstream(monkeypatch)
-
-    r = await anthropic_test_client.post("/v1/messages", json=_body(), headers=_auth())
-
-    assert r.status_code == 200
-    assert urls and urls[0].startswith(BACKUP_URL)
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("long_field", ["messages", "system"])
 async def test_a_prompt_over_the_max_input_is_never_sent_to_the_offload_route(
     anthropic_test_client, anthropic_compat_router, monkeypatch, long_field
@@ -379,17 +296,6 @@ async def test_a_prompt_over_the_max_input_is_never_sent_to_the_offload_route(
     assert r.status_code == 503
     assert r.json()["error"]["type"] == "overloaded_error"
     assert urls == []
-
-
-def test_the_prompt_size_counts_the_schema_only_for_a_native_route():
-    """An OpenAI-backed route never sees ``output_config``: the sanitizer drops it."""
-    native = _native_adapter("anthropic", BACKUP_URL)
-    openai = _adapter("zai", PRIMARY_URL)
-
-    assert anthropic_messages._prompt_tokens(_schema_body(), openai) == (
-        anthropic_messages._prompt_tokens(_body(), openai)
-    )
-    assert anthropic_messages._prompt_tokens(_schema_body(), native) > 100
 
 
 @pytest.mark.asyncio

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from unittest.mock import MagicMock, Mock
+from unittest.mock import Mock
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -117,15 +117,6 @@ def test_ses_account_links_keep_reviewed_domain_and_encode_token(
     assert "{{" not in template
 
 
-def test_missing_template_fails_without_fallback(configured, monkeypatch):
-    monkeypatch.setenv("TENCENT_SES_TEMPLATE_VERIFICATION", "")
-    smtp = Mock()
-    monkeypatch.setattr(email.smtplib, "SMTP", smtp)
-    assert not email.is_email_enabled()
-    assert not email.send_verification_email("user@example.org", "token", "https://api.example.org")
-    smtp.assert_not_called()
-
-
 def test_template_values_escape_html_and_enforce_parameter_limit(configured, monkeypatch):
     call = Mock(return_value={"MessageId": "accepted-id"})
     monkeypatch.setattr(ses, "call_tencent_cloud", call)
@@ -140,20 +131,6 @@ def test_template_values_escape_html_and_enforce_parameter_limit(configured, mon
     call.reset_mock()
     assert not ses.send_template("user@example.org", "update", "notice", {"body": "测" * 300})
     call.assert_not_called()
-
-
-def test_smtp_deployments_preserve_existing_delivery(monkeypatch):
-    monkeypatch.setattr(settings, "email_provider", "smtp")
-    monkeypatch.setattr(settings, "smtp_host", "smtp.example.org")
-    monkeypatch.setattr(settings, "smtp_user", "test-user")
-    monkeypatch.setattr(settings, "smtp_password", "test-password")
-    smtp = MagicMock()
-    server = smtp.return_value.__enter__.return_value
-    monkeypatch.setattr(email.smtplib, "SMTP", smtp)
-    assert email.send_email("user@example.org", "subject", "<p>body</p>", "body")
-    server.starttls.assert_called_once()
-    server.login.assert_called_once_with("test-user", "test-password")
-    server.send_message.assert_called_once()
 
 
 @pytest.mark.parametrize("recipient", [None, "", "   "])

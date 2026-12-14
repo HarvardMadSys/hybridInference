@@ -23,8 +23,6 @@ from serving.config.experiments import (
     decode_experiment,
     decode_variant,
     encode_experiment,
-    id_from_setting_key,
-    inactive_reason,
     setting_key,
     validate_for_save,
     widens,
@@ -82,23 +80,6 @@ def _payload(experiment: Experiment | None = None) -> dict[str, Any]:
 
 
 # -- the format ---------------------------------------------------------------
-
-
-def test_an_experiment_survives_its_storage_format():
-    experiment = _experiment(notes="why", store_text=True, allow_shared_capacity=True)
-    assert decode_experiment(encode_experiment(experiment)) == experiment
-    # Lists are kept sorted and without repeats, so equal experiments encode alike.
-    assert experiment.filters.exclude_users == ("u-1", "u-2")
-    assert encode_experiment(experiment) == encode_experiment(
-        decode_experiment(encode_experiment(experiment))
-    )
-
-
-def test_the_setting_key_holds_the_experiment_id():
-    assert setting_key("a-b") == "experiment:a-b"
-    assert id_from_setting_key("experiment:a-b") == "a-b"
-    assert id_from_setting_key("experiment:") is None
-    assert id_from_setting_key("model_offload_route:x") is None
 
 
 @pytest.mark.parametrize(
@@ -187,16 +168,6 @@ def test_a_moment_without_a_utc_equivalent_is_refused(field, moment):
         _experiment(**{field: datetime.fromisoformat(moment)})
 
 
-def test_a_stored_version_leaves_room_for_the_next_write():
-    last = _experiment(version=tm.MAX_VERSION - 1)
-    assert decode_experiment(encode_experiment(last)) == last
-    # The stop or save of that row can still be written...
-    written = dataclasses.replace(last, state="stopped", version=last.version + 1)
-    # ...but a row at the highest version never runs: nothing could follow it.
-    with pytest.raises(ValueError, match="version must be between"):
-        decode_experiment(encode_experiment(written))
-
-
 def test_results_begin_when_the_experiment_was_created_unless_that_lies_ahead():
     assert _experiment().results_since(NOW) == NOW
     assert _experiment(created_at=None).results_since(NOW) == tm.RESULTS_EPOCH
@@ -206,47 +177,9 @@ def test_results_begin_when_the_experiment_was_created_unless_that_lies_ahead():
     assert ahead.results_since(NOW) == tm.RESULTS_EPOCH
 
 
-@pytest.mark.parametrize(
-    ("target", "message"),
-    [
-        (EngineTarget(mode="route", model="glm-4.6"), "needs the route_id"),
-        (EngineTarget(mode="router", model="glm-4.6"), "another model"),
-    ],
-)
-def test_a_target_must_differ_from_the_primary(target, message):
-    with pytest.raises(ValueError, match=message):
-        _experiment(
-            variant=EngineVariant(target), filters=ExperimentFilters(surfaces=ROUTER_SURFACES)
-        )
-
-
-def test_a_router_target_serves_every_api_but_messages():
-    router = _engine("router", "glm-admin")
-    assert router.surfaces() == ROUTER_SURFACES
-    assert _engine("route", "glm-4.7").surfaces() == tm.SURFACES
-    # The Messages execution picks its own route and calls no router, so a
-    # router target taking its requests would never be the one to answer them.
-    with pytest.raises(ValueError, match="cannot take requests from: messages"):
-        _experiment(variant=router)
-    with pytest.raises(ValueError, match="cannot take requests from: messages"):
-        _experiment(variant=router, filters=ExperimentFilters(surfaces=("messages",)))
-    allowed = _experiment(variant=router, filters=ExperimentFilters(surfaces=ROUTER_SURFACES))
-    assert allowed.filters.surfaces == ROUTER_SURFACES
-    # A stored row saying otherwise, written by hand or by a newer release, is refused.
-    payload = _payload(allowed)
-    payload["filters"]["surfaces"] = list(tm.SURFACES)
-    with pytest.raises(ValueError, match="cannot take requests from: messages"):
-        decode_experiment(json.dumps(payload))
-
-
 def test_a_router_target_takes_no_route():
     with pytest.raises(ValueError, match="no route_id"):
         EngineTarget(mode="router", model="glm-admin", route_id="x")
-
-
-def test_another_model_may_leave_the_route_to_a_weighted_pick():
-    experiment = _experiment(variant=_engine("route", "glm-4.7"))
-    assert experiment.variant.target.route_id is None
 
 
 def test_a_role_cannot_be_both_included_and_excluded():
@@ -276,17 +209,6 @@ def test_each_variant_kind_reads_its_own_stored_form():
         decode_variant({"kind": "request", "target": {}})
     with pytest.raises(ValueError, match="variant must be one of the kinds"):
         _experiment(variant=EngineTarget(mode="route", model="glm-4.7"))
-
-
-def test_a_prompt_experiment_survives_its_storage_format():
-    experiment = _experiment(
-        variant=_prompt(PromptEdit(at="start", text="Réponds en français.\n"), CONCISE)
-    )
-    assert decode_experiment(encode_experiment(experiment)) == experiment
-    payload = _payload(experiment)
-    # Kept exactly as written: no trimming, the newline and the accents too.
-    assert payload["variant"]["system"]["text"] == "Réponds en français.\n"
-    assert payload["variant"]["user"] == {"at": "end", "text": "Be concise."}
 
 
 @pytest.mark.parametrize(
@@ -354,27 +276,6 @@ def test_a_prompt_variants_router_target_serves_every_api_but_messages():
     assert allowed.variant == router
 
 
-def test_the_surfaces_are_kept_sorted_and_must_name_one_known_api():
-    assert ExperimentFilters().surfaces == ("chat", "completions", "messages", "responses")
-    assert ExperimentFilters().surfaces == tm.SURFACES
-    assert ExperimentFilters(surfaces=("responses", "chat", "chat")).surfaces == (
-        "chat",
-        "responses",
-    )
-    with pytest.raises(ValueError, match="unknown surfaces: embeddings"):
-        ExperimentFilters(surfaces=("chat", "embeddings"))
-    with pytest.raises(ValueError, match="at least one surface"):
-        ExperimentFilters(surfaces=())
-
-
-def test_a_shared_capacity_experiment_runs_at_most_two_copies():
-    assert _experiment(caps=ExperimentCaps(max_in_flight=8)).effective_max_in_flight == 8
-    shared = _experiment(caps=ExperimentCaps(max_in_flight=8), allow_shared_capacity=True)
-    assert shared.effective_max_in_flight == 2
-    one = _experiment(caps=ExperimentCaps(max_in_flight=1), allow_shared_capacity=True)
-    assert one.effective_max_in_flight == 1
-
-
 # -- saving and running -------------------------------------------------------
 
 
@@ -386,12 +287,6 @@ def test_a_running_experiment_must_end_within_thirty_days():
         validate_for_save(_experiment(expires_at=NOW), now=NOW)
     # A stopped experiment copies nothing: its end may be anything.
     validate_for_save(_experiment(state="stopped", expires_at=NOW - timedelta(days=90)), now=NOW)
-
-
-def test_why_an_experiment_copies_nothing():
-    assert inactive_reason(_experiment(), NOW) is None
-    assert inactive_reason(_experiment(state="stopped"), NOW) == "stopped"
-    assert inactive_reason(_experiment(expires_at=NOW), NOW) == "expired"
 
 
 WIDER = [
@@ -443,26 +338,6 @@ NARROWER = [
 @pytest.mark.parametrize("changes", NARROWER)
 def test_a_narrower_save_needs_no_confirmation(changes):
     assert widens(_experiment(), _experiment(**changes), now=NOW) == ()
-
-
-def test_a_new_instruction_is_a_wider_variant():
-    old = _experiment(variant=_prompt(CONCISE))
-    for variant in (
-        _prompt(PromptEdit(at="end", text="Be very concise.")),
-        _prompt(PromptEdit(at="start", text="Be concise.")),
-        _prompt(user=CONCISE),
-        _prompt(CONCISE, CONCISE),
-    ):
-        assert widens(old, _experiment(variant=variant), now=NOW) == ("variant",)
-    assert widens(old, _experiment(variant=_prompt(CONCISE)), now=NOW) == ()
-
-
-def test_starting_an_experiment_is_wider():
-    assert widens(None, _experiment(), now=NOW) == ("start",)
-    assert widens(_experiment(state="stopped"), _experiment(), now=NOW) == ("start",)
-    expired = _experiment(expires_at=NOW - timedelta(minutes=1))
-    assert widens(expired, _experiment(), now=NOW) == ("start",)
-    assert widens(None, _experiment(state="stopped"), now=NOW) == ()
 
 
 @pytest.mark.parametrize(

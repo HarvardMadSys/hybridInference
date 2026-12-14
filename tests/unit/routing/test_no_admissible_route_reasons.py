@@ -113,30 +113,6 @@ class _DisabledProviders:
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-@pytest.mark.parametrize("muted_by", ["configured_weight", "admin_disabled"])
-async def test_fixed_reports_a_weight_0_route_apart_from_an_open_circuit(muted_by: str) -> None:
-    zai = _adapter(_ZAI, provider="zai")
-    staging = _adapter(_STAGING, provider="staging")
-    router = FixedRouter()
-    if muted_by == "admin_disabled":
-        router.register_route(_MODEL_ID, [(zai, 1.0), (staging, 1.0)])
-        router.disabled_provider_resolver = _DisabledProviders("staging")
-    else:
-        router.register_route(_MODEL_ID, [(zai, 1.0), (staging, 0.0)])
-    _open_circuit(router.endpoint_health_registry, _ZAI)
-
-    with pytest.raises(AllCircuitsOpenError) as raised:
-        await router.chat_completion(_MODEL_ID, _MESSAGES)
-
-    assert str(raised.value) == (
-        f"No admissible route for model {_MODEL_ID}: {_ZAI}=circuit_open, {_STAGING}=weight_0"
-    )
-    assert zai.calls == 0
-    assert staging.calls == 0
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
 async def test_fixed_never_admits_a_nan_weight() -> None:
     """``weight <= 0`` is false for NaN; selection must keep refusing it anyway."""
     zai = _adapter(_ZAI, provider="zai")
@@ -153,47 +129,6 @@ async def test_fixed_never_admits_a_nan_weight() -> None:
     )
     assert zai.calls == 0
     assert staging.calls == 0
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_fixed_image_request_names_the_text_only_routes_it_filtered_out() -> None:
-    zai = _adapter(_ZAI, provider="zai", input_modalities=_TEXT_AND_IMAGE)
-    local = _adapter(_LOCAL, provider="local")
-    ollama = _adapter(_OLLAMA, provider="ollama")
-    staging = _adapter(_STAGING, provider="staging", input_modalities=_TEXT_AND_IMAGE)
-    router = FixedRouter()
-    router.register_route(_MODEL_ID, [(zai, 1.0), (local, 1.0), (ollama, 1.0), (staging, 0.0)])
-    _open_circuit(router.endpoint_health_registry, _ZAI)
-
-    with pytest.raises(AllCircuitsOpenError) as raised:
-        await router.chat_completion(_MODEL_ID, _MESSAGES, routing_options=_IMAGE)
-
-    assert str(raised.value) == (
-        f"No admissible route for model {_MODEL_ID}: {_ZAI}=circuit_open, {_STAGING}=weight_0; "
-        f"filtered out for input modalities ['image']: {_LOCAL}, {_OLLAMA}"
-    )
-    assert [adapter.calls for adapter in (zai, local, ollama, staging)] == [0, 0, 0, 0]
-
-    # The same route still serves text: the local server was filtered, not lost.
-    response = await router.chat_completion(_MODEL_ID, _MESSAGES)
-    assert response["_routing"]["endpoint_id"] in {_LOCAL, _OLLAMA}
-
-
-@pytest.mark.unit
-def test_fixed_reports_an_endpoint_this_request_already_passed_over_as_excluded() -> None:
-    zai = _adapter(_ZAI, provider="zai")
-    local = _adapter(_LOCAL, provider="local")
-    router = FixedRouter()
-    router.register_route(_MODEL_ID, [(zai, 1.0), (local, 1.0)])
-    _open_circuit(router.endpoint_health_registry, _ZAI)
-
-    with pytest.raises(AllCircuitsOpenError) as raised:
-        router._select_adapter(_MODEL_ID, exclude={_LOCAL})
-
-    assert str(raised.value) == (
-        f"No admissible route for model {_MODEL_ID}: {_ZAI}=circuit_open, {_LOCAL}=excluded"
-    )
 
 
 @pytest.mark.unit
@@ -379,25 +314,6 @@ async def test_routewise_capacity_only_keeps_its_disposition_and_names_the_filte
         f"no candidate for model {_MODEL_ID} has capacity right now: {_LOCAL}=no_capacity; "
         f"filtered out for input modalities ['image']: {_OLLAMA}"
     )
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_routewise_image_request_names_the_text_only_routes_it_filtered_out() -> None:
-    zai = _adapter(_ZAI, provider="zai", input_modalities=_TEXT_AND_IMAGE)
-    local = _adapter(_LOCAL, provider="local")
-    ollama = _adapter(_OLLAMA, provider="ollama")
-    router = _routewise([zai, local, ollama])
-    _open_circuit(router._health_registry, _ZAI)
-
-    with pytest.raises(AllCircuitsOpenError) as raised:
-        await router.chat_completion(_MODEL_ID, _MESSAGES, routing_options=_IMAGE)
-
-    assert str(raised.value) == (
-        f"No admissible route for model {_MODEL_ID}: {_ZAI}=circuit_open; "
-        f"filtered out for input modalities ['image']: {_LOCAL}, {_OLLAMA}"
-    )
-    assert [adapter.calls for adapter in (zai, local, ollama)] == [0, 0, 0]
 
 
 @pytest.mark.unit

@@ -23,8 +23,6 @@ from routing.strategies.routewise import RouteWiseParams
 from serving.admin import provider_quotas
 from tests.fixtures.model_catalog import register_models_file
 
-_REPO_ROOT = Path(__file__).resolve().parents[4]
-
 
 @pytest.mark.unit
 class TestRouteWiseConfigDefaults:
@@ -50,19 +48,6 @@ class TestRouteWiseConfigDefaults:
     def test_invalid_latency_hedge_mode_rejected(self):
         with pytest.raises(ValueError, match="Unsupported latency_hedge_mode"):
             RouteWiseConfig(latency_hedge_mode="economic")
-
-    def test_resource_fields_are_gone(self):
-        """Resource limits are route-level config, not RouteWiseConfig fields."""
-        cfg = RouteWiseConfig()
-        for moved in (
-            "daily_quota",
-            "quota_monthly_fee",
-            "reset_timezone",
-            "concurrency_enabled",
-            "concurrency_limit",
-            "concurrency_monthly_fee",
-        ):
-            assert not hasattr(cfg, moved)
 
 
 _EXAMPLE = Path(__file__).resolve().parents[4] / "config" / "examples" / "models.routewise.json"

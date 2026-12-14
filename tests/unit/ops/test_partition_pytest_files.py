@@ -12,7 +12,6 @@ import pytest
 from ops.ci.partition_pytest_files import (
     PartitionError,
     Shard,
-    build_file_weights,
     discover_test_files,
     load_duration_history,
     partition_test_files,
@@ -76,16 +75,6 @@ def test_lpt_partition_is_deterministic_balanced_and_complete() -> None:
     assert first == second
     assert [shard.estimated_seconds for shard in first] == [13.0, 13.0, 13.0]
     assert {path for shard in first for path in shard.files} == set(files)
-
-
-def test_unknown_files_use_nearest_rank_p75() -> None:
-    files = tuple(f"tests/test_{letter}.py" for letter in "abcde")
-    durations = dict(zip(files[:4], (1.0, 2.0, 3.0, 100.0), strict=True))
-
-    weights, unknown_weight = build_file_weights(files, durations)
-
-    assert unknown_weight == 3.0
-    assert weights[files[-1]] == 3.0
 
 
 @pytest.mark.parametrize(

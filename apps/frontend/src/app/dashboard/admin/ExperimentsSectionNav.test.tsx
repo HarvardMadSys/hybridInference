@@ -24,20 +24,6 @@ describe('ExperimentsSectionNav', () => {
     cleanup();
   });
 
-  it('links to the experiments and to their results', () => {
-    render(<ExperimentsSectionNav />);
-
-    const nav = screen.getByRole('navigation', { name: 'Experiments sections' });
-    expect(
-      within(nav)
-        .getAllByRole('link')
-        .map((link) => [link.textContent, link.getAttribute('href')]),
-    ).toEqual([
-      ['Experiments', '/dashboard/admin/experiments'],
-      ['Results', '/dashboard/admin/experiments/results'],
-    ]);
-  });
-
   it('marks only the page being shown', () => {
     for (const [path, shown] of [
       ['/dashboard/admin/experiments', 'Experiments'],

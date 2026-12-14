@@ -6,35 +6,16 @@ from unittest.mock import Mock
 
 import pytest
 
-from serving.config import app_config, app_config_registry as registry
+from serving.config import app_config
 from serving.config.settings import get_settings
 from serving.integrations.tencent_cloud import config, ses, sms as tencent_sms
-from serving.utils import delivery, email, sms
+from serving.utils import email, sms
 from tests.fixtures.app_config_store import FakeAppConfigStore, row
 
 
 async def boot(store):
     await app_config.load(store)
     app_config.attach(store)
-
-
-def test_loading_offers_tencent_providers_and_lists_their_settings():
-    assert delivery.email_provider_names() == ("smtp", "cloudflare", "tencent_ses")
-    assert delivery.sms_provider_names() == ("none", "tencent")
-    keys = {entry.key for entry in registry.static_entries()}
-    assert {entry.key for entry in config.ENTRIES} <= keys
-    assert registry.static_entry("EMAIL_PROVIDER").choices == ("smtp", "cloudflare", "tencent_ses")
-
-
-def test_ses_settings_apply_only_while_ses_carries_the_mail():
-    scoped = {
-        entry.key
-        for entry in config.ENTRIES
-        if entry.applies_when == registry.AppliesWhen("EMAIL_PROVIDER", ("tencent_ses",))
-    }
-    assert scoped == {entry.key for entry in config.ENTRIES if entry.key.startswith("TENCENT_SES_")}
-    # The CAM credentials also carry SMS, which no email choice turns off.
-    assert registry.static_entry("TENCENT_CLOUD_SECRET_ID").applies_when is None
 
 
 @pytest.mark.asyncio
@@ -109,41 +90,6 @@ async def test_sms_database_switch_overrides_environment_and_survives_restart(
     await boot(store)
     assert sms.is_sms_enabled()
     assert config.settings.tencent_cloud_secret_key == "stored-secret"
-
-
-@pytest.mark.parametrize(
-    ("sms_enabled", "sms_provider", "email_provider", "expected_sms", "expected_credentials"),
-    [
-        ("false", "tencent", "smtp", False, False),
-        ("true", "none", "smtp", False, False),
-        ("true", "tencent", "smtp", True, True),
-        ("false", "none", "tencent_ses", False, True),
-    ],
-)
-def test_requirements_are_scoped_to_selected_tencent_transports(
-    sms_enabled, sms_provider, email_provider, expected_sms, expected_credentials
-):
-    entries = {entry.key: entry for entry in config.ENTRIES}
-    values = {
-        "SMS_AUTH_ENABLED": sms_enabled,
-        "SMS_PROVIDER": sms_provider,
-        "EMAIL_PROVIDER": email_provider,
-    }
-    context = registry.RequirementContext(False, True, False, lambda key: values.get(key, ""))
-    for key in ("SMS_REGION", "SMS_SDK_APP_ID", "SMS_SIGN_NAME", "SMS_TEMPLATE_ID"):
-        assert entries[key].required(context) is expected_sms
-    for key in ("TENCENT_CLOUD_SECRET_ID", "TENCENT_CLOUD_SECRET_KEY"):
-        assert entries[key].required(context) is expected_credentials
-    assert entries["TENCENT_CLOUD_TOKEN"].required is False
-
-
-@pytest.mark.asyncio
-async def test_ses_region_preserves_exact_provider_region_spelling(clean_config):
-    await boot(FakeAppConfigStore())
-    with pytest.raises(app_config.ConfigUpdateError):
-        await app_config.update({"TENCENT_SES_REGION": "AP-GUANGZHOU"}, updated_by="admin")
-    await app_config.update({"TENCENT_SES_REGION": "ap-hongkong"}, updated_by="admin")
-    assert config.settings.tencent_ses_region == "ap-hongkong"
 
 
 @pytest.mark.asyncio

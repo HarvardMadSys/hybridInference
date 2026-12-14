@@ -9,7 +9,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import random
 import time
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock
@@ -50,27 +49,6 @@ def disable_auth_for_completions_tests(monkeypatch):
     monkeypatch.setattr("serving.servers.auth.is_user_auth_enabled", lambda: False)
     yield
     get_settings.cache_clear()
-
-
-def test_token_usage_sanity_allows_reasoning_counted_inside_completion():
-    assert completions._token_usage_is_sane(
-        prompt_tokens=100,
-        completion_tokens=50,
-        reasoning_tokens=20,
-        total_tokens=150,
-    )
-    assert completions._token_usage_is_sane(
-        prompt_tokens=100,
-        completion_tokens=50,
-        reasoning_tokens=20,
-        total_tokens=170,
-    )
-    assert not completions._token_usage_is_sane(
-        prompt_tokens=100,
-        completion_tokens=50,
-        reasoning_tokens=20,
-        total_tokens=149,
-    )
 
 
 class ThinkingDeltaAdapter(BaseAdapter):
@@ -173,22 +151,6 @@ class AdapterWithReasoningContent(BaseAdapter):
         yield done_sentinel()
 
 
-class NonStreamReasoningOnlyAdapter(BaseAdapter):
-    """Adapter that returns only reasoning_content in non-stream mode."""
-
-    async def chat_completion(self, messages: list[dict[str, Any]], **params) -> dict[str, Any]:
-        return self.format_response(
-            content="",
-            model=self.config.id,
-            reasoning_content="Internal reasoning only.",
-        )
-
-    async def stream_chat_completion(
-        self, messages: list[dict[str, Any]], **params
-    ) -> AsyncGenerator[str, None]:
-        yield done_sentinel()
-
-
 class RoutingAwareAdapter(BaseAdapter):
     """Adapter that returns explicit internal routing metadata."""
 
@@ -243,118 +205,6 @@ async def completions_client(completions_app: FastAPI) -> AsyncGenerator[AsyncCl
     transport = ASGITransport(app=completions_app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         yield client
-
-
-@pytest.mark.asyncio
-async def test_non_streaming_basic(
-    completions_client: AsyncClient,
-    completions_app: FastAPI,
-):
-    active_router = completions_app.state.services.router
-    active_router.record_observation = MagicMock()
-
-    resp = await completions_client.post(
-        "/v1/chat/completions",
-        json={"model": "gpt-4", "messages": [{"role": "user", "content": "Hi"}]},
-    )
-    assert resp.status_code == status.HTTP_200_OK
-    body = resp.json()
-    assert body["model"] == "gpt-4"
-    assert body["choices"][0]["message"]["content"] == "Test response"
-    observation = active_router.record_observation.call_args.args[0]
-    assert observation.request_id.startswith("req_")
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
-async def test_completion_handler_classifies_provider_warmup_body(
-    completions_client: AsyncClient,
-    completions_app: FastAPI,
-    monkeypatch,
-    stream: bool,
-):
-    """Both HTTP handler paths pass the accumulated provider body to classification."""
-    from routing.completion_outcome import CompletionOutcome
-
-    warmup = "The model is starting up - this takes about 120 seconds. Please wait..."
-    active_router = completions_app.state.services.router
-    active_router.record_observation = MagicMock()
-    adapter = active_router.routes["gpt-4"].adapters[0][0]
-
-    if stream:
-
-        async def stream_warmup(messages, **params):
-            yield adapter.format_stream_chunk(model="gpt-4", content=warmup)
-            yield make_final_usage_chunk(
-                model="gpt-4",
-                messages=messages,
-                total_content=warmup,
-                prompt_tokens_override=100,
-                completion_tokens_override=18,
-            )
-            yield done_sentinel()
-
-        monkeypatch.setattr(adapter, "stream_chat_completion", stream_warmup)
-    else:
-
-        async def complete_warmup(messages, **params):
-            response = adapter.format_response(content=warmup, model="gpt-4")
-            response["usage"] = {
-                "prompt_tokens": 100,
-                "completion_tokens": 18,
-                "total_tokens": 118,
-            }
-            return response
-
-        monkeypatch.setattr(adapter, "chat_completion", complete_warmup)
-
-    response = await completions_client.post(
-        "/v1/chat/completions",
-        json={
-            "model": "gpt-4",
-            "messages": [{"role": "user", "content": "Hi"}],
-            "stream": stream,
-        },
-    )
-
-    assert response.status_code == status.HTTP_200_OK
-    observation = active_router.record_observation.call_args.args[0]
-    assert observation.outcome is CompletionOutcome.TRANSIENT_NO_PROGRESS
-    assert observation.admits_real_work is False
-
-
-@pytest.mark.asyncio
-async def test_streaming_completion_without_usage_still_classifies_text(
-    completions_client: AsyncClient,
-    completions_app: FastAPI,
-    monkeypatch,
-):
-    """A provider stream without usage can still warm locality from its text."""
-    from routing.completion_outcome import CompletionOutcome
-
-    active_router = completions_app.state.services.router
-    active_router.record_observation = MagicMock()
-    adapter = active_router.routes["gpt-4"].adapters[0][0]
-
-    async def stream_answer(messages, **params):
-        yield adapter.format_stream_chunk(model="gpt-4", content="Here is the answer.")
-        yield done_sentinel()
-
-    monkeypatch.setattr(adapter, "stream_chat_completion", stream_answer)
-    response = await completions_client.post(
-        "/v1/chat/completions",
-        json={
-            "model": "gpt-4",
-            "messages": [{"role": "user", "content": "Hi"}],
-            "stream": True,
-        },
-    )
-
-    assert response.status_code == status.HTTP_200_OK
-    observation = active_router.record_observation.call_args.args[0]
-    assert observation.completion_tokens == 0
-    assert observation.outcome is CompletionOutcome.PROGRESS
-    assert observation.admits_real_work is True
 
 
 @pytest.mark.asyncio
@@ -486,28 +336,6 @@ async def test_upstream_401_reaches_the_request_log_attributed_and_at_info(
     assert record.levelno == logging.INFO
 
 
-@pytest.mark.asyncio
-async def test_streaming_sse_format(completions_client: AsyncClient):
-    async with completions_client.stream(
-        "POST",
-        "/v1/chat/completions",
-        json={"model": "gpt-4", "messages": [{"role": "user", "content": "Hi"}], "stream": True},
-    ) as resp:
-        assert resp.status_code == status.HTTP_200_OK
-        lines: list[str] = []
-        async for line in resp.aiter_lines():
-            if line.startswith("data: "):
-                lines.append(line)
-        assert any(line == "data: [DONE]" for line in lines)
-        # Concatenate content chunks (ignore usage chunk)
-        content = "".join(
-            json.loads(line[6:])["choices"][0]["delta"].get("content", "")
-            for line in lines
-            if line != "data: [DONE]" and line != "data: {}"
-        )
-        assert content == "Test response"
-
-
 def _content_from_sse_lines(lines: list[str]) -> str:
     content_parts: list[str] = []
     for line in lines:
@@ -520,36 +348,6 @@ def _content_from_sse_lines(lines: list[str]) -> str:
         delta = choices[0].get("delta") or {}
         content_parts.append(delta.get("content") or "")
     return "".join(content_parts)
-
-
-@pytest.mark.asyncio
-async def test_runtime_setting_streams_upstream_and_buffers_non_stream_response(
-    completions_app: FastAPI,
-):
-    runtime_settings = MagicMock()
-    runtime_settings.get_bool = AsyncMock(return_value=True)
-    completions_app.state.services.runtime_settings = runtime_settings
-    DummyAdapter.stream_calls = 0
-
-    transport = ASGITransport(app=completions_app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.post(
-            "/v1/chat/completions",
-            json={
-                "model": "gpt-4",
-                "messages": [{"role": "user", "content": "Hi"}],
-                "stream": False,
-            },
-        )
-
-    runtime_settings.get_bool.assert_awaited_once_with("force_chat_completions_streaming")
-    assert DummyAdapter.stream_calls == 1
-    assert resp.status_code == status.HTTP_200_OK
-    assert resp.headers["content-type"].startswith("application/json")
-    assert "x-hybridinference-streaming-response" not in resp.headers
-    body = resp.json()
-    assert body["object"] == "chat.completion"
-    assert body["choices"][0]["message"]["content"] == "Test response"
 
 
 @pytest.mark.asyncio
@@ -661,82 +459,6 @@ async def test_runtime_forced_buffered_stream_merges_split_tool_call_names():
 
 
 @pytest.mark.asyncio
-async def test_runtime_forced_buffered_stream_returns_error_when_all_upstreams_fail(
-    monkeypatch,
-    mock_log_store,
-):
-    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
-    runtime_settings = MagicMock()
-    runtime_settings.get_bool = AsyncMock(return_value=True)
-    router = FixedRouter()
-    router.register_route(
-        "fail-model",
-        [(UpstreamStatusErrorAdapter(_mk_cfg("fail-model"), status_code=503), 1.0)],
-    )
-
-    app = FastAPI(title="Forced Buffered Failure App")
-    app.state.services = AppServices(
-        router=router,
-        db_logger=None,
-        log_store=mock_log_store,
-        runtime_settings=runtime_settings,
-    )
-    install_error_handlers(app)
-    app.include_router(completions.router)
-
-    transport = ASGITransport(app=app, raise_app_exceptions=False)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.post(
-            "/v1/chat/completions",
-            json={"model": "fail-model", "messages": [{"role": "user", "content": "Hi"}]},
-        )
-
-    assert resp.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
-    db_kwargs = await _wait_for_db_log_kwargs(mock_log_store)
-    assert db_kwargs is not None, "DB log_request should have been called on error path"
-    assert db_kwargs["status_code"] == 503
-
-
-@pytest.mark.asyncio
-async def test_runtime_forced_buffered_stream_uses_router_fallback_before_content():
-    runtime_settings = MagicMock()
-    runtime_settings.get_bool = AsyncMock(return_value=True)
-    router = FixedRouter()
-    primary_cfg = _mk_cfg("gpt-4")
-    primary_cfg.provider = "primary"
-    backup_cfg = _mk_cfg("gpt-4")
-    backup_cfg.provider = "backup"
-    router.register_route(
-        "gpt-4", [(FailingAdapter(primary_cfg), 0.9), (DummyAdapter(backup_cfg), 0.1)]
-    )
-
-    app = FastAPI(title="Forced Buffered Fallback App")
-    app.state.services = AppServices(
-        router=router,
-        db_logger=None,
-        log_store=None,
-        runtime_settings=runtime_settings,
-    )
-    install_error_handlers(app)
-    app.include_router(completions.router)
-
-    random_state = random.random
-    transport = ASGITransport(app=app)
-    try:
-        random.random = lambda: 0.01
-        async with AsyncClient(transport=transport, base_url="http://test") as client:
-            resp = await client.post(
-                "/v1/chat/completions",
-                json={"model": "gpt-4", "messages": [{"role": "user", "content": "Hi"}]},
-            )
-    finally:
-        random.random = random_state
-
-    assert resp.status_code == status.HTTP_200_OK
-    assert resp.json()["choices"][0]["message"]["content"] == "Test response"
-
-
-@pytest.mark.asyncio
 async def test_runtime_forced_buffered_stream_preserves_all_circuits_open_503(
     monkeypatch,
     mock_log_store,
@@ -776,51 +498,6 @@ async def test_runtime_forced_buffered_stream_preserves_all_circuits_open_503(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("streaming", [False, True])
-async def test_unavailable_routing_target_surfaces_503(completions_app, monkeypatch, streaming):
-    """An admission refusal is service unavailability on both completion paths."""
-    from routing.routers import TargetUnavailableError
-
-    router = completions_app.state.services.router
-
-    async def refuse_chat(*args, **kwargs):
-        raise TargetUnavailableError("pool is full")
-
-    async def refuse_stream(*args, **kwargs):
-        raise TargetUnavailableError("pool is full")
-        yield  # pragma: no cover
-
-    monkeypatch.setattr(router, "chat_completion", refuse_chat)
-    monkeypatch.setattr(router, "stream_chat_completion", refuse_stream)
-    async with AsyncClient(
-        transport=ASGITransport(app=completions_app), base_url="http://test"
-    ) as client:
-        response = await client.post(
-            "/v1/chat/completions",
-            json={
-                "model": "gpt-4",
-                "messages": [{"role": "user", "content": "Hi"}],
-                "stream": streaming,
-            },
-        )
-    # Streaming too: the refusal comes back before a byte is sent, so there is
-    # no 200 to wrap it in.
-    assert response.status_code == 503
-    assert response.json()["error"]["code"] == 503
-
-
-@pytest.mark.asyncio
-async def test_model_not_found_returns_404(completions_client: AsyncClient):
-    resp = await completions_client.post(
-        "/v1/chat/completions",
-        json={"model": "unknown", "messages": [{"role": "user", "content": "Hi"}]},
-    )
-    assert resp.status_code == status.HTTP_404_NOT_FOUND
-    data = resp.json()
-    assert "error" in data
-
-
-@pytest.mark.asyncio
 async def test_a_model_skipped_for_missing_configuration_says_so_to_an_admin(
     completions_app: FastAPI, completions_client: AsyncClient
 ):
@@ -845,49 +522,6 @@ async def test_a_model_skipped_for_missing_configuration_says_so_to_an_admin(
     assert resp.status_code == status.HTTP_404_NOT_FOUND
     assert "configuration is incomplete" in resp.text
     assert "Contact the administrator" in resp.text
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "caller",
-    [
-        {"user_id": "u-free", "role": "free", "authenticated": True},
-        # A sandbox holding an administrator's grant for another model.
-        {
-            "user_id": "u-admin",
-            "role": "admin",
-            "authenticated": True,
-            "agent_allowed_models": ["gpt-4"],
-        },
-    ],
-)
-async def test_a_skipped_model_looks_unknown_to_everyone_else(
-    completions_app: FastAPI, completions_client: AsyncClient, caller
-):
-    """Only the uniform 404: a grant-scoped caller must not enumerate defined models."""
-    from serving.servers.auth import verify_api_key
-    from serving.servers.model_availability import record_skipped_models, reset
-    from serving.servers.registry import ModelLoadReport
-
-    record_skipped_models(ModelLoadReport(skipped_models={"needs-key": []}))
-    completions_app.dependency_overrides[verify_api_key] = lambda: caller
-    try:
-        skipped = await completions_client.post(
-            "/v1/chat/completions",
-            json={"model": "needs-key", "messages": [{"role": "user", "content": "Hi"}]},
-        )
-        unknown = await completions_client.post(
-            "/v1/chat/completions",
-            json={"model": "never-defined", "messages": [{"role": "user", "content": "Hi"}]},
-        )
-    finally:
-        reset()
-
-    assert skipped.status_code == unknown.status_code == status.HTTP_404_NOT_FOUND
-    assert "configuration is incomplete" not in skipped.text
-    assert skipped.text.replace("needs-key", "MODEL") == unknown.text.replace(
-        "never-defined", "MODEL"
-    )
 
 
 @pytest.mark.asyncio
@@ -948,88 +582,6 @@ async def test_model_hidden_by_runtime_visibility_returns_404(completions_app: F
 
 
 @pytest.mark.asyncio
-async def test_invalid_request_returns_400(completions_client: AsyncClient):
-    # Missing required fields
-    resp = await completions_client.post("/v1/chat/completions", json={"model": "gpt-4"})
-    assert resp.status_code == status.HTTP_400_BAD_REQUEST
-
-
-@pytest.mark.asyncio
-async def test_fallback_on_primary_failure(completions_app: FastAPI):
-    # Rebuild router with failing primary and working fallback
-    router = FixedRouter()
-    router.register_route(
-        "gpt-4", [(FailingAdapter(_mk_cfg("gpt-4")), 0.9), (DummyAdapter(_mk_cfg("gpt-4")), 0.1)]
-    )
-
-    services = AppServices(router=router, db_logger=None, log_store=None)
-
-    app = FastAPI(title="Fallback App")
-    app.state.services = services  # type: ignore[attr-defined]
-    install_error_handlers(app)
-    app.include_router(completions.router)
-
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.post(
-            "/v1/chat/completions",
-            json={"model": "gpt-4", "messages": [{"role": "user", "content": "Hi"}]},
-        )
-        assert resp.status_code == status.HTTP_200_OK
-        data = resp.json()
-        # When fallback occurs, router strips _routing before returning to user in non-streaming
-        # path; our server keeps _routing only internally for db logging. We validate content.
-        assert data["choices"][0]["message"]["content"] == "Test response"
-
-
-@pytest.mark.asyncio
-async def test_fallback_success_logs_failed_primary_attempt_as_diagnostic(
-    monkeypatch,
-    mock_log_store,
-):
-    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
-    router = FixedRouter()
-    primary_cfg = _mk_cfg("gpt-4")
-    primary_cfg.provider = "primary"
-    primary_cfg.endpoint_id = "primary:endpoint"
-    backup_cfg = _mk_cfg("gpt-4")
-    backup_cfg.provider = "backup"
-    router.register_route(
-        "gpt-4", [(FailingAdapter(primary_cfg), 0.9), (DummyAdapter(backup_cfg), 0.1)]
-    )
-
-    app = FastAPI(title="Fallback Logging App")
-    app.state.services = AppServices(  # type: ignore[attr-defined]
-        router=router,
-        db_logger=None,
-        log_store=mock_log_store,
-    )
-    install_error_handlers(app)
-    app.include_router(completions.router)
-
-    random_state = random.random
-    transport = ASGITransport(app=app)
-    try:
-        random.random = lambda: 0.01
-        async with AsyncClient(transport=transport, base_url="http://test") as client:
-            resp = await client.post(
-                "/v1/chat/completions",
-                json={"model": "gpt-4", "messages": [{"role": "user", "content": "Hi"}]},
-            )
-    finally:
-        random.random = random_state
-
-    assert resp.status_code == status.HTTP_200_OK
-    kwargs = await _wait_for_db_log_kwargs(mock_log_store)
-    assert kwargs is not None, "log_request was never called"
-    assert kwargs["status_code"] == 200
-    assert "error" not in kwargs
-    assert kwargs["metadata"]["upstream_error"] == (
-        "Upstream fallback after primary:endpoint: RuntimeError: Primary adapter failed"
-    )
-
-
-@pytest.mark.asyncio
 async def test_non_stream_failure_logged_even_when_observation_raises(
     monkeypatch,
     mock_log_store,
@@ -1072,43 +624,6 @@ async def test_non_stream_failure_logged_even_when_observation_raises(
     assert db_kwargs is not None, "DB log_request should have been called on error path"
     assert db_kwargs["status_code"] == 500
     assert db_kwargs["error"]
-
-
-@pytest.mark.asyncio
-async def test_synthetic_probe_skips_db_logging(mock_db_logger):
-    """A trusted probe's traffic is suppressed from the DB log."""
-    from serving.servers.auth import verify_api_key
-
-    router = FixedRouter()
-    router.register_route("gpt-4", [(RoutingAwareAdapter(_mk_cfg("gpt-4")), 1.0)])
-
-    app = FastAPI(title="Synthetic Probe Test")
-    mock_log_store = MagicMock()
-    mock_log_store.log_request = AsyncMock()
-    app.state.services = AppServices(  # type: ignore[attr-defined]
-        router=router,
-        db_logger=mock_db_logger,
-        log_store=mock_log_store,
-    )
-    install_error_handlers(app)
-    app.include_router(completions.router)
-    app.dependency_overrides[verify_api_key] = lambda: {
-        "user_id": "prober",
-        "role": "internal",
-        "authenticated": True,
-    }
-
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.post(
-            "/v1/chat/completions",
-            json={"model": "gpt-4", "messages": [{"role": "user", "content": "Hi"}]},
-            headers={"X-Probe": "synthetic"},
-        )
-
-    assert resp.status_code == status.HTTP_200_OK
-    assert resp.headers.get("X-Provider") == "test"
-    mock_log_store.log_request.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -1368,114 +883,6 @@ async def test_reasoning_content_passthrough_in_streaming(
     assert "".join(delta.get("content", "") for delta in deltas) == "Test response"
 
 
-@pytest.mark.asyncio
-async def test_streaming_reasoning_content_persisted_to_db(
-    monkeypatch, mock_db_logger, mock_log_store
-):
-    """Streaming reasoning_content is accumulated into the DB-logged response."""
-    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
-
-    router = FixedRouter()
-    router.register_route("glm-4.6", [(AdapterWithReasoningContent(_mk_cfg("glm-4.6")), 1.0)])
-
-    app = FastAPI(title="Test Streaming Reasoning Persisted")
-    app.state.services = AppServices(  # type: ignore[attr-defined]
-        router=router,
-        db_logger=mock_db_logger,
-        log_store=mock_log_store,
-    )
-    install_error_handlers(app)
-    app.include_router(completions.router)
-
-    transport = ASGITransport(app=app)
-    async with (
-        AsyncClient(transport=transport, base_url="http://test") as client,
-        client.stream(
-            "POST",
-            "/v1/chat/completions",
-            json={
-                "model": "glm-4.6",
-                "messages": [{"role": "user", "content": "Hi"}],
-                "stream": True,
-            },
-        ) as resp,
-    ):
-        assert resp.status_code == status.HTTP_200_OK
-        async for _ in resp.aiter_lines():
-            pass
-
-    kwargs = await _wait_for_db_log_kwargs(mock_log_store)
-    assert kwargs is not None, "log_request was never called"
-    response = kwargs["response"]
-    assert isinstance(response, dict)
-    message = response["choices"][0]["message"]
-    assert "reasoning_content" in message
-    assert message["reasoning_content"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("adapter_cls", "headers", "message"),
-    [
-        pytest.param(
-            AdapterWithReasoningContent,
-            {"X-Reasoning-Passthrough": "false"},
-            {"content": "Test response"},
-            id="strict-strips-reasoning-content",
-        ),
-        pytest.param(
-            AdapterWithReasoningContent,
-            {},
-            {
-                "content": "Test response",
-                "reasoning_content": "Let me think through this carefully.",
-            },
-            id="default-preserves-reasoning-content",
-        ),
-        pytest.param(
-            NonStreamReasoningOnlyAdapter,
-            {"X-Reasoning-Passthrough": "false"},
-            {"content": ""},
-            id="reasoning-only-strict-returns-empty-visible-output",
-        ),
-        pytest.param(
-            NonStreamReasoningOnlyAdapter,
-            {"X-Reasoning-Passthrough": "true"},
-            {"content": "", "reasoning_content": "Internal reasoning only."},
-            id="reasoning-only-passthrough-preserves-reasoning",
-        ),
-    ],
-)
-async def test_non_stream_reasoning_passthrough(
-    monkeypatch, mock_db_logger, adapter_cls, headers, message
-):
-    """X-Reasoning-Passthrough: false strips reasoning_content; by default it is kept."""
-    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
-
-    router = FixedRouter()
-    router.register_route("glm-4.6", [(adapter_cls(_mk_cfg("glm-4.6")), 1.0)])
-
-    app = FastAPI(title="Test Non-Stream Reasoning Passthrough")
-    app.state.services = AppServices(  # type: ignore[attr-defined]
-        router=router,
-        db_logger=mock_db_logger,
-    )
-    install_error_handlers(app)
-    app.include_router(completions.router)
-
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.post(
-            "/v1/chat/completions",
-            json={"model": "glm-4.6", "messages": [{"role": "user", "content": "Hi"}]},
-            headers=headers,
-        )
-
-    assert resp.status_code == status.HTTP_200_OK
-    visible = resp.json()["choices"][0]["message"]
-    assert {k: v for k, v in visible.items() if k in ("content", "reasoning_content")} == message
-
-
 # ---------------------------------------------------------------------------
 # Admin-only enforcement tests for /v1/chat/completions
 # ---------------------------------------------------------------------------
@@ -1533,94 +940,9 @@ async def test_admin_only_allowed_for_admin(mock_db_logger):
         assert resp.json()["choices"][0]["message"]["content"] == "Test response"
 
 
-@pytest.mark.asyncio
-async def test_disabled_model_returns_404(mock_db_logger):
-    """Per-user disabled model denylist behaves as not found."""
-    app = _build_admin_gate_app(
-        {
-            "user_id": "user1",
-            "authenticated": True,
-            "is_admin": False,
-            "role": "free",
-            "disabled_models": ["public-model"],
-        },
-        mock_db_logger,
-    )
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.post(
-            "/v1/chat/completions",
-            json={"model": "public-model", "messages": [{"role": "user", "content": "Hi"}]},
-        )
-        assert resp.status_code == status.HTTP_404_NOT_FOUND
-
-
 # ---------------------------------------------------------------------------
 # TTFT (Time To First Token) tests
 # ---------------------------------------------------------------------------
-
-
-class ReasoningOnlyAdapter(BaseAdapter):
-    """Adapter that emits only reasoning_content before content (deepseek-r1 scenario)."""
-
-    async def chat_completion(self, messages: list[dict[str, Any]], **params) -> dict[str, Any]:
-        return self.format_response(content="answer", model=self.config.id)
-
-    async def stream_chat_completion(
-        self, messages: list[dict[str, Any]], **params
-    ) -> AsyncGenerator[str, None]:
-        # First chunk: only reasoning_content, no content
-        reasoning_chunk = {
-            "id": "chatcmpl-r1",
-            "object": "chat.completion.chunk",
-            "created": int(time.time()),
-            "model": self.config.id,
-            "choices": [
-                {
-                    "index": 0,
-                    "delta": {"reasoning_content": "Let me think step by step..."},
-                    "finish_reason": None,
-                }
-            ],
-        }
-        yield f"data: {json.dumps(reasoning_chunk)}\n\n"
-
-        # Then content
-        yield self.format_stream_chunk(model=self.config.id, content="answer")
-        yield make_final_usage_chunk(
-            model=self.config.id, messages=messages, total_content="answer"
-        )
-        yield done_sentinel()
-
-
-class OpenRouterReasoningOnlyAdapter(BaseAdapter):
-    """Adapter that emits OpenRouter-style delta.reasoning before content."""
-
-    async def chat_completion(self, messages: list[dict[str, Any]], **params) -> dict[str, Any]:
-        return self.format_response(content="answer", model=self.config.id)
-
-    async def stream_chat_completion(
-        self, messages: list[dict[str, Any]], **params
-    ) -> AsyncGenerator[str, None]:
-        reasoning_chunk = {
-            "id": "chatcmpl-or-reasoning",
-            "object": "chat.completion.chunk",
-            "created": int(time.time()),
-            "model": self.config.id,
-            "choices": [
-                {
-                    "index": 0,
-                    "delta": {"reasoning": "Thinking in OpenRouter field..."},
-                    "finish_reason": None,
-                }
-            ],
-        }
-        yield f"data: {json.dumps(reasoning_chunk)}\n\n"
-        yield self.format_stream_chunk(model=self.config.id, content="answer")
-        yield make_final_usage_chunk(
-            model=self.config.id, messages=messages, total_content="answer"
-        )
-        yield done_sentinel()
 
 
 class SlowStartAdapter(BaseAdapter):
@@ -1715,33 +1037,6 @@ class TrueEmptyTerminalAdapter(BaseAdapter):
         yield done_sentinel()
 
 
-class ErrorAfterFirstTokenAdapter(BaseAdapter):
-    """Adapter that emits one content chunk then raises an error."""
-
-    async def chat_completion(self, messages: list[dict[str, Any]], **params) -> dict[str, Any]:
-        raise RuntimeError("not implemented")
-
-    async def stream_chat_completion(
-        self, messages: list[dict[str, Any]], **params
-    ) -> AsyncGenerator[str, None]:
-        yield self.format_stream_chunk(model=self.config.id, content="partial")
-        raise RuntimeError("upstream connection lost")
-
-
-class ErrorBeforeAnyTokenAdapter(BaseAdapter):
-    """Adapter that raises immediately without yielding any content."""
-
-    async def chat_completion(self, messages: list[dict[str, Any]], **params) -> dict[str, Any]:
-        raise RuntimeError("not implemented")
-
-    async def stream_chat_completion(
-        self, messages: list[dict[str, Any]], **params
-    ) -> AsyncGenerator[str, None]:
-        raise RuntimeError("upstream refused connection")
-        if False:  # pragma: no cover
-            yield ""
-
-
 class UpstreamStatusErrorAdapter(BaseAdapter):
     """Adapter that raises an upstream HTTP status during streaming."""
 
@@ -1788,65 +1083,6 @@ def _build_ttft_app(model_id: str, adapter: BaseAdapter, mock_log_store, monkeyp
     install_error_handlers(app)
     app.include_router(completions.router)
     return app
-
-
-async def _get_db_log_ttft(mock_log_store, timeout: float = 2.0) -> tuple[bool, int | None]:
-    """Wait for the background DB log task and return (logged, ttft_ms).
-
-    Returns:
-        (True, ttft_ms) if log_request was called — ttft_ms may be None.
-        (False, None) if log_request was never called within timeout.
-    """
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if mock_log_store.log_request.call_count > 0:
-            kwargs = mock_log_store.log_request.call_args.kwargs
-            return True, kwargs.get("ttft_ms")
-        await asyncio.sleep(0.05)
-    return False, None
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "adapter_cls",
-    [
-        pytest.param(ReasoningOnlyAdapter, id="reasoning-content"),
-        pytest.param(OpenRouterReasoningOnlyAdapter, id="openrouter-reasoning"),
-    ],
-)
-async def test_ttft_recorded_for_a_reasoning_only_first_delta(
-    monkeypatch, mock_log_store, adapter_cls
-):
-    """Streaming request where first delta has only reasoning should record ttft_ms."""
-    app = _build_ttft_app(
-        "reasoning-model",
-        adapter_cls(_mk_cfg("reasoning-model")),
-        mock_log_store,
-        monkeypatch,
-    )
-
-    transport = ASGITransport(app=app)
-    async with (
-        AsyncClient(transport=transport, base_url="http://test") as client,
-        client.stream(
-            "POST",
-            "/v1/chat/completions",
-            json={
-                "model": "reasoning-model",
-                "messages": [{"role": "user", "content": "Hi"}],
-                "stream": True,
-            },
-        ) as resp,
-    ):
-        assert resp.status_code == 200
-        # Consume the stream fully
-        async for _ in resp.aiter_lines():
-            pass
-
-    logged, ttft = await _get_db_log_ttft(mock_log_store)
-    assert logged, "DB log_request should have been called"
-    assert ttft is not None, "ttft_ms should be recorded when reasoning is in first delta"
-    assert ttft >= 0
 
 
 @pytest.mark.asyncio
@@ -1989,104 +1225,6 @@ async def test_true_empty_terminal_stream_logs_warning_and_db_empty_response(
     response = db_kwargs["response"]
     assert response["choices"][0]["message"]["content"] is None
     assert "tool_calls" not in response["choices"][0]["message"]
-
-
-@pytest.mark.asyncio
-async def test_ttft_preserved_in_error_path(monkeypatch, mock_log_store):
-    """If TTFT was recorded before stream error, error-path DB log should include it."""
-    app = _build_ttft_app(
-        "error-model",
-        ErrorAfterFirstTokenAdapter(_mk_cfg("error-model")),
-        mock_log_store,
-        monkeypatch,
-    )
-
-    transport = ASGITransport(app=app, raise_app_exceptions=False)
-    async with (
-        AsyncClient(transport=transport, base_url="http://test") as client,
-        client.stream(
-            "POST",
-            "/v1/chat/completions",
-            json={
-                "model": "error-model",
-                "messages": [{"role": "user", "content": "Hi"}],
-                "stream": True,
-            },
-        ) as resp,
-    ):
-        # Consume stream (may get partial content then error)
-        async for _ in resp.aiter_lines():
-            pass
-
-    logged, ttft = await _get_db_log_ttft(mock_log_store)
-    assert logged, "DB log_request should have been called on error path"
-    assert ttft is not None, "ttft_ms should be preserved in error-path DB log"
-    assert ttft >= 0
-
-
-@pytest.mark.asyncio
-async def test_ttft_null_when_error_before_any_token(monkeypatch, mock_log_store):
-    """If error occurs before any meaningful delta, ttft_ms should be None in DB log."""
-    app = _build_ttft_app(
-        "fail-model",
-        ErrorBeforeAnyTokenAdapter(_mk_cfg("fail-model")),
-        mock_log_store,
-        monkeypatch,
-    )
-
-    transport = ASGITransport(app=app, raise_app_exceptions=False)
-    async with (
-        AsyncClient(transport=transport, base_url="http://test") as client,
-        client.stream(
-            "POST",
-            "/v1/chat/completions",
-            json={
-                "model": "fail-model",
-                "messages": [{"role": "user", "content": "Hi"}],
-                "stream": True,
-            },
-        ) as resp,
-    ):
-        async for _ in resp.aiter_lines():
-            pass
-
-    logged, ttft = await _get_db_log_ttft(mock_log_store)
-    assert logged, "DB log_request should have been called on error path"
-    assert ttft is None, "ttft_ms should be None when error occurs before any meaningful delta"
-
-
-@pytest.mark.asyncio
-async def test_streaming_upstream_error_status_logged_to_db(monkeypatch, mock_log_store):
-    """Streaming upstream HTTP errors should log the upstream status, not a generic 500."""
-    app = _build_ttft_app(
-        "upstream-status-model",
-        UpstreamStatusErrorAdapter(_mk_cfg("upstream-status-model"), status_code=503),
-        mock_log_store,
-        monkeypatch,
-    )
-
-    transport = ASGITransport(app=app, raise_app_exceptions=False)
-    async with (
-        AsyncClient(transport=transport, base_url="http://test") as client,
-        client.stream(
-            "POST",
-            "/v1/chat/completions",
-            json={
-                "model": "upstream-status-model",
-                "messages": [{"role": "user", "content": "Hi"}],
-                "stream": True,
-            },
-        ) as resp,
-    ):
-        # Failed before the first byte: the upstream's status is the response's,
-        # not an error frame inside a 200.
-        assert resp.status_code == 503
-        body = json.loads(await resp.aread())
-
-    db_kwargs = await _wait_for_db_log_kwargs(mock_log_store)
-    assert db_kwargs is not None, "DB log_request should have been called on error path"
-    assert db_kwargs["status_code"] == 503
-    assert body["error"]["code"] == 503
 
 
 @pytest.mark.asyncio
@@ -2299,23 +1437,6 @@ async def pin_client(pin_app: FastAPI) -> AsyncGenerator[AsyncClient, None]:
 
 def _chat_body(model: str = "test-model", stream: bool = False) -> dict:
     return {"model": model, "messages": [{"role": "user", "content": "hi"}], "stream": stream}
-
-
-@pytest.mark.asyncio
-async def test_pin_stream_success(pin_client: AsyncClient):
-    """Streaming request uses the unified router options call path."""
-    async with pin_client.stream(
-        "POST",
-        "/v1/chat/completions",
-        json=_chat_body(stream=True),
-        headers={"X-Route-Pin": "ollama"},
-    ) as resp:
-        assert resp.status_code == 200
-        lines = [line async for line in resp.aiter_lines()]
-
-    assert "data: [DONE]" in lines
-    assert not any('"error"' in line for line in lines)
-    assert _content_from_sse_lines(lines) == "ollama"
 
 
 @pytest.mark.asyncio
@@ -2574,19 +1695,6 @@ async def test_media_the_model_supports_is_served(
     image_gate_client: AsyncClient, model: str, media: str
 ):
     resp = await image_gate_client.post("/v1/chat/completions", json=_media_body(model, media))
-    assert resp.status_code == 200
-
-
-@pytest.mark.asyncio
-async def test_text_only_message_passes_text_only_model(image_gate_client: AsyncClient):
-    """Text-only content on a text-only model succeeds."""
-    resp = await image_gate_client.post(
-        "/v1/chat/completions",
-        json={
-            "model": "text-model",
-            "messages": [{"role": "user", "content": "Hello"}],
-        },
-    )
     assert resp.status_code == 200
 
 

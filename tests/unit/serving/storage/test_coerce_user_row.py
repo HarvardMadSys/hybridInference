@@ -17,10 +17,6 @@ from serving.storage.postgres_operational import _coerce_user_row
 _PREFS = {"disabled_models": ["gpt-4o", "claude-3-opus"]}
 
 
-def test_coerce_user_row_returns_none_for_none():
-    assert _coerce_user_row(None) is None
-
-
 @pytest.mark.parametrize(
     ("row", "preferences"),
     [

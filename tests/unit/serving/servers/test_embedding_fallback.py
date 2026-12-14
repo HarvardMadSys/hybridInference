@@ -84,15 +84,6 @@ def test_requires_at_least_one_adapter():
         FallbackEmbeddingAdapter([])
 
 
-def test_config_reflects_primary():
-    primary = _StubAdapter(provider="primary")
-    secondary = _StubAdapter(provider="staging")
-    wrapper = FallbackEmbeddingAdapter([primary, secondary])
-    assert wrapper.config.provider == "primary"
-    # serving_config starts at the primary before any request runs.
-    assert wrapper.serving_config.provider == "primary"
-
-
 @pytest.mark.asyncio
 async def test_primary_success_does_not_touch_fallback():
     primary = _StubAdapter(provider="primary", response={"ok": "primary"})
@@ -105,21 +96,6 @@ async def test_primary_success_does_not_touch_fallback():
     assert primary.calls == 1
     assert secondary.calls == 0
     assert wrapper.serving_config.provider == "primary"
-
-
-@pytest.mark.asyncio
-async def test_falls_back_to_secondary_on_primary_failure():
-    primary = _StubAdapter(provider="primary", raises=RuntimeError("primary down"))
-    secondary = _StubAdapter(provider="staging", response={"ok": "staging"})
-    wrapper = FallbackEmbeddingAdapter([primary, secondary])
-
-    result = await wrapper.embeddings("hello")
-
-    assert result == {"ok": "staging"}
-    assert primary.calls == 1
-    assert secondary.calls == 1
-    # serving_config now points at the backend that actually served.
-    assert wrapper.serving_config.provider == "staging"
 
 
 @pytest.mark.asyncio

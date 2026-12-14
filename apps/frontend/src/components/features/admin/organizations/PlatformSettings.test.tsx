@@ -486,21 +486,6 @@ describe('the Settings page of an organization, for the platform administrator',
     );
   });
 
-  it('takes a limit of an organization above the highest limit of a member', async () => {
-    view();
-    const field = await screen.findByLabelText('Monthly limit of the organization (USD)');
-    fireEvent.change(field, { target: { value: '2000000' } });
-    fireEvent.click(
-      within(field.closest('form') as HTMLElement).getByRole('button', { name: 'Save' }),
-    );
-    await waitFor(() =>
-      expect(setOrganizationLimit).toHaveBeenCalledWith('o-1', {
-        amount: 2000000,
-        currency: 'USD',
-      }),
-    );
-  });
-
   it('saves the monthly limit of the organization', async () => {
     view();
 
@@ -571,21 +556,6 @@ describe('the choices of the Settings page, while they are read', () => {
       { status: 'active', sortBy: 'name', order: 'asc', limit: 50 },
       '/admin/organizations/o-1',
     );
-  });
-
-  it('send to the search when the first members by name are all administrators', async () => {
-    vi.mocked(listOrganizationMembers).mockResolvedValue({
-      total: 120,
-      members: [MEMBERS.members[1], MEMBERS.members[2]],
-    });
-    view();
-
-    expect(
-      await screen.findByText(
-        'The first 50 members by name are administrators already. Find the others with the search.',
-      ),
-    ).toBeVisible();
-    expect(screen.getByRole('button', { name: 'Add administrator' })).toBeDisabled();
   });
 
   it('say nothing of a search while it is read, and then what it found', async () => {

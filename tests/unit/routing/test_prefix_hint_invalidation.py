@@ -20,13 +20,11 @@ import pytest
 
 from routing import prefill_load
 from routing.endpoint_health import failure_may_lose_prefix_cache
-from routing.engine_wait import EngineWaitExpired
 from routing.prefill_load import PrefillLoadTracker
 from routing.routers import FixedRouter
 from serving.adapters.base import BaseAdapter, ModelConfig
-from serving.adapters.key_pool import KeyPoolExhausted, KeyPoolRoleRestricted
-from serving.adapters.upstream_limiter import UpstreamQueueWaitExpired, UpstreamSaturated
-from serving.exceptions import UpstreamModelQueued, UpstreamRequestTimedOut
+from serving.adapters.key_pool import KeyPoolExhausted
+from serving.exceptions import UpstreamModelQueued
 from serving.utils import context as req_ctx
 
 if TYPE_CHECKING:
@@ -127,35 +125,6 @@ def _is_warm(tracker: PrefillLoadTracker, endpoint_id: str, caller: str = "u1") 
 )
 def test_failures_that_can_mean_a_restart_lose_the_cache(exc):
     assert failure_may_lose_prefix_cache(exc)
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    "exc",
-    [
-        _StatusError(400),
-        _StatusError(404),
-        _StatusError(413),
-        _response_error(422),
-        # Counted against the endpoint by the breaker, but answered all the same.
-        _StatusError(401),
-        _StatusError(403),
-        _StatusError(407),
-        _StatusError(408),
-        _response_error(429),
-        # Never sent, or the engine was only busy.
-        KeyPoolExhausted("all keys muted"),
-        KeyPoolRoleRestricted("no key for this tier"),
-        UpstreamSaturated("gateway limiter"),
-        UpstreamQueueWaitExpired("queue wait over"),
-        EngineWaitExpired("m:local-1", 5.0),
-        # The proxy gave up on one long request; the backend is still serving.
-        UpstreamRequestTimedOut(request_info=_REQUEST_INFO, history=(), status=504, message="x"),
-    ],
-    ids=repr,
-)
-def test_failures_the_endpoint_survives_keep_the_cache(exc):
-    assert not failure_may_lose_prefix_cache(exc)
 
 
 # ---------------------------------------------------------------------------

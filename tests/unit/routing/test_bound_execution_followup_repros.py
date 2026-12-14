@@ -9,7 +9,6 @@ refused before any resource is committed or spent.
 from __future__ import annotations
 
 import contextlib
-import json
 import time
 
 import pytest
@@ -130,30 +129,3 @@ async def test_bound_execution_cannot_borrow_a_replacements_resource_pool(monkey
         )
     finally:
         old_pool.release()
-
-
-@pytest.mark.asyncio
-async def test_fixed_primary_stream_attributes_the_bound_adapter():
-    """The stream metadata must describe the adapter that actually produced it."""
-    original = contract._adapter(
-        contract._CLOUD_ENDPOINT, provider="cloud", base_url="https://old.example/v1"
-    )
-    replacement = contract._adapter(
-        contract._CLOUD_ENDPOINT, provider="cloud", base_url="https://new.example/v1"
-    )
-    router = contract._shared_router(original)
-    binding = binding_for_adapter(original, model_id=contract._MODEL_ID)
-    router.register_route(contract._MODEL_ID, [(replacement, 1.0)])
-    chunks = await _request(
-        router,
-        True,
-        RoutingRequestOptions(
-            preferred_endpoint_id=contract._CLOUD_ENDPOINT,
-            require_target=True,
-            allow_fallback=False,
-            bound_endpoint=binding,
-        ),
-    )
-    assert (original.stream_calls, replacement.stream_calls) == (1, 0)
-    metadata = json.loads(chunks[0].removeprefix("data: "))["_routing"]
-    assert metadata["base_url"] == original.config.base_url

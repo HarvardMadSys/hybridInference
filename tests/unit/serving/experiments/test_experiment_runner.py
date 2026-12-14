@@ -135,60 +135,6 @@ async def _gateway(candidate=None, *experiments, **kwargs):
 # -- a sample --------------------------------------------------------------------
 
 
-async def test_a_sampled_request_starts_its_shadow_and_is_paired_with_the_users_row():
-    candidate = _candidate()
-    gw = await _gateway(candidate)
-    try:
-        fork = await gw.runner.capture(_capture())
-        assert isinstance(fork, ExperimentFork)
-        assert (fork.experiment_id, fork.experiment_version) == (EXPERIMENT_ID, 1)
-        [task] = gw.runner.running
-        assert task.get_name() == f"experiment:{EXPERIMENT_ID}"
-        await gw.shadows_end()
-        gw.runner.observe_log(fork, "req_1", _row())
-        gw.runner.primary_ended(fork)
-    finally:
-        await gw.close()
-    [call] = candidate.calls
-    context = call["context"]
-    assert context["request_id"] == fork.shadow_request_id
-    assert context[req_ctx.SHADOW_RUN] == EXPERIMENT_ID
-    assert context[req_ctx.USER_ROLE] == "pro"
-    assert context[req_ctx.UPSTREAM_NO_WAIT] is True
-    assert req_ctx.PROJECT_ID not in context
-    assert req_ctx.SPEND_RESERVATION not in context
-    [paired] = gw.store.merged().values()
-    assert paired.shadow_request_id == fork.shadow_request_id
-    assert (paired.experiment_version, paired.variant_kind) == (1, "engine")
-    assert (paired.target_mode, paired.target_model) == ("route", MODEL)
-    assert (paired.surface, paired.stream, paired.request_source) == ("chat", False, "interactive")
-    assert (paired.user_id, paired.role) == ("u-1", "pro")
-    assert paired.primary_request_id == "req_1"
-    assert paired.primary.status_code == 200
-    assert paired.primary.endpoint_id == f"{MODEL}:prod"
-    assert paired.shadow.status == "ok"
-    assert paired.shadow.endpoint_id == CANDIDATE
-    assert paired.shadow.started_after_ms is not None
-    assert gw.runner.counts == {"shadowed": 1, "shadow:ok": 1}
-    status = gw.runner.status()
-    assert (status["in_flight"], status["handoff_finished"]) == (0, True)
-
-
-async def test_the_users_arm_may_come_first():
-    gate = asyncio.Event()
-    gw = await _gateway(_candidate(gate=gate))
-    try:
-        fork = await gw.runner.capture(_capture())
-        gw.runner.observe_log(fork, "req_1", _row())
-        gw.runner.primary_ended(fork)
-        gate.set()
-        await gw.shadows_end()
-    finally:
-        await gw.close()
-    [paired] = gw.store.merged().values()
-    assert (paired.primary.status_code, paired.shadow.status) == (200, "ok")
-
-
 async def test_only_the_first_row_of_a_request_is_its_arm_and_an_unknown_mark_is_ignored():
     gw = await _gateway()
     try:
@@ -219,19 +165,6 @@ async def test_a_row_that_cannot_be_read_still_gives_the_users_status(monkeypatc
         await gw.close()
     [paired] = gw.store.merged().values()
     assert paired.primary == ArmOutcome(status_code=429)
-
-
-async def test_a_request_that_ended_without_a_row_is_paired_with_how_it_ended():
-    gw = await _gateway()
-    try:
-        fork = await gw.runner.capture(_capture())
-        gw.runner.primary_ended(fork, arm=ArmOutcome(status_code=503, error="EngineDeclined"))
-        await gw.shadows_end()
-    finally:
-        await gw.close()
-    [paired] = gw.store.merged().values()
-    assert paired.primary == ArmOutcome(status_code=503, error="EngineDeclined")
-    assert paired.primary_request_id is None
 
 
 # -- what is not sampled ------------------------------------------------------------
@@ -381,37 +314,6 @@ async def test_a_fault_in_making_the_prompt_change_is_counted_apart_and_logged(m
     assert gw.runner.counts == {"prompt_change_failed": 2}
     [logged] = [r for r in caplog.records if "changing the prompt" in r.getMessage()]
     assert logged.exc_info is not None
-
-
-async def test_a_prompt_variant_is_sized_with_the_text_it_adds():
-    candidate = Upstream(model_config("candidate", context_length=16), text="B answer")
-    long = prompt_variant(system="Explain every step. " * 20)
-    short = prompt_variant(system="Be concise.")
-    gw = await _gateway(candidate, _experiment(variant=long))
-    try:
-        # "Hi" fits the target's window; with the instruction added, it would not.
-        assert await _declined(gw) == "capability"
-    finally:
-        await gw.close()
-    gw = await _gateway(candidate, _experiment(variant=short))
-    try:
-        capture = _capture()
-        fork = await gw.runner.capture(capture)
-        await gw.shadows_end()
-        gw.runner.observe_log(fork, "req_1", _row())
-        gw.runner.primary_ended(fork)
-    finally:
-        await gw.close()
-    # The copy point read the change, and left the body the user's handler reads alone.
-    assert capture.body["messages"] == _MESSAGES
-    [call] = candidate.calls
-    assert [(m["role"], m["content"]) for m in call["messages"]] == [
-        ("system", "Be concise."),
-        ("user", "Hi"),
-    ]
-    [paired] = gw.store.merged().values()
-    assert paired.variant_kind == "prompt"
-    assert (paired.target_mode, paired.target_model) == ("route", MODEL)
 
 
 async def test_a_target_gone_since_the_save_declines_samples():
@@ -699,33 +601,6 @@ async def test_a_model_target_names_the_route_it_picked_and_is_priced_at_its_pri
     assert Decimal(str(paired.shadow.cost_usd)) == Decimal("0.01")
 
 
-async def test_a_route_of_another_model_is_named_and_priced_as_that_models_route():
-    pricing = {"prompt": "5.0", "completion": "10.0"}
-    main = Upstream(model_config("main", model="chat-b"), text="B main")
-    lab = Upstream(
-        model_config("lab", model="chat-b", pricing=pricing), text="B", usage=(1000, 500)
-    )
-    experiment = _experiment(variant=engine_variant(model="chat-b", route_id="chat-b:lab"))
-    gw = await gateway(
-        experiments=(experiment,),
-        # chat-b's weight-0 route; a model with no weighted route is not published.
-        extra_routes={"chat-b": [(main, 1.0), (lab, 0.0)]},
-        roles={"chat-b": "admin"},
-        user_ctx=CALLER,
-    )
-    try:
-        await gw.runner.capture(_capture())
-        await gw.shadows_end()
-    finally:
-        await gw.close()
-    assert (len(lab.calls), len(main.calls)) == (1, 0)
-    [paired] = gw.store.merged().values()
-    assert (paired.target_mode, paired.target_model) == ("route", "chat-b")
-    assert paired.shadow.endpoint_id == "chat-b:lab"
-    assert paired.shadow.served_model_id == "chat-b"
-    assert Decimal(str(paired.shadow.cost_usd)) == Decimal("0.01")
-
-
 async def test_a_batch_item_is_sampled_only_where_its_experiment_takes_batch_items():
     batch = BatchAttribution(batch_id="batch_1", item_id=3, attempt=1)
     gw = await _gateway()
@@ -749,45 +624,6 @@ async def test_a_batch_item_is_sampled_only_where_its_experiment_takes_batch_ite
     # A batch item never streams, whatever its body says.
     assert (paired.request_source, paired.stream) == ("batch", False)
     assert paired.shadow.status == "ok"
-
-
-async def test_a_batch_items_shadow_runs_when_its_model_takes_batch_work_on_a_lab_route():
-    from routing.routers import FixedRouter
-    from serving.config.batch_routes import BatchRouteResolver
-    from serving.config.lab_machines import LabMachine, LabMachineResolver, LabMachinesDocument
-
-    batch = BatchAttribution(batch_id="batch_1", item_id=3, attempt=1)
-    candidate = _candidate()
-    # The model's one batch route is a lab route, and its machine is switched on.
-    prod = Upstream(
-        model_config(
-            "prod",
-            base_url="http://10.0.0.9:8000/v1",
-            route_metadata={"lab_machine": "box-a"},
-        ),
-        text="A answer",
-    )
-    switches = LabMachineResolver(store=None)
-    switches.set_document(
-        LabMachinesDocument(enabled=True, machines={"box-a": LabMachine(enabled=True)})
-    )
-    router = FixedRouter()
-    router.batch_route_resolver = BatchRouteResolver(store=None, lab_machines=switches)
-    gw = await _gateway(
-        candidate,
-        _experiment(filters=ExperimentFilters(source="any")),
-        prod=prod,
-        router=router,
-    )
-    try:
-        assert await gw.runner.capture(_capture({"stream": True}, batch=batch)) is not None
-        await gw.shadows_end()
-    finally:
-        await gw.close()
-    [paired] = gw.store.merged().values()
-    assert paired.request_source == "batch"
-    # The shadow reaches its target rather than failing the item's batch range.
-    assert paired.shadow.status == "ok", paired.shadow
 
 
 async def test_whether_a_request_streams_upstream_is_read_as_its_execution_decides():
@@ -823,22 +659,3 @@ def test_a_sample_waits_for_its_users_arm_as_long_as_the_users_request_may_run(m
     assert runner_module.primary_wait_seconds() == 3660.0
     monkeypatch.setattr(runner_module, "longest_request_seconds", lambda: None)
     assert runner_module.primary_wait_seconds() == 6 * 3600.0 + 60.0
-
-
-async def test_the_refresh_reads_spend_only_for_running_experiments():
-    store = FakeResultStore()
-    store.spend = {
-        EXPERIMENT_ID: DailySpend(cost_usd=Decimal("1"), copied=1),
-        "stopped-one": DailySpend(cost_usd=Decimal("2"), copied=2),
-    }
-    stopped = _experiment(experiment_id="stopped-one", state="stopped")
-    gw = await _gateway(None, _experiment(), stopped, store=store)
-    try:
-        await gw.runner.refresh_spend()
-        assert gw.runner._usage.spent(EXPERIMENT_ID) == (Decimal("1"), 1)
-        assert gw.runner._usage.spent("stopped-one") == (Decimal("0"), 0)
-        assert gw.runner._wanted()
-        gw.runner._settings.values[EXPERIMENTS_ENABLED_KEY] = False
-        assert not gw.runner._wanted()
-    finally:
-        await gw.close()

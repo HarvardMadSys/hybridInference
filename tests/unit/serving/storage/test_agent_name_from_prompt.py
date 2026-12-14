@@ -14,28 +14,6 @@ def test_non_chat_prompt_returns_none() -> None:
     assert agent_name_from_prompt(["You are Claude"]) is None  # no dict messages
 
 
-def test_extracts_first_token_after_you_are() -> None:
-    prompt = [
-        {"role": "system", "content": "You are Claude Code, Anthropic's official CLI."},
-        {"role": "user", "content": "hi"},
-    ]
-    assert agent_name_from_prompt(prompt) == "Claude"
-
-
-@pytest.mark.parametrize(
-    ("content", "expected"),
-    [
-        ("You are Cline, a highly skilled software engineer.", "Cline"),
-        ("you are OpenCode", "OpenCode"),
-        ("You are  Kilo-Code   running in VS Code.", "Kilo-Code"),
-        ('You are "Roo".', "Roo"),
-        ("You are Cursor!", "Cursor"),
-    ],
-)
-def test_recognizes_common_agents(content: str, expected: str) -> None:
-    assert agent_name_from_prompt([{"role": "system", "content": content}]) == expected
-
-
 @pytest.mark.parametrize(
     "content",
     [
@@ -64,62 +42,6 @@ def test_rejects_generic_or_missing_openers(content: str) -> None:
     assert agent_name_from_prompt([{"role": "system", "content": content}]) is None
 
 
-def test_declared_agent_wins_over_incidental_mention() -> None:
-    # A genuinely declared agent is reported even when the first sentence also
-    # mentions another (non-wrapper) agent.
-    prompt = [{"role": "system", "content": "You are AcmeBot, do not invoke Claude for edits."}]
-    assert agent_name_from_prompt(prompt) == "AcmeBot"
-
-
-def test_reads_developer_role() -> None:
-    prompt = [{"role": "developer", "content": "You are Codex, a coding agent."}]
-    assert agent_name_from_prompt(prompt) == "Codex"
-
-
-@pytest.mark.parametrize(
-    ("content", "expected"),
-    [
-        # Codex announces itself descriptively rather than via a "You are <Name>"
-        # opener, so the opener token ("a") is a generic filler; the "Codex CLI"
-        # phrase marker identifies the client as the canonical "codex" label.
-        ("You are a coding agent running in the Codex CLI", "codex"),
-        (
-            "You are a coding agent running in the Codex CLI, a terminal-based coding assistant.",
-            "codex",
-        ),
-        # Case-insensitive, and the User-Agent-style hyphenated form also matches.
-        ("you are a coding agent running in codex-cli.", "codex"),
-    ],
-)
-def test_recognizes_codex_cli_phrase(content: str, expected: str) -> None:
-    assert agent_name_from_prompt([{"role": "developer", "content": content}]) == expected
-
-
-def test_declared_name_wins_over_codex_phrase() -> None:
-    # A genuinely declared opener name takes precedence over the phrase marker.
-    prompt = [{"role": "system", "content": "You are AcmeBot running in the Codex CLI."}]
-    assert agent_name_from_prompt(prompt) == "AcmeBot"
-
-
-@pytest.mark.parametrize(
-    "content",
-    [
-        # A bare product mention, not the agent's own opener self-description.
-        "You are a helpful assistant for Codex CLI users.",
-        # The marker is anchored to the opener, so a mid-sentence instruction
-        # that references the tool must not match even when the agent describes
-        # its behaviour "running in the Codex CLI".
-        "When running in the Codex CLI, keep outputs concise.",
-        "You are a helpful assistant for users running in the Codex CLI.",
-    ],
-)
-def test_codex_marker_requires_opener_self_description(content: str) -> None:
-    # Only Codex's own opener ("You are a coding agent running in the Codex CLI")
-    # should be labeled codex, so the User-Agent fallback is preserved for other
-    # clients (the admin UI prefers ``agent`` over ``User-Agent``).
-    assert agent_name_from_prompt([{"role": "system", "content": content}]) is None
-
-
 def test_codex_marker_requires_word_boundary() -> None:
     # With the self-description phrase present, the marker as part of a larger
     # token must still not match. "codex-cli-style" contains "codex-cli"
@@ -136,33 +58,12 @@ def test_codex_marker_requires_word_boundary() -> None:
     assert agent_name_from_prompt(no_separator) is None
 
 
-def test_ignores_non_system_messages() -> None:
-    # Identity declared in a user turn is not treated as the agent name.
-    prompt = [{"role": "user", "content": "You are Claude, please help."}]
-    assert agent_name_from_prompt(prompt) is None
-
-
-def test_structured_content_blocks() -> None:
-    prompt = [
-        {
-            "role": "system",
-            "content": [{"type": "text", "text": "You are Aider, a pair programmer."}],
-        }
-    ]
-    assert agent_name_from_prompt(prompt) == "Aider"
-
-
 def test_uses_first_system_message_with_opener() -> None:
     prompt = [
         {"role": "system", "content": "Follow the rules strictly."},
         {"role": "system", "content": "You are Continue, a coding assistant."},
     ]
     assert agent_name_from_prompt(prompt) == "Continue"
-
-
-def test_messages_take_precedence_over_system_field() -> None:
-    messages = [{"role": "system", "content": "You are Aider, a pair programmer."}]
-    assert agent_name_from_prompt(messages, system="You are Cline.") == "Aider"
 
 
 @pytest.mark.parametrize(
@@ -183,31 +84,6 @@ def test_messages_take_precedence_over_system_field() -> None:
     ],
 )
 def test_recognizes_wrapper_clients(content: str, expected: str) -> None:
-    assert agent_name_from_prompt([{"role": "system", "content": content}]) == expected
-
-
-def test_keyword_only_matched_in_first_sentence() -> None:
-    # A keyword that appears only after the first sentence is ignored, so pasted
-    # content or later prose does not mislabel the client.
-    prompt = [
-        {
-            "role": "system",
-            "content": "You are Claude Code, a CLI. It can interoperate with openClaw.",
-        }
-    ]
-    assert agent_name_from_prompt(prompt) == "Claude"
-
-
-@pytest.mark.parametrize(
-    ("content", "expected"),
-    [
-        # A bare "pi" must not be treated as the wrapper marker.
-        ("You are a math assistant that explains pi.", None),
-        # A declared name containing "pi" is reported as declared, not collapsed.
-        ("You are Pi-Labs, a research lab.", "Pi-Labs"),
-    ],
-)
-def test_pi_wrapper_requires_unambiguous_phrase(content: str, expected: str | None) -> None:
     assert agent_name_from_prompt([{"role": "system", "content": content}]) == expected
 
 

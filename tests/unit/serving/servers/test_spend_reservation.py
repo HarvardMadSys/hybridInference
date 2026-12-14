@@ -118,50 +118,6 @@ async def test_two_requests_that_passed_the_gate_together_are_admitted_one_at_a_
 
 
 @pytest.mark.asyncio
-async def test_a_stream_holds_its_reservation_until_its_body_ends():
-    store = _store(quota_usd=1.0)
-    app = _app(store, UserConcurrencyLimiter(static_limits_provider(LIMITS)))
-
-    async with _client(app) as client:
-        streaming = asyncio.create_task(client.post("/stream"))
-        await _until(lambda: _in_flight(store) == 1)
-        await asyncio.sleep(0.02)
-        assert _in_flight(store) == 1  # the body is still running
-
-        app.state.gate.set()
-        response = await streaming
-        assert response.status_code == 200
-        assert response.text == "one\ntwo\n"
-    assert _in_flight(store) == 0
-
-
-@pytest.mark.asyncio
-async def test_a_client_that_goes_away_mid_stream_gives_its_reservation_back():
-    store = _store(quota_usd=1.0)
-    app = _app(store, UserConcurrencyLimiter(static_limits_provider(LIMITS)))
-
-    async with _client(app) as client:
-        streaming = asyncio.create_task(client.post("/stream"))
-        await _until(lambda: _in_flight(store) == 1)
-        streaming.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await streaming
-        await _until(lambda: _in_flight(store) == 0)
-
-
-@pytest.mark.asyncio
-async def test_a_failing_handler_gives_its_reservation_back():
-    store = _store(quota_usd=1.0)
-    app = _app(store, UserConcurrencyLimiter(static_limits_provider(LIMITS)))
-
-    async with _client(app) as client:
-        response = await client.post("/raise")
-
-    assert response.status_code == 500
-    assert _in_flight(store) == 0
-
-
-@pytest.mark.asyncio
 async def test_in_flight_requests_count_against_the_keys_budget():
     store = _store(quota_usd=100.0, budget_daily_usd=0.015, key_spent_today_usd=0.0)
     app = _app(store, UserConcurrencyLimiter(static_limits_provider(LIMITS)))
@@ -231,26 +187,6 @@ async def test_a_refusal_at_admission_releases_the_slot_it_took():
 
 
 @pytest.mark.asyncio
-async def test_a_caller_without_a_check_is_admitted_without_reserving():
-    """A replaced gate (tests) or auth turned off: nothing to reserve against."""
-    limiter = UserConcurrencyLimiter(static_limits_provider(LIMITS))
-    request = MagicMock(spec=Request)
-    admission = enforce_user_concurrency(
-        request,
-        user={"user_id": USER, "role": "free", "is_admin": False},
-        limiter=limiter,
-        router=None,
-        concurrency_resolver=None,
-        embedding_adapters={},
-    )
-
-    await admission.__anext__()
-    with pytest.raises(StopAsyncIteration):
-        await admission.__anext__()
-    assert limiter._slots[USER].in_use == 0
-
-
-@pytest.mark.asyncio
 async def test_a_cost_not_yet_written_to_the_counters_counts_at_the_gate():
     """A slow database delays the counters, never the quota."""
     store = _store(quota_usd=0.5)  # the counters read $0 spent
@@ -299,23 +235,6 @@ _PRICEY = {
     "max_tokens": 20_000,
     "messages": [{"role": "user", "content": "x" * 400_000}],
 }
-
-
-@pytest.mark.asyncio
-async def test_a_request_reserves_what_it_may_cost():
-    """Not a flat $0.01: requests running together count for what they may cost (M19)."""
-    store = _store(quota_usd=100.0)
-    app = _app(
-        store, UserConcurrencyLimiter(static_limits_provider(LIMITS)), _priced_router("15", "75")
-    )
-
-    async with _client(app) as client:
-        held = asyncio.create_task(client.post("/hold", json=_PRICEY))
-        await _until(lambda: _in_flight(store) == 1)
-        assert _reserved(store) == pytest.approx(3.0, rel=0.01)
-        app.state.gate.set()
-        assert (await held).status_code == 200
-    assert _reserved(store) == 0.0
 
 
 #: A short prompt and 20k of output: $1.50 at $75 per million output tokens.

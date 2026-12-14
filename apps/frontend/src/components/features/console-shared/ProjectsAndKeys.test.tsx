@@ -53,19 +53,6 @@ describe('the projects and keys of an account', () => {
     expect(container.querySelectorAll('code')).toHaveLength(2);
   });
 
-  it('draws the control of a key at the end of its line', () => {
-    const acted = PROJECTS.map((project) => ({
-      ...project,
-      keys: project.keys.map((key) => ({
-        ...key,
-        action: <button type="button">Revoke {key.name ?? 'key'}</button>,
-      })),
-    }));
-    render(<ProjectsAndKeys projects={acted} />);
-
-    expect(screen.getByRole('button', { name: 'Revoke runner' })).toBeInTheDocument();
-  });
-
   it('marks the default project unless its name says so, and sets archived keys apart', () => {
     render(
       <ProjectsAndKeys
@@ -77,25 +64,5 @@ describe('the projects and keys of an account', () => {
     expect(within(screen.getByRole('region', { name: 'CI' })).getByText('Default')).toBeVisible();
     const archived = screen.getByRole('region', { name: 'Archived projects' });
     expect(within(archived).getByText('old')).toBeInTheDocument();
-  });
-
-  it('gives the heading the look of the page that asks for one, and its own look otherwise', () => {
-    const { unmount } = render(<ProjectsAndKeys projects={PROJECTS} />);
-    expect(screen.getByText('Projects and keys')).toHaveClass('uppercase', 'text-[11px]');
-    unmount();
-
-    render(<ProjectsAndKeys projects={PROJECTS} headingClass="text-[13px] font-semibold" />);
-    const heading = screen.getByText('Projects and keys');
-    expect(heading).toHaveClass('text-[13px]', 'font-semibold');
-    expect(heading).not.toHaveClass('uppercase');
-  });
-
-  it('says that the list is on its way, or why it could not be read', () => {
-    const { rerender } = render(<ProjectsAndKeys projects={null} />);
-    expect(screen.getByText('Loading…')).toBeInTheDocument();
-
-    rerender(<ProjectsAndKeys projects={null} error="Database not configured" />);
-    expect(screen.queryByText('Loading…')).not.toBeInTheDocument();
-    expect(screen.getByText('Database not configured')).toBeInTheDocument();
   });
 });

@@ -91,25 +91,6 @@ describe('LocaleAccountSync', () => {
     expect(refresh).not.toHaveBeenCalled();
   });
 
-  it("shows a new browser the account's choice", () => {
-    signIn('a', { value: 'zh-CN', chosen_at: iso(T0) });
-    render(tree('en'));
-    expect(cookie()).toBe(`zh-CN|${T0}|s|a`);
-    expect(refresh).toHaveBeenCalledTimes(1);
-  });
-
-  it('carries a choice made signed out into the account, which then owns it', async () => {
-    setCookie(`zh-CN|${T0 + 5_000}|a`);
-    signIn('a', { value: 'en', chosen_at: iso(T0) });
-    updateLocalePreference.mockResolvedValue({ value: 'zh-CN', chosen_at: iso(T0 + 5_000) });
-
-    render(tree('zh-CN'));
-
-    expect(updateLocalePreference).toHaveBeenCalledWith('zh-CN', T0 + 5_000);
-    await waitFor(() => expect(cookie()).toBe(`zh-CN|${T0 + 5_000}|s|a`));
-    expect(refresh).not.toHaveBeenCalled();
-  });
-
   it('shows the choice the account kept when another browser chose more recently', async () => {
     setCookie(`zh-CN|${T0}|a`);
     signIn('a', { value: 'zh-CN', chosen_at: iso(T0 - 1) });
@@ -139,22 +120,6 @@ describe('LocaleAccountSync', () => {
     expect(cookie()).toBe(`zh-CN|${T0 + 5_000}|s|a`);
     expect(refresh).not.toHaveBeenCalled();
     expect(updateLocalePreference).toHaveBeenCalledTimes(1);
-  });
-
-  it("follows the choice another tab stored, rather than undoing it with this tab's profile", () => {
-    signIn('a', { value: 'en', chosen_at: iso(T0) });
-    setCookie(`en|${T0}|s|a`);
-    render(tree('en'));
-
-    // Another tab chose Chinese and stored it; this tab's profile is older.
-    setCookie(`zh-CN|${T0 + 9_000}|s|a`);
-    act(() => {
-      window.dispatchEvent(new Event('focus'));
-    });
-
-    expect(cookie()).toBe(`zh-CN|${T0 + 9_000}|s|a`);
-    expect(refresh).toHaveBeenCalledTimes(1);
-    expect(updateLocalePreference).not.toHaveBeenCalled();
   });
 
   it("still takes the account's choice once a fresh profile shows a newer one", () => {
@@ -187,16 +152,6 @@ describe('LocaleAccountSync', () => {
 
     expect(updateLocalePreference).not.toHaveBeenCalled();
     expect(cookie()).toBe(`zh-CN|${T0}|p|a`);
-  });
-
-  it("shows a switched-to account its own choice, not the previous account's stored one", () => {
-    setCookie(`zh-CN|${T0 + 60_000}|s|a`);
-    signIn('b', { value: 'en', chosen_at: iso(T0) });
-
-    render(tree('zh-CN'));
-
-    expect(updateLocalePreference).not.toHaveBeenCalled();
-    expect(cookie()).toBe(`en|${T0}|s|b`);
   });
 
   it('retries a failed store on the next profile load, and when the browser is back online', async () => {

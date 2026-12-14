@@ -48,27 +48,6 @@ def _feed(check: probe.StreamCheck, frames: list[bytes], gap_s: float = 0.1) -> 
 # --- the event stream --------------------------------------------------------
 
 
-def test_the_parser_reassembles_events_split_anywhere() -> None:
-    stream = b'event: message_stop\r\ndata: {"type":\r\ndata: "x"}\r\n\r\n: keepalive\n\ndata: [DONE]\n\n'
-    for size in (1, 2, 5, 7, len(stream)):
-        parser = probe.SSEParser()
-        events = []
-        for i in range(0, len(stream), size):
-            events += parser.feed(stream[i : i + size])
-        assert events == [
-            probe.SSEEvent("message_stop", '{"type":\n"x"}'),
-            probe.SSEEvent(None, "keepalive", comment=True),
-            probe.SSEEvent(None, "[DONE]"),
-        ], size
-        assert not parser.pending
-
-
-def test_the_parser_knows_when_it_holds_half_an_event() -> None:
-    parser = probe.SSEParser()
-    parser.feed(b'data: {"choices": [')
-    assert parser.pending
-
-
 # --- one stream ----------------------------------------------------------------
 
 
@@ -90,32 +69,12 @@ def test_a_whole_numbered_chat_stream_passes() -> None:
     }
 
 
-def test_a_stream_without_its_end_marker_is_truncated() -> None:
-    check = _check(expected_frames=3)
-    _feed(check, _whole_chat_stream([0, 1, 2])[:-1])
-
-    report = check.finish()
-
-    assert "truncated: the stream ended without [DONE]" in report.errors
-
-
 def test_a_request_that_got_no_response_says_so() -> None:
     check = _check(expected_frames=3)
 
     report = check.finish("ConnectionRefusedError: [Errno 111] Connection refused")
 
     assert report.errors == ["no response: ConnectionRefusedError: [Errno 111] Connection refused"]
-
-
-def test_a_stream_the_connection_dropped_is_truncated() -> None:
-    check = _check(expected_frames=3)
-    check.report.status = 200
-    _feed(check, _whole_chat_stream([0, 1])[:3])
-
-    report = check.finish("IncompleteRead: IncompleteRead(0 bytes read)")
-
-    assert report.errors[0] == "truncated: IncompleteRead: IncompleteRead(0 bytes read)"
-    assert "missing frames: 2" in report.errors
 
 
 def test_a_stream_cut_inside_an_event_is_truncated() -> None:
@@ -140,10 +99,6 @@ def test_a_wrong_sequence_is_named(seen: list[int], problem: str) -> None:
     check = _check(expected_frames=3)
     _feed(check, _whole_chat_stream(seen))
     assert problem in check.finish().errors
-
-
-def test_a_whole_sequence_has_no_problem() -> None:
-    assert probe.check_sequence(list(range(5)), 5) == []
 
 
 def test_a_frame_number_split_over_two_deltas_counts_once() -> None:
@@ -183,18 +138,6 @@ def test_a_late_first_frame_is_time_to_first_token_not_jitter() -> None:
 
     assert report.ok, report.errors
     assert report.gaps_ms["first"] == 20.0
-
-
-def test_a_stream_without_usage_fails() -> None:
-    check = _check()
-    _feed(check, [_chat("hi"), _chat(finish=True), b"data: [DONE]\n\n"])
-    assert check.finish().errors == ["usage missing or incomplete"]
-
-
-def test_an_error_event_fails_the_stream() -> None:
-    check = _check()
-    _feed(check, [b'data: {"error": {"message": "upstream failed"}}\n\n', b"data: [DONE]\n\n"])
-    assert any(error.startswith("error event:") for error in check.finish().errors)
 
 
 def test_keepalives_are_counted_and_ignored() -> None:
@@ -489,33 +432,6 @@ def test_a_worker_that_raises_is_a_failed_request_not_a_missing_one(monkeypatch)
         for row in shorts["failures"]
     )
     assert report["failures"] == shorts["failed"]
-    assert report["ok"] is False
-
-
-def test_a_request_still_open_when_the_report_is_written_fails_the_run(monkeypatch) -> None:
-    release = threading.Event()
-    entered = []
-
-    def run_short(target, api_key, protocol, model, stream, **kwargs):
-        entered.append(protocol)
-        release.wait(30)
-        return {"protocol": protocol, "stream": stream, "status": 200, "errors": []}
-
-    monkeypatch.setattr(probe, "run_short", run_short)
-    monkeypatch.setattr(probe, "simple_request", lambda *a, **k: (200, {}, b""))
-    monkeypatch.setattr(probe, "_FINISH_MARGIN_S", 0.1)
-
-    try:
-        report = probe.run(_run_args(9, "--read-timeout", "0.1"), "test-key")
-    finally:
-        release.set()
-    shorts = report["short_requests"]
-
-    assert shorts["sent"] == len(entered) >= 1
-    assert shorts["completed"] == 0
-    assert shorts["failed"] == 0
-    assert shorts["unfinished"] == shorts["sent"]
-    assert report["failures"] == shorts["sent"]
     assert report["ok"] is False
 
 

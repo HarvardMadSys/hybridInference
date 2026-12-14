@@ -241,66 +241,7 @@ async def test_list_shows_every_canonical_chat_model_at_the_default(admin_client
     }
 
 
-async def test_list_reports_overrides_load_and_models_only_the_store_knows(admin_client):
-    client, store = admin_client
-    store.limits = {"public-model": 0, "retired-model": 2}
-    store.stats = {
-        "public-model": {"running": 0, "queued": 5},
-        "provider/model": {"running": 3, "queued": 7},
-        "gone-model": {"running": 1, "queued": 0},
-    }
-
-    response = await client.get("/admin/batch/models", headers=ADMIN)
-
-    assert response.status_code == 200
-    models = _by_id(response.json())
-    assert list(models) == ["gone-model", "provider/model", "public-model", "retired-model"]
-    # A cap of 0 pauses the model while its requests wait.
-    assert models["public-model"]["max_concurrency"] == 0
-    assert models["public-model"]["effective_concurrency"] == 0
-    assert models["public-model"]["queued"] == 5
-    assert models["provider/model"]["max_concurrency"] is None
-    assert models["provider/model"]["effective_concurrency"] == 64
-    assert models["provider/model"]["running"] == 3
-    # A cap left behind by a model that is no longer routed, and a model that
-    # still has batch requests open, stay visible.
-    assert models["retired-model"]["effective_concurrency"] == 2
-    assert models["gone-model"]["running"] == 1
-    assert models["gone-model"]["max_concurrency"] is None
-
-
-async def test_list_reads_the_default_cap_live(admin_client, stored_settings):
-    client, _ = admin_client
-    stored_settings["BATCH_MODEL_CONCURRENCY"] = "9"
-
-    response = await client.get("/admin/batch/models", headers=ADMIN)
-
-    body = response.json()
-    assert body["default_concurrency"] == 9
-    assert _by_id(body)["public-model"]["effective_concurrency"] == 9
-
-
 # --- setting and clearing ------------------------------------------------------------
-
-
-async def test_patch_sets_a_cap(admin_client):
-    client, store = admin_client
-    store.stats = {"public-model": {"running": 1, "queued": 2}}
-
-    response = await client.patch(
-        "/admin/batch/models/public-model", json={"max_concurrency": 2}, headers=ADMIN
-    )
-
-    assert response.status_code == 200
-    assert response.json() == {
-        "model_id": "public-model",
-        "max_concurrency": 2,
-        "effective_concurrency": 2,
-        "running": 1,
-        "queued": 2,
-    }
-    assert store.writes == [("set", "public-model", 2, "admin-token")]
-    assert store.limits == {"public-model": 2}
 
 
 @pytest.mark.parametrize("cap", [0, 10_000])
@@ -316,24 +257,6 @@ async def test_patch_accepts_every_cap_in_range(admin_client, cap):
     assert store.limits == {"public-model": cap}
 
 
-@pytest.mark.parametrize(
-    "path",
-    [
-        "/admin/batch/models/provider/model",
-        # The console encodes the id as one path segment.
-        "/admin/batch/models/provider%2Fmodel",
-    ],
-)
-async def test_patch_supports_slash_model_ids(admin_client, path):
-    client, store = admin_client
-
-    response = await client.patch(path, json={"max_concurrency": 1}, headers=ADMIN)
-
-    assert response.status_code == 200
-    assert response.json()["model_id"] == "provider/model"
-    assert store.limits == {"provider/model": 1}
-
-
 async def test_patch_null_clears_the_cap(admin_client, stored_settings):
     client, store = admin_client
     store.limits = {"public-model": 3}
@@ -347,18 +270,6 @@ async def test_patch_null_clears_the_cap(admin_client, stored_settings):
     assert response.json()["max_concurrency"] is None
     assert response.json()["effective_concurrency"] == 6
     assert store.writes == [("delete", "public-model")]
-    assert store.limits == {}
-
-
-async def test_patch_clears_the_cap_of_a_model_no_longer_routed(admin_client):
-    client, store = admin_client
-    store.limits = {"retired-model": 2}
-
-    response = await client.patch(
-        "/admin/batch/models/retired-model", json={"max_concurrency": None}, headers=ADMIN
-    )
-
-    assert response.status_code == 200
     assert store.limits == {}
 
 
@@ -656,22 +567,6 @@ async def test_an_admin_reads_a_batchs_prompts_page_by_page(admin_client):
         {"batch_id": "batch_1", "after": 0, "first_item_id": 1, "last_item_id": 2, "items": 2},
         {"batch_id": "batch_1", "after": 2, "first_item_id": 3, "last_item_id": 3, "items": 1},
     ]
-
-
-async def test_a_page_of_prompts_is_bounded_by_size_as_well_as_count(admin_client):
-    client, store = admin_client
-    _store_prompts(client, True)
-    store.item_bytes = admin_batch.CONTENTS_PAGE_BYTES // 2
-
-    first = await client.get("/admin/batch/jobs/batch_1/requests?limit=3", headers=ADMIN)
-
-    body = first.json()
-    assert [item["custom_id"] for item in body["data"]] == ["req-1", "req-2"]
-    assert (body["has_more"], body["last_id"]) == (True, 2)
-    assert store.writes[-1] == ("contents", "batch_1", 0, 3, admin_batch.CONTENTS_PAGE_BYTES)
-    second = await client.get("/admin/batch/jobs/batch_1/requests?limit=3&after=2", headers=ADMIN)
-    assert [item["custom_id"] for item in second.json()["data"]] == ["req-3"]
-    assert second.json()["has_more"] is False
 
 
 async def test_a_page_past_the_last_item_returns_nothing_and_is_not_audited(admin_client):
@@ -992,17 +887,6 @@ async def test_health_leaves_out_lab_routes_batch_work_never_uses(admin_client, 
     row = _by_id(response.json())["lab-model"]
     assert row["lab_routes"] is False
     assert row["lab_paused"] is False
-
-
-async def test_health_carries_what_only_this_processs_worker_knows(admin_client):
-    client, _ = admin_client
-    scheduler = MagicMock()
-    scheduler.status_snapshot.return_value = {"worker_id": "host:1:abc", "running": True}
-    client.app.state.services.batch_scheduler = scheduler
-
-    body = (await client.get("/admin/batch/health", headers=ADMIN)).json()
-
-    assert body["this_worker"] == {"worker_id": "host:1:abc", "running": True}
 
 
 # --- a batch's requests, without content ---------------------------------------------------

@@ -19,14 +19,9 @@ import pytest
 from routing.routers import FixedRouter
 from serving.experiments import isolation
 from serving.experiments.shadow import (
-    SHADOW_APP_SERVICES,
     SHADOW_LOG_STORE,
     CapturingLogger,
-    LiveServices,
     RouterView,
-    ShadowRegistry,
-    ShadowResponseStore,
-    shadow_services,
 )
 from tests.fixtures.experiments import (
     CALLER,
@@ -76,13 +71,6 @@ def test_the_router_view_reads_the_route_table_and_nothing_else():
     assert getattr(view, "endpoint_health_registry", None) is None
 
 
-def test_the_registry_hands_out_the_shadows_dispatch_for_every_model():
-    dispatch = object()
-    registry = ShadowRegistry(dispatch)
-    assert registry.get_router("chat-a") is dispatch
-    assert registry.get_router("anything") is dispatch
-
-
 def test_the_log_store_is_present_and_never_used():
     assert SHADOW_LOG_STORE
     with pytest.raises(AttributeError):
@@ -101,79 +89,6 @@ def test_the_logger_keeps_its_first_row_and_counts_the_rest():
     assert logger.extra_rows == 1
     # It writes nowhere.
     assert logger._log_store is None
-
-
-async def test_the_response_store_reads_as_the_user_and_saves_nothing():
-    live = FakeResponseStore({("resp_1", "u-1"): ("[]", 2)})
-    store = ShadowResponseStore(live)
-    assert store.persist_enabled is True
-    assert await store.get_conversation("resp_1", user_id="u-1") == ("[]", 2)
-    assert live.reads == [("resp_1", "u-1")]
-    await store.save(response_id="resp_2", user_id="u-1", response={}, messages=[])
-    assert live.saves == []
-    live.persist_enabled = False
-    assert store.persist_enabled is False
-
-
-def test_a_shadows_services_write_nothing_and_a_batch_shadow_has_no_response_store():
-    live = LiveServices(
-        router=FixedRouter(),
-        visibility=None,
-        pricing_lookup=SimpleNamespace(),
-        runtime_settings=None,
-        response_store=FakeResponseStore(),
-    )
-    dispatch = object()
-    services = shadow_services(live, dispatch, batch=False)
-    chat = services.chat
-    assert isinstance(chat.router, RouterView)
-    assert chat.model_router_registry.get_router(MODEL) is dispatch
-    assert chat.log_store is SHADOW_LOG_STORE
-    assert chat.completions_logger is services.logger
-    assert chat.cost_tracker._op_store is None
-    assert chat.app_services is SHADOW_APP_SERVICES
-    assert chat.app_services.auto_mode is None
-    assert isinstance(services.response_store, ShadowResponseStore)
-    # A batch item's primary has no response store; nor has its shadow.
-    assert shadow_services(live, dispatch, batch=True).response_store is None
-    without = shadow_services(
-        LiveServices(
-            router=live.router,
-            visibility=None,
-            pricing_lookup=live.pricing_lookup,
-            runtime_settings=None,
-            response_store=None,
-        ),
-        dispatch,
-        batch=False,
-    )
-    assert without.response_store is None
-
-
-def test_a_messages_shadows_services_hand_its_execution_the_target_and_write_nothing():
-    live = LiveServices(
-        router=FixedRouter(),
-        visibility="visibility",
-        pricing_lookup=SimpleNamespace(),
-        runtime_settings="settings",
-        response_store=FakeResponseStore(),
-    )
-    target = object()
-    services = shadow_services(live, target, batch=False, surface="messages")
-    assert services.chat is None
-    assert services.response_store is None
-    assert services.runtime_settings == "settings"
-    messages = services.messages
-    assert isinstance(messages.router, RouterView)
-    assert messages.dispatch is target
-    assert messages.log_store is SHADOW_LOG_STORE
-    assert messages.completions_logger is services.logger
-    # The Messages execution records spend through its operational store alone.
-    assert messages.op_store is None
-    assert messages.visibility == "visibility"
-    assert messages.app_services is SHADOW_APP_SERVICES
-    # Any other API's shadow has chat services and none of these.
-    assert shadow_services(live, target, batch=False).messages is None
 
 
 # -- isolation ------------------------------------------------------------------

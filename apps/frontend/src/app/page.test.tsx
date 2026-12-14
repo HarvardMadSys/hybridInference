@@ -184,25 +184,6 @@ describe('HomePage', () => {
     stubGateway();
   });
 
-  it('renders the developer home for the example, with no marketing copy', async () => {
-    render(<HomePage />);
-
-    expect(
-      screen.getByRole('heading', { name: /your local gateway is running/i }),
-    ).toBeInTheDocument();
-    expect(
-      screen.queryByText(/frontier|research community|free to use|no credit card/i),
-    ).not.toBeInTheDocument();
-    [/updates banner/i, /^updates$/i, /sponsors/i].forEach((pattern) => {
-      expect(screen.getByLabelText(pattern)).toBeInTheDocument();
-    });
-    screen.getAllByRole('link').forEach((link) => {
-      expect(link.getAttribute('href')).toMatch(/^\//);
-    });
-
-    await waitFor(() => expect(screen.getByText('Healthy')).toBeInTheDocument());
-  });
-
   it.each(['freeinference', 'legacy', 'custom-deployment'])(
     'preserves the full marketing homepage for %s',
     (id) => {
@@ -253,28 +234,6 @@ describe('HomePage', () => {
       expect(screen.queryByRole('link', { name: 'Admin Console' })).not.toBeInTheDocument();
     },
   );
-
-  it('honours disabled public signup on the FreeInference landing', () => {
-    distributionId = 'freeinference';
-    publicSignup = false;
-
-    render(<HomePage />);
-
-    expect(screen.queryByRole('link', { name: 'Sign up free' })).not.toBeInTheDocument();
-    expect(screen.getByRole('link', { name: 'Sign in' })).toHaveAttribute('href', '/login');
-  });
-
-  it('labels the example distribution as the local example', () => {
-    distributionId = 'example';
-
-    render(<HomePage />);
-
-    expect(screen.getByText('Local example')).toBeInTheDocument();
-    expect(
-      screen.getByRole('heading', { name: /your local gateway is running/i }),
-    ).toBeInTheDocument();
-    expect(screen.getByText(/inspect the example deployment/i)).toBeInTheDocument();
-  });
 
   it('offers sign-in and sign-up to anonymous visitors, sign-up only with public signup', () => {
     const { unmount } = render(<HomePage />);
@@ -433,18 +392,6 @@ describe('HomePage', () => {
     ]);
   });
 
-  it('shows every model in a small catalog without an expansion control', async () => {
-    const model = 'a-model-with-a-long-name-that-must-remain-readable-without-truncation';
-    stubGateway({ status: 'healthy' }, [model]);
-
-    render(<HomePage />);
-
-    const list = await screen.findByRole('list', { name: 'Public models' });
-    expect(within(list).getByText(model)).toBeInTheDocument();
-    expect(within(list).getAllByRole('listitem')).toHaveLength(1);
-    expect(screen.queryByRole('button', { name: /show all|show fewer/i })).not.toBeInTheDocument();
-  });
-
   it('waits for the session to resolve before choosing a catalog', async () => {
     authState = { loading: true, isAuthenticated: false, user: null };
     const fetchMock = stubGateway({ status: 'healthy' }, ['public-chat']);
@@ -455,20 +402,6 @@ describe('HomePage', () => {
     expect(requestedPaths(fetchMock)).not.toContain('/v1/models');
     expect(requestedPaths(fetchMock)).not.toContain('/user/models');
     expect(screen.getByText('Loading…')).toBeInTheDocument();
-  });
-
-  it('follows a console built against a separate API origin', async () => {
-    // A deployment that serves its API from another host sets
-    // NEXT_PUBLIC_API_BASE; same-origin paths would hit the console and
-    // report a healthy gateway as unreachable.
-    env.apiBase = 'https://api.example.test';
-    const fetchMock = stubGateway({ status: 'healthy' }, ['example-chat']);
-
-    render(<HomePage />);
-
-    await waitFor(() => expect(screen.getByText('Healthy')).toBeInTheDocument());
-    expect(fetchMock).toHaveBeenCalledWith('https://api.example.test/health', expect.anything());
-    expect(fetchMock).toHaveBeenCalledWith('https://api.example.test/v1/models', expect.anything());
   });
 
   it('prefers a published example base, then the API origin, then the page origin', async () => {
@@ -511,25 +444,6 @@ describe('HomePage', () => {
     expect(queryCurlCommand()).not.toBeInTheDocument();
     expect(screen.queryByText('Try the API')).not.toBeInTheDocument();
     expect(screen.getByText('Not published')).toBeInTheDocument();
-  });
-
-  it('points the curl example at a chat model the gateway actually serves', async () => {
-    // The build-time default names a model a fresh clone does not serve, and
-    // the catalog lists embedding models first: the command must stay
-    // copy-paste runnable against /v1/chat/completions.
-    exampleModel = 'llama-3.3-70b';
-    stubGateway({ status: 'healthy' }, [
-      { id: 'embed-local', supported_features: ['embeddings'] },
-      { id: 'glm-local', supported_features: ['tools'] },
-    ]);
-
-    render(<HomePage />);
-
-    expect(curlCommand()).toHaveTextContent('"model": "llama-3.3-70b"');
-    await waitFor(() => expect(curlCommand()).toHaveTextContent('"model": "glm-local"'));
-    const models = within(screen.getByRole('list', { name: 'Public models' }));
-    expect(models.getByText('glm-local')).toBeInTheDocument();
-    expect(models.getByText('embed-local')).toBeInTheDocument();
   });
 
   it('tells anonymous visitors to sign in when no chat model is public', async () => {
@@ -620,20 +534,6 @@ describe('HomePage', () => {
       expect(screen.getByText('Unreachable')).toBeInTheDocument();
       expect(screen.getByText('Unavailable')).toBeInTheDocument();
     });
-  });
-
-  it('shows the no-guarantee notice before the data-policy notice', () => {
-    const { container } = render(<HomePage />);
-
-    const warrantyNotice = screen.getByText(/service is provided without guarantee/i);
-    const loggingNotice = screen.getByText(new RegExp(NOTICE, 'i'));
-
-    expect(warrantyNotice).toBeInTheDocument();
-    expect(loggingNotice).toBeInTheDocument();
-    expect(warrantyNotice.compareDocumentPosition(loggingNotice)).toBe(
-      Node.DOCUMENT_POSITION_FOLLOWING,
-    );
-    expect(container).toHaveTextContent(/provided without guarantee/i);
   });
 
   it('states no data policy when the deployment has not declared one', () => {

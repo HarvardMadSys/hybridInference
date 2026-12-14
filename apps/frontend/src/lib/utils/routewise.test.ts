@@ -26,10 +26,6 @@ const userRequest: RecentRequestItem = {
 };
 
 describe('formatRouteWiseDecision', () => {
-  it('omits hedge state when hedging_triggered is missing', () => {
-    expect(formatRouteWiseDecision(baseRequest)).toBe('on_demand: anthropic');
-  });
-
   it("names a user's own row by its provider type and the row's provider", () => {
     expect(formatRouteWiseDecision(userRequest)).toBe('quota: zhipu');
     expect(

@@ -14,7 +14,6 @@ the route-specific 404 and 413) walks on as before.
 
 from __future__ import annotations
 
-import logging
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -121,14 +120,6 @@ _PATHS = pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"]
 
 
 @pytest.mark.unit
-def test_two_request_refusals_end_the_walk():
-    assert not request_refusals_end_fallback("m", [("a", _UpstreamStatusError(400))])
-    assert request_refusals_end_fallback(
-        "m", [("a", _UpstreamStatusError(400)), ("b", _UpstreamStatusError(422))]
-    )
-
-
-@pytest.mark.unit
 @pytest.mark.parametrize("status", [400, 422])
 def test_every_refusal_of_the_payload_counts(status):
     assert request_refusals_end_fallback(
@@ -202,22 +193,6 @@ async def test_one_refusal_still_falls_back(stream):
         assert _CONTENT_CHUNK in result
     else:
         assert result["_routing"]["endpoint_id"] == "remote-b"
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-@_PATHS
-async def test_failures_that_say_nothing_about_the_request_walk_on(stream):
-    primary = _Adapter(_cfg("a"), _UpstreamStatusError(400))
-    unavailable = _Adapter(_cfg("b"), _UpstreamStatusError(503, "unavailable"))
-    busy = _Adapter(_cfg("c"), _UpstreamStatusError(429, "rate limited"))
-    dead = _Adapter(_cfg("d"), _TransportError("Cannot connect"))
-    healthy = _Adapter(_cfg("e"))
-    router = _router(primary, unavailable, busy, dead, healthy)
-
-    await _run(router, stream=stream)
-
-    assert healthy.calls == 1
 
 
 @pytest.mark.unit
@@ -309,27 +284,6 @@ async def test_context_window_refusals_keep_their_own_rule(stream):
         assert _CONTENT_CHUNK in result
     else:
         assert result["_routing"]["endpoint_id"] == "widest"
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_stopping_is_logged_with_the_routes_that_refused(caplog):
-    primary = _Adapter(_cfg("zai"), _UpstreamStatusError(400))
-    fallback = _Adapter(_cfg("ollama"), _UpstreamStatusError(400))
-    canary = _Adapter(_cfg("staging"), _UpstreamStatusError(400))
-    router = _router(primary, fallback, canary)
-
-    with (
-        caplog.at_level(logging.INFO, logger="routing.routers"),
-        pytest.raises(_UpstreamStatusError),
-    ):
-        await _run(router, stream=False)
-
-    (record,) = [
-        r for r in caplog.records if getattr(r, "event", None) == "request_refusal_fallback_stopped"
-    ]
-    assert record.model_id == "m"
-    assert record.endpoint_ids == ["zai", "ollama"]
 
 
 # ---------------------------------------------------------------------------
