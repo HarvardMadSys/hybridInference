@@ -21,6 +21,10 @@ def untraced() -> Iterator[None]:
     coverage instances, and pausing pytest-cov's hands the thread to the other.
     A thread has one tracer, so removing it covers both. Only this thread's:
     work another thread does stays traced, and isn't in the thread's CPU time.
+
+    This assumes coverage's settrace core, its default before Python 3.14. On
+    the ``sysmon`` core (``COVERAGE_CORE=sysmon``, or a later default) coverage
+    doesn't use ``sys.settrace``, and this block removes nothing.
     """
     tracer = sys.gettrace()
     sys.settrace(None)

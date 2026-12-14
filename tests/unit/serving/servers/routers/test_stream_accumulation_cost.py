@@ -14,8 +14,9 @@ can fail them.
 
 The time is this thread's CPU time, not the wall clock: every accumulator runs
 in the test's thread (the adapter's event loop included), and the copying it
-guards against is CPU work there. The module runs without the coverage tracer
-(the ``untraced`` fixture), which made these loops about seven times slower.
+guards against is CPU work there. The timed and memory tests run without the
+coverage tracer (the ``untraced`` fixture), which made these loops about seven
+times slower; the others keep it, so their paths still count toward coverage.
 Together with CI's runners, which stretch even CPU time about as much again,
 that took a 0.09 s run past 3 s (#2099).
 """
@@ -34,7 +35,7 @@ from serving.servers.routers import anthropic_messages as amod
 from serving.servers.routers.completions_stream import ToolCallAccumulator
 from tests.fixtures.completions import _make_session
 
-pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("untraced")]
+pytestmark = pytest.mark.unit
 
 PIECE = "x" * 40
 PIECES = 60_000  # 2.4 MB per field; the old appends copied ~70 GB to build it
@@ -52,6 +53,7 @@ def test_tool_call_arguments_join_on_read_and_keep_growing():
     assert acc.to_list()[0]["function"] == {"name": "write", "arguments": '{"a":1}'}
 
 
+@pytest.mark.usefixtures("untraced")
 def test_the_chat_stream_session_accumulates_in_linear_time():
     session = _make_session()
     content = {"choices": [{"index": 0, "delta": {"content": PIECE}}]}
@@ -104,6 +106,7 @@ def _event(event_type: str, payload: dict[str, Any]) -> tuple[str, dict[str, Any
     return event_type, payload
 
 
+@pytest.mark.usefixtures("untraced")
 def test_the_messages_accumulator_accumulates_in_linear_time():
     acc = amod._apply_sse_payload(
         None,
@@ -228,6 +231,7 @@ async def test_the_adapter_usage_fallback_reads_everything_relayed(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("untraced")
 async def test_the_adapter_accumulates_in_linear_time(monkeypatch):
     """A long answer through the adapter's per-chunk path, usage estimated at the end.
 
@@ -258,6 +262,7 @@ async def test_the_adapter_accumulates_in_linear_time(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("untraced")
 def test_a_claude_tool_call_accumulates_in_linear_time():
     from serving.adapters.claude_format import ToolCallAccumulator as ClaudeToolCalls
 
@@ -276,6 +281,7 @@ def test_a_claude_tool_call_accumulates_in_linear_time():
         acc.accumulate_json(None)
 
 
+@pytest.mark.usefixtures("untraced")
 def test_a_responses_stream_accumulates_in_linear_time():
     from serving.protocols.responses_translator import ResponsesStreamTranslator
 
@@ -346,6 +352,7 @@ def _held(build) -> int:
     return held
 
 
+@pytest.mark.usefixtures("untraced")
 def test_the_chat_stream_session_holds_about_a_byte_per_character():
     def build():
         session = _make_session()
@@ -356,6 +363,7 @@ def test_the_chat_stream_session_holds_about_a_byte_per_character():
     assert _held(build) < HELD_PER_CHAR * 2 * TOKENS * len(TOKEN)
 
 
+@pytest.mark.usefixtures("untraced")
 def test_the_messages_accumulator_holds_about_a_byte_per_character():
     def build():
         acc = amod._apply_sse_payload(None, "message_start", {"message": {"id": "m"}})
@@ -369,6 +377,7 @@ def test_the_messages_accumulator_holds_about_a_byte_per_character():
     assert _held(build) < HELD_PER_CHAR * TOKENS * len(TOKEN)
 
 
+@pytest.mark.usefixtures("untraced")
 def test_the_responses_translator_holds_about_a_byte_per_character():
     from serving.protocols.responses_translator import ResponsesStreamTranslator
 

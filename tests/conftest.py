@@ -361,8 +361,9 @@ def _unhurried_structured_output_checks(monkeypatch):
 def untraced():
     """Run the test with this thread's coverage tracer removed (``tests.fixtures.timing``).
 
-    For tests that bound the CPU time of pure-Python work, which the tracer
-    inflates several times over.
+    For tests that bound the CPU time of pure-Python work, or run long
+    pure-Python loops, which the tracer inflates several times over. Lines
+    such a test alone reaches no longer count toward coverage.
     """
     from tests.fixtures.timing import untraced as untraced_block
 
