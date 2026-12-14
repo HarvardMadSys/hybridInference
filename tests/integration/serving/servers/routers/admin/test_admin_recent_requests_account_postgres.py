@@ -94,15 +94,15 @@ def _client(pool: Any) -> AsyncClient:
 
 
 async def _requests(
-    pool: asyncpg.Pool, user: str, made: list[tuple[str, timedelta, float]]
+    pool: asyncpg.Pool, user: str, made: list[tuple[str, timedelta, float]], *, status: int = 200
 ) -> None:
     """*made* requests of *user*: each its id suffix, how long ago, and its cost."""
     now = datetime.now(UTC)
     async with pool.acquire() as conn:
         await conn.executemany(
             "INSERT INTO api_logs (request_id, model_id, provider, user_id, timestamp, "
-            "cost_usd, status_code) VALUES ($1, 'm', 'p', $2, $3, $4, 200)",
-            [(f"{user}-{suffix}", user, now - ago, cost) for suffix, ago, cost in made],
+            "cost_usd, status_code) VALUES ($1, 'm', 'p', $2, $3, $4, $5)",
+            [(f"{user}-{suffix}", user, now - ago, cost, status) for suffix, ago, cost in made],
         )
 
 
@@ -141,6 +141,30 @@ async def test_an_account_lists_its_own_requests_newest_first(db):
 
     searched = await _listed(pool, f"user_id={account}")
     assert {r["user_id"] for r in searched["requests"]} == {account, longer}
+
+
+async def test_a_filter_beside_the_account_lists_its_matching_requests(db):
+    """Left to the planner (no forced order), and still only the account's rows."""
+    pool, users = db
+    account = f"u-acct-{uuid.uuid4().hex[:10]}"
+    longer = f"{account}0"
+    users += [account, longer]
+    await _requests(pool, account, [("ok", timedelta(minutes=1), 0.1)])
+    await _requests(
+        pool,
+        account,
+        [("failed-new", timedelta(minutes=2), 0.0), ("failed-old", timedelta(minutes=5), 0.0)],
+        status=502,
+    )
+    await _requests(pool, longer, [("other", timedelta(minutes=3), 0.0)], status=502)
+
+    body = await _listed(pool, f"account_id={account}&outcome=errors")
+
+    assert [r["request_id"] for r in body["requests"]] == [
+        f"{account}-failed-new",
+        f"{account}-failed-old",
+    ]
+    assert (body["total"], body["total_exact"]) == (2, True)
 
 
 async def test_the_page_is_read_through_the_accounts_own_rows(db):
