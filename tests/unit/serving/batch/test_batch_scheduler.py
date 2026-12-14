@@ -845,6 +845,47 @@ async def test_a_full_batch_quota_defers_the_item(worker, dispatch, settings):
     gate.set()
 
 
+async def test_the_status_names_the_owners_held_at_their_limit(worker, dispatch, settings):
+    settings["BATCH_ROLE_CONCURRENCY_INTERNAL"] = "1"
+    store = FakeStore()
+    store.add(2)
+    gate = dispatch.hold("m1")
+    scheduler = worker(store)
+
+    scheduler.start()
+    await until(lambda: dispatch.running["m1"] == 1 and store.calls["release_item"] == 1)
+    # Their role's quota is taken here: the console says why their other items wait.
+    assert scheduler.status_snapshot()["owner_holds"] == [
+        {"user_id": OWNER, "reason": "plan", "running": 1, "limit": 1}
+    ]
+
+    gate.set()
+    await until(lambda: store.count("completed") == 1 and dispatch.running["m1"] == 0)
+    assert scheduler.status_snapshot()["owner_holds"] == []
+
+
+def test_the_status_says_why_each_owner_is_held(worker):
+    scheduler = worker(FakeStore())
+    # Their project's cap is reached here; another's has room.
+    scheduler._owner_scope_caps.update({"capped": 2, "room": 5, "busy": 3})
+    scheduler._owner_running.update({"capped": 2, "room": 1, "probing": 1})
+    # Their project had no slot free at their last try (interactive requests
+    # share it); another's refusal is older than a retry, so it says nothing now.
+    now = scheduler._clock()
+    scheduler._owner_slot_refused.update({"busy": now, "stale": now - 3600})
+    # What their requests in flight may still cost holds them, or did and
+    # one of theirs still runs.
+    scheduler._owner_held["spend"] = scheduler._clock() + 30
+    scheduler._owner_probing.add("probing")
+
+    assert scheduler.status_snapshot()["owner_holds"] == [
+        {"user_id": "busy", "reason": "project_busy", "running": 0, "limit": 3},
+        {"user_id": "capped", "reason": "project", "running": 2, "limit": 2},
+        {"user_id": "probing", "reason": "spend", "running": 1, "limit": None},
+        {"user_id": "spend", "reason": "spend", "running": 0, "limit": None},
+    ]
+
+
 # Rounds every few milliseconds, and a deferred item claimable again at once: an
 # owner at their quota would be claimed, looked up and handed back every round.
 BUSY = SchedulerTimings(
@@ -1743,6 +1784,8 @@ async def test_a_waiting_model_is_probed_with_one_item_until_it_answers(worker, 
     await until(lambda: len(dispatch.calls) >= first_burst + 5)
 
     assert dispatch.peak["m1"] == 1
+    # The console is told, so it can say why one request runs at a time.
+    assert scheduler.status_snapshot()["probing"] == ["m1"]
     gate = dispatch.hold("m1")
     dispatch.results["m1"] = OK
     await until(lambda: dispatch.running["m1"] == 1)
@@ -1750,6 +1793,7 @@ async def test_a_waiting_model_is_probed_with_one_item_until_it_answers(worker, 
     del dispatch.gates["m1"]
     await until(lambda: store.count("completed") == 8)
     assert store.calls["retry_item"] == 0
+    assert scheduler.status_snapshot()["probing"] == []
 
 
 async def test_only_a_success_ends_probing_a_waiting_model(worker, dispatch):
@@ -1828,6 +1872,7 @@ async def test_the_status_snapshot_names_each_model_held_back_here_and_why(worke
         0,
     )
     assert snapshot["model_holds"] == []
+    assert snapshot["probing"] == []
     assert snapshot["cooldown_failures"] == 3
 
     # Two failures in a row are a streak; the third holds the model back.
@@ -2488,9 +2533,69 @@ async def test_a_project_cap_below_the_batch_quota_does_not_churn_the_owners_ite
     assert store.calls["release_item"] - released <= 1
     assert len(auth.calls) - looked_up <= 1
     assert all(claim["user_rooms"].get(OWNER) == 0 for claim in store.claims[-3:])
+    # The console is told their project's cap holds them.
+    assert scheduler.status_snapshot()["owner_holds"] == [
+        {"user_id": OWNER, "reason": "project", "running": 1, "limit": 1}
+    ]
     gate.set()
     await until(lambda: store.count("completed") == 40, timeout=10)
     assert dispatch.peak["m1"] == 1
+    # Nothing of theirs runs or was refused: nothing holds them.
+    assert scheduler.status_snapshot()["owner_holds"] == []
+
+
+# Refused slots are tried again within a tenth of a second.
+QUICK_SLOTS = SchedulerTimings(
+    poll_seconds=0.01,
+    idle_poll_seconds=0.05,
+    sweep_seconds=3600,
+    heartbeat_seconds=3600,
+    slot_retry_seconds=0.05,
+    stop_grace_seconds=0.05,
+    record_retry_seconds=(0.0,),
+)
+
+
+async def test_the_status_says_the_project_is_busy_until_a_slot_is_granted(
+    worker, dispatch, auth, limiter
+):
+    # The owner's project runs one request at a time, and an interactive
+    # request of theirs holds it.
+    auth.outcome = _owner_ctx(project_id="proj_1", project_max_concurrent_requests=1)
+    granted, _, _ = await limiter.try_acquire("scope:project:proj_1", "internal", False, 1)
+    assert granted
+    store = FakeStore()
+    store.add(1)
+    scheduler = worker(store, timings=QUICK_SLOTS)
+
+    scheduler.start()
+    await until(lambda: store.calls["release_item"] >= 2)
+    # Refused round after round: the console says so between the tries too.
+    for _ in range(5):
+        assert scheduler.status_snapshot()["owner_holds"] == [
+            {"user_id": OWNER, "reason": "project_busy", "running": 0, "limit": 1}
+        ]
+        await asyncio.sleep(0.03)
+
+    limiter.release("scope:project:proj_1")
+    await until(lambda: store.count("completed") == 1)
+    # The slot granted clears the refusal.
+    assert scheduler.status_snapshot()["owner_holds"] == []
+    assert scheduler._owner_slot_refused == {}
+
+
+def test_a_forgotten_owner_takes_their_refusal_along(worker, monkeypatch):
+    from serving.batch import scheduler as scheduler_module
+
+    monkeypatch.setattr(scheduler_module, "_MAX_REMEMBERED_OWNERS", 1)
+    scheduler = worker(FakeStore())
+    scheduler._remember_role("first", _owner_ctx(user_id="first"))
+    scheduler._owner_slot_refused["first"] = scheduler._clock()
+
+    scheduler._remember_role("second", _owner_ctx(user_id="second"))
+
+    assert "first" not in scheduler._owner_roles
+    assert scheduler._owner_slot_refused == {}
 
 
 @pytest.mark.asyncio
@@ -2500,13 +2605,17 @@ async def test_project_cap_is_shared_by_batch_and_interactive_work():
     scheduler._role_slots = UserConcurrencyLimiter(static_limits_provider({"free": 10}))
     scheduler._services = types.SimpleNamespace(user_concurrency_limiter=limiter)
     scheduler._owner_slots = Counter()
+    scheduler._owner_slot_refused = {}
+    scheduler._clock = lambda: 5.0
     user = {"user_id": OWNER, "project_id": "proj_shared", "project_max_concurrent_requests": 1}
     slot = "scope:project:proj_shared"
     granted, _, _ = await limiter.try_acquire(slot, "free", False, 1)
     assert granted
 
-    assert await scheduler._take_user_slot(user, "model") is None
+    assert await scheduler._take_user_slot(user, "model", owner=OWNER) is None
     assert scheduler._role_slots._slots[OWNER].in_use == 0
+    # Refused by the project, which the console says until a slot is granted.
+    assert scheduler._owner_slot_refused == {OWNER: 5.0}
     limiter.release(slot)
 
     release = await scheduler._take_user_slot(user, "model")

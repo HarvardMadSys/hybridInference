@@ -1,4 +1,4 @@
-"""Admin -> Batches -> Model queue: an on-demand host's queue, read from its status address.
+"""Admin -> Batches -> Models: an on-demand host's queue, read from its status address.
 
 The host (for example an HPC on-demand proxy) answers ``GET <status url>`` with
 its models and their scheduler jobs. These pin how the gateway reads it: only

@@ -540,8 +540,13 @@ To show the queue, set the proxy's status address in
 | `MODEL_QUEUE_STATUS_URL` | The status address as the backend reaches it, for example `http://host.docker.internal:8010/status` |
 | `MODEL_QUEUE_STATUS_API_KEY` | Bearer key for that address; empty sends `LOCAL_API_KEY` |
 
-**Admin → Batches → Model queue** then lists each proxy model's state, jobs,
-gateway models and waiting batch requests. Routes whose `base_url` shares the
+**Admin → Batches → Models** then lists the host's GPU jobs. For each proxy
+model with a job or with batch requests waiting, it says whether the job waits
+for a node and why, is starting or serves, since when, and when the scheduler
+expects a waiting job to start; it also lists the nodes the host avoids after a
+failed job. A gateway model whose batch requests wait for such a job shows
+**Waiting for a GPU**, with where the job stands; see
+[Models](batches.md#models). Routes whose `base_url` shares the
 status address's scheme, host and port belong to the proxy. The gateway
 follows no redirect, and an unreadable status shows as a failure on the page,
 not in requests.

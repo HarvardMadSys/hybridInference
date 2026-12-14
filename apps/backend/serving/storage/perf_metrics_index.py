@@ -14,7 +14,7 @@ planner can always prove the index applies; the query's results are unchanged.
 
 **The request lists' source** (:data:`SOURCE_INDEX_NAME`). The admin Recent
 Requests tab lists the requests callers made directly (``batch_job_id IS
-NULL``) and Batches → Requests the batch worker's (``IS NOT NULL``, or one
+NULL``) and Batches → Request log the batch worker's (``IS NOT NULL``, or one
 batch's), each with a total counted over the lookback, a week by default
 (``_common.REQUEST_SOURCE_FILTERS``). Unfiltered, that total is an index-only
 scan of ``idx_api_logs_timestamp``; with the source filter it read every row of

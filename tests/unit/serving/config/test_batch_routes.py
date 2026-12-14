@@ -565,6 +565,40 @@ def test_lab_routes_take_batch_work_only_under_the_shared_fixed_router(
     assert batch_route_paused(services, MODEL) is served
 
 
+@pytest.mark.parametrize(
+    ("resolver", "lab", "strategy", "usable"),
+    [
+        pytest.param(lambda: _lab_resolver(), _lab, "fixed", True, id="switched-on"),
+        # Its switches hold it back, not its route: still a lab route batch work uses.
+        pytest.param(lambda: _lab_resolver(on=False), _lab, "fixed", True, id="switched-off"),
+        pytest.param(lambda: _lab_resolver(), _lab, "routewise", False, id="another-strategy"),
+        pytest.param(
+            lambda: _lab_resolver(choices={(MODEL, LAB_ID): False}),
+            _lab,
+            "fixed",
+            False,
+            id="refused-by-its-choice",
+        ),
+        pytest.param(lambda: None, _lab, "fixed", False, id="no-switches"),
+        pytest.param(
+            lambda: _lab_resolver(), lambda: _lab("Lab A"), "fixed", False, id="invalid-machine"
+        ),
+    ],
+)
+def test_batch_may_use_a_lab_route_only_if_one_could_ever_serve_it(resolver, lab, strategy, usable):
+    from serving.config.batch_routes import batch_may_use_lab_route
+
+    router = _router((_local(), 1.0), (lab(), 1.0), resolver=resolver())
+    services = types.SimpleNamespace(
+        router=router, embedding_adapters={}, model_router_registry=_Registry(strategy, router)
+    )
+
+    assert batch_may_use_lab_route(services, MODEL) is usable
+    # An alias shares its model's routes; a model the table does not know has none.
+    assert batch_may_use_lab_route(services, "mixed-alias") is usable
+    assert batch_may_use_lab_route(services, "unknown-model") is False
+
+
 async def test_a_batch_item_runs_on_a_lab_route_only_while_it_is_switched_on():
     cloud, lab = _cloud(), _lab()
     router = _router((cloud, 1000.0), (lab, 0.001), resolver=_lab_resolver())
