@@ -11,6 +11,11 @@ The scans that replace them must find exactly what the regexes found, so the
 first tests compare the two on many generated texts. The time bounds after them
 are generous -- the scans need milliseconds -- and the old code overshoots each
 of them several times over.
+
+The timed tests count the thread's CPU time and run without the coverage
+tracer (the ``untraced`` fixture): CI's tracing made the scans about six times
+slower, and its runners about as much again, which together pushed a 0.06 s
+scan past its bound (#2099).
 """
 
 from __future__ import annotations
@@ -120,11 +125,13 @@ def test_a_value_ending_in_newlines_ends_where_the_regex_ended_it():
 
 
 def _elapsed(fn) -> float:
-    start = time.perf_counter()
+    """Return the CPU time this thread spent in ``fn``; the processors run in it."""
+    start = time.thread_time()
     fn()
-    return time.perf_counter() - start
+    return time.thread_time() - start
 
 
+@pytest.mark.usefixtures("untraced")
 @pytest.mark.parametrize(
     ("processor", "content"),
     [
@@ -145,6 +152,7 @@ def test_a_reply_of_unclosed_tags_is_read_in_linear_time(processor, content):
     assert elapsed < BOUND_S, f"{len(content)} characters took {elapsed:.2f}s"
 
 
+@pytest.mark.usefixtures("untraced")
 def test_glm_arguments_whose_values_never_close_are_read_in_linear_time():
     """The argument regex was cubic: 400 such pairs (13 KB) took 3.5 s."""
     processor = GLMProcessor()
@@ -163,6 +171,7 @@ def test_glm_arguments_whose_values_never_close_are_read_in_linear_time():
     assert elapsed < BOUND_S, f"20,000 unclosed argument values took {elapsed:.2f}s"
 
 
+@pytest.mark.usefixtures("untraced")
 @pytest.mark.parametrize("processor", [GLMProcessor, QwenCoderProcessor])
 def test_a_streamed_tool_call_is_held_in_linear_time(processor):
     """8 MiB in 256-character pieces: 11-40 s when each piece was appended to a string.
@@ -199,6 +208,7 @@ def test_a_streamed_tool_call_is_held_in_linear_time(processor):
     assert len(json.loads(call["function"]["arguments"])["content"]) == size
 
 
+@pytest.mark.usefixtures("untraced")
 @pytest.mark.parametrize("processor", [ThinkBlockProcessor, ReasoningExtractProcessor])
 def test_one_large_chunk_of_many_blocks_is_read_in_linear_time(processor):
     """The stream loops moved a cursor on, instead of re-slicing the rest per tag."""

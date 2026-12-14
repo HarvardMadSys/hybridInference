@@ -14,8 +14,10 @@ can fail them.
 
 The time is this thread's CPU time, not the wall clock: every accumulator runs
 in the test's thread (the adapter's event loop included), and the copying it
-guards against is CPU work there. A CI runner short of CPU stretched the wall
-time of a 0.09 s run past 3 s; it doesn't stretch the CPU time.
+guards against is CPU work there. The module runs without the coverage tracer
+(the ``untraced`` fixture), which made these loops about seven times slower.
+Together with CI's runners, which stretch even CPU time about as much again,
+that took a 0.09 s run past 3 s (#2099).
 """
 
 from __future__ import annotations
@@ -32,7 +34,7 @@ from serving.servers.routers import anthropic_messages as amod
 from serving.servers.routers.completions_stream import ToolCallAccumulator
 from tests.fixtures.completions import _make_session
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("untraced")]
 
 PIECE = "x" * 40
 PIECES = 60_000  # 2.4 MB per field; the old appends copied ~70 GB to build it
