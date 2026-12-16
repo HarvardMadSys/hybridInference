@@ -16,6 +16,7 @@ from serving.adapters.key_pool import KeyPool
 from serving.admin.provider_quotas import (
     _discover_env_keys,
     _discover_provider_keys,
+    _mask_key,
     _next_reset,
     _parse_iso,
     _process_multi_key_results,
@@ -70,6 +71,13 @@ def _register_fake(name: str, display_name: str, results: list[ProviderQuotaResu
 
     register_quota_fetcher(name, display_name, fetch)
     return calls
+
+
+class TestMaskKeyAlias:
+    def test_old_name_is_the_shared_mask(self):
+        # freeInference's vendor fetchers import _mask_key. Without it, a
+        # backend that loads that extension fails at startup.
+        assert _mask_key is mask_provider_key
 
 
 class TestParseIso:
