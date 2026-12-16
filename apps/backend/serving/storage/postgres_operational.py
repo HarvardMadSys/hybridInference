@@ -76,6 +76,7 @@ from serving.storage.two_factor import PostgresTwoFactorMixin
 from serving.storage.user_tags import PostgresUserTagsMixin, user_tags_join
 from serving.user_tags import tighten_identity
 from serving.utils.logging import get_logger
+from serving.utils.upstream_errors import mask_provider_key
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -6444,7 +6445,7 @@ class PostgresOperationalStore(
 
         if key_id is None:
             key_id = str(uuid.uuid4())
-        prefix = _mask_provider_key(api_key)
+        prefix = mask_provider_key(api_key)
         async with self._pool.acquire() as conn:
             await conn.execute(
                 "INSERT INTO provider_api_keys "
@@ -6565,18 +6566,20 @@ class PostgresOperationalStore(
         """Return masked provider key rows (active and disabled), newest first.
 
         Disabled rows are included so the admin UI can show them with an enable
-        toggle; ``status`` distinguishes the two.
+        toggle; ``status`` distinguishes the two. ``key_prefix`` is masked here,
+        by :func:`mask_provider_key`, not read from the stored column: a row
+        written under an older, laxer mask shows no more than a new one.
         """
         async with self._pool.acquire() as conn:
             if provider is None:
                 rows = await conn.fetch(
-                    "SELECT id, provider, key_prefix, label, status, created_at, min_role "
+                    "SELECT id, provider, api_key, label, status, created_at, min_role "
                     "FROM provider_api_keys "
                     "ORDER BY created_at DESC"
                 )
             else:
                 rows = await conn.fetch(
-                    "SELECT id, provider, key_prefix, label, status, created_at, min_role "
+                    "SELECT id, provider, api_key, label, status, created_at, min_role "
                     "FROM provider_api_keys WHERE provider = $1 "
                     "ORDER BY created_at DESC",
                     provider,
@@ -6585,7 +6588,7 @@ class PostgresOperationalStore(
             ProviderKeyRow(
                 id=r["id"],
                 provider=r["provider"],
-                key_prefix=r["key_prefix"],
+                key_prefix=mask_provider_key(r["api_key"]),
                 label=r["label"],
                 status=r["status"],
                 created_at=r["created_at"],
@@ -6892,17 +6895,6 @@ def _provider_definition_row(row: Any) -> ProviderDefinitionRow:
         updated_at=row["updated_at"],
         serves_without_key=bool(row["serves_without_key"]),
     )
-
-
-def _mask_provider_key(api_key: str) -> str:
-    """Mask an upstream provider API key for display.
-
-    Returns first 8 + "..." + last 4 when the key is long enough; otherwise
-    a generic placeholder so short secrets are never leaked.
-    """
-    if len(api_key) >= 16:
-        return f"{api_key[:8]}...{api_key[-4:]}"
-    return "***configured***"
 
 
 def _validated_min_role(min_role: str | None) -> str:

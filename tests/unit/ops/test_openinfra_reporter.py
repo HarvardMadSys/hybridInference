@@ -1196,6 +1196,35 @@ def test_a_refused_v1_loads_alerts_once_and_its_recovery_too(monkeypatch, engine
     assert len(alerts) == 2 and "answers /v1/loads again" in alerts[1][1]
 
 
+def test_an_engine_named_by_its_address_is_alerted_without_its_credentials(
+    monkeypatch, engine, alerts, capsys
+):
+    target = {**_CHAT, "url": "http://ops:hunter2@127.0.0.1:30000/v1/loads"}
+    del target["id"]
+    monkeypatch.setenv("CHAT_ENGINE_KEY", "rotated")
+
+    reporter.fetch_engine(target)
+
+    ((_, text),) = alerts
+    assert "http://127.0.0.1:30000/v1/loads" in text
+    assert "hunter2" not in text and "hunter2" not in capsys.readouterr().err
+
+
+def test_the_reporter_notes_never_print_an_address_credentials(monkeypatch, engine, capsys):
+    target = {**_CHAT, "url": "http://ops:hunter2@127.0.0.1:30000/v1/loads"}
+    del target["id"]
+    monkeypatch.delenv("CHAT_ENGINE_KEY", raising=False)
+
+    reporter.engine_api_key(target)
+    reporter.note_no_sibling_metrics(
+        target, "http://ops:hunter2@127.0.0.1:30000/metrics", "HTTP 404"
+    )
+
+    err = capsys.readouterr().err
+    assert "api_key_env names CHAT_ENGINE_KEY" in err and "127.0.0.1:30000/metrics" in err
+    assert "hunter2" not in err
+
+
 def test_no_webhook_means_no_alert(monkeypatch, engine, alerts):
     monkeypatch.delenv(reporter.ALERT_WEBHOOK_ENV)
     monkeypatch.setenv("CHAT_ENGINE_KEY", "wrong")

@@ -122,7 +122,11 @@ from serving.utils.admin_upstreams import (
 from serving.utils.ip_classification import parse_ip
 from serving.utils.logging import get_logger
 from serving.utils.metadata_addresses import is_metadata_hostname
-from serving.utils.upstream_errors import connection_failure, error_message
+from serving.utils.upstream_errors import (
+    connection_failure,
+    error_message,
+    mask_provider_key,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator
@@ -418,12 +422,6 @@ class PreparedRouteCandidateEdit:
         """Return the endpoint id the row stores: None while it is the route id."""
         endpoint_id = self.candidate.endpoint_id
         return None if endpoint_id == self.route_id else endpoint_id
-
-
-def _mask(api_key: str) -> str:
-    if len(api_key) >= 16:
-        return f"{api_key[:8]}...{api_key[-4:]}"
-    return "***configured***"
 
 
 def _strategy_for_model(services: AppServices, model_id: str) -> str:
@@ -2453,7 +2451,7 @@ async def _api_key_ref(
                     id=api_key_id,
                     provider=key_provider,
                     label=None,
-                    key_prefix=_mask(raw),
+                    key_prefix=mask_provider_key(raw),
                     source="env",
                 )
         return ProviderRouteApiKeyRef(

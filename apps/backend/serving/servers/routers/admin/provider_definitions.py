@@ -73,6 +73,10 @@ router = APIRouter(prefix="/admin")
 PROVIDER_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 SELF_SERVE_ADAPTER_KINDS = {"openai_compat"}
 PROBE_TIMEOUT_SEC = 30.0
+#: Most of a probe's stream read. A 64-token answer streams in kilobytes; a
+#: server sending more, or one line without end, is refused well before memory
+#: or the event loop notice it.
+MAX_PROBE_STREAM_BYTES = 1024 * 1024
 #: How long finding a server's models may take: engines answer the list from memory.
 DISCOVER_TIMEOUT_SEC = 15.0
 #: Largest model list read. A server listing hundreds of models answers in kilobytes.
@@ -927,12 +931,24 @@ async def _probe_openai_compat(
                     detail = f"{detail} Provider said: {message}"
                 raise HTTPException(status_code=400, detail=detail)
 
-            buffer = b""
+            buffer = bytearray()
+            received = 0
             async for chunk in response.content.iter_chunked(1024):
+                received += len(chunk)
+                if received > MAX_PROBE_STREAM_BYTES:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Provider streamed more than "
+                        f"{MAX_PROBE_STREAM_BYTES // 1024} KiB without finishing the probe's "
+                        "answer.",
+                    )
+                # Only the new bytes are searched for a line's end.
+                searched = len(buffer)
                 buffer += chunk
-                while b"\n" in buffer:
-                    raw_line, buffer = buffer.split(b"\n", 1)
-                    line = raw_line.strip()
+                while (end := buffer.find(b"\n", searched)) >= 0:
+                    line = bytes(buffer[:end]).strip()
+                    del buffer[: end + 1]
+                    searched = 0
                     if not line or not line.startswith(b"data:"):
                         continue
                     data = line[5:].strip()

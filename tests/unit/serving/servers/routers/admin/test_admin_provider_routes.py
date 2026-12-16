@@ -2553,7 +2553,7 @@ async def test_provider_route_candidate_accepts_numbered_env_key(admin_client, m
     assert payload["openrouter_provider"] == "parasail"
     assert payload["api_key"]["id"] == env_key_id
     assert payload["api_key"]["source"] == "env"
-    assert payload["api_key"]["key_prefix"] == provider_routes._mask(numbered_key)
+    assert payload["api_key"]["key_prefix"] == provider_routes.mask_provider_key(numbered_key)
     runtime_adapter = route_executor.routes["minimax-fast"].raw_adapters[-1][0]
     assert runtime_adapter.config.api_keys == [numbered_key]
     op_store.upsert_provider_route_candidate.assert_awaited_once()
