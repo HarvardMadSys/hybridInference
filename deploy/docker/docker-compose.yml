@@ -331,7 +331,7 @@ services:
   # pgAdmin upgrades its own settings database on the first start of a newer
   # release; the volume then cannot go back to an older one.
   pgadmin:
-    image: dpage/pgadmin4:9.19
+    image: dpage/pgadmin4:9.20
     container_name: hybridinference-pgadmin
     restart: unless-stopped
     logging: *logging
