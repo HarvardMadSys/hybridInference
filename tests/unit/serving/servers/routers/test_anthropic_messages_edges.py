@@ -306,10 +306,9 @@ async def test_a_body_of_too_many_values_gets_an_anthropic_413_before_it_is_deco
 ):
     """Counted on the bytes, so it is refused before any of the 400s above can be found."""
     decoded = record_decodes(monkeypatch)
+    raw = with_too_many_values({"model": OPENAI_MODEL})
     r = await anthropic_test_client.post(
-        path,
-        content=with_too_many_values({"model": OPENAI_MODEL}),
-        headers={**_auth(), "content-type": "application/json"},
+        path, content=raw, headers={**_auth(), "content-type": "application/json"}
     )
 
     assert r.status_code == 413
@@ -317,10 +316,10 @@ async def test_a_body_of_too_many_values_gets_an_anthropic_413_before_it_is_deco
         "type": "error",
         "error": {
             "type": "request_too_large",
-            "message": "Request body holds too many JSON values: "
-            f"more than {request_limits.MAX_BODY_VALUES}. {request_limits.VALUES_ADVICE}.",
+            "message": request_limits.body_values_problem(raw),
         },
     }
+    assert r.json()["error"]["message"].endswith(f". {request_limits.VALUES_ADVICE}.")
     assert decoded == []
 
 

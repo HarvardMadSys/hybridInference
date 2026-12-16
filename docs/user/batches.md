@@ -467,7 +467,7 @@ Defaults; your operator can change each with the setting shown (see [Running Bat
 |---|---|---|
 | Create request body or uploaded input file | 32 MiB (`413` above) | `BATCH_MAX_BODY_MB` |
 | Requests per batch | 50,000 | `BATCH_MAX_REQUESTS` |
-| JSON values in a create request body or input file line | 1.5 million, counted as for an interactive body (`413` above, for a body) | Not configurable |
+| JSON values in a create request body or input file line | 1.5 million, counted as below (`413` above, for a body) | Not configurable |
 | Unfinished batches per user (`validating`, `in_progress`, `finalizing`, `cancelling`) | 10 (`429` above) | `BATCH_MAX_ACTIVE_PER_USER` |
 | Unfinished requests per user, across batches | 100,000 (`429` above) | `BATCH_MAX_QUEUED_REQUESTS_PER_USER` |
 | Batches created per user per hour, including finished and cancelled | 60 (`429` above) | `BATCH_MAX_CREATES_PER_HOUR` |
@@ -481,6 +481,8 @@ Defaults; your operator can change each with the setting shown (see [Running Bat
 | Responses one batch may store (per gateway process; `0` means no limit) | 8 GiB | `BATCH_MAX_RESULTS_MB_PER_BATCH` |
 
 A batch keeps the window and retention it was created with.
+
+JSON values are counted on a body's bytes before it is decoded, as for any request: each string counts 2, whatever its text, and outside strings each comma counts 2 and each colon, `[` or `{` 4. A chat request with one message counts about 100, so a direct batch reaches the limit at about 15,000 such requests, and the `413` gives the body's count. Send a larger batch as a file, which is counted a line at a time.
 
 ## Errors from the create call
 

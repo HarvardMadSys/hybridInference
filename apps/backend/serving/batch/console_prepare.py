@@ -56,9 +56,9 @@ from serving.batch.delivery import READ_LEASE_SECONDS, LeaseKeeper
 from serving.batch.targets import TARGET_URLS, ItemRejected, resolve_model
 from serving.batch.validation import LineTooLong, iter_lines
 from serving.protocols.request_limits import (
-    MAX_BODY_VALUES,
     chat_limit_problem,
-    holds_too_many_values,
+    counted_values,
+    too_many_values,
 )
 from serving.schemas import ChatCompletionRequest, EmbeddingRequest
 from serving.storage.batch_file_store import CHUNK_BYTES
@@ -215,13 +215,10 @@ def parse_line(raw: bytes, line_no: int) -> dict[str, Any]:
         raise _LineProblem(
             "utf8_bom", "The file starts with a byte-order mark; save it as UTF-8 without BOM"
         )
-    if holds_too_many_values(raw):
+    counted = counted_values(raw)
+    if counted is not None:
         # Counted before it is decoded, as the validator counts it.
-        raise _LineProblem(
-            "invalid_json_line",
-            f"The line holds too many JSON values: more than {MAX_BODY_VALUES}, the most a "
-            "request body may hold; its quotes, commas, colons and brackets count, in text too",
-        )
+        raise _LineProblem("invalid_json_line", too_many_values("The line", counted))
     try:
         text = raw.decode("utf-8", errors="strict").rstrip("\r")
     except UnicodeDecodeError:

@@ -1394,8 +1394,8 @@ msgid "JSON values in a create request body or input file line"
 msgstr "创建请求体或输入文件每一行中的 JSON 值数量"
 
 #: ../user/batches.md:23
-msgid "1.5 million, counted as for an interactive body (`413` above, for a body)"
-msgstr "150 万，计数方式与交互式请求体相同（请求体超过时返回 `413`）"
+msgid "1.5 million, counted as below (`413` above, for a body)"
+msgstr "150 万，计数方式见下文（请求体超过时返回 `413`）"
 
 #: ../user/batches.md:23
 msgid "Not configurable"
@@ -1534,6 +1534,19 @@ msgstr ""
 #: ../user/batches.md:483
 msgid "A batch keeps the window and retention it was created with."
 msgstr "批次保留其创建时的窗口和保留期。"
+
+#: ../user/batches.md:485
+msgid ""
+"JSON values are counted on a body's bytes before it is decoded, as for "
+"any request: each string counts 2, whatever its text, and outside strings"
+" each comma counts 2 and each colon, `[` or `{` 4. A chat request with "
+"one message counts about 100, so a direct batch reaches the limit at "
+"about 15,000 such requests, and the `413` gives the body's count. Send a "
+"larger batch as a file, which is counted a line at a time."
+msgstr ""
+"JSON 值在请求体解码之前按其字节计数，与任何请求相同：每个字符串计 2，无论其中的文本是什么；在字符串之外，每个逗号计 2，每个冒号、`[` "
+"或 `{` 计 4。只含一条消息的聊天请求约计 100，因此直接提交的批次约在 15,000 个这样的请求时达到上限，`413` "
+"会给出请求体的计数。更大的批次请以文件提交，文件按行计数。"
 
 #: ../user/batches.md:485
 msgid "Errors from the create call"

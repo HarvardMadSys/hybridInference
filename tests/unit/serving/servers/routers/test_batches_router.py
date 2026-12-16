@@ -24,7 +24,7 @@ from httpx import ASGITransport, AsyncClient
 from routing.routers import FixedRouter
 from serving.adapters.base import BaseAdapter, ModelConfig
 from serving.batch import admission, config as batch_config_module, targets
-from serving.protocols.request_limits import MAX_BODY_VALUES
+from serving.protocols.request_limits import MAX_BODY_VALUES, counted_values, too_many_values
 from serving.servers.auth import verify_api_key, verify_batch_management_identity
 from serving.servers.deps import AppServices, get_operational_store
 from serving.servers.middleware.error import install_error_handlers
@@ -780,19 +780,40 @@ async def test_a_body_of_too_many_values_is_413_before_it_is_decoded(client, sto
     """Decoded whole, on the event loop: held to what any request body may hold."""
     decodes = _Decodes()
     monkeypatch.setattr(batches, "json", decodes)
+    raw = with_too_many_values(_body(2))
 
-    response = await client.post(
-        "/v1/batches", content=with_too_many_values(_body(2)), headers=_auth()
-    )
+    response = await client.post("/v1/batches", content=raw, headers=_auth())
 
     assert response.status_code == 413
     assert _message(response) == (
-        f"Request body holds too many JSON values: more than {MAX_BODY_VALUES}, as any request"
-        " body may hold; split the requests into several batches, or upload them as a JSONL"
-        " file and create the batch with its input_file_id"
+        f"{too_many_values('Request body', counted_values(raw))}. Split the requests into"
+        " several batches, or upload them as a JSONL file and create the batch with its"
+        " input_file_id: a file is counted a line at a time"
     )
+    assert _message(response).startswith("Request body holds too many JSON values: at least 1,500,")
     assert decodes.decoded == []
     assert store.created == []
+
+
+async def test_a_batch_of_prompts_full_of_punctuation_is_created(client, store):
+    """Only a body's JSON values count, not the text of its strings: JSON text, code, CSV."""
+    text = '{"rows": [[1, 2], [3, 4]], "note": "a, b: c"}\n' * 20_000
+    raw = json.dumps(
+        {
+            "requests": [
+                _request(f"req-{i}", _chat(messages=[{"role": "user", "content": text}]))
+                for i in range(3)
+            ]
+        }
+    ).encode()
+    with_text = raw.count(b'"') + 2 * raw.count(b",") + 4 * sum(map(raw.count, (b"[", b"{", b":")))
+
+    response = await client.post("/v1/batches", content=raw, headers=_auth())
+
+    assert with_text > MAX_BODY_VALUES
+    assert response.status_code == 200, response.text
+    assert response.json()["request_counts"]["total"] == 3
+    assert len(store.created) == 1
 
 
 @pytest.mark.parametrize(
