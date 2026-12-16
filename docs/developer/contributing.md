@@ -353,7 +353,7 @@ paths a pull request touches:
 | Site UI Containers | builds the frontend image with no module and with the example's Site UI module, requires a module build that lacks its context to fail, and checks how the running example serves its assets |
 | Docs Build | `make docs-verify` |
 | `test` | pytest in four shards for the default selection, plus a `db` shard that runs the `dbtest` tier against PostgreSQL |
-| Security Scan | `gitleaks detect` over the tree, then `pip-audit` against the exported production requirements |
+| Security Scan | `gitleaks detect` over the tree, then `pip-audit` against every exported requirement, development and documentation tools included |
 | `docker-build` | builds the affected images, then starts the runnable example and smokes it |
 | Tutorial E2E | runs the Quickstart's `make up` → `make smoke` → `make demo` → `make demo-smoke` sequence |
 | CI Gate | aggregates the results of the jobs above into one check |

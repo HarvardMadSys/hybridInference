@@ -751,9 +751,9 @@ msgstr "Security Scan"
 
 #: ../developer/contributing.md
 msgid ""
-"`gitleaks detect` over the tree, then `pip-audit` against the exported "
-"production requirements"
-msgstr "对整棵代码树跑 `gitleaks detect`，再对导出的生产依赖清单跑 `pip-audit`"
+"`gitleaks detect` over the tree, then `pip-audit` against every exported "
+"requirement, development and documentation tools included"
+msgstr "对整棵代码树跑 `gitleaks detect`，再对导出的全部依赖（含开发与文档工具）跑 `pip-audit`"
 
 #: ../developer/contributing.md
 msgid "`docker-build`"

@@ -38,8 +38,8 @@ Environment=PYTHONPATH=/srv/hybridInference
 
 NoNewPrivileges=true
 ProtectSystem=full
-AmbientCapabilities=CAP_NET_BIND_SERVICE
-CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+# Port 8080 needs no capability: the service holds none.
+CapabilityBoundingSet=
 
 [Install]
 WantedBy=multi-user.target

@@ -838,13 +838,15 @@ jobs:
       # runner account on a self-hosted machine shares that sticky directory,
       # and a file another account left there cannot be replaced
       # (fs.protected_regular), which fails the export on the next account.
+      # Development and documentation tools are audited too: they run on the
+      # same self-hosted runners as the service's own dependencies.
       - name: Security audit
         env:
           REQUESTS_CA_BUNDLE: /etc/ssl/certs/ca-certificates.crt
           SSL_CERT_FILE: /etc/ssl/certs/ca-certificates.crt
         run: |
           requirements="${RUNNER_TEMP}/audit-requirements.txt"
-          uv export --no-dev --no-hashes --format requirements-txt -o "${requirements}"
+          uv export --no-hashes --format requirements-txt -o "${requirements}"
           uvx --python ${{ env.PYTHON_VERSION }} --from "pip-audit==${PIP_AUDIT_VERSION}" \
             pip-audit --progress-spinner off --no-deps --disable-pip -r "${requirements}"
 
