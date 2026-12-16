@@ -430,10 +430,11 @@ async def settle() -> None:
 
 
 def running_here(scheduler: BatchScheduler) -> int:
-    """The items the worker counts as running.
+    """The items the worker counts as running, of every owner and model.
 
     It forgets an item when the item's task has ended, a loop turn after the
-    store records the item's end: wait for both before reading its status.
+    store records the item's end: before reading the worker's status, wait
+    for this count as well as for the store.
     """
     return scheduler.status_snapshot()["items_running"]
 
@@ -747,7 +748,13 @@ async def test_the_status_names_the_owners_held_at_their_limit(worker, dispatch,
     ]
 
     gate.set()
-    await until(lambda: store.count("completed") == 1 and running_here(scheduler) == 0)
+    await until(
+        lambda: (
+            store.count("completed") == 1
+            and dispatch.running["m1"] == 0
+            and running_here(scheduler) == 0
+        )
+    )
     assert scheduler.status_snapshot()["owner_holds"] == []
 
 
