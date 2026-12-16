@@ -51,6 +51,11 @@ include = [
   "migrations.*",
 ]
 
+# Data files read at import, for a wheel built from this tree (the image copies
+# the source instead).
+[tool.setuptools.package-data]
+serving = ["utils/disposable_email_domains.txt"]
+
 # For the `alembic` command in this checkout (`alembic revision`, `history`).
 # Deploys run `python -m migrations upgrade`, which needs no configuration.
 [tool.alembic]
