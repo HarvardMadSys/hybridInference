@@ -480,6 +480,19 @@ def test_the_count_without_text_is_exact_for_any_json(ensure_ascii, chunk, monke
         assert request_limits._count_outside_strings(raw) == _weight(value), raw
 
 
+@pytest.mark.parametrize("chunk", range(1, 10))
+def test_a_chunk_never_ends_inside_an_escape(chunk, monkeypatch):
+    """However a body is cut, a run of backslashes is read whole, with the byte after it."""
+    monkeypatch.setattr(request_limits, "_SPLIT_CHUNK", chunk)
+    for before in range(6):
+        for after in range(6):
+            text = "\\" * before + '"' + "\\" * after
+            value = [text, {text: [text, 1]}, "a"]
+            raw = json.dumps(value).encode()
+
+            assert request_limits._count_outside_strings(raw) == _weight(value), raw
+
+
 def test_a_body_in_utf16_counts_its_text_too():
     """``json`` reads UTF-16 as well, in whose bytes the strings cannot be found."""
     text = '{"a": 1},' * 200_000
@@ -489,12 +502,15 @@ def test_a_body_in_utf16_counts_its_text_too():
     assert _values_problem(body.encode("utf-16")) is not None
 
 
-def test_a_body_of_more_quotes_than_the_bound_is_refused_on_them_alone():
-    """Each quote counts one: past the bound on its quotes, a body is not split at each one."""
-    strings = request_limits.MAX_BODY_VALUES // 2 + 1
+def test_counting_stops_once_past_the_bound():
+    """A body of three million quotes is not split at each one: its count is a lower bound."""
+    strings = request_limits.MAX_BODY_VALUES
     body = b"[" + b",".join([b'""'] * strings) + b"]"
+    counted = request_limits.counted_values(body)
 
-    assert request_limits.counted_values(body) == 2 * strings
+    assert len(body) > 4 * request_limits._SPLIT_CHUNK
+    assert counted is not None
+    assert request_limits.MAX_BODY_VALUES < counted < 4 + 2 * strings + 2 * (strings - 1)
 
 
 def test_a_body_read_into_a_bytearray_counts_as_its_bytes():

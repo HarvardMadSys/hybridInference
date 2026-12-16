@@ -54,6 +54,7 @@ Unbounded, an option a route drops would hold a stream's memory for nothing.
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 __all__ = [
@@ -72,7 +73,6 @@ __all__ = [
     "body_values_problem",
     "chat_limit_problem",
     "counted_values",
-    "holds_too_many_values",
     "json_chars_over",
     "messages_limit_problem",
     "responses_limit_problem",
@@ -132,9 +132,14 @@ _UNCOUNTED = bytes(sorted(set(range(256)) - set(b',":[{')))
 #: be found on its bytes.
 _ASCII_ENCODINGS = frozenset({"utf-8", "utf-8-sig"})
 
-#: Bytes of a body split into its strings at a time, which bounds the memory
-#: the pieces take.
+#: Bytes of a body counted at a time without its strings' text, which bounds
+#: the memory that counting takes besides the body.
 _SPLIT_CHUNK = 1 << 20
+
+#: The backslashes at a position, none or more: a chunk that would end in a
+#: run of them takes the rest of the run and the byte after it.
+_BACKSLASHES = re.compile(rb"\\*")
+_BACKSLASH = ord("\\")
 
 
 def too_many_values(subject: str, counted: int) -> str:
@@ -149,7 +154,7 @@ def too_many_values(subject: str, counted: int) -> str:
     )
 
 
-def body_values_problem(raw: bytes) -> str | None:
+def body_values_problem(raw: bytes | bytearray) -> str | None:
     """Describe a body that holds more JSON values than :data:`MAX_BODY_VALUES`, or None.
 
     The refusal says how they are counted (:data:`VALUES_RULE`) and what to do
@@ -159,11 +164,6 @@ def body_values_problem(raw: bytes) -> str | None:
     if counted is None:
         return None
     return f"{too_many_values('Request body', counted)}. {VALUES_ADVICE}."
-
-
-def holds_too_many_values(raw: bytes) -> bool:
-    """Whether *raw* holds more JSON values than :data:`MAX_BODY_VALUES` (:func:`counted_values`)."""
-    return counted_values(raw) is not None
 
 
 def counted_values(raw: bytes | bytearray) -> int | None:
@@ -185,13 +185,12 @@ def counted_values(raw: bytes | bytearray) -> int | None:
     bound there is within it, and one of at most 375,000 bytes cannot reach it
     and is not counted. A body past it is counted again without its strings'
     text, if it is UTF-8 (``json`` also reads UTF-16 and UTF-32, in whose bytes
-    strings cannot be found, so their text counts): with its escaped
-    backslashes and then its escaped quotes dropped, a quote is left only where
-    a string opens or closes, and the bytes between each such pair are left
-    out. A body of more quotes than the bound is past it on them alone and is
-    not split at each one; that count, a lower bound, is what is returned. For
-    a body that is not valid JSON, the count is exact up to its first error,
-    which is as far as a decoder gets.
+    strings cannot be found, so their text counts), a megabyte at a time
+    (:func:`_count_outside_strings`), so that it takes no more memory than the
+    first, whose ``translate`` takes up to the body's size. It stops once past
+    the bound, before splitting a megabyte at each of its quotes, and returns
+    that count, a lower bound. For a body that is not valid JSON, the count is
+    exact up to its first error, which is as far as a decoder gets.
 
     Measured on a busy four-core host, the costliest shapes at the bound -- an
     object of distinct keys, lists nested fifty deep -- decode in at most
@@ -201,7 +200,11 @@ def counted_values(raw: bytes | bytearray) -> int | None:
     770 MiB. The first pass takes 30 to 120 ms on 32 MiB. The second, run
     only on a body past the bound in the first that holds a quote, takes 0.1
     to 0.35 s more, the most on 32 MiB of escaped quotes, which then decode in
-    0.15 s; 30 MiB of prompts of source code take 0.28 s and decode in 0.15 s.
+    0.15 s; 30 MiB of prompts of source code take 0.23 s more and decode in
+    0.15 s.
+    Both passes run where the body is then decoded, on the event loop for a
+    request body, and take less there than the long numbers below take to
+    decode.
 
     The digits of a number are not counted, since base64 text is full of them:
     numbers of 4,300 digits, the most ``int`` converts, decode in about 1 s
@@ -211,12 +214,14 @@ def counted_values(raw: bytes | bytearray) -> int | None:
         return None
     counted = raw.translate(_AS_COLON, _UNCOUNTED)
     count = _weigh(counted)
-    if (
-        count > MAX_BODY_VALUES
-        and b'"' in counted  # without a quote, a body has no strings to leave out
-        and json.detect_encoding(raw) in _ASCII_ENCODINGS
-    ):
-        count = _count_outside_strings(raw)
+    if count <= MAX_BODY_VALUES:
+        return None
+    # Without a quote a body has no strings to leave out, and in UTF-16 or
+    # UTF-32 they cannot be found on its bytes.
+    if b'"' not in counted or json.detect_encoding(raw) not in _ASCII_ENCODINGS:
+        return count
+    del counted  # as large as the body at most: not held through the second pass
+    count = _count_outside_strings(raw)
     return count if count > MAX_BODY_VALUES else None
 
 
@@ -230,20 +235,36 @@ def _weigh(counted: bytes | bytearray) -> int:
 
 
 def _count_outside_strings(raw: bytes | bytearray) -> int:
-    """What a UTF-8 body counts as without its strings' text (:func:`counted_values`)."""
-    # Escaped backslashes first, so that one before a closing quote is not
-    # taken for a backslash that escapes it.
-    text = raw.replace(b"\\\\", b"").replace(b'\\"', b"")
-    count = text.count(b'"')
-    if count > MAX_BODY_VALUES:
-        return count
+    """What a UTF-8 body counts as without its strings' text (:func:`counted_values`).
+
+    Counted a chunk (:data:`_SPLIT_CHUNK`) at a time. In each, escaped
+    backslashes are dropped and then escaped quotes, so that a backslash
+    before a closing quote is not taken for one that escapes it: a quote is
+    then left only where a string opens or closes, and the bytes between each
+    such pair are left out. A chunk does not end in a run of backslashes, so
+    each escape is read whole. Counting stops once past the bound: a chunk of
+    more quotes than the bound has left is not split at each one.
+    """
+    count = 0
     inside = False
-    for start in range(0, len(text), _SPLIT_CHUNK):
-        pieces = text[start : start + _SPLIT_CHUNK].split(b'"')
+    start, size = 0, len(raw)
+    while start < size:
+        end = start + _SPLIT_CHUNK
+        if end < size and raw[end - 1] == _BACKSLASH:
+            run = _BACKSLASHES.match(raw, end)  # matches no backslash as well: never None
+            end = (run.end() if run else end) + 1
+        text = raw[start:end].replace(b"\\\\", b"").replace(b'\\"', b"")
+        count += text.count(b'"')
+        if count > MAX_BODY_VALUES:
+            return count
+        pieces = text.split(b'"')
         outside = b"".join(pieces[1 if inside else 0 :: 2])
         count += _weigh(outside.translate(_AS_COLON, _UNCOUNTED))
+        if count > MAX_BODY_VALUES:
+            return count
         if len(pieces) % 2 == 0:  # an odd number of quotes: the next chunk starts across one
             inside = not inside
+        start = end
     return count
 
 
