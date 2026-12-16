@@ -966,9 +966,10 @@ def _events(caplog: pytest.LogCaptureFixture, event: str) -> list[logging.LogRec
 
 @pytest.mark.parametrize(
     ("status", "callers"),
-    [(400, True), (413, True), (422, True)]
-    + [(401, False), (402, False), (403, False), (404, False), (408, False), (429, False)]
-    + [(500, False), (502, False), (503, False), (200, False)],
+    [
+        *[(status, True) for status in (400, 413, 422)],
+        *[(status, False) for status in (401, 402, 403, 404, 408, 429, 500, 502, 503, 200)],
+    ],
 )
 def test_only_a_malformed_too_large_or_unprocessable_request_is_the_callers_fault(
     status: int, callers: bool
