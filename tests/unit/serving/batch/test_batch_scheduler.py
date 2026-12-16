@@ -429,6 +429,15 @@ async def settle() -> None:
         await asyncio.sleep(0)
 
 
+def running_here(scheduler: BatchScheduler) -> int:
+    """The items the worker counts as running.
+
+    It forgets an item when the item's task has ended, a loop turn after the
+    store records the item's end: wait for both before reading its status.
+    """
+    return scheduler.status_snapshot()["items_running"]
+
+
 # -- draining ---------------------------------------------------------------------
 
 
@@ -725,14 +734,20 @@ async def test_the_status_names_the_owners_held_at_their_limit(worker, dispatch,
     scheduler = worker(store)
 
     scheduler.start()
-    await until(lambda: dispatch.running["m1"] == 1 and store.calls["release_item"] == 1)
+    await until(
+        lambda: (
+            dispatch.running["m1"] == 1
+            and store.calls["release_item"] == 1
+            and running_here(scheduler) == 1
+        )
+    )
     # Their role's quota is taken here: the console says why their other items wait.
     assert scheduler.status_snapshot()["owner_holds"] == [
         {"user_id": OWNER, "reason": "plan", "running": 1, "limit": 1}
     ]
 
     gate.set()
-    await until(lambda: store.count("completed") == 1 and dispatch.running["m1"] == 0)
+    await until(lambda: store.count("completed") == 1 and running_here(scheduler) == 0)
     assert scheduler.status_snapshot()["owner_holds"] == []
 
 
@@ -1951,7 +1966,7 @@ async def test_a_project_cap_below_the_batch_quota_does_not_churn_the_owners_ite
         {"user_id": OWNER, "reason": "project", "running": 1, "limit": 1}
     ]
     gate.set()
-    await until(lambda: store.count("completed") == 40, timeout=10)
+    await until(lambda: store.count("completed") == 40 and running_here(scheduler) == 0, timeout=10)
     assert dispatch.peak["m1"] == 1
     # Nothing of theirs runs or was refused: nothing holds them.
     assert scheduler.status_snapshot()["owner_holds"] == []
@@ -1983,15 +1998,17 @@ async def test_the_status_says_the_project_is_busy_until_a_slot_is_granted(
 
     scheduler.start()
     await until(lambda: store.calls["release_item"] >= 2)
-    # Refused round after round: the console says so between the tries too.
+    # Refused round after round: the console says so between the tries too
+    # (during one, the item tried counts as running here).
     for _ in range(5):
+        await until(lambda: running_here(scheduler) == 0)
         assert scheduler.status_snapshot()["owner_holds"] == [
             {"user_id": OWNER, "reason": "project_busy", "running": 0, "limit": 1}
         ]
         await asyncio.sleep(0.03)
 
     limiter.release("scope:project:proj_1")
-    await until(lambda: store.count("completed") == 1)
+    await until(lambda: store.count("completed") == 1 and running_here(scheduler) == 0)
     # The slot granted clears the refusal.
     assert scheduler.status_snapshot()["owner_holds"] == []
     assert scheduler._owner_slot_refused == {}
