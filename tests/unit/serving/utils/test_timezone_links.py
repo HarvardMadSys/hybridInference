@@ -30,9 +30,16 @@ def test_every_link_names_a_zone_not_another_link():
     assert not set(TIMEZONE_LINKS.values()) & set(TIMEZONE_LINKS)
 
 
-@pytest.mark.parametrize("name", ["UTC", "GMT", "Zulu", "Universal", "Etc/UTC"])
-def test_names_of_utc_keep_their_own_name(name):
-    """``UTC`` is a link to ``Etc/UTC``, and the default answers ``UTC``."""
+@pytest.mark.parametrize(
+    "name",
+    ["UTC", "GMT", "Zulu", "Universal", "Etc/UTC", "EST", "Japan", "PRC", "Europe/Amsterdam", "Atlantic/Reykjavik", "Europe/Oslo", "Asia/Kuala_Lumpur"],
+)
+def test_utc_one_word_names_and_zones_keep_their_own_name(name):
+    """``UTC`` (a link to ``Etc/UTC``) and one-word names stay as sent.
+
+    So do zones that only a tzdata.zi built without backzone links to another
+    zone with the same rules since 1970: the map must come from a backzone build.
+    """
     assert canonical_timezone(name) == name
 
 

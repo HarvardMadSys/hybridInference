@@ -11,12 +11,21 @@ Debian moved the links to ``tzdata-legacy``) rejects those names with
 a link into its zone, so a query names a zone any time zone database has.
 
 :data:`TIMEZONE_LINKS` is every ``L`` line of the tz database's ``tzdata.zi``,
-version 2026f, except the links to an ``Etc/`` zone (``UTC``, ``GMT``, ``Zulu``
-and the like). Those all name UTC, which is also what a name the database does
-not know is counted in, and ``UTC`` keeps its own name. To refresh it from a
+version 2026f, built with ``backzone`` (its header names ``backzone``, as
+Debian's and Ubuntu's do), except:
+
+- links to an ``Etc/`` zone (``UTC``, ``GMT``, ``Zulu`` and the like): they all
+  name UTC, which is also what a name the database does not know is counted in,
+  and ``UTC`` keeps its own name;
+- one-word names (``EST``, ``Japan``): browsers do not report them, and a
+  caller that sends one keeps the name it sent.
+
+Without ``backzone``, ``tzdata.zi`` also links zones that merely share
+post-1970 rules (``Europe/Amsterdam`` to ``Europe/Brussels``), which every
+database knows and which must keep their own names. To refresh the map from a
 newer release::
 
-    awk '$1 == "L" && $2 !~ /^Etc\// { printf "    \"%s\": \"%s\",\n", $3, $2 }' \
+    awk '$1 == "L" && $2 !~ /^Etc\// && $3 ~ /\// { printf "    \"%s\": \"%s\",\n", $3, $2 }' \
         /usr/share/zoneinfo/tzdata.zi | LC_ALL=C sort
 """
 
@@ -92,8 +101,6 @@ TIMEZONE_LINKS: dict[str, str] = {
     "Brazil/DeNoronha": "America/Noronha",
     "Brazil/East": "America/Sao_Paulo",
     "Brazil/West": "America/Manaus",
-    "CET": "Europe/Brussels",
-    "CST6CDT": "America/Chicago",
     "Canada/Atlantic": "America/Halifax",
     "Canada/Central": "America/Winnipeg",
     "Canada/Eastern": "America/Toronto",
@@ -104,12 +111,6 @@ TIMEZONE_LINKS: dict[str, str] = {
     "Canada/Yukon": "America/Whitehorse",
     "Chile/Continental": "America/Santiago",
     "Chile/EasterIsland": "Pacific/Easter",
-    "Cuba": "America/Havana",
-    "EET": "Europe/Athens",
-    "EST": "America/Panama",
-    "EST5EDT": "America/New_York",
-    "Egypt": "Africa/Cairo",
-    "Eire": "Europe/Dublin",
     "Europe/Belfast": "Europe/London",
     "Europe/Bratislava": "Europe/Prague",
     "Europe/Busingen": "Europe/Zurich",
@@ -122,40 +123,15 @@ TIMEZONE_LINKS: dict[str, str] = {
     "Europe/Uzhgorod": "Europe/Kyiv",
     "Europe/Vatican": "Europe/Rome",
     "Europe/Zaporozhye": "Europe/Kyiv",
-    "GB": "Europe/London",
-    "GB-Eire": "Europe/London",
-    "HST": "Pacific/Honolulu",
-    "Hongkong": "Asia/Hong_Kong",
-    "Iceland": "Atlantic/Reykjavik",
-    "Iran": "Asia/Tehran",
-    "Israel": "Asia/Jerusalem",
-    "Jamaica": "America/Jamaica",
-    "Japan": "Asia/Tokyo",
-    "Kwajalein": "Pacific/Kwajalein",
-    "Libya": "Africa/Tripoli",
-    "MET": "Europe/Brussels",
-    "MST": "America/Phoenix",
-    "MST7MDT": "America/Denver",
     "Mexico/BajaNorte": "America/Tijuana",
     "Mexico/BajaSur": "America/Mazatlan",
     "Mexico/General": "America/Mexico_City",
-    "NZ": "Pacific/Auckland",
-    "NZ-CHAT": "Pacific/Chatham",
-    "Navajo": "America/Denver",
-    "PRC": "Asia/Shanghai",
-    "PST8PDT": "America/Los_Angeles",
     "Pacific/Enderbury": "Pacific/Kanton",
     "Pacific/Johnston": "Pacific/Honolulu",
     "Pacific/Ponape": "Pacific/Pohnpei",
     "Pacific/Samoa": "Pacific/Pago_Pago",
     "Pacific/Truk": "Pacific/Chuuk",
     "Pacific/Yap": "Pacific/Chuuk",
-    "Poland": "Europe/Warsaw",
-    "Portugal": "Europe/Lisbon",
-    "ROC": "Asia/Taipei",
-    "ROK": "Asia/Seoul",
-    "Singapore": "Asia/Singapore",
-    "Turkey": "Europe/Istanbul",
     "US/Alaska": "America/Anchorage",
     "US/Aleutian": "America/Adak",
     "US/Arizona": "America/Phoenix",
@@ -168,8 +144,6 @@ TIMEZONE_LINKS: dict[str, str] = {
     "US/Mountain": "America/Denver",
     "US/Pacific": "America/Los_Angeles",
     "US/Samoa": "Pacific/Pago_Pago",
-    "W-SU": "Europe/Moscow",
-    "WET": "Europe/Lisbon",
 }
 
 
