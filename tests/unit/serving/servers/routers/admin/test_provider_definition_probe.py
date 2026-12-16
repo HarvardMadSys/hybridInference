@@ -356,6 +356,20 @@ async def test_a_stream_that_ends_without_done_still_reports(upstream):
     assert (await _probe(upstream)).preview == "partial"
 
 
+async def test_a_stream_past_the_read_limit_is_refused(upstream, monkeypatch):
+    """One line without end is not buffered until the timeout: the read stops at the limit."""
+    monkeypatch.setattr(provider_definitions, "MAX_PROBE_STREAM_BYTES", 4096)
+    upstream.handler = lambda request: web.Response(
+        body=b"data: " + b"x" * 64 * 1024, content_type="text/event-stream"
+    )
+
+    refused = await _refused(upstream)
+
+    assert (
+        refused.detail == "Provider streamed more than 4 KiB without finishing the probe's answer."
+    )
+
+
 async def test_a_slow_provider_times_out(upstream, monkeypatch):
     monkeypatch.setattr(provider_definitions, "PROBE_TIMEOUT_SEC", 0.2)
 
