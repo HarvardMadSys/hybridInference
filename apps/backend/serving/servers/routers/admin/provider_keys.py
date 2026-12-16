@@ -54,6 +54,17 @@ router = APIRouter(prefix="/admin")
 logger = get_logger(__name__)
 
 
+def _stored_mask_shown(key_prefix: str) -> str:
+    """A mask an env-key row stored, as Admin shows it now: its last 4 characters.
+
+    The row keeps the mask of when it was written, and an older mask showed the
+    first 8 and last 4 of a key of 16 or more characters; the key itself is not
+    stored, so it cannot be masked again by :func:`mask_provider_key`.
+    """
+    head, sep, tail = key_prefix.rpartition("...")
+    return f"...{tail}" if sep and head else key_prefix
+
+
 def _known_key_providers() -> set[str]:
     return {
         dynamic_keys.normalize_key_provider(provider)
@@ -251,7 +262,7 @@ async def list_provider_keys(
                 ProviderApiKeyItem(
                     id=f"env:{key_hash[:32]}",
                     provider=prov,
-                    key_prefix=key_prefix,
+                    key_prefix=_stored_mask_shown(key_prefix),
                     label=None,
                     source="env",
                     status="disabled",
@@ -281,7 +292,7 @@ async def list_provider_keys(
                 ProviderApiKeyItem(
                     id=env_id,
                     provider=prov,
-                    key_prefix=key_prefix,
+                    key_prefix=_stored_mask_shown(key_prefix),
                     label=None,
                     source="env",
                     # Neither active nor disabled: the credential is simply absent.

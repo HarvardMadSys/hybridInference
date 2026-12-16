@@ -2966,3 +2966,17 @@ async def test_a_key_tier_change_is_confirmed_before_it_is_written(client, monke
     assert seen == [("guess", "Changing which roles zai key sk-zai-c...cccc serves")]
     assert store.rows[key_id].min_role == "free"
     assert pool.snapshot_min_roles()[api_key] == "free"
+
+
+@pytest.mark.parametrize(
+    ("stored", "shown"),
+    [
+        # The mask an older release stored for a 20-character key: first 8 and last 4.
+        ("gpu-key-...89ab", "...89ab"),
+        ("...89ab", "...89ab"),
+        ("***configured***", "***configured***"),
+    ],
+)
+def test_a_stored_env_key_mask_shows_only_its_last_4(stored, shown):
+    """Env-key rows keep no key to mask again, so what they stored is cut to its tail."""
+    assert provider_keys_routes._stored_mask_shown(stored) == shown

@@ -1484,14 +1484,24 @@ def log_error(key: str, message: str) -> None:
     _error_log[key] = (now, 0)
 
 
+def _without_userinfo(url: str) -> str:
+    """*url* without the ``user:password@`` an engine's address may carry."""
+    parsed = urlparse(url)
+    if "@" not in parsed.netloc:
+        return url
+    return parsed._replace(netloc=parsed.netloc.rpartition("@")[2]).geturl()
+
+
 def note_no_sibling_metrics(target: dict[str, Any], url: str, why: str) -> None:
     """Say once per target that its request rate has to come from the logs."""
     key = target.get("id") or target["url"]
     if key in _no_metrics_noted:
         return
     _no_metrics_noted.add(key)
+    shown = target.get("id") or _without_userinfo(target["url"])
     print(
-        f"sglang {key}: no sglang: metrics at {url} ({why}); request rates fall back to "
+        f"sglang {shown}: no sglang: metrics at {_without_userinfo(url)} ({why}); "
+        "request rates fall back to "
         f"engine logs, read every {REQUEST_FLUSH_S:.0f}s -- start sglang with --enable-metrics",
         file=sys.stderr,
         flush=True,
@@ -1515,21 +1525,14 @@ def engine_api_key(target: dict[str, Any]) -> str | None:
     ident = target.get("id") or target["url"]
     if ident not in _no_api_key_noted:
         _no_api_key_noted.add(ident)
+        shown = target.get("id") or _without_userinfo(target["url"])
         print(
-            f"sglang {ident}: api_key_env names {name}, which is not set; "
+            f"sglang {shown}: api_key_env names {name}, which is not set; "
             "/v1/loads is asked without a key",
             file=sys.stderr,
             flush=True,
         )
     return None
-
-
-def _without_userinfo(url: str) -> str:
-    """*url* without the ``user:password@`` an engine's address may carry."""
-    parsed = urlparse(url)
-    if "@" not in parsed.netloc:
-        return url
-    return parsed._replace(netloc=parsed.netloc.rpartition("@")[2]).geturl()
 
 
 def fetch_engine(target: dict[str, Any]) -> tuple[str, str | None]:
