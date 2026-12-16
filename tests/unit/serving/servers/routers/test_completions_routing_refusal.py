@@ -153,8 +153,9 @@ async def test_only_a_refusal_the_request_earned_is_kept_out_of_the_stream_failu
         await _post(app, "/v1/chat/completions", _chat(model, stream=True))
 
     events = [getattr(r, "event", None) for r in caplog.records]
+    other = "stream_failed" if event == "stream_refused" else "stream_refused"
     assert event in events
-    assert {"stream_refused", "stream_failed"} - {event} - set(events)
+    assert other not in events
     if event == "stream_refused":
         assert not [r for r in caplog.records if r.exc_info or r.levelno >= logging.ERROR]
 

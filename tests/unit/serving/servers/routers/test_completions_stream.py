@@ -937,7 +937,7 @@ async def test_usage_repeated_on_every_chunk_reads_the_spend_once_and_ends_on_th
 # StreamSession -- a failed stream, and a request the stream refused (#2107)
 #
 # ``StreamFailureRateRule`` counts ``stream_failed`` events: streams that failed
-# on their own. A request refused for its own fault (a 4xx other than 408/429)
+# on their own. A request refused for its own fault (a 400, 413 or 422)
 # is answered the same way but logged once at INFO, with no traceback and no
 # ``stream_failed`` event, so a client repeating a bad request cannot page
 # about a healthy model.
@@ -966,21 +966,14 @@ def _events(caplog: pytest.LogCaptureFixture, event: str) -> list[logging.LogRec
 
 @pytest.mark.parametrize(
     ("status", "callers"),
-    [
-        (400, True),
-        (404, True),
-        (413, True),
-        (422, True),
-        (408, False),
-        (429, False),
-        (499, True),
-        (500, False),
-        (502, False),
-        (503, False),
-        (200, False),
-    ],
+    [(400, True), (413, True), (422, True)]
+    + [(401, False), (402, False), (403, False), (404, False), (408, False), (429, False)]
+    + [(500, False), (502, False), (503, False), (200, False)],
 )
-def test_only_a_4xx_but_408_and_429_is_the_callers_fault(status: int, callers: bool):
+def test_only_a_malformed_too_large_or_unprocessable_request_is_the_callers_fault(
+    status: int, callers: bool
+):
+    """An upstream 401/402/403/404 rejects the gateway's key, account or model id."""
     assert _is_caller_error(status) is callers
 
 
@@ -1006,8 +999,8 @@ async def test_a_request_the_upstream_refused_logs_no_stream_failure(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "exc",
-    [_upstream_error(502), _upstream_error(429), RuntimeError("boom")],
-    ids=["upstream-502", "upstream-429", "gateway-crash"],
+    [_upstream_error(502), _upstream_error(429), _upstream_error(401), RuntimeError("boom")],
+    ids=["upstream-502", "upstream-429", "upstream-401", "gateway-crash"],
 )
 async def test_a_stream_that_failed_still_logs_a_failure_with_its_traceback(
     caplog: pytest.LogCaptureFixture, exc: BaseException

@@ -284,7 +284,9 @@ class StreamFailureRateConfig(BaseModel):
     ``asyncio.CancelledError`` / ``GeneratorExit``, which are ``BaseException``
     subclasses, so they skip the ``except Exception`` handler in
     ``servers/routers/completions_stream.py`` that emits the event and land in
-    the ``_finalize_cancelled`` handler below it instead. Eight of these in ten
+    the ``_finalize_cancelled`` handler below it instead. Nor do requests refused
+    for their own fault (a 400, 413 or 422, such as media no enabled route
+    takes): those are logged as ``stream_refused`` (#2107). Eight of these in ten
     minutes for one model are eight real mid-stream failures a user saw.
 
     **On by default**, for the same reasons as ``ClientErrorBurstConfig``.

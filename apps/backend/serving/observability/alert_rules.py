@@ -1515,8 +1515,8 @@ class StreamFailureRateRule:
     surface as ``asyncio.CancelledError`` / ``GeneratorExit``; those derive from
     ``BaseException``, not ``Exception``, so they fall through to the
     ``_finalize_cancelled`` handler that follows and log nothing here. Nor do
-    requests refused for their own fault: a 4xx other than 408 and 429 (a
-    routing refusal of the request's media, an upstream's context-length 400)
+    requests refused for their own fault: a 400, 413 or 422 (a routing refusal
+    of the request's media, an upstream's context-length 400)
     is logged as ``stream_refused`` instead (#2107). Every event this rule
     counts is a stream that failed on its own.
     """
