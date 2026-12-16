@@ -10,10 +10,12 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock
 
+import aiohttp
 import pytest
 
 from serving.servers.routers.completions_logging import CompletionsLogger
 from serving.servers.routers.completions_stream import (
+    _is_caller_error,
     _TTFTTracker,
     _unparseable_tool_call_arguments,
 )
@@ -929,3 +931,93 @@ async def test_usage_repeated_on_every_chunk_reads_the_spend_once_and_ends_on_th
     charged = session._cost_tracker.schedule_increment.await_args.kwargs
     assert (charged["prompt_tokens"], charged["completion_tokens"]) == (7, 3)
     assert (last_quote["prompt_tokens"], last_quote["completion_tokens"]) == (7, 3)
+
+
+# ---------------------------------------------------------------------------
+# StreamSession -- a failed stream, and a request the stream refused (#2107)
+#
+# ``StreamFailureRateRule`` counts ``stream_failed`` events: streams that failed
+# on their own. A request refused for its own fault (a 4xx other than 408/429)
+# is answered the same way but logged once at INFO, with no traceback and no
+# ``stream_failed`` event, so a client repeating a bad request cannot page
+# about a healthy model.
+# ---------------------------------------------------------------------------
+
+_STREAM_LOGGER = "serving.servers.routers.completions_stream"
+
+
+async def _raising(exc: BaseException) -> AsyncIterator[str]:
+    raise exc
+    yield ""  # pragma: no cover - makes this an async generator
+
+
+def _upstream_error(status: int) -> aiohttp.ClientResponseError:
+    return aiohttp.ClientResponseError(
+        request_info=MagicMock(real_url="http://upstream.test/v1/chat/completions"),
+        history=(),
+        status=status,
+        message="refused",
+    )
+
+
+def _events(caplog: pytest.LogCaptureFixture, event: str) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if getattr(r, "event", None) == event]
+
+
+@pytest.mark.parametrize(
+    ("status", "callers"),
+    [
+        (400, True),
+        (404, True),
+        (413, True),
+        (422, True),
+        (408, False),
+        (429, False),
+        (499, True),
+        (500, False),
+        (502, False),
+        (503, False),
+        (200, False),
+    ],
+)
+def test_only_a_4xx_but_408_and_429_is_the_callers_fault(status: int, callers: bool):
+    assert _is_caller_error(status) is callers
+
+
+@pytest.mark.asyncio
+async def test_a_request_the_upstream_refused_logs_no_stream_failure(
+    caplog: pytest.LogCaptureFixture,
+):
+    session = _make_session()
+    with caplog.at_level(logging.INFO, logger=_STREAM_LOGGER):
+        out = await _consume(session.stream(_raising(_upstream_error(400))))
+
+    assert '"code": 400' in "".join(out)
+    assert not _events(caplog, "stream_failed")
+    (refused,) = _events(caplog, "stream_refused")
+    assert refused.levelno == logging.INFO
+    assert refused.exc_info is None
+    assert (refused.model, refused.error_type) == ("gpt-4", "ClientResponseError")
+    assert not [
+        r for r in caplog.records if r.name == _STREAM_LOGGER and r.levelno >= logging.ERROR
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "exc",
+    [_upstream_error(502), _upstream_error(429), RuntimeError("boom")],
+    ids=["upstream-502", "upstream-429", "gateway-crash"],
+)
+async def test_a_stream_that_failed_still_logs_a_failure_with_its_traceback(
+    caplog: pytest.LogCaptureFixture, exc: BaseException
+):
+    session = _make_session()
+    with caplog.at_level(logging.INFO, logger=_STREAM_LOGGER):
+        await _consume(session.stream(_raising(exc)))
+
+    assert not _events(caplog, "stream_refused")
+    (failed,) = _events(caplog, "stream_failed")
+    assert failed.levelno == logging.ERROR
+    assert failed.exc_info is not None
+    assert failed.error_type == type(exc).__name__
