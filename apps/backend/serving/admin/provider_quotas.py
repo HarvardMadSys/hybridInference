@@ -31,6 +31,11 @@ from serving.config.app_config import config_value
 from serving.schemas_admin import ProviderQuotaResult
 from serving.utils.upstream_errors import mask_provider_key
 
+# freeInference's vendor quota fetchers import ``_mask_key`` from this module,
+# together with the private helpers below. Its pinned gateway predates
+# ``mask_provider_key``, so keep the old name as an alias of the shared mask.
+_mask_key = mask_provider_key
+
 logger = logging.getLogger(__name__)
 
 _TIMEOUT_SECONDS = 8
