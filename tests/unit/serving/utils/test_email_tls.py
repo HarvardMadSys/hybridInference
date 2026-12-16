@@ -124,6 +124,9 @@ class _SmtpServer:
     commands: list[str] = field(default_factory=list)
     messages: list[bytes] = field(default_factory=list)
     handshake_completed: bool = False
+    #: What ended the conversation on this side: a command that never came, or
+    #: a client that went away. :meth:`join` raises it.
+    error: OSError | None = None
 
     def __post_init__(self) -> None:
         self._context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -137,6 +140,8 @@ class _SmtpServer:
     def join(self) -> None:
         self._thread.join(timeout=10)
         self._listener.close()
+        if self.error is not None:
+            raise AssertionError(f"the SMTP server stopped: {self.error!r}") from self.error
 
     def _handshake(self, conn: socket.socket) -> socket.socket | None:
         try:
@@ -159,8 +164,8 @@ class _SmtpServer:
             if wrapped is None:
                 return
             conn, tls = wrapped, True
-        with conn:
-            reader = conn.makefile("rb")
+        reader = conn.makefile("rb")
+        try:
             conn.sendall(b"220 smtp.test ESMTP\r\n")
             while line := reader.readline():
                 command = line.decode().rstrip("\r\n")
@@ -190,6 +195,13 @@ class _SmtpServer:
                     return
                 else:
                     conn.sendall(b"250 ok\r\n")
+        except OSError as exc:
+            self.error = exc
+        finally:
+            # An open reader keeps the socket open, and with it the client
+            # waiting: close both, the socket after STARTTLS included.
+            reader.close()
+            conn.close()
 
 
 @pytest.fixture(autouse=True)
@@ -198,8 +210,8 @@ def _no_reverse_dns(monkeypatch):
 
     Between the greeting and EHLO, ``smtplib`` looks up this host's own name
     (``socket.getfqdn``), which takes as long as a resolver's timeout when DNS
-    is slow: longer than :class:`_SmtpServer` waits for a command. Each side
-    then waited for the other, and a test failed after 20 s.
+    is slow: longer than :class:`_SmtpServer` waits for a command, so the
+    server gave up and the test failed.
     """
     monkeypatch.setattr(socket, "getfqdn", lambda name="": "client.test")
 
