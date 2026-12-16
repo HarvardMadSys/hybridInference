@@ -104,6 +104,44 @@ async def test_an_unspelled_zone_is_counted_in_utc_without_asking_the_database()
     assert conn.fetch.await_args.args[1:] == ("u1", start, now, "UTC")
 
 
+@pytest.mark.parametrize(
+    "name, zone",
+    [
+        ("Asia/Calcutta", "Asia/Kolkata"),
+        ("Asia/Saigon", "Asia/Ho_Chi_Minh"),
+        ("Europe/Kiev", "Europe/Kyiv"),
+        ("Asia/Rangoon", "Asia/Yangon"),
+        ("Asia/Katmandu", "Asia/Kathmandu"),
+        ("America/Buenos_Aires", "America/Argentina/Buenos_Aires"),
+        ("US/Eastern", "America/New_York"),
+        ("Europe/Paris", "Europe/Paris"),
+        ("Asia/Kolkata", "Asia/Kolkata"),
+        ("Mars/Olympus", "Mars/Olympus"),
+        ("+5", "UTC"),
+        ("EST5EDT", "UTC"),
+    ],
+)
+def test_a_name_resolves_to_the_zone_it_names(name, zone):
+    assert user_active_hours.resolve_timezone(name) == zone
+
+
+@pytest.mark.asyncio
+async def test_a_link_is_sent_to_the_database_as_its_zone():
+    """``Asia/Saigon``, as Chrome reports it, reaches the database as ``Asia/Ho_Chi_Minh``."""
+    conn = AsyncMock()
+    conn.transaction = lambda **_: _NoTransaction()
+    start = datetime(2026, 12, 5, 17, tzinfo=UTC)
+    conn.fetchval.return_value = start
+    conn.fetch.return_value = []
+    now = datetime(2026, 12, 12, 12, tzinfo=UTC)
+
+    hours = await user_active_hours.fetch_active_hours(conn, "u1", 7, "Asia/Saigon", now=now)
+
+    assert hours["timezone"] == "Asia/Ho_Chi_Minh"
+    assert conn.fetchval.await_args.args[1:] == (now, "Asia/Ho_Chi_Minh", 7)
+    assert conn.fetch.await_args.args[1:] == ("u1", start, now, "Asia/Ho_Chi_Minh")
+
+
 def test_the_window_hours_count_a_started_hour():
     start = datetime(2026, 12, 6, tzinfo=UTC)
     assert user_active_hours.window_hours(start, start) == 0
