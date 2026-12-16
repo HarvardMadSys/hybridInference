@@ -15,7 +15,9 @@ from ops.dev import update_disposable_email_domains as update
 from serving.utils.email_blocklist import (
     BLOCKED_EMAIL_DOMAINS,
     DISPOSABLE_DOMAINS_FILE,
+    LOCAL_ALLOWED_DOMAINS,
     LOCAL_BLOCKED_DOMAINS,
+    blocked_domains,
     is_email_domain_blocked,
     read_domain_file,
 )
@@ -90,9 +92,20 @@ def test_common_mail_providers_are_not_blocked(domain):
     assert not is_email_domain_blocked(f"a@{domain}")
 
 
-def test_local_additions_are_blocked_beside_the_community_list():
-    assert LOCAL_BLOCKED_DOMAINS <= BLOCKED_EMAIL_DOMAINS
-    assert read_domain_file(DISPOSABLE_DOMAINS_FILE) <= BLOCKED_EMAIL_DOMAINS
+def test_the_blocked_domains_are_both_lists_less_the_allowed_ones():
+    listed = read_domain_file(DISPOSABLE_DOMAINS_FILE)
+    assert (listed | LOCAL_BLOCKED_DOMAINS) - LOCAL_ALLOWED_DOMAINS == BLOCKED_EMAIL_DOMAINS
+    assert not LOCAL_ALLOWED_DOMAINS & BLOCKED_EMAIL_DOMAINS
+
+
+def test_an_allowed_domain_is_refused_by_neither_list():
+    listed = frozenset({"listed.example", "listed-in-error.example"})
+    added = frozenset({"added.example", "added-in-error.example"})
+    allowed = frozenset({"listed-in-error.example", "added-in-error.example"})
+
+    blocked = blocked_domains(listed, added=added, allowed=allowed)
+
+    assert blocked == {"listed.example", "added.example"}
 
 
 def test_the_copy_is_what_the_update_script_writes():
