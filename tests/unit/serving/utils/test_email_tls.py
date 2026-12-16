@@ -192,6 +192,18 @@ class _SmtpServer:
                     conn.sendall(b"250 ok\r\n")
 
 
+@pytest.fixture(autouse=True)
+def _no_reverse_dns(monkeypatch):
+    """Name this host in EHLO without asking DNS.
+
+    Between the greeting and EHLO, ``smtplib`` looks up this host's own name
+    (``socket.getfqdn``), which takes as long as a resolver's timeout when DNS
+    is slow: longer than :class:`_SmtpServer` waits for a command. Each side
+    then waited for the other, and a test failed after 20 s.
+    """
+    monkeypatch.setattr(socket, "getfqdn", lambda name="": "client.test")
+
+
 @pytest.fixture
 def smtp_settings(monkeypatch):
     def configure(port: int) -> None:
