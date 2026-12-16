@@ -3,12 +3,22 @@
 A listed disposable domain is refused with every subdomain of it, as a
 disposable service can take mail at any name under its own. Domains are
 compared label by label, so a name that merely ends in the same letters is
-another domain.
+another domain. The disposable domains are a copy of a community list, which
+``ops/dev/update_disposable_email_domains.py`` writes and checks.
 """
+
+import re
 
 import pytest
 
-from serving.utils.email_blocklist import BLOCKED_EMAIL_DOMAINS, is_email_domain_blocked
+from ops.dev import update_disposable_email_domains as update
+from serving.utils.email_blocklist import (
+    BLOCKED_EMAIL_DOMAINS,
+    DISPOSABLE_DOMAINS_FILE,
+    LOCAL_BLOCKED_DOMAINS,
+    is_email_domain_blocked,
+    read_domain_file,
+)
 
 
 @pytest.mark.parametrize(
@@ -45,7 +55,7 @@ def test_reserved_names_are_blocked(email):
     "email",
     [
         # Whole labels are compared: none of these is under a listed domain.
-        "a@notmailinator.com",
+        "a@notyopmail.com",
         "a@xmailinator.com",
         "a@mailinator.com.evil.org",
         "a@mailinator.co",
@@ -58,3 +68,44 @@ def test_reserved_names_are_blocked(email):
 )
 def test_other_domains_and_non_addresses_are_not_blocked(email):
     assert not is_email_domain_blocked(email)
+
+
+@pytest.mark.parametrize(
+    "email",
+    [
+        # Other domains of services the old hand-picked list named by one domain.
+        "a@guerrillamailblock.com",
+        "a@sharklasers.com",
+        "a@grr.la",
+        "a@inbox.sharklasers.com",
+        "a@notmailinator.com",
+    ],
+)
+def test_the_community_lists_domains_are_blocked(email):
+    assert is_email_domain_blocked(email)
+
+
+@pytest.mark.parametrize("domain", sorted(update.COMMON_MAIL_PROVIDERS))
+def test_common_mail_providers_are_not_blocked(domain):
+    assert not is_email_domain_blocked(f"a@{domain}")
+
+
+def test_local_additions_are_blocked_beside_the_community_list():
+    assert LOCAL_BLOCKED_DOMAINS <= BLOCKED_EMAIL_DOMAINS
+    assert read_domain_file(DISPOSABLE_DOMAINS_FILE) <= BLOCKED_EMAIL_DOMAINS
+
+
+def test_the_copy_is_what_the_update_script_writes():
+    """Its header names a commit, and its domains are checked, sorted and lowercase."""
+    text = DISPOSABLE_DOMAINS_FILE.read_text(encoding="utf-8")
+    source = re.search(r"at commit ([0-9a-f]{40}) \((\d{4}-\d{2}-\d{2})\)", text)
+    assert source, "the header names no source commit"
+    domains = [line for line in text.splitlines() if not line.startswith("#")]
+    assert text == update.render(
+        update.check_domains(domains), commit=source[1], committed_at=source[2]
+    )
+    assert update.read_domains(DISPOSABLE_DOMAINS_FILE) == read_domain_file(DISPOSABLE_DOMAINS_FILE)
+
+
+def test_the_update_script_writes_the_file_this_module_reads():
+    assert update.TARGET == DISPOSABLE_DOMAINS_FILE

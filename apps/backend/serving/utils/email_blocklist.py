@@ -1,28 +1,54 @@
-"""Email-domain blocklist for signup, email binding and single sign-on account creation."""
+"""Email-domain blocklist for signup, email binding and single sign-on account creation.
+
+A disposable mail service hands a working address to anyone who asks, with no
+account behind it: an address there says nothing about who signed up, and one
+person can sign up as often as they like. Their domains come from the community
+list at https://github.com/disposable-email-domains/disposable-email-domains
+(CC0 1.0). ``disposable_email_domains.txt`` beside this module is a copy of it
+at the commit its header names, which ``ops/dev/update_disposable_email_domains.py``
+refreshes. :data:`LOCAL_BLOCKED_DOMAINS` adds placeholder domains and services
+that list leaves out, and the RFC 2606 reserved top-level domains are refused
+under any name.
+"""
 
 from __future__ import annotations
 
-BLOCKED_EMAIL_DOMAINS: frozenset[str] = frozenset(
+from pathlib import Path
+
+#: The copy of the community list: ``#`` header lines, then one domain per line.
+DISPOSABLE_DOMAINS_FILE = Path(__file__).with_name("disposable_email_domains.txt")
+
+#: Refused as well, though the community list does not name them.
+LOCAL_BLOCKED_DOMAINS: frozenset[str] = frozenset(
     {
+        # Placeholders of examples and tests, never a person's address.
         "example.com",
         "example.org",
         "example.net",
         "test.com",
         "test.org",
-        "mailinator.com",
-        "guerrillamail.com",
-        "guerrillamail.net",
+        # Disposable services the community list leaves out.
         "tempmail.com",
         "tempmail.net",
-        "10minutemail.com",
-        "yopmail.com",
-        "trashmail.com",
-        "throwawaymail.com",
-        "fakeinbox.com",
-        "getairmail.com",
-        "dispostable.com",
-        "maildrop.cc",
     }
+)
+
+
+def read_domain_file(path: Path) -> frozenset[str]:
+    """Return the domains of a domain list: one per line, ``#`` and blank lines skipped.
+
+    Args:
+        path: The list, UTF-8.
+
+    Returns:
+        Its domains, lowercased.
+    """
+    lines = (line.strip().lower() for line in path.read_text(encoding="utf-8").splitlines())
+    return frozenset(line for line in lines if line and not line.startswith("#"))
+
+
+BLOCKED_EMAIL_DOMAINS: frozenset[str] = (
+    read_domain_file(DISPOSABLE_DOMAINS_FILE) | LOCAL_BLOCKED_DOMAINS
 )
 
 # RFC 2606 reserved TLDs that must never receive real mail.
@@ -34,8 +60,8 @@ def is_email_domain_blocked(email: str) -> bool:
 
     A subdomain of a listed domain is blocked as the domain is, since a
     disposable service can take mail at any name under its own. Domains are
-    compared label by label, so ``notmailinator.com`` is not taken for
-    ``mailinator.com``.
+    compared label by label, so ``notyopmail.com`` is not taken for
+    ``yopmail.com``.
     """
     if "@" not in email:
         return False
