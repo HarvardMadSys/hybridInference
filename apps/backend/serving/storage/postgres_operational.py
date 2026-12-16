@@ -6566,18 +6566,20 @@ class PostgresOperationalStore(
         """Return masked provider key rows (active and disabled), newest first.
 
         Disabled rows are included so the admin UI can show them with an enable
-        toggle; ``status`` distinguishes the two.
+        toggle; ``status`` distinguishes the two. ``key_prefix`` is masked here,
+        by :func:`mask_provider_key`, not read from the stored column: a row
+        written under an older, laxer mask shows no more than a new one.
         """
         async with self._pool.acquire() as conn:
             if provider is None:
                 rows = await conn.fetch(
-                    "SELECT id, provider, key_prefix, label, status, created_at, min_role "
+                    "SELECT id, provider, api_key, label, status, created_at, min_role "
                     "FROM provider_api_keys "
                     "ORDER BY created_at DESC"
                 )
             else:
                 rows = await conn.fetch(
-                    "SELECT id, provider, key_prefix, label, status, created_at, min_role "
+                    "SELECT id, provider, api_key, label, status, created_at, min_role "
                     "FROM provider_api_keys WHERE provider = $1 "
                     "ORDER BY created_at DESC",
                     provider,
@@ -6586,7 +6588,7 @@ class PostgresOperationalStore(
             ProviderKeyRow(
                 id=r["id"],
                 provider=r["provider"],
-                key_prefix=r["key_prefix"],
+                key_prefix=mask_provider_key(r["api_key"]),
                 label=r["label"],
                 status=r["status"],
                 created_at=r["created_at"],

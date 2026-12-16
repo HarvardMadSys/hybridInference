@@ -128,9 +128,11 @@ async def test_disabled_keys_get_cards_that_never_show_the_key(settings):
     ("key", "shown"),
     [
         ("key-0123456789abcdef0123456789abc", "key-0123...9abc"),
-        # A short key, as typed for a GPU server's --api-key, shows none of
-        # itself: its first 8 and last 4 would leave 4 to guess.
-        ("0123456789abcdef", "***configured***"),
+        # A key under 32 characters, as typed for a GPU server's --api-key,
+        # shows its last 4 alone: its first 8 and last 4 would leave 4 to guess.
+        ("0123456789abcdef0123456789abcde", "...bcde"),
+        ("0123456789abcdef", "...cdef"),
+        ("0123456789abcde", "***configured***"),
     ],
 )
 def test_a_key_is_only_ever_shown_masked(key, shown):
