@@ -17,6 +17,7 @@ endpoint: those stay in the operator's log.
 
 from __future__ import annotations
 
+import logging
 import time
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -131,6 +132,32 @@ async def test_media_only_a_muted_route_takes_is_a_400_the_client_does_not_retry
     )
     assert "retry-after" not in resp.headers
     assert not [word for word in _INTERNALS if word in resp.text]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "event"), [(MUTED, "stream_refused"), (DARK, "stream_failed")], ids=["400", "503"]
+)
+async def test_only_a_refusal_the_request_earned_is_kept_out_of_the_stream_failures(
+    monkeypatch, caplog, mock_db_logger, mock_log_store, model: str, event: str
+):
+    """The 400 is the client's to fix: no ``stream_failed`` event, no traceback (#2107).
+
+    The 503 says the model's media route is down, which the operator's
+    stream-failure alert is for.
+    """
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    app = _app(mock_db_logger, mock_log_store, buffered=False)
+
+    with caplog.at_level(logging.INFO, logger="serving.servers.routers.completions_stream"):
+        await _post(app, "/v1/chat/completions", _chat(model, stream=True))
+
+    events = [getattr(r, "event", None) for r in caplog.records]
+    other = "stream_failed" if event == "stream_refused" else "stream_refused"
+    assert event in events
+    assert other not in events
+    if event == "stream_refused":
+        assert not [r for r in caplog.records if r.exc_info or r.levelno >= logging.ERROR]
 
 
 @pytest.mark.asyncio
