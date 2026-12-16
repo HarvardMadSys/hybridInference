@@ -10,7 +10,7 @@ The dashboard offers the last 7, 30 or 90 days, today included, counted from loc
 - **Active days**: dates with a request.
 - **The grid**: weekdays as rows from Monday, hours as columns; darker means more requests.
 
-Times use the viewer's browser time zone, so administrators see a user's hours on their own clock. An unknown or non-IANA zone falls back to UTC; the page shows the zone used. The repeated hour at the end of summer time counts once.
+Times use the viewer's browser time zone, so administrators see a user's hours on their own clock. An old name for a zone that some browsers still report, such as `Asia/Calcutta`, counts as that zone (`Asia/Kolkata`). An unknown or non-IANA zone falls back to UTC; the page shows the zone used. The repeated hour at the end of summer time counts once.
 
 ## What it reads
 

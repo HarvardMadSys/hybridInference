@@ -37,6 +37,7 @@ from typing import TYPE_CHECKING, Any
 import asyncpg
 
 from serving.utils.logging import get_logger
+from serving.utils.timezone_links import canonical_timezone
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
@@ -90,6 +91,20 @@ def is_timezone_name(name: str) -> bool:
     database does not know.
     """
     return len(name) <= 64 and _TIMEZONE_NAME.fullmatch(name) is not None
+
+
+def resolve_timezone(name: str) -> str:
+    """The zone the hours are counted in for a caller that names *name*.
+
+    :data:`DEFAULT_TIMEZONE` when *name* is not spelled as a zone
+    (:func:`is_timezone_name`); otherwise the zone it names, a link such as
+    ``Asia/Calcutta`` (which browsers on ICU report) turned into its zone,
+    ``Asia/Kolkata`` (:func:`~serving.utils.timezone_links.canonical_timezone`).
+    The database's time zone files may lack the links, and would refuse it.
+    """
+    if not is_timezone_name(name):
+        return DEFAULT_TIMEZONE
+    return canonical_timezone(name)
 
 
 def active_hours_of(rows: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
@@ -174,7 +189,8 @@ async def fetch_active_hours(
 
     The window runs from the local midnight that starts the date *days* - 1
     dates before *now*'s, up to *now*. The answer has ``days``, ``timezone``
-    (the zone the hours were counted in: *timezone*, or
+    (the zone the hours were counted in: the zone *timezone* names, a link
+    turned into its zone (:func:`resolve_timezone`), or
     :data:`DEFAULT_TIMEZONE` when it is not spelled as a zone or the database
     does not know it), ``start``, ``end``, ``window_hours``
     (:func:`window_hours`), and the figures of :func:`active_hours_of`; those
@@ -183,8 +199,7 @@ async def fetch_active_hours(
     ``window_hours``.
     """
     end = now or datetime.now(UTC)
-    if not is_timezone_name(timezone):
-        timezone = DEFAULT_TIMEZONE
+    timezone = resolve_timezone(timezone)
     answer: dict[str, Any] = {"days": days, "timezone": timezone, "end": end}
     try:
         start, rows = await _read(conn, user_id, end, days, timezone)

@@ -66,11 +66,13 @@ msgstr "**网格**：每行一个星期几，从星期一开始，每列一个�
 #: ../operator/active-hours.md:13
 msgid ""
 "Times use the viewer's browser time zone, so administrators see a user's "
-"hours on their own clock. An unknown or non-IANA zone falls back to UTC; "
-"the page shows the zone used. The repeated hour at the end of summer time"
-" counts once."
+"hours on their own clock. An old name for a zone that some browsers still "
+"report, such as `Asia/Calcutta`, counts as that zone (`Asia/Kolkata`). An "
+"unknown or non-IANA zone falls back to UTC; the page shows the zone used. "
+"The repeated hour at the end of summer time counts once."
 msgstr ""
-"时间按查看者浏览器的时区计算，因此管理员看到的是按自己时钟换算的用户时段。未知或非 IANA 的时区回退到 "
+"时间按查看者浏览器的时区计算，因此管理员看到的是按自己时钟换算的用户时段。部分浏览器仍会报告时区的旧名称，例如 "
+"`Asia/Calcutta`，按其对应的时区（`Asia/Kolkata`）计算。未知或非 IANA 的时区回退到 "
 "UTC；页面会显示所用的时区。夏令时结束时重复的那个小时只算一次。"
 
 #: ../operator/active-hours.md:15
