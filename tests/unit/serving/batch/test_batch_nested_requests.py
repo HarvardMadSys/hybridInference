@@ -26,7 +26,7 @@ from fastapi import HTTPException
 
 from serving.batch import admission, console_prepare, targets, validation
 from serving.batch.config import BatchConfig
-from serving.protocols.request_limits import MAX_BODY_VALUES
+from serving.protocols.request_limits import MAX_BODY_VALUES, counted_values, too_many_values
 from serving.storage import batch_store
 from serving.storage.batch_store import BatchItemUnstorable, BatchStore
 
@@ -337,16 +337,20 @@ def test_a_line_of_too_many_values_is_refused_by_line_before_it_is_decoded(monke
     decodes = _Decodes()
     monkeypatch.setattr(validation, "json", decodes)
 
+    raw = _line_of_values(_PAST_THE_BOUND)
+
     with pytest.raises(validation._Invalid) as refused:
-        validation._parse_line(3, _line_of_values(_PAST_THE_BOUND), "/v1/chat/completions")
+        validation._parse_line(3, raw, "/v1/chat/completions")
 
     assert refused.value.entry == {
         "code": "invalid_json_line",
-        "message": f"Line 3 holds too many JSON values: more than {MAX_BODY_VALUES}, the most"
-        " a request body may hold; its quotes, commas, colons and brackets count, in text too.",
+        "message": f"{too_many_values('Line 3', counted_values(raw))}.",
         "param": None,
         "line": 3,
     }
+    assert refused.value.entry["message"].startswith(
+        "Line 3 holds too many JSON values: at least 1,500,"
+    )
     assert decodes.decoded == []
     line = validation._parse_line(3, _line_of_values(_UNDER_THE_BOUND), "/v1/chat/completions")
     assert len(line["body"]["metadata"]) == _UNDER_THE_BOUND + 1
@@ -356,16 +360,35 @@ def test_the_console_preflight_refuses_a_line_of_too_many_values_alike(monkeypat
     decodes = _Decodes()
     monkeypatch.setattr(console_prepare, "json", decodes)
 
+    raw = _line_of_values(_PAST_THE_BOUND)
+
     with pytest.raises(console_prepare._LineProblem) as refused:
-        console_prepare.parse_line(_line_of_values(_PAST_THE_BOUND), 1)
+        console_prepare.parse_line(raw, 1)
 
     assert (refused.value.code, refused.value.message) == (
         "invalid_json_line",
-        f"The line holds too many JSON values: more than {MAX_BODY_VALUES}, the most a request"
-        " body may hold; its quotes, commas, colons and brackets count, in text too",
+        too_many_values("The line", counted_values(raw)),
     )
     assert decodes.decoded == []
     assert console_prepare.parse_line(_line_of_values(_UNDER_THE_BOUND), 1)["custom_id"] == "r2"
+
+
+def test_a_line_whose_text_is_full_of_punctuation_is_not_refused_for_it():
+    """Only a line's JSON values count, not the text of its strings, in the file and the console."""
+    text = '{"a": [1, 2], "b": "c: d"}, ' * 100_000
+    line = json.dumps(
+        {
+            "custom_id": "r1",
+            "method": "POST",
+            "url": "/v1/chat/completions",
+            "body": {"model": "m", "messages": [{"role": "user", "content": text}]},
+        }
+    ).encode()
+    with_text = line.count(b'"') + 2 * line.count(b",") + 4 * line.count(b":")
+
+    assert with_text > MAX_BODY_VALUES
+    assert validation._parse_line(1, line, "/v1/chat/completions")["custom_id"] == "r1"
+    assert console_prepare.parse_line(line, 1)["custom_id"] == "r1"
 
 
 @pytest.mark.asyncio

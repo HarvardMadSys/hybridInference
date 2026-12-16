@@ -53,6 +53,7 @@ Unbounded, an option a route drops would hold a stream's memory for nothing.
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 __all__ = [
@@ -67,12 +68,15 @@ __all__ = [
     "MAX_STOP_SEQUENCES",
     "MAX_TOOLS",
     "VALUES_ADVICE",
+    "VALUES_RULE",
     "body_values_problem",
     "chat_limit_problem",
+    "counted_values",
     "holds_too_many_values",
     "json_chars_over",
     "messages_limit_problem",
     "responses_limit_problem",
+    "too_many_values",
 ]
 
 MAX_MESSAGES = 50_000
@@ -95,16 +99,20 @@ MAX_OPTION_CHARS = 65_536
 #: Characters of JSON that ``response_format`` may take, its schema included.
 MAX_RESPONSE_FORMAT_CHARS = 1_048_576
 
-#: How many JSON values a request body may hold, as :func:`body_values_problem`
+#: How many JSON values a request body may hold, as :func:`counted_values`
 #: weighs and counts them on its raw bytes.
 MAX_BODY_VALUES = 1_500_000
 
-#: What the refusal of a body of too many values tells the client to do. What a
-#: real request reaches the bound with is structured text in its strings.
-VALUES_ADVICE = (
-    "Its quotes, commas, colons and brackets count, in text too: shorten JSON or CSV"
-    " sent as text, or send it as a file or attachment where the API takes one"
+#: How :func:`counted_values` weighs a body, as a refusal tells it.
+VALUES_RULE = (
+    "each string counts 2, whatever its text, and outside strings each comma counts 2"
+    " and each colon, [ or { 4"
 )
+
+#: What the refusal of a body of too many values tells the client to do. Text
+#: counts as one string, whatever it holds, so a request reaches the bound only
+#: with hundreds of thousands of elements.
+VALUES_ADVICE = "Send fewer elements in one request, or structured data as text in a string"
 
 #: What a ``,`` counts for. It starts a list item or an object member, and a
 #: number after it is an object of its own (a float, or an int past 256).
@@ -119,62 +127,124 @@ _CONTAINER_WEIGHT = 4
 _AS_COLON = bytes.maketrans(b"[{", b"::")
 _UNCOUNTED = bytes(sorted(set(range(256)) - set(b',":[{')))
 
+#: The encodings ``json`` detects and reads a body in whose bytes below 0x80
+#: are the ASCII characters they look like: only in these can a body's strings
+#: be found on its bytes.
+_ASCII_ENCODINGS = frozenset({"utf-8", "utf-8-sig"})
+
+#: Bytes of a body split into its strings at a time, which bounds the memory
+#: the pieces take.
+_SPLIT_CHUNK = 1 << 20
+
+
+def too_many_values(subject: str, counted: int) -> str:
+    """The refusal of *subject* (``Request body``, ``Line 3``) for counting *counted* values.
+
+    *counted* is what :func:`counted_values` returned, which can stop past the
+    bound: hence "at least".
+    """
+    return (
+        f"{subject} holds too many JSON values: at least {counted:,}, more than the"
+        f" {MAX_BODY_VALUES:,} a request body may hold; {VALUES_RULE}"
+    )
+
 
 def body_values_problem(raw: bytes) -> str | None:
     """Describe a body that holds more JSON values than :data:`MAX_BODY_VALUES`, or None.
 
-    The refusal says what to do instead (:data:`VALUES_ADVICE`); the count is
-    :func:`holds_too_many_values`.
+    The refusal says how they are counted (:data:`VALUES_RULE`) and what to do
+    instead (:data:`VALUES_ADVICE`); the count is :func:`counted_values`.
     """
-    if not holds_too_many_values(raw):
+    counted = counted_values(raw)
+    if counted is None:
         return None
-    return f"Request body holds too many JSON values: more than {MAX_BODY_VALUES}. {VALUES_ADVICE}."
+    return f"{too_many_values('Request body', counted)}. {VALUES_ADVICE}."
 
 
 def holds_too_many_values(raw: bytes) -> bool:
-    """Whether *raw* holds more JSON values than :data:`MAX_BODY_VALUES`.
+    """Whether *raw* holds more JSON values than :data:`MAX_BODY_VALUES` (:func:`counted_values`)."""
+    return counted_values(raw) is not None
 
-    Counted on the raw bytes before anything decodes them, in one pass, each
-    byte weighed by what it has the decoder build: a ``"`` counts one, a ``,``
-    two, and a ``[``, ``{`` or ``:`` four. Each value but a container's first
-    follows a comma, each container opens with a bracket and each string, key
-    or value, has two quotes, so a number counts at least two, a string four,
-    a list or an object six, and an object member eight besides its value. A
-    closing bracket is not counted: it closes a container already counted. The
-    bytes in a string's text count too, as they must for a cheap count: a body
-    cannot be split into its strings without decoding it.
+
+def counted_values(raw: bytes | bytearray) -> int | None:
+    """How many JSON values *raw* counts as, if more than :data:`MAX_BODY_VALUES`; else None.
+
+    Counted on the raw bytes before anything decodes them, each byte outside
+    the body's strings weighed by what it has the decoder build: a ``"``
+    counts one, a ``,`` two, and a ``[``, ``{`` or ``:`` four. Each value but a
+    container's first follows a comma, each container opens with a bracket and
+    each string, key or value, has two quotes, so a number counts at least
+    two, a string four, a list or an object six, and an object member eight
+    besides its value. A closing bracket is not counted: it closes a container
+    already counted.
+
+    The text of a string is not counted: whatever it holds, it decodes into one
+    string, about as fast as base64 text, while what is outside the strings
+    builds a value for each. The bytes are counted in two passes. The first
+    counts them all, text included, in one ``translate``: a body within the
+    bound there is within it, and one of at most 375,000 bytes cannot reach it
+    and is not counted. A body past it is counted again without its strings'
+    text, if it is UTF-8 (``json`` also reads UTF-16 and UTF-32, in whose bytes
+    strings cannot be found, so their text counts): with its escaped
+    backslashes and then its escaped quotes dropped, a quote is left only where
+    a string opens or closes, and the bytes between each such pair are left
+    out. A body of more quotes than the bound is past it on them alone and is
+    not split at each one; that count, a lower bound, is what is returned. For
+    a body that is not valid JSON, the count is exact up to its first error,
+    which is as far as a decoder gets.
 
     Measured on a busy four-core host, the costliest shapes at the bound -- an
     object of distinct keys, lists nested fifty deep -- decode in at most
     0.11 s of CPU, and no body it admits decodes into more than 38 MiB, the
     characters of its strings aside, which the 32 MiB body limit bounds.
     Under that limit alone, lists nested two thousand deep took 2 s and
-    770 MiB.
-
-    Text costs little to decode, but it counts. Four MiB of it, about a
-    million tokens, counts 0.2 million as prose, 0.4 million as source code
-    and 0.9 million as a CSV of prices or a pretty-printed lockfile, and
-    base64 media counts nothing. JSON or CSV text of short values counts
-    most: rows of a few short fields reach the bound from 2.5 MB of text, a
-    CSV of one- or two-digit numbers from 1 to 3 MB, and the densest JSON
-    text (one-letter keys, one-digit values) from 1 MB. A request at every
-    element limit above at once, with real parts (text, images or tool
-    calls), is refused. A body of at most 375,000 bytes cannot reach the
-    bound and is not counted; counting 32 MiB takes 20 to 70 ms.
+    770 MiB. The first pass takes 30 to 120 ms on 32 MiB. The second, run
+    only on a body past the bound in the first that holds a quote, takes 0.1
+    to 0.35 s more, the most on 32 MiB of escaped quotes, which then decode in
+    0.15 s; 30 MiB of prompts of source code take 0.28 s and decode in 0.15 s.
 
     The digits of a number are not counted, since base64 text is full of them:
     numbers of 4,300 digits, the most ``int`` converts, decode in about 1 s
     of CPU per 32 MiB of body.
     """
     if len(raw) * _CONTAINER_WEIGHT <= MAX_BODY_VALUES:
-        return False
+        return None
     counted = raw.translate(_AS_COLON, _UNCOUNTED)
-    count = (
+    count = _weigh(counted)
+    if (
+        count > MAX_BODY_VALUES
+        and b'"' in counted  # without a quote, a body has no strings to leave out
+        and json.detect_encoding(raw) in _ASCII_ENCODINGS
+    ):
+        count = _count_outside_strings(raw)
+    return count if count > MAX_BODY_VALUES else None
+
+
+def _weigh(counted: bytes | bytearray) -> int:
+    """What the bytes of a body that :data:`_UNCOUNTED` leaves count for."""
+    return (
         len(counted)
         + (_COMMA_WEIGHT - 1) * counted.count(b",")
         + (_CONTAINER_WEIGHT - 1) * counted.count(b":")
     )
-    return count > MAX_BODY_VALUES
+
+
+def _count_outside_strings(raw: bytes | bytearray) -> int:
+    """What a UTF-8 body counts as without its strings' text (:func:`counted_values`)."""
+    # Escaped backslashes first, so that one before a closing quote is not
+    # taken for a backslash that escapes it.
+    text = raw.replace(b"\\\\", b"").replace(b'\\"', b"")
+    count = text.count(b'"')
+    if count > MAX_BODY_VALUES:
+        return count
+    inside = False
+    for start in range(0, len(text), _SPLIT_CHUNK):
+        pieces = text[start : start + _SPLIT_CHUNK].split(b'"')
+        outside = b"".join(pieces[1 if inside else 0 :: 2])
+        count += _weigh(outside.translate(_AS_COLON, _UNCOUNTED))
+        if len(pieces) % 2 == 0:  # an odd number of quotes: the next chunk starts across one
+            inside = not inside
+    return count
 
 
 def json_chars_over(value: Any, limit: int) -> bool:

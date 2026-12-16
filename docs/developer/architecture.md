@@ -140,10 +140,10 @@ and project and account quotas; every refusal is a `429` from
 request, reading the body first (concurrency-exempt models use a separate
 budget; at most four bodies are read at once per caller). A body with more JSON
 values than any request needs gets `413` before decoding (`body_values_problem`
-in `apps/backend/serving/protocols/request_limits.py`), with advice to send
-structured text as a file or attachment, since its quotes, commas, colons and
-brackets count. The body is decoded once and no raw copy is kept
-(`apps/backend/serving/servers/request_body.py`).
+in `apps/backend/serving/protocols/request_limits.py`). Only what is outside
+its strings counts, so a prompt's text costs nothing however much punctuation
+it holds, and the refusal gives the count. The body is decoded once and no raw
+copy is kept (`apps/backend/serving/servers/request_body.py`).
 
 #### What a request keeps while it is served
 
