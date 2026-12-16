@@ -29,21 +29,11 @@ from typing import Any
 from serving.adapters import dynamic_keys
 from serving.config.app_config import config_value
 from serving.schemas_admin import ProviderQuotaResult
+from serving.utils.upstream_errors import mask_provider_key
 
 logger = logging.getLogger(__name__)
 
 _TIMEOUT_SECONDS = 8
-
-
-def _mask_key(key: str) -> str:
-    """Mask an API key or cookie for display.
-
-    Returns first 8 + '...' + last 4 if key is at least 16 chars; otherwise
-    returns a generic placeholder so we never leak short secrets.
-    """
-    if len(key) >= 16:
-        return f"{key[:8]}...{key[-4:]}"
-    return "***configured***"
 
 
 _MAX_KEYS = 20
@@ -207,7 +197,7 @@ def _process_multi_key_results(
                     display_name=f"{display_name} #{idx}" if multi else display_name,
                     key_index=idx if multi else None,
                     key_configured=True,
-                    key_masked=_mask_key(_key),
+                    key_masked=mask_provider_key(_key),
                     fetched_at=_now(),
                     ok=False,
                     error="unexpected",
@@ -332,7 +322,7 @@ def _err(name: str, display_name: str, key: str, reason: str) -> ProviderQuotaRe
         name=name,
         display_name=display_name,
         key_configured=bool(key),
-        key_masked=_mask_key(key) if key else None,
+        key_masked=mask_provider_key(key) if key else None,
         fetched_at=_now(),
         ok=False,
         error=reason,

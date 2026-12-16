@@ -76,6 +76,7 @@ from serving.storage.two_factor import PostgresTwoFactorMixin
 from serving.storage.user_tags import PostgresUserTagsMixin, user_tags_join
 from serving.user_tags import tighten_identity
 from serving.utils.logging import get_logger
+from serving.utils.upstream_errors import mask_provider_key
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -6444,7 +6445,7 @@ class PostgresOperationalStore(
 
         if key_id is None:
             key_id = str(uuid.uuid4())
-        prefix = _mask_provider_key(api_key)
+        prefix = mask_provider_key(api_key)
         async with self._pool.acquire() as conn:
             await conn.execute(
                 "INSERT INTO provider_api_keys "
@@ -6892,17 +6893,6 @@ def _provider_definition_row(row: Any) -> ProviderDefinitionRow:
         updated_at=row["updated_at"],
         serves_without_key=bool(row["serves_without_key"]),
     )
-
-
-def _mask_provider_key(api_key: str) -> str:
-    """Mask an upstream provider API key for display.
-
-    Returns first 8 + "..." + last 4 when the key is long enough; otherwise
-    a generic placeholder so short secrets are never leaked.
-    """
-    if len(api_key) >= 16:
-        return f"{api_key[:8]}...{api_key[-4:]}"
-    return "***configured***"
 
 
 def _validated_min_role(min_role: str | None) -> str:

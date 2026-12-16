@@ -16,7 +16,6 @@ from serving.adapters.key_pool import KeyPool
 from serving.admin.provider_quotas import (
     _discover_env_keys,
     _discover_provider_keys,
-    _mask_key,
     _next_reset,
     _parse_iso,
     _process_multi_key_results,
@@ -29,6 +28,7 @@ from serving.admin.provider_quotas import (
 from serving.schemas_admin import ProviderQuotaResult, ProviderQuotaUsage
 from serving.servers.deps import AppServices, verify_admin_access
 from serving.servers.routers import admin as admin_router
+from serving.utils.upstream_errors import mask_provider_key
 
 
 @pytest.fixture(autouse=True)
@@ -51,7 +51,7 @@ def _result(
         name=name,
         display_name=display_name,
         key_configured=key is not None,
-        key_masked=_mask_key(key) if key else None,
+        key_masked=mask_provider_key(key) if key else None,
         fetched_at=datetime.now(UTC),
         ok=ok,
         error=error,
@@ -70,20 +70,6 @@ def _register_fake(name: str, display_name: str, results: list[ProviderQuotaResu
 
     register_quota_fetcher(name, display_name, fetch)
     return calls
-
-
-class TestMaskKey:
-    @pytest.mark.parametrize(
-        ("key", "masked"),
-        [
-            # >= 16 chars: first 8 + "..." + last 4
-            pytest.param("cpk_ab123456cccccccxyz9", "cpk_ab12...xyz9", id="long-key"),
-            pytest.param("0123456789abcdef", "01234567...cdef", id="exactly-16-chars"),
-            pytest.param("0123456789abcde", "***configured***", id="15-chars-placeholder"),
-        ],
-    )
-    def test_mask_key(self, key, masked):
-        assert _mask_key(key) == masked
 
 
 class TestParseIso:

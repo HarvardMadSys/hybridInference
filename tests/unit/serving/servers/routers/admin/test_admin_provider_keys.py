@@ -2943,7 +2943,7 @@ async def test_a_key_tier_change_is_confirmed_before_it_is_written(client, monke
     adapter = MagicMock()
     adapter._key_pool = pool
     dynamic_keys.register_adapter_for_provider("zai", adapter)
-    api_key = "sk-zai-confirm-cccccccccccc"
+    api_key = "sk-zai-confirm-cccccccccccccccccccc"
     add = await http.post(
         "/admin/provider-keys", json={"provider": "zai", "api_key": api_key}, headers=AUTH
     )

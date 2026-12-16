@@ -32,6 +32,24 @@ def one_line(value: str, limit: int = MAX_MESSAGE_CHARS) -> str:
     return text[:limit] if text else ""
 
 
+#: The shortest provider key :func:`mask_provider_key` shows any of. A key
+#: typed for a GPU server's ``--api-key`` may be short: a 16-character one shown
+#: as its first 8 and last 4 left 4 to guess.
+MASK_MIN_KEY_LENGTH = 32
+
+
+def mask_provider_key(api_key: str) -> str:
+    """An upstream provider key as Admin shows it and its rows and audit record it.
+
+    Its first 8 and last 4 characters when it has at least
+    :data:`MASK_MIN_KEY_LENGTH`, so that 20 or more stay hidden; otherwise
+    ``***configured***``.
+    """
+    if len(api_key) >= MASK_MIN_KEY_LENGTH:
+        return f"{api_key[:8]}...{api_key[-4:]}"
+    return "***configured***"
+
+
 def mask_secrets(text: str, secrets: Iterable[str | None]) -> str:
     """*text* with every non-empty secret in *secrets* replaced by ``***``, longest first.
 

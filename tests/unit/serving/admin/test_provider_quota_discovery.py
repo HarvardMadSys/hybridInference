@@ -127,12 +127,14 @@ async def test_disabled_keys_get_cards_that_never_show_the_key(settings):
 @pytest.mark.parametrize(
     ("key", "shown"),
     [
-        ("sk-0123456789abcdef", "sk-01234...cdef"),
-        ("short-secret", "***configured***"),  # never a prefix of a short secret
+        ("key-0123456789abcdef0123456789abc", "key-0123...9abc"),
+        # A short key, as typed for a GPU server's --api-key, shows none of
+        # itself: its first 8 and last 4 would leave 4 to guess.
+        ("0123456789abcdef", "***configured***"),
     ],
 )
 def test_a_key_is_only_ever_shown_masked(key, shown):
-    assert quotas._mask_key(key) == shown
+    assert quotas.mask_provider_key(key) == shown
     card = quotas._err("zai", "Z.ai", key, "boom")
     assert card.key_masked == shown and key not in repr(card)
 
