@@ -29,6 +29,7 @@ import aiohttp
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 
+from routing.backends import CloudBackend
 from routing.endpoint_health import failure_may_lose_prefix_cache
 from routing.endpoints import endpoint_id_for_adapter
 from routing.nimbus import NimbusRouter
@@ -749,15 +750,11 @@ def _routewise_router(services: MessagesServices, canonical: str) -> RouteWiseRo
     return router if isinstance(router, RouteWiseRouter) else None
 
 
-class _RouteWiseMessagesDispatcher:
-    """Translate ``/v1/messages`` calls onto a :class:`RouteWiseRouter`.
+class _RoutedMessagesDispatcher:
+    """Translate Messages for a RouteWise model or an OpenAI-compatible Nimbus cloud pool.
 
-    Used for online ``router: routewise`` models and ``NimbusRouter`` cloud
-    offloads when every candidate route in scope speaks the OpenAI protocol
-    (``native_format == "openai"``). RouteWise owns per-attempt health claims,
-    circuit-breaker recording, reservations, hedging, and pre-first-token
-    re-solve fallback internally; this wrapper supplies the Anthropic<->OpenAI
-    envelope and records the resulting ``_routing`` metadata into ``usage_sink``.
+    The router owns selection, health claims and fallback. This wrapper converts
+    the protocol and carries the actual serving endpoint's metadata to the log.
     """
 
     native_format = "openai"
@@ -765,7 +762,7 @@ class _RouteWiseMessagesDispatcher:
     def __init__(
         self,
         *,
-        router: RouteWiseRouter,
+        router: RouteWiseRouter | CloudBackend,
         canonical: str,
         representative_adapter: Any,
         modalities: frozenset[str],
@@ -797,6 +794,7 @@ class _RouteWiseMessagesDispatcher:
         oai_params["routing_options"] = RoutingRequestOptions(
             required_modalities=self.modalities,
             endpoint_scope=self.endpoint_scope,
+            affinity=not isinstance(self.router, CloudBackend),
         )
         return oai_messages, oai_params
 
@@ -808,7 +806,7 @@ class _RouteWiseMessagesDispatcher:
         usage_sink: dict[str, Any] | None = None,
         extra_headers: dict[str, str] | None = None,
     ) -> dict[str, Any]:
-        """Dispatch a non-streaming Messages call through ``RouteWiseRouter``."""
+        """Dispatch a non-streaming Messages call through the selected router."""
         del extra_headers
         oai_messages, oai_params = self._prepare_openai_call(
             body, request_id=request_id, stream=False
@@ -838,7 +836,7 @@ class _RouteWiseMessagesDispatcher:
         usage_sink: dict[str, Any] | None = None,
         extra_headers: dict[str, str] | None = None,
     ) -> AsyncGenerator[bytes, None]:
-        """Dispatch a streaming Messages call through ``RouteWiseRouter``."""
+        """Dispatch a streaming Messages call through the selected router."""
         del extra_headers
         oai_messages, oai_params = self._prepare_openai_call(
             body, request_id=request_id, stream=True
@@ -2208,7 +2206,7 @@ def _resolve_messages_log_routing(
     router_exec: Any,
     canonical: str,
     request_id: str,
-    routewise_dispatched: bool,
+    router_dispatched: bool,
 ) -> tuple[str, dict[str, str], dict[str, Any], float | None, RoutingInfo | None]:
     """Resolve ``(provider, pricing, metadata, upstream_cost_usd, routing_info)`` for logging."""
     if isinstance(raw_routing, dict) and raw_routing:
@@ -2218,7 +2216,7 @@ def _resolve_messages_log_routing(
         )
         provider = routing_info.provider or (
             fallback_adapter.config.provider
-            if not routewise_dispatched and fallback_adapter is not None
+            if not router_dispatched and fallback_adapter is not None
             else "router"
         )
         pricing: dict[str, str] | None = None
@@ -2232,7 +2230,7 @@ def _resolve_messages_log_routing(
                     if endpoint_id_for_adapter(cand_adapter) == routing_info.endpoint_id:
                         pricing = effective_pricing(cand_adapter.config)
                         break
-            if pricing is None and not routewise_dispatched and fallback_adapter is not None:
+            if pricing is None and not router_dispatched and fallback_adapter is not None:
                 pricing = effective_pricing(fallback_adapter.config)
         raw_cost = raw_routing.get("upstream_cost_usd")
         upstream_cost_usd = (
@@ -2246,7 +2244,7 @@ def _resolve_messages_log_routing(
         }
         return provider, pricing or {}, merged_metadata, upstream_cost_usd, routing_info
 
-    if routewise_dispatched:
+    if router_dispatched:
         stripped_metadata = {k: v for k, v in base_metadata.items() if k != "endpoint_id"}
         return "router", {}, stripped_metadata, None, None
     return (
@@ -3228,7 +3226,8 @@ async def execute_messages(
             request_id=request_id,
         )
     is_synthetic_probe = is_trusted_probe_headers(ctx.origin.headers, user_ctx)
-    routewise_dispatcher: _RouteWiseMessagesDispatcher | None = None
+    dispatcher: _RoutedMessagesDispatcher | None = None
+    observation_router: RouteWiseRouter | None = None
     nimbus = carry.nimbus if carry is not None else None
     if (
         nimbus is None
@@ -3296,8 +3295,8 @@ async def execute_messages(
                 # asked, or none could take it at all.
                 offload_reason = asked.offload
                 _log_offload(canonical, offload_reason, request_id)
-            cloud_rw = nimbus.cloud_routewise_router
-            if isinstance(cloud_rw, RouteWiseRouter) and asked.cloud:
+            cloud_pool = nimbus.cloud_backend
+            if cloud_pool is not None and asked.cloud:
                 cloud_candidates = [
                     entry[0]
                     for entry in _route.adapters
@@ -3313,8 +3312,9 @@ async def execute_messages(
                         return _messages_error(
                             exc.status_code, safe_detail_text(exc.detail, exc.status_code)
                         )
-                    routewise_dispatcher = _RouteWiseMessagesDispatcher(
-                        router=cloud_rw,
+                    observation_router = nimbus.cloud_routewise_router
+                    dispatcher = _RoutedMessagesDispatcher(
+                        router=cloud_pool,
                         canonical=canonical,
                         representative_adapter=chosen,
                         modalities=modalities,
@@ -3374,7 +3374,8 @@ async def execute_messages(
                     return _messages_error(
                         exc.status_code, safe_detail_text(exc.detail, exc.status_code)
                     )
-                routewise_dispatcher = _RouteWiseMessagesDispatcher(
+                observation_router = top_rw
+                dispatcher = _RoutedMessagesDispatcher(
                     router=top_rw,
                     canonical=canonical,
                     representative_adapter=adapter,
@@ -3445,8 +3446,8 @@ async def execute_messages(
         if services.dispatch is not None
         else router_exec.endpoint_health_registry
     )
-    owns_endpoint_lifecycle = routewise_dispatcher is None
-    dispatch_target: Any = routewise_dispatcher if routewise_dispatcher is not None else adapter
+    owns_endpoint_lifecycle = dispatcher is None
+    dispatch_target: Any = dispatcher if dispatcher is not None else adapter
     dispatch_endpoint_id = endpoint_id_for_adapter(adapter)
     dispatch_claim: Any = None
     if owns_endpoint_lifecycle:
@@ -3486,9 +3487,9 @@ async def execute_messages(
         scoped_eligible = [
             entry[0]
             for entry in router_exec.eligible_adapters(
-                canonical, endpoint_scope=routewise_dispatcher.endpoint_scope
+                canonical, endpoint_scope=dispatcher.endpoint_scope
             )
-            if adapter_supports_modalities(entry[0], routewise_dispatcher.modalities)
+            if adapter_supports_modalities(entry[0], dispatcher.modalities)
         ]
         if scoped_eligible:
             refusals = [_undeclared_mapped_effort(body, cand) for cand in scoped_eligible]
@@ -4107,7 +4108,7 @@ async def execute_messages(
                         router_exec=router_exec,
                         canonical=canonical,
                         request_id=request_id,
-                        routewise_dispatched=routewise_dispatcher is not None,
+                        router_dispatched=dispatcher is not None,
                     )
                     # A stream cut off before the upstream reported its usage
                     # bills the counts an adapter read so far, at least the
@@ -4202,7 +4203,7 @@ async def execute_messages(
                             charge=not stream_failed,
                         )
                     if (
-                        routewise_dispatcher is not None
+                        observation_router is not None
                         and not stream_cancelled
                         and not is_synthetic_probe
                         and ctx.shadow is None
@@ -4217,7 +4218,7 @@ async def execute_messages(
                     ):
                         _record_messages_routewise_observation(
                             completions_logger=completions_logger,
-                            routewise_router=routewise_dispatcher.router,
+                            routewise_router=observation_router,
                             canonical=canonical,
                             routing=routing_info if routing_info is not None else raw_routing,
                             request_id=request_id,
@@ -4281,17 +4282,17 @@ async def execute_messages(
             router_exec=router_exec,
             canonical=canonical,
             request_id=request_id,
-            routewise_dispatched=routewise_dispatcher is not None,
+            router_dispatched=dispatcher is not None,
         )
         if (
             observe
-            and routewise_dispatcher is not None
+            and observation_router is not None
             and not is_synthetic_probe
             and ctx.shadow is None
         ):
             _record_messages_routewise_observation(
                 completions_logger=completions_logger,
-                routewise_router=routewise_dispatcher.router,
+                routewise_router=observation_router,
                 canonical=canonical,
                 routing=err_routing_info if err_routing_info is not None else raw_routing,
                 request_id=request_id,
@@ -4420,7 +4421,7 @@ async def execute_messages(
         error_message = unsupported_modality_refusal(
             asked_model, exc.modalities, request_id
         ).message
-        logger.warning(f"[{request_id}] RouteWise messages() refused: {operator_safe_error(exc)}")
+        logger.warning(f"[{request_id}] Routed messages() refused: {operator_safe_error(exc)}")
         _log_and_observe_ns_failure(
             exc,
             status_code=400,
@@ -4431,9 +4432,7 @@ async def execute_messages(
         return _messages_error(400, error_message, error_type="invalid_request_error")
     except (AllCircuitsOpenError, TargetUnavailableError) as exc:
         error_message = no_route_refusal(asked_model, request_id).message
-        logger.warning(
-            f"[{request_id}] RouteWise messages() unavailable: {operator_safe_error(exc)}"
-        )
+        logger.warning(f"[{request_id}] Routed messages() unavailable: {operator_safe_error(exc)}")
         _log_and_observe_ns_failure(
             exc,
             status_code=503,
@@ -4498,7 +4497,7 @@ async def execute_messages(
                 router_exec=router_exec,
                 canonical=canonical,
                 request_id=request_id,
-                routewise_dispatched=routewise_dispatcher is not None,
+                router_dispatched=dispatcher is not None,
             )
             _finalize_cancelled_message(
                 sent=dispatch.sent,
@@ -4562,7 +4561,7 @@ async def execute_messages(
         router_exec=router_exec,
         canonical=canonical,
         request_id=request_id,
-        routewise_dispatched=routewise_dispatcher is not None,
+        router_dispatched=dispatcher is not None,
     )
     if log_store:
         _schedule_log_store_task(
@@ -4584,10 +4583,10 @@ async def execute_messages(
             user_id=user_ctx.get("user_id"),
             completions_logger=completions_logger,
         )
-    if routewise_dispatcher is not None and not is_synthetic_probe and ctx.shadow is None:
+    if observation_router is not None and not is_synthetic_probe and ctx.shadow is None:
         _record_messages_routewise_observation(
             completions_logger=completions_logger,
-            routewise_router=routewise_dispatcher.router,
+            routewise_router=observation_router,
             canonical=canonical,
             routing=routing_info if routing_info is not None else raw_routing,
             request_id=request_id,

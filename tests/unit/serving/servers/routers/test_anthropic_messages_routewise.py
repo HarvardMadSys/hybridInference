@@ -418,10 +418,11 @@ async def test_messages_fixed_openrouter_baseline_logs_upstream_cost_and_provide
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
-async def test_messages_nimbus_offload_dispatches_through_cloud_routewise(
-    monkeypatch, stream: bool
+@pytest.mark.parametrize("strategy", ["routewise", "fixed", "fixed_fallback"])
+async def test_messages_nimbus_offload_dispatches_through_cloud_pool(
+    monkeypatch, stream: bool, strategy: str
 ) -> None:
-    """Declined Nimbus /v1/messages requests dispatch through cloud_routewise_router."""
+    """Declined Nimbus /v1/messages requests use the configured cloud pool, including pre-token fallback."""
     monkeypatch.setenv("USER_AUTH_ENABLED", "0")
     local = _LocalNimbusDecliningAdapter()
     expensive, exp_calls = _make_or_adapter(
@@ -432,6 +433,7 @@ async def test_messages_nimbus_offload_dispatches_through_cloud_routewise(
         served_subprovider="ExpensiveCloud",
         upstream_cost=0.002,
         reply_text="cloud-expensive",
+        fail_status=503 if strategy == "fixed_fallback" else None,
     )
     cheap, cheap_calls = _make_or_adapter(
         endpoint_id=f"{MODEL}:openrouter:cheap",
@@ -443,14 +445,18 @@ async def test_messages_nimbus_offload_dispatches_through_cloud_routewise(
         reply_text="cloud-cheap",
     )
     table = FixedRouter()
-    table.register_route(MODEL, [(local, 1.0), (expensive, 1.0), (cheap, 1.0)])
+    # A deterministic draw selects the heavier route in either ordering of weights.
+    if strategy != "routewise":
+        monkeypatch.setattr("routing.routers.random.random", lambda: 0.5)
+    weights = {"routewise": (1, 1), "fixed": (1, 99), "fixed_fallback": (99, 1)}[strategy]
+    table.register_route(MODEL, [(local, 1.0), (expensive, weights[0]), (cheap, weights[1])])
     registry = ModelRouterRegistry(
         {
             MODEL: {
                 "router": "nimbus",
                 "router_params": {
                     "cloud_ttft": {"fixed_ms": 400, "per_input_token_ms": 0.1},
-                    "routewise": {"budget_alpha": 0.0},
+                    **({"routewise": {"budget_alpha": 0.0}} if strategy == "routewise" else {}),
                 },
             }
         },
@@ -479,13 +485,17 @@ async def test_messages_nimbus_offload_dispatches_through_cloud_routewise(
         await nimbus_router.stop()
 
     assert local.calls == 1
-    assert exp_calls["count"] == 0
+    assert exp_calls["count"] == int(strategy == "fixed_fallback")
     assert cheap_calls["count"] == 1
     row = log_store.log_request.call_args.kwargs
     assert row["metadata"]["offload"] == "declined_at_cutoff"
     assert row["metadata"]["openrouter_provider"] == "DeepInfra"
-    assert row["metadata"]["routewise"]["final_endpoint"] == f"{MODEL}:openrouter:cheap"
     assert row["upstream_cost_usd"] == pytest.approx(0.000073)
+    if strategy != "routewise":
+        assert nimbus_router.cloud_routewise_router is None
+        assert "routewise" not in row["metadata"]
+        return
+    assert row["metadata"]["routewise"]["final_endpoint"] == f"{MODEL}:openrouter:cheap"
     cloud_rw = nimbus_router.cloud_routewise_router
     assert cloud_rw is not None
     cloud_profile = cloud_rw._latency_profiles[f"{MODEL}:openrouter:cheap"]

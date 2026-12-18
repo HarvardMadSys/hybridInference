@@ -432,6 +432,11 @@ class NimbusRouter:
         return self._params.routewise is not None
 
     @property
+    def cloud_backend(self) -> CloudBackend | None:
+        """Return the scoped pool for surfaces that handle local admission themselves."""
+        return self._cloud
+
+    @property
     def cloud_routewise_router(self) -> RouteWiseRouter | None:
         """Return the attached RouteWise router for settings and probes, if any."""
         return self._cloud.router if isinstance(self._cloud, RouteWiseCloudBackend) else None
