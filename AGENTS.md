@@ -65,6 +65,24 @@ switching to an older branch, run `make test-db-local-reset`.
   write its credentials here. Documentation and skill changes need content and
   link checks, not a deployment.
 
+### Nimbus and RouteWise algorithms
+
+Humans direct changes to Nimbus and RouteWise routing algorithms. During
+automated reviews, audits, or cleanup, report potential optimizations and
+suggest an experiment. Leave the policy unchanged unless a human explicitly
+requests or approves that specific change. This includes admission and offload
+rules, scoring, cost models, hedging, and the estimates or thresholds they use,
+even when the change lives in a gateway adapter or configuration default.
+Compare a proposed optimization against the existing policy on the same
+workload and record the tradeoffs before adopting it.
+
+Agents may fix implementation bugs that violate the existing design. For
+example, measure a backup's TTFT from its own dispatch and keep total
+generation time out of TTFT samples. Add a regression test that demonstrates
+the violated rule. Introducing a prompt-length model to change when a hedge
+fires is a policy change. If the intended rule is unclear, report the ambiguity
+and leave the decision to a human.
+
 ## 6. Project-specific knowledge
 
 ### 6.1 Architecture in one diagram
