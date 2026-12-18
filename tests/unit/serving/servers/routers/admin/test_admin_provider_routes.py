@@ -2634,7 +2634,10 @@ async def test_post_provider_route_candidate_rejects_resource_route_for_fixed_mo
     )
 
     assert response.status_code == 422, response.text
-    assert response.json()["detail"] == "concurrency routes require routewise or nimbus strategy"
+    assert (
+        response.json()["detail"]
+        == "concurrency routes require routewise strategy (or nimbus with router_params.routewise)"
+    )
     op_store.upsert_provider_route_candidate.assert_not_awaited()
     verify_mock.assert_not_awaited()
 
@@ -3432,7 +3435,10 @@ async def test_post_provider_route_model_rejects_resource_route_for_fixed_strate
     )
 
     assert response.status_code == 422, response.text
-    assert response.json()["detail"] == "concurrency routes require routewise or nimbus strategy"
+    assert (
+        response.json()["detail"]
+        == "concurrency routes require routewise strategy (or nimbus with router_params.routewise)"
+    )
     op_store.upsert_provider_route_candidate.assert_not_awaited()
     verify_mock.assert_not_awaited()
 

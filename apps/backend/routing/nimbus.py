@@ -187,6 +187,17 @@ def _asks_for_json(params: Mapping[str, Any]) -> bool:
     )
 
 
+def _provider_type(adapter: Any) -> str:
+    """Use the same precedence as Admin for routes carrying legacy metadata."""
+    config = adapter.config
+    metadata = getattr(config, "route_metadata", None) or {}
+    return (
+        str(getattr(config, "provider_type", None) or metadata.get("provider_type") or "on_demand")
+        .strip()
+        .lower()
+    )
+
+
 def _fits_window(adapter: Any, prompt_tokens: int) -> bool:
     """Whether a prompt of the estimated length fits the route's configured window.
 
@@ -564,9 +575,7 @@ class NimbusRouter:
                     f"route {endpoint} declares admission and input other than text "
                     f"({sorted(modalities - {'text'})}), which the process does not serve"
                 )
-            provider_type = getattr(adapter.config, "provider_type", "on_demand") or "on_demand"
-            if isinstance(provider_type, str):
-                provider_type = provider_type.strip().lower()
+            provider_type = _provider_type(adapter)
             if provider_type in ("quota", "concurrency"):
                 problems.append(
                     f"route {endpoint} declares admission and provider_type {provider_type!r}: "
@@ -574,9 +583,7 @@ class NimbusRouter:
                 )
         for adapter in others:
             endpoint = endpoint_id_for_adapter(adapter)
-            provider_type = getattr(adapter.config, "provider_type", None)
-            if isinstance(provider_type, str):
-                provider_type = provider_type.strip().lower()
+            provider_type = _provider_type(adapter)
             if not self.uses_cloud_routewise and provider_type in ("quota", "concurrency"):
                 problems.append(
                     f"route {endpoint} declares provider_type {provider_type!r}, "
@@ -617,11 +624,7 @@ class NimbusRouter:
             if not self._declares(adapter)
             and not self._self_hosted(adapter)
             and (
-                self.uses_cloud_routewise
-                or not isinstance(
-                    provider_type := getattr(adapter.config, "provider_type", None), str
-                )
-                or provider_type.strip().lower() not in ("quota", "concurrency")
+                self.uses_cloud_routewise or _provider_type(adapter) not in ("quota", "concurrency")
             )
         )
 

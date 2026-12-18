@@ -3058,7 +3058,7 @@ def _validate_route_type_for_strategy(
         )
     raise HTTPException(
         status_code=422,
-        detail=f"{route_type} routes require routewise or nimbus strategy",
+        detail=f"{route_type} routes require routewise strategy (or nimbus with router_params.routewise)",
     )
 
 

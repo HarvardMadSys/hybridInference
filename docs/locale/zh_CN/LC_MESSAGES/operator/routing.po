@@ -1209,18 +1209,9 @@ msgstr ""
 
 #: ../operator/routing.md:444
 msgid ""
-"`/v1/messages` follows the same admission plan. Without RouteWise, it "
-"picks the first eligible cloud route in route order, as standalone "
-"`fixed` does. When RouteWise is "
-"enabled, it selects the cloud endpoint if all eligible cloud routes speak"
-" the OpenAI protocol. Native Anthropic routes (`kind: anthropic`) keep "
-"direct adapter selection to preserve their blocks. The admission process "
-"sets the first-token budget and cutoff margin."
+"`/v1/messages` follows the same admission plan. When all eligible cloud routes speak the OpenAI protocol, Fixed selects by weight and handles fallback, or RouteWise selects the endpoint if enabled. If the pool includes a native Anthropic route (`kind: anthropic`), Messages keeps direct adapter selection to preserve native content blocks. The admission process sets the first-token budget and cutoff margin."
 msgstr ""
-"`/v1/messages` 沿用相同的准入方案。未启用 RouteWise 时，它与单独使用 `fixed` 时一样，"
-"按路由顺序选择第一条符合条件的云端路由。启用 RouteWise 后，如果所有候选云端路由都使用 OpenAI 协议，就由 "
-"RouteWise 选择云端端点。原生 Anthropic 路由（`kind: anthropic`）仍直接选择适配器，以便原样透传内容块。首 "
-"token 时间预算和截止时间余量由准入进程设置。"
+"`/v1/messages` 沿用相同的准入方案。如果所有符合条件的云端路由都使用 OpenAI 协议，默认由 Fixed 按权重选择端点并处理失败回退。启用 RouteWise 后，由 RouteWise 选择端点。如果候选池中包含原生 Anthropic 路由（`kind: anthropic`），Messages 会直接选择适配器，以保留原生内容块。首 token 时间预算和截止时间余量由准入进程设置。"
 
 #: ../operator/routing.md:450
 msgid "The router validates the following requirements at startup."

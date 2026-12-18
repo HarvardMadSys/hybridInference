@@ -441,12 +441,12 @@ To keep using **RouteWise** on an existing Nimbus model, set the key to
 which also supports `quota` and `concurrency` cloud routes, hedging, probes
 and RouteWise settings in Admin.
 
-`/v1/messages` follows the same admission plan. Without RouteWise, it picks
-the first eligible cloud route in route order, as standalone `fixed` does.
-When RouteWise is enabled, it selects the cloud endpoint if all eligible
-cloud routes speak the OpenAI protocol. Native Anthropic routes
-(`kind: anthropic`) keep direct adapter selection to preserve their blocks.
-The admission process sets the first-token budget and cutoff margin.
+`/v1/messages` follows the same admission plan. When all eligible cloud routes
+speak the OpenAI protocol, Fixed selects by weight and handles fallback, or
+RouteWise selects the endpoint if enabled. If the pool includes a native
+Anthropic route (`kind: anthropic`), Messages keeps direct adapter selection
+to preserve native content blocks. The admission process sets the first-token
+budget and cutoff margin.
 
 The router validates the following requirements at startup.
 

@@ -1044,10 +1044,17 @@ async def test_uncalibrated_quota_only_cloud_pool_does_not_block_local_nimbus_st
         await router.stop()
 
 
+@pytest.mark.parametrize("metadata_only", [False, True])
 @pytest.mark.parametrize("provider_type", ["quota", "concurrency"])
-async def test_fixed_cloud_rejects_resource_routes_and_excludes_them_after_refresh(provider_type):
+async def test_fixed_cloud_rejects_resource_routes_and_excludes_them_after_refresh(
+    provider_type, metadata_only
+):
     process = _Process(answer_with=_declined())
     resource = _Cloud(endpoint_id="limited", provider_type=provider_type)
+    if metadata_only:
+        resource.config.provider_type = ""
+        resource.config.route_metadata = {"provider_type": provider_type}
+
     with pytest.raises(
         NimbusRoutingError, match=rf"limited.*{provider_type}.*router_params.routewise"
     ):
@@ -1067,14 +1074,21 @@ async def test_fixed_cloud_rejects_resource_routes_and_excludes_them_after_refre
     assert (process.calls, resource.calls, cloud.calls) == (1, 0, 1)
 
 
+@pytest.mark.parametrize("metadata_only", [False, True])
 @pytest.mark.parametrize("provider_type", ["quota", "concurrency"])
-def test_route_problems_rejects_resource_provider_type_on_admission_route(provider_type):
+def test_route_problems_rejects_resource_provider_type_on_admission_route(
+    provider_type, metadata_only
+):
     extra = (
         {"quota": {"limit": 10}, "quota_source": {"provider": "local", "usage_label": "q"}}
         if provider_type == "quota"
         else {"concurrency": {"limit": 2}}
     )
     process = _Process(provider_type=provider_type, **extra)
+    if metadata_only:
+        process.config.provider_type = ""
+        process.config.route_metadata = {"provider_type": provider_type}
+
     cloud = _Cloud()
     router = build_router("nimbus", {"cloud_ttft": CLOUD_TTFT})
     with pytest.raises(NimbusRoutingError, match="cannot use quota or concurrency"):
