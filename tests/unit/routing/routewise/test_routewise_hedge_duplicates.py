@@ -1,10 +1,5 @@
-"""A hedge is not sent where the backup can only repeat the primary's work.
+"""RouteWise uses empirical TTFTs for hedging and bounds request refusals.
 
-- A long prompt is slow on every endpoint, because prefill grows with it. The
-  hedge timing read the window's TTFTs, which describe ordinary prompts, so a
-  long prompt that was merely prefilling looked stuck at every checkpoint and a
-  backup prefilled the whole prompt again -- both legs billed upstream, the
-  user billed once.
 - A primary that refused the request as malformed (FixedRouter's request
   refusals) or as too long for its window started a backup at once, which
   refused it again.
@@ -24,7 +19,6 @@ from typing import Any
 import pytest
 
 from routing.routewise.config import RouteWiseConfig
-from routing.routewise.latency import PREFILL_FIT_MIN_SAMPLES, ProviderProfile
 from routing.routewise.router import RouteWiseRouter
 from tests.fixtures.routewise import _FakeRouteTable, _make_adapter
 
@@ -37,87 +31,6 @@ class _Status(RuntimeError):
 
 def _content(text: str) -> str:
     return "data: " + json.dumps({"choices": [{"delta": {"content": text}}]}) + "\n\n"
-
-
-# ---------------------------------------------------------------------------
-# The prefill model
-# ---------------------------------------------------------------------------
-
-
-def _linear_profile(slope_sec_per_ktok: float = 0.01, base_ms: float = 20.0) -> ProviderProfile:
-    profile = ProviderProfile(endpoint_id="ep", window_sec=10_000.0)
-    for i in range(100):
-        prompt = 1000 + (i % 10) * 1000  # 1k .. 10k tokens, mean 5.5k
-        profile.record(100.0, base_ms + slope_sec_per_ktok * 1000.0 * prompt / 1000.0, None, prompt)
-    return profile
-
-
-@pytest.mark.unit
-def test_the_prefill_model_recovers_the_slope():
-    profile = _linear_profile(slope_sec_per_ktok=0.01)
-
-    # 100k tokens is 94.5k above the window's mean, at 10 ms per thousand.
-    assert profile.expected_extra_ttft_sec(100_000, 100.0) == pytest.approx(0.945)
-    # Not longer than usual: nothing to expect.
-    assert profile.expected_extra_ttft_sec(5_000, 100.0) == 0.0
-    assert profile.expected_extra_ttft_sec(0, 100.0) == 0.0
-
-
-@pytest.mark.unit
-def test_no_prefill_model_without_evidence_for_one():
-    unknown_size = ProviderProfile(endpoint_id="ep", window_sec=10_000.0)
-    same_size = ProviderProfile(endpoint_id="ep", window_sec=10_000.0)
-    too_few = ProviderProfile(endpoint_id="ep", window_sec=10_000.0)
-    falling = ProviderProfile(endpoint_id="ep", window_sec=10_000.0)
-    for i in range(100):
-        unknown_size.record(100.0, 50.0 + i)
-        same_size.record(100.0, 50.0 + i, None, 2000)
-        falling.record(100.0, 500.0 - (i % 10) * 10.0, None, 1000 + (i % 10) * 1000)
-    for i in range(PREFILL_FIT_MIN_SAMPLES - 1):
-        too_few.record(100.0, 20.0 + i * 10.0, None, 1000 + i * 1000)
-
-    for profile in (unknown_size, same_size, too_few, falling):
-        assert profile.expected_extra_ttft_sec(1_000_000, 100.0) == 0.0
-
-
-@pytest.mark.unit
-def test_the_prefill_model_follows_the_window():
-    profile = _linear_profile()
-    assert profile.expected_extra_ttft_sec(100_000, 100.0) > 0.0
-
-    assert profile.expected_extra_ttft_sec(100_000, 100.0 + 20_000.0) == 0.0
-    assert profile._fit_n == 0
-    assert profile._fit_sum_kk == 0.0
-
-
-@pytest.mark.unit
-def test_live_and_replayed_samples_carry_their_prompt_size():
-    a = _make_adapter(endpoint_id="m:a")
-    table = _FakeRouteTable()
-    table.add("m", [(a, 1.0)])
-    router = RouteWiseRouter(route_table=table, config=RouteWiseConfig())
-    now = time.time()
-
-    router.bootstrap_from_log_rows(
-        [
-            {
-                "timestamp": now,
-                "model_id": "m",
-                "endpoint_id": "m:a",
-                "status_code": 200,
-                "ttft_ms": 300,
-                "prompt_tokens": 4000,
-            }
-        ],
-        include_envelope=False,
-    )
-
-    assert router._latency_profiles["m:a"]._events[-1][3] == 4000
-
-
-# ---------------------------------------------------------------------------
-# Long prompts
-# ---------------------------------------------------------------------------
 
 
 def _hedging_router(seen: dict[str, list[int]]) -> tuple[RouteWiseRouter, Any, Any]:
@@ -146,29 +59,55 @@ def _hedging_router(seen: dict[str, list[int]]) -> tuple[RouteWiseRouter, Any, A
             latency_slo_sec=0.4,
         ),
     )
+    # Correlated history would cause a prompt-length regression to shift
+    # both distributions. The empirical TTFTs range from 22 to 40 ms.
     now = time.time()
-    for endpoint in ("m:a", "m:b"):
-        for i in range(200):
-            # Ordinary prompts of 1k to 10k tokens: 20 ms plus 2 ms per
-            # thousand tokens of prefill.
-            prompt = 1000 + (i % 10) * 1000
-            router._latency_profiles[endpoint].record(now, 20.0 + 2.0 * prompt / 1000, None, prompt)
+    router.bootstrap_from_log_rows(
+        [
+            {
+                "timestamp": now,
+                "model_id": "m",
+                "endpoint_id": endpoint,
+                "status_code": 200,
+                "ttft_ms": 20 + 2 * k,
+                "prompt_tokens": 1000 * k,
+            }
+            for endpoint in ("m:a", "m:b")
+            for _ in range(10)
+            for k in range(1, 11)
+        ],
+        include_envelope=False,
+    )
     return router, a, b
 
 
 @pytest.mark.unit
-async def test_a_long_prompt_is_not_prefilled_twice():
-    seen: dict[str, list[int]] = {"m:a": [], "m:b": []}
-    router, _a, _b = _hedging_router(seen)
-    # About 400k tokens: some 0.8 s of expected extra prefill on either leg,
-    # well past the 0.4 s SLO, so a backup could not beat the primary.
-    long_prompt = [{"role": "user", "content": "word " * 400_000}]
-
-    chunks = [chunk async for chunk in router.stream_chat_completion("m", long_prompt)]
-
-    assert '"content": "m:a"' in "".join(chunks)
-    assert len(seen["m:a"]) == 1
-    assert seen["m:b"] == []
+@pytest.mark.parametrize("prompt_tokens", [5_000, 100_000, 400_000])
+def test_hedge_uses_empirical_ttft_at_every_prompt_length(prompt_tokens):
+    router, _a, _b = _hedging_router({"m:a": [], "m:b": []})
+    context = {"prompt_tokens": prompt_tokens, "params": {}, "messages": []}
+    decision = router._select_decision("m", context)
+    try:
+        assert decision.metadata["selected_endpoint"] == "m:a"
+        adapter = decision.adapter
+        now = time.time()
+        for elapsed in adapter.hedge_checkpoints_sec:
+            dispatch = adapter.checkpoint_backup_selector(elapsed, now)
+            if dispatch is None:
+                continue
+            try:
+                # At 360 ms, the entire backup distribution still fits in
+                # the remaining 40 ms. The next checkpoint misses the target.
+                assert elapsed == pytest.approx(0.36)
+                assert dispatch.backup.config.endpoint_id == "m:b"
+                assert dispatch.success_probability == pytest.approx(1.0)
+            finally:
+                dispatch.release()
+            break
+        else:
+            pytest.fail("No feasible hedge was dispatched")
+    finally:
+        decision.release()
 
 
 @pytest.mark.unit

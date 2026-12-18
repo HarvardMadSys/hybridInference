@@ -54,9 +54,9 @@ class TestProviderProfile:
 
 def _scan_summaries(profile: ProviderProfile) -> tuple[int, int, float]:
     """Recompute (successes, errors, success TTFT sum) by scanning the window."""
-    successes = sum(1 for _ts, ttft, err, _p in profile._events if err is None and ttft > 0)
-    errors = sum(1 for _ts, _ttft, err, _p in profile._events if err is not None)
-    total_ms = sum(ttft for _ts, ttft, err, _p in profile._events if err is None and ttft > 0)
+    successes = sum(1 for _ts, ttft, err in profile._events if err is None and ttft > 0)
+    errors = sum(1 for _ts, _ttft, err in profile._events if err is not None)
+    total_ms = sum(ttft for _ts, ttft, err in profile._events if err is None and ttft > 0)
     return successes, errors, total_ms
 
 
@@ -116,7 +116,7 @@ class TestProviderProfileRunningAggregates:
 
         now = 119.0
         successes, errors, total_ms = _scan_summaries_after_prune(profile, now)
-        untimed = sum(1 for _ts, ttft, err, _p in profile._events if err is None and ttft <= 0)
+        untimed = sum(1 for _ts, ttft, err in profile._events if err is None and ttft <= 0)
         assert untimed > 0
         assert profile.sample_count(now) == successes
         assert profile.total_count(now) == successes + errors
