@@ -46,6 +46,7 @@ from serving.observability import alert_runtime
 from serving.observability.alert_history import runtime as alert_history_runtime
 from serving.observability.alerts import flush_settling, redact_webhook_urls
 from serving.servers.routewise_compat import (
+    ROUTEWISE_AVAILABLE,
     EnvelopeNotCalibratedError,
     RouteWiseRouter,
     RouteWiseSettingsResolver,
@@ -155,10 +156,18 @@ def _collect_routewise_routers(
             continue
         owner = model_router_registry.get_router(info.model_id)
         routewise_router = routewise_router_for(owner)
-        if routewise_router is None or not isinstance(owner, ManagedRouter):
+        if not isinstance(owner, ManagedRouter) or (
+            routewise_router is None
+            and (strategy == "routewise" or getattr(owner, "uses_cloud_routewise", False))
+        ):
             raise _RouteWiseRouterTypeError(
                 f"{strategy} strategy returned {type(owner).__name__} for model {info.model_id!r}"
             )
+        if id(owner) not in managed_ids:
+            managed_routers.append(owner)
+            managed_ids.add(id(owner))
+        if routewise_router is None:
+            continue
         model_ids_by_router.setdefault(id(routewise_router), set()).update(
             [info.model_id, *info.aliases]
         )
@@ -171,9 +180,6 @@ def _collect_routewise_routers(
                 overrides[donor_id] = info.model_id
         if all(id(existing) != id(routewise_router) for existing in routewise_routers):
             routewise_routers.append(routewise_router)
-        if id(owner) not in managed_ids:
-            managed_routers.append(owner)
-            managed_ids.add(id(owner))
     return routewise_routers, model_ids_by_router, donor_overrides_by_router
 
 
@@ -1897,7 +1903,7 @@ async def initialize() -> AppServices:
     offload_route_refresh_task = None
     experiment_resolver: ExperimentResolver | None = None
     experiment_refresh_task = None
-    if operational_store is not None:
+    if operational_store is not None and ROUTEWISE_AVAILABLE:
         try:
             routewise_settings_resolver = RouteWiseSettingsResolver(
                 operational_store,
@@ -1914,6 +1920,7 @@ async def initialize() -> AppServices:
             logger.info("Per-model RouteWise settings resolver initialized")
         except Exception as exc:
             logger.warning(f"Per-model RouteWise settings initialization failed: {exc}")
+    if operational_store is not None:
         try:
             model_visibility_resolver = ModelVisibilityResolver(operational_store)
             logger.info("Model visibility resolver initialized")

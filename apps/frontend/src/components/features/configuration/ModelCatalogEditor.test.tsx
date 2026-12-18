@@ -339,6 +339,43 @@ describe('the model catalog editor', () => {
     expect(draftDocument().models[2].router).toBe('fixed');
   });
 
+  it('selects the Nimbus remote router without discarding the cloud timing fields', () => {
+    renderCatalog();
+    const a = card('chat-a');
+    expect(a.queryByLabelText('Remote router')).not.toBeInTheDocument();
+    chooseValue(a.getByLabelText('Router'), 'nimbus');
+    type(a, 'Cloud TTFT fixed (ms)', '250');
+    const remote = a.getByLabelText('Remote router');
+    expect(remote).toHaveTextContent('fixed');
+    chooseValue(remote, 'routewise');
+    expect(draftDocument().models[0].router_params).toEqual({
+      cloud_ttft: { fixed_ms: 250 },
+      routewise: {},
+    });
+    chooseValue(remote, 'fixed');
+    expect(draftDocument().models[0].router_params).toEqual({ cloud_ttft: { fixed_ms: 250 } });
+    chooseValue(a.getByLabelText('Router'), 'fixed');
+    expect(a.queryByLabelText('Remote router')).not.toBeInTheDocument();
+  });
+
+  it('clears invalid Advanced JSON when switching the Nimbus remote router so Save can proceed', () => {
+    renderCatalog();
+    const a = card('chat-a');
+    chooseValue(a.getByLabelText('Router'), 'nimbus');
+    type(a, 'Cloud TTFT fixed (ms)', '250');
+    type(a, 'Cloud TTFT per token (ms)', '0.04');
+    chooseValue(a.getAllByLabelText('Admission')[0], 'nimbus');
+    fireEvent.click(a.getByRole('button', { name: /Advanced/ }));
+    type(a, 'Other model settings as JSON', '{');
+    expect(latest).toMatchObject({ error: expect.stringContaining('Advanced JSON') });
+
+    chooseValue(a.getByLabelText('Remote router'), 'routewise');
+    expect(buildPatch([catalogEntry()], { MODEL_CATALOG: latest! })).toEqual({
+      values: { MODEL_CATALOG: expect.any(String) },
+      errors: {},
+    });
+  });
+
   it('edits Nimbus router fields, route admission, reshapes RouteWise params, and clears errors on switch', () => {
     const withRoutewiseParams = {
       models: [
@@ -355,6 +392,7 @@ describe('the model catalog editor', () => {
 
     // Switching routewise -> nimbus nests RouteWise params, reveals Nimbus inputs, and flags missing config.
     chooseValue(a.getByLabelText('Router'), 'nimbus');
+    expect(a.getByLabelText('Remote router')).toHaveTextContent('routewise');
     expect(a.getByLabelText('Cloud TTFT fixed (ms)')).toBeInTheDocument();
     expect(a.getByLabelText('Cloud TTFT per token (ms)')).toBeInTheDocument();
     expect(a.getByLabelText('Cloud max input tokens')).toBeInTheDocument();

@@ -97,9 +97,8 @@ is their agreed contract, with the opt-in wiring and deferred work. The rules:
   and `RouteWiseRouter` are peer implementations that both select across local
   and cloud candidates. `NimbusRouter` ([nimbus.py](apps/backend/routing/nimbus.py))
   sits beside them: an admission process next to the engine takes or declines
-  each request. A model-specific RouteWise router selects the cloud endpoint
-  for chat completions that Nimbus offloads. A future
-  Greedy router belongs there too.
+  each request. The model's remote pool handles offloads. A future Greedy
+  router belongs there too.
   Each owns its routing, retry and feedback flow: do not force one shared
   execution loop on every strategy, and RouteWise needs no separate
   `RouteWisePolicy`.
@@ -131,8 +130,13 @@ is their agreed contract, with the opt-in wiring and deferred work. The rules:
   reservations, re-solving, hedging, learning and lifecycle, with
   `llm_routewise.core` for algorithm primitives. Do not force it through the
   composition router, a Fixed domain split or a cloud-only pool.
-  Nimbus owns a `RouteWiseCloudBackend` and manages its inner router's lifecycle.
-  Admin uses that inner router for cloud settings, resource limits and probes.
+- For `router: nimbus`, omitting `router_params.routewise` or setting it to
+  `null` selects `FixedCloudBackend`. It uses the shared `FixedRouter` to pick
+  among `on_demand` cloud routes by weight and creates no RouteWise instance.
+  An object (including `{}`) selects `RouteWiseCloudBackend`. Nimbus then
+  manages the model's cloud `RouteWiseRouter`, which supports `quota` and
+  `concurrency` routes, hedging, probes and RouteWise settings in Admin.
+  Admission routes always use `on_demand`.
 - Local/cloud ownership is independent of the `provider_type` values
   `on_demand`, `quota` and `concurrency`; an explicitly configured local GPU
   deployment can be a concurrency candidate. Do not recreate capacity pools per

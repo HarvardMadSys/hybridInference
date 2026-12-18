@@ -168,7 +168,7 @@ class _HangingManagedTestRouter(_ManagedTestRouter):
         await asyncio.Event().wait()
 
 
-def _register_nimbus_model(client, route_table):
+def _register_nimbus_model(client, route_table, **router_params):
     services = client.app.state.services
     model_id = "catalog/demo"
     engine, cloud = [
@@ -188,13 +188,207 @@ def _register_nimbus_model(client, route_table):
         models_config={
             model_id: {
                 "router": "nimbus",
-                "router_params": {"cloud_ttft": {"fixed_ms": 100, "per_input_token_ms": 0.1}},
+                "router_params": {
+                    "cloud_ttft": {"fixed_ms": 100, "per_input_token_ms": 0.1},
+                    **router_params,
+                },
             },
         },
         shared_fixed_router=route_table,
     )
     services.model_router_registry = registry
     return model_id
+
+
+def _resource_candidate(route_type, provider):
+    return {
+        "capabilities": RUNTIME_CAPABILITIES,
+        "route_type": route_type,
+        f"{route_type}_limit": 10,
+        "upstream_provider": provider,
+        "base_url": provider_routes._target_for_provider(provider).default_base_url,
+        "provider_model_id": "demo",
+    }
+
+
+@pytest.mark.parametrize(
+    ("route_type", "provider"), [("quota", "chutes"), ("concurrency", "featherless")]
+)
+async def test_nimbus_fixed_remote_rejects_resource_candidates(admin_client, route_type, provider):
+    client, op_store, route_table, _, verify = admin_client
+    services = client.app.state.services
+    model_id = _register_nimbus_model(client, route_table)
+    owner = services.model_router_registry.get_router(model_id)
+    await provider_routes._start_restored_routewise_routers(services)
+    try:
+        assert owner.cloud_routewise_router is None
+        assert services.managed_routers == [owner]
+        assert await owner.start() is False
+        listed = (
+            await client.get(f"/admin/routing/provider-routes/{model_id}", headers=AUTH)
+        ).json()
+        assert listed["strategy"] == "nimbus"
+        assert listed["remote_strategy"] == "fixed"
+        assert [row["remote_strategy"] for row in listed["routes"]] == ["fixed", "fixed"]
+        rejected = await client.post(
+            f"/admin/routing/provider-route-candidates/{model_id}",
+            headers=AUTH,
+            json=_resource_candidate(route_type, provider),
+        )
+        assert rejected.status_code == 422
+        assert rejected.json()["detail"] == (
+            f"{route_type} routes on a nimbus model require RouteWise on its remote pool "
+            "(router_params.routewise)"
+        )
+        verify.assert_not_awaited()
+        op_store.upsert_provider_route_candidate.assert_not_awaited()
+    finally:
+        await owner.stop()
+
+
+async def test_cannot_switch_back_to_nimbus_fixed_remote_with_concurrency(
+    admin_client, monkeypatch
+):
+    client, op_store, route_table, _, _ = admin_client
+    model_id = _register_nimbus_model(client, route_table)
+    registry = client.app.state.services.model_router_registry
+    url = f"/admin/routing/provider-route-strategies/{model_id}"
+    switched = await client.patch(url, json={"strategy": "routewise"}, headers=AUTH)
+    assert switched.status_code == 200, switched.text
+    assert switched.json()["remote_strategy"] is None
+    owner = registry.get_router(model_id)
+    try:
+        monkeypatch.setenv("FEATHERLESS_API_KEY", "example-key")
+        added = await client.post(
+            f"/admin/routing/provider-route-candidates/{model_id}",
+            headers=AUTH,
+            json=_resource_candidate("concurrency", "featherless"),
+        )
+        assert added.status_code == 200, added.text
+        assert added.json()["remote_strategy"] is None
+        rejected = await client.patch(url, json={"strategy": "nimbus"}, headers=AUTH)
+        assert rejected.status_code == 422
+        assert rejected.json()["detail"] == (
+            "nimbus strategy without RouteWise cannot be used while model has concurrency routes"
+        )
+        assert registry.get_router(model_id) is owner
+        op_store.delete_setting.assert_not_awaited()
+    finally:
+        await owner.stop()
+
+
+async def test_strategy_validation_error_is_reported_before_persistence(admin_client, monkeypatch):
+    client, op_store, route_table, _, _ = admin_client
+    model_id = _register_nimbus_model(client, route_table)
+    registry = client.app.state.services.model_router_registry
+    monkeypatch.setattr(
+        registry,
+        "validate_router_strategy",
+        MagicMock(side_effect=ValueError("missing llm-routewise")),
+    )
+    rejected = await client.patch(
+        f"/admin/routing/provider-route-strategies/{model_id}",
+        json={"strategy": "routewise"},
+        headers=AUTH,
+    )
+    assert rejected.status_code == 422
+    assert rejected.json()["detail"] == "missing llm-routewise"
+    op_store.set_setting.assert_not_awaited()
+
+
+async def test_reconcile_publishes_first_cloud_route_before_restoring_nimbus(
+    admin_client, monkeypatch
+):
+    from routing.nimbus import NimbusRouter
+
+    client, op_store, table, _, _ = admin_client
+    services = client.app.state.services
+    model_id = _register_nimbus_model(client, table, routewise={})
+    await provider_routes._apply_model_router_strategy(services, model_id, "fixed")
+    table.register_route(model_id, table.routes[model_id].adapters[:1])
+    assert services.model_router_registry.get_router_name(model_id) == "fixed"
+    assert _live_route_ids(table, model_id) == ["engine"]
+
+    monkeypatch.setenv("CHUTES_API_KEY", "example-key")
+    cloud = {
+        "model_id": model_id,
+        "route_id": "new-cloud",
+        "route_type": "on_demand",
+        "provider": "chutes",
+        "base_url": provider_routes._target_for_provider("chutes").default_base_url,
+        "provider_model_id": "demo",
+        "weight": 1.0,
+    }
+    stored = provider_routes.StoredModelRoutes([cloud], {}, [], strategy="nimbus")
+    try:
+        async with provider_routes.model_router_transition_lock(services, model_id):
+            await provider_routes.reconcile_model_from_store(services, op_store, model_id, stored)
+        assert _live_route_ids(table, model_id) == ["engine", "new-cloud"]
+        owner = services.model_router_registry.get_router(model_id)
+        assert isinstance(owner, NimbusRouter)
+        assert owner.cloud_routewise_router is not None
+    finally:
+        for router in services.managed_routers:
+            await router.stop()
+
+
+@pytest.mark.parametrize("remote", ["fixed", "routewise"])
+async def test_reconcile_publishes_resource_route_changes_before_switching_to_nimbus(
+    admin_client, monkeypatch, remote
+):
+    client, op_store, table, _, _ = admin_client
+    params = {"routewise": {}} if remote == "routewise" else {}
+    model_id = _register_nimbus_model(client, table, **params)
+    services = client.app.state.services
+    registry = services.model_router_registry
+    monkeypatch.setenv("FEATHERLESS_API_KEY", "example-key")
+    row = {
+        "model_id": model_id,
+        "route_id": "slots",
+        "route_type": "concurrency",
+        "provider": "featherless",
+        "base_url": provider_routes._target_for_provider("featherless").default_base_url,
+        "provider_model_id": "demo",
+        "concurrency_limit": 2,
+        "weight": 1.0,
+    }
+    # A Fixed override gives way to Nimbus + RouteWise, or a RouteWise
+    # override with a concurrency route gives way to Nimbus + Fixed.
+    if remote == "routewise":
+        await provider_routes._apply_model_router_strategy(services, model_id, "fixed")
+        restored = [row]
+    else:
+        await provider_routes._apply_model_router_strategy(services, model_id, "routewise")
+        op_store.list_all_provider_route_candidates.return_value = [row]
+        await apply_persisted_provider_route_candidates(services, op_store)
+        assert len(table.routes[model_id].adapters) == 3
+        restored = []
+
+    published_under = []
+    publish = provider_routes._publish_reconciled_entries
+
+    def record_owner(*args, **kwargs):
+        published_under.append(registry.get_router_name(model_id))
+        publish(*args, **kwargs)
+
+    monkeypatch.setattr(provider_routes, "_publish_reconciled_entries", record_owner)
+    try:
+        async with provider_routes.model_router_transition_lock(services, model_id):
+            await provider_routes.reconcile_model_from_store(
+                services, op_store, model_id, provider_routes.StoredModelRoutes(restored, {}, [])
+            )
+        assert published_under == ["fixed" if remote == "routewise" else "routewise"]
+        assert registry.get_router_name(model_id) == "nimbus"
+        owner = registry.get_router(model_id)
+        assert owner in services.managed_routers
+        assert len(table.routes[model_id].adapters) == 2 + len(restored)
+        if remote == "routewise":
+            assert owner.cloud_routewise_router.concurrency_pools
+        else:
+            assert owner.cloud_routewise_router is None
+    finally:
+        for router in services.managed_routers:
+            await router.stop()
 
 
 @pytest.mark.asyncio
@@ -204,7 +398,7 @@ def _register_nimbus_model(client, route_table):
 async def test_nimbus_cloud_resource_candidates(admin_client, monkeypatch, route_type, provider):
     client, op_store, route_table, _, _ = admin_client
     services = client.app.state.services
-    model_id = _register_nimbus_model(client, route_table)
+    model_id = _register_nimbus_model(client, route_table, routewise={})
     # The engine's route, the template an added route is cloned from, says its
     # process passes JSON formats on; an added cloud route has no process.
     engine = route_table.routes[model_id].adapters[0][0]
@@ -218,7 +412,9 @@ async def test_nimbus_cloud_resource_candidates(admin_client, monkeypatch, route
         route_url = f"/admin/routing/provider-routes/{model_id}"
         before = (await client.get(route_url, headers=AUTH)).json()
         assert before["strategy"] == "nimbus"
+        assert before["remote_strategy"] == "routewise"
         local_row, cloud_row = before["routes"]
+        assert local_row["remote_strategy"] == cloud_row["remote_strategy"] == "routewise"
         assert (local_row["self_hosted"], local_row["admission"]) == (True, "nimbus")
         assert (cloud_row["self_hosted"], cloud_row["admission"]) == (False, None)
 
@@ -226,18 +422,12 @@ async def test_nimbus_cloud_resource_candidates(admin_client, monkeypatch, route
         added = await client.post(
             f"/admin/routing/provider-route-candidates/{model_id}",
             headers=AUTH,
-            json={
-                "capabilities": RUNTIME_CAPABILITIES,
-                "route_type": route_type,
-                f"{route_type}_limit": 10,
-                "upstream_provider": provider,
-                "base_url": provider_routes._target_for_provider(provider).default_base_url,
-                "provider_model_id": "demo",
-            },
+            json=_resource_candidate(route_type, provider),
         )
         assert added.status_code == 200, added.text
         row = added.json()
         assert row["admission"] is None
+        assert row["remote_strategy"] == "routewise"
         added_config = next(
             adapter.config
             for adapter, _weight in route_table.routes[model_id].adapters
@@ -260,20 +450,12 @@ async def test_nimbus_cloud_resource_candidates(admin_client, monkeypatch, route
 @pytest.mark.asyncio
 async def test_nimbus_refuses_to_add_a_bare_engine(admin_client, monkeypatch):
     client, op_store, route_table, _, verify = admin_client
-    model_id = _register_nimbus_model(client, route_table)
+    model_id = _register_nimbus_model(client, route_table, routewise={})
     monkeypatch.setenv("CHUTES_API_KEY", "example-key")
     response = await client.post(
         f"/admin/routing/provider-route-candidates/{model_id}",
         headers=AUTH,
-        json={
-            "capabilities": RUNTIME_CAPABILITIES,
-            "route_type": "quota",
-            "quota_limit": 10,
-            "upstream_provider": "chutes",
-            "base_url": provider_routes._target_for_provider("chutes").default_base_url,
-            "deployment_type": "self_hosted",
-            "provider_model_id": "demo",
-        },
+        json={**_resource_candidate("quota", "chutes"), "deployment_type": "self_hosted"},
     )
     assert response.status_code == 422
     assert "must declare Nimbus admission" in response.json()["detail"]
@@ -363,7 +545,7 @@ async def test_nimbus_invalid_multiworker_cloud_candidate_rolls_back_and_keeps_h
 ):
     client, op_store, route_table, _, _ = admin_client
     services = client.app.state.services
-    model_id = _register_nimbus_model(client, route_table)
+    model_id = _register_nimbus_model(client, route_table, routewise={})
     owner = services.model_router_registry.get_router(model_id)
     inner = owner.cloud_routewise_router
     before_endpoints = {c.endpoint_id for c in inner.route_candidates[model_id]}
@@ -391,7 +573,8 @@ async def test_nimbus_invalid_multiworker_cloud_candidate_rolls_back_and_keeps_h
 
 
 @pytest.mark.asyncio
-async def test_nimbus_model_can_switch_live_to_routewise_fixed_and_back(admin_client):
+@pytest.mark.parametrize("remote", ["fixed", "routewise"])
+async def test_nimbus_model_can_switch_live_to_routewise_fixed_and_back(admin_client, remote):
     """Catalog nimbus models can switch live to routewise -> fixed -> nimbus without restart."""
     from routing.nimbus import NimbusRouter
     from serving.servers.routewise_compat import RouteWiseRouter
@@ -399,7 +582,8 @@ async def test_nimbus_model_can_switch_live_to_routewise_fixed_and_back(admin_cl
     client, op_store, route_table, _, _ = admin_client
     _RouteStateTable(client, op_store, route_table)
     services = client.app.state.services
-    model_id = _register_nimbus_model(client, route_table)
+    params = {"routewise": {}} if remote == "routewise" else {}
+    model_id = _register_nimbus_model(client, route_table, **params)
 
     # 1. Switch nimbus -> routewise (Run 1: RouteWise only), then disable local engine.
     to_rw = await client.patch(
@@ -410,6 +594,8 @@ async def test_nimbus_model_can_switch_live_to_routewise_fixed_and_back(admin_cl
     assert to_rw.status_code == 200, to_rw.text
     rw_body = to_rw.json()
     assert rw_body["strategy"] == "routewise"
+    assert rw_body["remote_strategy"] is None
+    assert all(r["remote_strategy"] is None for r in rw_body["routes"])
     assert rw_body["configured_strategy"] == "nimbus"
     assert all(r["configured_strategy"] == "nimbus" for r in rw_body["routes"])
     assert isinstance(services.model_router_registry.get_router(model_id), RouteWiseRouter)
@@ -429,6 +615,7 @@ async def test_nimbus_model_can_switch_live_to_routewise_fixed_and_back(admin_cl
     )
     assert to_fixed.status_code == 200, to_fixed.text
     assert to_fixed.json()["strategy"] == "fixed"
+    assert to_fixed.json()["remote_strategy"] is None
     assert to_fixed.json()["configured_strategy"] == "nimbus"
 
     # 3. Switching back to nimbus while local admission route is still disabled returns 409.
@@ -455,8 +642,11 @@ async def test_nimbus_model_can_switch_live_to_routewise_fixed_and_back(admin_cl
     )
     assert back_to_nimbus.status_code == 200, back_to_nimbus.text
     assert back_to_nimbus.json()["strategy"] == "nimbus"
+    assert back_to_nimbus.json()["remote_strategy"] == remote
+    assert all(r["remote_strategy"] == remote for r in back_to_nimbus.json()["routes"])
     restored_router = services.model_router_registry.get_router(model_id)
     assert isinstance(restored_router, NimbusRouter)
+    assert restored_router.uses_cloud_routewise == (remote == "routewise")
     op_store.delete_setting.assert_awaited_with(f"model_router_strategy:{model_id}")
     await restored_router.stop()
 
@@ -2444,7 +2634,10 @@ async def test_post_provider_route_candidate_rejects_resource_route_for_fixed_mo
     )
 
     assert response.status_code == 422, response.text
-    assert response.json()["detail"] == "concurrency routes require routewise or nimbus strategy"
+    assert (
+        response.json()["detail"]
+        == "concurrency routes require routewise strategy (or nimbus with router_params.routewise)"
+    )
     op_store.upsert_provider_route_candidate.assert_not_awaited()
     verify_mock.assert_not_awaited()
 
@@ -3242,7 +3435,10 @@ async def test_post_provider_route_model_rejects_resource_route_for_fixed_strate
     )
 
     assert response.status_code == 422, response.text
-    assert response.json()["detail"] == "concurrency routes require routewise or nimbus strategy"
+    assert (
+        response.json()["detail"]
+        == "concurrency routes require routewise strategy (or nimbus with router_params.routewise)"
+    )
     op_store.upsert_provider_route_candidate.assert_not_awaited()
     verify_mock.assert_not_awaited()
 

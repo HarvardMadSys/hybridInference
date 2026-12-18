@@ -25,6 +25,7 @@ from serving.config.runtime_settings import RuntimeSettings
 from serving.servers.deps import AppServices
 from serving.servers.routers import admin as admin_router
 from serving.servers.routers.admin import routewise as routewise_admin
+from tests.fixtures.admin_routes import _compat_adapter
 
 
 async def _install_model_settings_registry(
@@ -504,7 +505,10 @@ async def test_patch_routewise_setting_refreshes_live_routewise_router(admin_cli
     )
 
     router = RouteWiseRouter(config=RouteWiseConfig())
-    registry = ModelRouterRegistry(models_config={"test-model": {"router": strategy}})
+    params = {"routewise": {}} if strategy == "nimbus" else {}
+    registry = ModelRouterRegistry(
+        models_config={"test-model": {"router": strategy, "router_params": params}}
+    )
     registry._cache["test-model"] = (
         SimpleNamespace(cloud_routewise_router=router) if strategy == "nimbus" else router
     )
@@ -738,8 +742,9 @@ async def test_run_routewise_probe_calls_live_router(admin_client, strategy):
             )
         ]
     )
+    params = {"routewise": {}} if strategy == "nimbus" else {}
     registry = ModelRouterRegistry(
-        models_config={"test-model": {"router": strategy}},
+        models_config={"test-model": {"router": strategy, "router_params": params}},
         alias_to_model={"test-alias": "test-model"},
     )
     registry._cache["test-model"] = (
@@ -767,6 +772,52 @@ async def test_run_routewise_probe_calls_live_router(admin_client, strategy):
     assert recorded["target"] == AuditTarget.model("test-model")
     assert recorded.get("target_user_id") is None
     assert recorded["details"]["model_id"] == "test-alias"
+
+
+@pytest.mark.asyncio
+async def test_routewise_probes_skip_nimbus_with_fixed_remote(admin_client):
+    client, _, audit = admin_client
+    table = FixedRouter()
+    engine, cloud = [
+        _compat_adapter(
+            model_id="m",
+            provider=name,
+            endpoint_id=name,
+            base_url=f"https://{name}.example/v1",
+            provider_model_id="m",
+        )
+        for name in ("engine", "cloud")
+    ]
+    engine.config.admission = "nimbus"
+    engine.config.deployment_type = "self_hosted"
+    table.register_route("m", [(engine, 1.0), (cloud, 1.0)])
+    registry = ModelRouterRegistry(
+        models_config={
+            "m": {
+                "router": "nimbus",
+                "router_params": {"cloud_ttft": {"fixed_ms": 100, "per_input_token_ms": 0}},
+            },
+            "other": {"router": "routewise"},
+        },
+        shared_fixed_router=table,
+    )
+    client._transport.app.state.services.model_router_registry = registry
+    other = registry.get_router("other")
+    other.run_probe_once = AsyncMock(return_value=[])
+    url = "/admin/routewise/probes/run"
+    headers = {"Authorization": "Bearer test-admin"}
+
+    scoped = await client.post(url, json={"model_id": "m"}, headers=headers)
+    assert scoped.status_code == 404
+    assert scoped.json()["detail"] == "No RouteWise router found"
+    assert registry.get_router("m").cloud_routewise_router is None
+    other.run_probe_once.assert_not_awaited()
+    audit.assert_not_awaited()
+
+    all_models = await client.post(url, json={}, headers=headers)
+    assert all_models.status_code == 200
+    other.run_probe_once.assert_awaited_once()
+    audit.assert_awaited_once()
 
 
 @pytest.mark.asyncio

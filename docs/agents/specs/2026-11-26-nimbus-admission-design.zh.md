@@ -141,7 +141,9 @@ Nimbus 按引擎的 decode step 做决定，需要精确的 token 数、引擎�
 
 ### 5.3 路由策略
 
-- Nimbus 是模型的入口策略。本地池通过共享的 `FixedRouter` 联系准入进程。请求转云时，由该模型专属的 `RouteWiseRouter` 在云端池内选路、执行和记账。`router_params.routewise` 可配置这个池的 RouteWise 参数。
+- Nimbus 是模型的入口策略。本地池通过共享的 `FixedRouter` 联系准入进程。`router_params.routewise` 决定云端池如何选路。
+  - 省略或设为 `null` 时，`FixedCloudBackend` 复用同一个 `FixedRouter`，按权重在 `on_demand` 云端路由中选路，不创建 RouteWise 实例。转云不会改写本地引擎的会话亲和记录。
+  - 设为 JSON 对象时，`RouteWiseCloudBackend` 使用该模型专属的 `RouteWiseRouter`。它只在云端池内选路，支持 `quota` 和 `concurrency` 资源记账、对冲请求、延迟探测和管理台的 RouteWise 设置。
 - 每一步经过 `routing.pool_attempts`，`left_unsent` 认 `EngineDeclined`。
 - 它不登记引擎队列，不给派发设期限，不读 `engine_queue_limit`。
 - 和 `greedy` 重复的部分（两个池的构造、云端这一步、`route_offload` 的记录）在实现时抽成共用的，不复制。
@@ -163,13 +165,14 @@ Nimbus 按引擎的 decode step 做决定，需要精确的 token 数、引擎�
 |---|---|---|
 | `cloud_ttft` | 云端首 token 时间的直线，和 `greedy` 的 `cutoff.cloud_ttft` 同一个含义 | `fixed_ms`、`per_input_token_ms`，都不小于 0 |
 | `cloud_max_input_tokens` | 估算的 prompt 超过这个长度的请求不上云，和 `greedy` 的同名参数同一个含义。这样的请求带 `inf` 发给 Nimbus（5.2 节），被退回就以 503 结束 | 整数，不小于 1；`null` 表示不限，默认 `null` |
+| `routewise` | 管理台的 **Remote router** 选项 | 省略或 `null` 使用 Fixed，`{}` 启用 RouteWise 默认参数，也可填入 `{"budget_alpha": 0.4}` 等配置 |
 
 - 首 token 预算和 margin 不在这里：它们在 Nimbus 的 profile 里（`slo` 和 `provider.margin_ms`）。
 - 模型的本地路由把 `base_url` 指向 Nimbus 进程，并带一个标记 `admission: "nimbus"`，5.1 节的判断只对带这个标记的路由生效。Nimbus 能把 JSON 格式转给引擎时，这条路由再带 `admission_json_formats: true`（5.10 节）。
 - 启动时检查，不满足就拒绝加载这个模型：
   - 选了这个策略的模型，至少有一条带标记的本地路由和一条云端路由。
   - 带标记的路由指向的地址，没有登记引擎队列，也没有不带标记的路由指向同一个地址。
-  - 带标记的路由只声明文本输入。
+  - 带标记的路由只声明文本输入，且只能用 `on_demand`。只有启用 RouteWise 的云端池才能使用 `quota` 或 `concurrency` 路由。
   - 带标记的路由按网关的分类是自建的（`deployment_type: self_hosted`，或主机名被认作本地）。否则它的请求会先在网关的出站限流里排队，Nimbus 看到的到达时间就错了。
   - 模型的其余路由都是云端路由。一条不带标记的自建路由前面既没有 Nimbus 也没有网关的引擎队列，这个策略不给它发请求，加载时直接拒绝。
 

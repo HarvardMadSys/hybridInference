@@ -46,8 +46,13 @@ has the current design.
 - `HybridRouter` selects nothing. It hands each attempt to a pool, a
   `TreeBackend` with a scoped router (possibly RouteWise).
 - `NimbusRouter` ([Nimbus admission](../operator/routing.md#nimbus-admission))
-  reaches its admission routes through the shared `FixedRouter`, and delegates
-  cloud selection to a `RouteWiseRouter` scoped to the model's provider APIs.
+  uses the shared `FixedRouter` for local admission routes. When
+  `router_params.routewise` is absent or `null`, `FixedCloudBackend` uses
+  that same router for weighted `on_demand` cloud routes without creating a
+  RouteWise instance. Any settings object, including `{}`, selects
+  `RouteWiseCloudBackend`. Nimbus then manages a `RouteWiseRouter` scoped to
+  the model's cloud routes for `quota` and `concurrency` accounting, hedging,
+  probes and per-model RouteWise settings.
 
 ### Leaves, pools, and dispatch instructions
 

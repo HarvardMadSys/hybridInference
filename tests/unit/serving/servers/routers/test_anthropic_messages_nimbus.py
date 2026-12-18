@@ -8,10 +8,12 @@ cloud, which writes the only log row, with the process's own reason.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import math
 from typing import TYPE_CHECKING, Any
+from unittest.mock import Mock
 
 import pytest
 import pytest_asyncio
@@ -86,7 +88,7 @@ class _Route(BaseAdapter):
     def reached(self) -> int:
         return len(self.told)
 
-    def _asked(self) -> None:
+    async def _asked(self) -> None:
         self.told.append(req_ctx.get().get(req_ctx.UPSTREAM_ADMISSION))
         if self.answer_with is not None:
             raise self.answer_with
@@ -98,7 +100,7 @@ class _Route(BaseAdapter):
         raise NotImplementedError
 
     async def messages(self, body: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
-        self._asked()
+        await self._asked()
         return {
             "id": "msg_test",
             "type": "message",
@@ -112,7 +114,7 @@ class _Route(BaseAdapter):
     async def stream_messages(
         self, body: dict[str, Any], **_kwargs: Any
     ) -> AsyncGenerator[bytes, None]:
-        self._asked()
+        await self._asked()
         yield _event(
             "message_start",
             {
@@ -211,6 +213,7 @@ async def _post(client, *, stream: bool, **overrides: Any) -> tuple[int, str]:
 async def test_a_declined_request_is_served_once_more_by_the_cloud(
     anthropic_test_client, nimbus, process, cloud, logged, stream, caplog
 ):
+    assert nimbus.cloud_routewise_router is None
     process.answer_with = EngineDeclined("declined_at_cutoff", ttft_left_ms=300.0)
 
     with caplog.at_level(logging.INFO, logger="serving.servers.routers.anthropic_messages"):
@@ -236,6 +239,50 @@ async def test_a_declined_request_is_served_once_more_by_the_cloud(
         assert as_json[key] == value
         assert f"{key}={json.dumps(value)}" in plain
     assert as_json["request_id"] and f'request_id="{as_json["request_id"]}"' in plain
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
+async def test_decline_keeps_original_nimbus_owner_during_strategy_change(
+    anthropic_test_client,
+    anthropic_app_services,
+    nimbus,
+    process,
+    cloud,
+    logged,
+    stream,
+    monkeypatch,
+):
+    registry = anthropic_app_services.model_router_registry
+    planning = Mock(wraps=nimbus.surface_plan)
+    monkeypatch.setattr(nimbus, "surface_plan", planning)
+    waiting, release = asyncio.Event(), asyncio.Event()
+    asked = process._asked
+
+    async def decline_after_switch():
+        await asked()
+        waiting.set()
+        await release.wait()
+        raise EngineDeclined("declined_at_cutoff")
+
+    monkeypatch.setattr(process, "_asked", decline_after_switch)
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        request = tasks.create_task(_post(anthropic_test_client, stream=stream))
+        await waiting.wait()
+        registry.commit_router_strategy_change(
+            registry.prepare_router_strategy_change(MODEL, "fixed")
+        )
+        assert isinstance(registry.get_router(MODEL), FixedRouter)
+        release.set()
+
+    assert request.result() == (200, "cloud")
+    assert (process.reached, cloud.reached) == (1, 1)
+    # The table lists cloud first, so even a fresh Fixed lookup could pick it.
+    # Both passes must plan with the same Nimbus owner and request id.
+    assert [call.kwargs["request_id"] for call in planning.call_args_list] == [
+        logged[0]["request_id"],
+        logged[0]["request_id"],
+    ]
+    assert [row["metadata"]["offload"] for row in logged] == ["declined_at_cutoff"]
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])

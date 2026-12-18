@@ -84,29 +84,31 @@ afterEach(() => {
 
 describe('RoutewiseSettingsSection', () => {
   it('opens on the first eligible model and offers only active cloud probes for Nimbus', async () => {
+    const nimbus = {
+      model_id: 'model-b',
+      strategy: 'nimbus',
+      remote_strategy: 'routewise' as const,
+    };
     vi.mocked(listProviderRoutes).mockResolvedValue({
       provider_options: [],
       routes: [
-        route({ model_id: 'model-b', strategy: 'nimbus', route_id: 'api', endpoint_id: 'api' }),
+        route({ ...nimbus, route_id: 'api', endpoint_id: 'api' }),
         route({
-          model_id: 'model-b',
-          strategy: 'nimbus',
+          ...nimbus,
           route_type: 'quota',
           route_id: 'disabled-api',
           endpoint_id: 'disabled-api',
           disabled: true,
         }),
         route({
-          model_id: 'model-b',
-          strategy: 'nimbus',
+          ...nimbus,
           route_type: 'on_demand',
           route_id: 'removed-api',
           endpoint_id: 'removed-api',
           removed: true,
         }),
         route({
-          model_id: 'model-b',
-          strategy: 'nimbus',
+          ...nimbus,
           admission: 'nimbus',
           route_type: 'on_demand',
           route_id: 'engine',
@@ -141,6 +143,26 @@ describe('RoutewiseSettingsSection', () => {
     expect(screen.getByRole('option', { name: /^concurrency/ })).toBeInTheDocument();
     expect(screen.queryByRole('option', { name: /^quota/ })).not.toBeInTheDocument();
     expect(screen.queryByRole('option', { name: /^on_demand/ })).not.toBeInTheDocument();
+  });
+
+  it('only offers Nimbus models with a RouteWise remote pool for settings and probes', async () => {
+    const nimbus = { strategy: 'nimbus', route_type: 'on_demand', concurrency_limit: null };
+    vi.mocked(listProviderRoutes).mockResolvedValue({
+      provider_options: [],
+      routes: [
+        route({ ...nimbus, model_id: 'fixed-remote', remote_strategy: 'fixed' }),
+        route({ ...nimbus, model_id: 'routewise-remote', remote_strategy: 'routewise' }),
+      ],
+    });
+    render(<RoutewiseSettingsSection />);
+
+    const picker = await screen.findByLabelText('Selected model');
+    expect(picker).toHaveTextContent('routewise-remote');
+    expect(listRoutewiseSettings).toHaveBeenCalledWith('routewise-remote');
+    expect(listRoutewiseSettings).not.toHaveBeenCalledWith('fixed-remote');
+    fireEvent.click(picker);
+    expect(screen.getByRole('option', { name: 'routewise-remote' })).toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: 'fixed-remote' })).not.toBeInTheDocument();
   });
 
   it('holds the model picker while a parameter draft is unsaved and reports it', async () => {

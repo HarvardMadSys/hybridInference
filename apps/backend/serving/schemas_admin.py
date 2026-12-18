@@ -2833,6 +2833,7 @@ class ProviderRouteItem(BaseModel):
     model_id: str
     strategy: str
     configured_strategy: str | None = None
+    remote_strategy: Literal["fixed", "routewise"] | None = None
     route_id: str
     route_type: str
     provider: str
@@ -2897,6 +2898,7 @@ class ListProviderRoutesResponse(BaseModel):
     model_id: str
     strategy: str
     configured_strategy: str | None = None
+    remote_strategy: Literal["fixed", "routewise"] | None = None
     provider_options: list[ProviderRouteOption]
     openrouter_provider_options: list[OpenRouterProviderOption] = Field(default_factory=list)
     routes: list[ProviderRouteItem]

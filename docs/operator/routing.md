@@ -308,8 +308,8 @@ The algorithm is the MIT-licensed
 [`llm-routewise`](https://github.com/HarvardMadSys/RouteWise) package, which
 does no network I/O and reads no credentials (paper: *RouteWise:
 Latency--Cost Optimization for Multi-Provider LLM Routing*, EuroSys '27).
-Without it the backend still starts unless a model uses `routewise` or
-`nimbus`. Start from
+The package is required for `router: routewise` and for Nimbus models that
+enable RouteWise on the remote pool. Start from
 [`config/examples/models.routewise.json`](../../config/examples/models.routewise.json),
 which runs unedited against two loopback providers;
 {download}`config/examples/routewise-options.md <../../config/examples/routewise-options.md>`
@@ -430,22 +430,31 @@ The first route's `base_url` is the admission process, not the engine.
 |---|---|---|
 | `cloud_ttft` | required | Cloud first-token time for an uncached prompt: `fixed_ms` plus `per_input_token_ms` per prompt token. The process derives each request's cutoff from it |
 | `cloud_max_input_tokens` | no limit | Longer prompts go to no cloud route; if the process still declines one, it gets a 503 |
-| `routewise` | `{}` | Optional [RouteWise](#routewise) settings for this model's cloud pool, such as `{"budget_alpha": 0.4}`. |
+| `routewise` | `null` | An object enables [RouteWise](#routewise) for the remote pool. Use `{}` for defaults or supply settings such as `{"budget_alpha": 0.4}`. |
 
-Offloaded requests go through a RouteWise router over the cloud routes, which
-may be `on_demand`, `quota` or `concurrency`. `/v1/messages` uses the same
-admission plan and, when every cloud route speaks the OpenAI protocol, the same
-RouteWise router; native Anthropic passthrough routes (`kind: anthropic`) keep
-direct adapter selection so their blocks pass through verbatim. The
-first-token budget and cutoff margin are the process's settings.
+In the model editor, **Remote router** controls `router_params.routewise`.
+Omit the key or set it to `null` for **Fixed** (the default).
+`FixedCloudBackend` uses the shared `FixedRouter` to split traffic by weight
+among `on_demand` cloud routes and creates no RouteWise instance.
+To keep using **RouteWise** on an existing Nimbus model, set the key to
+`{}` or keep your settings object. This selects `RouteWiseCloudBackend`,
+which also supports `quota` and `concurrency` cloud routes, hedging, probes
+and RouteWise settings in Admin.
 
-The router refuses a model unless:
+`/v1/messages` follows the same admission plan. When all eligible cloud routes
+speak the OpenAI protocol, Fixed selects by weight and handles fallback, or
+RouteWise selects the endpoint if enabled. If the pool includes a native
+Anthropic route (`kind: anthropic`), Messages keeps direct adapter selection
+to preserve native content blocks. The admission process sets the first-token
+budget and cutoff margin.
 
-- at least one route sets `admission: "nimbus"`, and at least one doesn't;
-- each route that sets it is self-hosted (`deployment_type: self_hosted`, or
-  inferred at boot) and text-only;
-- every other route is a cloud route that doesn't reach an admission route's
-  address.
+The router validates the following requirements at startup.
+
+- Configure at least one route with `admission: "nimbus"` and one cloud route.
+- Each admission route must be self-hosted (`deployment_type: self_hosted`,
+  or inferred at boot), text-only and `on_demand`.
+- All other routes must be cloud routes with addresses distinct from the
+  admission routes.
 
 Make sure only the process can reach the engine: the gateway can't detect a
 route that bypasses it.

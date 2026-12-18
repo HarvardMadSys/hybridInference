@@ -546,6 +546,23 @@ def _offload_marker(attempts: Sequence[_RouteAttempt]) -> tuple[str | None, str 
     return None, None
 
 
+def _attribute_cancelled_chat(
+    exc: asyncio.CancelledError,
+    adapter: BaseAdapter,
+    endpoint_id: str,
+    failed_attempts: list[dict[str, Any]] | None = None,
+) -> None:
+    """Keep the executing route's price for settlement without recording a failure."""
+    routing = {
+        "provider": adapter.config.provider,
+        "endpoint_id": endpoint_id,
+        "pricing": adapter_pricing_snapshot(adapter),
+    }
+    if failed_attempts:
+        routing.update(fallback=True, failed_attempts=failed_attempts)
+    exc._routing = routing  # type: ignore[attr-defined]
+
+
 def _mark_offload(routing: dict[str, Any], attempts: Sequence[_RouteAttempt]) -> None:
     """Mark a routing block if its request was sent to the offload route.
 
@@ -3080,6 +3097,10 @@ class FixedRouter:
             if primary_plan.reason is not None:
                 resp["_routing"].setdefault("offload", primary_plan.reason)
             return resp
+        except asyncio.CancelledError as exc:
+            if primary_report.sent:
+                _attribute_cancelled_chat(exc, execution, endpoint_id)
+            raise
         except Exception as primary_error:
             # Record failure for primary endpoint before attempting fallback
             self._on_failure(
@@ -3233,6 +3254,10 @@ class FixedRouter:
                     # Or the offload route failed before this route served.
                     _mark_offload(resp["_routing"], attempts)
                     return resp
+                except asyncio.CancelledError as exc:
+                    if fallback_report.sent:
+                        _attribute_cancelled_chat(exc, execution, endpoint_id, failed_attempts)
+                    raise
                 except Exception as fallback_error:
                     attempt = _RouteAttempt(
                         execution, fallback_error, offload_reason, adapter, fallback_report.sent
