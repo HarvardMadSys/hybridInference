@@ -67,21 +67,20 @@ switching to an older branch, run `make test-db-local-reset`.
 
 ### Nimbus and RouteWise algorithms
 
-Humans direct changes to Nimbus and RouteWise routing algorithms. During
-automated reviews, audits, or cleanup, report potential optimizations and
-suggest an experiment. Leave the policy unchanged unless a human explicitly
-requests or approves that specific change. This includes admission and offload
-rules, scoring, cost models, hedging, and the estimates or thresholds they use,
-even when the change lives in a gateway adapter or configuration default.
-Compare a proposed optimization against the existing policy on the same
-workload and record the tradeoffs before adopting it.
+Humans direct Nimbus and RouteWise routing policy. This covers admission,
+offloading, scoring, cost models, hedging, and the estimates and thresholds
+they use, including rules in adapters and configuration defaults.
 
-Agents may fix implementation bugs that violate the existing design. For
-example, measure a backup's TTFT from its own dispatch and keep total
-generation time out of TTFT samples. Add a regression test that demonstrates
-the violated rule. Introducing a prompt-length model to change when a hedge
-fires is a policy change. If the intended rule is unclear, report the ambiguity
-and leave the decision to a human.
+- **Implementation bug.** If an existing design, contract, or test establishes
+  the expected behavior and the code violates it, agents may restore that
+  behavior. Cite the rule and add a regression test that fails before the fix.
+- **Policy change.** Only introduce or revise a decision rule when a human
+  explicitly requests or approves that specific change. During automated
+  reviews, audits, or cleanup, report the opportunity and suggest an experiment.
+  Before adopting a change, compare the proposed and existing policies on the
+  same workload and document the tradeoffs.
+- **Unclear intent.** If the evidence is missing or conflicting, explain what
+  needs a decision and leave the policy unchanged until a human resolves it.
 
 ## 6. Project-specific knowledge
 
