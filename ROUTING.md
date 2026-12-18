@@ -96,9 +96,8 @@ With `fixed` and `routewise`, the gateway decides where a request goes. With
 `router: nimbus`, a Nimbus admission process that runs beside your engine
 decides instead. It lets the engine serve each request or declines it with a
 409. The gateway sends declined requests, and those that fail locally before
-any output, to the model's cloud routes once, through a RouteWise router over
-those routes. The process owns the engine's queue, so the gateway doesn't queue
-these requests.
+any output, to the model's cloud routes once. The process owns the engine's
+queue, so the gateway doesn't queue these requests.
 
 You need:
 
@@ -148,25 +147,30 @@ first route's `base_url` is the admission process, not the engine:
 }
 ```
 
-`cloud_ttft` is required: the cloud's first-token time for an uncached prompt,
-`fixed_ms` plus `per_input_token_ms` for each prompt token. The process derives
-each request's cutoff from it. Two optional parameters:
+The process derives each request's cutoff from `cloud_ttft` (required).
+For an uncached prompt, the estimated cloud first-token time is `fixed_ms`
+plus `per_input_token_ms` for each prompt token. The optional
+`cloud_max_input_tokens` keeps longer prompts off the cloud routes. If the
+process declines one anyway, the request gets a 503.
 
-- `cloud_max_input_tokens` keeps longer prompts off the cloud routes; if the
-  process declines one anyway, the request gets a 503;
-- `routewise`, such as `{"budget_alpha": 0.4}`, tunes the RouteWise router
-  that picks among the cloud routes.
+The model editor's **Remote router** setting controls `router_params.routewise`.
+
+- **Fixed** is the default. Omit the key as above or set it to `null`.
+  `FixedCloudBackend` uses the shared `FixedRouter` to split traffic by
+  weight among `on_demand` cloud routes. It creates no RouteWise instance.
+- To enable **RouteWise**, set the key to `{}` for defaults or supply settings
+  such as `{"budget_alpha": 0.4}`. `RouteWiseCloudBackend` also supports `quota`
+  and `concurrency` cloud routes, hedging, probes and RouteWise settings in Admin.
 
 ### 3. Restart the backend
 
-Catalog changes apply after a backend restart. The router refuses the model
-unless:
+Catalog changes apply after a backend restart. Check the model before restarting.
 
-- at least one route sets `admission: "nimbus"`, and at least one doesn't;
-- each route that sets it is self-hosted (`deployment_type: self_hosted`, or
-  inferred at boot) and text-only;
-- every other route is a cloud route that doesn't reach an admission route's
-  address.
+- Configure at least one route with `admission: "nimbus"` and one cloud route.
+- Each admission route must be self-hosted (`deployment_type: self_hosted`,
+  or inferred at boot), text-only and `on_demand`.
+- All other routes must be cloud routes with addresses distinct from the
+  admission routes.
 
 Some requests skip the engine and go straight to the cloud routes: a
 `tool_choice` that forces a call, `parallel_tool_calls: false`, the legacy

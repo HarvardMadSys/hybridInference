@@ -4219,6 +4219,7 @@ export interface ProviderRoute {
   model_id: string;
   strategy: string;
   configured_strategy?: string | null;
+  remote_strategy?: 'fixed' | 'routewise' | null;
   route_id: string;
   route_type: string;
   provider: string;
@@ -4294,6 +4295,7 @@ interface ListProviderRoutesResponse {
   model_id?: string;
   strategy?: string;
   configured_strategy?: string | null;
+  remote_strategy?: 'fixed' | 'routewise' | null;
   provider_options: ProviderRouteOption[];
   openrouter_provider_options?: OpenRouterProviderOption[];
   routes: ProviderRoute[];

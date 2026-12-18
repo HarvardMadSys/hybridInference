@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from routing.routers import FixedRouter
-from serving.servers.registry import RegistryConfigError
+from serving.servers.registry import RegistryConfigError, check_models_document
 from tests.fixtures.model_catalog import register_models_file
 
 if TYPE_CHECKING:
@@ -69,6 +69,27 @@ def test_a_value_other_than_nimbus_is_refused(tmp_path, monkeypatch, value):
 
     with pytest.raises(RegistryConfigError, match="admission"):
         _load(tmp_path, monkeypatch, body)
+
+
+@pytest.mark.parametrize("provider_type", ["quota", "concurrency"])
+def test_nimbus_resource_routes_need_a_routewise_cloud_pool(provider_type):
+    params = {"cloud_ttft": {"fixed_ms": 100, "per_input_token_ms": 0}}
+    local = {"kind": "sglang", "admission": "nimbus"}
+    cloud = {"kind": "openai_compat", "provider_type": provider_type}
+    model = {"id": "m", "router": "nimbus", "router_params": params, "route": [local, cloud]}
+    catalog = {"models": [model]}
+    with pytest.raises(
+        RegistryConfigError, match=rf"{provider_type}.*router_params.routewise.*route 2"
+    ):
+        check_models_document(catalog)
+
+    params["routewise"] = {}
+    assert check_models_document(catalog) == [model]
+    local["provider_type"] = provider_type
+    with pytest.raises(
+        RegistryConfigError, match=rf"Nimbus admission routes cannot use.*{provider_type}.*route 1"
+    ):
+        check_models_document(catalog)
 
 
 # ``admission_json_formats``: what the process at an admission route passes on.

@@ -684,7 +684,8 @@ class _SpillCarry:
     The second pass is the same request, on the cloud routes only: it keeps the
     first pass's ``request_id`` and ``start``, so its log row counts the time
     the request waited at the process and matches its ``route_offload``
-    line. ``dispatched`` is set once the second pass claims a cloud route, after
+    line. It keeps its Nimbus owner across strategy changes. ``dispatched``
+    is set once the second pass claims a cloud route, after
     which it logs its own outcome. A failure before that is logged by the first
     pass, whose stream may already have answered 200.
     """
@@ -692,6 +693,7 @@ class _SpillCarry:
     request_id: str
     start: float
     offload: str
+    nimbus: NimbusRouter | None = None
     dispatched: bool = False
 
 
@@ -3227,14 +3229,15 @@ async def execute_messages(
         )
     is_synthetic_probe = is_trusted_probe_headers(ctx.origin.headers, user_ctx)
     routewise_dispatcher: _RouteWiseMessagesDispatcher | None = None
-    nimbus = (
-        _nimbus_router(services, canonical)
-        if auto_selection is None
+    nimbus = carry.nimbus if carry is not None else None
+    if (
+        nimbus is None
+        and auto_selection is None
         and reroute_info is None
         and constraints.adapter_requirement is None
         and services.dispatch is None
-        else None
-    )
+    ):
+        nimbus = _nimbus_router(services, canonical)
     if nimbus is not None:
         plan_messages, plan_tools = prefill_inputs(body)
         modalities = message_modalities(body)
@@ -3391,7 +3394,9 @@ async def execute_messages(
         its failure is logged here: the stream may already have answered 200.
         """
         _log_offload(canonical, spill.offload, request_id)
-        handed = _SpillCarry(request_id=request_id, start=start, offload=spill.offload)
+        handed = _SpillCarry(
+            request_id=request_id, start=start, offload=spill.offload, nimbus=nimbus
+        )
         outcome = await execute_messages(
             _copy_of(request_payload_for_log),
             ctx,

@@ -362,8 +362,8 @@ function usesNimbusAdmission(route: ProviderRoute) {
   return route.strategy === 'nimbus' && route.admission === 'nimbus';
 }
 
-function inactiveRouteTitle(route: ProviderRoute) {
-  if (route.strategy === 'nimbus') {
+function inactiveRouteTitle(route: ProviderRoute, showsWeight: boolean) {
+  if (route.strategy === 'nimbus' && !showsWeight) {
     return route.removed
       ? 'This route stays deleted after restarts. Restore returns it with its saved settings and enabled state.'
       : 'This route is excluded from routing.';
@@ -1020,7 +1020,9 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
   const isRoutewise = strategy === 'routewise';
   const isFixed = strategy === 'fixed';
   const isNimbus = strategy === 'nimbus';
-  const usesRoutewise = isRoutewise || isNimbus;
+  const nimbusUsesRoutewise =
+    isNimbus && selectedRoutes.some((route) => route.remote_strategy === 'routewise');
+  const usesRoutewise = isRoutewise || nimbusUsesRoutewise;
   const nimbusLocalRoutes = useMemo(
     () =>
       isNimbus
@@ -2226,15 +2228,15 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
     setNimbusDecisionsOpen(false);
   };
 
-  // Fixed weights (and multi-engine Nimbus local weights): only real changes
-  // count, and an invalid draft is one, so Save can say what to fix. A deleted
-  // route shows no weight to edit.
+  // Both weighted Nimbus pools share one draft. An invalid draft counts as a
+  // change so Save can say what to fix. A deleted route has no weight to edit.
   const weightEditableRoutes = isRoutewise
     ? EMPTY_PROVIDER_ROUTES
     : isNimbus
-      ? nimbusShowLocalWeights
-        ? nimbusLocalRoutes
-        : EMPTY_PROVIDER_ROUTES
+      ? [
+          ...(nimbusShowLocalWeights ? nimbusLocalRoutes : []),
+          ...(nimbusUsesRoutewise ? [] : nimbusRemoteRoutes),
+        ]
       : selectedRoutes;
   const weightChanges = weightEditableRoutes.flatMap((route) => {
     if (route.removed) return [];
@@ -2264,6 +2266,11 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
     );
 
   const weightsChanged = weightChanges.length > 0;
+  const nimbusLocalChanged =
+    isNimbus && weightChanges.some(({ route }) => usesNimbusAdmission(route));
+  const nimbusRemoteChanged = nimbusUsesRoutewise
+    ? limitsChanged
+    : isNimbus && weightChanges.some(({ route }) => !usesNimbusAdmission(route));
   const strategyChanged = draftStrategy !== null && draftStrategy !== strategy;
   const inlineChanged = weightsChanged || strategyChanged || limitsChanged;
   // The offload panel keeps drafts for the selected model too, and drops
@@ -2343,9 +2350,7 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
       (lastRoute && selectedRoutes.some((item) => item.source !== 'runtime')) ||
       catalogRemovalAsked.current.has(route.model_id);
     const restoredSettings =
-      isNimbus && !(usesNimbusAdmission(route) && nimbusShowLocalWeights)
-        ? 'saved settings'
-        : 'edits and weight';
+      isNimbus && !weightEditableRoutes.includes(route) ? 'saved settings' : 'edits and weight';
     deletePassword.current = '';
     confirmation.request({
       title: `Delete ${runtime ? 'runtime' : 'config'} route ${route.route_id}?`,
@@ -2860,7 +2865,7 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
                     ? 'inline-flex rounded bg-red-50 px-1.5 py-0.5 text-[11px] font-medium text-red-700'
                     : 'inline-flex rounded bg-gray-100 px-1.5 py-0.5 text-[11px] font-medium text-gray-600'
                 }
-                title={inactiveRouteTitle(route)}
+                title={inactiveRouteTitle(route, options.metricColumn === 'weight')}
               >
                 {routeRemoved ? 'Deleted' : 'Disabled'}
               </span>
@@ -3201,7 +3206,7 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
           <section
             data-testid="nimbus-local-card"
             className={`overflow-hidden rounded-lg border bg-white text-[13px] ${
-              weightsChanged ? 'border-gray-400 shadow-sm' : 'border-gray-200'
+              nimbusLocalChanged ? 'border-gray-400 shadow-sm' : 'border-gray-200'
             }`}
           >
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-gray-100 px-4 py-3">
@@ -3240,7 +3245,7 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
             )}
           </section>
 
-          {nimbusShowLocalWeights && (
+          {nimbusUsesRoutewise && nimbusShowLocalWeights && (
             <EditBar
               target={`${selectedModel} weights`}
               changeCount={weightChanges.length}
@@ -3257,14 +3262,14 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
           <section
             data-testid="nimbus-remote-card"
             className={`overflow-hidden rounded-lg border bg-white text-[13px] ${
-              limitsChanged ? 'border-gray-400 shadow-sm' : 'border-gray-200'
+              nimbusRemoteChanged ? 'border-gray-400 shadow-sm' : 'border-gray-200'
             }`}
           >
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-gray-100 px-4 py-3">
               <div className="flex items-center gap-2">
                 <h3 className="text-[14px] font-semibold text-gray-900">Remote</h3>
                 <span className="inline-flex rounded bg-gray-100 px-1.5 py-0.5 text-[11px] font-medium text-gray-700">
-                  RouteWise
+                  {nimbusUsesRoutewise ? 'RouteWise' : 'Fixed'}
                 </span>
               </div>
               <button
@@ -3290,7 +3295,7 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
                   <div>Candidate</div>
                   <div>Target</div>
                   <div>API key</div>
-                  <div>Limit</div>
+                  <div>{nimbusUsesRoutewise ? 'Limit' : 'Weight'}</div>
                   <div>Status</div>
                   <div className="text-right">Actions</div>
                 </div>
@@ -3299,37 +3304,39 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
                     renderRouteRow(route, {
                       columns: gridColumns,
                       showCandidate: true,
-                      metricColumn: 'limit',
+                      metricColumn: nimbusUsesRoutewise ? 'limit' : 'weight',
                     }),
                   )}
                 </div>
               </>
             )}
 
-            <div className="border-t border-gray-100">
-              <button
-                type="button"
-                aria-expanded={nimbusDecisionsOpen}
-                onClick={() => setNimbusDecisionsOpen((open) => !open)}
-                className="flex w-full items-center justify-between gap-2 bg-gray-50/70 px-4 py-2.5 text-left text-[13px] font-medium text-gray-800 transition hover:bg-gray-50"
-              >
-                <span className="flex items-center gap-2">
-                  <span aria-hidden className="text-[11px] text-gray-400">
-                    {nimbusDecisionsOpen ? '▾' : '▸'}
+            {nimbusUsesRoutewise && (
+              <div className="border-t border-gray-100">
+                <button
+                  type="button"
+                  aria-expanded={nimbusDecisionsOpen}
+                  onClick={() => setNimbusDecisionsOpen((open) => !open)}
+                  className="flex w-full items-center justify-between gap-2 bg-gray-50/70 px-4 py-2.5 text-left text-[13px] font-medium text-gray-800 transition hover:bg-gray-50"
+                >
+                  <span className="flex items-center gap-2">
+                    <span aria-hidden className="text-[11px] text-gray-400">
+                      {nimbusDecisionsOpen ? '▾' : '▸'}
+                    </span>
+                    <span>RouteWise decisions</span>
                   </span>
-                  <span>RouteWise decisions</span>
-                </span>
-              </button>
-              {nimbusDecisionsOpen && (
-                <div className="border-t border-gray-100">
-                  <RoutewiseDecisionsPanel
-                    modelId={selectedModel}
-                    quotaRoutes={selectedQuotaRoutes}
-                    embedded
-                  />
-                </div>
-              )}
-            </div>
+                </button>
+                {nimbusDecisionsOpen && (
+                  <div className="border-t border-gray-100">
+                    <RoutewiseDecisionsPanel
+                      modelId={selectedModel}
+                      quotaRoutes={selectedQuotaRoutes}
+                      embedded
+                    />
+                  </div>
+                )}
+              </div>
+            )}
           </section>
         </div>
       ) : (
@@ -3639,7 +3646,9 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
                         {ROUTE_TYPE_LABELS[createForm.routeType]}
                       </output>
                       <p id="new-route-type-help" className="text-[11px] leading-5 text-gray-500">
-                        Quota and concurrency routes require the routewise routing policy.
+                        {isNimbus && !creatingModel
+                          ? 'Quota and concurrency routes require the Remote router to use RouteWise.'
+                          : 'Quota and concurrency routes require the routewise routing policy.'}
                       </p>
                     </>
                   )}
@@ -3894,7 +3903,7 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
                         className="text-[12px] font-medium text-gray-500"
                         htmlFor="new-route-weight"
                       >
-                        {catalogRouter ? 'Weight' : 'Fixed weight'}
+                        {isNimbus || catalogRouter ? 'Weight' : 'Fixed weight'}
                       </label>
                       <input
                         id="new-route-weight"

@@ -31,8 +31,9 @@ Some requests never go to the process (:func:`unsupported_locally`): what its
 route cannot serve as asked goes to the cloud at once.
 
 This gateway keeps no queue for these engines: the process holds the engine's
-line. The local pool uses the shared ``FixedRouter``. A cloud-scoped RouteWise
-router selects and accounts for each offloaded request. Each step runs through
+line. Both pools use the shared ``FixedRouter`` by default. Supplying
+``router_params.routewise`` gives the cloud pool its own RouteWise router for
+selection and resource accounting. Each step runs through
 :mod:`routing.pool_attempts`. The design is
 ``docs/agents/specs/2026-11-26-nimbus-admission-design.zh.md``.
 """
@@ -47,7 +48,7 @@ from contextlib import aclosing
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, NoReturn, cast
 
-from routing.backends import LocalBackend, RouteWiseCloudBackend
+from routing.backends import CloudBackend, FixedCloudBackend, LocalBackend, RouteWiseCloudBackend
 from routing.dependencies import RouterBuildDependencies
 from routing.endpoints import endpoint_id_for_adapter
 from routing.hybrid_attempt_history import merge_attempt_history, tag_backend
@@ -213,7 +214,7 @@ def _caller_owns_dispatch(options: RoutingRequestOptions | None) -> bool:
 
 
 def _in_range(
-    pool: LocalBackend | RouteWiseCloudBackend,
+    pool: LocalBackend | CloudBackend,
     imposed: frozenset[str] | None,
     model_id: str,
 ) -> frozenset[str]:
@@ -239,7 +240,7 @@ def _eligible_cloud_endpoints(
     model_id: str,
     cloud: frozenset[str],
     required_modalities: frozenset[str],
-    routewise: RouteWiseRouter,
+    routewise: RouteWiseRouter | None,
     prompt_tokens: int,
 ) -> frozenset[str]:
     """Return the eligible endpoints when the cloud pool can serve this request.
@@ -258,8 +259,8 @@ def _eligible_cloud_endpoints(
         for adapter, _weight in candidates
         if adapter_supports_modalities(adapter, required_modalities)
     )
-    if not eligible:
-        return frozenset()
+    if not eligible or routewise is None:
+        return eligible
     return routewise.feasible_endpoints(model_id, eligible, prompt_tokens=prompt_tokens)
 
 
@@ -407,7 +408,7 @@ class NimbusRouter:
         self._fixed: FixedRouter | None = None
         self._model_id: str | None = None
         self._local: LocalBackend | None = None
-        self._cloud: RouteWiseCloudBackend | None = None
+        self._cloud: CloudBackend | None = None
         self._started = False
         self._lifecycle_lock = asyncio.Lock()
 
@@ -426,9 +427,14 @@ class NimbusRouter:
         return self._model_id
 
     @property
-    def cloud_routewise_router(self) -> Any | None:
-        """Return the attached cloud RouteWise router for settings and probes."""
-        return self._cloud.router if self._cloud is not None else None
+    def uses_cloud_routewise(self) -> bool:
+        """Return whether the model enables RouteWise for cloud requests."""
+        return self._params.routewise is not None
+
+    @property
+    def cloud_routewise_router(self) -> RouteWiseRouter | None:
+        """Return the attached RouteWise router for settings and probes, if any."""
+        return self._cloud.router if isinstance(self._cloud, RouteWiseCloudBackend) else None
 
     def attach_route_table(
         self,
@@ -463,6 +469,12 @@ class NimbusRouter:
         self._local = LocalBackend(
             route_table, endpoint_scope=self._local_scope, model_scope={model_id}
         )
+        if self._params.routewise is None:
+            self._cloud = FixedCloudBackend(
+                route_table, endpoint_scope=self._cloud_scope, model_scope={model_id}
+            )
+            return
+
         from routing.strategies import build_router
 
         dependencies = (
@@ -517,7 +529,8 @@ class NimbusRouter:
         - no route of the model reaches the same address without declaring it;
         - every other route is a cloud route: a self-hosted engine with no
           process in front has no queue at all under this router;
-        - it declares text input only, which is all the process serves.
+        - admission routes declare text input only, which is all the process serves;
+        - only a RouteWise cloud pool can account for quota or concurrency.
 
         A route to the engine itself, past the process, is not something the
         gateway can see: its configuration names the process's address only.
@@ -547,6 +560,8 @@ class NimbusRouter:
                     f"({sorted(modalities - {'text'})}), which the process does not serve"
                 )
             provider_type = getattr(adapter.config, "provider_type", "on_demand") or "on_demand"
+            if isinstance(provider_type, str):
+                provider_type = provider_type.strip().lower()
             if provider_type in ("quota", "concurrency"):
                 problems.append(
                     f"route {endpoint} declares admission and provider_type {provider_type!r}: "
@@ -554,6 +569,14 @@ class NimbusRouter:
                 )
         for adapter in others:
             endpoint = endpoint_id_for_adapter(adapter)
+            provider_type = getattr(adapter.config, "provider_type", None)
+            if isinstance(provider_type, str):
+                provider_type = provider_type.strip().lower()
+            if not self.uses_cloud_routewise and provider_type in ("quota", "concurrency"):
+                problems.append(
+                    f"route {endpoint} declares provider_type {provider_type!r}, "
+                    "which requires router_params.routewise on router: nimbus"
+                )
             if engine_address(getattr(adapter.config, "base_url", None)) in addresses:
                 problems.append(
                     f"route {endpoint} reaches a declared route's address without declaring "
@@ -580,15 +603,24 @@ class NimbusRouter:
 
         Neither a declared route nor any other self-hosted one: a route edited
         into a bare engine since this router was attached gets none of its
-        requests, since nothing would queue for it.
+        requests, since nothing would queue for it. A live edit must also
+        never send a resource route through Fixed without accounting.
         """
         return CanonicalEndpointIds(
             endpoint_id_for_adapter(adapter)
             for adapter in self._adapters()
-            if not self._declares(adapter) and not self._self_hosted(adapter)
+            if not self._declares(adapter)
+            and not self._self_hosted(adapter)
+            and (
+                self.uses_cloud_routewise
+                or not isinstance(
+                    provider_type := getattr(adapter.config, "provider_type", None), str
+                )
+                or provider_type.strip().lower() not in ("quota", "concurrency")
+            )
         )
 
-    def _require_attached(self) -> tuple[FixedRouter, LocalBackend, RouteWiseCloudBackend]:
+    def _require_attached(self) -> tuple[FixedRouter, LocalBackend, CloudBackend]:
         if self._fixed is None or self._local is None or self._cloud is None:
             raise NimbusRoutingError("router: nimbus was used before its route table was attached")
         return self._fixed, self._local, self._cloud
@@ -798,7 +830,7 @@ class NimbusRouter:
         if not cloud or capped:
             return frozenset(), too_long, capped
         eligible = _eligible_cloud_endpoints(
-            fixed, model_id, cloud, required_modalities, cloud_pool.router, prompt_tokens
+            fixed, model_id, cloud, required_modalities, self.cloud_routewise_router, prompt_tokens
         )
         return eligible, too_long, False
 
@@ -807,7 +839,8 @@ class NimbusRouter:
         cloud, _too_long, _capped = self._cloud_range(
             model_id, plan.imposed, plan.prompt_tokens, plan.base.required_modalities
         )
-        return replace(plan.base, endpoint_scope=cloud) if cloud else None
+        # The shared router's affinity belongs to the caller's local engine.
+        return replace(plan.base, endpoint_scope=cloud, affinity=False) if cloud else None
 
     @staticmethod
     def _decline(ledger: AttemptLedger) -> EngineDeclined | None:
@@ -1149,7 +1182,7 @@ class NimbusRouter:
             and decision.get("request_id") == obs.request_id
             and obs.endpoint_id in cloud_endpoints
         )
-        if self._cloud is not None and (
+        if isinstance(self._cloud, RouteWiseCloudBackend) and (
             self._cloud.owns_observation(obs)
             or (cloud_decision and self._cloud.owns_model(obs.model_id))
         ):

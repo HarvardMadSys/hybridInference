@@ -222,11 +222,13 @@ class TestBootstrapInitialization:
     async def test_initialize_attaches_model_visibility_resolver_when_operational_store_exists(
         self, mock_env
     ):
-        """Operational store-backed boot should expose a model visibility resolver."""
+        """Missing RouteWise leaves the other operational store resolvers available."""
         mock_db_logger = AsyncMock()
         mock_db_logger.pool = object()
 
         with (
+            patch.object(bootstrap, "ROUTEWISE_AVAILABLE", False),
+            patch.object(bootstrap, "RouteWiseSettingsResolver") as routewise_resolver,
             patch("serving.servers.bootstrap._init_db_logger", return_value=mock_db_logger),
             patch(
                 "serving.servers.bootstrap._init_router_and_models",
@@ -247,6 +249,8 @@ class TestBootstrapInitialization:
             services = await bootstrap.initialize()
 
             assert services.operational_store is cached_store
+            routewise_resolver.assert_not_called()
+            assert services.routewise_settings_resolver is None
             assert isinstance(services.model_visibility_resolver, ModelVisibilityResolver)
             assert services.model_visibility_resolver._store is cached_store
 
@@ -389,9 +393,13 @@ models:
         assert canonical._health_registry is services.router._health_registry
 
     @pytest.mark.asyncio
-    async def test_nimbus_only_manages_cloud_routewise_through_its_owner(
-        self, mock_env, monkeypatch
+    @pytest.mark.parametrize("remote_strategy", ["fixed", "routewise"])
+    async def test_nimbus_manages_remote_pool_through_its_owner(
+        self, mock_env, monkeypatch, remote_strategy
     ):
+        params = {"cloud_ttft": {"fixed_ms": 100, "per_input_token_ms": 0}}
+        if remote_strategy == "routewise":
+            params["routewise"] = {"envelope_bootstrap_donor_models": ["donor"]}
         catalog = {
             "models": [
                 {
@@ -399,10 +407,7 @@ models:
                     "provider": "sglang",
                     "router": "nimbus",
                     "aliases": ["alias-a"],
-                    "router_params": {
-                        "cloud_ttft": {"fixed_ms": 100, "per_input_token_ms": 0},
-                        "routewise": {"envelope_bootstrap_donor_models": ["donor"]},
-                    },
+                    "router_params": params,
                     "route": [
                         {
                             "kind": "sglang",
@@ -438,23 +443,39 @@ models:
                 registry = services.model_router_registry
                 owner = registry.get_router("alias-a")
                 inner = owner.cloud_routewise_router
-                assert isinstance(inner, RouteWiseRouter)
-                assert services.managed_routers == [owner]
-                assert inner._health_registry is services.router._health_registry
-                assert logs.await_args.args[1:] == (
-                    [inner],
-                    {id(inner): {"model-a", "alias-a"}},
-                    {id(inner): {"donor": "model-a"}},
-                )
-                assert probes.await_args.args[1:] == ([inner], {id(inner): {"model-a", "alias-a"}})
-                bootstrap._collect_routewise_runtime_routers(
-                    registry, {"model-a"}, services.managed_routers
+                assert registry.nimbus_uses_routewise("alias-a") == (remote_strategy == "routewise")
+                assert registry.get_configured_routewise_params("alias-a") == params.get(
+                    "routewise", {}
                 )
                 assert services.managed_routers == [owner]
-                start.assert_awaited_once()
+                assert await owner.start() is False
+                if remote_strategy == "routewise":
+                    assert isinstance(inner, RouteWiseRouter)
+                    assert inner._health_registry is services.router._health_registry
+                    assert logs.await_args.args[1:] == (
+                        [inner],
+                        {id(inner): {"model-a", "alias-a"}},
+                        {id(inner): {"donor": "model-a"}},
+                    )
+                    assert probes.await_args.args[1:] == (
+                        [inner],
+                        {id(inner): {"model-a", "alias-a"}},
+                    )
+                    bootstrap._collect_routewise_runtime_routers(
+                        registry, {"model-a"}, services.managed_routers
+                    )
+                    assert services.managed_routers == [owner]
+                else:
+                    assert inner is None
+                    assert logs.await_args.args[1:] == ([], {}, {})
+                    assert probes.await_args.args[1:] == ([], {})
             finally:
                 await bootstrap.shutdown(services)
-            stop.assert_awaited_once()
+            assert (
+                start.await_count
+                == stop.await_count
+                == (1 if remote_strategy == "routewise" else 0)
+            )
 
     @pytest.mark.asyncio
     async def test_initialize_constructs_user_concurrency_limiter(self, mock_env):

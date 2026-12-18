@@ -48,7 +48,11 @@ function routesByModel(routes: ProviderRoute[]): Map<string, ProviderRoute[]> {
 function routewiseModels(byModel: Map<string, ProviderRoute[]>): string[] {
   return [...byModel.entries()]
     .filter(([, routes]) =>
-      routes.some((route) => route.strategy === 'routewise' || route.strategy === 'nimbus'),
+      routes.some(
+        (route) =>
+          route.strategy === 'routewise' ||
+          (route.strategy === 'nimbus' && route.remote_strategy === 'routewise'),
+      ),
     )
     .map(([modelId]) => modelId)
     .sort();
@@ -117,7 +121,7 @@ export function RoutewiseSettingsSection({
     return (
       <AdminSection
         title="RouteWise parameters"
-        description="Per-model routing policy tuning for models using RouteWise or Nimbus."
+        description="Tune RouteWise for a model or its Nimbus remote pool."
       >
         <AdminLoading size="sm" />
       </AdminSection>
@@ -126,7 +130,7 @@ export function RoutewiseSettingsSection({
   return (
     <AdminSection
       title="RouteWise parameters"
-      description="Per-model routing policy tuning for models using RouteWise or Nimbus."
+      description="Tune RouteWise for a model or its Nimbus remote pool."
     >
       <div className="space-y-4">
         {error ? (
@@ -143,7 +147,7 @@ export function RoutewiseSettingsSection({
 
         {!error && models.length === 0 ? (
           <AdminEmptyState title="No RouteWise models available.">
-            Models using RouteWise or Nimbus appear here.
+            Models appear here when they use RouteWise for all routes or for the Nimbus remote pool.
           </AdminEmptyState>
         ) : null}
 

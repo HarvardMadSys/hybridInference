@@ -232,9 +232,11 @@ def _routewise_routers(
         owner = registry.get_router(active_model_id)
         router_obj = routewise_router_for(owner)
         if router_obj is None:
-            raise TypeError(
-                f"{strategy} strategy returned {type(owner).__name__} for model {active_model_id!r}"
-            )
+            if strategy == "routewise" or getattr(owner, "uses_cloud_routewise", False):
+                raise TypeError(
+                    f"{strategy} strategy returned {type(owner).__name__} for model {active_model_id!r}"
+                )
+            continue
         if id(router_obj) in seen:
             continue
         routers.append(router_obj)

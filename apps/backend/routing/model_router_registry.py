@@ -430,6 +430,15 @@ class ModelRouterRegistry:
             for route in route_snapshot.iter_effective_routes()
         )
 
+    def nimbus_uses_routewise(self, model_id: str) -> bool:
+        """Return whether Nimbus uses RouteWise, even during a strategy override."""
+        canonical_model_id = self.canonical_model_id(model_id)
+        cfg = self._configs.get(canonical_model_id, self._configs.get(model_id, {}))
+        if str(cfg.get("router") or self._default) == "nimbus":
+            params = cfg.get("router_params")
+            return isinstance(params, dict) and params.get("routewise") is not None
+        return bool(getattr(self._cache.get(canonical_model_id), "uses_cloud_routewise", False))
+
     def get_configured_routewise_params(self, model_id: str) -> dict[str, Any]:
         """Return the canonical model's catalog RouteWise settings without building a router."""
         canonical_model_id = self.canonical_model_id(model_id)
@@ -439,7 +448,9 @@ class ModelRouterRegistry:
         configured_strategy = str(cfg.get("router") or self._default)
         params = cfg.get("router_params") or {}
         if configured_strategy == "nimbus":
-            params = params.get("routewise", {})
+            params = params.get("routewise")
+            if params is None:
+                return {}
         elif configured_strategy != "routewise":
             return {}
         validated = validate_router_config(

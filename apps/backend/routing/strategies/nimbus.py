@@ -5,7 +5,7 @@ Self-registers via ``register_strategy("nimbus")`` at import time. Imported by
 
 A model that selects it has self-hosted routes that each declare
 ``admission: "nimbus"`` and cloud routes beside them (``routing.nimbus``). Its
-parameters describe the cloud to the process and tune its RouteWise router:
+parameters describe the cloud to the process and optionally enable RouteWise:
 
 ==========================  =====================================================
 ``router_params``           Meaning
@@ -13,7 +13,7 @@ parameters describe the cloud to the process and tune its RouteWise router:
 ``cloud_ttft``              The cloud's first-token time, a line over the prompt's
                             length: ``fixed_ms`` plus ``per_input_token_ms`` a token.
 ``cloud_max_input_tokens``  A longer prompt goes to no cloud route.
-``routewise``               Optional RouteWise parameters for the cloud routes.
+``routewise``               A mapping enables RouteWise. Otherwise use Fixed.
 ==========================  =====================================================
 
 The first-token budget and the margin are not here: they are the process's own,
@@ -54,20 +54,22 @@ class NimbusParams(BaseModel):
             to no cloud route: the process is told the cloud cannot take it, and
             a request it declines all the same is answered as unservable. None
             for no limit.
-        routewise: RouteWise strategy parameters for the model's cloud routes.
+        routewise: Cloud RouteWise parameters. An empty mapping enables its
+            defaults. Omit or set to None to use the shared Fixed router.
     """
 
     model_config = {"extra": "forbid"}
 
     cloud_ttft: CloudTtft
     cloud_max_input_tokens: int | None = Field(default=None, ge=1)
-    routewise: dict[str, Any] = Field(default_factory=dict)
+    routewise: dict[str, Any] | None = None
 
     @model_validator(mode="after")
     def _validate_routewise(self) -> Self:
         from routing.strategies import validate_router_config
 
-        validate_router_config("routewise", self.routewise)
+        if self.routewise is not None:
+            validate_router_config("routewise", self.routewise)
         return self
 
 
