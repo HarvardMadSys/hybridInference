@@ -195,6 +195,9 @@ _PARAMS: dict[str, Any] = {
     "seed": 1234,
     "frequency_penalty": 0.5,
     "presence_penalty": -0.25,
+    "logprobs": True,
+    "top_logprobs": 3,
+    "logprob_token_ids": [32, 33],
     "reasoning_effort": "high",
     "thinking": {"type": "enabled", "budget_tokens": 512},
     "tools": [
@@ -234,6 +237,17 @@ async def test_a_parameter_left_unset_is_not_sent_as_null(monkeypatch):
     [received] = alpha.calls
     assert received["temperature"] == 0.3
     assert not set(_PARAMS) - {"temperature"} & set(received)
+
+
+async def test_logprob_token_ids_without_logprobs_never_reach_the_adapter(monkeypatch):
+    alpha = RecordingAdapter("alpha")
+    app = _app(monkeypatch, [alpha])
+
+    response = await _post(app, logprob_token_ids=[32, 33])
+
+    assert response.status_code == 400
+    assert "logprob_token_ids needs logprobs set to true" in response.text
+    assert alpha.calls == []
 
 
 # --- a malformed usage block -------------------------------------------------

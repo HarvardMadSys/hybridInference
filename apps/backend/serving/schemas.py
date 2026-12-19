@@ -22,6 +22,7 @@ from serving.accounting import get_accounting_policy
 from serving.accounting_api import Currency, accounting_currency
 from serving.protocols.request_limits import (
     MAX_EFFORT_CHARS,
+    MAX_LOGPROB_TOKEN_IDS,
     MAX_OPTION_CHARS,
     MAX_RESPONSE_FORMAT_CHARS,
     MAX_STOP_CHARS,
@@ -163,6 +164,13 @@ class ChatCompletionRequest(BaseModel):  # type: ignore[no-any-unimported]
     # return for each (OpenAI caps it at 20, as does vLLM by default).
     logprobs: bool | None = None
     top_logprobs: int | None = Field(default=None, ge=0, le=20)
+    # vLLM's extension: the token ids whose logprobs to return at every output
+    # position, in place of the top ``top_logprobs``, for scoring a fixed set
+    # of labels such as the letters of a multiple-choice answer. Ids belong to
+    # the model's tokenizer, and vLLM refuses one outside its vocabulary.
+    logprob_token_ids: list[Annotated[int, Field(strict=True, ge=0)]] | None = Field(
+        default=None, max_length=MAX_LOGPROB_TOKEN_IDS
+    )
 
     # Reasoning effort: "low", "medium", "high"
     reasoning_effort: str | None = Field(default=None, max_length=MAX_EFFORT_CHARS)
@@ -198,6 +206,17 @@ class ChatCompletionRequest(BaseModel):  # type: ignore[no-any-unimported]
     def _bounded_response_format(cls, value: Any) -> Any:
         """Refuse a ``response_format`` of more than ``MAX_RESPONSE_FORMAT_CHARS`` of JSON."""
         return _json_within(value, MAX_RESPONSE_FORMAT_CHARS)
+
+    @model_validator(mode="after")
+    def _token_ids_need_logprobs(self) -> ChatCompletionRequest:
+        """Refuse ``logprob_token_ids`` without ``logprobs``, as vLLM does.
+
+        Refused here, before a route is chosen, so every route answers alike. A
+        route that does not declare the field would drop it rather than refuse.
+        """
+        if self.logprob_token_ids and not self.logprobs:
+            raise ValueError("logprob_token_ids needs logprobs set to true")
+        return self
 
     @model_validator(mode="after")
     def _one_output_limit(self) -> ChatCompletionRequest:

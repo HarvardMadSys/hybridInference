@@ -826,8 +826,10 @@ class OpenAICompatAdapter(BaseAdapter):
             "presence_penalty",
             # Self-hosted vLLM/sglang return them; most hosted APIs do not, so
             # only models whose supported_params declare them send them.
+            # logprob_token_ids is vLLM's alone.
             "logprobs",
             "top_logprobs",
+            "logprob_token_ids",
             "reasoning_effort",
             "thinking",
             "tool_stream",

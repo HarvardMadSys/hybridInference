@@ -18,6 +18,7 @@ from pydantic import ValidationError
 
 from serving.adapters.base import ModelConfig
 from serving.adapters.openai_compat import OpenAICompatAdapter
+from serving.protocols.request_limits import MAX_LOGPROB_TOKEN_IDS
 from serving.schemas import ChatCompletionRequest
 from serving.servers.routers.completions import _streaming_response_with_keepalive
 
@@ -78,6 +79,39 @@ async def test_logprobs_never_reach_a_model_that_does_not_declare_them():
     sent = post.call_args.args[1]
     assert "logprobs" not in sent
     assert "top_logprobs" not in sent
+    assert "logprob_token_ids" not in sent
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_logprob_token_ids_reach_a_model_that_declares_them():
+    adapter = _adapter("logprobs", "logprob_token_ids")
+    post = AsyncMock(return_value=_RESPONSE)
+    adapter._post_with_pool = post
+
+    await adapter.chat_completion(
+        [{"role": "user", "content": "hi"}], logprobs=True, logprob_token_ids=[32, 33]
+    )
+
+    sent = post.call_args.args[1]
+    assert sent["logprobs"] is True
+    assert sent["logprob_token_ids"] == [32, 33]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_a_model_that_declares_logprobs_alone_gets_no_token_ids():
+    adapter = _adapter("logprobs", "top_logprobs")
+    post = AsyncMock(return_value=_RESPONSE)
+    adapter._post_with_pool = post
+
+    await adapter.chat_completion(
+        [{"role": "user", "content": "hi"}], logprobs=True, logprob_token_ids=[32, 33]
+    )
+
+    sent = post.call_args.args[1]
+    assert sent["logprobs"] is True
+    assert "logprob_token_ids" not in sent
 
 
 @pytest.mark.unit
@@ -128,6 +162,36 @@ async def test_a_buffered_stream_joins_the_logprobs_of_every_chunk():
     choice = json.loads(body)["choices"][0]
     assert choice["message"]["content"] == "Yes!"
     assert choice["logprobs"] == {"content": [_TOKEN, second]}
+
+
+@pytest.mark.unit
+def test_logprob_token_ids_are_bounded_non_negative_integers():
+    message = [{"role": "user", "content": "hi"}]
+    ids = list(range(MAX_LOGPROB_TOKEN_IDS))
+    request = ChatCompletionRequest(
+        model="m", messages=message, logprobs=True, logprob_token_ids=ids
+    )
+    assert request.logprob_token_ids == ids
+    for bad in ([*ids, 0], [-1], [True], [1.5], ["7"]):
+        with pytest.raises(ValidationError):
+            ChatCompletionRequest(model="m", messages=message, logprobs=True, logprob_token_ids=bad)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("logprobs", [None, False])
+def test_logprob_token_ids_need_logprobs(logprobs):
+    message = [{"role": "user", "content": "hi"}]
+    with pytest.raises(ValidationError, match="logprob_token_ids needs logprobs set to true"):
+        ChatCompletionRequest(
+            model="m", messages=message, logprobs=logprobs, logprob_token_ids=[32]
+        )
+    # An empty list asks for nothing, as vLLM reads it.
+    assert (
+        ChatCompletionRequest(
+            model="m", messages=message, logprobs=logprobs, logprob_token_ids=[]
+        ).logprob_token_ids
+        == []
+    )
 
 
 @pytest.mark.unit

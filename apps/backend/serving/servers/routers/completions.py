@@ -1409,6 +1409,8 @@ async def execute_chat(
         params["logprobs"] = payload.logprobs
     if payload.top_logprobs is not None:
         params["top_logprobs"] = payload.top_logprobs
+    if payload.logprob_token_ids is not None:
+        params["logprob_token_ids"] = payload.logprob_token_ids
     if payload.reasoning_effort is not None:
         params["reasoning_effort"] = payload.reasoning_effort
     if payload.thinking is not None:
