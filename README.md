@@ -12,7 +12,7 @@
 <a href="https://demo.hybridinference.org/"><b>Live Demo</b></a> |
 <a href="https://doc.hybridinference.org/"><b>Documentation</b></a> |
 <a href="https://arxiv.org/abs/2612.26123"><b>Nimbus</b></a> |
-<a href="#citation"><b>RouteWise (EuroSys '27)</b></a> |
+<a href="#routewise"><b>RouteWise (EuroSys '27)</b></a> |
 <a href="https://join.slack.com/t/hybridinference/shared_invite/zt-4a6csrbu8-JgrTHo_CgcK6G0FnejGwfw"><b>Join Slack</b></a>
 </p>
 
@@ -202,9 +202,11 @@ Report security issues privately, as [SECURITY.md](SECURITY.md) describes.
 
 ## Citation
 
+### RouteWise
+
 If you use HybridInference or RouteWise in your research, please cite
-*RouteWise: Latency–Cost Optimization for Multi-Provider LLM Routing*, to
-appear at [EuroSys '27](https://2027.eurosys.org/):
+*[RouteWise: Latency–Cost Optimization for Multi-Provider LLM Routing](https://github.com/HarvardMadSys/RouteWise/blob/main/docs/paper/routewise.pdf)*,
+to appear at [EuroSys '27](https://2027.eurosys.org/).
 
 ```bibtex
 @inproceedings{tian2027routewise,
@@ -219,6 +221,8 @@ appear at [EuroSys '27](https://2027.eurosys.org/):
   url       = {https://doi.org/10.1145/3842654.3848534}
 }
 ```
+
+### Nimbus
 
 If you use Nimbus in your research, please cite
 *[Hybrid Inference: Serving LLMs on Local GPUs with SLO-Aware Remote Offloading](https://arxiv.org/abs/2612.26123)*.
