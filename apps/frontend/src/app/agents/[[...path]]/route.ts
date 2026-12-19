@@ -89,20 +89,22 @@ const HOST_ONLY_API_PATH = /^\/v1\/agent\/(?:worker|host|hosts)(?:\/|$)/;
  * path once before it routes, so `%77orker` or `worker%2Fclaim` would reach a
  * worker route. Each escape is decoded on its own, so a malformed one elsewhere
  * cannot stop the rest from being decoded. The path is also checked with
- * doubled slashes collapsed and dot segments resolved.
+ * backslashes read as slashes and empty, `.` and `..` segments resolved. That
+ * is done by hand: parsed as a URL, a decoded `?` or `#` would end the path
+ * and a leading `\` would turn it into a host.
  */
 function isHostOnlyApiPath(apiPath: string): boolean {
   const decoded = apiPath.replace(/%([0-9a-f]{2})/gi, (_, hex: string) =>
     String.fromCharCode(Number.parseInt(hex, 16)),
   );
-  const collapsed = decoded.replace(/\/{2,}/g, '/');
-  let resolved = collapsed;
-  try {
-    resolved = new URL(collapsed, 'http://control-plane').pathname.replace(/\/{2,}/g, '/');
-  } catch {
-    // Keep the collapsed form; it is still checked below.
+  const segments: string[] = [];
+  for (const segment of decoded.replace(/\\/g, '/').split('/')) {
+    if (segment === '' || segment === '.') continue;
+    if (segment === '..') segments.pop();
+    else segments.push(segment);
   }
-  return [decoded, collapsed, resolved].some((path) => HOST_ONLY_API_PATH.test(path));
+  const normalized = `/${segments.join('/')}`;
+  return [decoded, normalized].some((path) => HOST_ONLY_API_PATH.test(path));
 }
 
 function routeTarget(request: NextRequest, targets: RuntimeTargets): RouteTarget | null {

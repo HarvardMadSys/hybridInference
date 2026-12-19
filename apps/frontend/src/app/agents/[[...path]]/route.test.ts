@@ -79,6 +79,12 @@ describe('/agents runtime proxy', () => {
     // Doubled slashes and dot segments, as the control plane might see them.
     '/agents/api//v1/agent/worker/wait',
     '/agents/api/v1/agent/x%2F..%2Fworker/claim',
+    // A decoded `?`, `#` or `\` must not end or re-anchor the path being checked.
+    '/agents/api/v1/agent/x%3F/%2e%2e/worker/claim',
+    '/agents/api/v1/agent/x%23/%2e%2e/worker/claim',
+    '/agents/api/v1/agent/x%3F%2F..%2Fworker/claim',
+    '/agents/api/%5Cv1/agent/worker/claim',
+    '/agents/api/v1%5Cagent%5Cworker%5Cclaim',
   ])('refuses %s, which only a Cloud Agent server calls', async (path) => {
     const upstream = stubFetch();
 
