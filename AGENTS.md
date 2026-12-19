@@ -252,6 +252,10 @@ gateway's side of its contracts (backend paths relative to
   proxies it to the standalone web app through the server-only runtime
   variables `AGENT_WEB_INTERNAL_URL` and `AGENT_CONTROL_PLANE_INTERNAL_URL`,
   which never enter the browser bundle. Without either, the path is a 404.
+  It also answers 404 for the control plane's Host-only routes
+  (`/agents/api/v1/agent/worker/`, `host/` and `hosts/`, after decoding the
+  path as the control plane does): Cloud Agent servers reach those through
+  their own tunnel, never through the console.
 
 The agent's old tables (`agent_jobs`, `agent_threads` and the rest) may remain
 in existing databases as read-only history; nothing here creates, reads or

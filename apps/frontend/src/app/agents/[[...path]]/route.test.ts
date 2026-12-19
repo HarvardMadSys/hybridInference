@@ -65,6 +65,50 @@ describe('/agents runtime proxy', () => {
     );
   });
 
+  it.each([
+    '/agents/api/v1/agent/worker/claim',
+    '/agents/api/v1/agent/worker/jobs/job-1/heartbeat',
+    '/agents/api/v1/agent/host/register',
+    '/agents/api/v1/agent/hosts/profiling-policy',
+    // The control plane decodes escapes before it routes.
+    '/agents/api/v1/agent/%77orker/claim',
+    '/agents/api/v1/agent/worker%2Fclaim',
+    '/agents/api/v1/agent/%68ost%73/profiling-policy',
+    // A malformed escape elsewhere does not stop the rest being decoded.
+    '/agents/api/v1/agent/%77orker/claim%E0%A4%A',
+    // Doubled slashes and dot segments, as the control plane might see them.
+    '/agents/api//v1/agent/worker/wait',
+    '/agents/api/v1/agent/x%2F..%2Fworker/claim',
+  ])('refuses %s, which only a Cloud Agent server calls', async (path) => {
+    const upstream = stubFetch();
+
+    const response = await POST(request(path, { method: 'POST', body: '{}' }));
+
+    expect(response.status).toBe(404);
+    await expect(response.text()).resolves.toBe('Not found.');
+    expect(upstream).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['/agents/api/v1/agent/threads', 'http://agent-control-plane:8000/v1/agent/threads'],
+    [
+      '/agents/api/v1/agent/environment-runs/run-1',
+      'http://agent-control-plane:8000/v1/agent/environment-runs/run-1',
+    ],
+    ['/agents/api/v1/agent/workers', 'http://agent-control-plane:8000/v1/agent/workers'],
+    [
+      '/agents/api/v1/compute/node-registrations/node-1',
+      'http://agent-control-plane:8000/v1/compute/node-registrations/node-1',
+    ],
+    ['/agents/worker/claim', 'http://agent-web:3000/agents/worker/claim'],
+  ])('still forwards %s', async (path, expected) => {
+    const upstream = stubFetch();
+
+    await GET(request(path));
+
+    expect(String(upstream.mock.calls[0][0])).toBe(expected);
+  });
+
   it('maps the bare API prefix to the control-plane root', async () => {
     const upstream = stubFetch();
 
