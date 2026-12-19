@@ -1995,8 +1995,6 @@ class RouteWiseRouter:
     @staticmethod
     def _routing_dollar_estimate(candidate: FeasibleProviderCandidate) -> float:
         """Return the decision-time dollar estimate for metadata / hedging cost."""
-        if candidate.provider_type == "on_demand":
-            return candidate.effective_cost_usd
         return candidate.request_cost_usd
 
     def _sample_solution(

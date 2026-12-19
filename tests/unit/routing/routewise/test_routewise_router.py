@@ -2768,6 +2768,56 @@ class TestRetiredPrefixCacheCostAdjustment:
         with pytest.raises(ValueError, match="prefix_cache_cost_adjustment_enable"):
             validate_router_config("routewise", {"prefix_cache_cost_adjustment_enable": True})
 
+    def test_nimbus_build_router_with_retired_param_constructs_cloud_routewise(self):
+        from routing.routers import FixedRouter
+        from routing.strategies import build_router
+        from serving.adapters.base import ModelConfig
+
+        local = MagicMock()
+        local.config = ModelConfig(
+            id="test-model",
+            name="test-model",
+            provider="local",
+            base_url="http://localhost:18000/v1",
+            endpoint_id="test-model:local-18000",
+            admission="nimbus",
+        )
+        cloud = MagicMock()
+        cloud.config = ModelConfig(
+            id="test-model",
+            name="test-model",
+            provider="cloud",
+            base_url="https://cloud.example/v1",
+            endpoint_id="test-model:cloud-api",
+            pricing={"prompt": "0.50", "completion": "1.50"},
+        )
+        fixed = FixedRouter()
+        fixed.register_route("test-model", [(local, 1.0), (cloud, 1.0)])
+        cloud_ttft = {"fixed_ms": 200.0, "per_input_token_ms": 0.05}
+
+        retired_nimbus = build_router(
+            "nimbus",
+            {
+                "cloud_ttft": cloud_ttft,
+                "routewise": {"prefix_cache_cost_adjustment_enabled": True},
+            },
+        )
+        retired_nimbus.attach_route_table(fixed, model_scope={"test-model"})
+        assert isinstance(retired_nimbus.cloud_routewise_router, RouteWiseRouter)
+        assert not hasattr(
+            retired_nimbus.cloud_routewise_router.config,
+            "prefix_cache_cost_adjustment_enabled",
+        )
+
+        # Keep empty mapping vs omitted semantics pinned alongside retired-key cleanup.
+        default_rw_nimbus = build_router("nimbus", {"cloud_ttft": cloud_ttft, "routewise": {}})
+        default_rw_nimbus.attach_route_table(fixed, model_scope={"test-model"})
+        assert isinstance(default_rw_nimbus.cloud_routewise_router, RouteWiseRouter)
+
+        fixed_cloud_nimbus = build_router("nimbus", {"cloud_ttft": cloud_ttft})
+        fixed_cloud_nimbus.attach_route_table(fixed, model_scope={"test-model"})
+        assert fixed_cloud_nimbus.cloud_routewise_router is None
+
     @pytest.mark.asyncio
     async def test_multi_turn_session_uses_cold_input_pricing_even_when_retired_flag_set(self):
         from routing.completion_outcome import CompletionOutcome
