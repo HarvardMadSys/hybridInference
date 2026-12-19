@@ -429,7 +429,6 @@ async def test_partial_cloud_start_retires_tasks_and_can_retry(monkeypatch, canc
         {
             "cloud_ttft": CLOUD_TTFT,
             "routewise": {
-                "prefix_cache_cost_adjustment_enabled": True,
                 "routewise_probe_enabled": True,
             },
         },
@@ -441,15 +440,23 @@ async def test_partial_cloud_start_retires_tasks_and_can_retry(monkeypatch, canc
     tasks = []
     failure = RuntimeError("probe startup failed")
 
+    async def idle_quota_loop():
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            return
+
     async def fail_after_probe_start():
         await refresh()
-        tasks.extend([inner._prefix_cache_sweep_task, inner._probe_task])
+        tasks.extend([inner._quota_refresh_task, inner._probe_task])
         started.set()
         if cancel:
             await asyncio.Event().wait()
         raise failure
 
     with monkeypatch.context() as patch:
+        patch.setattr(inner, "_quota_sources", lambda: {object()})
+        patch.setattr(inner, "_refresh_quota_snapshots_loop", idle_quota_loop)
         patch.setattr(inner, "refresh_probe_task", fail_after_probe_start)
         startup = asyncio.create_task(router.start())
         await started.wait()
@@ -462,8 +469,8 @@ async def test_partial_cloud_start_retires_tasks_and_can_retry(monkeypatch, canc
                 await startup
             assert caught.value is failure
 
-    assert all(task.done() for task in tasks)
-    assert inner._probe_task is inner._prefix_cache_sweep_task is None
+    assert all(task is not None and task.done() for task in tasks)
+    assert inner._probe_task is inner._quota_refresh_task is None
     assert await router.stop() is False
     assert await router.start()
     assert await router.stop()
@@ -934,14 +941,11 @@ async def test_a_decline_where_the_caller_chose_the_endpoint_ends_503_shaped(mod
     assert cloud.calls == 0
 
 
-async def test_terminal_cloud_feedback_keeps_its_owner_after_route_removal():
+async def test_terminal_cloud_feedback_keeps_its_owner_after_route_removal(monkeypatch):
     process = _Process(answer_with=_declined())
     cloud = _Cloud(pricing={"prompt": "1", "completion": "2", "input_cache_reads": "0.1"})
     fixed = _fixed(process, cloud)
-    router = build_router(
-        "nimbus",
-        {"cloud_ttft": CLOUD_TTFT, "routewise": {"prefix_cache_cost_adjustment_enabled": True}},
-    )
+    router = build_router("nimbus", {"cloud_ttft": CLOUD_TTFT, "routewise": {}})
     router.attach_route_table(fixed, model_scope={MODEL})
     request_id = "cloud-request"
     response = await router.chat_completion(
@@ -950,7 +954,15 @@ async def test_terminal_cloud_feedback_keeps_its_owner_after_route_removal():
     inner = router.cloud_routewise_router
     decision = response["_routing"]["routewise"]
     assert decision["final_endpoint"] == CLOUD_ID
-    assert request_id in inner.pending_prefix_cache
+
+    recorded: list[RoutingObservation] = []
+    original_record = inner.record_observation
+
+    def spy_record(obs: RoutingObservation) -> None:
+        recorded.append(obs)
+        original_record(obs)
+
+    monkeypatch.setattr(inner, "record_observation", spy_record)
 
     fixed.register_route(MODEL, [(process, 1.0)])
     router.refresh_route_table()
@@ -960,6 +972,8 @@ async def test_terminal_cloud_feedback_keeps_its_owner_after_route_removal():
         ttft_ms=10,
         total_latency_ms=20,
         token_count=2,
+        prompt_tokens=10,
+        completion_tokens=5,
         success=True,
         request_id=request_id,
         strategy_metadata={"routewise": decision},
@@ -970,9 +984,9 @@ async def test_terminal_cloud_feedback_keeps_its_owner_after_route_removal():
         )
     )
     router.record_observation(replace(observation, model_id="other-model"))
-    assert request_id in inner.pending_prefix_cache
+    assert recorded == []
     router.record_observation(observation)
-    assert request_id not in inner.pending_prefix_cache
+    assert recorded == [observation]
 
 
 async def test_surface_plan_filters_out_saturated_cloud_concurrency_routes():

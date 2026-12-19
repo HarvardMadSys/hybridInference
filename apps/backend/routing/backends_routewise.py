@@ -137,11 +137,9 @@ class RouteWiseCloudBackend(CloudBackend):
 
         Mirrors ``RouteWiseRouter.refresh_route_table`` rather than re-binding
         the view: the view is live, so dropping its projection cache is enough
-        to make the router's own refresh re-read the source table. Re-binding
-        through ``attach_route_table`` would take that method's *attach* path,
-        which clears ``pending_prefix_cache`` -- discarding the prefix-cache
-        feedback of every in-flight request, a side effect a refresh does not
-        have today.
+        to make the router's own refresh re-read the source table without going
+        through ``attach_route_table``'s full re-attach path (which resets
+        diagnostic LP snapshots).
 
         If the refreshed cloud routes fail validation, the previous valid view
         snapshot is restored and the error propagates so callers (such as Admin

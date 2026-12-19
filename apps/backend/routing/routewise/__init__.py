@@ -36,7 +36,6 @@ from .predictor import (
     BucketMeanOutputPredictor,
     BucketMeanPrediction,
 )
-from .prefix_cache_pending import PendingPrefixCacheStore
 from .quota import ProviderQuotaSnapshot, ProviderQuotaSnapshotStore, QuotaPool
 from .router import RouteWiseRouter
 
@@ -53,7 +52,6 @@ __all__ = [
     "HedgedAdapter",
     "LPCandidate",
     "LPSolution",
-    "PendingPrefixCacheStore",
     "ProviderCandidate",
     "ProviderProfile",
     "ProviderQuotaSnapshot",

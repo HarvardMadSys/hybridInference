@@ -120,16 +120,10 @@ class RouteWiseConfig:
 
     # Per-candidate detail in the decision metadata persisted to
     # api_logs.metadata->'routewise'. The per-request fields nothing reads back
-    # (each candidate's request cost, cost reason, prefix-cache discount and
-    # quota use) are worth roughly a third of the blob, so they are opt-in for
-    # studying a deployment's decisions rather than always-on storage.
+    # (each candidate's request cost, cost reason, and quota use) are worth
+    # roughly a third of the blob, so they are opt-in for studying a
+    # deployment's decisions rather than always-on storage.
     decision_metadata_candidate_detail: bool = False
-
-    # Guarded cache-aware cost adjustment. When enabled, on-demand candidates
-    # can use the prefix-cache estimate as an effective-cost discount before the LP.
-    # Default off; rotating key-pool endpoints are skipped until key_slot is
-    # available in the cache scope.
-    prefix_cache_cost_adjustment_enabled: bool = False
 
     def __post_init__(self) -> None:
         if self.latency_hedge_mode not in VALID_LATENCY_HEDGE_MODES:

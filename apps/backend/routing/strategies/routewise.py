@@ -45,6 +45,9 @@ _RETIRED_PARAMS: dict[str, str] = {
     "prefill_load_scale_ms_per_1k": "prefill-load-aware routing (#1419) was withdrawn",
     "prefill_load_max_penalty_ms": "prefill-load-aware routing (#1419) was withdrawn",
     "latency_min_samples": "provider selection never read it",
+    "prefix_cache_cost_adjustment_enabled": (
+        "RouteWise gateway-side prefix-cache cost estimation was removed"
+    ),
 }
 _warned_retired_params: set[str] = set()
 _warned_retired_params_lock = threading.Lock()

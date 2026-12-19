@@ -215,15 +215,6 @@ ALERT_TYPES: tuple[AlertType, ...] = (
         key_pattern="request_log_queue_saturation",
     ),
     AlertType(
-        id="prefix_cache_pending_leak",
-        label="RouteWise pending prefix-cache entries leaking",
-        description=(
-            "Pending RouteWise prefix-cache entries are being evicted before they are consumed."
-        ),
-        group="Platform",
-        key_pattern="prefix_cache_pending_leak",
-    ),
-    AlertType(
         id="cost_overrun",
         label="Daily cost quota consumed",
         description="A user used up their daily cost quota.",

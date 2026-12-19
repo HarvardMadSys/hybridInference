@@ -1198,9 +1198,8 @@ async def execute_chat(
     # gateway's own header, an agent's session header, or the session carried in
     # the request body (see serving/utils/session_identity.py). Coding agents
     # declare one but never under the canonical header, so reading that header
-    # alone logged the whole agent fleet as session_id = NULL -- and left it out
-    # of RouteWise's prefix-cache cost adjustment, which is gated on the
-    # ``session_id`` this puts in ``params`` below.
+    # alone logged the whole agent fleet as session_id = NULL and left
+    # ``session_id`` out of the routing ``params`` below.
     declared_session = session_identity(ctx.origin.headers, body)
     session_id = declared_session.session_id if declared_session is not None else None
     requested_stream = bool(payload.stream)
@@ -1613,8 +1612,8 @@ async def execute_chat(
         metadata["payload_truncated"] = True
 
     # Thread the external request id into params so the router correlates its
-    # routing metadata, prefix-cache stash, and observation under one id instead
-    # of generating a divergent internal id.
+    # routing metadata and observation under one id instead of generating a
+    # divergent internal id.
     params["request_id"] = request_id
     router_params = dict(params)
     if routing_options is not None:
@@ -1845,8 +1844,7 @@ async def execute_chat(
                 success=True,
                 cached_tokens=cached_tokens,
                 # Pass the real response body so a warmup notice is classified
-                # TRANSIENT_NO_PROGRESS instead of PROGRESS; without it a
-                # text-bearing warmup still warms the prefix cache.
+                # TRANSIENT_NO_PROGRESS instead of PROGRESS.
                 response_body=response if isinstance(response, dict) else None,
             )
 

@@ -647,8 +647,9 @@ class CompletionsLogger:
         """Classify response content once for the routing observation.
 
         Transport success alone is not evidence of real work: a provider may
-        return HTTP 200 with only a warmup notice. This outcome gates RouteWise
-        prefix memory and its learning signals.
+        return HTTP 200 with only a warmup notice. This outcome distinguishes
+        genuine progress from transient placeholder replies in routing
+        observations.
         """
         if not success:
             return CompletionOutcome.PROVIDER_ERROR

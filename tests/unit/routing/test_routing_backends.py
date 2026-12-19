@@ -255,19 +255,21 @@ def test_cloud_backend_refresh_rebuilds_the_projection() -> None:
 
 
 @pytest.mark.unit
-def test_cloud_backend_refresh_preserves_inflight_prefix_cache_state() -> None:
+def test_cloud_backend_refresh_preserves_router_diagnostic_state() -> None:
     cloud = _adapter(_CLOUD_ENDPOINT, provider="zai")
     backend = _cloud_backend(_route_table(cloud), endpoint_scope=frozenset({_CLOUD_ENDPOINT}))
-    backend.router.pending_prefix_cache.put("inflight", ("block",), {_CLOUD_ENDPOINT: "scope"})
+    backend.router._last_lp_statuses[_MODEL_ID] = "optimal"
+    backend.router._last_lp_weights[_MODEL_ID] = {_CLOUD_ENDPOINT: 1.0}
 
     backend.router.refresh_route_table()
-    assert "inflight" in backend.router.pending_prefix_cache
+    assert backend.router._last_lp_statuses[_MODEL_ID] == "optimal"
 
     backend.refresh_route_table()
 
-    # Re-binding through attach_route_table would clear this store and lose the
-    # prefix-cache feedback of every request still on the wire.
-    assert "inflight" in backend.router.pending_prefix_cache
+    # Re-binding through attach_route_table would clear diagnostic LP snapshots
+    # instead of taking the in-place refresh path.
+    assert backend.router._last_lp_statuses[_MODEL_ID] == "optimal"
+    assert backend.router._last_lp_weights[_MODEL_ID] == {_CLOUD_ENDPOINT: 1.0}
 
 
 @pytest.mark.unit
@@ -276,7 +278,7 @@ async def test_invalid_cloud_edit_raises_and_preserves_previous_routes(caplog) -
     table = _route_table(cloud)
     backend = _cloud_backend(table)
     router = backend.router
-    router.pending_prefix_cache.put("inflight", ("block",), {_CLOUD_ENDPOINT: "scope"})
+    router._last_lp_statuses[_MODEL_ID] = "optimal"
 
     cloud.config.provider_type = "quota"
     with pytest.raises(ValueError, match="quota"):
@@ -285,7 +287,7 @@ async def test_invalid_cloud_edit_raises_and_preserves_previous_routes(caplog) -
     assert "Invalid RouteWise cloud routes" in caplog.text
     assert backend.dispatch_scope(_MODEL_ID) == {_CLOUD_ENDPOINT}
     assert _CLOUD_ENDPOINT in {c.endpoint_id for c in router.route_candidates[_MODEL_ID]}
-    assert "inflight" in router.pending_prefix_cache
+    assert router._last_lp_statuses[_MODEL_ID] == "optimal"
 
     cloud.config.provider_type = "on_demand"
     backend.refresh_route_table()
