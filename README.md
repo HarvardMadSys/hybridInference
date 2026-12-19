@@ -11,7 +11,8 @@
 <p align="center">
 <a href="https://demo.hybridinference.org/"><b>Live Demo</b></a> |
 <a href="https://doc.hybridinference.org/"><b>Documentation</b></a> |
-<a href="#citation"><b>Paper (EuroSys '27)</b></a> |
+<a href="https://arxiv.org/abs/2612.26123"><b>Nimbus</b></a> |
+<a href="#routewise"><b>RouteWise (EuroSys '27)</b></a> |
 <a href="https://join.slack.com/t/hybridinference/shared_invite/zt-4a6csrbu8-JgrTHo_CgcK6G0FnejGwfw"><b>Join Slack</b></a>
 </p>
 
@@ -31,13 +32,16 @@ service.
   budget. When a request risks missing its latency target, RouteWise can hedge
   it with a backup provider.
 
-- **Local GPUs first, cloud on demand.** Route requests across local and cloud
+- **Local GPUs first, cloud on demand.** [Nimbus](https://arxiv.org/abs/2612.26123)
+  runs alongside your inference engine. [Enable Nimbus](ROUTING.md#enable-nimbus)
+  to offload requests to the cloud when its calibrated timing model predicts
+  that local GPUs would miss the latency target.
+
+- **Flexible routing.** Route requests across local and cloud
   providers with weighted traffic splits, health-aware failover, and
   [session affinity](docs/operator/routing.md#session-affinity).
   [Queue-wait offload](docs/operator/routing.md#queue-wait-offload) sends
   requests to the cloud only when local servers cannot start them in time.
-  [Nimbus admission](ROUTING.md#enable-nimbus) delegates admission decisions
-  to a process running alongside the inference engine.
 
 - **OpenAI- and Anthropic-compatible APIs.** Support for OpenAI's Chat
   Completions, Completions, [Responses](docs/user/api.md#the-responses-api),
@@ -198,9 +202,11 @@ Report security issues privately, as [SECURITY.md](SECURITY.md) describes.
 
 ## Citation
 
+### RouteWise
+
 If you use HybridInference or RouteWise in your research, please cite
-*RouteWise: Latency–Cost Optimization for Multi-Provider LLM Routing*, to
-appear at [EuroSys '27](https://2027.eurosys.org/):
+*[RouteWise: Latency–Cost Optimization for Multi-Provider LLM Routing](https://github.com/HarvardMadSys/RouteWise/blob/main/docs/paper/routewise.pdf)*,
+to appear at [EuroSys '27](https://2027.eurosys.org/).
 
 ```bibtex
 @inproceedings{tian2027routewise,
@@ -213,6 +219,23 @@ appear at [EuroSys '27](https://2027.eurosys.org/):
   doi       = {10.1145/3842654.3848534},
   isbn      = {979-8-4007-2971-3},
   url       = {https://doi.org/10.1145/3842654.3848534}
+}
+```
+
+### Nimbus
+
+If you use Nimbus in your research, please cite
+*[Hybrid Inference: Serving LLMs on Local GPUs with SLO-Aware Remote Offloading](https://arxiv.org/abs/2612.26123)*.
+
+```bibtex
+@misc{liu2026nimbus,
+  title         = {Hybrid Inference: Serving {LLMs} on Local {GPUs} with {SLO}-Aware Remote Offloading},
+  author        = {Glen Liu and Muxin Tian and Yiyu Liu and Zhaoyuan Su and Juncheng Yang},
+  year          = {2026},
+  eprint        = {2612.26123},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.DC},
+  url           = {https://arxiv.org/abs/2612.26123}
 }
 ```
 
