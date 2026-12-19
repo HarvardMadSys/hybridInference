@@ -35,7 +35,6 @@ from serving.observability.alert_config import (
     CountRule,
     KeyPoolExhaustionBurstConfig,
     LatencyRule,
-    PendingPrefixCacheLeakConfig,
     RateRule,
     RequestLogQueueSaturationConfig,
     StreamFailureRateConfig,
@@ -51,7 +50,6 @@ from serving.observability.alert_rules import (
     FivexxRateRule,
     KeyPoolExhaustionBurstRule,
     P95LatencyRule,
-    PendingPrefixCacheLeakRule,
     RequestLogQueueSaturationRule,
     StreamFailureRateRule,
     TrackedTaskFailureRateRule,
@@ -678,13 +676,6 @@ _SCALING_CASES = {
             CountRule(window_sec=_WINDOW_SEC, threshold_count=10 * _LARGE_WINDOW)
         ),
         _event("auth_failure", remote_ip="203.0.113.7", key_prefix="sk-x", reason="bad"),
-        False,
-    ),
-    "prefix_cache_pending_leak healthy": (
-        lambda: PendingPrefixCacheLeakRule(
-            PendingPrefixCacheLeakConfig(window_sec=_WINDOW_SEC, threshold_count=10 * _LARGE_WINDOW)
-        ),
-        _event("routewise_prefix_cache_entry_evicted", reason="ttl", age_sec=1.0),
         False,
     ),
     "request_log_queue_saturation healthy": (

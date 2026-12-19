@@ -1018,139 +1018,38 @@ async def test_provider_hourly_spend_job_fires(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# PendingPrefixCacheLeakRule
+# Retired prefix_cache_pending_leak config compatibility
 # ---------------------------------------------------------------------------
 
 
-def _make_eviction_record(
-    request_id: str = "r",
-    age_sec: int = 400,
-    *,
-    reason: str = "ttl",
-) -> logging.LogRecord:
-    """Build a synthetic prefix-cache eviction log record for rule tests."""
-    rec = logging.LogRecord(
-        name="routing.routewise.prefix_cache_pending",
-        level=logging.INFO,
-        pathname="",
-        lineno=0,
-        msg="routewise_prefix_cache_entry_evicted",
-        args=None,
-        exc_info=None,
+def test_retired_prefix_cache_pending_leak_rule_config_is_ignored() -> None:
+    """Stored ALERT_RULES documents with the retired rule key must still parse."""
+    from serving.observability.alert_config import alert_config_from_data
+    from serving.observability.alert_rules import AlertEngine
+    from serving.observability.log_handler import AlertingLogHandler
+
+    cfg = alert_config_from_data(
+        {
+            "rules": {
+                "prefix_cache_pending_leak": {
+                    "enabled": True,
+                    "window_sec": 600,
+                    "threshold_count": 20,
+                    "cooldown_sec": 3600,
+                }
+            }
+        }
     )
-    rec.event = "routewise_prefix_cache_entry_evicted"
-    rec.request_id = request_id
-    rec.age_sec = age_sec
-    rec.idle_sec = 301
-    rec.reason = reason
-    rec.pending_count = 42
-    rec.capacity = 10_000
-    return rec
-
-
-def test_pending_prefix_cache_leak_config_parses() -> None:
-    """The Pydantic config accepts the documented fields with documented defaults."""
-    from serving.observability.alert_config import PendingPrefixCacheLeakConfig
-
-    cfg = PendingPrefixCacheLeakConfig()
-    assert cfg.enabled is True
-    assert cfg.window_sec == 600
-    assert cfg.threshold_count == 20
-    assert cfg.cooldown_sec == 3600
-
-    explicit = PendingPrefixCacheLeakConfig(
-        enabled=False,
-        window_sec=120,
-        threshold_count=5,
-        cooldown_sec=60,
+    engine = AlertEngine(
+        handler=AlertingLogHandler(),
+        config=cfg,
+        scheduler=None,
+        op_store=None,
+        log_store=None,
     )
-    assert explicit.enabled is False
-    assert explicit.window_sec == 120
-    assert explicit.threshold_count == 5
-    assert explicit.cooldown_sec == 60
-
-
-async def test_pending_prefix_cache_leak_rule_fires_above_threshold() -> None:
-    """The rule fires once the in-window count exceeds threshold_count."""
-    from serving.observability.alert_config import PendingPrefixCacheLeakConfig
-    from serving.observability.alert_rules import PendingPrefixCacheLeakRule
-
-    cfg = PendingPrefixCacheLeakConfig(
-        enabled=True,
-        window_sec=600,
-        threshold_count=20,
-        cooldown_sec=0,
-    )
-    rule = PendingPrefixCacheLeakRule(cfg)
-
-    with patch(
-        "serving.observability.alerts.alert_slack",
-        new_callable=AsyncMock,
-    ) as mock_alert:
-        for i in range(20):
-            await rule.on_record(_make_eviction_record(request_id=f"r{i}"))
-        # At exactly threshold_count events the rule stays silent (strict >).
-        assert mock_alert.await_count == 0
-        await rule.on_record(_make_eviction_record(request_id="cap", reason="size_cap"))
-
-    assert mock_alert.await_count >= 1
-    payload = mock_alert.call_args_list[0].args[2]
-    assert payload["evicted_count"] == 21
-    assert payload["window_sec"] == 600
-    assert payload["ttl_count"] == 20
-    assert payload["size_cap_count"] == 1
-    assert payload["max_age_sec"] == 400
-    assert payload["max_idle_sec"] == 301
-    assert payload["max_pending_count"] == 42
-    assert payload["capacity"] == 10_000
-
-
-async def test_pending_prefix_cache_leak_rule_ignores_retired_event() -> None:
-    """The retired pending-decision event must not advance the window."""
-    from serving.observability.alert_config import PendingPrefixCacheLeakConfig
-    from serving.observability.alert_rules import PendingPrefixCacheLeakRule
-
-    cfg = PendingPrefixCacheLeakConfig(
-        enabled=True,
-        window_sec=600,
-        threshold_count=1,
-        cooldown_sec=0,
-    )
-    rule = PendingPrefixCacheLeakRule(cfg)
-
-    with patch(
-        "serving.observability.alerts.alert_slack",
-        new_callable=AsyncMock,
-    ) as mock_alert:
-        rec = _make_eviction_record()
-        rec.event = "routewise_decision_evicted"
-        await rule.on_record(rec)
-        await rule.on_record(rec)
-
-    assert mock_alert.await_count == 0
-
-
-async def test_pending_prefix_cache_leak_rule_disabled_does_not_fire() -> None:
-    """When disabled the rule never invokes alert_slack."""
-    from serving.observability.alert_config import PendingPrefixCacheLeakConfig
-    from serving.observability.alert_rules import PendingPrefixCacheLeakRule
-
-    cfg = PendingPrefixCacheLeakConfig(
-        enabled=False,
-        window_sec=600,
-        threshold_count=0,
-        cooldown_sec=0,
-    )
-    rule = PendingPrefixCacheLeakRule(cfg)
-
-    with patch(
-        "serving.observability.alerts.alert_slack",
-        new_callable=AsyncMock,
-    ) as mock_alert:
-        for i in range(10):
-            await rule.on_record(_make_eviction_record(request_id=f"r{i}"))
-
-    assert mock_alert.await_count == 0
+    engine._build_rules()
+    assert not hasattr(cfg.rules, "prefix_cache_pending_leak")
+    assert all(rule.name != "prefix_cache_pending_leak" for rule in engine._rules)
 
 
 # ----------------------------------------------------------------------

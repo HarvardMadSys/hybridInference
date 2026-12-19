@@ -9,11 +9,9 @@ selection semantics:
 
 When ``latency_hedge_mode="probability_target"``, the router may wrap the
 selected primary in a delayed ``HedgedAdapter`` using RouteWise checkpoint
-probability math. The session prefix cache is gated by
-``prefix_cache_cost_adjustment_enabled`` (default off): when enabled, API
-candidates fold the session-scoped prefix estimate into effective cost before
-the LP and successful selections warm the cache for the next turn; the
-``L/U`` envelope and actual billing remain driven by observed cost.
+probability math. Without a reliable provider cache residency signal, route-time
+on-demand effective cost evaluates at cold input pricing (``n_cache = 0``),
+while actual post-completion billing and usage telemetry remain cache-aware.
 """
 
 from __future__ import annotations
@@ -79,7 +77,7 @@ from routing.telemetry import (
 from serving.exceptions import operator_safe_error
 from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
-from serving.utils.tokens import estimate_prompt_tokens_bounded, run_tokenization
+from serving.utils.tokens import estimate_prompt_tokens_bounded
 from serving.utils.workers import configured_worker_count
 
 from .candidates import (
@@ -108,11 +106,6 @@ from .hedging import HedgedAdapter
 from .latency import ProviderProfile
 from .lp import LPCandidate, LPSolution, solve_cost_budgeted_mean_ttft
 from .predictor import BucketMeanOutputPredictor, BucketMeanPrediction
-from .prefix_cache import PrefixCacheCoordinator, price_delta_per_token
-from .prefix_cache_pending import (
-    PREFIX_CACHE_PENDING_SWEEP_INTERVAL_SECONDS,
-    PendingPrefixCacheStore,
-)
 from .quota import ProviderQuotaSnapshotStore, QuotaPool
 
 logger = get_logger(__name__)
@@ -312,9 +305,6 @@ class FeasibleProviderCandidate:
     mean_ttft_sec: float
     mean_ttft_source: str
     cost_reason: str
-    prefix_cache_discount_usd: float = 0.0
-    prefix_cache_expected_tokens: float = 0.0
-    prefix_cache_adjustment_applied: bool = False
     quota_pool: str | None = None
     concurrency_pool: str | None = None
     quota_used_fraction: float | None = None
@@ -560,62 +550,9 @@ def _failure_is_endpoint_evidence(obs: RoutingObservation) -> bool:
     )
 
 
-# Where a request's prefix-cache blocks are kept in its routing context.
-_PREFIX_BLOCKS_KEY = "prefix_cache_blocks"
 # Where a request's prompt-token estimate is kept in its routing context, with
 # the messages it was taken from.
 _PROMPT_TOKENS_KEY = "prompt_tokens_estimate"
-
-
-@dataclass(frozen=True, slots=True)
-class _PrefixBlocksMemo:
-    """One request's prefix-cache blocks and the inputs they were built from.
-
-    ``blocks`` is None when building failed. That is kept as well: the same
-    inputs fail the same way, and each solve used to find out again.
-    """
-
-    coordinator: Any
-    messages: Any
-    tools: Any
-    response_format: Any
-    blocks: tuple[Any, ...] | None
-
-    @classmethod
-    def build(
-        cls,
-        coordinator: Any,
-        context: Mapping[str, Any],
-        params: Mapping[str, Any],
-    ) -> _PrefixBlocksMemo:
-        """Build the blocks for the request ``context`` and ``params`` describe."""
-        messages = context.get("messages")
-        tools = params.get("tools")
-        response_format = params.get("response_format")
-        try:
-            blocks = coordinator.build_blocks(
-                messages or [],
-                tools=tools,
-                response_format=response_format,
-            )
-        except Exception:
-            logger.debug("prefix_cache cost build_blocks failed", exc_info=True)
-            blocks = None
-        return cls(coordinator, messages, tools, response_format, blocks)
-
-    def matches(
-        self,
-        coordinator: Any,
-        context: Mapping[str, Any],
-        params: Mapping[str, Any],
-    ) -> bool:
-        """Return whether these blocks were built from exactly these inputs."""
-        return (
-            self.coordinator is coordinator
-            and self.messages is context.get("messages")
-            and self.tools is params.get("tools")
-            and self.response_format is params.get("response_format")
-        )
 
 
 class RouteWiseRouter:
@@ -693,15 +630,10 @@ class RouteWiseRouter:
         self._local_quota_fallback_pools: set[str] = set()
         self._local_quota_fallback_limits: dict[QuotaSource, int] = {}
         self._allow_uncalibrated_quota_only = False
-        self.prefix_cache = PrefixCacheCoordinator(
-            enabled=self.config.prefix_cache_cost_adjustment_enabled,
-        )
 
         self._latency_profiles: dict[str, ProviderProfile] = {}
         self._latency_history_priors_ms: dict[str, float] = {}
-        self.pending_prefix_cache = PendingPrefixCacheStore()
         self._route_commit_lock = threading.RLock()
-        self._prefix_cache_sweep_task: asyncio.Task[None] | None = None
         self._quota_refresh_task: asyncio.Task[None] | None = None
         self._probe_task: asyncio.Task[None] | None = None
         self._probe_task_config: tuple[bool, float] | None = None
@@ -778,7 +710,6 @@ class RouteWiseRouter:
             if model_scope is not None:
                 self._model_scope = frozenset(model_scope)
             self.route_table = route_table
-            self.pending_prefix_cache.clear()
             self._last_lp_statuses = {}
             self._last_lp_weights = {}
             self._rebuild_from_route_table()
@@ -965,13 +896,6 @@ class RouteWiseRouter:
             already_started = self._lifecycle_started
             self._lifecycle_started = True
             try:
-                if self.prefix_cache.enabled and (
-                    self._prefix_cache_sweep_task is None or self._prefix_cache_sweep_task.done()
-                ):
-                    self._prefix_cache_sweep_task = asyncio.create_task(
-                        self._sweep_pending_prefix_cache_loop(),
-                        name="RouteWiseRouter.sweep_pending_prefix_cache",
-                    )
                 self._ensure_quota_refresh_task()
                 await self.refresh_probe_task()
             except BaseException:
@@ -1029,17 +953,11 @@ class RouteWiseRouter:
         # settings refresh can then stop a probe but cannot replace it, and
         # a concurrent start waits until every old maintenance task is gone.
         self._lifecycle_started = False
-        background_tasks = [
-            task
-            for task in (self._prefix_cache_sweep_task, self._quota_refresh_task)
-            if task is not None
-        ]
-        self._prefix_cache_sweep_task = None
+        quota_refresh_task = self._quota_refresh_task
         self._quota_refresh_task = None
-        for task in background_tasks:
-            task.cancel()
-        for task in background_tasks:
-            await _await_cancelled_child(task)
+        if quota_refresh_task is not None:
+            quota_refresh_task.cancel()
+            await _await_cancelled_child(quota_refresh_task)
 
         async with self._probe_task_reconcile_lock:
             probe_task = self._probe_task
@@ -1048,22 +966,6 @@ class RouteWiseRouter:
             if probe_task is not None:
                 probe_task.cancel()
                 await _await_cancelled_child(probe_task)
-
-    async def _sweep_pending_prefix_cache_loop(self) -> None:
-        try:
-            while True:
-                await asyncio.sleep(PREFIX_CACHE_PENDING_SWEEP_INTERVAL_SECONDS)
-                try:
-                    self.pending_prefix_cache.sweep_expired()
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    logger.exception(
-                        "routewise_pending_prefix_cache_sweep_failed",
-                        extra={"event": "routewise_pending_prefix_cache_sweep_failed"},
-                    )
-        except asyncio.CancelledError:
-            return
 
     async def refresh_quota_snapshots_once(self) -> None:
         """Refresh provider quota snapshots for configured S_Q candidates."""
@@ -1891,7 +1793,7 @@ class RouteWiseRouter:
             if model_id not in self.route_candidates:
                 return frozenset()
             context = {"endpoint_scope": endpoint_scope}
-            candidates, _ = self._build_candidates(
+            candidates = self._build_candidates(
                 model_id,
                 prompt_tokens=prompt_tokens,
                 predicted_output_tokens=self._predict_output(
@@ -1929,14 +1831,13 @@ class RouteWiseRouter:
         admission_refused: set[str] | None = None,
         capacity_refused: set[str] | None = None,
         modality_refused: set[str] | None = None,
-    ) -> tuple[list[FeasibleProviderCandidate], tuple[tuple[Any, ...], dict[str, Any]] | None]:
+    ) -> list[FeasibleProviderCandidate]:
         model_id = self.canonical_model_id(model_id)
         entries = self.route_candidates.get(model_id)
         if entries is None:
             raise ValueError(f"RouteWiseRouter has no route for model '{model_id}'")
 
         candidates: list[FeasibleProviderCandidate] = []
-        prefix_context = self._prefix_cache_cost_context(model_id, context)
         required_modalities = (
             context.get("required_modalities", frozenset()) if context is not None else frozenset()
         )
@@ -1992,24 +1893,6 @@ class RouteWiseRouter:
                 provider_type = "on_demand"
                 cost = request_cost
                 reason = "cold_api_cost"
-                prefix_discount = 0.0
-                prefix_expected = 0.0
-                prefix_applied = False
-                if prefix_context is not None:
-                    (
-                        cost,
-                        prefix_discount,
-                        prefix_expected,
-                        prefix_applied,
-                    ) = self._apply_prefix_cache_cost_adjustment(
-                        model_id=model_id,
-                        route_candidate=route_candidate,
-                        pricing=pricing,
-                        cold_cost=request_cost,
-                        prefix_context=prefix_context,
-                    )
-                    if prefix_applied:
-                        reason = "prefix_cache_adjusted_api_cost"
             elif route_candidate.provider_type is ProviderType.QUOTA:
                 if envelope is None:
                     # No calibrated envelope: skip quota providers rather than
@@ -2040,9 +1923,6 @@ class RouteWiseRouter:
                     upper=envelope.upper,
                 )
                 reason = "quota_shadow_price"
-                prefix_discount = 0.0
-                prefix_expected = 0.0
-                prefix_applied = False
             elif route_candidate.provider_type is ProviderType.CONCURRENCY:
                 concurrency_pool_id = route_candidate.concurrency_pool
                 concurrency_pool = (
@@ -2059,9 +1939,6 @@ class RouteWiseRouter:
                 provider_type = "concurrency"
                 cost = 0.0
                 reason = "available_concurrency_slot"
-                prefix_discount = 0.0
-                prefix_expected = 0.0
-                prefix_applied = False
             else:
                 continue
 
@@ -2084,9 +1961,6 @@ class RouteWiseRouter:
                     mean_ttft_sec=mean_ttft_sec,
                     mean_ttft_source=mean_ttft_source,
                     cost_reason=reason,
-                    prefix_cache_discount_usd=prefix_discount,
-                    prefix_cache_expected_tokens=prefix_expected,
-                    prefix_cache_adjustment_applied=prefix_applied,
                     quota_pool=quota_pool_id,
                     concurrency_pool=concurrency_pool_id,
                     quota_used_fraction=used_fraction,
@@ -2109,134 +1983,11 @@ class RouteWiseRouter:
                     message, model_id=model_id, modalities=required_modalities
                 )
             raise AllCircuitsOpenError(message)
-        return candidates, prefix_context
-
-    def _prefix_cache_session(self, context: dict[str, Any] | None) -> str | None:
-        """Return the session a request's prefix-cache costing is scoped to, if it is eligible."""
-        if not self.config.prefix_cache_cost_adjustment_enabled or context is None:
-            return None
-        # Synthetic probes intentionally skip observations, so creating a
-        # pending warm for them would guarantee a later TTL eviction alert.
-        if bool(req_ctx.get().get("synthetic_probe")):
-            return None
-        params = context.get("params")
-        session = str(params.get("session_id") or "") if isinstance(params, dict) else ""
-        return session or None
-
-    def _request_prefix_blocks(self, context: dict[str, Any]) -> tuple[Any, ...] | None:
-        """Return the request's prefix-cache blocks, built at most once per request.
-
-        Every solve prices the candidates again -- the first decision, each
-        re-solve after a failure, each hedge checkpoint -- and building the
-        blocks serializes and tokenizes the whole request. The first build is
-        kept in the request context and reused while the inputs are the same
-        objects; ``_prepare_prefix_cache_blocks`` usually makes it, off the event
-        loop, before the first solve.
-        """
-        params = context["params"]
-        memo = context.get(_PREFIX_BLOCKS_KEY)
-        if isinstance(memo, _PrefixBlocksMemo) and memo.matches(self.prefix_cache, context, params):
-            return memo.blocks
-        memo = _PrefixBlocksMemo.build(self.prefix_cache, context, params)
-        context[_PREFIX_BLOCKS_KEY] = memo
-        return memo.blocks
-
-    async def _prepare_prefix_cache_blocks(self, context: dict[str, Any]) -> None:
-        """Build an eligible request's prefix-cache blocks in the tokenizer pool.
-
-        The same blocks the first solve would build (``_request_prefix_blocks``),
-        built before it on a worker thread: tokenizing a long prompt takes
-        hundreds of milliseconds, which would otherwise run on the event loop
-        under the router's commit lock.
-        """
-        if self._prefix_cache_session(context) is None:
-            return
-        context[_PREFIX_BLOCKS_KEY] = await run_tokenization(
-            _PrefixBlocksMemo.build, self.prefix_cache, context, context["params"]
-        )
-
-    def _prefix_cache_cost_context(
-        self,
-        model_id: str,
-        context: dict[str, Any] | None,
-    ) -> tuple[tuple[Any, ...], dict[str, Any]] | None:
-        """Return request prefix-cache inputs for cost adjustment, if eligible."""
-        session = self._prefix_cache_session(context)
-        if session is None or context is None:
-            return None
-        params = context["params"]
-        blocks = self._request_prefix_blocks(context)
-        if blocks is None:
-            return None
-        user = str(req_ctx.get().get("affinity_key") or "")
-        cache_params = self._cache_affecting_params(params)
-        # ``scopes`` is filled in by _apply_prefix_cache_cost_adjustment as each
-        # eligible candidate is priced, so the post-success warm only covers the
-        # providers the cost estimate actually applied to (direct, cache-priced,
-        # non-rotating) and never rebuilds blocks/scopes a second time.
-        return blocks, {
-            "model_id": model_id,
-            "session": session,
-            "user": user,
-            "cache_params": cache_params,
-            "scopes": {},
-        }
-
-    def _apply_prefix_cache_cost_adjustment(
-        self,
-        *,
-        model_id: str,
-        route_candidate: RouteProviderCandidate,
-        pricing: CandidatePricing,
-        cold_cost: float,
-        prefix_context: tuple[tuple[Any, ...], dict[str, Any]],
-    ) -> tuple[float, float, float, bool]:
-        """Return API effective cost after a guarded prefix-cache discount."""
-        adapter = route_candidate.adapter
-        if self._has_rotating_key_pool(adapter):
-            return cold_cost, 0.0, 0.0, False
-        delta = price_delta_per_token(
-            pricing.prompt,
-            pricing.cache_read,
-        )
-        if delta <= 0.0:
-            return cold_cost, 0.0, 0.0, False
-
-        blocks, info = prefix_context
-        provider_id = str(getattr(adapter.config, "provider", "") or "")
-        scope = self.prefix_cache.scope_for(
-            session=str(info["session"]),
-            provider_id=provider_id,
-            endpoint_id=route_candidate.endpoint_id,
-            model_profile=model_id,
-            user=str(info["user"]),
-            cache_params=str(info["cache_params"]),
-        )
-        # Stash this eligible candidate's scope so the selected request can warm
-        # it after a successful observation without rebuilding blocks/scopes.
-        scopes = info.get("scopes")
-        if isinstance(scopes, dict):
-            scopes[route_candidate.endpoint_id] = scope
-        record = self.prefix_cache.evaluate(
-            scope,
-            blocks,
-            cold_cost=cold_cost,
-            price_delta=delta,
-        )
-        discount = record.cache_discount if record.would_apply else 0.0
-        adjusted = max(0.0, cold_cost - discount)
-        return adjusted, discount, record.expected_cached_tokens, record.would_apply
-
-    @staticmethod
-    def _has_rotating_key_pool(adapter: Any) -> bool:
-        keys = getattr(adapter.config, "api_keys", None)
-        return isinstance(keys, list) and len(keys) > 1
+        return candidates
 
     @staticmethod
     def _routing_dollar_estimate(candidate: FeasibleProviderCandidate) -> float:
         """Return the decision-time dollar estimate for metadata / hedging cost."""
-        if candidate.provider_type == "on_demand":
-            return candidate.effective_cost_usd
         return candidate.request_cost_usd
 
     def _sample_solution(
@@ -2459,10 +2210,9 @@ class RouteWiseRouter:
             "hedge_delay_ms": None,
             "hedge_success_probability": None,
             "lp_budget_usd": solution.budget_usd,
-            # Decision-time dollar estimate at predicted tokens. On-demand uses the
-            # effective cost because guarded prefix-cache adjustment is part of
-            # the P_O cost formula; P_Q/P_C retain the raw API reference because
-            # their effective cost is a quota/concurrency shadow price.
+            # Decision-time dollar estimate at predicted tokens (cold input cost;
+            # P_Q/P_C retain the raw API reference because their effective cost
+            # is a quota/concurrency shadow price).
             "primary_routing_estimated_cost_usd": self._routing_dollar_estimate(selected),
             "backup_routing_estimated_cost_usd": None,
             "routing_estimated_cost_usd": self._routing_dollar_estimate(selected),
@@ -2475,16 +2225,6 @@ class RouteWiseRouter:
                         c.endpoint_id: c.request_cost_usd for c in candidates
                     },
                     "candidate_cost_reasons": {c.endpoint_id: c.cost_reason for c in candidates},
-                    "candidate_prefix_cache_discounts_usd": {
-                        c.endpoint_id: c.prefix_cache_discount_usd
-                        for c in candidates
-                        if c.prefix_cache_discount_usd > 0
-                    },
-                    "candidate_prefix_cache_expected_tokens": {
-                        c.endpoint_id: c.prefix_cache_expected_tokens
-                        for c in candidates
-                        if c.prefix_cache_expected_tokens > 0
-                    },
                     "candidate_quota_used_fraction": {
                         c.endpoint_id: c.quota_used_fraction
                         for c in candidates
@@ -2565,7 +2305,7 @@ class RouteWiseRouter:
         if primary_profile is None:
             return None
 
-        candidates, _ = self._build_candidates(
+        candidates = self._build_candidates(
             model_id,
             prompt_tokens=prompt_tokens,
             predicted_output_tokens=predicted_output_tokens,
@@ -2935,7 +2675,7 @@ class RouteWiseRouter:
         admission_refused: set[str] = set()
         capacity_refused: set[str] = set()
         modality_refused: set[str] = set()
-        candidates, prefix_context = self._build_candidates(
+        candidates = self._build_candidates(
             model_id,
             prompt_tokens=prompt_tokens,
             predicted_output_tokens=prediction.tokens,
@@ -3061,11 +2801,6 @@ class RouteWiseRouter:
                             primary_release_handoff=reservation.hand_off,
                             backup_after_primary_failure=_primary_failure_starts_backup,
                         )
-                    if self.prefix_cache.enabled:
-                        self._stash_prefix_for_commit(
-                            prefix_context,
-                            trace.request_id,
-                        )
                     return decision
                 except BaseException:
                     # Construction happens after a provider commit. Keep the
@@ -3098,79 +2833,8 @@ class RouteWiseRouter:
         """
         return LeafBackend.for_binding(binding_for_adapter(adapter, model_id=model_id))
 
-    def _stash_prefix_for_commit(
-        self,
-        prefix_context: tuple[tuple[Any, ...], dict[str, Any]] | None,
-        request_id: str | None,
-    ) -> None:
-        """Stash request blocks and eligible-candidate scopes for the warm on success.
-
-        The scopes were collected by :meth:`_apply_prefix_cache_cost_adjustment`
-        while pricing candidates, so only providers the cost estimate applied to
-        (direct, cache-priced, non-rotating) are present. The commit
-        (:meth:`_commit_prefix_cache_observation`) looks the winning endpoint up by
-        id, so a winner without a scope here -- e.g. a rotating-key or no-delta
-        provider -- is simply not warmed.
-
-        Correlated explicitly by the request id carried in the request-local
-        trace and later copied into ``RoutingObservation``.
-        """
-        if prefix_context is None:
-            return
-        blocks, info = prefix_context
-        scopes = info.get("scopes") or {}
-        if not scopes:
-            return
-        stash_key = str(request_id or "")
-        if not stash_key:
-            return
-        self.pending_prefix_cache.put(stash_key, blocks, scopes)
-
-    def _commit_prefix_cache_observation(self, obs: RoutingObservation) -> None:
-        """On a selected success, commit the winning provider's prefix to memory.
-
-        Only successful observations warm history, and only under the endpoint that
-        actually served (``obs.endpoint_id``) — so failed, fallback, or lost-hedge
-        attempts are never recorded as warm. ``RoutingObservation.request_id``
-        explicitly correlates the success with its route-time prefix snapshot.
-        """
-        request_id = str(getattr(obs, "request_id", None) or "")
-        if not request_id:
-            return
-        # A non-terminal failed attempt must not consume the stash because the
-        # winning fallback/hedge observation still needs it. A terminal failed
-        # observation (including an empty completion) has no future winner and
-        # therefore discards it without warming.
-        if not obs.success:
-            if getattr(obs, "terminal", True):
-                self.pending_prefix_cache.discard(request_id)
-            return
-        stashed = self.pending_prefix_cache.pop(request_id)
-        if stashed is None:
-            return
-        scope = stashed.scopes.get(obs.endpoint_id)
-        if scope is None:
-            return
-        if obs.admits_real_work:
-            self.prefix_cache.remember(scope, stashed.blocks)
-        else:
-            # A successful transport can still be only a warmup notice. Keep
-            # prior prefix memory alive, but do not replace it with that stub.
-            self.prefix_cache.refresh_liveness(scope)
-
-    @staticmethod
-    def _cache_affecting_params(params: Any) -> str:
-        """Return a stable string of the request params that bust prefix cache."""
-        if not isinstance(params, dict):
-            return ""
-        keys = ("temperature", "top_p", "top_k", "tools", "response_format")
-        relevant = {key: params[key] for key in keys if params.get(key) is not None}
-        return json.dumps(relevant, sort_keys=True, default=str)
-
     def record_observation(self, obs: RoutingObservation) -> None:
         """Update output predictor, latency profile, and L/U envelope."""
-        if self.prefix_cache.enabled:
-            self._commit_prefix_cache_observation(obs)
         model_id = self.canonical_model_id(obs.model_id)
         if obs.completion_tokens > 0:
             self.predictor.update(model_id, obs.prompt_tokens, obs.completion_tokens)
@@ -3604,7 +3268,6 @@ class RouteWiseRouter:
             ),
             "routing_options": routing_options,
         }
-        await self._prepare_prefix_cache_blocks(context)
         trace = RoutingTrace(request_id=str(request_id))
         decision: RoutingDecision | None = None
         last_attempted: BaseAdapter | None = None
@@ -3676,7 +3339,6 @@ class RouteWiseRouter:
                     trace.excluded_endpoint_ids.add(endpoint_id)
                     continue
         except BaseException as exc:
-            self.pending_prefix_cache.discard(str(request_id))
             routing = getattr(exc, "_routing", None)
             if not isinstance(routing, dict):
                 adapter = last_attempted
@@ -3736,7 +3398,6 @@ class RouteWiseRouter:
             ),
             "routing_options": routing_options,
         }
-        await self._prepare_prefix_cache_blocks(context)
         trace = RoutingTrace(request_id=str(request_id))
         decision: RoutingDecision | None = None
         last_attempted: BaseAdapter | None = None
@@ -3777,7 +3438,6 @@ class RouteWiseRouter:
                     )
                     try:
                         async for chunk in attempt_stream:
-                            self.pending_prefix_cache.touch(str(request_id))
                             if isinstance(chunk, str) and chunk.strip() == "data: [DONE]":
                                 done_chunk = chunk
                                 continue
@@ -3846,7 +3506,6 @@ class RouteWiseRouter:
                     trace.excluded_endpoint_ids.add(endpoint_id)
                     continue
         except BaseException as exc:
-            self.pending_prefix_cache.discard(str(request_id))
             routing = getattr(exc, "_routing", None)
             if not isinstance(routing, dict):
                 adapter = last_attempted

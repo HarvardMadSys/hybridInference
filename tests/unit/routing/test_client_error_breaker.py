@@ -28,7 +28,6 @@ from routing.endpoint_health import (
     _is_client_error,
 )
 from routing.routewise.decisions import ProviderReservation, RoutingDecision, RoutingTrace
-from routing.routewise.prefix_cache_pending import PendingPrefixCacheStore
 from routing.routewise.router import RouteWiseRouter
 
 
@@ -109,11 +108,8 @@ class _CaptureRouteWise(RouteWiseRouter):
 
     def __init__(self) -> None:
         self.captured: list[dict] = []
-        self.pending_prefix_cache = PendingPrefixCacheStore()
         # fallback_mode != "policy" so both paths re-raise right after recording.
-        self.config = types.SimpleNamespace(
-            fallback_mode="off", prefix_cache_cost_adjustment_enabled=False
-        )
+        self.config = types.SimpleNamespace(fallback_mode="off")
         self._fake = _FakeAdapter()
 
     def _select_decision(self, model_id, context=None, trace=None, **kwargs):  # type: ignore[override]
