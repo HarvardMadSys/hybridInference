@@ -12,7 +12,7 @@
 <a href="https://demo.hybridinference.org/"><b>Live Demo</b></a> |
 <a href="https://doc.hybridinference.org/"><b>Documentation</b></a> |
 <a href="https://arxiv.org/abs/2612.26123"><b>Nimbus</b></a> |
-<a href="#citation"><b>Routewiser (EuroSys '27)</b></a> |
+<a href="#citation"><b>RouteWise (EuroSys '27)</b></a> |
 <a href="https://join.slack.com/t/hybridinference/shared_invite/zt-4a6csrbu8-JgrTHo_CgcK6G0FnejGwfw"><b>Join Slack</b></a>
 </p>
 
