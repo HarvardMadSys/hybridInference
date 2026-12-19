@@ -27,6 +27,11 @@ time (measured on the chat route).
   hundred; OpenAI's Chat Completions accepts at most 128.
 * :data:`MAX_STOP_SEQUENCES`: OpenAI accepts at most 4.
 
+:data:`MAX_LOGPROB_TOKEN_IDS` is not generous. It is vLLM's own limit on the
+token ids whose logprobs a request may ask for
+(``vllm.sampling_params.MAX_LOGPROB_TOKEN_IDS``), and vLLM refuses a longer
+list, so the gateway refuses it first.
+
 A request over a limit is answered 400, naming the limit, in the surface's own
 error shape.
 
@@ -60,6 +65,7 @@ from typing import Any
 __all__ = [
     "MAX_BODY_VALUES",
     "MAX_EFFORT_CHARS",
+    "MAX_LOGPROB_TOKEN_IDS",
     "MAX_MESSAGES",
     "MAX_OPTION_CHARS",
     "MAX_PARTS_PER_MESSAGE",
@@ -84,6 +90,7 @@ MAX_PARTS_PER_MESSAGE = 10_000
 MAX_PARTS_PER_REQUEST = 100_000
 MAX_TOOLS = 2_000
 MAX_STOP_SEQUENCES = 64
+MAX_LOGPROB_TOKEN_IDS = 128
 
 #: Longest ``reasoning_effort``: as long as the longest level a route's
 #: ``reasoning_effort_map`` may hold (``serving.adapters.reasoning_effort``).
@@ -311,7 +318,8 @@ def chat_limit_problem(body: Any) -> str | None:
     """Describe the first count in a Chat Completions body over its limit, or None.
 
     Counts ``messages``, each message's ``content`` parts and ``tool_calls``,
-    ``tools`` and ``stop``. A field of another type is left to validation.
+    ``tools``, ``stop`` and ``logprob_token_ids``. A field of another type is
+    left to validation.
     """
     if not isinstance(body, dict):
         return None
@@ -325,6 +333,9 @@ def chat_limit_problem(body: Any) -> str | None:
         )
         or _length_problem(body.get("tools"), MAX_TOOLS, "tools")
         or _length_problem(body.get("stop"), MAX_STOP_SEQUENCES, "stop sequences")
+        or _length_problem(
+            body.get("logprob_token_ids"), MAX_LOGPROB_TOKEN_IDS, "logprob token ids"
+        )
     )
 
 

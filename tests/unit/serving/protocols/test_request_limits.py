@@ -14,6 +14,7 @@ import pytest
 
 from serving.protocols import request_limits
 from serving.protocols.request_limits import (
+    MAX_LOGPROB_TOKEN_IDS,
     MAX_MESSAGES,
     MAX_PARTS_PER_MESSAGE,
     MAX_PARTS_PER_REQUEST,
@@ -101,8 +102,21 @@ def test_an_ordinary_chat_request_is_within_every_limit():
             _chat(stop=["x"] * (MAX_STOP_SEQUENCES + 1)),
             f"Too many stop sequences: {MAX_STOP_SEQUENCES + 1}, at most {MAX_STOP_SEQUENCES}",
         ),
+        (
+            _chat(logprobs=True, logprob_token_ids=[0] * (MAX_LOGPROB_TOKEN_IDS + 1)),
+            f"Too many logprob token ids: {MAX_LOGPROB_TOKEN_IDS + 1}, "
+            f"at most {MAX_LOGPROB_TOKEN_IDS}",
+        ),
     ],
-    ids=["messages", "parts-in-a-message", "parts-and-calls", "parts-in-all", "tools", "stop"],
+    ids=[
+        "messages",
+        "parts-in-a-message",
+        "parts-and-calls",
+        "parts-in-all",
+        "tools",
+        "stop",
+        "logprob-token-ids",
+    ],
 )
 def test_a_chat_request_over_a_limit_is_named(body, expected):
     assert chat_limit_problem(body) == expected
@@ -114,6 +128,8 @@ def test_a_chat_request_at_every_limit_passes():
         messages=[{"role": "user", "content": [_TEXT] * per_message}] * MAX_MESSAGES,
         tools=[_TOOL] * MAX_TOOLS,
         stop=["x"] * MAX_STOP_SEQUENCES,
+        logprobs=True,
+        logprob_token_ids=[0] * MAX_LOGPROB_TOKEN_IDS,
     )
 
     assert chat_limit_problem(body) is None
