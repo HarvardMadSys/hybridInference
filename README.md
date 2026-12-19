@@ -25,50 +25,52 @@ service.
 
 ## Why HybridInference
 
-- **Cost-aware routing.** [RouteWise](ROUTING.md#start-routewise), from our EuroSys '27 paper,
-  picks a provider for each request by price and measured time-to-first-token,
-  within a budget you set with one knob. When the first choice looks slow, it
-  can send a hedged backup.
-- **Your GPUs first, the cloud on overflow.** Weighted splits, health-aware
-  fallback and [session affinity](docs/operator/routing.md#session-affinity)
-  across local and remote routes.
-  [Queue-wait offload](docs/operator/routing.md#queue-wait-offload) sends a
-  request to the cloud only when your servers can't start it in time;
-  [Nimbus admission](ROUTING.md#enable-nimbus) lets a process
-  beside the engine decide which requests it takes.
-- **Both major APIs.** OpenAI's Chat Completions, Completions,
-  [Responses](docs/user/api.md#the-responses-api) and Embeddings, plus
-  [Anthropic's Messages API](docs/user/api.md#anthropics-messages-api). Most
-  SDKs and tools work unchanged, [Claude Code](docs/user/claude-code-setup.md)
-  included.
-- **Cost on every response.** Each OpenAI-compatible response reports what the
-  request cost and the
-  [quota left](docs/user/api.md#what-the-gateway-adds-to-a-response) on its
-  key, project or account.
-- **Batches that yield to people.** [Batches](docs/user/batches.md) follow
-  OpenAI's Batch API. By default they run only on your own servers and give way
-  to interactive traffic. They can also borrow
-  [lab GPUs](docs/operator/batches.md#lab-machines) whose owners take them back
-  at will, or
+- **Cost-aware routing.** [RouteWise](ROUTING.md#start-routewise), introduced in
+  our EuroSys '27 paper, selects a provider for each request based on price and
+  observed time-to-first-token (TTFT). A single knob controls your spending
+  budget. When a request risks missing its latency target, RouteWise can hedge
+  it with a backup provider.
+
+- **Local GPUs first, cloud on demand.** Route requests across local and cloud
+  providers with weighted traffic splits, health-aware failover, and
+  [session affinity](docs/operator/routing.md#session-affinity).
+  [Queue-wait offload](docs/operator/routing.md#queue-wait-offload) sends
+  requests to the cloud only when local servers cannot start them in time.
+  [Nimbus admission](ROUTING.md#enable-nimbus) delegates admission decisions
+  to a process running alongside the inference engine.
+
+- **OpenAI- and Anthropic-compatible APIs.** Support for OpenAI's Chat
+  Completions, Completions, [Responses](docs/user/api.md#the-responses-api),
+  and Embeddings APIs, as well as
+  [Anthropic's Messages API](docs/user/api.md#anthropics-messages-api).
+  Most existing SDKs and tools work unchanged, including
+  [Claude Code](docs/user/claude-code-setup.md).
+
+- **Batch inference on spare GPU capacity.** Run benchmarks and offline
+  workloads through an OpenAI-compatible [Batch API](docs/user/batches.md).
+  By default, batch jobs run locally and yield to interactive traffic.
+  They can also borrow idle [lab GPUs](docs/operator/batches.md#lab-machines)
+  that owners can reclaim at any time, or
   [wait for cluster jobs](docs/operator/add-local-model.md#showing-the-queue-in-the-admin-console)
-  that start models on demand.
-- **Shadow experiments on real traffic.**
-  [Experiments](docs/operator/experiments.md) replay sampled requests against a
-  new engine, model, router or prompt and compare latency, success and cost.
-  Users see only their own answers and bills. Outside researchers can propose
-  experiments through the [research platform](docs/operator/research-platform.md);
-  only an administrator can start one.
-- **Accounts for a whole university.** Approvals and suspensions, daily
-  quotas, per-user concurrency limits, model access controls,
-  [organizations](docs/operator/organizations.md) with
-  [single sign-on](docs/operator/sso.md) and their own spend limits, and
-  [OpenInfra](docs/operator/openinfra.md), a public page of live metrics from
-  your GPU fleet.
-- **Configured in the console, not in files.** Providers, credentials, routes,
-  weights, RouteWise and the gateway's own settings are edited in Admin and
-  stored in PostgreSQL. The environment holds little more than the database
-  connection. Admin also shows each provider's latency and speed, runs endpoint
-  probes, and logs every request with its tokens, cost and first-token latency.
+  to launch models on demand.
+
+- **Shadow experiments on production traffic.**
+  [Experiments](docs/operator/experiments.md) replay sampled requests against
+  alternative inference engines, models, routers, or prompts to compare
+  latency, success rates, and cost without affecting user responses or bills.
+  External researchers can propose experiments through the
+  [research platform](docs/operator/research-platform.md), with administrators
+  retaining control over execution.
+
+- **Multi-tenant access and cost management.** Manage user approvals and
+  suspensions, daily quotas, per-user concurrency limits, and model access.
+  Create [organizations](docs/operator/organizations.md) with
+  [single sign-on (SSO)](docs/operator/sso.md) and independent spending limits.
+
+- **Public infrastructure observability.**
+  [OpenInfra](docs/operator/openinfra.md) provides a public dashboard with
+  live metrics from your GPU fleet.
+
 
 ## See It Running
 
