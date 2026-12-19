@@ -334,12 +334,15 @@ A resource limit in `router_params:` fails at boot. The retired keys
 `prefill_load_max_penalty_ms` and `latency_min_samples` are ignored with a
 warning; remove them.
 
-**Hedging.** With `latency_hedge_mode: probability_target`, a primary that
-hasn't started answering by a checkpoint may race a backup; long prefill alone
-doesn't trigger one. A primary that refuses the request as malformed or too
-long gets no backup, and two malformed refusals stop re-solving. The stream
-race's 60-second deadline counts as a failed attempt for each open leg but
-against no breaker.
+**Hedging.** With `latency_hedge_mode: probability_target`, RouteWise uses
+each endpoint's observed TTFT distribution directly, without adjusting it for
+prompt length. If the primary is still waiting for its first token, RouteWise
+sends the cheapest eligible backup at the last checkpoint where the pair can
+still meet the target probability. A long prompt may incur prefill costs on
+both endpoints. A primary that refuses the request as malformed or too long
+gets no backup, and two malformed refusals stop re-solving. The stream race's
+60-second deadline counts as a failed attempt for each open leg but against
+no breaker.
 
 **Weights don't split traffic.** Every route with weight above `0` is a full
 candidate, so a 1% canary becomes a peer; set a weight to `0` to exclude a
