@@ -33,6 +33,7 @@ from serving.adapters.reasoning_effort import (
     stored_effort_map,
 )
 from serving.adapters.upstream_limiter import (
+    engine_address,
     infer_deployment_type,
     is_local_endpoint,
     resolve_deployment_classification,
@@ -3053,6 +3054,15 @@ def _validate_route_type_for_strategy(
     )
 
 
+def _refuse_lease_bypass(route, base_url: str) -> None:
+    """Do not let an Admin route reach the model's leased engine without a lease."""
+    for adapter, _, _ in getattr(route, BASELINE_ENTRIES_ATTR, None) or _raw_route_entries(route):
+        if adapter.config.admission == "nimbus" and engine_address(
+            adapter.config.base_url
+        ) == engine_address(base_url):
+            raise HTTPException(status_code=422, detail="This engine requires a Nimbus lease")
+
+
 def _validate_route_for_strategy(adapter, strategy: str, *, nimbus_routewise: bool = False) -> None:
     config = adapter.config
     admission = config.admission
@@ -3317,6 +3327,7 @@ async def _prepare_route_candidate(
         raise HTTPException(status_code=422, detail="provider_model_id must not be blank")
     raw_weight = _validate_positive_weight(weight)
 
+    _refuse_lease_bypass(route, cleaned_base_url)
     provider_for_cfg = _model_config_provider_for_target(target)
     candidate_route_id, candidate_endpoint_id = _runtime_route_ids_for_target(
         model_id=model_id,
@@ -3360,6 +3371,7 @@ async def _prepare_route_candidate(
             # Added providers do not inherit the template engine's admission,
             # nor what its process passes on to the engine.
             "admission": None,
+            "admission_lease_socket": None,
             "admission_json_formats": False,
             "api_key": api_key,
             "api_keys": api_keys,
@@ -3798,6 +3810,15 @@ async def _prepare_route_update(
     catalog_adapter = _effort_catalog_adapter(
         route, route_id, target, cleaned_base_url, provider_model_id
     )
+    # A lease grants capacity on one specific engine. A saved override
+    # cannot move the request while leaving its admission process behind.
+    if cfg.get("admission") != "nimbus":
+        _refuse_lease_bypass(route, cleaned_base_url)
+    elif catalog_adapter is None or deployment_type_override not in (None, "self_hosted"):
+        raise HTTPException(
+            status_code=422,
+            detail="Change a Nimbus lease route's engine and socket together in the model catalog",
+        )
     cfg["reasoning_effort_declared"] = catalog_adapter is not None and getattr(
         catalog_adapter.config, "reasoning_effort_declared", True
     )
@@ -5551,6 +5572,7 @@ async def _route_row(
         deployment_type=deployment_type,
         self_hosted=is_local_endpoint(adapter.config.base_url, deployment_type=deployment_type),
         admission=admission,
+        admission_lease_socket=getattr(adapter.config, "admission_lease_socket", None),
         api_key_id=api_key_id,
         api_key=api_key,
         provider_model_id=provider_model_id,

@@ -182,6 +182,7 @@ def _register_nimbus_model(client, route_table, **router_params):
         for name in ("engine", "cloud")
     ]
     engine.config.admission = "nimbus"
+    engine.config.admission_lease_socket = "/run/nimbus/leases.sock"
     engine.config.deployment_type = "self_hosted"
     route_table.register_route(model_id, [(engine, 1.0), (cloud, 1.0)])
     registry = ModelRouterRegistry(
@@ -399,8 +400,7 @@ async def test_nimbus_cloud_resource_candidates(admin_client, monkeypatch, route
     client, op_store, route_table, _, _ = admin_client
     services = client.app.state.services
     model_id = _register_nimbus_model(client, route_table, routewise={})
-    # The engine's route, the template an added route is cloned from, says its
-    # process passes JSON formats on; an added cloud route has no process.
+    # A cloud route cloned from this engine cannot inherit its lease or JSON declaration.
     engine = route_table.routes[model_id].adapters[0][0]
     engine.config.admission_json_formats = True
     owner = services.model_router_registry.get_router(model_id)
@@ -434,6 +434,7 @@ async def test_nimbus_cloud_resource_candidates(admin_client, monkeypatch, route
             if adapter.config.endpoint_id == row["endpoint_id"]
         )
         assert added_config.admission_json_formats is False
+        assert added_config.admission_lease_socket is None
         assert row["route_type"] == route_type
         assert row["endpoint_id"] in {c.endpoint_id for c in inner.route_candidates[model_id]}
         if route_type == "quota":
@@ -445,6 +446,54 @@ async def test_nimbus_cloud_resource_candidates(admin_client, monkeypatch, route
             assert row["concurrency_limit"] == 10
     finally:
         await owner.stop()
+
+
+async def test_lease_socket_survives_reload_but_cannot_move_to_another_engine(
+    admin_client, monkeypatch
+):
+    client, op_store, table, _, verify = admin_client
+    model_id = _register_nimbus_model(client, table)
+    original = table.routes[model_id].adapters[0][0]
+    monkeypatch.setenv("CHUTES_API_KEY", "example-key")
+    target = {
+        "provider": "chutes",
+        "provider_model_id": "demo",
+        "base_url": "https://engine.example/v1",
+        "deployment_type": "self_hosted",
+    }
+    op_store.list_all_provider_route_configs.return_value = [
+        {"model_id": model_id, "route_id": "engine", **target}
+    ]
+    await apply_persisted_provider_route_configs(client.app.state.services, op_store)
+    restored = table.routes[model_id].adapters[0][0]
+    assert restored is not original
+    url = f"/admin/routing/provider-routes/{model_id}"
+    local, remote = (await client.get(url, headers=AUTH)).json()["routes"]
+    assert local["admission_lease_socket"] == original.config.admission_lease_socket
+    assert remote["admission_lease_socket"] is None
+
+    response = await client.put(
+        f"{url}/engine", json={**target, "provider_model_id": "other"}, headers=AUTH
+    )
+    assert response.status_code == 422
+    assert "Nimbus lease" in response.json()["detail"]
+    # An added fallback must not hit this engine through a different path.
+    response = await client.post(
+        f"/admin/routing/provider-route-candidates/{model_id}",
+        json={
+            "route_type": "on_demand",
+            "capabilities": RUNTIME_CAPABILITIES,
+            "upstream_provider": "chutes",
+            "base_url": "https://engine.example/v2",
+            "provider_model_id": "demo",
+            "deployment_type": "provider_api",
+        },
+        headers=AUTH,
+    )
+    assert response.status_code == 422, response.text
+    assert "Nimbus lease" in response.json()["detail"]
+    verify.assert_not_awaited()
+    op_store.upsert_provider_route_config.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -469,7 +518,7 @@ async def test_nimbus_refuses_to_add_a_bare_engine(admin_client, monkeypatch):
     ("route_id", "deployment_type", "expected_detail"),
     [
         ("engine", "auto", None),
-        ("engine", "provider_api", "Nimbus admission"),
+        ("engine", "provider_api", "Nimbus lease"),
         ("cloud", "self_hosted", "Nimbus admission"),
     ],
 )

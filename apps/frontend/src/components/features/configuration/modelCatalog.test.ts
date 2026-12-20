@@ -24,6 +24,13 @@ import {
   withRouter,
 } from './modelCatalog';
 
+const nimbusRoute = {
+  kind: 'sglang',
+  deployment_type: 'self_hosted',
+  admission: 'nimbus',
+  admission_lease_socket: '/run/nimbus/lease.sock',
+};
+
 describe('modelCatalog', () => {
   it('reads a catalog only when it can write it back exactly', () => {
     expect(parseCatalog('')).toEqual({ document: {}, models: [] });
@@ -91,7 +98,7 @@ describe('modelCatalog', () => {
     expect(effectiveRouter({ id: 'a' }, 'routewise')).toBe('routewise');
     expect(effectiveRouter({ id: 'a', router: 'nimbus' }, 'routewise')).toBe('nimbus');
     expect(newModel([])).toMatchObject({ id: 'new-model', router: 'fixed' });
-    expect(otherRouteKeys({ kind: 'sglang', admission: 'nimbus', extra: 1 })).toEqual(['extra']);
+    expect(otherRouteKeys({ ...nimbusRoute, extra: 1 })).toEqual(['extra']);
 
     // routewise -> nimbus nests top-level RouteWise params under router_params.routewise.
     let model: JsonObject = {
@@ -186,13 +193,12 @@ describe('modelCatalog', () => {
     'allows %s only on Nimbus remote RouteWise routes',
     (rawType) => {
       const providerType = rawType.trim().toLowerCase();
-      const local = { kind: 'sglang', admission: 'nimbus' };
       const remote = { kind: 'openai_compat', provider_type: rawType };
       const model = {
         id: 'chat',
         router: 'nimbus',
         router_params: { cloud_ttft: { fixed_ms: 250, per_input_token_ms: 0.04 }, routewise: null },
-        route: [local, remote],
+        route: [nimbusRoute, remote],
       };
       expect(modelProblems([model])[0]).toEqual([
         `Route 2 uses ${providerType} provider_type, which requires Remote router set to routewise.`,
@@ -200,7 +206,9 @@ describe('modelCatalog', () => {
       const enabled = withNimbusRemoteRouter(model, 'routewise');
       expect(modelProblems([enabled])).toEqual({});
       expect(
-        modelProblems([{ ...enabled, route: [{ ...local, provider_type: rawType }, remote] }])[0],
+        modelProblems([
+          { ...enabled, route: [{ ...nimbusRoute, provider_type: rawType }, remote] },
+        ])[0],
       ).toEqual([`Route 1 with Nimbus admission cannot use ${providerType} provider_type.`]);
     },
   );
@@ -228,7 +236,7 @@ describe('modelCatalog', () => {
             latency_slo_sec: 3,
           },
           route: [
-            { kind: 'sglang', base_url: 'http://localhost:8000/v1', admission: 'nimbus' },
+            { ...nimbusRoute, base_url: 'http://localhost:30000/v1' },
             { kind: 'zai', base_url: 'https://api.z.ai/v4' },
           ],
         },
@@ -251,18 +259,47 @@ describe('modelCatalog', () => {
     expect(problems[3]).toBeUndefined();
   });
 
+  it.each([
+    null,
+    '',
+    'relative.sock',
+    '/tmp/',
+    '/tmp/.',
+    '/tmp/..',
+    '/a://b',
+    '/a\0b',
+    '/a\nb',
+    '/a\x7fb',
+  ])('rejects an invalid Nimbus lease socket %j independently of the router', (socket) => {
+    const route = { ...nimbusRoute, admission_lease_socket: socket };
+    expect(modelProblems([{ id: 'm', router: 'fixed', route: [route] }])[0]).toEqual([
+      'Route 1 needs an absolute Unix socket path in Lease socket.',
+    ]);
+  });
+
+  it('requires a self-hosted SGLang chat route for a lease socket, honoring the model provider', () => {
+    const route = { ...nimbusRoute, kind: '' };
+    const model = { id: 'm', provider: 'openai_compat', route: [route] };
+    expect(modelProblems([model])).toEqual({});
+    expect(modelProblems([{ ...model, model_type: 'embedding' }])[0][0]).toContain('chat model');
+    expect(modelProblems([{ ...model, provider: 'vllm' }])[0][0]).toContain(
+      'sglang or openai_compat',
+    );
+    const undeclared = { ...route, deployment_type: null };
+    expect(modelProblems([{ ...model, route: [undeclared] }])[0][0]).toContain('self_hosted');
+    const orphan = { ...route, admission: null };
+    expect(modelProblems([{ ...model, route: [orphan] }])[0][0]).toContain(
+      'requires Nimbus admission',
+    );
+  });
+
   it('validates Nimbus router prerequisites in modelProblems', () => {
     const valid = {
       id: 'glm-nimbus',
       router: 'nimbus',
       router_params: { cloud_ttft: { fixed_ms: 250, per_input_token_ms: 0.04 } },
       route: [
-        {
-          kind: 'sglang',
-          base_url: 'http://host.docker.internal:18800/v1',
-          deployment_type: 'self_hosted',
-          admission: 'nimbus',
-        },
+        { ...nimbusRoute, base_url: 'http://host.docker.internal:30000/v1' },
         {
           kind: 'zai',
           base_url: 'https://api.z.ai/v4',
@@ -275,10 +312,9 @@ describe('modelCatalog', () => {
       router: 'nimbus',
       route: [
         {
-          kind: 'sglang',
-          base_url: 'http://10.0.0.5:18800/v1',
+          ...nimbusRoute,
+          base_url: 'http://10.0.0.5:30000/v1',
           deployment_type: 'provider_api',
-          admission: 'nimbus',
         },
       ],
     };
@@ -292,9 +328,9 @@ describe('modelCatalog', () => {
     const problems = modelProblems([valid, broken, missingAdmission]);
     expect(problems[0]).toBeUndefined();
     expect(problems[1]).toEqual([
+      'Route 1 with Nimbus admission must use self_hosted deployment.',
       'Nimbus router requires Cloud TTFT fixed (ms) and per token (ms).',
       'Nimbus router requires at least one cloud route without Nimbus admission.',
-      'Route 1 with Nimbus admission must use self_hosted deployment.',
     ]);
     expect(problems[2]).toEqual([
       'Nimbus router requires at least one route with admission set to nimbus.',

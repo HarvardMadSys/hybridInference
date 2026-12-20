@@ -53,6 +53,7 @@ import {
   parseNumberField,
   routesOf,
   stringAt,
+  validLeaseSocket,
   withAdvancedKeys,
   withExplicitRoutes,
   withKey,
@@ -1049,8 +1050,28 @@ function RoutesSection({
                   value={stringAt(route, 'admission')}
                   options={ADMISSIONS}
                   defaultLabel="None"
-                  onChange={(value) => set('admission', value === '' ? undefined : value)}
+                  onChange={(value) => {
+                    const next = withKey(route, 'admission', value || undefined);
+                    if (!value) {
+                      delete next.admission_lease_socket;
+                      delete next.admission_json_formats;
+                    }
+                    setRoute(index, next);
+                  }}
                 />
+                {route.admission === 'nimbus' ? (
+                  <TextInput
+                    id={`${rid}-admission_lease_socket`}
+                    label="Lease socket"
+                    required
+                    mono
+                    value={stringAt(route, 'admission_lease_socket')}
+                    invalid={!validLeaseSocket(stringAt(route, 'admission_lease_socket'))}
+                    placeholder="/run/nimbus/lease.sock"
+                    hint="Use the Nimbus socket for the SGLang engine at Base URL."
+                    onChange={(value) => set('admission_lease_socket', value || undefined)}
+                  />
+                ) : null}
               </div>
               <div className="mt-2.5">
                 <Checkbox

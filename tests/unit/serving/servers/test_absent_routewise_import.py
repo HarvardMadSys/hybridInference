@@ -63,6 +63,7 @@ async def offload():
     local = OpenAICompatAdapter(ModelConfig(
         id="m", name="m", provider="engine", endpoint_id="local",
         base_url="http://localhost:18000/v1", admission="nimbus",
+        deployment_type="self_hosted", admission_lease_socket="/run/nimbus/test.sock",
     ))
     cloud = OpenAICompatAdapter(ModelConfig(
         id="m", name="m", provider="cloud", endpoint_id="remote",

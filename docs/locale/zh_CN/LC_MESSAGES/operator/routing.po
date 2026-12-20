@@ -87,10 +87,8 @@ msgid "`nimbus`"
 msgstr ""
 
 #: ../operator/routing.md
-msgid ""
-"An admission process beside the engine accepts or declines each request, "
-"and cloud routes take the rest; see [Nimbus admission](#nimbus-admission)"
-msgstr "引擎旁的准入进程决定接下或拒绝每个请求，其余请求交给云端路由；见 [Nimbus 准入](#nimbus-admission)"
+msgid "Nimbus decides whether SGLang can serve a request. The gateway sends declined requests to the cloud. See [Nimbus admission](#nimbus-admission)"
+msgstr "Nimbus 判断 SGLang 能否接单，网关将被拒的请求转给云端。详见 [Nimbus 准入](#nimbus-admission)"
 
 #: ../operator/routing.md:49
 msgid ""
@@ -678,8 +676,8 @@ msgid "a provider account, even behind a loopback proxy"
 msgstr "provider 账号，即使在回环代理后面"
 
 #: ../operator/routing.md
-msgid "omitted in catalog"
-msgstr "在目录中省略"
+msgid "omitted in catalog (invalid for Nimbus admission routes)"
+msgstr "在目录中省略（Nimbus 准入路由不允许省略）"
 
 #: ../operator/routing.md
 msgid ""
@@ -1132,20 +1130,24 @@ msgstr ""
 msgid "Nimbus admission"
 msgstr "Nimbus 准入"
 
-#: ../operator/routing.md:392
-msgid ""
-"Use `router: nimbus` when a Nimbus admission process runs beside the "
-"engine. The process lets the engine serve each request or declines it "
-"with a 409. Declined requests, and those that fail locally before any "
-"output, go to the cloud routes once. The process owns the engine's queue,"
-" so the gateway doesn't queue these routes."
-msgstr ""
-"引擎旁运行 Nimbus 准入进程时，请使用 `router: nimbus`。这个进程让引擎处理每个请求，或以 409 "
-"拒绝它。被拒绝的请求，以及在本地产生任何输出之前就失败的请求，会转给云端路由一次。引擎的队列由这个进程持有，所以网关不为这些路由排队。"
+#: ../operator/routing.md:395
+msgid "With `router: nimbus`, the gateway requests a lease over a Unix socket. If Nimbus grants the lease, the gateway streams directly from SGLang. On a decline, it sends the request to the cloud pool. Chat Completions can also fall back on a local failure before output starts. Messages only switches pools on a decline."
+msgstr "使用 `router: nimbus` 时，网关通过 Unix 套接字申请租约。Nimbus 授予租约后，网关直接从 SGLang 读取响应流。若 Nimbus 拒单，网关将请求交给云端池。Chat Completions 在本地开始输出前发生故障时也可以回退。Messages 仅在准入进程拒单时切换到云端池。"
 
-#: ../operator/routing.md:427
-msgid "The first route's `base_url` is the admission process, not the engine."
-msgstr "第一条路由的 `base_url` 指向准入进程，而不是引擎。"
+#: ../operator/routing.md:431
+msgid "Run Nimbus 0.2.x on the gateway host with `--engine sglang`, `--engine-url http://127.0.0.1:30000`, the engine's `--profile` and `--lease-socket /run/nimbus/lease.sock`. Give all gateway workers access to the same socket, including old and new instances during a rolling update. Only one Nimbus process can manage a given engine's queue."
+msgstr "在网关主机上运行 Nimbus 0.2.x，指定 `--engine sglang`、`--engine-url http://127.0.0.1:30000`、引擎对应的 `--profile` 和 `--lease-socket /run/nimbus/lease.sock`。所有网关工作进程都要能访问同一个套接字，包括滚动更新期间的新旧实例。每台引擎的队列只能由一个 Nimbus 进程管理。"
+
+#: ../operator/routing.md:437
+msgid "SGLang can run on another host. Use its address in both `--engine-url` and `base_url`, adding `/v1` to `base_url`. If Nimbus cannot reach the cache event address advertised by SGLang, set `--kv-events-endpoint` to a reachable ZeroMQ endpoint. For `GET /router/state`, use Nimbus's separate HTTP listener (`--listen`, default `127.0.0.1:8000`)."
+msgstr "SGLang 可以部署在另一台主机上。请在 `--engine-url` 和 `base_url` 中使用它的地址，并在 `base_url` 末尾加上 `/v1`。如果 Nimbus 无法访问 SGLang 公布的缓存事件地址，请通过 `--kv-events-endpoint` 指定可达的 ZeroMQ 端点。查询 `GET /router/state` 时，请使用 Nimbus 单独监听的 HTTP 地址（`--listen`，默认为 `127.0.0.1:8000`）。"
+
+msgid "The socket must belong to the Nimbus process managing that exact SGLang endpoint. Match the engine model, tokenizer and chat template. The gateway sends the conversation to Nimbus for admission and to SGLang for generation. A lease frame can carry at most 16 MiB. Set an explicit output limit for comparable runs. Without a limit the direct route uses SGLang's default."
+msgstr "套接字必须属于管理该 SGLang 端点的 Nimbus 进程。请确保模型、分词器和对话模板一致。网关先将对话交给 Nimbus 进行准入判断，获准后再将对话发送给 SGLang 生成回答。租约帧最大为 16 MiB。做对照实验时请显式指定输出上限，否则直连路由会使用 SGLang 的默认值。"
+
+#: ../operator/routing.md:449
+msgid "**Migrating from the HTTP proxy** requires a manual catalog update. In one edit, point `base_url` at SGLang's `/v1` endpoint and add the corresponding `admission_lease_socket`. The gateway rejects `admission: \"nimbus\"` routes without a socket path. If the socket is unavailable, the gateway never bypasses admission to reach SGLang."
+msgstr "**从 HTTP 代理迁移**时，需要手动更新模型目录。请在同一次编辑中将 `base_url` 指向 SGLang 的 `/v1` 端点，并填写对应的 `admission_lease_socket`。未提供套接字路径的 `admission: \"nimbus\"` 路由无法通过网关校验。套接字不可用时，网关也不会绕过准入向 SGLang 发送请求。"
 
 #: ../operator/routing.md
 msgid "`router_params`"
@@ -1229,13 +1231,9 @@ msgid ""
 "route."
 msgstr "至少配置一条带 `admission: \"nimbus\"` 的路由和一条云端路由。"
 
-#: ../operator/routing.md:453
-msgid ""
-"Each admission route must be self-hosted (`deployment_type: self_hosted`,"
-" or inferred at boot), text-only and `on_demand`."
-msgstr ""
-"每条准入路由都必须是自部署路由（显式设置 `deployment_type: self_hosted` 或在启动时推断），只接受文本输入，且类型为"
-" `on_demand`。"
+#: ../operator/routing.md:480
+msgid "Each admission route must serve text-only chat with `provider_type: on_demand`, `deployment_type: self_hosted`, `kind: sglang` or `kind: openai_compat`, and an absolute path in `admission_lease_socket`."
+msgstr "每条准入路由都必须是仅支持文本的聊天路由，使用 `provider_type: on_demand`，显式设置 `deployment_type: self_hosted`，使用 `kind: sglang` 或 `kind: openai_compat`，并在 `admission_lease_socket` 中填写绝对路径。"
 
 #: ../operator/routing.md:455
 msgid ""
@@ -1244,10 +1242,8 @@ msgid ""
 msgstr "其余路由必须是云端路由，且不得与准入路由共用地址。"
 
 #: ../operator/routing.md:450
-msgid ""
-"Make sure only the process can reach the engine: the gateway can't detect"
-" a route that bypasses it."
-msgstr "请确保只有该进程能访问引擎：网关无法发现绕过它的路由。"
+msgid "Keep all traffic to the engine under the same Nimbus process. A route that bypasses admission invalidates its view of the queue."
+msgstr "同一台引擎的所有流量都应由同一个 Nimbus 进程准入。绕过准入的请求会让进程掌握的队列信息失准。"
 
 #: ../operator/routing.md:453
 msgid "These requests go straight to the cloud routes:"
@@ -1269,24 +1265,9 @@ msgstr "旧式的 `functions` 和 `function_call` 字段；"
 msgid "a `response_format` other than text that the route doesn't take."
 msgstr "该路由不接受的非文本 `response_format`。"
 
-#: ../operator/routing.md:460
-msgid ""
-"JSON `response_format` requests (`json_object`, or `json_schema` with a "
-"`name` and `schema`) can use a route with `admission_json_formats: true`,"
-" which needs the model's `supports_structured_output`. Set it only once "
-"the process's `/router/state` reports `json_formats: true` (an engine "
-"that enforces the format, such as SGLang with a grammar backend); older "
-"processes reject the format with a 400. See the [Nimbus admission design "
-"record](https://github.com/HarvardMadSys/hybridInference/blob/dev/docs/agents/specs/2026-11-26"
-"-nimbus-admission-design.zh.md)."
-msgstr ""
-"JSON `response_format` 请求（`json_object`，或带 `name` 和 `schema` 的 "
-"`json_schema`）可以使用设置了 `admission_json_formats: true` 的路由，这要求模型有 "
-"`supports_structured_output`。只有在进程的 `/router/state` 报告 `json_formats: "
-"true` 后才设置它（即引擎能强制执行格式，例如带 grammar backend 的 SGLang）；较旧的进程会以 400 拒绝这种格式。见"
-" [Nimbus "
-"准入设计记录](https://github.com/HarvardMadSys/hybridInference/blob/dev/docs/agents/specs/2026-11-26"
-"-nimbus-admission-design.zh.md)。"
+#: ../operator/routing.md:496
+msgid "JSON `response_format` requests (`json_object`, or `json_schema` with a `name` and `schema`) can use a route with `admission_json_formats: true`, which needs the model's `supports_structured_output`. Enable it only after SGLang can enforce the format and Nimbus reports `json_formats: true` at `/router/state`. See the [Nimbus admission design record](https://github.com/HarvardMadSys/hybridInference/blob/dev/docs/agents/specs/2026-11-26-nimbus-admission-design.zh.md)."
+msgstr "JSON `response_format` 请求（`json_object` 或带 `name` 和 `schema` 的 `json_schema`）可以使用设置了 `admission_json_formats: true` 的路由，这要求模型启用 `supports_structured_output`。请确认 SGLang 能约束输出格式，且 Nimbus 的 `/router/state` 报告 `json_formats: true` 后再启用。详见 [Nimbus 准入设计记录](https://github.com/HarvardMadSys/hybridInference/blob/dev/docs/agents/specs/2026-11-26-nimbus-admission-design.zh.md)。"
 
 #: ../operator/routing.md:468
 msgid "Reserving upstream keys for a tier"

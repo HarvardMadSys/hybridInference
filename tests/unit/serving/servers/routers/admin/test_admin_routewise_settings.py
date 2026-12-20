@@ -789,6 +789,7 @@ async def test_routewise_probes_skip_nimbus_with_fixed_remote(admin_client):
         for name in ("engine", "cloud")
     ]
     engine.config.admission = "nimbus"
+    engine.config.admission_lease_socket = "/run/nimbus/leases.sock"
     engine.config.deployment_type = "self_hosted"
     table.register_route("m", [(engine, 1.0), (cloud, 1.0)])
     registry = ModelRouterRegistry(

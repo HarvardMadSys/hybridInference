@@ -6,7 +6,7 @@ import asyncio
 import json
 import time
 import uuid
-from contextlib import aclosing
+from contextlib import aclosing, nullcontext
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -37,7 +37,7 @@ from .base import (
     key_pool_provider_label as _key_pool_provider_label,
 )
 from .dispatch_watch import report_first_token, report_hidden_reasoning, report_withheld_output
-from .engine_admission import admission_headers
+from .engine_admission import SESSION_HEADER, admission_session
 from .key_pool import (
     KeyPool,
     KeyPoolEmpty,
@@ -45,6 +45,7 @@ from .key_pool import (
     KeyPoolRoleRestricted,
     ReleaseOutcome,
 )
+from .nimbus_lease import complete_lease, engine_lease, lease_token_count
 from .processors import get_processor
 from .profiles import (
     ProviderProfile,
@@ -62,7 +63,6 @@ from .profiles import (
 )
 from .reasoning_effort import EFFORT_PARAM, EffortContract, effort_contract, translate_effort
 from .upstream_limiter import (
-    EngineDeclined,
     UpstreamSaturated,
     UpstreamSlot,
     acquire_upstream_slot,
@@ -71,6 +71,8 @@ from .upstream_limiter import (
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Mapping
+
+    from llm_nimbus.server.leases import ClientLease
 
 logger = get_logger(__name__)
 
@@ -959,44 +961,9 @@ class OpenAICompatAdapter(BaseAdapter):
         if isinstance(extra_headers, dict):
             headers.update(extra_headers)
 
-        # What the admission process answering at this route is told about the
-        # request: last, so a configured header cannot stand in for it.
-        if self.config.admission == "nimbus":
-            headers.update(admission_headers())
-
+        if self.config.admission == "nimbus" and (session := admission_session()):
+            headers[SESSION_HEADER] = session
         return headers
-
-    def _engine_declined(self, exc: BaseException) -> EngineDeclined | None:
-        """Return the decline ``exc`` carries from this route's admission process, or None.
-
-        Only a route that declares such a process (``ModelConfig.admission``) is
-        read this way, and only its 409 whose body has a ``nimbus`` object. Any
-        other answer, and the same answer from a route that declares nothing,
-        stays the upstream error it is.
-        """
-        if self.config.admission != "nimbus":
-            return None
-        if not isinstance(exc, aiohttp.ClientResponseError) or exc.status != 409:
-            return None
-        try:
-            answer = json.loads(getattr(exc, "error_body", "") or "")
-        except ValueError:
-            return None
-        told = answer.get("nimbus") if isinstance(answer, dict) else None
-        if not isinstance(told, dict):
-            return None
-        decision = told.get("decision")
-        left = told.get("ttft_left_ms")
-        engine_request_id = told.get("request_id")
-        return EngineDeclined(
-            decision if isinstance(decision, str) and decision else "declined",
-            ttft_left_ms=(
-                float(left)
-                if isinstance(left, (int, float)) and not isinstance(left, bool)
-                else None
-            ),
-            engine_request_id=engine_request_id if isinstance(engine_request_id, str) else None,
-        )
 
     async def _acquire_upstream_slot(self, api_key: str | None) -> UpstreamSlot:
         """Take an outbound concurrency slot for the key this request will use.
@@ -1244,7 +1211,12 @@ class OpenAICompatAdapter(BaseAdapter):
         raise self._no_usable_key_error(provider, role)
 
     async def _open_stream_with_pool(
-        self, url: str, payload: dict[str, Any], timeout: Any = None
+        self,
+        url: str,
+        payload: dict[str, Any],
+        timeout: Any = None,
+        *,
+        grant: ClientLease | None = None,
     ) -> AsyncGenerator[tuple[Any, Any, str, UpstreamSlot], None]:
         """Open a streaming POST with sequential key-pool rotation on opening errors.
 
@@ -1274,13 +1246,27 @@ class OpenAICompatAdapter(BaseAdapter):
         (duplicate generation / double billing). Mid-stream errors are handled by
         the streaming consumer, not here.
         """
+
+        def open_stream(headers: dict[str, str]) -> AsyncIterator[str]:
+            if grant is not None:
+                # A grant's rid belongs to exactly one POST, including when a
+                # stale connection fails before we read response headers.
+                try:
+                    grant.sent()
+                except OSError as exc:
+                    raise aiohttp.ClientConnectionError(
+                        "Nimbus grant expired before dispatch"
+                    ) from exc
+                return self.http.stream_post(
+                    url=url, json=payload, headers=headers, timeout=timeout, single_attempt=True
+                )
+            return self.http.stream_post(url=url, json=payload, headers=headers, timeout=timeout)
+
         if self._key_pool is None:
             headers = self._build_headers()
             slot = await self._acquire_upstream_slot(self.config.api_key)
-            stream_iter = self.http.stream_post(
-                url=url, json=payload, headers=headers, timeout=timeout
-            )
             try:
+                stream_iter = open_stream(headers)
                 first = await stream_iter.__anext__()
             except StopAsyncIteration:
                 # Empty stream is incomplete. Yield no lease/chunk so the
@@ -1348,10 +1334,8 @@ class OpenAICompatAdapter(BaseAdapter):
                     continue
 
             headers = self._build_headers(api_key_override=api_key)
-            stream_iter = self.http.stream_post(
-                url=url, json=payload, headers=headers, timeout=timeout
-            )
             try:
+                stream_iter = open_stream(headers)
                 first = await stream_iter.__anext__()
             except StopAsyncIteration:
                 # A 2xx response with no stream events is incomplete. Do not
@@ -1377,7 +1361,7 @@ class OpenAICompatAdapter(BaseAdapter):
                 # byte is read, so re-issuing the request on another key is safe.
                 slot.release(status_code=e.status)
                 outcome = self._key_pool.release(lease, status_code=e.status, tried=tried)
-                if outcome is ReleaseOutcome.PROPAGATE:
+                if grant is not None or outcome is ReleaseOutcome.PROPAGATE:
                     # Nothing to rotate to: request-scoped error, or a transient
                     # error on the last usable key — propagate.
                     raise
@@ -1592,9 +1576,7 @@ class OpenAICompatAdapter(BaseAdapter):
         Returns:
             OpenAI-compatible response dict
         """
-        # An admission process serves streams only, and its queue reads a closed
-        # connection as a cancellation: the request goes as a stream, and the
-        # reply is put together here.
+        # Stream even a buffered reply so Nimbus sees progress and cancellations.
         if self.config.admission == "nimbus":
             return await self._chat_completion_from_stream(messages, params)
 
@@ -1641,13 +1623,7 @@ class OpenAICompatAdapter(BaseAdapter):
         if _log_payload:
             logger.debug(f"[OpenAICompat] Payload: {payload}")
 
-        try:
-            response = await self._post_with_pool(url, payload)
-        except aiohttp.ClientResponseError as exc:
-            declined = self._engine_declined(exc)
-            if declined is None:
-                raise
-            raise declined from exc
+        response = await self._post_with_pool(url, payload)
 
         # Process output format (e.g. remove XML tags)
         processor = get_processor(self._processor_model_id, override=self._processor_override)
@@ -1706,6 +1682,39 @@ class OpenAICompatAdapter(BaseAdapter):
         self._apply_upstream_priority(payload)
         payload = self._augment_payload(payload, stream=True)
         self._apply_default_output_limit(payload)
+        url = self._build_url()
+        stream_timeout = self._build_stream_timeout()
+        admission = (
+            engine_lease(
+                self.config.admission_lease_socket,
+                payload,
+                url,
+                timeout=stream_timeout.sock_read if stream_timeout else None,
+            )
+            if self.config.admission == "nimbus"
+            else nullcontext()
+        )
+        async with (
+            admission as grant,
+            aclosing(
+                self._stream_prepared(
+                    url, payload, cleaned_messages, reasoning_asked, grant, stream_timeout
+                )
+            ) as stream,
+        ):
+            async for chunk in stream:
+                yield chunk
+
+    async def _stream_prepared(
+        self,
+        url: str,
+        payload: dict[str, Any],
+        cleaned_messages: list[dict[str, Any]],
+        reasoning_asked: bool,
+        grant: ClientLease | None,
+        stream_timeout: aiohttp.ClientTimeout | None,
+    ) -> AsyncGenerator[str, None]:
+        counted = 0
         # What reasoning out of sight may cost: the output limit as sent, read
         # from the payload that goes upstream, never from the client's body.
         output_cap = dispatched_output_cap(
@@ -1714,7 +1723,6 @@ class OpenAICompatAdapter(BaseAdapter):
             route_limit=self.config.max_output_length,
         )
 
-        url = self._build_url()
         # NOTE: headers are built per-attempt inside _open_stream_with_pool
 
         # Fresh processor per request — avoids shared mutable state across concurrent streams
@@ -1831,8 +1839,6 @@ class OpenAICompatAdapter(BaseAdapter):
 
             return None
 
-        stream_timeout = self._build_stream_timeout()
-
         # Open the stream via the key-pool-aware helper. The helper rotates
         # keys on opening errors BEFORE the first chunk is yielded; once we
         # receive the primed first chunk, the lease is committed for the
@@ -1845,22 +1851,17 @@ class OpenAICompatAdapter(BaseAdapter):
         active_lease = None
         active_slot: UpstreamSlot | None = None
 
-        try:
-            async for it, lease, first, slot in self._open_stream_with_pool(
-                url, payload, timeout=stream_timeout
-            ):
-                stream_iter = it
-                active_lease = lease
-                active_slot = slot
-                primed = first
-                break  # helper yields exactly once
-        except aiohttp.ClientResponseError as exc:
-            # The route answered before any output, with its admission
-            # process's decline: nothing was sent to the engine.
-            declined = self._engine_declined(exc)
-            if declined is None:
-                raise
-            raise declined from exc
+        async for it, lease, first, slot in self._open_stream_with_pool(
+            url,
+            payload,
+            timeout=stream_timeout,
+            **({"grant": grant} if grant is not None else {}),
+        ):
+            stream_iter = it
+            active_lease = lease
+            active_slot = slot
+            primed = first
+            break  # helper yields exactly once
 
         idle_timeout = get_stream_idle_timeout_seconds(self._usage_profile)
         stream_endpoint_id = getattr(self.config, "endpoint_id", None) or self.config.provider
@@ -1962,7 +1963,33 @@ class OpenAICompatAdapter(BaseAdapter):
                         # first token must hear it now, not when the processor
                         # lets something through (``dispatch_watch``), and the
                         # engine's next held request can go.
-                        if not saw_output and _frame_has_output(raw_choices):
+                        has_output = (grant is not None or not saw_output) and _frame_has_output(
+                            raw_choices
+                        )
+                        if grant is not None:
+                            # SGLang reports cumulative counts, including merged
+                            # tokens. Measure before processors buffer or hide output.
+                            usage = data.pop("usage", None)
+                            total = None
+                            if isinstance(usage, dict) and usage:
+                                upstream_usage = usage
+                                pt = lease_token_count(usage.get("prompt_tokens"))
+                                if pt is not None:
+                                    prompt_tokens_override = pt
+                                total = lease_token_count(usage.get("completion_tokens"))
+                            if has_output and total is None and upstream_usage:
+                                # Earlier usage no longer covers the whole reply.
+                                upstream_usage.pop("completion_tokens", None)
+                                upstream_usage.pop("total_tokens", None)
+                            produced = (
+                                max(0, total - counted) if total is not None else int(has_output)
+                            )
+                            try:
+                                counted = grant.observe(produced)
+                            except OSError as exc:
+                                abandoned = True  # Losing the grant says nothing about the key.
+                                raise aiohttp.ClientConnectionError("Nimbus lease lost") from exc
+                        if not saw_output and has_output:
                             saw_output = True
                             report_first_token(active_slot)
 
@@ -1989,6 +2016,8 @@ class OpenAICompatAdapter(BaseAdapter):
                 # Surfacing it as an upstream error keeps partial content
                 # observable without fabricating a normal final chunk + [DONE].
                 raise aiohttp.ClientError(_INCOMPLETE_STREAM_ERROR)
+            if grant is not None:
+                complete_lease(grant, counted, upstream_usage, prompt_tokens_override)
         except UpstreamStreamIdleError as exc:
             # The mid-stream idle detector fired. Mute the key and propagate --
             # the router charges the endpoint a ``stream_exception``, which is
@@ -2063,6 +2092,11 @@ class OpenAICompatAdapter(BaseAdapter):
                         "count": self._key_pool.affinity_count(),
                     },
                 )
+
+            if grant is not None and stream_iter is not None:
+                # Also close when the primed frame failed or the downstream
+                # consumer stopped pulling before the next read.
+                await stream_iter.aclose()
 
         # Flush processor buffer at end of stream
         # This is crucial for buffered tool calls (e.g. GLM XML, Qwen XML)
@@ -2143,15 +2177,8 @@ class OpenAICompatAdapter(BaseAdapter):
     async def _chat_completion_from_stream(
         self, messages: list[dict[str, Any]], params: dict[str, Any]
     ) -> dict[str, Any]:
-        """Serve a non-streaming request from a route that only streams.
-
-        The request is sent as this adapter's own stream, so everything that
-        path does still happens -- the key and the outbound slot, the output
-        processor, the usage the stream ends with, a decline raised before any
-        output -- and the chunks are put together into the reply a
-        non-streaming call returns: the text, the reasoning, the tool calls by
-        index, the finish reason, and the usage.
-        """
+        """Buffer the SGLang stream while reporting progress on the lease."""
+        logprob_tokens: list[Any] = []
         text: list[str] = []
         reasoning: list[str] = []
         calls: dict[int, dict[str, Any]] = {}
@@ -2179,6 +2206,9 @@ class OpenAICompatAdapter(BaseAdapter):
                         reasoning.append(thought)
                     for call in delta.get("tool_calls") or ():
                         _merge_tool_call(calls, call)
+                    logprobs = choice.get("logprobs")
+                    if isinstance(logprobs, dict) and isinstance(logprobs.get("content"), list):
+                        logprob_tokens.extend(logprobs["content"])
                     if choice.get("finish_reason"):
                         finish_reason = choice["finish_reason"]
         tool_calls = [calls[index] for index in sorted(calls)]
@@ -2189,6 +2219,8 @@ class OpenAICompatAdapter(BaseAdapter):
             reasoning_content="".join(reasoning) if reasoning else None,
             finish_reason=finish_reason,
         )
+        if logprob_tokens:
+            response["choices"][0]["logprobs"] = {"content": logprob_tokens}
         if usage is not None:
             response["usage"] = usage
         if stream_routing and (set(stream_routing) - {"provider", "base_url", "endpoint_id"}):

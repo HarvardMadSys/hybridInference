@@ -641,7 +641,7 @@ async def test_whether_a_request_streams_upstream_is_read_as_its_execution_decid
         assert await runner._streams_upstream(_capture(), plain, True, {})
         assert not await runner._streams_upstream(_capture(surface="responses"), gated, False, {})
         assert not await runner._streams_upstream(_capture(), plain, False, {})
-        # An admission process answers streams only, unless a JSON format is asked for.
+        # Leased routes buffer the stream unless the gateway must validate a JSON response.
         assert await runner._streams_upstream(_capture(), gated, False, {})
         json_format = {"response_format": {"type": "json_object"}}
         assert not await runner._streams_upstream(_capture(), gated, False, json_format)

@@ -1,10 +1,7 @@
-"""A decline by an engine's admission process, where the chat surface meets it.
+"""A lease decline with no available fallback returns 503 on the chat surface.
 
-A request the process declines and nothing carries to the cloud -- one pinned to
-its route, say -- ends with ``EngineDeclined`` itself. It has no status, so read
-like any other error it would be answered 500; it is answered 503. And a
-non-streaming request for a model the process answers for goes upstream as a
-buffered stream, since the process serves streams only.
+The gateway buffers an upstream stream for non-streaming calls to a leased
+engine so that Nimbus receives token progress throughout generation.
 """
 
 from __future__ import annotations
@@ -34,7 +31,10 @@ def _route(*admissions: str | None) -> SimpleNamespace:
             (
                 SimpleNamespace(
                     config=SimpleNamespace(
-                        admission=admission, base_url="http://localhost:18000/v1"
+                        admission=admission,
+                        deployment_type="self_hosted",
+                        admission_lease_socket="/run/nimbus/test.sock" if admission else None,
+                        base_url="http://localhost:18000/v1",
                     )
                 ),
                 1.0,
@@ -45,8 +45,7 @@ def _route(*admissions: str | None) -> SimpleNamespace:
 
 
 def test_a_request_for_json_is_not_buffered_even_then():
-    # Only the non-streaming path checks a reply against its format; the nimbus
-    # router sends such a request straight to the cloud instead.
+    # Only the non-streaming path checks a reply against its requested format.
     options = ChatOptions(runtime_settings=None, buffers_for_admission=True)
     params = {"response_format": {"type": "json_object"}}
 

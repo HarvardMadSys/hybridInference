@@ -47,6 +47,24 @@ def validate_admission(value: object) -> Admission | None:
     return "nimbus"
 
 
+def validate_admission_lease_socket(value: object, admission: object) -> None:
+    """Require a usable Unix path exactly when the route needs a Nimbus lease."""
+    if admission is None:
+        if value is not None:
+            raise ValueError('admission_lease_socket requires admission: "nimbus"')
+        return
+    if (
+        not isinstance(value, str)
+        or not value.startswith("/")
+        or value.rsplit("/", 1)[-1] in {"", ".", ".."}
+        or "://" in value
+        or any(ord(char) < 32 or ord(char) == 127 for char in value)
+    ):
+        raise ValueError(
+            'admission: "nimbus" requires an absolute Unix socket path in admission_lease_socket'
+        )
+
+
 @dataclass
 class UsageInfo:
     """Token usage statistics with cache and reasoning token support."""
@@ -212,21 +230,11 @@ class ModelConfig:
     # (higher integer first): vLLM's priority policy reads the opposite way, and
     # a remote provider has no reason to accept the field at all.
     priority_scheduling: bool = False
-    # Which admission process answers at this endpoint in the engine's place,
-    # or None when the endpoint is the engine itself. ``"nimbus"``: a Nimbus
-    # router in admission-only mode beside the engine, which holds the engine's
-    # queue itself and may decline a request back to this gateway with a 409
-    # whose body has a ``nimbus`` object. The OpenAI-compatible adapter raises
-    # that answer as ``EngineDeclined`` rather than as an upstream error; from
-    # a route that declares nothing, the same answer stays an ordinary 409.
-    # Route-level only: it states what one address serves.
+    # Nimbus routes point at SGLang and acquire a lease over this socket
+    # before each generation. Neither field is inherited by cloud routes.
     admission: Admission | None = None
-    # Whether that admission process passes a JSON ``response_format`` on to its
-    # engine, so the Nimbus router may send it a request that asks for one.
-    # Nimbus does where its engine holds the reply to the format (SGLang with a
-    # grammar backend) and reports it as ``json_formats`` in ``/router/state``;
-    # an older process refuses one with a 400. Off unless declared: route-level
-    # only, beside ``admission``, since it states what one process does.
+    admission_lease_socket: str | None = None
+    # Whether this engine can enforce a JSON response_format on a leased chat.
     admission_json_formats: bool = False
     # Whether a ``*_tokens_details`` key that arrives null from this endpoint
     # means "measured, nothing cached" (0) rather than "this server does not
@@ -301,6 +309,11 @@ class ModelConfig:
         """
         self.deployment_type = validate_deployment_type(self.deployment_type)
         self.admission = validate_admission(self.admission)
+        validate_admission_lease_socket(self.admission_lease_socket, self.admission)
+        if self.admission == "nimbus" and (
+            self.deployment_type != "self_hosted" or self.model_type != "chat"
+        ):
+            raise ValueError("Nimbus admission requires a self_hosted chat route")
         if self.pricing_currency not in ("USD", "CNY"):
             raise ValueError("pricing_currency must be USD or CNY")
         for _name in ("extra_body", "extra_headers", "extra_query", "route_metadata"):

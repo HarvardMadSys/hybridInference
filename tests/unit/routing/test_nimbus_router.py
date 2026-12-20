@@ -1,8 +1,7 @@
-"""The Nimbus router (``router: nimbus``): the admission process beside the engine decides.
+"""The Nimbus router asks for a lease before dispatching to a local engine.
 
-A real shared ``FixedRouter`` holds one route that declares the process and one
-cloud route. The process is a fake adapter that serves, declines or fails as the
-test says, and records what the gateway told it about each request.
+A real shared FixedRouter holds a fake leased engine and a cloud route.
+The engine adapter records the admission information for each request.
 """
 
 from __future__ import annotations
@@ -66,7 +65,7 @@ JSON_SCHEMA = {"name": "answer", "schema": {"type": "object"}}
 
 
 class _Process(BaseAdapter):
-    """A route answered by the admission process: it serves, or raises what the test gives it."""
+    """Simulate a leased engine response, an admission decline or an upstream error."""
 
     def __init__(
         self,
@@ -86,6 +85,8 @@ class _Process(BaseAdapter):
                 endpoint_id=f"{MODEL}:local-{port}",
                 context_length=8192,
                 admission=admission,
+                deployment_type="self_hosted",
+                admission_lease_socket=f"/run/nimbus/{port}.sock" if admission else None,
                 **config,
             )
         )
@@ -277,9 +278,15 @@ async def test_a_model_needs_a_declared_route_and_a_cloud_route():
         await _nimbus(_Process())
 
 
+async def test_a_nimbus_route_must_remain_self_hosted():
+    process = _Process()
+    process.config.deployment_type = "provider_api"
+    with pytest.raises(NimbusRoutingError, match="set deployment_type: self_hosted"):
+        await _nimbus(process, _Cloud())
+
+
 async def test_a_bare_engine_beside_the_process_is_refused():
-    # A self-hosted route with no process in front has no queue at all here, and
-    # one at the process's own address would reach past it.
+    # Both a second route to the same engine and another unleased engine bypass admission.
     with pytest.raises(NimbusRoutingError, match="without declaring"):
         await _nimbus(_Process(), _Process(admission=None), _Cloud())
     with pytest.raises(NimbusRoutingError, match="self-hosted and declares no admission"):

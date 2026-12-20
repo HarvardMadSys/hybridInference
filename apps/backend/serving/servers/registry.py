@@ -34,6 +34,7 @@ from serving.adapters import (
 from serving.adapters.base import (
     BaseAdapter,
     validate_admission,
+    validate_admission_lease_socket,
     validate_persisted_deployment_type,
 )
 from serving.adapters.reasoning_effort import (
@@ -422,12 +423,9 @@ _MAX_TOKENS = 10_000_000
 _ROUTE_ONLY_FIELDS = {
     "deployment_type": "",
     "embeddings_path": "",
-    "admission": (
-        ": it states what answers at one address, the engine or an admission process beside it"
-    ),
-    "admission_json_formats": (
-        ": it states what one admission process passes on to the engine behind it"
-    ),
+    "admission": ": it identifies who manages admission to one engine",
+    "admission_lease_socket": ": it grants access to one SGLang engine",
+    "admission_json_formats": ": it states which formats one leased engine supports",
     "include_usage_in_stream": (
         ": whether an upstream answers stream_options.include_usage is a fact about "
         "one endpoint, not about every route a model has"
@@ -585,14 +583,7 @@ def _check_router(name: Any, params: Any, where: str) -> None:
 
 
 def _check_admission_json_formats(model: dict[str, Any], route: dict[str, Any], where: str) -> None:
-    """Refuse an ``admission_json_formats`` that could not mean what it says.
-
-    It states what the admission process at the route passes on to its engine,
-    so it stands only beside an ``admission`` that names one (``null`` names
-    none), and as a real boolean, since a quoted ``"false"`` would read as on.
-    On, it also needs the model's ``supports_structured_output``, without which
-    the adapter sends the route no format to pass on.
-    """
+    """Only a leased route on a structured-output model can opt into JSON formats."""
     if "admission_json_formats" not in route:
         return
     value = route["admission_json_formats"]
@@ -648,11 +639,21 @@ def _check_route(model: dict[str, Any], route: dict[str, Any], where: str) -> No
             validate_persisted_deployment_type(route["deployment_type"])
         except ValueError as exc:
             raise RegistryConfigError(f"{exc} ({where})") from None
-    if "admission" in route:
-        try:
-            validate_admission(route["admission"])
-        except ValueError as exc:
-            raise RegistryConfigError(f"{exc} ({where})") from None
+    try:
+        admission = validate_admission(route.get("admission"))
+        validate_admission_lease_socket(route.get("admission_lease_socket"), admission)
+    except ValueError as exc:
+        raise RegistryConfigError(f"{exc} ({where})") from None
+    if admission == "nimbus" and (
+        route.get("deployment_type") != "self_hosted"
+        or base_kind not in ("sglang", "openai_compat")
+        or base_kind in ADAPTER_FACTORIES
+        or (model.get("type") or model.get("model_type") or "chat") != "chat"
+    ):
+        raise RegistryConfigError(
+            "admission_lease_socket requires a self_hosted SGLang chat route "
+            f"(kind: sglang or openai_compat) ({where})"
+        )
     provider_type = route.get("provider_type")
     if isinstance(provider_type, str):
         provider_type = provider_type.strip().lower()
@@ -1564,22 +1565,13 @@ def register_from_models_document(
                 else:
                     adapter_cfg.pop("null_cache_details_means_miss", None)
 
-                # Which admission process answers at this endpoint in the
-                # engine's place. Route-level only, like the flag above: it
-                # states what one address serves, and inherited by a cloud
-                # fallback it would have that route's 409s read as declines.
-                if "admission" in r:
-                    adapter_cfg["admission"] = r["admission"]
-                else:
-                    adapter_cfg.pop("admission", None)
-
-                # Whether that admission process passes a JSON response_format
-                # on to its engine. Route-level only, beside admission: it
-                # states what one process does (_check_admission_json_formats).
-                if "admission_json_formats" in r:
-                    adapter_cfg["admission_json_formats"] = r["admission_json_formats"]
-                else:
-                    adapter_cfg.pop("admission_json_formats", None)
+                # Admission belongs to one engine. A fallback must not inherit
+                # its socket or request leases for a different endpoint.
+                for key in ("admission", "admission_lease_socket", "admission_json_formats"):
+                    if key in r:
+                        adapter_cfg[key] = r[key]
+                    else:
+                        adapter_cfg.pop(key, None)
 
                 # Whether this upstream answers `stream_options.include_usage`
                 # with a final usage chunk. Route-level, because it is a fact

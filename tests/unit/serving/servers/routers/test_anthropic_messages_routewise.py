@@ -154,6 +154,7 @@ class _LocalNimbusDecliningAdapter(BaseAdapter):
                 base_url="http://localhost:18000/v1",
                 api_key="local",
                 admission="nimbus",
+                admission_lease_socket="/run/nimbus/test.sock",
                 deployment_type="self_hosted",
                 max_output_length=1024,
                 context_length=32768,
