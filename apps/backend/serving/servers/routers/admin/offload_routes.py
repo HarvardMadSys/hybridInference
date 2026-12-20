@@ -24,7 +24,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
 
-from routing.endpoints import endpoint_id_for_adapter, route_id_for_adapter
+from routing.endpoints import route_id_for_adapter
 from routing.offload import OffloadPolicy
 from serving.adapters.upstream_limiter import get_upstream_limiter
 from serving.audit import AuditActor, AuditTarget
@@ -49,6 +49,7 @@ from serving.servers.deps import (
     model_router_transition_lock,
     verify_admin_access,
 )
+from serving.servers.routers.admin._common import raw_route_entries as _raw_route_entries
 
 router = APIRouter(prefix="/admin")
 
@@ -59,16 +60,6 @@ def _is_canonical_model(model_id: str, route: Any) -> bool:
         and bool(route.adapters)
         and route.adapters[0][0].config.id == model_id
     )
-
-
-def _raw_route_entries(route: Any) -> list[tuple[Any, float, str]]:
-    raw_adapters = getattr(route, "raw_adapters", None)
-    if raw_adapters:
-        return list(raw_adapters)
-    return [
-        (adapter, float(weight), endpoint_id_for_adapter(adapter))
-        for adapter, weight in route.adapters
-    ]
 
 
 def _canonical_route(services: Any, model_id: str) -> Any | None:

@@ -8,6 +8,7 @@ from collections.abc import AsyncGenerator
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from typing import Any, Literal, cast
+from urllib.parse import urlsplit
 
 from serving.http import AsyncHTTPClient
 from serving.pricing import PricingSchedule
@@ -719,3 +720,34 @@ class BaseAdapter(ABC):
             ],
         }
         return f"data: {json.dumps(chunk)}\n\n"
+
+
+def key_pool_provider_label(config: Any) -> str:
+    """Return a stable operator-facing provider label for key-pool errors/logs."""
+    provider = getattr(config, "provider", None)
+    if isinstance(provider, str) and provider.strip():
+        return provider.strip()
+
+    metadata = getattr(config, "route_metadata", None)
+    if isinstance(metadata, dict):
+        for key in ("key_provider", "upstream_provider", "route_provider", "provider"):
+            value = metadata.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+
+    base_url = getattr(config, "base_url", None)
+    if isinstance(base_url, str) and base_url.strip():
+        try:
+            host = (urlsplit(base_url).hostname or "").lower()
+        except ValueError:
+            host = ""
+        for known in ("openrouter", "featherless", "chutes", "minimax", "ollama"):
+            if known in host:
+                return known
+        if host:
+            return host
+
+    endpoint_id = getattr(config, "endpoint_id", None)
+    if isinstance(endpoint_id, str) and endpoint_id.strip():
+        return endpoint_id.strip()
+    return "unknown"

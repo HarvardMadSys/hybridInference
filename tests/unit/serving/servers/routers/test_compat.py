@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import inspect
 from typing import TYPE_CHECKING, Any
 
+import anyio.to_thread
 import pytest
 from fastapi import FastAPI, status
 from httpx import ASGITransport, AsyncClient
@@ -287,3 +289,35 @@ async def test_a_content_part_whose_type_is_not_a_string_is_not_a_500(
 
     assert resp.status_code == status.HTTP_200_OK
     assert adapter.last_messages[0]["content"] == content
+
+
+@pytest.mark.asyncio
+async def test_compat_routes_match_chat_threadpool_dispatch_count(
+    compat_client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+):
+    """Compat dependencies stay async so /completion and /v1/completions avoid extra threadpool hops."""
+    assert inspect.iscoroutinefunction(compat._compat_context)
+
+    real_run_sync = anyio.to_thread.run_sync
+    calls = 0
+
+    async def counting_run_sync(*args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        return await real_run_sync(*args, **kwargs)
+
+    monkeypatch.setattr(anyio.to_thread, "run_sync", counting_run_sync)
+
+    async def _count_post(path: str, payload: dict[str, Any]) -> int:
+        nonlocal calls
+        calls = 0
+        resp = await compat_client.post(path, json=payload)
+        assert resp.status_code == status.HTTP_200_OK
+        return calls
+
+    chat_hops = await _count_post("/v1/chat/completions", {"model": "trk", "messages": _HI})
+    completion_hops = await _count_post("/completion", {"model": "trk", "messages": _HI})
+    legacy_hops = await _count_post("/v1/completions", {"model": "trk", "prompt": "hi"})
+
+    assert completion_hops == chat_hops
+    assert legacy_hops == chat_hops

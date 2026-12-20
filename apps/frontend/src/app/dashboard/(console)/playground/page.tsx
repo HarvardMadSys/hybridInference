@@ -17,6 +17,7 @@ import { ProtectedRoute } from '@/components/features/auth/ProtectedRoute';
 import { useAuth } from '@/components/providers';
 import { hasRole } from '@/components/providers/AuthProvider';
 import { useBranding } from '@/components/providers/SiteConfigProvider';
+import { adapterLabel } from '@/lib/utils/adapterLabel';
 import { Markdown } from '@/components/ui/Markdown';
 import { Select } from '@/components/ui/Select';
 import { config } from '@/config/env';
@@ -178,19 +179,6 @@ function applyToolDeltas(current: ToolCall[] | undefined, deltas: ToolCallDelta[
     else calls.push(merged);
   }
   return calls;
-}
-
-/** A human label for an internal provider/adapter key. */
-function adapterLabel(provider: string): string {
-  const labels: Record<string, string> = {
-    openai_compat: 'OpenAI-compatible',
-    router: 'Gateway router',
-    anthropic: 'Anthropic',
-    openrouter: 'OpenRouter',
-    gemini: 'Gemini',
-    claude: 'Claude',
-  };
-  return labels[provider] ?? provider;
 }
 
 function routingLines(routing: RoutingInfo): string[] {

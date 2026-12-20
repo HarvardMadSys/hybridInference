@@ -3,7 +3,13 @@
 import { geoCircle, geoDistance, geoOrthographic, geoPath, scaleSqrt, select } from 'd3';
 import { useEffect, useId, useRef } from 'react';
 import type { PreparedAtlas } from '@/lib/geo/atlas';
-import { ORIGIN_COLORS, type GeoMetric, type GeoMetricModel, type OriginSummary } from './geoMath';
+import {
+  formatCompactCount as formatCompact,
+  geoMetricUnit as metricLabel,
+  ORIGIN_COLORS,
+  type GeoMetricModel,
+  type OriginSummary,
+} from './geoMath';
 import { estimateLabelWidth, placeLabels } from './globeLabels';
 
 export type GlobeSelection = { type: 'country'; country: string };
@@ -47,17 +53,6 @@ export function atlasCountryName(atlas: PreparedAtlas, alpha3: string): string {
     atlas.byId.get(alpha3)?.properties?.name_long ??
     alpha3
   );
-}
-
-function metricLabel(metric: GeoMetric): string {
-  if (metric === 'tout') return 'output tokens';
-  return 'requests';
-}
-
-function formatCompact(value: number): string {
-  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
-  if (value >= 10_000) return `${(value / 1_000).toFixed(1)}k`;
-  return Math.round(value).toLocaleString('en-US');
 }
 
 function keyboardSelect(event: KeyboardEvent, action: () => void): void {

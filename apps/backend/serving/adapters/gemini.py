@@ -18,12 +18,16 @@ from .dispatch_watch import report_usage
 from .openai_compat import (
     _INCOMPLETE_STREAM_ERROR,
     UpstreamStreamError,
-    _key_pool_provider_label,
     _stream_error_message,
     _stream_error_status,
     completion_timeout_s,
 )
-from .upstream_limiter import UpstreamSlot, acquire_upstream_slot, outcome_status, upstream_slot
+from .upstream_limiter import (
+    UpstreamSlot,
+    acquire_single_key_slot,
+    outcome_status,
+    single_key_upstream_slot,
+)
 
 
 def _usage_so_far(
@@ -369,23 +373,6 @@ class GeminiAdapter(BaseAdapter):
 
         return {"toolConfig": cfg} if cfg else {}
 
-    async def _acquire_upstream_slot(self) -> UpstreamSlot:
-        """Take an outbound concurrency slot for this endpoint's provider account.
-
-        Single-key adapter (the key rides in a request header), so the bucket —
-        keyed on (provider label, key) — is fixed for the route. Raises
-        ``UpstreamSaturated`` when the account's allowance is already full,
-        which the router turns into a fallback to another endpoint. The
-        streaming path holds the slot for the whole body iteration, not just the
-        response open: concurrency means generations in flight.
-        """
-        return await acquire_upstream_slot(
-            _key_pool_provider_label(self.config),
-            self.config.api_key,
-            base_url=self.config.base_url,
-            deployment_type=self.config.deployment_type,
-        )
-
     def _auth_headers(self) -> dict[str, str]:
         """Return the header carrying the API key.
 
@@ -395,14 +382,13 @@ class GeminiAdapter(BaseAdapter):
         """
         return {"x-goog-api-key": self.config.api_key} if self.config.api_key else {}
 
+    async def _acquire_upstream_slot(self) -> UpstreamSlot:
+        """Take an outbound concurrency slot for this single-key endpoint."""
+        return await acquire_single_key_slot(self.config)
+
     def _upstream_slot(self) -> AbstractAsyncContextManager[UpstreamSlot]:
         """Return an ``async with`` guard around :meth:`_acquire_upstream_slot`."""
-        return upstream_slot(
-            _key_pool_provider_label(self.config),
-            self.config.api_key,
-            base_url=self.config.base_url,
-            deployment_type=self.config.deployment_type,
-        )
+        return single_key_upstream_slot(self.config)
 
     async def chat_completion(self, messages: list[dict[str, Any]], **params) -> dict[str, Any]:
         """Execute non-streaming chat completion with thinking and cache token extraction."""

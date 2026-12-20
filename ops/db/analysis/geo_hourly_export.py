@@ -29,22 +29,24 @@ from pathlib import Path
 from typing import Any
 
 import asyncpg
-import dotenv
 
 # The country tables and the resolver live in the serving package so the exporter
-# and the gateway agree on one mapping. Make ``apps/backend`` importable when this
-# script is run directly, which is how its own docstring documents it
-# (python ops/db/analysis/geo_hourly_export.py --demo). Its siblings
+# and the gateway agree on one mapping. Make ``apps/backend`` and the repo root
+# importable when this script is run directly, which is how its own docstring
+# documents it (python ops/db/analysis/geo_hourly_export.py --demo). Its siblings
 # (``user_automation_score.py``, ``user_prompt_sample.py``) already do this; without
 # it the only thing that resolves ``serving`` is whatever an editable install points
 # at, which under the mandated worktree workflow is a *different checkout* --
 # silently the wrong code when the module exists in both, and an outright
 # ``ModuleNotFoundError`` when it does not.
-_BACKEND = Path(__file__).resolve().parents[3] / "apps" / "backend"
-if str(_BACKEND) not in sys.path:
-    # insert, not append: the editable install's path entry is already on sys.path.
-    sys.path.insert(0, str(_BACKEND))
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+_BACKEND = _REPO_ROOT / "apps" / "backend"
+for _path in (_REPO_ROOT, _BACKEND):
+    if str(_path) not in sys.path:
+        # insert, not append: the editable install's path entry is already on sys.path.
+        sys.path.insert(0, str(_path))
 
+from ops.db._common import build_dsn as _dsn, load_env as _load_env
 from serving.utils.geo_resolver import ALPHA2_TO_ALPHA3, GeoResolver
 
 BUCKET_COLS = ["c", "cc", "cont", "n", "err", "users", "tin", "tout", "gs", "p50", "p90"]
@@ -286,36 +288,6 @@ async def _aggregate_geo_demand(
         ],
     }
     return _finalize_geo_demand(hours_index, buckets, flows, providers_seen, meta)
-
-
-def _load_env(env_path: str | None = None) -> None:
-    """Load the first available .env file."""
-    candidates = [
-        env_path,
-        os.environ.get("ENV_FILE"),
-        "/srv/hybridInference/.env",
-        str(Path(__file__).resolve().parents[3] / ".env"),
-    ]
-    for path in candidates:
-        if path and Path(path).is_file():
-            dotenv.load_dotenv(path, override=False)
-            return
-
-
-def _dsn() -> str:
-    """Build the Postgres DSN from DB_* environment variables."""
-    db_user = os.environ.get("DB_USER")
-    if not db_user:
-        raise SystemExit(
-            "ERROR: DB_USER is not set. Load the .env file or set the environment variable."
-        )
-    return (
-        f"postgresql://{db_user}"
-        f":{os.environ.get('DB_PASSWORD', '')}"
-        f"@{os.environ.get('DB_HOST', 'localhost')}"
-        f":{os.environ.get('DB_PORT', '5432')}"
-        f"/{os.environ.get('DB_NAME', 'hybridinference')}"
-    )
 
 
 async def export_real(since: datetime, until: datetime, resolver: GeoResolver) -> dict:
