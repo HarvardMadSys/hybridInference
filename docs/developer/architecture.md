@@ -326,11 +326,12 @@ Diagrams are in
 | --- | --- |
 | `fixed.py` | `fixed`: weighted-random selection with fallback (`FixedRouter` in `apps/backend/routing/routers.py`) |
 | `routewise.py` | `routewise`: a cost-aware router learning from `RoutingObservation` feedback (`apps/backend/routing/routewise/`) |
+| `nimbus.py` | `NimbusRouter` checks local admission and routes overflow to the cloud using Fixed or RouteWise (`apps/backend/routing/nimbus.py`) |
 | `weight.py` | Not a per-model router: `FixedRatioStrategy` splits weight between local and remote endpoint groups for `RoutingManager` |
 
-A model's `router` is `fixed` or `routewise`; the catalog and routing policy
-refuse any other name. Each strategy's params model sets `extra="forbid"`, so a
-typo in `router_params` is refused rather than ignored. See
+Set a model's `router` to `fixed`, `routewise`, or `nimbus`. The registry
+rejects unknown router names. Each strategy's params model sets
+`extra="forbid"` to reject unknown keys in `router_params`. See
 [Adding a routing strategy](routing-internals.md#adding-a-routing-strategy).
 
 ### Two layers of "strategy"
@@ -346,7 +347,7 @@ RoutingManager ──uses──▶ FixedRatioStrategy      → rewrites per-adap
    (routing/manager.py)  (strategies/weight.py)    for models whose endpoints
                                                    appear in those pools
 
-model registry          router: fixed | routewise
+model registry          router: fixed | routewise | nimbus
    │                    router_params: {...}
    ▼
 ModelRouterRegistry ──▶ build_router()           → chooses WHICH ROUTER runs
