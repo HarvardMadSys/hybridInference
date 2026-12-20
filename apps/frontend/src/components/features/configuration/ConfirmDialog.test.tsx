@@ -79,9 +79,9 @@ describe('ConfirmDialog', () => {
               onCancel={vi.fn()}
             >
               {target === 'a' ? (
-                <input ref={refA} aria-label="Input A" />
+                <input key="a" ref={refA} aria-label="Input A" />
               ) : (
-                <input ref={refB} aria-label="Input B" />
+                <input key="b" ref={refB} aria-label="Input B" />
               )}
             </ConfirmDialog>
           ) : null}
@@ -95,10 +95,13 @@ describe('ConfirmDialog', () => {
     expect(trigger).toHaveFocus();
 
     rerender(<Harness open={true} target="a" />);
-    expect(screen.getByLabelText('Input A')).toHaveFocus();
+    const inputA = screen.getByLabelText('Input A');
+    expect(inputA).toHaveFocus();
 
     rerender(<Harness open={true} target="b" />);
-    expect(screen.getByLabelText('Input B')).toHaveFocus();
+    const inputB = screen.getByLabelText('Input B');
+    expect(inputB).not.toBe(inputA);
+    expect(inputB).toHaveFocus();
 
     rerender(<Harness open={false} target="b" />);
     expect(trigger).toHaveFocus();

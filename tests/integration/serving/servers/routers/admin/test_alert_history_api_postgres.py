@@ -822,10 +822,10 @@ async def test_a_lone_surrogate_is_a_422_naming_only_its_event(api, field):
 async def test_a_slow_body_gets_its_own_bounded_budget(api, monkeypatch):
     client, rt, _pool = api
 
-    async def never_arrives(request):
+    async def never_arrives(request, max_bytes):
         await asyncio.Event().wait()
 
-    monkeypatch.setattr(alert_history_ingest, "_bounded_body", never_arrives)
+    monkeypatch.setattr(alert_history_ingest, "read_bounded_body", never_arrives)
     monkeypatch.setattr(alert_history_ingest, "BODY_READ_TIMEOUT_SEC", 0.05)
     response = await ingest(client, [trigger()])
     assert response.status_code == 408
