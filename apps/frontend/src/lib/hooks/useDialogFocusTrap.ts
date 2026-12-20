@@ -3,15 +3,17 @@
 import { useEffect, useRef, type RefObject } from 'react';
 
 /**
- * Manage modal focus lifecycle: move focus into the dialog once on open,
- * restore focus to the previous trigger on close, trap Tab cycling inside
- * `containerRef`, and invoke `onEscape` on Escape unless `escapeDisabled`.
+ * Manage modal focus lifecycle: move focus into the dialog on open (and when
+ * `focusKey` changes while open), restore focus to the original trigger on
+ * close, trap Tab cycling inside `containerRef`, and invoke `onEscape` on
+ * Escape unless `escapeDisabled`.
  */
 export function useDialogFocusTrap({
   containerRef,
   open = true,
   escapeDisabled = false,
   focusableSelector,
+  focusKey,
   getInitialFocus,
   onEscape,
 }: {
@@ -19,6 +21,8 @@ export function useDialogFocusTrap({
   open?: boolean;
   escapeDisabled?: boolean;
   focusableSelector: string;
+  /** Re-apply initial focus when this value changes while open (e.g. a swapped ref). */
+  focusKey?: unknown;
   getInitialFocus: () => HTMLElement | null | undefined;
   onEscape: () => void;
 }): void {
@@ -35,9 +39,13 @@ export function useDialogFocusTrap({
   useEffect(() => {
     if (!open) return;
     const restore = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    getInitialFocusRef.current()?.focus();
     return () => restore?.focus();
   }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    getInitialFocusRef.current()?.focus();
+  }, [open, focusKey]);
 
   useEffect(() => {
     if (!open) return;

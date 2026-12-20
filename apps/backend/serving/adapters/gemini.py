@@ -4,6 +4,7 @@ import json
 import time
 import uuid
 from collections.abc import AsyncGenerator
+from contextlib import AbstractAsyncContextManager
 from typing import Any
 
 import aiohttp
@@ -21,7 +22,12 @@ from .openai_compat import (
     _stream_error_status,
     completion_timeout_s,
 )
-from .upstream_limiter import outcome_status
+from .upstream_limiter import (
+    UpstreamSlot,
+    acquire_single_key_slot,
+    outcome_status,
+    single_key_upstream_slot,
+)
 
 
 def _usage_so_far(
@@ -375,6 +381,14 @@ class GeminiAdapter(BaseAdapter):
         reaches logs and the request log's routing metadata.
         """
         return {"x-goog-api-key": self.config.api_key} if self.config.api_key else {}
+
+    async def _acquire_upstream_slot(self) -> UpstreamSlot:
+        """Take an outbound concurrency slot for this single-key endpoint."""
+        return await acquire_single_key_slot(self.config)
+
+    def _upstream_slot(self) -> AbstractAsyncContextManager[UpstreamSlot]:
+        """Return an ``async with`` guard around :meth:`_acquire_upstream_slot`."""
+        return single_key_upstream_slot(self.config)
 
     async def chat_completion(self, messages: list[dict[str, Any]], **params) -> dict[str, Any]:
         """Execute non-streaming chat completion with thinking and cache token extraction."""

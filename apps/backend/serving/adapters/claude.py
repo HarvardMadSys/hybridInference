@@ -25,6 +25,7 @@ import aiohttp
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
+    from contextlib import AbstractAsyncContextManager
 
 from serving.stream import done_sentinel, make_final_usage_chunk, new_completion_id
 from serving.utils.logging import get_logger
@@ -46,7 +47,12 @@ from .claude_format import (
 )
 from .dispatch_watch import report_first_token, report_hidden_reasoning
 from .openai_compat import completion_timeout_s
-from .upstream_limiter import outcome_status
+from .upstream_limiter import (
+    UpstreamSlot,
+    acquire_single_key_slot,
+    outcome_status,
+    single_key_upstream_slot,
+)
 
 logger = get_logger(__name__)
 
@@ -56,6 +62,14 @@ class ClaudeAdapter(BaseAdapter):
 
     # Anthropic API version
     ANTHROPIC_VERSION = "vertex-2023-10-16"
+
+    async def _acquire_upstream_slot(self) -> UpstreamSlot:
+        """Take an outbound concurrency slot for this single-key endpoint."""
+        return await acquire_single_key_slot(self.config)
+
+    def _upstream_slot(self) -> AbstractAsyncContextManager[UpstreamSlot]:
+        """Return an ``async with`` guard around :meth:`_acquire_upstream_slot`."""
+        return single_key_upstream_slot(self.config)
 
     async def chat_completion(
         self, messages: list[dict[str, Any]], **params: Any

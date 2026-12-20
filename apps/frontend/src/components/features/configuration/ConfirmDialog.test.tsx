@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
+import { createRef } from 'react';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -59,5 +60,47 @@ describe('ConfirmDialog', () => {
     rerender(page(true));
     const themed = screen.getByRole('dialog').closest('.console-theme');
     expect(themed !== null).toBe(inConsole);
+  });
+
+  it('moves focus when initialFocusRef changes while open and restores the trigger on close', () => {
+    const refA = createRef<HTMLInputElement>();
+    const refB = createRef<HTMLInputElement>();
+
+    function Harness({ open, target }: { open: boolean; target: 'a' | 'b' }) {
+      return (
+        <div>
+          <button type="button">Open dialog</button>
+          {open ? (
+            <ConfirmDialog
+              title="Confirm?"
+              confirmLabel="OK"
+              initialFocusRef={target === 'a' ? refA : refB}
+              onConfirm={vi.fn()}
+              onCancel={vi.fn()}
+            >
+              {target === 'a' ? (
+                <input ref={refA} aria-label="Input A" />
+              ) : (
+                <input ref={refB} aria-label="Input B" />
+              )}
+            </ConfirmDialog>
+          ) : null}
+        </div>
+      );
+    }
+
+    const { rerender } = render(<Harness open={false} target="a" />);
+    const trigger = screen.getByRole('button', { name: 'Open dialog' });
+    trigger.focus();
+    expect(trigger).toHaveFocus();
+
+    rerender(<Harness open={true} target="a" />);
+    expect(screen.getByLabelText('Input A')).toHaveFocus();
+
+    rerender(<Harness open={true} target="b" />);
+    expect(screen.getByLabelText('Input B')).toHaveFocus();
+
+    rerender(<Harness open={false} target="b" />);
+    expect(trigger).toHaveFocus();
   });
 });

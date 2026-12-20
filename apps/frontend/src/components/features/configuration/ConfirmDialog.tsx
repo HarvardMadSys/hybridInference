@@ -51,6 +51,7 @@ export function ConfirmDialog({
     escapeDisabled: busy,
     focusableSelector:
       'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex="0"]',
+    focusKey: initialFocusRef,
     getInitialFocus: () => initialFocusRef?.current ?? cancelRef.current,
     onEscape: onCancel,
   });

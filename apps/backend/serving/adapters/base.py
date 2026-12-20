@@ -5,15 +5,12 @@ import time
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator
-from contextlib import AbstractAsyncContextManager, aclosing
+from contextlib import aclosing
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import Any, Literal, cast
 from urllib.parse import urlsplit
 
 from serving.http import AsyncHTTPClient
-
-if TYPE_CHECKING:
-    from serving.adapters.upstream_limiter import UpstreamSlot
 from serving.pricing import PricingSchedule
 from serving.stream import make_stream_chunk
 from serving.utils.logging import get_logger
@@ -723,34 +720,6 @@ class BaseAdapter(ABC):
             ],
         }
         return f"data: {json.dumps(chunk)}\n\n"
-
-    async def _acquire_upstream_slot(self) -> "UpstreamSlot":
-        """Take an outbound concurrency slot for this single-key endpoint's account.
-
-        Raises ``UpstreamSaturated`` when the account's allowance is already
-        full, which the router turns into a fallback to another endpoint.
-        Streaming callers hold the slot for the whole body iteration, not just
-        the response open.
-        """
-        from serving.adapters.upstream_limiter import acquire_upstream_slot
-
-        return await acquire_upstream_slot(
-            key_pool_provider_label(self.config),
-            self.config.api_key,
-            base_url=self.config.base_url,
-            deployment_type=self.config.deployment_type,
-        )
-
-    def _upstream_slot(self) -> AbstractAsyncContextManager["UpstreamSlot"]:
-        """Return an ``async with`` guard holding an outbound concurrency slot."""
-        from serving.adapters.upstream_limiter import upstream_slot
-
-        return upstream_slot(
-            key_pool_provider_label(self.config),
-            self.config.api_key,
-            base_url=self.config.base_url,
-            deployment_type=self.config.deployment_type,
-        )
 
 
 def key_pool_provider_label(config: Any) -> str:

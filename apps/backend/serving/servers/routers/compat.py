@@ -52,7 +52,7 @@ class _CompatContext:
     streams: list[ChatStream]
 
 
-def _compat_context(
+async def _compat_context(
     request: Request,
     authorization: str | None = Header(None),
     user_ctx: dict = Depends(verify_api_key),

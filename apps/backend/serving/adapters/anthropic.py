@@ -39,6 +39,7 @@ from serving.utils.tokens import dispatched_output_cap
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Iterator
+    from contextlib import AbstractAsyncContextManager
 
 from .base import BaseAdapter
 from .claude_format import (
@@ -56,6 +57,7 @@ from .claude_format import (
 )
 from .dispatch_watch import report_first_token, report_hidden_reasoning
 from .openai_compat import completion_timeout_s
+from .upstream_limiter import UpstreamSlot, single_key_upstream_slot
 
 logger = get_logger(__name__)
 
@@ -889,6 +891,10 @@ class AnthropicAdapter(BaseAdapter):
         else:
             headers["accept"] = "application/json"
         return headers
+
+    def _upstream_slot(self) -> AbstractAsyncContextManager[UpstreamSlot]:
+        """Return an ``async with`` guard holding a single-key outbound slot."""
+        return single_key_upstream_slot(self.config)
 
     # ------------------------------------------------------------------
     # OpenAI-format northbound -> Anthropic upstream
