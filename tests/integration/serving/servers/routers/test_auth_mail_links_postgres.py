@@ -51,30 +51,30 @@ def mailed(monkeypatch):
     return sent
 
 
-async def _read(db_logger, table: str, user_id: str) -> list[str]:
+async def _read(db_pools, table: str, user_id: str) -> list[str]:
     """What a read-only reader finds in *table* for *user_id*'s unused links."""
-    async with db_logger.pool.acquire() as conn, conn.transaction(readonly=True):
+    async with db_pools.pool.acquire() as conn, conn.transaction(readonly=True):
         rows = await conn.fetch(
             f"SELECT token FROM {table} WHERE user_id = $1 AND used_at IS NULL", user_id
         )
     return [row["token"] for row in rows]
 
 
-async def _password_hash(db_logger, user_id: str) -> str:
-    async with db_logger.pool.acquire() as conn:
+async def _password_hash(db_pools, user_id: str) -> str:
+    async with db_pools.pool.acquire() as conn:
         return await conn.fetchval("SELECT password_hash FROM users WHERE id = $1", user_id)
 
 
 async def test_a_reset_link_read_from_the_table_resets_nothing(
     auth_app_client, auth_backend, test_user, mailed
 ):
-    _, _, db_logger, _ = auth_backend
-    before = await _password_hash(db_logger, test_user["id"])
+    _, _, db_pools, _ = auth_backend
+    before = await _password_hash(db_pools, test_user["id"])
 
     asked = await auth_app_client.post("/auth/forgot-password", json={"email": test_user["email"]})
 
     assert asked.status_code == 200
-    [stored] = await _read(db_logger, "password_reset_tokens", test_user["id"])
+    [stored] = await _read(db_pools, "password_reset_tokens", test_user["id"])
 
     refused = await auth_app_client.post(
         "/auth/reset-password", json={"token": stored, "new_password": NEW_PASSWORD}
@@ -82,7 +82,7 @@ async def test_a_reset_link_read_from_the_table_resets_nothing(
 
     assert refused.status_code == 400
     assert refused.json()["detail"] == "Invalid or expired reset token."
-    assert await _password_hash(db_logger, test_user["id"]) == before
+    assert await _password_hash(db_pools, test_user["id"]) == before
     [token] = mailed["reset"]
     assert stored == hash_link_token(token) != token
 
@@ -92,7 +92,7 @@ async def test_a_reset_link_read_from_the_table_resets_nothing(
 
     assert reset.status_code == 200, reset.text
     assert password_utils.verify_password(
-        NEW_PASSWORD, await _password_hash(db_logger, test_user["id"])
+        NEW_PASSWORD, await _password_hash(db_pools, test_user["id"])
     )
 
 
@@ -100,7 +100,7 @@ async def test_each_reset_request_mails_a_new_link_and_the_earlier_one_still_wor
     auth_app_client, auth_backend, test_user, mailed
 ):
     """No link can be sent twice, and asking again retires none sent before."""
-    _, _, db_logger, _ = auth_backend
+    _, _, db_pools, _ = auth_backend
 
     for _ in range(2):
         asked = await auth_app_client.post(
@@ -110,7 +110,7 @@ async def test_each_reset_request_mails_a_new_link_and_the_earlier_one_still_wor
 
     first, second = mailed["reset"]
     assert first != second
-    assert sorted(await _read(db_logger, "password_reset_tokens", test_user["id"])) == sorted(
+    assert sorted(await _read(db_pools, "password_reset_tokens", test_user["id"])) == sorted(
         [hash_link_token(first), hash_link_token(second)]
     )
     reset = await auth_app_client.post(
@@ -128,14 +128,14 @@ async def test_a_signup_verification_link_read_from_the_table_verifies_nothing(
     auth_app_client, auth_backend, clean_auth_tables, mailed, monkeypatch
 ):
     """Proving an address one does not own would make it an ``ADMIN_EMAILS`` administrator."""
-    operational_store, _, db_logger, _ = auth_backend
+    operational_store, _, db_pools, _ = auth_backend
     monkeypatch.setattr(auth_routes.settings, "signup_require_email_verification", True)
 
     signup = await auth_app_client.post("/auth/signup", json=create_signup_request())
 
     assert signup.status_code == 201, signup.text
     user_id = signup.json()["user_id"]
-    [stored] = await _read(db_logger, "email_verification_tokens", user_id)
+    [stored] = await _read(db_pools, "email_verification_tokens", user_id)
 
     refused = await auth_app_client.get("/auth/verify-email", params={"token": stored})
 
@@ -153,7 +153,7 @@ async def test_a_signup_verification_link_read_from_the_table_verifies_nothing(
 async def test_a_resent_verification_link_read_from_the_table_verifies_nothing(
     auth_app_client, auth_backend, test_user, mailed
 ):
-    operational_store, _, db_logger, _ = auth_backend
+    operational_store, _, db_pools, _ = auth_backend
     await operational_store.update_user_fields(test_user["id"], email_verified=False)
 
     for _ in range(2):
@@ -162,7 +162,7 @@ async def test_a_resent_verification_link_read_from_the_table_verifies_nothing(
         )
         assert asked.status_code == 200
 
-    stored = await _read(db_logger, "email_verification_tokens", test_user["id"])
+    stored = await _read(db_pools, "email_verification_tokens", test_user["id"])
 
     for value in stored:
         refused = await auth_app_client.get("/auth/verify-email", params={"token": value})
@@ -182,7 +182,7 @@ async def test_a_resent_verification_link_read_from_the_table_verifies_nothing(
 async def test_an_email_change_link_read_from_the_table_binds_nothing(
     auth_app_client, auth_backend, test_user, auth_headers, mailed
 ):
-    operational_store, _, db_logger, _ = auth_backend
+    operational_store, _, db_pools, _ = auth_backend
     old_email = (await operational_store.get_user_by_id(test_user["id"]))["email"]
     new_email = f"moved-{secrets.token_hex(4)}@signuptest.dev"
 
@@ -193,7 +193,7 @@ async def test_an_email_change_link_read_from_the_table_binds_nothing(
     )
 
     assert asked.status_code == 200, asked.text
-    [stored] = await _read(db_logger, "email_verification_tokens", test_user["id"])
+    [stored] = await _read(db_pools, "email_verification_tokens", test_user["id"])
 
     opened = await auth_app_client.get("/auth/verify-email", params={"token": stored})
     refused = await auth_app_client.post(
@@ -218,11 +218,11 @@ async def test_links_mailed_before_links_were_hashed_work_until_they_expire(
     auth_app_client, auth_backend, test_user
 ):
     """An earlier release stored the token itself; the links it mailed still work."""
-    operational_store, _, db_logger, _ = auth_backend
+    operational_store, _, db_pools, _ = auth_backend
     await operational_store.update_user_fields(test_user["id"], email_verified=False)
     verify_token, reset_token, dead_token = (secrets.token_urlsafe(32) for _ in range(3))
     now = datetime.now(UTC)
-    async with db_logger.pool.acquire() as conn:
+    async with db_pools.pool.acquire() as conn:
         await conn.execute(
             "INSERT INTO email_verification_tokens (token, user_id, expires_at) "
             "VALUES ($1, $2, $3)",
@@ -254,5 +254,5 @@ async def test_links_mailed_before_links_were_hashed_work_until_they_expire(
     )
     assert reset.status_code == 200, reset.text
     assert password_utils.verify_password(
-        NEW_PASSWORD, await _password_hash(db_logger, test_user["id"])
+        NEW_PASSWORD, await _password_hash(db_pools, test_user["id"])
     )

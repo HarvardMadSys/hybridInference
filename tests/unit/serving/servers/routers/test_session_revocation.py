@@ -19,7 +19,7 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 from serving.config.settings import settings
-from serving.servers.deps import get_db_logger, get_operational_store
+from serving.servers.deps import get_operational_store
 from serving.servers.middleware.exception_handler import install_exception_handlers
 from serving.servers.routers import auth_routes, user_routes
 from serving.storage.base import ResetRedemption
@@ -106,7 +106,6 @@ def app(op_store: MagicMock, monkeypatch) -> FastAPI:
     app.include_router(user_routes.router)
     install_exception_handlers(app)
     app.dependency_overrides[get_operational_store] = lambda: op_store
-    app.dependency_overrides[get_db_logger] = lambda: None
     monkeypatch.setattr(
         password_utils, "verify_password", lambda plain, _hash: plain in (PASSWORD, NEW_PASSWORD)
     )

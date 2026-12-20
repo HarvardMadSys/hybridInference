@@ -356,7 +356,7 @@ async def test_the_endpoint_serves_the_summary(pool):
         [_row(), _row(offload="engine_wait", endpoint=OFFLOAD, status=502, error="boom")],
     )
     app = FastAPI(title="Admin Offloads Postgres Test")
-    app.state.services = AppServices(router=FixedRouter(), db_logger=SimpleNamespace(pool=pool))  # type: ignore[attr-defined]
+    app.state.services = AppServices(router=FixedRouter(), db_pools=SimpleNamespace(pool=pool))  # type: ignore[attr-defined]
     app.dependency_overrides[verify_admin_access] = lambda: "admin-1"
     app.include_router(admin.router)
 

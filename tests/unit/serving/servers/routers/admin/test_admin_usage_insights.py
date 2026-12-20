@@ -3,7 +3,7 @@
 Covers POST /admin/usage-insights/analyze plus the GET/PUT
 /admin/usage-insights/settings provider configuration. The analysis provider
 (API key + model) is stored server-side in site_settings and read via the
-operational store, so the tests wire a mock store alongside the mock db logger.
+operational store, so the tests wire a mock store alongside the mock connection pool.
 """
 
 from __future__ import annotations
@@ -118,19 +118,18 @@ def _make_op_store(api_key: str | None = "sk-configured-key", model: str | None 
 
 class TestAdminUsageInsightsAnalyze:
     @pytest.fixture
-    def admin_app(self, mock_db_logger):
+    def admin_app(self, mock_db_pools):
         """Minimal FastAPI app with the admin router, mock pool, and configured store."""
-        mock_conn = mock_db_logger.pool.acquire.return_value.__aenter__.return_value
+        mock_conn = mock_db_pools.pool.acquire.return_value.__aenter__.return_value
         mock_conn.fetch = AsyncMock(return_value=_sample_rows())
         mock_conn.fetchrow = AsyncMock(return_value={"id": "user-123"})
-        # log_admin_action falls back to the legacy pool path for the db logger
-        # (DatabaseLogger has no log_admin_action), so conn.execute must be awaitable.
+        # SQL-based routes write the audit row through the general pool.
         mock_conn.execute = AsyncMock()
 
         app = FastAPI(title="Usage Insights Test")
         services = AppServices(
             router=MagicMock(),
-            db_logger=mock_db_logger,
+            db_pools=mock_db_pools,
             routing_manager=None,
         )
         services.operational_store = _make_op_store()
@@ -179,9 +178,9 @@ class TestAdminUsageInsightsAnalyze:
 
     @pytest.mark.asyncio
     async def test_analyze_audit_row_names_actor_and_user_target(
-        self, admin_app, mock_db_logger, _patch_llm
+        self, admin_app, mock_db_pools, _patch_llm
     ):
-        """The DatabaseLogger (raw pool) path writes the same attributed row as the store.
+        """The raw pool path writes the same attributed row as the store.
 
         The row's actor is the admitted admin account and its source the
         trusted address; the analysed user is a typed user target, so it is
@@ -189,7 +188,7 @@ class TestAdminUsageInsightsAnalyze:
         """
         from serving.storage.audit_schema import INSERT_SQL
 
-        mock_conn = mock_db_logger.pool.acquire.return_value.__aenter__.return_value
+        mock_conn = mock_db_pools.pool.acquire.return_value.__aenter__.return_value
         admin_app.dependency_overrides[verify_admin_access] = lambda: "admin@test"
         admin_app.dependency_overrides[get_admin_audit_actor] = lambda: ADMIN_ACTOR
         transport = ASGITransport(app=admin_app)
@@ -214,13 +213,13 @@ class TestAdminUsageInsightsAnalyze:
         assert organization is None
 
     @pytest.mark.asyncio
-    async def test_analyze_400_when_not_configured(self, mock_db_logger, _patch_llm):
+    async def test_analyze_400_when_not_configured(self, mock_db_pools, _patch_llm):
         """No stored API key → 400 directing the admin to Settings."""
-        mock_conn = mock_db_logger.pool.acquire.return_value.__aenter__.return_value
+        mock_conn = mock_db_pools.pool.acquire.return_value.__aenter__.return_value
         mock_conn.fetch = AsyncMock(return_value=_sample_rows())
 
         app = FastAPI()
-        services = AppServices(router=MagicMock(), db_logger=mock_db_logger, routing_manager=None)
+        services = AppServices(router=MagicMock(), db_pools=mock_db_pools, routing_manager=None)
         services.operational_store = _make_op_store(api_key=None)
         app.state.services = services  # type: ignore[attr-defined]
         app.include_router(admin_router.router)
@@ -237,8 +236,8 @@ class TestAdminUsageInsightsAnalyze:
         assert "Settings" in resp.text
 
     @pytest.mark.asyncio
-    async def test_analyze_404_when_user_email_unknown(self, admin_app, mock_db_logger, _patch_llm):
-        mock_conn = mock_db_logger.pool.acquire.return_value.__aenter__.return_value
+    async def test_analyze_404_when_user_email_unknown(self, admin_app, mock_db_pools, _patch_llm):
+        mock_conn = mock_db_pools.pool.acquire.return_value.__aenter__.return_value
         mock_conn.fetchrow = AsyncMock(return_value=None)
 
         admin_app.dependency_overrides[verify_admin_access] = lambda: "admin@test"
@@ -258,9 +257,9 @@ class TestAdminUsageInsightsSamples:
     """POST /admin/usage-insights/samples returns the user-turn draw without an LLM."""
 
     @pytest.fixture
-    def admin_app(self, mock_db_logger):
+    def admin_app(self, mock_db_pools):
         """Minimal FastAPI app with the admin router and mock pool."""
-        mock_conn = mock_db_logger.pool.acquire.return_value.__aenter__.return_value
+        mock_conn = mock_db_pools.pool.acquire.return_value.__aenter__.return_value
         mock_conn.fetch = AsyncMock(return_value=_sample_rows())
         mock_conn.fetchrow = AsyncMock(return_value={"id": "user-123"})
         mock_conn.execute = AsyncMock()
@@ -268,7 +267,7 @@ class TestAdminUsageInsightsSamples:
         app = FastAPI(title="Usage Insights Samples Test")
         services = AppServices(
             router=MagicMock(),
-            db_logger=mock_db_logger,
+            db_pools=mock_db_pools,
             routing_manager=None,
         )
         services.operational_store = _make_op_store(api_key=None)
@@ -331,8 +330,8 @@ class TestAdminUsageInsightsSamples:
         assert resp.json()["scope"] == "user-999"
 
     @pytest.mark.asyncio
-    async def test_404_when_no_samples(self, admin_app, mock_db_logger):
-        mock_conn = mock_db_logger.pool.acquire.return_value.__aenter__.return_value
+    async def test_404_when_no_samples(self, admin_app, mock_db_pools):
+        mock_conn = mock_db_pools.pool.acquire.return_value.__aenter__.return_value
         mock_conn.fetch = AsyncMock(return_value=[])
 
         admin_app.dependency_overrides[verify_admin_access] = lambda: "admin@test"
@@ -347,12 +346,10 @@ class TestAdminUsageInsightsSamples:
 
 class TestAdminUsageInsightsSettings:
     @pytest.fixture
-    def app_with_store(self, mock_db_logger):
+    def app_with_store(self, mock_db_pools):
         def _build(store):
             app = FastAPI()
-            services = AppServices(
-                router=MagicMock(), db_logger=mock_db_logger, routing_manager=None
-            )
+            services = AppServices(router=MagicMock(), db_pools=mock_db_pools, routing_manager=None)
             services.operational_store = store
             app.state.services = services  # type: ignore[attr-defined]
             app.include_router(admin_router.router)

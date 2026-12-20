@@ -1,4 +1,3 @@
-from .database import DatabaseLogger as DatabaseLogger
-from .pools import DatabasePools as DatabasePools
+from .pools import DatabasePools
 
-__all__ = ["DatabaseLogger", "DatabasePools"]
+__all__ = ["DatabasePools"]

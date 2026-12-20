@@ -244,7 +244,7 @@ class TestBootstrapInitialization:
 
             services = await bootstrap.initialize()
 
-            assert services.db_logger is not None
+            assert services.db_pools is not None
             pools.initialize.assert_awaited_once()
             mock_pg_op.initialize.assert_called_once()
             assert isinstance(services.model_visibility_resolver, ModelVisibilityResolver)
@@ -1019,7 +1019,7 @@ class TestBootstrapShutdown:
     async def test_shutdown_cleans_up_resources(self, app_services):
         """Test that shutdown properly cleans up all resources."""
         # Mock cleanup methods
-        app_services.db_logger.cleanup = AsyncMock()
+        app_services.db_pools.cleanup = AsyncMock()
 
         # Add routing manager with health monitor
         routing_manager = MagicMock()
@@ -1029,14 +1029,14 @@ class TestBootstrapShutdown:
         await bootstrap.shutdown(app_services)
 
         # Verify cleanup was called
-        app_services.db_logger.cleanup.assert_called_once()
+        app_services.db_pools.cleanup.assert_called_once()
         routing_manager.shutdown.assert_called_once()
 
     @pytest.mark.asyncio
     async def test_shutdown_handles_exceptions(self, app_services):
         """Test that shutdown continues even if cleanup fails."""
         # Make cleanup raise an exception
-        app_services.db_logger.cleanup = AsyncMock(side_effect=Exception("DB cleanup failed"))
+        app_services.db_pools.cleanup = AsyncMock(side_effect=Exception("DB cleanup failed"))
 
         # Should not raise, but should log the error
         with patch("serving.servers.bootstrap.logger") as mock_logger:
@@ -1321,15 +1321,15 @@ def test_a_batch_scheduler_that_fails_to_start_leaves_the_gateway_up(batch_sched
 async def test_shutdown_carries_on_when_the_batch_scheduler_fails_to_stop():
     scheduler = MagicMock()
     scheduler.stop = AsyncMock(side_effect=RuntimeError("stuck"))
-    db_logger = MagicMock()
-    db_logger.cleanup = AsyncMock()
-    services = AppServices(router=FixedRouter(), db_logger=db_logger, batch_scheduler=scheduler)
+    db_pools = MagicMock()
+    db_pools.cleanup = AsyncMock()
+    services = AppServices(router=FixedRouter(), db_pools=db_pools, batch_scheduler=scheduler)
 
     with patch("serving.servers.bootstrap.logger") as mock_logger:
         await bootstrap.shutdown(services)
 
     mock_logger.exception.assert_any_call("Batch scheduler shutdown failed")
-    db_logger.cleanup.assert_awaited_once()
+    db_pools.cleanup.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -1339,7 +1339,7 @@ async def test_without_their_resolver_or_results_store_experiments_do_not_start(
     for resolver, store in ((None, FakeResultStore()), (FakeResolver(), None)):
         services = AppServices(
             router=FixedRouter(),
-            db_logger=MagicMock(),
+            db_pools=MagicMock(),
             experiment_resolver=resolver,
             experiment_store=store,
         )
@@ -1357,7 +1357,7 @@ async def test_experiments_that_fail_to_start_leave_the_gateway_up(monkeypatch):
     logger = CompletionsLogger(log_store=None)
     services = AppServices(
         router=FixedRouter(),
-        db_logger=MagicMock(),
+        db_pools=MagicMock(),
         completions_logger=logger,
         experiment_resolver=FakeResolver(),
         experiment_store=FakeResultStore(),
@@ -1376,11 +1376,11 @@ async def test_shutdown_stops_experiments_after_the_batch_scheduler_and_before_t
     runner.stop = AsyncMock(side_effect=lambda: order.append("experiments"))
     log_store = MagicMock()
     log_store.cleanup = AsyncMock(side_effect=lambda: order.append("log store"))
-    db_logger = MagicMock()
-    db_logger.cleanup = AsyncMock(side_effect=lambda: order.append("db logger"))
+    db_pools = MagicMock()
+    db_pools.cleanup = AsyncMock(side_effect=lambda: order.append("database pools"))
     services = AppServices(
         router=FixedRouter(),
-        db_logger=db_logger,
+        db_pools=db_pools,
         log_store=log_store,
         batch_scheduler=scheduler,
         experiment_runner=runner,
@@ -1397,15 +1397,15 @@ async def test_shutdown_stops_experiments_after_the_batch_scheduler_and_before_t
 async def test_shutdown_carries_on_when_experiments_fail_to_stop():
     runner = MagicMock()
     runner.stop = AsyncMock(side_effect=RuntimeError("stuck"))
-    db_logger = MagicMock()
-    db_logger.cleanup = AsyncMock()
-    services = AppServices(router=FixedRouter(), db_logger=db_logger, experiment_runner=runner)
+    db_pools = MagicMock()
+    db_pools.cleanup = AsyncMock()
+    services = AppServices(router=FixedRouter(), db_pools=db_pools, experiment_runner=runner)
 
     with patch("serving.servers.bootstrap.logger") as mock_logger:
         await bootstrap.shutdown(services)
 
     mock_logger.exception.assert_any_call("Experiments shutdown failed")
-    db_logger.cleanup.assert_awaited_once()
+    db_pools.cleanup.assert_awaited_once()
     assert services.experiment_runner is None
 
 

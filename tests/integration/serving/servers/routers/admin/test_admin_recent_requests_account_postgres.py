@@ -86,7 +86,7 @@ async def db() -> AsyncGenerator[tuple[asyncpg.Pool, list[str]], None]:
 def _client(pool: Any) -> AsyncClient:
     app = FastAPI(title="Admin recent requests of one account (PostgreSQL)")
     app.state.services = AppServices(  # type: ignore[attr-defined]
-        router=FixedRouter(), db_logger=SimpleNamespace(pool=pool)
+        router=FixedRouter(), db_pools=SimpleNamespace(pool=pool)
     )
     app.dependency_overrides[verify_admin_access] = lambda: "admin-1"
     app.include_router(admin.router)

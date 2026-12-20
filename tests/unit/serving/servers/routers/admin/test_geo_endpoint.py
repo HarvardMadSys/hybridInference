@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
-from serving.servers.deps import AppServices, get_db_logger, verify_admin_access
+from serving.servers.deps import AppServices, get_db_pool, verify_admin_access
 from serving.servers.routers.admin import analytics as analytics_module
 from serving.servers.routers.admin.analytics import router
 
@@ -25,7 +24,7 @@ def app():
 
 @pytest.mark.asyncio
 async def test_geo_endpoint_requires_admin(app) -> None:
-    app.dependency_overrides[get_db_logger] = lambda: SimpleNamespace(pool=object())
+    app.dependency_overrides[get_db_pool] = lambda: object()
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         response = await client.get("/admin/analytics/geo")
     assert response.status_code == 401
@@ -36,7 +35,7 @@ async def test_geo_endpoint_requires_admin(app) -> None:
 async def test_geo_endpoint_uses_supported_complete_hour_window(app, monkeypatch, days) -> None:
     pool = object()
     app.dependency_overrides[verify_admin_access] = lambda: "admin-id"
-    app.dependency_overrides[get_db_logger] = lambda: SimpleNamespace(pool=pool)
+    app.dependency_overrides[get_db_pool] = lambda: pool
     cached = AsyncMock(return_value={"meta": {"generated_at": "2026-07-15T00:00:00+00:00"}})
     monkeypatch.setattr(analytics_module, "get_geo_demand", cached)
 
@@ -72,7 +71,7 @@ def test_geo_endpoint_openapi_exposes_only_days_window(app) -> None:
 @pytest.mark.parametrize("days", [0, 1, 8, 15, 31, 89, 91])
 async def test_geo_endpoint_rejects_unsupported_days(app, days) -> None:
     app.dependency_overrides[verify_admin_access] = lambda: "admin-id"
-    app.dependency_overrides[get_db_logger] = lambda: SimpleNamespace(pool=object())
+    app.dependency_overrides[get_db_pool] = lambda: object()
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         response = await client.get("/admin/analytics/geo", params={"days": days})
     assert response.status_code == 422
@@ -81,7 +80,7 @@ async def test_geo_endpoint_rejects_unsupported_days(app, days) -> None:
 @pytest.mark.asyncio
 async def test_geo_endpoint_requires_configured_database(app) -> None:
     app.dependency_overrides[verify_admin_access] = lambda: "admin-id"
-    app.dependency_overrides[get_db_logger] = lambda: None
+    app.dependency_overrides[get_db_pool] = lambda: None
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         response = await client.get("/admin/analytics/geo")
     assert response.status_code == 500

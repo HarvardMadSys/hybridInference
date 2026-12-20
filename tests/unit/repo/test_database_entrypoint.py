@@ -17,7 +17,7 @@ This scans the test tree instead. Outside the entry point it fails on:
 
 Setting those variables (``monkeypatch.setenv``) is fine; that is how the entry
 point's own tests drive it. Code that hands connection settings to gateway code
-(``DatabaseLogger(...)``) gets them from the entry point and is not affected.
+(``DatabasePools(...)``) gets them from the entry point and is not affected.
 """
 
 from __future__ import annotations
@@ -246,6 +246,6 @@ def test_the_fence_scan_sees_arguments_and_assignments() -> None:
     tree = ast.parse(
         'PostgresLogStore(pool, fence_secret="a")\n'
         'store.fence_secret = "b"\n'
-        "DatabaseLogger({}, fence_secret=FENCE_SECRET)\n"
+        "DatabasePools({}, fence_secret=FENCE_SECRET)\n"
     )
     assert sorted(_fence_secret_literals(tree)) == [(1, "a"), (2, "b")]

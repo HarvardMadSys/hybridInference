@@ -1176,14 +1176,13 @@ msgid ""
 "and checks the erasure fence at startup. Authentication and budget "
 "checks use the request pool. Routes that run SQL directly can use "
 "`get_db_pool` for the general pool. Use `get_log_store` for request "
-"logs. The old `DatabaseLogger` class delegates its logging methods to "
-"`PostgresLogStore`."
+"logs."
 msgstr ""
 "`pools.py` 中的 `DatabasePools` 负责创建和关闭两个 PostgreSQL 连接池，并在启动时校验数据擦除围栏。"
 "鉴权和预算检查使用请求专用池。直接执行 SQL 的路由可通过 `get_db_pool` 获取通用池。"
-"读写请求日志请使用 `get_log_store`。旧类 `DatabaseLogger` 将日志操作委托给 `PostgresLogStore`。"
+"读写请求日志请使用 `get_log_store`。"
 
-#: ../developer/architecture.md:450
+#: ../developer/architecture.md:449
 msgid ""
 "Useful `api_logs` columns: `request_id`, `model_id`, `provider`, "
 "`served_model_id`, `served_endpoint_id`, `ttft_ms`, `latency_ms`, token "

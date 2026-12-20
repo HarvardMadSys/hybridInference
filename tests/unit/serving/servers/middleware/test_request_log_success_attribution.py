@@ -66,7 +66,7 @@ class _SlowUpstream(BaseAdapter):
 
 
 @pytest.fixture
-def app(mock_db_logger, mock_log_store) -> FastAPI:
+def app(mock_db_pools, mock_log_store) -> FastAPI:
     cfg = ModelConfig(
         id=MODEL,
         name=MODEL,
@@ -80,7 +80,7 @@ def app(mock_db_logger, mock_log_store) -> FastAPI:
     router.register_route(MODEL, [(_SlowUpstream(cfg), 1.0)])
     app = FastAPI(title="Success attribution")
     app.state.services = AppServices(
-        router=router, db_logger=mock_db_logger, log_store=mock_log_store
+        router=router, db_pools=mock_db_pools, log_store=mock_log_store
     )
     install_error_handlers(app)
     app.include_router(completions.router)

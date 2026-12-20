@@ -21,13 +21,13 @@ from tests.fixtures.audit import ADMIN_ACTOR
 
 
 @pytest.fixture
-def admin_app(mock_db_logger):
-    conn = mock_db_logger.pool.acquire.return_value.__aenter__.return_value
+def admin_app(mock_db_pools):
+    conn = mock_db_pools.pool.acquire.return_value.__aenter__.return_value
     conn.fetch = AsyncMock(return_value=[])
     conn.fetchval = AsyncMock(return_value=None)
     conn.execute = AsyncMock()
     app = FastAPI()
-    services = AppServices(router=MagicMock(), db_logger=mock_db_logger, routing_manager=None)
+    services = AppServices(router=MagicMock(), db_pools=mock_db_pools, routing_manager=None)
     store = MagicMock()
     store.set_settings = AsyncMock()
     store.delete_setting = AsyncMock()
@@ -46,10 +46,10 @@ async def _call(app, method, path, **kwargs):
 
 
 @pytest.mark.asyncio
-async def test_the_api_requires_an_administrator(mock_db_logger):
+async def test_the_api_requires_an_administrator(mock_db_pools):
     app = FastAPI()
     app.state.services = AppServices(  # type: ignore[attr-defined]
-        router=MagicMock(), db_logger=mock_db_logger, routing_manager=None
+        router=MagicMock(), db_pools=mock_db_pools, routing_manager=None
     )
     app.include_router(admin_router.router)
     for method, path in (

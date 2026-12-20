@@ -184,7 +184,7 @@ models:
 
 
 class _Gateway:
-    def __init__(self, mock_db_logger, mock_log_store) -> None:
+    def __init__(self, mock_db_pools, mock_log_store) -> None:
         self.primary = _Upstream()
         self.down = _Upstream(status=500)
         self.healthy = _Upstream()
@@ -197,7 +197,7 @@ class _Gateway:
         self.app = FastAPI()
         self.app.state.services = AppServices(
             router=self.router,
-            db_logger=mock_db_logger,
+            db_pools=mock_db_pools,
             log_store=mock_log_store,
             model_visibility_resolver=VisibilityResolver({}),
         )
@@ -224,10 +224,10 @@ class _Gateway:
 
 
 @pytest_asyncio.fixture
-async def gateway(mock_db_logger, mock_log_store, monkeypatch):
+async def gateway(mock_db_pools, mock_log_store, monkeypatch):
     client = AsyncHTTPClient()  # one session per test, on this test's loop
     monkeypatch.setattr(AsyncHTTPClient, "_shared", client)
-    gw = _Gateway(mock_db_logger, mock_log_store)
+    gw = _Gateway(mock_db_pools, mock_log_store)
     yield gw
     gw.close()
     await client.close()

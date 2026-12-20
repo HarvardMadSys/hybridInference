@@ -118,7 +118,7 @@ def _app(
     runtime_settings.get_bool = AsyncMock(return_value=force_streaming)
     app = FastAPI()
     app.state.services = AppServices(  # type: ignore[attr-defined]
-        router=router, db_logger=None, log_store=None, runtime_settings=runtime_settings
+        router=router, log_store=None, runtime_settings=runtime_settings
     )
     install_error_handlers(app)
     app.include_router(completions.router)

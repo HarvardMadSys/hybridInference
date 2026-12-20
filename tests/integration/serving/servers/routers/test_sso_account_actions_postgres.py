@@ -576,8 +576,8 @@ async def test_an_account_whose_only_proof_is_its_phone_sets_a_password_first(
 ):
     user_id = await existing_user(store)
     headers = await _password_session(browser)
-    _store, _log_store, db_logger, _backend = auth_backend
-    async with db_logger.pool.acquire() as conn:
+    _store, _log_store, db_pools, _backend = auth_backend
+    async with db_pools.pool.acquire() as conn:
         await conn.execute(
             "UPDATE users SET phone = '+8613800138000', phone_verified = TRUE WHERE id = $1",
             user_id,
@@ -720,8 +720,8 @@ async def test_an_administrator_sees_and_unlinks_a_users_identity(
         gone = await browser.post(unlink, json={"password": PASSWORD}, headers=admin)
         assert gone.status_code == 404
 
-    _store, _log_store, db_logger, _backend = auth_backend
-    async with db_logger.pool.acquire() as conn:
+    _store, _log_store, db_pools, _backend = auth_backend
+    async with db_pools.pool.acquire() as conn:
         actions = await conn.fetch(
             "SELECT action FROM admin_audit_log WHERE target_user_id = $1 ORDER BY id", user["id"]
         )
@@ -752,8 +752,8 @@ async def test_an_identity_removed_meanwhile_is_not_reported_as_unlinked(
 
     # This request removed nothing, so it says so and records nothing.
     assert response.status_code == 404
-    _store, _log_store, db_logger, _backend = auth_backend
-    async with db_logger.pool.acquire() as conn:
+    _store, _log_store, db_pools, _backend = auth_backend
+    async with db_pools.pool.acquire() as conn:
         recorded = await conn.fetchval(
             "SELECT COUNT(*) FROM admin_audit_log "
             "WHERE target_user_id = $1 AND action = 'unlink_sso_identity'",

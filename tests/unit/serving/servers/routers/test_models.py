@@ -100,7 +100,7 @@ async def models_app() -> FastAPI:
     router.register_route("canonical-model", [(a1, 1.0)])
 
     app = FastAPI(title="Models App")
-    app.state.services = AppServices(router=router, db_logger=None)  # type: ignore[attr-defined]
+    app.state.services = AppServices(router=router)  # type: ignore[attr-defined]
     app.include_router(models.router)
     return app
 
@@ -184,7 +184,7 @@ async def test_models_openai_provider_is_preserved_for_gpt_style_entry(tmp_path,
     register_models_file(router, p)
 
     app = FastAPI()
-    app.state.services = AppServices(router=router, db_logger=None)  # type: ignore[attr-defined]
+    app.state.services = AppServices(router=router)  # type: ignore[attr-defined]
     app.dependency_overrides[optional_verify_api_key] = lambda: {
         "is_admin": True,
         "role": "admin",
@@ -233,7 +233,7 @@ async def test_example_chat_is_public_but_unpriced_external_route_stays_restrict
     assert router.routes["unconfigured-remote"].required_role == "pro"
 
     app = FastAPI()
-    app.state.services = AppServices(router=router, db_logger=None)  # type: ignore[attr-defined]
+    app.state.services = AppServices(router=router)  # type: ignore[attr-defined]
     app.include_router(models.router)
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
@@ -274,7 +274,7 @@ async def test_models_pricing_resolves_current_schedule_window(day, expected):
     }
     router.register_route("scheduled-price", [(adapter, 1.0)])
     app = FastAPI()
-    app.state.services = AppServices(router=router, db_logger=None)  # type: ignore[attr-defined]
+    app.state.services = AppServices(router=router)  # type: ignore[attr-defined]
     app.include_router(models.router)
     transport = ASGITransport(app=app)
 
@@ -313,7 +313,7 @@ def _build_admin_app(user_ctx: dict | None) -> FastAPI:
     router_exec.register_route("secret-model", [(secret, 1.0)], admin_only=True)
 
     app = FastAPI()
-    app.state.services = AppServices(router=router_exec, db_logger=None)  # type: ignore[attr-defined]
+    app.state.services = AppServices(router=router_exec)  # type: ignore[attr-defined]
 
     # Override the optional_verify_api_key dependency to return our test value
     app.dependency_overrides[optional_verify_api_key] = lambda: user_ctx
@@ -365,7 +365,6 @@ async def test_runtime_visibility_override_hides_model_for_free_user(
     app = FastAPI()
     app.state.services = AppServices(  # type: ignore[attr-defined]
         router=router,
-        db_logger=None,
         model_visibility_resolver=_VisibilityResolver({"runtime-hidden-model": "admin"}),
     )
     app.dependency_overrides[auth_dependency] = lambda: {
@@ -394,7 +393,6 @@ async def test_models_runtime_visibility_override_uses_canonical_model_id_for_al
     app = FastAPI()
     app.state.services = AppServices(  # type: ignore[attr-defined]
         router=router,
-        db_logger=None,
         model_visibility_resolver=_VisibilityResolver({"canonical-model": "admin"}),
     )
     app.dependency_overrides[optional_verify_api_key] = lambda: {
@@ -422,7 +420,7 @@ async def test_user_models_excludes_disabled_models_for_user():
     router.register_route("disabled-alias", [(disabled, 1.0)])
 
     app = FastAPI()
-    app.state.services = AppServices(router=router, db_logger=None)  # type: ignore[attr-defined]
+    app.state.services = AppServices(router=router)  # type: ignore[attr-defined]
     app.dependency_overrides[get_current_user] = lambda: {
         "authenticated": True,
         "role": "free",
@@ -466,7 +464,6 @@ async def test_models_tag_embedding_models_with_the_embeddings_feature():
     app = FastAPI(title="Models App")
     app.state.services = AppServices(  # type: ignore[attr-defined]
         router=router,
-        db_logger=None,
         embedding_adapters={"embed-model": embedding},
     )
     app.include_router(models.router)
@@ -500,7 +497,6 @@ async def test_embedding_model_list_obeys_role_and_visibility_override():
     app = FastAPI()
     app.state.services = AppServices(  # type: ignore[attr-defined]
         router=router,
-        db_logger=None,
         embedding_adapters={"restricted-embed": embedding},
         model_visibility_resolver=resolver,
     )
@@ -525,7 +521,6 @@ async def test_embedding_model_list_hides_admin_only_model_from_free_user():
     app = FastAPI()
     app.state.services = AppServices(  # type: ignore[attr-defined]
         router=router,
-        db_logger=None,
         embedding_adapters={"admin-embed": embedding},
     )
     app.dependency_overrides[optional_verify_api_key] = lambda: {"role": "free"}
@@ -547,7 +542,7 @@ async def test_models_never_name_a_routes_lab_machine():
     lab_cfg.route_metadata = {"lab_machine": "lab-secret-box"}
     router.register_route("batchy", [(cloud, 1.0), (_Adapter(lab_cfg), 1.0)])
     app = FastAPI()
-    app.state.services = AppServices(router=router, db_logger=None)  # type: ignore[attr-defined]
+    app.state.services = AppServices(router=router)  # type: ignore[attr-defined]
     app.include_router(models.router)
 
     transport = ASGITransport(app=app)
@@ -574,7 +569,7 @@ async def test_a_model_is_described_by_a_route_interactive_requests_reach():
     lab_only_cfg.route_metadata = {"lab_machine": "lab-a"}
     router.register_route("lab-only", [(_Adapter(lab_only_cfg), 1.0)])
     app = FastAPI()
-    app.state.services = AppServices(router=router, db_logger=None)  # type: ignore[attr-defined]
+    app.state.services = AppServices(router=router)  # type: ignore[attr-defined]
     app.include_router(models.router)
 
     transport = ASGITransport(app=app)

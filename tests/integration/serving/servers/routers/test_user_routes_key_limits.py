@@ -203,13 +203,13 @@ async def test_another_accounts_key_is_not_found(
 
 @pytest.mark.asyncio
 async def test_a_change_is_audited_with_its_old_and_new_values(
-    auth_app_client: AsyncClient, test_user_with_key, auth_headers, auth_db_logger
+    auth_app_client: AsyncClient, test_user_with_key, auth_headers, auth_db_pools
 ):
     prefix = test_user_with_key["key_prefix"]
     await _patch(auth_app_client, prefix, auth_headers, {"budget_daily_usd": 5})
     await _patch(auth_app_client, prefix, auth_headers, {"budget_daily_usd": 7})
 
-    async with auth_db_logger.pool.acquire() as conn:
+    async with auth_db_pools.pool.acquire() as conn:
         row = await conn.fetchrow(
             "SELECT details FROM admin_audit_log "
             "WHERE target_user_id = $1 AND action = 'update_key_settings' "

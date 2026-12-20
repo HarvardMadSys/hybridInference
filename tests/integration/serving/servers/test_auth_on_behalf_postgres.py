@@ -114,7 +114,7 @@ def _adapter(model: str, provider: str, *, model_type: str = "chat") -> Upstream
 @pytest_asyncio.fixture
 async def gateway(auth_backend, clean_auth_tables, monkeypatch):
     """The key routes over the real stores, with a docs model and an admin-only one."""
-    op_store, log_store, db_logger, _ = auth_backend
+    op_store, log_store, db_pools, _ = auth_backend
     monkeypatch.setenv("USER_AUTH_ENABLED", "1")
     monkeypatch.delenv("RAG_API_KEY", raising=False)
     SERVED.clear()
@@ -134,10 +134,10 @@ async def gateway(auth_backend, clean_auth_tables, monkeypatch):
     services = AppServices(
         router=router_exec,
         embedding_adapters={DOCS_EMBED: docs_embed, ADMIN_EMBED: admin_embed},
-        db_logger=db_logger,
+        db_pools=db_pools,
         operational_store=op_store,
         log_store=log_store,
-        responses_store=ResponseStore(db_logger.pool, fence_secret=postgres.FENCE_SECRET),
+        responses_store=ResponseStore(db_pools.pool, fence_secret=postgres.FENCE_SECRET),
         user_concurrency_limiter=UserConcurrencyLimiter(
             static_limits_provider({"free": 2, "pro": 4, "internal": 8, "admin": 64})
         ),
@@ -171,8 +171,8 @@ async def _account(op_store, pool, *, role: str) -> dict[str, Any]:
 @pytest_asyncio.fixture
 async def accounts(gateway, auth_backend, monkeypatch):
     """The docs assistant's account (internal, as the docs advise), an administrator, a user."""
-    op_store, _, db_logger, _ = auth_backend
-    pool = db_logger.pool
+    op_store, _, db_pools, _ = auth_backend
+    pool = db_pools.pool
     docs = await _account(op_store, pool, role="internal")
     admin = await _account(op_store, pool, role="admin")
     user = await _account(op_store, pool, role="pro")

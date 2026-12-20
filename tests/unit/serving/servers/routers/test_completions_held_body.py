@@ -111,7 +111,6 @@ def _serving(
     install_error_handlers(app)
     app.state.services = AppServices(
         router=router,
-        db_logger=None,
         log_store=log_store,
         completions_logger=writer,
         responses_store=responses_store,

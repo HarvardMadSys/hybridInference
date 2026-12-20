@@ -476,7 +476,7 @@ async def test_summary_reconciles_with_the_list_views_decode_column(pool):
     await _seed(pool, rows)
 
     app = FastAPI()
-    app.state.services = AppServices(router=FixedRouter(), db_logger=SimpleNamespace(pool=pool))
+    app.state.services = AppServices(router=FixedRouter(), db_pools=SimpleNamespace(pool=pool))
     app.dependency_overrides[verify_admin_access] = lambda: "admin-1"
     app.include_router(admin.router)
 

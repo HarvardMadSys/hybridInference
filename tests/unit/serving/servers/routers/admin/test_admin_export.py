@@ -86,7 +86,7 @@ def _filters(**overrides: Any):
 
 
 def _make_mock_db(rows_per_batch: list[list[dict]]):
-    """Return a mock db_logger whose pool yields rows_per_batch in successive fetches."""
+    """Return a mock db_pools whose pool yields rows_per_batch in successive fetches."""
     mock_db = MagicMock()
     mock_pool = MagicMock()
     mock_db.pool = mock_pool
@@ -106,14 +106,14 @@ def _make_mock_db(rows_per_batch: list[list[dict]]):
 
 
 def test_export_no_db_returns_500():
-    """Returns 500 when db_logger has no pool."""
+    """Returns 500 when db_pools has no pool."""
     from serving.servers.app import app
-    from serving.servers.deps import get_admin_audit_actor, get_db_logger
+    from serving.servers.deps import get_admin_audit_actor, get_db_pools
 
     no_db = MagicMock()
     no_db.pool = None
     app.dependency_overrides[get_admin_audit_actor] = lambda: ADMIN_ACTOR
-    app.dependency_overrides[get_db_logger] = lambda: no_db
+    app.dependency_overrides[get_db_pools] = lambda: no_db
     try:
         client = TestClient(app)
         resp = client.get(
@@ -165,11 +165,11 @@ def test_export_no_db_returns_500():
 def test_export_applies_a_filter_and_audits_it(name, value, predicates):
     """Each filter reaches the SQL query, and the audit row records it."""
     from serving.servers.app import app
-    from serving.servers.deps import get_admin_audit_actor, get_db_logger
+    from serving.servers.deps import get_admin_audit_actor, get_db_pools
 
     db = _make_mock_db([[_make_mock_row()], []])
     app.dependency_overrides[get_admin_audit_actor] = lambda: ADMIN_ACTOR
-    app.dependency_overrides[get_db_logger] = lambda: db
+    app.dependency_overrides[get_db_pools] = lambda: db
     try:
         client = TestClient(app)
         resp = client.get(
@@ -199,11 +199,11 @@ def test_export_matches_the_model_exactly_when_asked():
     file would hold errors of models the Request log left out.
     """
     from serving.servers.app import app
-    from serving.servers.deps import get_admin_audit_actor, get_db_logger
+    from serving.servers.deps import get_admin_audit_actor, get_db_pools
 
     db = _make_mock_db([[_make_mock_row()], []])
     app.dependency_overrides[get_admin_audit_actor] = lambda: ADMIN_ACTOR
-    app.dependency_overrides[get_db_logger] = lambda: db
+    app.dependency_overrides[get_db_pools] = lambda: db
     try:
         client = TestClient(app)
         resp = client.get(
@@ -237,12 +237,12 @@ def test_export_applies_session_id_filter():
     view.
     """
     from serving.servers.app import app
-    from serving.servers.deps import get_admin_audit_actor, get_db_logger
+    from serving.servers.deps import get_admin_audit_actor, get_db_pools
 
     row = _make_mock_row(user_id="user-1")
     db = _make_mock_db([[row], []])
     app.dependency_overrides[get_admin_audit_actor] = lambda: ADMIN_ACTOR
-    app.dependency_overrides[get_db_logger] = lambda: db
+    app.dependency_overrides[get_db_pools] = lambda: db
     try:
         client = TestClient(app)
         resp = client.get(
@@ -283,12 +283,12 @@ def test_export_outcome_isolates_client_disconnects_and_is_audited():
     error stream ``outcome=errors`` matches.
     """
     from serving.servers.app import app
-    from serving.servers.deps import get_admin_audit_actor, get_db_logger
+    from serving.servers.deps import get_admin_audit_actor, get_db_pools
 
     row = _make_mock_row(error="Client disconnected before the stream completed", status_code=499)
     db = _make_mock_db([[row], []])
     app.dependency_overrides[get_admin_audit_actor] = lambda: ADMIN_ACTOR
-    app.dependency_overrides[get_db_logger] = lambda: db
+    app.dependency_overrides[get_db_pools] = lambda: db
     try:
         client = TestClient(app)
         resp = client.get(
@@ -319,11 +319,11 @@ def test_a_research_export_takes_only_requests_sent_after_consent(research_conse
     audit row says which kind of export it was.
     """
     from serving.servers.app import app
-    from serving.servers.deps import get_admin_audit_actor, get_db_logger
+    from serving.servers.deps import get_admin_audit_actor, get_db_pools
 
     db = _make_mock_db([[_make_mock_row()], []])
     app.dependency_overrides[get_admin_audit_actor] = lambda: ADMIN_ACTOR
-    app.dependency_overrides[get_db_logger] = lambda: db
+    app.dependency_overrides[get_db_pools] = lambda: db
     try:
         client = TestClient(app)
         resp = client.get(
@@ -349,11 +349,11 @@ def test_a_research_export_takes_only_requests_sent_after_consent(research_conse
 def test_export_rejects_unknown_outcome():
     """A mistyped outcome must not silently stream the unfiltered range."""
     from serving.servers.app import app
-    from serving.servers.deps import get_admin_audit_actor, get_db_logger
+    from serving.servers.deps import get_admin_audit_actor, get_db_pools
 
     db = _make_mock_db([[], []])
     app.dependency_overrides[get_admin_audit_actor] = lambda: ADMIN_ACTOR
-    app.dependency_overrides[get_db_logger] = lambda: db
+    app.dependency_overrides[get_db_pools] = lambda: db
     try:
         client = TestClient(app)
         resp = client.get(
@@ -403,7 +403,7 @@ def test_export_is_audited_before_any_row_is_streamed():
 
 
 def _tracking_db(rows_per_batch: list[list[dict]]):
-    """A mock db_logger whose pool records how many connections are out at a time."""
+    """A mock db_pools whose pool records how many connections are out at a time."""
     mock_db = MagicMock()
     mock_db.log_admin_action = AsyncMock()
     fetch_results = iter(rows_per_batch)

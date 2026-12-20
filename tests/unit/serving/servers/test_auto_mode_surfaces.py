@@ -34,8 +34,8 @@ SESSION = {"X-Session-ID": "session-1"}
 
 
 @pytest.fixture
-def gateway(mock_db_logger, mock_log_store) -> _Gateway:
-    return _Gateway(mock_db_logger, mock_log_store)
+def gateway(mock_db_pools, mock_log_store) -> _Gateway:
+    return _Gateway(mock_db_pools, mock_log_store)
 
 
 OPENING = [{"role": "user", "content": "list the files"}]
@@ -133,9 +133,9 @@ async def test_a_model_the_caller_may_not_use_is_never_chosen(gateway):
 
 
 @pytest.mark.asyncio
-async def test_a_grant_reaches_only_the_candidates_it_names(mock_db_logger, mock_log_store):
+async def test_a_grant_reaches_only_the_candidates_it_names(mock_db_pools, mock_log_store):
     gateway = _Gateway(
-        mock_db_logger, mock_log_store, user={**USER, "agent_allowed_models": [FRONTIER]}
+        mock_db_pools, mock_log_store, user={**USER, "agent_allowed_models": [FRONTIER]}
     )
 
     response = await gateway.post("/v1/chat/completions", _chat("auto-balance"))
@@ -213,14 +213,14 @@ def _thinking(text: str) -> dict[str, Any]:
 
 @pytest.mark.asyncio
 async def test_an_anthropic_native_model_is_not_sent_another_models_thinking(
-    mock_db_logger, mock_log_store
+    mock_db_pools, mock_log_store
 ):
     """mid-b wrote thinking; the session is forced onto frontier-a, which checks signatures.
 
     Its own thinking from the loop's last step stays, as an upstream with
     thinking enabled requires it there.
     """
-    gateway = _Gateway(mock_db_logger, mock_log_store, native_frontier=True)
+    gateway = _Gateway(mock_db_pools, mock_log_store, native_frontier=True)
     await gateway.post("/v1/messages", _anthropic("auto-balance", OPENING), SESSION)
     by_mid = {"role": "assistant", "content": [_thinking("mid"), _tool_loop()[1]["content"][0]]}
     result = _tool_loop()[2]
@@ -312,7 +312,7 @@ async def test_the_anthropic_model_list_offers_the_tiers_too(gateway):
 
 
 async def _reserve(
-    mock_db_logger, mock_log_store, monkeypatch, path: str, body: dict[str, Any]
+    mock_db_pools, mock_log_store, monkeypatch, path: str, body: dict[str, Any]
 ) -> tuple[Any, list[tuple[str, float, Any]], bytes, SpendLedger]:
     """Send *body* to *path*; return the response and, per upstream call, what it saw.
 
@@ -330,7 +330,7 @@ async def _reserve(
         account_quota_usd=100.0,
         account_spent_usd=0.0,
     )
-    gateway = _Gateway(mock_db_logger, mock_log_store, user={**USER, SPEND_CHECK_KEY: check})
+    gateway = _Gateway(mock_db_pools, mock_log_store, user={**USER, SPEND_CHECK_KEY: check})
     _capture_interactive_load(gateway, monkeypatch)
     seen: list[tuple[str, float, Any]] = []
     for model_id, prices in ((FRONTIER, ("15", "75")), (MID, ("1", "2")), (SMALL, ("0.1", "0.2"))):
@@ -378,7 +378,7 @@ _RESERVED_SURFACES = (
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("path", "body", "output_tokens"), _RESERVED_SURFACES)
 async def test_an_auto_request_is_reserved_at_the_dearest_model_its_tier_may_serve(
-    mock_db_logger, mock_log_store, monkeypatch, path, body, output_tokens
+    mock_db_pools, mock_log_store, monkeypatch, path, body, output_tokens
 ):
     """Admission reserves before the tier chooses, so at the price of any model it may choose.
 
@@ -388,7 +388,7 @@ async def test_an_auto_request_is_reserved_at_the_dearest_model_its_tier_may_ser
     and any of them may be served by the frontier model.
     """
     response, seen, raw, ledger = await _reserve(
-        mock_db_logger, mock_log_store, monkeypatch, path, body
+        mock_db_pools, mock_log_store, monkeypatch, path, body
     )
 
     assert response.status_code == 200
@@ -482,7 +482,7 @@ _IGNORED_FIELDS = (
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("path", "body", "output_tokens", "sent"), _IGNORED_FIELDS)
 async def test_admission_reads_only_the_output_limit_the_api_forwards(
-    mock_db_logger, mock_log_store, monkeypatch, path, body, output_tokens, sent
+    mock_db_pools, mock_log_store, monkeypatch, path, body, output_tokens, sent
 ):
     """A field the API ignores, set to 1, no longer shrinks the reservation to $0.01.
 
@@ -495,7 +495,7 @@ async def test_admission_reads_only_the_output_limit_the_api_forwards(
     the model's whole output limit (the frontier model's 32,000).
     """
     response, seen, raw, ledger = await _reserve(
-        mock_db_logger, mock_log_store, monkeypatch, path, body
+        mock_db_pools, mock_log_store, monkeypatch, path, body
     )
 
     assert response.status_code == 200

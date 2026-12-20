@@ -761,11 +761,10 @@ async def _bootstrap_routewise_from_probe_samples(
 async def _load_app_config() -> None:
     """Load the database-backed configuration before anything reads a setting.
 
-    Runs on a short-lived connection of its own, ahead of the database pools,
-    because the logger itself is configured from it (``DB_STORE_FULL_CONTENT``,
-    the erasure-fence secret). Retried like pool initialization; a database
-    that stays unreachable leaves the gateway on its environment values, as it
-    ran before the configuration moved into the database.
+    Use a short-lived connection because the pools need the erasure-fence
+    secret at startup and the log store reads ``DB_STORE_FULL_CONTENT``.
+    This uses the same retry policy as pool initialization. If the database
+    stays unreachable, the gateway falls back to its environment settings.
 
     Raises:
         app_config.ConfigBootstrapError: The stored configuration cannot be
@@ -2180,7 +2179,7 @@ async def initialize() -> AppServices:
     services = AppServices(
         router=router,
         embedding_adapters=embedding_adapters or None,
-        db_logger=db_pools,
+        db_pools=db_pools,
         operational_store=operational_store,
         log_store=log_store,
         routing_manager=routing_manager,
@@ -2441,9 +2440,9 @@ async def shutdown(services: AppServices) -> None:
             logger.error(f"Operational store cleanup failed: {exc}")
 
     # Database pools
-    if services.db_logger:
+    if services.db_pools:
         try:
-            await services.db_logger.cleanup()
+            await services.db_pools.cleanup()
         except Exception as exc:
             logger.error(f"DB cleanup failed: {exc}")
 

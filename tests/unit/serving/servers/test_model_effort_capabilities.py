@@ -154,7 +154,7 @@ def fixture_router(*, admin_only_reasoner: bool = False) -> FixedRouter:
 
 def fixture_app(router: FixedRouter | None = None) -> FastAPI:
     app = FastAPI()
-    app.state.services = AppServices(router=router or fixture_router(), db_logger=None)  # type: ignore[attr-defined]
+    app.state.services = AppServices(router=router or fixture_router())  # type: ignore[attr-defined]
     # An anonymous caller: the listing's own visibility rules still apply.
     app.dependency_overrides[optional_verify_api_key] = lambda: None
     app.include_router(models.router)

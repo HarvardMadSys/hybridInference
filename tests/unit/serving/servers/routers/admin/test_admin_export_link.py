@@ -24,7 +24,7 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 from serving.config.settings import settings
-from serving.servers.deps import get_db_logger, get_operational_store
+from serving.servers.deps import get_db_pools, get_operational_store
 from serving.servers.middleware.timeout import TimeoutMiddleware
 from serving.servers.routers.admin import export
 from serving.utils.jwt import create_access_token
@@ -125,7 +125,7 @@ def app(op_store: MagicMock, log: _Log, monkeypatch) -> FastAPI:
     application = FastAPI()
     application.include_router(export.router)
     application.dependency_overrides[get_operational_store] = lambda: op_store
-    application.dependency_overrides[get_db_logger] = lambda: log
+    application.dependency_overrides[get_db_pools] = lambda: log
     return application
 
 
@@ -258,7 +258,7 @@ async def test_a_download_slower_than_the_request_timeout_is_served_whole(app, m
     """The link's download is the same long stream as the direct export."""
     rows = [[_row(page * 500 + i) for i in range(500)] for page in range(3)] + [[_row(1500)]]
     slow = _Log(rows, delay=0.2)
-    app.dependency_overrides[get_db_logger] = lambda: slow
+    app.dependency_overrides[get_db_pools] = lambda: slow
     wrapped = TimeoutMiddleware(app, timeout_s=0.5, stream_timeout_s=30)
 
     async with _client(wrapped) as client:

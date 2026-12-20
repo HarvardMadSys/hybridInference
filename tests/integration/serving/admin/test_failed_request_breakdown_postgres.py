@@ -17,30 +17,22 @@ from serving.admin.failed_request_alerter import (
     count_recent_failures_and_total,
     fetch_failure_breakdown,
 )
-from serving.storage.database import DatabaseLogger
 from tests.fixtures import postgres
 
 pytestmark = [pytest.mark.integration, pytest.mark.dbtest]
 
 
-@pytest.fixture(scope="session")
-def pg_dsn() -> str:
-    return postgres.worker_dsn()
-
-
 @pytest_asyncio.fixture
-async def pool(pg_dsn: str):
-    logger = DatabaseLogger({"dsn": pg_dsn}, store_full_prompts=False)
-    await logger.initialize()
-    assert logger.pool is not None
-    async with logger.pool.acquire() as connection:
-        await connection.execute("TRUNCATE TABLE api_logs")
+async def pool():
+    pool = await postgres.create_pool(min_size=1, max_size=10)
     try:
-        yield logger.pool
+        await pool.execute("TRUNCATE TABLE api_logs")
+        yield pool
     finally:
-        async with logger.pool.acquire() as connection:
-            await connection.execute("TRUNCATE TABLE api_logs")
-        await logger.cleanup()
+        try:
+            await pool.execute("TRUNCATE TABLE api_logs")
+        finally:
+            await pool.close()
 
 
 async def _insert(

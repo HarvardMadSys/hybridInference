@@ -111,8 +111,7 @@ class AppServices:
 
     router: FixedRouter
     embedding_adapters: dict[str, Any] | None = None
-    # Keep the constructor keyword used by existing apps and dependency overrides.
-    db_logger: DatabasePools | None = None
+    db_pools: DatabasePools | None = None
     operational_store: OperationalStore | None = None
     log_store: LogStore | None = None
     routing_manager: RoutingManager | None = None
@@ -202,11 +201,7 @@ async def get_db_pools(
     services: AppServices = Depends(get_services),
 ) -> DatabasePools | None:
     """Return the pool owner for operations that also audit through it."""
-    return services.db_logger
-
-
-# Preserve the identity used by FastAPI dependency overrides.
-get_db_logger = get_db_pools
+    return services.db_pools
 
 
 async def get_db_pool(

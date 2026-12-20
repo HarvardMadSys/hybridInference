@@ -667,8 +667,8 @@ def test_native_key_budget_input_is_exact_and_its_usd_equivalent_fits_the_column
 
 
 @pytest.mark.asyncio
-async def test_the_key_settings_route_stores_and_audits_the_native_budget(monkeypatch):
-    from serving.servers.deps import get_current_user, get_db_logger
+async def test_the_key_settings_route_stores_and_audits_the_native_budget():
+    from serving.servers.deps import get_current_user
     from serving.servers.routers import user_routes
 
     store = AsyncMock()
@@ -683,13 +683,10 @@ async def test_the_key_settings_route_stores_and_audits_the_native_budget(monkey
             "allowed_models": None,
         },
     )
-    log_admin_action = AsyncMock()
-    monkeypatch.setattr(user_routes, "log_admin_action", log_admin_action)
     app = FastAPI()
     app.include_router(user_routes.router)
     app.state.services = AppServices(router=FixedRouter(), operational_store=store, log_store=None)
     app.dependency_overrides[get_operational_store] = lambda: store
-    app.dependency_overrides[get_db_logger] = lambda: None
     app.dependency_overrides[get_current_user] = lambda: {"user_id": "native-user", "role": "pro"}
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
@@ -710,7 +707,8 @@ async def test_the_key_settings_route_stores_and_audits_the_native_budget(monkey
     body = response.json()
     assert body["currency"] == "CNY"
     assert body["budget_daily"] == 50 and body["budget_daily_usd"] == 7.4427
-    changed = log_admin_action.await_args.kwargs["details"]["changed"]
+    store.log_admin_action.assert_awaited_once()
+    changed = store.log_admin_action.await_args.kwargs["details"]["changed"]
     assert changed["budget_daily"] == {"from": None, "to": Decimal("50")}
     assert changed["budget_daily_usd"] == {"from": None, "to": 7.4427}
 

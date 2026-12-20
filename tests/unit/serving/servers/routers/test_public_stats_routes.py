@@ -11,7 +11,7 @@ from httpx import ASGITransport, AsyncClient
 
 from serving.config.distribution import get_distribution_config
 from serving.config.settings import get_settings
-from serving.servers.deps import get_db_logger
+from serving.servers.deps import get_db_pool
 from serving.servers.routers import public_stats, site_config
 from tests.fixtures.application_documents import seed_site
 
@@ -52,7 +52,7 @@ def _db(row=None, *, fail: bool = False):
     acquire.__aenter__ = AsyncMock(return_value=conn)
     acquire.__aexit__ = AsyncMock(return_value=False)
     db = MagicMock()
-    db.pool.acquire = MagicMock(return_value=acquire)
+    db.acquire = MagicMock(return_value=acquire)
     return db
 
 
@@ -60,7 +60,7 @@ async def _get(db, path: str = "/public-stats"):
     app = FastAPI()
     app.include_router(public_stats.router)
     app.include_router(site_config.router)
-    app.dependency_overrides[get_db_logger] = lambda: db
+    app.dependency_overrides[get_db_pool] = lambda: db
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         return await client.get(path)
 
@@ -89,13 +89,13 @@ async def test_decoded_jsonb_payload_is_served_as_is(monkeypatch, tmp_path):
 async def _get_many(db, count: int, path: str = "/public-stats"):
     app = FastAPI()
     app.include_router(public_stats.router)
-    app.dependency_overrides[get_db_logger] = lambda: db
+    app.dependency_overrides[get_db_pool] = lambda: db
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         return [await client.get(path) for _ in range(count)]
 
 
 def _reads(db) -> int:
-    return db.pool.acquire.return_value.__aenter__.return_value.fetchrow.await_count
+    return db.acquire.return_value.__aenter__.return_value.fetchrow.await_count
 
 
 @pytest.mark.asyncio

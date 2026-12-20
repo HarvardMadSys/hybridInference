@@ -14,7 +14,7 @@ import pytest_asyncio
 from ulid import ULID
 
 from migrations.baseline import logging_store
-from serving.storage.database import DatabaseLogger
+from serving.storage.pools import DatabasePools
 from tests.fixtures.auth_factories import create_test_user
 
 pytest_plugins = ["tests.fixtures.auth_backend"]
@@ -23,23 +23,22 @@ pytestmark = pytest.mark.dbtest
 
 
 async def _run_baseline_step(db) -> None:
-    """Run the step of ``0001_baseline`` that DatabaseLogger used to run at startup."""
+    """Run the logging schema step of ``0001_baseline``."""
     async with db.pool.acquire() as conn:
         await logging_store.create_tables(conn)
 
 
 @pytest_asyncio.fixture
-async def migration_db(auth_db_logger: DatabaseLogger):
+async def migration_db(auth_db_pools: DatabasePools):
     """Prepare a DB with old 4-role constraint and sample users.
 
-    The auth_db_logger fixture already calls the baseline step once (which
-    installs the *new* constraint).  We revert to the old constraint and
+    The migrated test database has the new constraint. Revert to the old one and
     insert rows with legacy role values so we can test the upgrade path.
     """
-    if not auth_db_logger or not auth_db_logger.pool:
+    if not auth_db_pools or not auth_db_pools.pool:
         pytest.skip("PostgreSQL auth test database is not available.")
 
-    async with auth_db_logger.pool.acquire() as conn:
+    async with auth_db_pools.pool.acquire() as conn:
         # Clean up
         await conn.execute("DELETE FROM auth_sessions")
         await conn.execute("DELETE FROM api_keys WHERE account_id IS NOT NULL")
@@ -68,10 +67,10 @@ async def migration_db(auth_db_logger: DatabaseLogger):
                 role,
             )
 
-    yield auth_db_logger
+    yield auth_db_pools
 
     # Clean up after test
-    async with auth_db_logger.pool.acquire() as conn:
+    async with auth_db_pools.pool.acquire() as conn:
         await conn.execute("DELETE FROM auth_sessions")
         await conn.execute("DELETE FROM api_keys WHERE account_id IS NOT NULL")
         await conn.execute("DELETE FROM users")
@@ -81,7 +80,7 @@ class TestRoleMigration:
     """Test the in-place migration from 4-role to 3-role hierarchy."""
 
     @pytest.mark.asyncio
-    async def test_create_tables_migrates_old_roles(self, migration_db: DatabaseLogger) -> None:
+    async def test_create_tables_migrates_old_roles(self, migration_db: DatabasePools) -> None:
         """the baseline step should migrate internal_group/developer → internal."""
         pool = migration_db.pool
         assert pool is not None
@@ -110,7 +109,7 @@ class TestRoleMigration:
         assert role_by_email["admin-user@test.example.com"] == "admin"
 
     @pytest.mark.asyncio
-    async def test_new_constraint_rejects_old_roles(self, migration_db: DatabaseLogger) -> None:
+    async def test_new_constraint_rejects_old_roles(self, migration_db: DatabasePools) -> None:
         """After migration, inserting old role values should be rejected."""
         await _run_baseline_step(migration_db)
 
@@ -134,7 +133,7 @@ class TestRoleMigration:
 
     @pytest.mark.asyncio
     async def test_create_tables_idempotent_with_existing_pro_rows(
-        self, migration_db: DatabaseLogger
+        self, migration_db: DatabasePools
     ) -> None:
         """Regression: rebuild must not fail when 'pro' rows already exist.
 
@@ -164,9 +163,9 @@ class TestRoleMigration:
         assert "pro" in roles
 
     @pytest.mark.asyncio
-    async def test_role_check_accepts_pro(self, auth_db_logger: DatabaseLogger) -> None:
+    async def test_role_check_accepts_pro(self, auth_db_pools: DatabasePools) -> None:
         """Regression for Task 8 critical: DB CHECK constraint must accept pro role."""
-        pool = auth_db_logger.pool
+        pool = auth_db_pools.pool
         if pool is None:
             pytest.skip("Database not available")
 
@@ -187,7 +186,7 @@ class TestRoleMigration:
                 await conn.execute("DELETE FROM users WHERE id = $1", user_id)
 
     @pytest.mark.asyncio
-    async def test_migration_is_idempotent(self, migration_db: DatabaseLogger) -> None:
+    async def test_migration_is_idempotent(self, migration_db: DatabasePools) -> None:
         """Running the baseline step twice should not fail or corrupt data."""
         await _run_baseline_step(migration_db)
         await _run_baseline_step(migration_db)  # second run — must be safe

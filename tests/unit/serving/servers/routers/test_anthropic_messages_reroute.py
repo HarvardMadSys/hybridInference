@@ -40,7 +40,7 @@ def _enable_reroute(monkeypatch, enabled: bool = True):
 
 
 @pytest_asyncio.fixture
-async def reroute_client(mock_db_logger, mock_operational_store, mock_log_store):
+async def reroute_client(mock_db_pools, mock_operational_store, mock_log_store):
     """Anthropic test client whose router has a reasoning model + a fast reroute target."""
     from contextlib import asynccontextmanager
 
@@ -81,7 +81,7 @@ async def reroute_client(mock_db_logger, mock_operational_store, mock_log_store)
 
     services = AppServices(
         router=re,
-        db_logger=mock_db_logger,
+        db_pools=mock_db_pools,
         operational_store=mock_operational_store,
         log_store=mock_log_store,
         routing_manager=None,

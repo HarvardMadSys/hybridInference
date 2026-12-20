@@ -19,7 +19,6 @@ from typing import Any
 import pytest
 import pytest_asyncio
 
-from serving.storage.database import DatabaseLogger
 from serving.storage.erasure_fence import (
     establish_erasure_fence,
     fence_account_advisory_key,
@@ -217,19 +216,13 @@ async def _hard_delete_in_progress(pool: Any, account: str) -> Any:
         await pool.release(conn)
 
 
-@pytest.mark.parametrize("writer", ["store", "logger"])
-async def test_a_write_that_waited_for_a_hard_delete_reads_its_tombstone(pool, writer):
+async def test_a_write_that_waited_for_a_hard_delete_reads_its_tombstone(pool):
     """The write blocks on the hard delete's lock, which commits the tombstone and lets go.
 
     The fenced INSERT starts after the lock was granted, so it reads the
     tombstone committed while the write waited, and writes nothing.
     """
-    # Legacy callers must forward the same fence secret as the gateway.
-    if writer == "store":
-        log = PostgresLogStore(pool, fence_secret=_SECRET)
-    else:
-        log = DatabaseLogger({}, fence_secret=_SECRET)
-        log.pool = pool
+    log = PostgresLogStore(pool, fence_secret=_SECRET)
     async with _hard_delete_in_progress(pool, _DELETED) as commit:
         write = asyncio.ensure_future(_log(log, "req-fwp-waited", {"user_id": _DELETED}))
         await _until_waiting(pool, fence_account_digest(_DELETED, _SECRET))

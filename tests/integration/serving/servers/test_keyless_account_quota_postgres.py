@@ -104,7 +104,7 @@ async def gateway(auth_backend, clean_auth_tables, monkeypatch, tmp_path):
     The docs chat's self-calls to ``/v1/chat/completions`` (``RAG_API_BASE_URL``)
     are sent back into the same app, so they pass the real ``verify_api_key``.
     """
-    operational_store, log_store, db_logger, _ = auth_backend
+    operational_store, log_store, db_pools, _ = auth_backend
     login_rate_limit.reset_login_rate_limit_state()
     # The deployment's runtime settings, so a role's default quota is the
     # registry's (free $100/day, internal $1000/day), as in production.
@@ -114,7 +114,7 @@ async def gateway(auth_backend, clean_auth_tables, monkeypatch, tmp_path):
     app = FastAPI(title="Keyless account quota")
     app.state.services = AppServices(
         router=_router(),
-        db_logger=db_logger,
+        db_pools=db_pools,
         operational_store=operational_store,
         log_store=log_store,
     )
@@ -146,7 +146,7 @@ async def gateway(auth_backend, clean_auth_tables, monkeypatch, tmp_path):
     )
 
     async with _RealAsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        yield client, operational_store, db_logger.pool
+        yield client, operational_store, db_pools.pool
 
 
 async def _session(client, email: str) -> dict[str, str]:

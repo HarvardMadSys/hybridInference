@@ -171,7 +171,7 @@ class RoutingAwareAdapter(BaseAdapter):
 
 
 @pytest.fixture
-async def completions_app(monkeypatch, mock_db_logger, mock_log_store) -> FastAPI:
+async def completions_app(monkeypatch, mock_db_pools, mock_log_store) -> FastAPI:
     """Create a FastAPI app with completions/compat routers and injected services.
 
     Note: We set app.state.services directly to avoid relying on lifespan handling
@@ -188,7 +188,7 @@ async def completions_app(monkeypatch, mock_db_logger, mock_log_store) -> FastAP
     # Inject services on state directly (no lifespan dependency in tests)
     app.state.services = AppServices(  # type: ignore[attr-defined]
         router=router,
-        db_logger=mock_db_logger,
+        db_pools=mock_db_pools,
         log_store=mock_log_store,
     )
 
@@ -253,7 +253,7 @@ async def test_source_pricing_unavailable_is_503_before_any_upstream_usage(
     ],
 )
 async def test_upstream_401_reaches_the_request_log_attributed_and_at_info(
-    monkeypatch, mock_db_logger, mock_log_store, caplog, mode
+    monkeypatch, mock_db_pools, mock_log_store, caplog, mode
 ):
     """A relayed upstream 401 must not be filed as a routine auth challenge.
 
@@ -303,7 +303,7 @@ async def test_upstream_401_reaches_the_request_log_attributed_and_at_info(
     app = FastAPI(title="Upstream 401 App")
     app.state.services = AppServices(  # type: ignore[attr-defined]
         router=router,
-        db_logger=mock_db_logger,
+        db_pools=mock_db_pools,
         log_store=mock_log_store,
         runtime_settings=forced_streaming if mode == "forced_stream" else None,
     )
@@ -364,7 +364,6 @@ async def test_forced_streaming_buffers_thinking_delta_into_reasoning_content(mo
     app = FastAPI(title="Forced Streaming Thinking App")
     app.state.services = AppServices(
         router=router,
-        db_logger=None,
         log_store=None,
         runtime_settings=runtime_settings,
     )
@@ -403,7 +402,6 @@ async def test_runtime_forced_buffered_probe_preserves_provider_header():
     app = FastAPI(title="Forced Buffered Probe Header App")
     app.state.services = AppServices(
         router=router,
-        db_logger=None,
         log_store=None,
         runtime_settings=runtime_settings,
     )
@@ -438,7 +436,6 @@ async def test_runtime_forced_buffered_stream_merges_split_tool_call_names():
     app = FastAPI(title="Forced Buffered Tool Call App")
     app.state.services = AppServices(
         router=router,
-        db_logger=None,
         log_store=None,
         runtime_settings=runtime_settings,
     )
@@ -474,7 +471,6 @@ async def test_runtime_forced_buffered_stream_preserves_all_circuits_open_503(
     app = FastAPI(title="Forced Buffered Circuit Open App")
     app.state.services = AppServices(
         router=router,
-        db_logger=None,
         log_store=mock_log_store,
         runtime_settings=runtime_settings,
     )
@@ -604,7 +600,6 @@ async def test_non_stream_failure_logged_even_when_observation_raises(
     app = FastAPI(title="Observation Throw App")
     app.state.services = AppServices(  # type: ignore[attr-defined]
         router=router,
-        db_logger=None,
         log_store=mock_log_store,
     )
     install_error_handlers(app)
@@ -627,7 +622,7 @@ async def test_non_stream_failure_logged_even_when_observation_raises(
 
 
 @pytest.mark.asyncio
-async def test_probe_marker_ignored_when_auth_disabled(monkeypatch, mock_db_logger):
+async def test_probe_marker_ignored_when_auth_disabled(monkeypatch, mock_db_pools):
     """With auth disabled, no caller's probe marker is honoured.
 
     That deployment mode hands every anonymous caller the admin role, but an
@@ -644,7 +639,7 @@ async def test_probe_marker_ignored_when_auth_disabled(monkeypatch, mock_db_logg
     mock_log_store.log_request = AsyncMock()
     app.state.services = AppServices(  # type: ignore[attr-defined]
         router=router,
-        db_logger=mock_db_logger,
+        db_pools=mock_db_pools,
         log_store=mock_log_store,
     )
     install_error_handlers(app)
@@ -665,7 +660,7 @@ async def test_probe_marker_ignored_when_auth_disabled(monkeypatch, mock_db_logg
     assert "synthetic_probe" not in db_kwargs["metadata"]
 
 
-def _probe_app_with_user_ctx(user_ctx: dict[str, Any], mock_db_logger, mock_log_store) -> FastAPI:
+def _probe_app_with_user_ctx(user_ctx: dict[str, Any], mock_db_pools, mock_log_store) -> FastAPI:
     """App with a real route and a fixed authenticated caller context."""
     from serving.servers.auth import verify_api_key
 
@@ -674,7 +669,7 @@ def _probe_app_with_user_ctx(user_ctx: dict[str, Any], mock_db_logger, mock_log_
     app = FastAPI(title="Probe Trust Test")
     app.state.services = AppServices(  # type: ignore[attr-defined]
         router=router,
-        db_logger=mock_db_logger,
+        db_pools=mock_db_pools,
         log_store=mock_log_store,
     )
     install_error_handlers(app)
@@ -703,7 +698,7 @@ def _probe_app_with_user_ctx(user_ctx: dict[str, Any], mock_db_logger, mock_log_
         ),
     ],
 )
-async def test_probe_marker_from_untrusted_caller_is_ignored(mock_db_logger, user_ctx):
+async def test_probe_marker_from_untrusted_caller_is_ignored(mock_db_pools, user_ctx):
     """X-Probe: synthetic from anyone but an authenticated internal/admin key
     is inert: the request is logged (untagged) and no X-Provider is exposed.
     The header is caller-controlled, so honouring it here would be a
@@ -712,7 +707,7 @@ async def test_probe_marker_from_untrusted_caller_is_ignored(mock_db_logger, use
     """
     mock_log_store = MagicMock()
     mock_log_store.log_request = AsyncMock()
-    app = _probe_app_with_user_ctx(user_ctx, mock_db_logger, mock_log_store)
+    app = _probe_app_with_user_ctx(user_ctx, mock_db_pools, mock_log_store)
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
@@ -730,7 +725,7 @@ async def test_probe_marker_from_untrusted_caller_is_ignored(mock_db_logger, use
 
 
 @pytest.mark.asyncio
-async def test_trusted_probe_early_404_stays_consistent(mock_db_logger, caplog):
+async def test_trusted_probe_early_404_stays_consistent(mock_db_pools, caplog):
     """A trusted probe hitting an unknown model gets one coherent verdict.
 
     The trust decision is published to req_ctx *before* the early 404 exits,
@@ -745,7 +740,7 @@ async def test_trusted_probe_early_404_stays_consistent(mock_db_logger, caplog):
     mock_log_store.log_request = AsyncMock()
     app = _probe_app_with_user_ctx(
         {"user_id": "prober", "role": "internal", "authenticated": True},
-        mock_db_logger,
+        mock_db_pools,
         mock_log_store,
     )
     app.add_middleware(RequestLogMiddleware)
@@ -779,7 +774,7 @@ class _UsageRoutingAdapter(RoutingAwareAdapter):
 
 
 @pytest.mark.asyncio
-async def test_trusted_probe_suppresses_log_but_still_bills(mock_db_logger):
+async def test_trusted_probe_suppresses_log_but_still_bills(mock_db_pools):
     """A trusted probe keeps its log suppression and X-Provider header, but the
     cost increment runs anyway: the marker affects noise, never money.
     """
@@ -799,7 +794,7 @@ async def test_trusted_probe_suppresses_log_but_still_bills(mock_db_logger):
     app = FastAPI(title="Trusted Probe Billing Test")
     app.state.services = AppServices(  # type: ignore[attr-defined]
         router=router,
-        db_logger=mock_db_logger,
+        db_pools=mock_db_pools,
         log_store=mock_log_store,
         cost_tracker=cost_tracker,
     )
@@ -837,7 +832,7 @@ async def test_trusted_probe_suppresses_log_but_still_bills(mock_db_logger):
     ],
 )
 async def test_reasoning_content_passthrough_in_streaming(
-    monkeypatch, mock_db_logger, headers, shows_reasoning
+    monkeypatch, mock_db_pools, headers, shows_reasoning
 ):
     """X-Reasoning-Passthrough: false strips reasoning_content from streaming output;
     by default it is preserved. The content arrives intact either way."""
@@ -849,7 +844,7 @@ async def test_reasoning_content_passthrough_in_streaming(
     app = FastAPI(title="Test Streaming Reasoning Passthrough")
     app.state.services = AppServices(  # type: ignore[attr-defined]
         router=router,
-        db_logger=mock_db_logger,
+        db_pools=mock_db_pools,
     )
     install_error_handlers(app)
     app.include_router(completions.router)
@@ -888,7 +883,7 @@ async def test_reasoning_content_passthrough_in_streaming(
 # ---------------------------------------------------------------------------
 
 
-def _build_admin_gate_app(user_ctx: dict, mock_db_logger) -> FastAPI:
+def _build_admin_gate_app(user_ctx: dict, mock_db_pools) -> FastAPI:
     """Build test app with an admin_only model and injected user_ctx."""
     router_exec = FixedRouter()
     router_exec.register_route("public-model", [(DummyAdapter(_mk_cfg("public-model")), 1.0)])
@@ -899,7 +894,7 @@ def _build_admin_gate_app(user_ctx: dict, mock_db_logger) -> FastAPI:
     app = FastAPI()
     app.state.services = AppServices(
         router=router_exec,
-        db_logger=mock_db_logger,
+        db_pools=mock_db_pools,
     )
     install_error_handlers(app)
     app.dependency_overrides[verify_api_key] = lambda: user_ctx
@@ -908,11 +903,11 @@ def _build_admin_gate_app(user_ctx: dict, mock_db_logger) -> FastAPI:
 
 
 @pytest.mark.asyncio
-async def test_admin_only_rejected_for_non_admin(mock_db_logger):
+async def test_admin_only_rejected_for_non_admin(mock_db_pools):
     """Non-admin user calling admin_only model gets 404."""
     app = _build_admin_gate_app(
         {"user_id": "user1", "authenticated": True, "is_admin": False},
-        mock_db_logger,
+        mock_db_pools,
     )
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
@@ -924,11 +919,11 @@ async def test_admin_only_rejected_for_non_admin(mock_db_logger):
 
 
 @pytest.mark.asyncio
-async def test_admin_only_allowed_for_admin(mock_db_logger):
+async def test_admin_only_allowed_for_admin(mock_db_pools):
     """Admin user calling admin_only model gets 200."""
     app = _build_admin_gate_app(
         {"user_id": "admin1", "authenticated": True, "is_admin": True, "role": "admin"},
-        mock_db_logger,
+        mock_db_pools,
     )
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
@@ -1077,7 +1072,6 @@ def _build_ttft_app(model_id: str, adapter: BaseAdapter, mock_log_store, monkeyp
     app = FastAPI(title="TTFT Test")
     app.state.services = AppServices(
         router=router,
-        db_logger=None,
         log_store=mock_log_store,
     )
     install_error_handlers(app)
@@ -1384,7 +1378,7 @@ class _LegacyCustomRouter:
 
 
 @pytest.fixture
-async def pin_app(monkeypatch, mock_db_logger, mock_log_store) -> FastAPI:
+async def pin_app(monkeypatch, mock_db_pools, mock_log_store) -> FastAPI:
     """App with multi-provider routes for pin testing."""
     monkeypatch.setenv("USER_AUTH_ENABLED", "0")  # all callers are admin
 
@@ -1421,7 +1415,7 @@ async def pin_app(monkeypatch, mock_db_logger, mock_log_store) -> FastAPI:
     app = FastAPI()
     app.state.services = AppServices(
         router=router,
-        db_logger=mock_db_logger,
+        db_pools=mock_db_pools,
     )
     install_error_handlers(app)
     app.include_router(completions.router)
@@ -1533,7 +1527,7 @@ async def test_a_pin_to_a_provider_that_cannot_serve_returns_400(
 
 
 @pytest.fixture
-async def image_gate_app(monkeypatch, mock_db_logger, mock_log_store) -> FastAPI:
+async def image_gate_app(monkeypatch, mock_db_pools, mock_log_store) -> FastAPI:
     """App with a text-only model to test image rejection."""
     monkeypatch.setenv("USER_AUTH_ENABLED", "0")
 
@@ -1621,7 +1615,7 @@ async def image_gate_app(monkeypatch, mock_db_logger, mock_log_store) -> FastAPI
     app = FastAPI(title="Image Gate Test App")
     app.state.services = AppServices(
         router=router,
-        db_logger=mock_db_logger,
+        db_pools=mock_db_pools,
         log_store=mock_log_store,
     )
     install_error_handlers(app)
@@ -1701,7 +1695,7 @@ async def test_media_the_model_supports_is_served(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["plain", "forced_stream", "sse"])
 async def test_upstream_model_queued_is_relayed_and_left_out_of_the_failure_rate(
-    monkeypatch, mock_db_logger, mock_log_store, caplog, mode
+    monkeypatch, mock_db_pools, mock_log_store, caplog, mode
 ):
     """An on-demand model waiting for a node: a 503 for the caller, no failure.
 
@@ -1760,7 +1754,7 @@ async def test_upstream_model_queued_is_relayed_and_left_out_of_the_failure_rate
     app = FastAPI(title="Model Queued App")
     app.state.services = AppServices(  # type: ignore[attr-defined]
         router=router,
-        db_logger=mock_db_logger,
+        db_pools=mock_db_pools,
         log_store=mock_log_store,
         runtime_settings=runtime_settings,
     )

@@ -10,7 +10,6 @@ from unittest.mock import AsyncMock
 import pytest
 import pytest_asyncio
 
-from serving.storage.database import DatabaseLogger
 from tests.fixtures import postgres
 
 if TYPE_CHECKING:
@@ -26,11 +25,6 @@ DUE_END = datetime(2026, 5, 10, 12, 0, tzinfo=UTC)
 
 # completed_at for markers a test writes itself; a rollup writes NOW().
 SEEDED_AT = datetime(2026, 1, 1, tzinfo=UTC)
-
-
-@pytest.fixture(scope="session")
-def pg_dsn() -> str:
-    return postgres.worker_dsn()
 
 
 @pytest.fixture
@@ -56,23 +50,21 @@ async def _truncate(pool: asyncpg.Pool) -> None:
 
 
 @pytest_asyncio.fixture
-async def db_logger(pg_dsn: str):
-    logger = DatabaseLogger({"dsn": pg_dsn}, store_full_prompts=False)
-    await logger.initialize()
-    assert logger.pool is not None
-    await _truncate(logger.pool)
+async def pool():
+    pool = await postgres.create_pool(min_size=1, max_size=10)
     try:
-        yield logger
+        await _truncate(pool)
+        yield pool
     finally:
-        assert logger.pool is not None
-        await _truncate(logger.pool)
-        await logger.cleanup()
+        try:
+            await _truncate(pool)
+        finally:
+            await pool.close()
 
 
 @pytest.mark.asyncio
-async def test_provider_hourly_stats_schema(db_logger: DatabaseLogger):
-    assert db_logger.pool is not None
-    async with db_logger.pool.acquire() as conn:
+async def test_provider_hourly_stats_schema(pool: asyncpg.Pool):
+    async with pool.acquire() as conn:
         rows = await conn.fetch(
             """
             SELECT column_name
@@ -108,9 +100,8 @@ async def test_provider_hourly_stats_schema(db_logger: DatabaseLogger):
 
 
 @pytest.mark.asyncio
-async def test_provider_hourly_stats_primary_key(db_logger: DatabaseLogger):
-    assert db_logger.pool is not None
-    async with db_logger.pool.acquire() as conn:
+async def test_provider_hourly_stats_primary_key(pool: asyncpg.Pool):
+    async with pool.acquire() as conn:
         pk_cols = await conn.fetch(
             """
             SELECT a.attname AS column_name
@@ -247,11 +238,8 @@ def _hours(start: datetime, end: datetime) -> set[datetime]:
 
 
 @pytest.mark.asyncio
-async def test_run_rollup_aggregates_one_hour(db_logger: DatabaseLogger):
+async def test_run_rollup_aggregates_one_hour(pool: asyncpg.Pool):
     from serving.admin.provider_stats_rollup import run_rollup
-
-    assert db_logger.pool is not None
-    pool = db_logger.pool
 
     hour = datetime(2026, 5, 2, 13, 0, tzinfo=UTC)
     # 3 successful streaming requests on (openrouter, qwen)
@@ -325,7 +313,7 @@ async def test_run_rollup_aggregates_one_hour(db_logger: DatabaseLogger):
 
 
 @pytest.mark.asyncio
-async def test_run_rollup_excludes_embeddings(db_logger: DatabaseLogger):
+async def test_run_rollup_excludes_embeddings(pool: asyncpg.Pool):
     """Embedding rows are excluded entirely from the provider rollup.
 
     They have a different latency profile and no completion tokens, so they
@@ -334,9 +322,6 @@ async def test_run_rollup_excludes_embeddings(db_logger: DatabaseLogger):
     so embeddings still surface there.
     """
     from serving.admin.provider_stats_rollup import run_rollup
-
-    assert db_logger.pool is not None
-    pool = db_logger.pool
 
     hour = datetime(2026, 5, 3, 9, 0, tzinfo=UTC)
     # One chat completion and one embedding on the same provider/model/hour.
@@ -385,15 +370,12 @@ async def test_run_rollup_excludes_embeddings(db_logger: DatabaseLogger):
 
 
 @pytest.mark.asyncio
-async def test_run_rollup_leaves_out_model_queued_answers(db_logger: DatabaseLogger):
+async def test_run_rollup_leaves_out_model_queued_answers(pool: asyncpg.Pool):
     """A "model queued" 503 is a wait for capacity: no request and no error.
 
     Any other 503 is still an error of the endpoint.
     """
     from serving.admin.provider_stats_rollup import run_rollup
-
-    assert db_logger.pool is not None
-    pool = db_logger.pool
 
     hour = datetime(2026, 5, 3, 11, 0, tzinfo=UTC)
     common = {
@@ -447,12 +429,9 @@ async def test_run_rollup_leaves_out_model_queued_answers(db_logger: DatabaseLog
 
 
 @pytest.mark.asyncio
-async def test_run_rollup_excludes_router_placeholder_provider(db_logger: DatabaseLogger):
+async def test_run_rollup_excludes_router_placeholder_provider(pool: asyncpg.Pool):
     """Synthetic labels are not upstream provider rollup buckets."""
     from serving.admin.provider_stats_rollup import run_rollup
-
-    assert db_logger.pool is not None
-    pool = db_logger.pool
 
     hour = datetime(2026, 5, 2, 14, 0, tzinfo=UTC)
     await _insert_api_log(
@@ -514,11 +493,8 @@ async def test_run_rollup_excludes_router_placeholder_provider(db_logger: Databa
 
 
 @pytest.mark.asyncio
-async def test_run_rollup_is_idempotent(db_logger: DatabaseLogger):
+async def test_run_rollup_is_idempotent(pool: asyncpg.Pool):
     from serving.admin.provider_stats_rollup import run_rollup
-
-    assert db_logger.pool is not None
-    pool = db_logger.pool
 
     hour = datetime(2026, 5, 2, 14, 0, tzinfo=UTC)
     for i in range(3):
@@ -545,11 +521,8 @@ async def test_run_rollup_is_idempotent(db_logger: DatabaseLogger):
 
 
 @pytest.mark.asyncio
-async def test_hourly_job_rolls_up_previous_hour(db_logger: DatabaseLogger, frozen_clock):
+async def test_hourly_job_rolls_up_previous_hour(pool: asyncpg.Pool, frozen_clock):
     from serving.admin.provider_stats_rollup import hourly_job
-
-    assert db_logger.pool is not None
-    pool = db_logger.pool
 
     prev = DUE_END - timedelta(hours=1)
 
@@ -583,11 +556,8 @@ async def test_hourly_job_rolls_up_previous_hour(db_logger: DatabaseLogger, froz
 
 
 @pytest.mark.asyncio
-async def test_purge_old_removes_aged_rows(db_logger: DatabaseLogger):
+async def test_purge_old_removes_aged_rows(pool: asyncpg.Pool):
     from serving.admin.provider_stats_rollup import purge_old
-
-    assert db_logger.pool is not None
-    pool = db_logger.pool
 
     old = (datetime.now(UTC) - timedelta(days=45)).replace(minute=0, second=0, microsecond=0)
     new = (datetime.now(UTC) - timedelta(days=2)).replace(minute=0, second=0, microsecond=0)
@@ -618,13 +588,10 @@ async def test_purge_old_removes_aged_rows(db_logger: DatabaseLogger):
 
 
 @pytest.mark.asyncio
-async def test_hourly_job_skips_when_locked(db_logger: DatabaseLogger, pg_dsn: str):
+async def test_hourly_job_skips_when_locked(pool: asyncpg.Pool):
     """A second concurrent hourly_job acquires no lock and returns no work."""
 
     from serving.admin.provider_stats_rollup import ADVISORY_LOCK_KEY, hourly_job
-
-    assert db_logger.pool is not None
-    pool = db_logger.pool
 
     # Hold the advisory lock on a separate session.
     holder = await postgres.connect()
@@ -644,12 +611,9 @@ async def test_hourly_job_skips_when_locked(db_logger: DatabaseLogger, pg_dsn: s
 
 
 @pytest.mark.asyncio
-async def test_backfill_missing_seeds_an_empty_table(db_logger: DatabaseLogger, frozen_clock):
+async def test_backfill_missing_seeds_an_empty_table(pool: asyncpg.Pool, frozen_clock):
     """A first start rolls up every due hour of the window, quiet ones included."""
     from serving.admin.provider_stats_rollup import backfill_missing
-
-    assert db_logger.pool is not None
-    pool = db_logger.pool
 
     busy = [DUE_END - timedelta(hours=n) for n in (3, 2, 1)]
     for hour in busy:
@@ -665,12 +629,9 @@ async def test_backfill_missing_seeds_an_empty_table(db_logger: DatabaseLogger, 
 
 
 @pytest.mark.asyncio
-async def test_backfill_missing_fills_a_missed_hour(db_logger: DatabaseLogger, frozen_clock):
+async def test_backfill_missing_fills_a_missed_hour(pool: asyncpg.Pool, frozen_clock):
     """An hour whose run was missed is rolled up; covered hours are left alone."""
     from serving.admin.provider_stats_rollup import backfill_missing
-
-    assert db_logger.pool is not None
-    pool = db_logger.pool
 
     missed = DUE_END - timedelta(hours=3)
     covered = DUE_END - timedelta(hours=5)
@@ -690,14 +651,11 @@ async def test_backfill_missing_fills_a_missed_hour(db_logger: DatabaseLogger, f
 
 @pytest.mark.asyncio
 async def test_backfill_missing_does_no_work_on_a_complete_table(
-    db_logger: DatabaseLogger, frozen_clock, monkeypatch
+    pool: asyncpg.Pool, frozen_clock, monkeypatch
 ):
     """Startup on a complete table reads the gaps once, takes no lock, re-rolls nothing."""
     from serving.admin import provider_stats_rollup
     from serving.admin.provider_stats_rollup import backfill_missing
-
-    assert db_logger.pool is not None
-    pool = db_logger.pool
 
     hour = DUE_END - timedelta(hours=2)
     await _mark_covered(pool, DUE_END - timedelta(days=1), DUE_END)
@@ -715,14 +673,11 @@ async def test_backfill_missing_does_no_work_on_a_complete_table(
 
 @pytest.mark.asyncio
 async def test_backfill_missing_leaves_the_hour_before_the_job_minute(
-    db_logger: DatabaseLogger, monkeypatch
+    pool: asyncpg.Pool, monkeypatch
 ):
     """Before minute 5 the previous hour is not due, so a start leaves it to the job."""
     from serving.admin import provider_stats_rollup
     from serving.admin.provider_stats_rollup import backfill_missing
-
-    assert db_logger.pool is not None
-    pool = db_logger.pool
 
     early = DUE_END + timedelta(minutes=3)
 
@@ -741,18 +696,13 @@ async def test_backfill_missing_leaves_the_hour_before_the_job_minute(
 
 
 @pytest.mark.asyncio
-async def test_backfill_missing_marks_rows_from_before_coverage(
-    db_logger: DatabaseLogger, frozen_clock
-):
+async def test_backfill_missing_marks_rows_from_before_coverage(pool: asyncpg.Pool, frozen_clock):
     """The first repair marks hours that already have rows instead of re-rolling them.
 
     That is the upgrade path: a populated table, no markers yet. Only the hours
     without rows -- quiet, or missed before this change -- are rolled up.
     """
     from serving.admin.provider_stats_rollup import backfill_missing
-
-    assert db_logger.pool is not None
-    pool = db_logger.pool
 
     rolled = DUE_END - timedelta(hours=4)
     missed = DUE_END - timedelta(hours=2)
@@ -767,12 +717,9 @@ async def test_backfill_missing_marks_rows_from_before_coverage(
 
 
 @pytest.mark.asyncio
-async def test_hourly_job_fills_missed_hours(db_logger: DatabaseLogger, frozen_clock):
+async def test_hourly_job_fills_missed_hours(pool: asyncpg.Pool, frozen_clock):
     """The job rolls up the previous hour and any earlier hour whose run was missed."""
     from serving.admin.provider_stats_rollup import hourly_job
-
-    assert db_logger.pool is not None
-    pool = db_logger.pool
 
     previous = DUE_END - timedelta(hours=1)
     missed = DUE_END - timedelta(hours=4)
@@ -790,13 +737,10 @@ async def test_hourly_job_fills_missed_hours(db_logger: DatabaseLogger, frozen_c
 
 @pytest.mark.asyncio
 async def test_hourly_job_rolls_up_the_previous_hour_past_one_that_keeps_failing(
-    db_logger: DatabaseLogger, frozen_clock
+    pool: asyncpg.Pool, frozen_clock
 ):
     """An older hour whose rollup always fails holds up neither the previous hour nor the purge."""
     from serving.admin.provider_stats_rollup import hourly_job
-
-    assert db_logger.pool is not None
-    pool = db_logger.pool
 
     start = DUE_END - timedelta(days=1)
     previous = DUE_END - timedelta(hours=1)
@@ -830,14 +774,11 @@ async def test_hourly_job_rolls_up_the_previous_hour_past_one_that_keeps_failing
 
 @pytest.mark.asyncio
 async def test_hourly_job_purge_leaves_no_hour_missing(
-    db_logger: DatabaseLogger, frozen_clock, monkeypatch
+    pool: asyncpg.Pool, frozen_clock, monkeypatch
 ):
     """The purge cuts where the repair window starts, so a purged hour never reads as missing."""
     from serving.admin import provider_stats_rollup
     from serving.admin.provider_stats_rollup import backfill_missing, hourly_job
-
-    assert db_logger.pool is not None
-    pool = db_logger.pool
 
     start = DUE_END - timedelta(days=1)
     expired = start - timedelta(hours=1)
@@ -859,10 +800,9 @@ async def test_hourly_job_purge_leaves_no_hour_missing(
 
 
 @pytest.mark.asyncio
-async def test_provider_hourly_stats_has_token_total_columns(db_logger: DatabaseLogger):
+async def test_provider_hourly_stats_has_token_total_columns(pool: asyncpg.Pool):
     """The 4 new BIGINT/DECIMAL totals exist and are nullable."""
-    assert db_logger.pool is not None
-    async with db_logger.pool.acquire() as conn:
+    async with pool.acquire() as conn:
         rows = await conn.fetch(
             """
             SELECT column_name, data_type, is_nullable
@@ -893,12 +833,9 @@ async def test_provider_hourly_stats_has_token_total_columns(db_logger: Database
 
 
 @pytest.mark.asyncio
-async def test_run_rollup_populates_token_totals(db_logger: DatabaseLogger):
+async def test_run_rollup_populates_token_totals(pool: asyncpg.Pool):
     """Rollup sums prompt/cache_read/reasoning/cost across the hour, including errors."""
     from serving.admin.provider_stats_rollup import run_rollup
-
-    assert db_logger.pool is not None
-    pool = db_logger.pool
 
     hour = datetime(2026, 5, 2, 16, 0, tzinfo=UTC)
     # Two successes
@@ -975,12 +912,9 @@ async def test_run_rollup_populates_token_totals(db_logger: DatabaseLogger):
 
 
 @pytest.mark.asyncio
-async def test_run_rollup_coalesces_all_null_columns(db_logger: DatabaseLogger):
+async def test_run_rollup_coalesces_all_null_columns(pool: asyncpg.Pool):
     """When every row has NULL for a SUM'd column, COALESCE returns 0 (not NULL)."""
     from serving.admin.provider_stats_rollup import run_rollup
-
-    assert db_logger.pool is not None
-    pool = db_logger.pool
 
     hour = datetime(2026, 5, 2, 17, 0, tzinfo=UTC)
     # Seed two rows for one (provider, model) group; both have NULL for
@@ -1024,12 +958,9 @@ async def test_run_rollup_coalesces_all_null_columns(db_logger: DatabaseLogger):
 
 
 @pytest.mark.asyncio
-async def test_backfill_token_columns_fills_null_rows(db_logger: DatabaseLogger):
+async def test_backfill_token_columns_fills_null_rows(pool: asyncpg.Pool):
     """Helper detects NULL token totals and re-runs rollup hour-by-hour."""
     from serving.admin.provider_stats_rollup import backfill_token_columns
-
-    assert db_logger.pool is not None
-    pool = db_logger.pool
 
     now = datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
     h = now - timedelta(hours=2)
@@ -1087,13 +1018,10 @@ async def test_backfill_token_columns_fills_null_rows(db_logger: DatabaseLogger)
 
 @pytest.mark.asyncio
 async def test_backfill_token_columns_no_op_when_already_populated(
-    db_logger: DatabaseLogger,
+    pool: asyncpg.Pool,
 ):
     """Returns 0 without iterating when no NULL rows exist."""
     from serving.admin.provider_stats_rollup import backfill_token_columns
-
-    assert db_logger.pool is not None
-    pool = db_logger.pool
 
     now = datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
     async with pool.acquire() as conn:
@@ -1113,12 +1041,9 @@ async def test_backfill_token_columns_no_op_when_already_populated(
 
 
 @pytest.mark.asyncio
-async def test_backfill_token_columns_is_idempotent(db_logger: DatabaseLogger):
+async def test_backfill_token_columns_is_idempotent(pool: asyncpg.Pool):
     """Running twice does not change values."""
     from serving.admin.provider_stats_rollup import backfill_token_columns
-
-    assert db_logger.pool is not None
-    pool = db_logger.pool
 
     now = datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
     h = now - timedelta(hours=2)
@@ -1178,13 +1103,10 @@ async def _insert_legacy_stats_row(pool, hour_bucket: datetime, model_id: str = 
 
 @pytest.mark.asyncio
 async def test_backfill_token_columns_ignores_null_rows_outside_window(
-    db_logger: DatabaseLogger,
+    pool: asyncpg.Pool,
 ):
     """A NULL row older than the window cannot be re-rolled, so it starts no work."""
     from serving.admin.provider_stats_rollup import backfill_token_columns
-
-    assert db_logger.pool is not None
-    pool = db_logger.pool
 
     now = datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
     await _insert_legacy_stats_row(pool, now - timedelta(days=3))
@@ -1194,7 +1116,7 @@ async def test_backfill_token_columns_ignores_null_rows_outside_window(
 
 @pytest.mark.asyncio
 async def test_backfill_token_columns_rerolls_only_chunks_with_null_rows(
-    db_logger: DatabaseLogger,
+    pool: asyncpg.Pool,
 ):
     """A pass re-rolls only the chunks that hold NULL rows.
 
@@ -1202,9 +1124,6 @@ async def test_backfill_token_columns_rerolls_only_chunks_with_null_rows(
     start pays the same two chunks again rather than the whole window.
     """
     from serving.admin.provider_stats_rollup import backfill_token_columns
-
-    assert db_logger.pool is not None
-    pool = db_logger.pool
 
     now = datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
     # Two hours in the newest 6h chunk and one in the oldest of the day's four.

@@ -444,8 +444,7 @@ restarting the backend, which won't start on a database they haven't reached
 `DatabasePools` in `pools.py` opens and closes both PostgreSQL pools and
 checks the erasure fence at startup. Authentication and budget checks use
 the request pool. Routes that run SQL directly can use `get_db_pool` for
-the general pool. Use `get_log_store` for request logs. The old
-`DatabaseLogger` class delegates its logging methods to `PostgresLogStore`.
+the general pool. Use `get_log_store` for request logs.
 
 Useful `api_logs` columns: `request_id`, `model_id`, `provider`,
 `served_model_id`, `served_endpoint_id`, `ttft_ms`, `latency_ms`, token

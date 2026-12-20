@@ -14,7 +14,7 @@ import pytest
 import pytest_asyncio
 
 from migrations.baseline import logging_store
-from serving.storage.database import DatabaseLogger
+from serving.storage.pools import DatabasePools
 from serving.storage.postgres_operational import PostgresOperationalStore
 from tests.fixtures.auth_factories import create_test_user
 
@@ -24,7 +24,7 @@ pytestmark = pytest.mark.dbtest
 
 
 async def _run_baseline_step(db) -> None:
-    """Run the step of ``0001_baseline`` that DatabaseLogger used to run at startup."""
+    """Run the logging schema step of ``0001_baseline``."""
     async with db.pool.acquire() as conn:
         await logging_store.create_tables(conn)
 
@@ -61,18 +61,18 @@ async def _insert_key(conn, *, user_id, account_id, key_prefix, status="active")
 
 
 @pytest_asyncio.fixture
-async def backfill_db(auth_db_logger: DatabaseLogger):
+async def backfill_db(auth_db_pools: DatabasePools):
     """Provide a clean DB, tidying up api_keys/users around each test."""
-    if not auth_db_logger or not auth_db_logger.pool:
+    if not auth_db_pools or not auth_db_pools.pool:
         pytest.skip("PostgreSQL auth test database is not available.")
 
-    async with auth_db_logger.pool.acquire() as conn:
+    async with auth_db_pools.pool.acquire() as conn:
         await conn.execute("DELETE FROM api_keys")
         await conn.execute("DELETE FROM users")
 
-    yield auth_db_logger
+    yield auth_db_pools
 
-    async with auth_db_logger.pool.acquire() as conn:
+    async with auth_db_pools.pool.acquire() as conn:
         await conn.execute("DELETE FROM api_keys")
         await conn.execute("DELETE FROM users")
 
@@ -81,7 +81,7 @@ class TestAccountIdBackfill:
     """the baseline step backfills legacy NULL account_id rows."""
 
     @pytest.mark.asyncio
-    async def test_backfills_null_account_id_to_user_id(self, backfill_db: DatabaseLogger):
+    async def test_backfills_null_account_id_to_user_id(self, backfill_db: DatabasePools):
         """A legacy active key with account_id IS NULL gets account_id = user_id."""
         pool = backfill_db.pool
         assert pool is not None
@@ -105,7 +105,7 @@ class TestAccountIdBackfill:
         assert after == user_id
 
     @pytest.mark.asyncio
-    async def test_skips_orphan_keys_without_user(self, backfill_db: DatabaseLogger):
+    async def test_skips_orphan_keys_without_user(self, backfill_db: DatabasePools):
         """A NULL-account_id key whose user no longer exists is left untouched."""
         pool = backfill_db.pool
         assert pool is not None
@@ -124,7 +124,7 @@ class TestAccountIdBackfill:
         assert account_id is None
 
     @pytest.mark.asyncio
-    async def test_backfill_is_idempotent(self, backfill_db: DatabaseLogger):
+    async def test_backfill_is_idempotent(self, backfill_db: DatabasePools):
         """Running the migration twice keeps account_id stable and does not error."""
         pool = backfill_db.pool
         assert pool is not None
@@ -148,7 +148,7 @@ class TestKeyLookupAndCreate:
 
     @pytest.mark.asyncio
     async def test_the_account_lookup_misses_a_null_account_id_key(
-        self, backfill_db: DatabaseLogger
+        self, backfill_db: DatabasePools
     ):
         """The lookup matches on account_id only, so it misses a NULL-account_id key.
 
@@ -165,7 +165,7 @@ class TestKeyLookupAndCreate:
         assert await store.get_active_key_by_account(user_id) is None
 
     @pytest.mark.asyncio
-    async def test_create_key_adds_a_second_active_key(self, backfill_db: DatabaseLogger):
+    async def test_create_key_adds_a_second_active_key(self, backfill_db: DatabasePools):
         """Without the retired index an account holds several active keys."""
         pool = backfill_db.pool
         assert pool is not None
@@ -182,7 +182,7 @@ class TestKeyLookupAndCreate:
         assert await store.count_active_keys(user_id) == 2
 
     @pytest.mark.asyncio
-    async def test_create_key_defaults_account_id_to_user_id(self, backfill_db: DatabaseLogger):
+    async def test_create_key_defaults_account_id_to_user_id(self, backfill_db: DatabasePools):
         """create_key without account_id must persist account_id = user_id.
 
         Guards the ongoing NULL-producing path: admin key creation
