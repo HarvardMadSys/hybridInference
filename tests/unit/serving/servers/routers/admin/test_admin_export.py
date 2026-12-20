@@ -387,7 +387,7 @@ def test_export_is_audited_before_any_row_is_streamed():
             request=_request(),
             filters=_filters(include_content=True),
             actor=ADMIN_ACTOR,
-            db_logger=db,
+            db=db,
         )
     )
 
@@ -434,7 +434,7 @@ async def _export(db):
         request=_request(),
         filters=_filters(),
         actor=ADMIN_ACTOR,
-        db_logger=db,
+        db=db,
     )
 
 
@@ -555,7 +555,7 @@ async def test_a_page_goes_out_in_bounded_chunks_with_the_loop_given_back(monkey
         request=_request(),
         filters=_filters(include_content=True),
         actor=ADMIN_ACTOR,
-        db_logger=db,
+        db=db,
     )
 
     ticks = 0

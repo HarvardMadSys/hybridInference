@@ -51,7 +51,7 @@ def pg_dsn() -> str:
 
 
 @pytest_asyncio.fixture
-async def db_logger(pg_dsn: str, request: pytest.FixtureRequest) -> AsyncGenerator[Any, None]:
+async def pool(pg_dsn: str, request: pytest.FixtureRequest) -> AsyncGenerator[asyncpg.Pool, None]:
     """A pool scoped to a private schema holding a fresh ``api_logs``.
 
     Schema-per-test for the reason the perf-breakdown tests give: CI runs test
@@ -87,7 +87,7 @@ async def db_logger(pg_dsn: str, request: pytest.FixtureRequest) -> AsyncGenerat
 
     admin_metrics._OFFLOAD_SUMMARY_CACHE.clear()
     try:
-        yield SimpleNamespace(pool=pool)
+        yield pool
     finally:
         admin_metrics._OFFLOAD_SUMMARY_CACHE.clear()
         await pool.close()
@@ -167,9 +167,9 @@ async def _seed(pool: asyncpg.Pool, rows: list[dict[str, Any]]) -> None:
         )
 
 
-async def _summary(db_logger, **filters: Any):
+async def _summary(pool, **filters: Any):
     return await _load_request_offloads(
-        db_logger,
+        pool,
         days=filters.pop("days", 1),
         user_id=filters.pop("user_id", None),
         session_id=filters.pop("session_id", None),
@@ -178,9 +178,9 @@ async def _summary(db_logger, **filters: Any):
     )
 
 
-async def test_offloads_split_by_reason_against_the_models_whole_traffic(db_logger):
+async def test_offloads_split_by_reason_against_the_models_whole_traffic(pool):
     await _seed(
-        db_logger.pool,
+        pool,
         [_row() for _ in range(6)]
         + [_row(offload="queue_wait", endpoint=OFFLOAD) for _ in range(3)]
         + [_row(offload="engine_wait", endpoint=OFFLOAD) for _ in range(2)]
@@ -193,7 +193,7 @@ async def test_offloads_split_by_reason_against_the_models_whole_traffic(db_logg
         ],
     )
 
-    summary = await _summary(db_logger)
+    summary = await _summary(pool)
 
     assert summary.total_offloaded == 6
     assert summary.truncated is False
@@ -205,9 +205,9 @@ async def test_offloads_split_by_reason_against_the_models_whole_traffic(db_logg
     assert group.failed_count == 0
 
 
-async def test_a_failure_on_the_offload_route_counts_but_a_disconnect_does_not(db_logger):
+async def test_a_failure_on_the_offload_route_counts_but_a_disconnect_does_not(pool):
     await _seed(
-        db_logger.pool,
+        pool,
         [
             _row(offload="engine_wait", endpoint=OFFLOAD),
             _row(offload="engine_wait", endpoint=OFFLOAD, status=502, error="upstream 502"),
@@ -224,16 +224,16 @@ async def test_a_failure_on_the_offload_route_counts_but_a_disconnect_does_not(d
         ],
     )
 
-    (group,) = (await _summary(db_logger)).groups
+    (group,) = (await _summary(pool)).groups
 
     assert group.request_count == 4
     assert group.failed_count == 2
 
 
-async def test_a_failed_offload_counts_under_the_route_it_was_sent_to(db_logger):
+async def test_a_failed_offload_counts_under_the_route_it_was_sent_to(pool):
     """A failure's row is the route whose error was reported, usually the primary."""
     await _seed(
-        db_logger.pool,
+        pool,
         [
             _row(offload="engine_wait", endpoint=OFFLOAD),
             # The offload route failed too, and the primary's queue wait was the
@@ -249,7 +249,7 @@ async def test_a_failed_offload_counts_under_the_route_it_was_sent_to(db_logger)
         ],
     )
 
-    summary = await _summary(db_logger)
+    summary = await _summary(pool)
 
     assert summary.total_offloaded == 2
     (group,) = summary.groups
@@ -259,11 +259,11 @@ async def test_a_failed_offload_counts_under_the_route_it_was_sent_to(db_logger)
     assert group.model_request_count == 3
 
 
-async def test_an_offload_a_later_route_served_counts_under_the_route_it_was_sent_to(db_logger):
+async def test_an_offload_a_later_route_served_counts_under_the_route_it_was_sent_to(pool):
     """The offload route failed and another route served: offloaded, not failed."""
     sibling = f"{MODEL}:sibling-api"
     await _seed(
-        db_logger.pool,
+        pool,
         [
             _row(offload="queue_wait", endpoint=OFFLOAD),
             _row(offload="queue_wait", offload_endpoint=OFFLOAD, endpoint=sibling),
@@ -271,7 +271,7 @@ async def test_an_offload_a_later_route_served_counts_under_the_route_it_was_sen
         ],
     )
 
-    summary = await _summary(db_logger)
+    summary = await _summary(pool)
 
     (group,) = summary.groups
     assert (group.model_id, group.endpoint_id) == (MODEL, OFFLOAD)
@@ -280,9 +280,9 @@ async def test_an_offload_a_later_route_served_counts_under_the_route_it_was_sen
     assert group.model_request_count == 3
 
 
-async def test_only_the_window_counts(db_logger):
+async def test_only_the_window_counts(pool):
     await _seed(
-        db_logger.pool,
+        pool,
         [
             _row(offload="queue_wait", endpoint=OFFLOAD, age_hours=2),
             _row(age_hours=3),
@@ -291,22 +291,22 @@ async def test_only_the_window_counts(db_logger):
         ],
     )
 
-    (day,) = (await _summary(db_logger)).groups
-    (week,) = (await _summary(db_logger, days=7)).groups
+    (day,) = (await _summary(pool)).groups
+    (week,) = (await _summary(pool, days=7)).groups
 
     assert (day.request_count, day.model_request_count) == (1, 2)
     assert (week.request_count, week.model_request_count) == (2, 4)
 
 
-async def test_a_model_whose_offload_route_moved_has_a_group_per_route(db_logger):
+async def test_a_model_whose_offload_route_moved_has_a_group_per_route(pool):
     await _seed(
-        db_logger.pool,
+        pool,
         [_row() for _ in range(5)]
         + [_row(offload="queue_wait", endpoint="glm-4.6:old-reserved-api")]
         + [_row(offload="queue_wait", endpoint=OFFLOAD) for _ in range(3)],
     )
 
-    summary = await _summary(db_logger)
+    summary = await _summary(pool)
 
     assert [(g.endpoint_id, g.request_count) for g in summary.groups] == [
         (OFFLOAD, 3),
@@ -317,19 +317,19 @@ async def test_a_model_whose_offload_route_moved_has_a_group_per_route(db_logger
     assert summary.total_offloaded == 4
 
 
-async def test_rows_logged_before_the_served_columns_fall_back_to_model_and_provider(db_logger):
+async def test_rows_logged_before_the_served_columns_fall_back_to_model_and_provider(pool):
     legacy = _row(offload="queue_wait", endpoint=OFFLOAD, served_model=None)
     legacy["served_endpoint_id"] = None
-    await _seed(db_logger.pool, [legacy])
+    await _seed(pool, [legacy])
 
-    (group,) = (await _summary(db_logger)).groups
+    (group,) = (await _summary(pool)).groups
 
     assert (group.model_id, group.endpoint_id) == (MODEL, "reserved-api")
 
 
-async def test_the_list_views_filters_narrow_the_same_rows(db_logger):
+async def test_the_list_views_filters_narrow_the_same_rows(pool):
     await _seed(
-        db_logger.pool,
+        pool,
         [
             _row(offload="queue_wait", endpoint=OFFLOAD, user_id="user-1"),
             _row(offload="queue_wait", endpoint=OFFLOAD, user_id="user-2"),
@@ -340,9 +340,9 @@ async def test_the_list_views_filters_narrow_the_same_rows(db_logger):
         ],
     )
 
-    (bob,) = (await _summary(db_logger, user_id="bob")).groups
-    (chat,) = (await _summary(db_logger, user_id="bob", request_type="chat")).groups
-    unmatched = await _summary(db_logger, model_id="qwen")
+    (bob,) = (await _summary(pool, user_id="bob")).groups
+    (chat,) = (await _summary(pool, user_id="bob", request_type="chat")).groups
+    unmatched = await _summary(pool, model_id="qwen")
 
     assert (bob.request_count, bob.model_request_count) == (2, 3)
     assert (chat.request_count, chat.model_request_count) == (1, 2)
@@ -350,13 +350,13 @@ async def test_the_list_views_filters_narrow_the_same_rows(db_logger):
     assert unmatched.total_offloaded == 0
 
 
-async def test_the_endpoint_serves_the_summary(db_logger):
+async def test_the_endpoint_serves_the_summary(pool):
     await _seed(
-        db_logger.pool,
+        pool,
         [_row(), _row(offload="engine_wait", endpoint=OFFLOAD, status=502, error="boom")],
     )
     app = FastAPI(title="Admin Offloads Postgres Test")
-    app.state.services = AppServices(router=FixedRouter(), db_logger=db_logger)  # type: ignore[attr-defined]
+    app.state.services = AppServices(router=FixedRouter(), db_logger=SimpleNamespace(pool=pool))  # type: ignore[attr-defined]
     app.dependency_overrides[verify_admin_access] = lambda: "admin-1"
     app.include_router(admin.router)
 

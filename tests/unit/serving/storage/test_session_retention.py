@@ -92,4 +92,4 @@ def test_bootstrap_registers_it_on_the_general_pool():
     from serving.servers import bootstrap
 
     source = inspect.getsource(bootstrap)
-    assert "session_retention.register_retention_job(sched, db_logger.pool)" in source
+    assert "session_retention.register_retention_job(sched, pool)" in source

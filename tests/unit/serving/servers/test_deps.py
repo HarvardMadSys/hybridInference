@@ -15,6 +15,9 @@ from routing.routers import FixedRouter
 from serving.servers.deps import (
     AppServices,
     get_current_user,
+    get_db_logger,
+    get_db_pool,
+    get_db_pools,
     get_model_visibility_resolver,
     require_role,
 )
@@ -35,6 +38,16 @@ class TestAppServices:
 
 class TestDependencyFunctions:
     """Test dependency injection functions."""
+
+    async def test_db_pool_uses_only_the_general_pool_and_preserves_legacy_overrides(self):
+        from serving.storage import DatabasePools
+
+        db = DatabasePools({})
+        db.pool, db.request_pool = object(), object()
+        services = AppServices(router=FixedRouter(), db_logger=db)
+        assert get_db_logger is get_db_pools
+        assert await get_db_pool(await get_db_pools(services)) is db.pool
+        assert await get_db_pool(None) is None
 
     async def test_get_model_visibility_resolver(self, app_services):
         """Test get_model_visibility_resolver extracts resolver from services."""

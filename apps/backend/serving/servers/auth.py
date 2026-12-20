@@ -2120,16 +2120,15 @@ async def log_admin_action(
 ) -> None:
     """Log an action to the audit trail.
 
-    Accepts either an OperationalStore or a legacy DatabaseLogger. Callers
-    are migrating to pass the store directly; during transition both are
-    supported, and both write the same row (``serving.storage.audit_schema``).
+    Accepts an OperationalStore or the pool owner used by SQL-based routes.
+    Both write the same row (``serving.storage.audit_schema``).
 
     The row is attributed to *actor* and *target* (see :mod:`serving.audit`):
     its source address comes from the actor, and ``target_user_id`` is set
     only for a user target.
 
     Args:
-        db_logger: OperationalStore or DatabaseLogger instance
+        db_logger: OperationalStore or DatabasePools instance
         action: Action type (e.g., 'create_key', 'revoke_key')
         details: Additional context (will be stored as JSONB)
         success: Whether the action succeeded
@@ -2142,7 +2141,6 @@ async def log_admin_action(
     if not db_logger:
         return  # Silently skip if logging not configured
 
-    # Use store method if available (new path)
     if hasattr(db_logger, "log_admin_action"):
         await db_logger.log_admin_action(
             action=action,
@@ -2154,7 +2152,7 @@ async def log_admin_action(
         )
         return
 
-    # Legacy path: raw pool access (will be removed after full migration)
+    # SQL-based routes share the general pool with the operational store.
     if not getattr(db_logger, "pool", None):
         return
 

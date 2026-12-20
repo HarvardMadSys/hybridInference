@@ -337,7 +337,18 @@ class TestAPIKeyManagement:
                 "SELECT status FROM api_keys WHERE key_prefix = $1",
                 test_user_with_key["key_prefix"],
             )
+            audit_count = await conn.fetchval(
+                """
+                SELECT count(*) FROM admin_audit_log
+                WHERE action = 'revoke_key' AND success
+                  AND target_user_id = $1 AND actor_id = target_user_id
+                  AND details->>'key_prefix' = $2
+                """,
+                test_user_with_key["id"],
+                test_user_with_key["key_prefix"],
+            )
         assert key_row["status"] == "revoked"
+        assert audit_count == 1
 
     @pytest.mark.asyncio
     async def test_delete_api_key_invalidates_auth_cache(

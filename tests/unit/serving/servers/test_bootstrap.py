@@ -24,6 +24,7 @@ from serving.config.model_visibility import ModelVisibilityResolver
 from serving.servers import bootstrap
 from serving.servers.deps import AppServices
 from serving.servers.registry import ModelRegistrationInfo
+from tests.fixtures import postgres
 from tests.fixtures.application_documents import seed_models
 
 
@@ -41,6 +42,11 @@ def _schema_is_current(monkeypatch):
     monkeypatch.setattr(bootstrap, "require_accounting_schema", AsyncMock())
 
 
+def _mock_db_pools() -> AsyncMock:
+    """Provide both pool handles and the secret validated at startup."""
+    return AsyncMock(pool=object(), request_pool=object(), fence_secret=postgres.FENCE_SECRET)
+
+
 def _mock_routewise(*, config: RouteWiseConfig | None = None) -> MagicMock:
     """Return a strict RouteWise double with production-shaped configuration."""
     router = MagicMock(spec=RouteWiseRouter)
@@ -56,12 +62,11 @@ def _provider_stats_startup(*, scheduler, backfill_missing, backfill_token_colum
     ``get_scheduler()`` reports, and the two backfills are replaced. Yields
     the pool the backfills should be handed.
     """
-    db_logger = AsyncMock()
-    db_logger.pool = object()
+    db_pools = _mock_db_pools()
     cached_store = MagicMock()
     cached_store.get_setting = AsyncMock(return_value=None)
     with (
-        patch("serving.servers.bootstrap._init_db_logger", return_value=db_logger),
+        patch("serving.servers.bootstrap._init_db_pools", return_value=db_pools),
         patch(
             "serving.servers.bootstrap._init_router_and_models",
             new=AsyncMock(return_value=({}, [])),
@@ -86,7 +91,7 @@ def _provider_stats_startup(*, scheduler, backfill_missing, backfill_token_colum
             new=backfill_token_columns,
         ),
     ):
-        yield db_logger.pool
+        yield db_pools.pool
 
 
 async def _until_awaited(mock: AsyncMock) -> None:
@@ -105,19 +110,45 @@ class TestBootstrapInitialization:
         """A ledger without its native columns stops startup at once: no retry, no serving."""
         from serving.storage.accounting_schema import AccountingSchemaUnavailable
 
-        logger = AsyncMock()
+        pools = _mock_db_pools()
         check = AsyncMock(side_effect=AccountingSchemaUnavailable("native columns missing"))
         monkeypatch.setattr(bootstrap, "require_accounting_schema", check)
         with (
-            patch("serving.servers.bootstrap._init_db_logger", return_value=logger),
+            patch("serving.servers.bootstrap._init_db_pools", return_value=pools),
             patch("serving.servers.bootstrap._init_router_and_models", new=AsyncMock()) as models,
             pytest.raises(AccountingSchemaUnavailable, match="native columns missing"),
         ):
             await bootstrap.initialize()
-        logger.initialize.assert_awaited_once()
-        check.assert_awaited_once_with(logger.pool)
-        logger.cleanup.assert_awaited_once()
+        pools.initialize.assert_awaited_once()
+        check.assert_awaited_once_with(pools.pool)
+        pools.cleanup.assert_awaited_once()
         models.assert_not_awaited()
+
+    async def test_a_transient_schema_check_failure_closes_the_pools_before_retry(
+        self, mock_env, monkeypatch
+    ):
+        """Do not replace a pair of open pools when retrying a startup check."""
+        from serving.storage.accounting_schema import AccountingSchemaUnavailable
+
+        pools = _mock_db_pools()
+        monkeypatch.setattr(bootstrap, "_init_db_pools", lambda: pools)
+        monkeypatch.setattr(
+            bootstrap,
+            "require_accounting_schema",
+            AsyncMock(side_effect=[ConnectionError(), AccountingSchemaUnavailable("stop")]),
+        )
+        with (
+            patch("serving.servers.bootstrap.asyncio.sleep", new=AsyncMock()),
+            pytest.raises(AccountingSchemaUnavailable),
+        ):
+            await bootstrap.initialize()
+
+        assert [name for name, *_ in pools.method_calls] == [
+            "initialize",
+            "cleanup",
+            "initialize",
+            "cleanup",
+        ]
 
     @pytest.mark.asyncio
     async def test_routewise_settings_apply_continues_after_one_router_fails(
@@ -199,13 +230,13 @@ class TestBootstrapInitialization:
                 new=AsyncMock(return_value=({}, [])),
             ),
             patch("serving.servers.bootstrap._apply_routing_manager", return_value=None),
-            patch("serving.servers.bootstrap.DatabaseLogger") as MockDBLogger,
+            patch("serving.servers.bootstrap.DatabasePools") as MockPools,
             patch("serving.servers.bootstrap.PostgresOperationalStore") as MockPGOp,
             patch("serving.servers.bootstrap.ResponseStore", return_value=AsyncMock()),
             patch("serving.servers.bootstrap.BatchStore", return_value=AsyncMock()),
         ):
-            mock_logger = AsyncMock()
-            MockDBLogger.return_value = mock_logger
+            pools = _mock_db_pools()
+            MockPools.return_value = pools
 
             mock_pg_op = AsyncMock()
             mock_pg_op.get_setting.return_value = None
@@ -214,7 +245,7 @@ class TestBootstrapInitialization:
             services = await bootstrap.initialize()
 
             assert services.db_logger is not None
-            mock_logger.initialize.assert_called_once()
+            pools.initialize.assert_awaited_once()
             mock_pg_op.initialize.assert_called_once()
             assert isinstance(services.model_visibility_resolver, ModelVisibilityResolver)
 
@@ -223,13 +254,12 @@ class TestBootstrapInitialization:
         self, mock_env
     ):
         """Missing RouteWise leaves the other operational store resolvers available."""
-        mock_db_logger = AsyncMock()
-        mock_db_logger.pool = object()
+        db_pools = _mock_db_pools()
 
         with (
             patch.object(bootstrap, "ROUTEWISE_AVAILABLE", False),
             patch.object(bootstrap, "RouteWiseSettingsResolver") as routewise_resolver,
-            patch("serving.servers.bootstrap._init_db_logger", return_value=mock_db_logger),
+            patch("serving.servers.bootstrap._init_db_pools", return_value=db_pools),
             patch(
                 "serving.servers.bootstrap._init_router_and_models",
                 new=AsyncMock(return_value=({}, [])),
@@ -259,11 +289,10 @@ class TestBootstrapInitialization:
         self, mock_env
     ):
         """Resolver initialization failures should be non-fatal."""
-        mock_db_logger = AsyncMock()
-        mock_db_logger.pool = object()
+        db_pools = _mock_db_pools()
 
         with (
-            patch("serving.servers.bootstrap._init_db_logger", return_value=mock_db_logger),
+            patch("serving.servers.bootstrap._init_db_pools", return_value=db_pools),
             patch(
                 "serving.servers.bootstrap._init_router_and_models",
                 new=AsyncMock(return_value=({}, [])),
@@ -326,7 +355,7 @@ class TestBootstrapInitialization:
         monkeypatch.setenv("LOCAL_DEPLOYMENT_URL", "http://localhost:8001")
 
         with (
-            patch("serving.servers.bootstrap._init_db_logger", return_value=None),
+            patch("serving.servers.bootstrap._init_db_pools", return_value=None),
             patch("serving.servers.bootstrap._apply_routing_manager", return_value=None),
         ):
             services = await bootstrap.initialize()
@@ -373,7 +402,7 @@ models:
         monkeypatch.setenv("LOCAL_DEPLOYMENT_URL", "http://localhost:8001")
 
         with (
-            patch("serving.servers.bootstrap._init_db_logger", return_value=None),
+            patch("serving.servers.bootstrap._init_db_pools", return_value=None),
             patch("serving.servers.bootstrap._apply_routing_manager", return_value=None),
             # Avoid spawning RouteWise background tasks (sweep / quota refresh).
             patch.object(RouteWiseRouter, "start", new=AsyncMock()),
@@ -426,7 +455,7 @@ models:
         }
         monkeypatch.setenv("MODEL_CATALOG", json.dumps(catalog))
         with (
-            patch.object(bootstrap, "_init_db_logger", return_value=None),
+            patch.object(bootstrap, "_init_db_pools", return_value=None),
             patch.object(
                 bootstrap, "_bootstrap_routewise_from_logs", new_callable=AsyncMock
             ) as logs,
@@ -484,7 +513,7 @@ models:
         from serving.servers.concurrency import UNLIMITED_CONCURRENCY, UserConcurrencyLimiter
 
         with (
-            patch("serving.servers.bootstrap._init_db_logger", return_value=None),
+            patch("serving.servers.bootstrap._init_db_pools", return_value=None),
             patch(
                 "serving.servers.bootstrap._init_router_and_models",
                 new=AsyncMock(return_value=({}, [])),
@@ -517,7 +546,7 @@ models:
         monkeypatch.setenv("LOCAL_DEPLOYMENT_URL", "http://localhost:8001")
 
         with (
-            patch("serving.servers.bootstrap._init_db_logger", return_value=None),
+            patch("serving.servers.bootstrap._init_db_pools", return_value=None),
             patch(
                 "serving.servers.bootstrap._init_router_and_models",
                 new=AsyncMock(return_value=({}, [])),
@@ -548,7 +577,7 @@ models:
         registry_instance.runtime_override_for_router.return_value = None
 
         with (
-            patch("serving.servers.bootstrap._init_db_logger", return_value=None),
+            patch("serving.servers.bootstrap._init_db_pools", return_value=None),
             patch(
                 "serving.servers.bootstrap._init_router_and_models",
                 new=AsyncMock(return_value=({}, [info])),
@@ -579,7 +608,7 @@ models:
         registry_instance.managed_routers.return_value = []
 
         with (
-            patch("serving.servers.bootstrap._init_db_logger", return_value=None),
+            patch("serving.servers.bootstrap._init_db_pools", return_value=None),
             patch(
                 "serving.servers.bootstrap._init_router_and_models",
                 new=AsyncMock(return_value=({}, [info])),
@@ -634,8 +663,7 @@ models:
         registry_instance.get_configured_routewise_params.return_value = {}
         registry_instance.get_cached_router.return_value = runtime_routewise
 
-        mock_db_logger = AsyncMock()
-        mock_db_logger.pool = object()
+        db_pools = _mock_db_pools()
         pg_store = AsyncMock()
         cached_store = MagicMock()
         cached_store.list_settings = AsyncMock(return_value=[])
@@ -659,7 +687,7 @@ models:
             events.append("configs")
 
         with (
-            patch("serving.servers.bootstrap._init_db_logger", return_value=mock_db_logger),
+            patch("serving.servers.bootstrap._init_db_pools", return_value=db_pools),
             patch(
                 "serving.servers.bootstrap._init_router_and_models",
                 new=AsyncMock(return_value=({}, [])),
@@ -915,7 +943,7 @@ models:
         registry_instance.runtime_override_for_router.return_value = None
 
         with (
-            patch("serving.servers.bootstrap._init_db_logger", return_value=None),
+            patch("serving.servers.bootstrap._init_db_pools", return_value=None),
             patch(
                 "serving.servers.bootstrap._init_router_and_models",
                 new=AsyncMock(return_value=({}, [info])),
@@ -957,7 +985,7 @@ models:
         registry.runtime_override_for_router.return_value = override
 
         with (
-            patch("serving.servers.bootstrap._init_db_logger", return_value=None),
+            patch("serving.servers.bootstrap._init_db_pools", return_value=None),
             patch(
                 "serving.servers.bootstrap._init_router_and_models",
                 new=AsyncMock(return_value=({}, [info])),
@@ -1021,13 +1049,11 @@ class TestBootstrapShutdown:
 class TestBootstrapHelpers:
     """Test bootstrap helper functions."""
 
-    def test_init_db_logger_disabled(self, monkeypatch):
-        """Test database logger when disabled."""
+    def test_init_db_pools_disabled(self, monkeypatch):
+        """No pools are built when the database is disabled."""
         monkeypatch.setenv("DB_ENABLED", "false")
 
-        logger = bootstrap._init_db_logger()
-
-        assert logger is None
+        assert bootstrap._init_db_pools() is None
 
     @pytest.mark.asyncio
     async def test_init_router_with_gemini(self, monkeypatch, tmp_path):
@@ -1069,7 +1095,7 @@ class TestBootstrapErrorHandling:
     async def test_initialize_continues_without_a_model_catalog(self, mock_env):
         """Test that initialize continues, with a warning, when no catalog is configured."""
         with (
-            patch("serving.servers.bootstrap._init_db_logger", return_value=None),
+            patch("serving.servers.bootstrap._init_db_pools", return_value=None),
             patch("serving.servers.bootstrap._apply_routing_manager", return_value=None),
             patch("serving.servers.bootstrap.logger") as mock_logger,
         ):
@@ -1111,8 +1137,7 @@ async def test_initialize_keeps_route_states_when_their_first_load_fails(mock_en
     retries the read and, once it lands, takes deleted config routes out of the
     route table, which boot could not do without the states.
     """
-    db_logger = AsyncMock()
-    db_logger.pool = object()
+    db_pools = _mock_db_pools()
     store = MagicMock()
     store.get_setting = AsyncMock(return_value=None)
     store.list_all_provider_route_states = AsyncMock(
@@ -1131,7 +1156,7 @@ async def test_initialize_keeps_route_states_when_their_first_load_fails(mock_en
         refresh_loops.append({"resolver": resolver, **kwargs})
 
     with (
-        patch("serving.servers.bootstrap._init_db_logger", return_value=db_logger),
+        patch("serving.servers.bootstrap._init_db_pools", return_value=db_pools),
         patch(
             "serving.servers.bootstrap._init_router_and_models",
             new=AsyncMock(return_value=({}, [])),
@@ -1187,15 +1212,14 @@ def _database_boot(batch_store):
     returns ``None``, the absent-policy state startup's accounting-policy load
     reads as legacy USD. Yields the pool and the ``BatchStore`` class double.
     """
-    db_logger = AsyncMock()
-    db_logger.pool = object()
+    db_pools = _mock_db_pools()
     # Startup loads the accounting policy through the operational store's async
     # ``get_setting``; a bare MagicMock would make that await raise TypeError.
     # ``None`` is the absent-policy state: legacy USD with an identity rate.
     cached_store = MagicMock()
     cached_store.get_setting = AsyncMock(return_value=None)
     with (
-        patch("serving.servers.bootstrap._init_db_logger", return_value=db_logger),
+        patch("serving.servers.bootstrap._init_db_pools", return_value=db_pools),
         patch(
             "serving.servers.bootstrap._init_router_and_models",
             new=AsyncMock(return_value=({}, [])),
@@ -1212,7 +1236,7 @@ def _database_boot(batch_store):
         patch("serving.servers.bootstrap.email_scheduler.get_scheduler", return_value=None),
         patch("serving.servers.bootstrap.BatchStore", return_value=batch_store) as store_class,
     ):
-        yield db_logger.pool, store_class
+        yield db_pools.pool, store_class
 
 
 @pytest.mark.asyncio

@@ -114,6 +114,7 @@ class Store:
         self.invalidate_phone_code = AsyncMock()
         self.consume_phone_code = AsyncMock(return_value="ok")
         self.create_phone_user = AsyncMock(return_value=True)
+        self.log_admin_action = AsyncMock()
         self.create_session = AsyncMock(return_value=True)
         self.create_phone_session = AsyncMock(return_value=True)
         self.update_user_last_login = AsyncMock()
@@ -191,7 +192,6 @@ async def test_closed_signup_blocks_code_and_submit(enabled, monkeypatch):
             PhoneSignupRequest(phone=PHONE, code="123456", user_name="Tester", accepted_tos=True),
             BackgroundTasks(),
             store,
-            None,
         )
     assert exc.value.status_code == 403
     store.reserve_phone_code.assert_not_called()
@@ -222,7 +222,6 @@ async def test_phone_signup_maps_unresolved_rate_limit_reasons(
             PhoneSignupRequest(phone=PHONE, code="123456", user_name="Tester", accepted_tos=True),
             BackgroundTasks(),
             store,
-            None,
         )
 
     assert exc.value.status_code == status
@@ -270,7 +269,6 @@ async def test_phone_signup_waits_for_first_run_setup(enabled, setup_pending):
             PhoneSignupRequest(phone=PHONE, code="123456", user_name="Stranger", accepted_tos=True),
             BackgroundTasks(),
             store,
-            None,
         )
     assert (exc.value.status_code, exc.value.detail) == NOT_SET_UP
     routes.check_and_record_signup.assert_not_awaited()
@@ -438,8 +436,9 @@ async def test_signup_phone_identity_without_fabricated_email(enabled):
         PhoneSignupRequest(phone=PHONE, code="123456", user_name="Tester", accepted_tos=True),
         BackgroundTasks(),
         store,
-        None,
     )
+    store.log_admin_action.assert_awaited_once()
+    assert store.log_admin_action.await_args.kwargs["action"] == "create_user"
     assert result.email is None
     assert result.phone == PHONE
     assert store.consume_phone_code.call_args.kwargs["purpose"] == "signup"
@@ -455,7 +454,6 @@ async def test_domain_allowlist_makes_phone_signup_pending(enabled, monkeypatch)
         PhoneSignupRequest(phone=PHONE, code="123456", user_name="Tester", accepted_tos=True),
         BackgroundTasks(),
         store,
-        None,
     )
     assert result.requires_approval is True
     assert store.create_phone_user.call_args.kwargs["status"] == "pending_approval"
@@ -648,7 +646,6 @@ async def test_bind_scopes_code_to_authenticated_user_and_never_creates_user(ena
         BackgroundTasks(),
         {"user_id": "original-user", "sid": "sid"},
         store,
-        None,
     )
     assert confirm.await_args.kwargs["purpose"] == "bind_phone"
     assert confirm.await_args.kwargs["password"] == "the-password"
@@ -699,7 +696,6 @@ async def test_bind_email_issues_pending_verification_and_completes_on_confirm(
         tasks,
         {"user_id": "existing-user"},
         store,
-        None,
     )
     assert res.email == "newuser@tencent.com"
     assert res.email_verified is False
@@ -734,7 +730,6 @@ async def test_bind_email_issues_pending_verification_and_completes_on_confirm(
         BackgroundTasks(),
         {"user_id": "existing-user"},
         store,
-        None,
     )
     assert confirmed.email_verified is True
     # Both find the link by the hash of its token: the store keeps no token.

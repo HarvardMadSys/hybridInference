@@ -493,7 +493,7 @@ async def joined_organization(
 
 
 async def log_join(
-    db_logger: Any,
+    op_store: Any,
     *,
     user_id: str,
     organization_id: str,
@@ -504,7 +504,7 @@ async def log_join(
     from serving.servers.auth import log_admin_action
 
     await log_admin_action(
-        db_logger,
+        op_store,
         action="organization.member.join",
         details={"sso_provider": provider.id},
         actor=AuditActor.user(user_id, source_ip),

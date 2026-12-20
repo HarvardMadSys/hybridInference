@@ -138,7 +138,6 @@ async def bind(store, body, tasks=None, client="127.0.0.1"):
         tasks or BackgroundTasks(),
         {"user_id": store.row["id"]},
         store,
-        None,
     )
 
 
@@ -447,7 +446,6 @@ async def confirm(store, tasks=None, *, user_id="owner"):
         tasks or BackgroundTasks(),
         {"user_id": user_id},
         store,
-        None,
     )
 
 
@@ -819,7 +817,6 @@ async def bind_phone(store, password=None, tasks=None):
         tasks or BackgroundTasks(),
         SESSION,
         store,
-        None,
     )
 
 
@@ -923,7 +920,7 @@ async def test_an_account_without_a_password_binds_once_its_identity_provider_co
 
 async def unbind_phone(store, password=None):
     return await phone_auth_routes.unbind_phone(
-        request(), PhoneUnbindRequest(password=password), SESSION, store, None
+        request(), PhoneUnbindRequest(password=password), SESSION, store
     )
 
 

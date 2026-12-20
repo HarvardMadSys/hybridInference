@@ -441,6 +441,12 @@ schema comes only from `apps/backend/migrations/`; a deploy applies them before
 restarting the backend, which won't start on a database they haven't reached
 ([Database](../operator/database.md)).
 
+`DatabasePools` in `pools.py` opens and closes both PostgreSQL pools and
+checks the erasure fence at startup. Authentication and budget checks use
+the request pool. Routes that run SQL directly can use `get_db_pool` for
+the general pool. Use `get_log_store` for request logs. The old
+`DatabaseLogger` class delegates its logging methods to `PostgresLogStore`.
+
 Useful `api_logs` columns: `request_id`, `model_id`, `provider`,
 `served_model_id`, `served_endpoint_id`, `ttft_ms`, `latency_ms`, token
 counts, `cost_usd` (billed) and `upstream_cost_usd` (upstream-reported).

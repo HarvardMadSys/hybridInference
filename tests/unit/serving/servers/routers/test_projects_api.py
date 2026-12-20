@@ -12,7 +12,6 @@ from httpx import ASGITransport, AsyncClient
 from serving.exceptions import AccountKeysSuspendedError
 from serving.servers.deps import (
     get_current_user,
-    get_db_logger,
     get_embedding_adapters,
     get_model_visibility_resolver,
     get_operational_store,
@@ -36,6 +35,7 @@ _ROW = {
 @pytest.fixture
 def op_store():
     store = MagicMock()
+    store.log_admin_action = AsyncMock()
     store.list_projects = AsyncMock(return_value=[dict(_ROW)])
     store.get_project = AsyncMock(return_value=dict(_ROW))
     store.get_default_project = AsyncMock(
@@ -56,7 +56,6 @@ async def client(op_store):
     app.include_router(projects.router)
     app.dependency_overrides[get_current_user] = lambda: {"user_id": "user-1"}
     app.dependency_overrides[get_operational_store] = lambda: op_store
-    app.dependency_overrides[get_db_logger] = lambda: MagicMock(log_admin_action=AsyncMock())
     app.dependency_overrides[get_router] = lambda: None
     app.dependency_overrides[get_embedding_adapters] = lambda: {}
     app.dependency_overrides[get_model_visibility_resolver] = lambda: None
@@ -79,11 +78,11 @@ async def test_create_project_rejects_a_budget_above_the_account(client, op_stor
 async def test_create_project_rejects_a_duplicate_name(client, op_store):
     op_store.list_projects.return_value = [dict(_ROW, name="Eval")]
 
-    with patch.object(projects, "log_admin_action", new_callable=AsyncMock):
-        response = await client.post("/user/projects", json={"name": "eval"})
+    response = await client.post("/user/projects", json={"name": "eval"})
 
     assert response.status_code == 409
     op_store.create_project.assert_not_awaited()
+    op_store.log_admin_action.assert_not_awaited()
 
 
 def _refused_by(index: str) -> Exception:
@@ -97,8 +96,7 @@ async def test_a_name_another_create_took_meanwhile_is_a_409(client, op_store):
     op_store.list_projects.return_value = []
     op_store.create_project.side_effect = _refused_by("idx_projects_user_name")
 
-    with patch.object(projects, "log_admin_action", new_callable=AsyncMock):
-        response = await client.post("/user/projects", json={"name": "Eval"})
+    response = await client.post("/user/projects", json={"name": "Eval"})
 
     assert response.status_code == 409
     assert response.json()["detail"] == "A project with that name already exists."
@@ -108,8 +106,7 @@ async def test_a_name_another_create_took_meanwhile_is_a_409(client, op_store):
 async def test_renaming_to_a_name_in_use_is_a_409(client, op_store):
     op_store.update_project.side_effect = _refused_by("idx_projects_user_name")
 
-    with patch.object(projects, "log_admin_action", new_callable=AsyncMock):
-        response = await client.patch("/user/projects/proj_eval", json={"name": "Taken"})
+    response = await client.patch("/user/projects/proj_eval", json={"name": "Taken"})
 
     assert response.status_code == 409
 
@@ -118,21 +115,15 @@ async def test_renaming_to_a_name_in_use_is_a_409(client, op_store):
 async def test_another_unique_violation_is_not_a_name_conflict(client, op_store):
     op_store.update_project.side_effect = _refused_by("projects_pkey")
 
-    with (
-        patch.object(projects, "log_admin_action", new_callable=AsyncMock),
-        pytest.raises(Exception, match="projects_pkey"),
-    ):
+    with pytest.raises(Exception, match="projects_pkey"):
         await client.patch("/user/projects/proj_eval", json={"name": "Other"})
 
 
 @pytest.mark.asyncio
 async def test_create_project_returns_it(client, op_store):
     op_store.list_projects.return_value = []
-    with (
-        patch.object(projects, "log_admin_action", new_callable=AsyncMock),
-        patch.object(
-            projects, "_canonical_allowlist", new_callable=AsyncMock, return_value=["m-1"]
-        ),
+    with patch.object(
+        projects, "_canonical_allowlist", new_callable=AsyncMock, return_value=["m-1"]
     ):
         response = await client.post(
             "/user/projects",
@@ -145,6 +136,8 @@ async def test_create_project_returns_it(client, op_store):
         )
 
     assert response.status_code == 201
+    op_store.log_admin_action.assert_awaited_once()
+    assert op_store.log_admin_action.await_args.kwargs["action"] == "create_project"
     assert response.json()["id"] == "proj_eval"
     kwargs = op_store.create_project.call_args.kwargs
     assert kwargs["user_id"] == "user-1"

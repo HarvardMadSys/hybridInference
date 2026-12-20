@@ -130,6 +130,10 @@ def builds(monkeypatch):
 # --- public reads ------------------------------------------------------------
 
 
+async def test_missing_engine_is_validated_before_checking_publication():
+    assert (await _call(None, "GET", "/public-openinfra/requests")).status_code == 422
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("path", ["/public-openinfra", "/public-openinfra/history"])
 async def test_hidden_without_a_manifest(builds, path):

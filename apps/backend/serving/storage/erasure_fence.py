@@ -116,9 +116,8 @@ if TYPE_CHECKING:
 #       trigger logic;
 #   (b) it lets the log write ABORT cleanly (no "trigger raised exception"
 #       error path that the fire-and-forget caller would have to swallow); and
-#   (c) the same helper (:func:`insert_api_logs_row`) is used by both
-#       PostgresLogStore.log_request and DatabaseLogger.log_request, so the
-#       two writers cannot drift.
+#   (c) all API log writes go through PostgresLogStore.log_request, which
+#       calls insert_api_logs_row to enforce the fence.
 # ---------------------------------------------------------------------------
 
 #: Name of the erasure fence table.

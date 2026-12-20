@@ -1,7 +1,7 @@
 """Application bootstrap utilities.
 
 This module centralizes initialization and shutdown of core services such as
-the routing executor, model registry, and database logger. It is intentionally
+the routing executor, model registry, and database pools. It is intentionally
 free of HTTP concerns so it can be imported from multiple entry points
 (e.g., CLI tools, tests, or the FastAPI app factory).
 """
@@ -63,12 +63,12 @@ from serving.storage.batch_store import BatchStore
 from serving.storage.batch_webhook_store import BatchWebhookStore
 from serving.storage.cache import CachedOperationalStore
 from serving.storage.cache_backend import InMemoryCache
-from serving.storage.database import DatabaseLogger
 from serving.storage.erasure_fence import ErasureFenceUnavailable
 from serving.storage.experiment_store import (
     ExperimentStore,
     register_retention_job as register_experiment_retention_job,
 )
+from serving.storage.pools import DatabasePools
 from serving.storage.postgres_log import PostgresLogStore
 from serving.storage.postgres_operational import PostgresOperationalStore
 from serving.storage.responses_store import ResponseStore
@@ -95,7 +95,7 @@ logger = get_logger(__name__)
 # garbage collector can cancel mid-flight tasks.
 _BACKGROUND_TASKS: set = set()
 
-# The boot-time configuration load retries like the database logger does.
+# The boot-time configuration load uses the same retry policy as pool initialization.
 _CONFIG_LOAD_ATTEMPTS = 3
 _CONFIG_LOAD_RETRY_DELAY = 2  # seconds
 
@@ -761,9 +761,9 @@ async def _bootstrap_routewise_from_probe_samples(
 async def _load_app_config() -> None:
     """Load the database-backed configuration before anything reads a setting.
 
-    Runs on a short-lived connection of its own, ahead of the database logger,
+    Runs on a short-lived connection of its own, ahead of the database pools,
     because the logger itself is configured from it (``DB_STORE_FULL_CONTENT``,
-    the erasure-fence secret). Retried like the logger's own startup; a database
+    the erasure-fence secret). Retried like pool initialization; a database
     that stays unreachable leaves the gateway on its environment values, as it
     ran before the configuration moved into the database.
 
@@ -848,18 +848,13 @@ def _start_live_config(pool: Any) -> None:
         live_config.COORDINATOR.submit(snapshot)
 
 
-def _init_db_logger() -> DatabaseLogger | None:
-    """Initialize PostgreSQL database logger from environment configuration.
-
-    Returns:
-        Optional[DatabaseLogger]: A PostgreSQL logger instance or None when
-        database logging is explicitly disabled.
-    """
+def _init_db_pools() -> DatabasePools | None:
+    """Build the PostgreSQL pool owner unless the database is disabled."""
     # Allow explicit opt-out via DB_ENABLED=false. The predicate lives in deps
     # because the 503 an operator sees when auth has no store depends on the
     # same answer, and two spellings of it would eventually disagree.
     if not database_enabled():
-        logger.info("Database logging disabled via DB_ENABLED=false")
+        logger.info("Database disabled via DB_ENABLED=false")
         return None
 
     try:
@@ -875,26 +870,25 @@ def _init_db_logger() -> DatabaseLogger | None:
             "password": settings.db_password,
         }
         logger.debug(
-            f"Initializing PostgreSQL logger: "
+            f"Initializing PostgreSQL pools: "
             f"{db_config['user']}@{db_config['host']}:{db_config['port']}/{db_config['database']}"
         )
         logger.info(f"Database privacy: store_full_content={settings.db_store_full_content}")
         from serving.storage.erasure_fence import resolve_fence_secret
 
-        return DatabaseLogger(
+        return DatabasePools(
             db_config,
-            store_full_prompts=settings.db_store_full_content,
             fence_secret=resolve_fence_secret(settings.erasure_fence_secret),
         )
     except ErasureFenceUnavailable:
         # Missing or invalid fence-secret configuration is a privacy-boundary
-        # failure. It must not be converted into a missing logger, because an
+        # failure. It must not be converted into missing pools, because an
         # auth-disabled process would otherwise continue without protected
         # persistence and an auth-enabled process would fail later in less
         # obvious ways.
         raise
     except Exception as exc:
-        logger.warning(f"Failed to create database logger: {exc}")
+        logger.warning(f"Failed to create database pools: {exc}")
         return None
 
 
@@ -1152,7 +1146,7 @@ async def initialize() -> AppServices:
 
     Loads environment variables, sets up logging, constructs the router,
     registers models, optionally applies routing weights, and initializes
-    database logging.
+    database pools and stores.
 
     Returns:
         AppServices: A typed container with initialized services.
@@ -1198,24 +1192,26 @@ async def initialize() -> AppServices:
     router = FixedRouter(health_registry=endpoint_health_registry)
 
     settings = get_settings()
-    db_logger = _init_db_logger()
-    if db_logger:
+    db_pools = _init_db_pools()
+    pool = None
+    if db_pools:
         max_retries = 3
         retry_delay = 2  # seconds
         for attempt in range(max_retries):
             try:
-                await db_logger.initialize()
+                await db_pools.initialize()
+                pool = db_pools.pool
                 # Checked again on the pool everything else uses: the
                 # configuration load may have run without the database.
-                await require_schema(db_logger.pool)
+                await require_schema(pool)
                 # The native accounting columns and triggers come from their own
                 # revision; verify them read-only so a database that reached a
                 # head this code does not know cannot start without a ledger.
-                await require_accounting_schema(db_logger.pool)
+                await require_accounting_schema(pool)
                 # Bind the policy before any scheduler, router warm-up or instance
                 # capability snapshot can observe the process default (USD).
                 policy_reader = CachedOperationalStore(
-                    PostgresOperationalStore(db_logger.pool), InMemoryCache()
+                    PostgresOperationalStore(pool), InMemoryCache()
                 )
                 try:
                     await _bind_accounting_policy(policy_reader)
@@ -1224,18 +1220,18 @@ async def initialize() -> AppServices:
                 # The spend accounting mode, once, for this process's life.
                 from serving.shared_spend import mode as spend_mode
 
-                await spend_mode.load(db_logger.pool)
+                await spend_mode.load(pool)
                 logger.info(
                     "Spend accounting mode: %s",
                     spend_mode.current(),
                     extra={"event": "spend_accounting_mode", "mode": spend_mode.current()},
                 )
-                logger.info("Database logger initialized successfully")
+                logger.info("Database pools initialized successfully")
                 # Start broadcast email scheduler. Tear it down if rehydration
                 # fails to avoid a half-initialized scheduler running in background.
-                if db_logger.pool:
+                if pool:
                     try:
-                        email_scheduler.start_scheduler(db_logger.pool)
+                        email_scheduler.start_scheduler(pool)
                         await email_scheduler.rehydrate_scheduled_broadcasts()
                         # Provider-stats hourly rollup
                         from serving.admin.geo_demand_rollup import (
@@ -1262,22 +1258,22 @@ async def initialize() -> AppServices:
 
                         sched = email_scheduler.get_scheduler()
                         if sched is not None:
-                            register_rollup_job(sched, db_logger.pool)
-                            register_geo_rollup_job(sched, db_logger.pool)
-                            register_request_volume_job(sched, db_logger.pool)
-                            user_usage_rollup.register_rollup_job(sched, db_logger.pool)
-                            daily_activity_rollup.register_rollup_job(sched, db_logger.pool)
+                            register_rollup_job(sched, pool)
+                            register_geo_rollup_job(sched, pool)
+                            register_request_volume_job(sched, pool)
+                            user_usage_rollup.register_rollup_job(sched, pool)
+                            daily_activity_rollup.register_rollup_job(sched, pool)
                             # Stored Responses past their retention, hourly.
-                            register_responses_retention_job(sched, db_logger.pool)
+                            register_responses_retention_job(sched, pool)
                             # The rows of ended console sessions, hourly.
-                            session_retention.register_retention_job(sched, db_logger.pool)
+                            session_retention.register_retention_job(sched, pool)
                             # The user tags' automatic rules (``unattended``),
                             # every ten minutes.
                             from serving.admin.user_tag_detector import (
                                 register_detector_job,
                             )
 
-                            register_detector_job(sched, db_logger.pool)
+                            register_detector_job(sched, pool)
 
                             # Administrators' new sign-in addresses and
                             # dangerous actions, reported hourly through the
@@ -1286,7 +1282,7 @@ async def initialize() -> AppServices:
                                 register_monitor_job,
                             )
 
-                            register_monitor_job(sched, db_logger.pool)
+                            register_monitor_job(sched, pool)
 
                             # The daily alert report, with the alerts held
                             # for it (concurrency limits, rejected
@@ -1295,7 +1291,7 @@ async def initialize() -> AppServices:
                                 register_report_job,
                             )
 
-                            register_report_job(sched, db_logger.pool)
+                            register_report_job(sched, pool)
 
                             # The daily user portraits: an hourly check that
                             # scans yesterday once its hour has come (off
@@ -1304,7 +1300,7 @@ async def initialize() -> AppServices:
                                 register_portraits_job,
                             )
 
-                            register_portraits_job(sched, db_logger.pool)
+                            register_portraits_job(sched, pool)
 
                             # The OpenInfra rollups, weekly archives and
                             # retention, every five minutes.
@@ -1312,7 +1308,7 @@ async def initialize() -> AppServices:
                                 register_maintenance_job,
                             )
 
-                            register_maintenance_job(sched, db_logger.pool)
+                            register_maintenance_job(sched, pool)
 
                             # Failed-request alerter: one job, paused while
                             # neither SLACK_WEBHOOK_URL nor
@@ -1321,7 +1317,7 @@ async def initialize() -> AppServices:
                                 register_alerter_job,
                             )
 
-                            register_alerter_job(db_logger.pool)
+                            register_alerter_job(pool)
                         else:
                             if alert_runtime.current().detector_enabled:
                                 logger.warning(
@@ -1338,8 +1334,6 @@ async def initialize() -> AppServices:
                         # a complete table. Run in the background so a slow 30-day
                         # aggregation on a large api_logs table cannot block
                         # server startup or trip readiness checks.
-                        pool = db_logger.pool
-
                         async def _run_provider_stats_backfill(p=pool):
                             try:
                                 await backfill_provider_stats(p, days=30)
@@ -1398,7 +1392,7 @@ async def initialize() -> AppServices:
                             warm_performance_caches,
                         )
 
-                        _spawn_background_task(warm_performance_caches(db_logger))
+                        _spawn_background_task(warm_performance_caches(pool))
                     except Exception as sched_exc:
                         logger.error(f"Email scheduler startup failed: {sched_exc}")
                         try:
@@ -1415,10 +1409,13 @@ async def initialize() -> AppServices:
                 # is transient. Nor is a ledger without its native accounting
                 # columns: serving would degrade to an unusable ledger.
                 # Propagate instead of retrying and eventually starting without
-                # a logger.
-                await db_logger.cleanup()
+                # a working database.
+                await db_pools.cleanup()
                 raise
             except Exception as exc:
+                # A check after initialize() may fail with both pools open.
+                await db_pools.cleanup()
+                pool = None
                 if attempt < max_retries - 1:
                     logger.warning(
                         f"Database initialization failed (attempt {attempt + 1}/{max_retries}): "
@@ -1427,27 +1424,25 @@ async def initialize() -> AppServices:
                     await asyncio.sleep(retry_delay)
                 else:
                     logger.error(
-                        f"Database logger failed to initialize after {max_retries} attempts: "
-                        f"{_describe_exc(exc)}. Service will start without database logging."
+                        f"Database pools failed to initialize after {max_retries} attempts: "
+                        f"{_describe_exc(exc)}. Service will start without a database."
                     )
-                    db_logger = None
+                    db_pools = None
 
-    if db_logger is None:
+    if db_pools is None:
         await _bind_accounting_policy(None)
 
-    # Administrator writes and the refresh loop use the logger's pool.
-    if db_logger and db_logger.pool:
-        app_config.attach(AppConfigStore(db_logger.pool))
-    _start_live_config(db_logger.pool if db_logger else None)
+    # Administrator writes and the refresh loop use the general pool.
+    if pool is not None:
+        app_config.attach(AppConfigStore(pool))
+    _start_live_config(pool)
 
     # Models into router. Which providers hold Keys-tab keys is read first: a
     # catalog route whose key setting an administrator cleared serves on them,
     # and one that would get none is not registered at all.
     embedding_adapters, model_infos = await _init_router_and_models(
         router,
-        shared_db_key_providers=await _shared_db_key_providers(
-            db_logger.pool if db_logger else None
-        ),
+        shared_db_key_providers=await _shared_db_key_providers(pool),
     )
 
     # Routing manager (optional)
@@ -1546,21 +1541,15 @@ async def initialize() -> AppServices:
     batch_store = None
     batch_model_limits = None
 
-    if db_logger and db_logger.pool:
-        # Resolve the erasure-fence derivation secret. Fail closed: if no
-        # secret is available, the hard-delete endpoint cannot guarantee
-        # the #1421 invariant, so we raise at startup rather than silently
-        # degrading to the pre-#1421 racy behavior.
-        from serving.storage.erasure_fence import resolve_fence_secret
+    if db_pools is not None and pool is not None:
+        # Use the very same secret whose fingerprint was verified at startup.
+        fence_secret = db_pools.fence_secret
 
-        fence_secret = resolve_fence_secret(settings.erasure_fence_secret)
-
-        # The lookups a request makes before it is served read through the
-        # logger's request pool, which nothing else uses, so slow work on the
-        # general pool cannot hold up authentication (serving.storage.pools).
+        # Keep authentication and budget checks off the general pool, where
+        # slow background work could otherwise delay incoming requests.
         pg_operational = PostgresOperationalStore(
-            db_logger.pool,
-            request_pool=getattr(db_logger, "request_pool", None),
+            pool,
+            request_pool=db_pools.request_pool,
             fence_secret=fence_secret,
         )
         await pg_operational.initialize()
@@ -1572,7 +1561,7 @@ async def initialize() -> AppServices:
             # ledger through this store, or the process does not start.
             shared_ledger.ledger_for(operational_store)
         log_store = PostgresLogStore(
-            db_logger.pool,
+            pool,
             store_full_prompts=settings.db_store_full_content,
             fence_secret=fence_secret,
         )
@@ -1584,7 +1573,7 @@ async def initialize() -> AppServices:
 
         async def _run_project_backfill() -> None:
             try:
-                async with db_logger.pool.acquire() as conn:
+                async with pool.acquire() as conn:
                     accounts = await backfill_projects(conn)
                     key_quotas = await reconcile_key_quota_copies(conn)
                 logger.info(
@@ -1608,7 +1597,7 @@ async def initialize() -> AppServices:
         # Its saves check the erasure fence, as the log store's writes do: a
         # stream that outlives its account's hard delete stores nothing.
         responses_store = ResponseStore(
-            db_logger.pool,
+            pool,
             persist_enabled=settings.db_store_full_content,
             fence_secret=fence_secret,
         )
@@ -1621,7 +1610,7 @@ async def initialize() -> AppServices:
         # reach them, whatever runs. Text follows the same privacy switch as the
         # request log; its writes check the erasure fence.
         experiment_store = ExperimentStore(
-            db_logger.pool,
+            pool,
             persist_text=settings.db_store_full_content,
             fence_secret=fence_secret,
         )
@@ -1629,7 +1618,7 @@ async def initialize() -> AppServices:
         # BATCH_ENABLED says, so the surface can be turned on at runtime and the
         # hard-delete purge reaches stored batches. The per-model caps an
         # administrator sets are read through a short-lived cache in front of it.
-        batch_store = BatchStore(db_logger.pool)
+        batch_store = BatchStore(pool)
         batch_model_limits = BatchModelLimits(batch_store)
         logger.info("Batch store initialized (Postgres)")
     for rw in routewise_routers:
@@ -1882,9 +1871,9 @@ async def initialize() -> AppServices:
                 init_runtime_settings,
             )
 
-            if db_logger and db_logger.pool:
+            if pool is not None:
                 try:
-                    await import_environment_values(db_logger.pool)
+                    await import_environment_values(pool)
                 except Exception:
                     logger.warning("Runtime settings environment import failed", exc_info=True)
             runtime_settings = init_runtime_settings(operational_store)
@@ -2049,15 +2038,10 @@ async def initialize() -> AppServices:
         )
         # Their results past the retention, and those of deleted experiments, hourly.
         experiment_scheduler = email_scheduler.get_scheduler()
-        if (
-            experiment_store is not None
-            and db_logger is not None
-            and db_logger.pool is not None
-            and experiment_scheduler is not None
-        ):
+        if experiment_store is not None and pool is not None and experiment_scheduler is not None:
             register_experiment_retention_job(
                 experiment_scheduler,
-                db_logger.pool,
+                pool,
                 retention_days=_experiments_retention_days(runtime_settings),
                 live_experiment_ids=experiment_resolver.stored_experiment_ids,
             )
@@ -2196,7 +2180,7 @@ async def initialize() -> AppServices:
     services = AppServices(
         router=router,
         embedding_adapters=embedding_adapters or None,
-        db_logger=db_logger,
+        db_logger=db_pools,
         operational_store=operational_store,
         log_store=log_store,
         routing_manager=routing_manager,
@@ -2236,10 +2220,10 @@ async def initialize() -> AppServices:
         offload_route_refresh_task=offload_route_refresh_task,
         experiment_refresh_task=experiment_refresh_task,
     )
-    if operational_store is not None and db_logger is not None and db_logger.pool is not None:
+    if operational_store is not None and pool is not None:
         from serving.config.routing_sync import RoutingSynchronizer
 
-        services.routing_sync = RoutingSynchronizer(services, db_logger.pool)
+        services.routing_sync = RoutingSynchronizer(services, pool)
         await services.routing_sync.start()
     await _start_experiments(services)
     return services
@@ -2456,7 +2440,7 @@ async def shutdown(services: AppServices) -> None:
         except Exception as exc:
             logger.error(f"Operational store cleanup failed: {exc}")
 
-    # Database logger
+    # Database pools
     if services.db_logger:
         try:
             await services.db_logger.cleanup()
