@@ -1,7 +1,7 @@
 # 接入 Nimbus：通过 Unix 套接字申请 SGLang 租约
 
 - 日期：2026-11-26
-- 协议更新（2026-12-20）：网关使用 `llm-nimbus` 0.2 的租约协议。原有 HTTP 代理接法已移除。配置与迁移步骤见[路由指南](../../operator/routing.md#nimbus-admission)。
+- 协议更新（2026-12-20）：网关使用 `llm-nimbus` 0.3.0 的租约协议。原有 HTTP 代理接法已移除。配置与迁移步骤见[路由指南](../../operator/routing.md#nimbus-admission)。
 - 前序设计：[Greedy Router 设计](2026-11-23-greedy-router-design.zh.md)（已撤销，保留作历史参考）。
 
 ## 1. 结论
@@ -81,6 +81,7 @@ Nimbus 需要精确的 token 数、引擎的负载快照和 KV 缓存事件，�
 | `routewise` | 管理台的 **Remote router** 选项 | 省略或 `null` 使用 Fixed，`{}` 启用 RouteWise 默认参数，也可填入 `{"budget_alpha": 0.4}` 等配置 |
 
 - 首 token 预算和 margin 保存在 Nimbus 的 profile 里（`slo` 和 `provider.margin_ms`）。
+- 升级前请检查 `--policy`。Nimbus 0.3.0 只接受 `certified_commit`（默认）、`eager` 和 `lazy`。如果启动命令使用了 `greedy` 或 `all_remote`，请在重启前重新选择策略。这两个旧值都没有直接等价的替代项。
 - **旧配置要手动迁移。** 保留 `admission: "nimbus"`，在同一次目录编辑中将 `base_url` 改为 SGLang 的 `/v1` 地址，并将 `admission_lease_socket` 设为管理该引擎的 Nimbus 套接字绝对路径。缺少路径的配置无法加载。套接字不可用时，网关不会跳过准入直连引擎。
 - 启动时校验模型与路由。
   - 选了这个策略的模型，至少有一条带标记的本地路由和一条云端路由。

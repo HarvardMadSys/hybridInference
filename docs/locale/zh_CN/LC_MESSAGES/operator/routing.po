@@ -1135,17 +1135,21 @@ msgid "With `router: nimbus`, the gateway requests a lease over a Unix socket. I
 msgstr "使用 `router: nimbus` 时，网关通过 Unix 套接字申请租约。Nimbus 授予租约后，网关直接从 SGLang 读取响应流。若 Nimbus 拒单，网关将请求交给云端池。Chat Completions 在本地开始输出前发生故障时也可以回退。Messages 仅在准入进程拒单时切换到云端池。"
 
 #: ../operator/routing.md:431
-msgid "Run Nimbus 0.2.x on the gateway host with `--engine sglang`, `--engine-url http://127.0.0.1:30000`, the engine's `--profile` and `--lease-socket /run/nimbus/lease.sock`. Give all gateway workers access to the same socket, including old and new instances during a rolling update. Only one Nimbus process can manage a given engine's queue."
-msgstr "在网关主机上运行 Nimbus 0.2.x，指定 `--engine sglang`、`--engine-url http://127.0.0.1:30000`、引擎对应的 `--profile` 和 `--lease-socket /run/nimbus/lease.sock`。所有网关工作进程都要能访问同一个套接字，包括滚动更新期间的新旧实例。每台引擎的队列只能由一个 Nimbus 进程管理。"
+msgid "Run Nimbus 0.3.0 on the gateway host with `--engine sglang`, `--engine-url http://127.0.0.1:30000`, the engine's `--profile` and `--lease-socket /run/nimbus/lease.sock`. Give all gateway workers access to the same socket, including old and new instances during a rolling update. Only one Nimbus process can manage a given engine's queue."
+msgstr "在网关主机上运行 Nimbus 0.3.0，指定 `--engine sglang`、`--engine-url http://127.0.0.1:30000`、引擎对应的 `--profile` 和 `--lease-socket /run/nimbus/lease.sock`。所有网关工作进程都要能访问同一个套接字，包括滚动更新期间的新旧实例。每台引擎的队列只能由一个 Nimbus 进程管理。"
 
 #: ../operator/routing.md:437
+msgid "Nimbus 0.3.0 keeps `certified_commit` as the default. For `--policy`, rename `fcfs_spillover` to `eager` and `fcfs_cutoff` to `lazy`. If you used `fcfs`, `greedy` or `all_remote`, review the [Nimbus upgrade notes](https://github.com/HarvardMadSys/Nimbus/releases/tag/v0.3.0) before restarting. Those policies were removed."
+msgstr "Nimbus 0.3.0 继续默认使用 `certified_commit`。如果启动命令指定了 `--policy`，请将 `fcfs_spillover` 改为 `eager`，将 `fcfs_cutoff` 改为 `lazy`。原有的 `fcfs`、`greedy` 和 `all_remote` 已移除。使用这些策略的部署请在重启前查看 [Nimbus 升级说明](https://github.com/HarvardMadSys/Nimbus/releases/tag/v0.3.0)。"
+
+#: ../operator/routing.md:442
 msgid "SGLang can run on another host. Use its address in both `--engine-url` and `base_url`, adding `/v1` to `base_url`. If Nimbus cannot reach the cache event address advertised by SGLang, set `--kv-events-endpoint` to a reachable ZeroMQ endpoint. For `GET /router/state`, use Nimbus's separate HTTP listener (`--listen`, default `127.0.0.1:8000`)."
 msgstr "SGLang 可以部署在另一台主机上。请在 `--engine-url` 和 `base_url` 中使用它的地址，并在 `base_url` 末尾加上 `/v1`。如果 Nimbus 无法访问 SGLang 公布的缓存事件地址，请通过 `--kv-events-endpoint` 指定可达的 ZeroMQ 端点。查询 `GET /router/state` 时，请使用 Nimbus 单独监听的 HTTP 地址（`--listen`，默认为 `127.0.0.1:8000`）。"
 
 msgid "The socket must belong to the Nimbus process managing that exact SGLang endpoint. Match the engine model, tokenizer and chat template. The gateway sends the conversation to Nimbus for admission and to SGLang for generation. A lease frame can carry at most 16 MiB. Set an explicit output limit for comparable runs. Without a limit the direct route uses SGLang's default."
 msgstr "套接字必须属于管理该 SGLang 端点的 Nimbus 进程。请确保模型、分词器和对话模板一致。网关先将对话交给 Nimbus 进行准入判断，获准后再将对话发送给 SGLang 生成回答。租约帧最大为 16 MiB。做对照实验时请显式指定输出上限，否则直连路由会使用 SGLang 的默认值。"
 
-#: ../operator/routing.md:449
+#: ../operator/routing.md:454
 msgid "**Migrating from the HTTP proxy** requires a manual catalog update. In one edit, point `base_url` at SGLang's `/v1` endpoint and add the corresponding `admission_lease_socket`. The gateway rejects `admission: \"nimbus\"` routes without a socket path. If the socket is unavailable, the gateway never bypasses admission to reach SGLang."
 msgstr "**从 HTTP 代理迁移**时，需要手动更新模型目录。请在同一次编辑中将 `base_url` 指向 SGLang 的 `/v1` 端点，并填写对应的 `admission_lease_socket`。未提供套接字路径的 `admission: \"nimbus\"` 路由无法通过网关校验。套接字不可用时，网关也不会绕过准入向 SGLang 发送请求。"
 

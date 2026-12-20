@@ -98,7 +98,7 @@ A decline sends the request to the model's cloud routes.
 
 ### 1. Start Nimbus on the gateway host
 
-Install `llm-nimbus[server]` 0.2.x in the server environment. Use the
+Install `llm-nimbus[server]==0.3.0` in the server environment. Use the
 profile for your SGLang engine and a socket directory the gateway can access.
 
 ```sh
@@ -110,7 +110,7 @@ python -m llm_nimbus.server --engine sglang \
 All workers serving the same engine must share one Nimbus process, including
 during rolling updates. SGLang can run remotely. The
 [routing guide](docs/operator/routing.md#nimbus-admission) covers cache
-events and the Nimbus management endpoint.
+events, the Nimbus management endpoint and changes to `--policy` in 0.3.0.
 
 ### 2. Give the model `router: nimbus`
 

@@ -959,7 +959,7 @@ requires-dist = [
     { name = "fastapi", specifier = ">=0.110.0" },
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "jsonschema", specifier = ">=4.18" },
-    { name = "llm-nimbus", specifier = ">=0.2.0,<0.3" },
+    { name = "llm-nimbus", specifier = ">=0.3.0,<0.4" },
     { name = "llm-routewise", specifier = ">=0.2.0" },
     { name = "markdown-it-py", specifier = ">=3.0.0" },
     { name = "maxminddb", specifier = ">=3.1.1" },
@@ -1135,10 +1135,10 @@ wheels = [
 
 [[package]]
 name = "llm-nimbus"
-version = "0.2.0"
+version = "0.3.0"
 source = { registry = "https://pypi.org/simple" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/6f/ce/f3a7042977fe64a75e1c7e1e3d07e4ccbec38a404f834bdb24762c83fb1d/llm_nimbus-0.2.0-py3-none-any.whl", hash = "sha256:ed954cb5c610a9e443e230c39d12531439e2e3573b6979a3c296ea5757443e2c", size = 140754, upload-time = "2026-12-20T04:38:54.747Z" },
+    { url = "https://files.pythonhosted.org/packages/5e/16/30f92a6e5877dbd632d889fd108597242ee6c6289fdeaa04cef99c17099e/llm_nimbus-0.3.0-py3-none-any.whl", hash = "sha256:2c8bab5c04cf920448b520bf104f96e7947be2e1331e08c9fcd9fe458066fa93", size = 140241, upload-time = "2026-12-20T07:38:15.837Z" },
 ]
 
 [[package]]

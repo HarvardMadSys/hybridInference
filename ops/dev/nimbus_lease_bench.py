@@ -1,6 +1,6 @@
 """Compare direct Fixed routing with Nimbus leases on the same local workload.
 
-    uv run --locked --with 'llm-nimbus[server]==0.2.0' --with psutil \
+    uv run --locked --with 'llm-nimbus[server]==0.3.0' --with psutil \
         python ops/dev/nimbus_lease_bench.py --concurrency 16 --prompt 1024
 
 Both arms send every measured request directly to a paced mock SGLang in a
@@ -37,8 +37,8 @@ from aiohttp import web
 
 MODEL = "bench"
 QUEUE_CHECKS = {
-    "all_remote": "declined_at_arrival",
-    "greedy": "declined_at_cutoff",
+    "eager": "declined_at_arrival",
+    "lazy": "declined_at_cutoff",
     "certified_commit": "committed",
 }
 PAGE = 16
@@ -66,6 +66,9 @@ def serve_nimbus(listener, engine, folder, context, check):
         step=StepModel(1, 0.0001, 0, 1, 0.01, 0),
         slo=SLO(1000 if check else 30000, 0, 0, 1000),
         provider=Provider(100, 0, 25, 0, 0),
+        # Each prompt fits one prefill chunk, but both together do not.
+        # While the first is in flight, eager must offload the second.
+        chunk_size_tokens=context if check else None,
         context_tokens=context,
         model_context_tokens=context * 2,
         kv_capacity_tokens=context * 256,
@@ -230,9 +233,6 @@ async def measure(args, router, nimbus):
 
 async def check_policy(router, args, state):
     decision = QUEUE_CHECKS[args.check_policy]
-    if args.check_policy == "all_remote":
-        await request(router, 2, args, decision)
-        return 1
     async with asyncio.TaskGroup() as group:
         group.create_task(request(router, 1, args))
         while not (await state())["in_flight"]:
@@ -361,8 +361,8 @@ async def run(args, lease, folder, stack):
     assert len(records) == len(decisions) == count
     if args.check_policy:
         assert decisions["2"][1] == QUEUE_CHECKS[args.check_policy], decisions
-        if args.check_policy != "all_remote":
-            assert decisions["3"][1] == "declined_over_context"
+        assert decisions["1"][:2] == ("local", "admitted")
+        assert decisions["3"][:2] == ("remote", "declined_over_context")
         if args.check_policy == "certified_commit":
             assert decisions["2"][3:5] == (PAGE, PAGE)
     else:
