@@ -21,16 +21,15 @@ GPUs (vLLM, SGLang, Ollama) and remote providers (DeepSeek, Zhipu, OpenRouter,
 Anthropic, Gemini and more) behind one OpenAI- and Anthropic-compatible API,
 with accounts, quotas and an admin console. It is built by the
 [Harvard MadSys Lab](https://juncheng.seas.harvard.edu/) at Harvard SEAS and
-runs [FreeInference](https://freeinference.org/), Harvard SEAS's free inference
-service.
+runs FreeInference, Harvard SEAS's free inference service.
 
 ## Why HybridInference
 
 - **Cost-aware routing.** [RouteWise](https://github.com/HarvardMadSys/RouteWise),
-  introduced in our [EuroSys '27 paper](#routewise), selects a provider for
-  each request based on price and observed time to first token (TTFT). A
-  single knob controls your spending budget. When a request risks missing its
-  latency target, RouteWise can hedge it with a backup provider.
+  introduced in our EuroSys '27 paper, selects a provider for each request
+  based on price and observed time to first token (TTFT). A single knob
+  controls your spending budget. When a request risks missing its latency
+  target, RouteWise can hedge it with a backup provider.
 
 - **Local GPUs first, cloud on demand.** [Nimbus](https://github.com/HarvardMadSys/Nimbus)
   uses a calibrated timing model of your inference engine to decide which
@@ -38,52 +37,43 @@ service.
   requests to the cloud to meet your targets for TTFT and time per output
   token (TPOT).
 
-- **Flexible routing.** Route requests across local and cloud
-  providers with weighted traffic splits, health-aware failover, and
-  [session affinity](docs/operator/routing.md#session-affinity).
-  [Queue-wait offload](docs/operator/routing.md#queue-wait-offload) sends
-  requests to the cloud only when local servers cannot start them in time.
+- **Flexible routing.** Route requests across local and cloud providers with
+  weighted traffic splits, health-aware failover, and session affinity.
+  Queue-wait offload sends requests to the cloud only when local servers
+  cannot start them in time.
 
 - **OpenAI- and Anthropic-compatible APIs.** Support for OpenAI's Chat
-  Completions, Completions, [Responses](docs/user/api.md#the-responses-api),
-  and Embeddings APIs, as well as
-  [Anthropic's Messages API](docs/user/api.md#anthropics-messages-api).
-  Most existing SDKs and tools work unchanged, including
-  [Claude Code](docs/user/claude-code-setup.md).
+  Completions, Completions, Responses, and Embeddings APIs, as well as
+  Anthropic's Messages API. Most existing SDKs and tools work unchanged,
+  including Claude Code.
 
 - **Batch inference on spare GPU capacity.** Run benchmarks and offline
-  workloads through an OpenAI-compatible [Batch API](docs/user/batches.md).
-  By default, batch jobs run locally and yield to interactive traffic.
-  They can also borrow idle [lab GPUs](docs/operator/batches.md#lab-machines)
-  that owners can reclaim at any time, or
-  [wait for cluster jobs](docs/operator/add-local-model.md#showing-the-queue-in-the-admin-console)
-  to launch models on demand.
+  workloads through an OpenAI-compatible Batch API. By default, batch jobs
+  run locally and yield to interactive traffic. They can also borrow idle lab
+  GPUs that owners can reclaim at any time, or wait for cluster jobs to
+  launch models on demand.
 
-- **Shadow experiments on production traffic.**
-  [Experiments](docs/operator/experiments.md) replay sampled requests against
-  alternative inference engines, models, routers, or prompts to compare
-  latency, success rates, and cost without affecting user responses or bills.
-  External researchers can propose experiments through the
-  [research platform](docs/operator/research-platform.md), with administrators
-  retaining control over execution.
+- **Shadow experiments on production traffic.** Experiments replay sampled
+  requests against alternative inference engines, models, routers, or prompts
+  to compare latency, success rates, and cost without affecting user
+  responses or bills. External researchers can propose experiments through
+  the research platform, with administrators retaining control over
+  execution.
 
 - **Multi-tenant access and cost management.** Manage user approvals and
   suspensions, daily quotas, per-user concurrency limits, and model access.
-  Create [organizations](docs/operator/organizations.md) with
-  [single sign-on (SSO)](docs/operator/sso.md) and independent spending limits.
+  Create organizations with single sign-on (SSO) and independent spending
+  limits.
 
-- **Public infrastructure observability.**
-  [OpenInfra](docs/operator/openinfra.md) provides a public dashboard with
-  live metrics from your GPU fleet.
+- **Public infrastructure observability.** OpenInfra provides a public
+  dashboard with live metrics from your GPU fleet.
 
 
 ## See It Running
 
-The [live demo](https://demo.hybridinference.org/) runs both consoles with
-invented data and no sign-up:
-[open the admin console](https://demo.hybridinference.org/auth/demo/admin)
-(read-only) or
-[a user's dashboard](https://demo.hybridinference.org/auth/demo/user).
+The live demo runs both consoles with invented data and no sign-up: open the
+[admin console](https://demo.hybridinference.org/auth/demo/admin) (read-only)
+or a [user's dashboard](https://demo.hybridinference.org/auth/demo/user).
 
 HybridInference runs production inference services for AI labs, enterprises
 and universities:
@@ -129,17 +119,15 @@ with Ctrl+Enter (Cmd+Enter on macOS): the model always replies
 database volume is kept.
 
 A gateway starts with no models and shows **Ask admin to configure** until you
-[add providers and routes](docs/operator/configuration.md#runtime-configuration-from-the-admin-console).
-The [full tutorial](docs/operator/router-tutorial.md) goes on to API calls,
-request history and a
-[local inference server](docs/operator/router-tutorial.md#stage-3-replace-the-fake-provider-with-local-inference).
+add providers and routes. The [full tutorial](docs/operator/router-tutorial.md)
+goes on to API calls, request history and a local inference server.
 
 ### Backend only, against real models
 
-With [Python and uv](docs/operator/installation.md#development-checkout-no-docker)
-and an OpenRouter key, run this from the repository root. The reference catalog
-serves two models through OpenRouter, and `llama-3.1-8b-hybrid`, which prefers
-a local server at `localhost:11434` and falls back to OpenRouter.
+With Python, uv and an OpenRouter key, run this from the repository root. The
+reference catalog serves two models through OpenRouter, and
+`llama-3.1-8b-hybrid`, which prefers a local server at `localhost:11434` and
+falls back to OpenRouter.
 
 ```bash
 uv sync
@@ -178,7 +166,7 @@ a router per model.
 **[doc.hybridinference.org](https://doc.hybridinference.org/)**, also in
 [Simplified Chinese](https://doc.hybridinference.org/zh_CN/), has guides for
 [users](docs/user/index.md), [operators](docs/operator/index.md) and
-[developers](docs/developer/index.md). Edit its sources in [`docs/`](docs/), not a copy.
+[developers](docs/developer/index.md). Edit its sources in `docs/`, not a copy.
 
 | If you want to | Start here |
 |---|---|
@@ -205,7 +193,7 @@ Report security issues privately, as [SECURITY.md](SECURITY.md) describes.
 
 If you use HybridInference or RouteWise in your research, please cite
 *[RouteWise: Latency–Cost Optimization for Multi-Provider LLM Routing](https://github.com/HarvardMadSys/RouteWise/blob/main/docs/paper/routewise.pdf)*,
-to appear at [EuroSys '27](https://2027.eurosys.org/).
+to appear at EuroSys '27.
 
 ```bibtex
 @inproceedings{tian2027routewise,
