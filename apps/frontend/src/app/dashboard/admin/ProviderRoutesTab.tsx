@@ -1,5 +1,6 @@
 'use client';
 
+import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 
 import { useMoney } from '@/lib/hooks/useMoney';
@@ -63,6 +64,10 @@ import {
 import { useSpendAdminSso } from '@/components/features/admin/confirm/adminSsoReauth';
 import { useConfirmAction } from '@/components/features/admin/confirm/useConfirmAction';
 import { writeEach } from '@/components/features/admin/confirm/writeEach';
+import {
+  ROUTING_MODELS_PATH,
+  ROUTING_NIMBUS_PATH,
+} from '@/components/features/admin/routingRoutes';
 import { APIError, getErrorMessage } from '@/lib/utils/errors';
 import { OffloadRoutePanel } from './OffloadRoutePanel';
 import { RouteDeploymentField, inferDeploymentType } from './RouteDeploymentField';
@@ -1084,6 +1089,8 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
   const showCreateLimits =
     createForm.routeType === 'quota' || createForm.routeType === 'concurrency' || showCreateWeight;
   const editingRuntimeRoute = editingRoute?.source === 'runtime';
+  // A live strategy switch does not release the catalog's engine and socket binding.
+  const editingLeaseRoute = editingRoute?.admission === 'nimbus';
   // A runtime quota route owns its local quota; a config route gets one only
   // while an override provider serves it.
   const editsLocalQuota =
@@ -4024,7 +4031,7 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
                     aria-required
                     size="lg"
                     className="mt-1 w-full"
-                    disabled={confirmation.busy}
+                    disabled={confirmation.busy || editingLeaseRoute}
                   />
                 </div>
                 <div>
@@ -4052,6 +4059,25 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
                 </div>
               </div>
 
+              {editingLeaseRoute && (
+                <div className="mt-3 rounded-lg bg-gray-50 px-3 py-2 text-[12px] text-gray-600">
+                  <Link href={ROUTING_NIMBUS_PATH} className="font-medium text-gray-900 underline">
+                    Nimbus
+                  </Link>{' '}
+                  · {editingRoute.nimbus_instance_id ? 'Managed instance' : 'External socket'}
+                  <code className="ml-2 break-all">{editingRoute.admission_lease_socket}</code>
+                  <p className="mt-1">
+                    {editingRoute.nimbus_instance_id
+                      ? 'To switch engines, select another instance in the '
+                      : 'Edit the engine URL and lease socket together in the '}
+                    <Link href={ROUTING_MODELS_PATH} className="underline">
+                      model catalog
+                    </Link>
+                    .
+                  </p>
+                </div>
+              )}
+
               <div className="mt-3">
                 <label className="text-[12px] font-medium text-gray-500" htmlFor="route-base-url">
                   Base URL
@@ -4060,6 +4086,7 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
                   id="route-base-url"
                   type="url"
                   value={form.baseUrl}
+                  readOnly={editingLeaseRoute}
                   onChange={(event) =>
                     setForm((current) => ({
                       ...current,
@@ -4067,7 +4094,7 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
                       deploymentType: null,
                     }))
                   }
-                  className="mt-1 w-full rounded-lg border border-gray-200 bg-white px-3 py-2 text-[13px] focus:border-gray-400 focus:outline-none"
+                  className="mt-1 w-full rounded-lg border border-gray-200 bg-white read-only:bg-gray-50 px-3 py-2 text-[13px] focus:border-gray-400 focus:outline-none"
                   required
                   disabled={confirmation.busy}
                 />
@@ -4079,7 +4106,7 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
                 onChange={(deploymentType) =>
                   setForm((current) => ({ ...current, deploymentType }))
                 }
-                disabled={confirmation.busy}
+                disabled={confirmation.busy || editingLeaseRoute}
               />
 
               <div className="mt-3">
@@ -4093,10 +4120,11 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
                   id="route-provider-model-id"
                   type="text"
                   value={form.providerModelId}
+                  readOnly={editingLeaseRoute}
                   onChange={(event) =>
                     setForm((current) => ({ ...current, providerModelId: event.target.value }))
                   }
-                  className="mt-1 w-full rounded-lg border border-gray-200 bg-white px-3 py-2 font-mono text-[13px] focus:border-gray-400 focus:outline-none"
+                  className="mt-1 w-full rounded-lg border border-gray-200 bg-white read-only:bg-gray-50 px-3 py-2 font-mono text-[13px] focus:border-gray-400 focus:outline-none"
                   required
                   disabled={confirmation.busy}
                 />

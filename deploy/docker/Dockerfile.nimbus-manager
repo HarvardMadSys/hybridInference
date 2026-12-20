@@ -1,0 +1,18 @@
+# syntax=docker/dockerfile:1.7
+
+FROM python:3.12.16-slim AS builder
+COPY deploy/docker/uv-requirements.txt /tmp/uv-requirements.txt
+RUN pip install --no-cache-dir --only-binary=:all: --require-hashes \
+        -r /tmp/uv-requirements.txt
+
+WORKDIR /app
+COPY pyproject.toml uv.lock README.md ./
+RUN uv sync --frozen --no-dev --no-install-project --extra nimbus-manager
+
+FROM python:3.12.16-slim
+WORKDIR /app
+COPY --from=builder /app/.venv .venv
+ENV PATH="/app/.venv/bin:$PATH" \
+    HF_HOME=/app/var/data/huggingface
+COPY apps/backend/serving/nimbus_manager/ serving/nimbus_manager/
+CMD ["python", "-m", "serving.nimbus_manager", "--runtime-dir", "/run/nimbus"]

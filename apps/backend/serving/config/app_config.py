@@ -578,6 +578,11 @@ def configured_value(key: str, default: str | None = None) -> str | None:
     return value if value is not None else default
 
 
+async def transaction_document(transaction: AppConfigStore, key: str) -> str:
+    """Resolve a document inside a write transaction, including an environment seed."""
+    return _resolve(await transaction.fetch_all(), key, _document_entry(key)) or ""
+
+
 def _configured(key: str) -> str:
     """Return the value currently configured for *key*, or ""."""
     return _in_force_raw(key, _STATE.entries.get(key))[0] or ""
@@ -2050,6 +2055,15 @@ async def _transact(
     raise AssertionError("unreachable")
 
 
+async def _validate_managed_targets(transaction: AppConfigStore, raw: str) -> None:
+    from serving.config.nimbus_catalog import validate_catalog_write
+
+    try:
+        await validate_catalog_write(transaction, raw)
+    except ValueError as exc:
+        raise ConfigUpdateError(422, str(exc)) from exc
+
+
 async def update(
     values: Mapping[str, Any],
     new_secrets: Mapping[str, bool] | None = None,
@@ -2103,6 +2117,8 @@ async def update(
             if reason is not None:
                 raise ConfigUpdateError(409, reason)
             raw = _stored_form(entry, value)
+            if key == "MODEL_CATALOG":
+                await _validate_managed_targets(transaction, raw)
             # entry.secret already holds the stored flag; a write only adds one.
             marked = key in marking and not entry.secret and entry.origin != "static"
             secret = entry.secret or marked
@@ -2220,6 +2236,8 @@ async def delete(
             if damage is not None:
                 raise ConfigUpdateError(409, damage.resetting())
             new_raw = _resolve(remaining, key, entry)
+            if key == "MODEL_CATALOG" and new_raw:
+                await _validate_managed_targets(transaction, new_raw)
             # As for update: neither a secret row's value nor a document its
             # validator refuses (the stored one, or the environment's that the
             # reset puts back) reaches the audit log.

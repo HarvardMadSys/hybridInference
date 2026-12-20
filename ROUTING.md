@@ -98,7 +98,13 @@ A decline sends the request to the model's cloud routes.
 
 ### 1. Start Nimbus on the gateway host
 
-Install `llm-nimbus[server]==0.3.0` in the server environment. Use the
+To start, stop and tune Nimbus in **Admin → Routing → Nimbus**, follow
+[Managing Nimbus in Admin](docs/operator/routing.md#managing-nimbus-in-admin).
+In step 2, select the managed instance in the model editor to fill in the
+engine URL and socket.
+
+The example below uses an **external socket**. To run Nimbus yourself,
+install `llm-nimbus[server]==0.3.0` in the server environment. Use the
 profile for your SGLang engine and a socket directory the gateway can access.
 
 ```sh

@@ -24,7 +24,7 @@ from serving.auth.signup_policy import (
     invalidate_allowlist_cache,
     invalidate_signup_policy_cache,
 )
-from serving.config import app_config
+from serving.config import app_config, nimbus_catalog, nimbus_instances
 from serving.config.experiments import (
     EXPERIMENT_SETTING_PREFIX,
     EXPERIMENT_SETTINGS_KEYS,
@@ -109,6 +109,10 @@ from serving.servers.deps import (
 )
 from serving.servers.registry import normalize_legacy_catalog_deployment_types
 from serving.servers.request_body import json_body_after, json_body_schema
+from serving.servers.routers.admin.nimbus import (
+    require_stopped as require_nimbus_stopped,
+    validate_upstreams as validate_nimbus_upstreams,
+)
 from serving.servers.routers.admin.provider_definitions import (
     PROVIDER_SLUG_RE,
     _config_managed_provider_names,
@@ -166,6 +170,7 @@ _SECURITY_SITE_SETTING_KEYS: frozenset[str] = frozenset(
         SNOOZE_SETTING_KEY,
         # Whether batch work goes to lab machines, and their proxies' addresses.
         LAB_MACHINES_SETTING_KEY,
+        nimbus_instances.SETTING_KEY,
         *_SECRET_SITE_SETTING_KEYS,
         *EXPERIMENT_SETTINGS_KEYS,
     }
@@ -268,6 +273,13 @@ def _validate_site_setting(item: ConfigBackupSiteSetting) -> tuple[str, str | No
             raise HTTPException(status_code=400, detail=f"site_settings key {key!r} needs a value")
         return key, None, value_type
     value = item.value
+
+    if key == nimbus_instances.SETTING_KEY:
+        try:
+            document = nimbus_instances.decode_document(value)
+        except ValueError as exc:
+            raise HTTPException(400, f"{key}: {exc}") from exc
+        return key, json.dumps(document, allow_nan=False), "json"
 
     if key in RUNTIME_SETTINGS_REGISTRY:
         try:
@@ -1433,6 +1445,18 @@ async def _apply_operational_and_batch_stores(
                 _validate_site_setting(s) for s in _restorable_site_settings(payload)
             )
         }
+        # Fence every worker that saw the pre-restore database. Even a backup
+        # predating Nimbus must supersede the previous manager snapshot.
+        nimbus_key = nimbus_instances.SETTING_KEY
+        previous = next((r["value"] for r in current_settings if r["key"] == nimbus_key), None)
+        if previous is not None or nimbus_key in target_settings:
+            desired = nimbus_instances.decode_document(target_settings.get(nimbus_key, (None,))[0])
+            epoch = time.time_ns()
+            if previous:
+                with contextlib.suppress(ValueError, TypeError, KeyError):
+                    epoch = max(epoch, int(json.loads(previous)["epoch"]) + 1)
+            desired["epoch"] = str(epoch)
+            target_settings[nimbus_key] = (json.dumps(desired), "json")
         for row in current_settings:
             existing_key = str(row["key"])
             if existing_key in _EXCLUDED_SITE_SETTING_KEYS:
@@ -1841,6 +1865,7 @@ def _has_async_method(store: Any, method_name: str) -> bool:
 
 async def _refresh_live_caches(services: Any, op_store: Any) -> None:
     """Refresh in-memory resolvers, key pools, and route tables after a restore."""
+    await nimbus_instances.reconcile_manager(op_store)
     rt = getattr(services, "runtime_settings", None)
     if rt is not None:
         try:
@@ -1947,17 +1972,33 @@ async def _refresh_live_caches(services: Any, op_store: Any) -> None:
     app_config.refresh_health()
 
 
+def _restored_nimbus(payload: ConfigBackupPayload) -> dict:
+    raw = next(
+        (r.value for r in payload.site_settings if r.key.strip() == nimbus_instances.SETTING_KEY),
+        None,
+    )
+    return nimbus_instances.decode_document(raw)
+
+
 async def _plan_or_refuse(
     payload: ConfigBackupPayload, op_store: Any, services: Any
-) -> tuple[list[str], list[str], app_config.RestoreSummary, frozenset[_RouteKey] | None]:
-    """Plan restoring *payload*, or refuse it; also the routes whose Base URL was checked."""
+) -> tuple[list[str], list[str], dict | None, frozenset[_RouteKey] | None]:
+    """Plan a restore and retain the Nimbus revision and destinations checked outside the lock."""
     _validate_backup_payload(payload)
+    desired = _restored_nimbus(payload)
+    for spec in desired["instances"].values():
+        await validate_nimbus_upstreams(spec)
     checked_routes = await _refuse_private_route_targets(payload, op_store, services)
     try:
-        changes, not_restored, summary = await _restore_plan(payload, op_store)
+        changes, not_restored, _summary = await _restore_plan(payload, op_store)
     except app_config.ConfigUpdateError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from None
-    return changes, not_restored, summary, checked_routes
+    before = None
+    if f"site_settings:{nimbus_instances.SETTING_KEY}" in changes:
+        before = await nimbus_instances.load_document(op_store)
+        removed = before["instances"].keys() - desired["instances"].keys()
+        await require_nimbus_stopped(before, removed)
+    return changes, not_restored, before, checked_routes
 
 
 # A bundle can be large, so the two restore routes keep the general body limit
@@ -1988,7 +2029,7 @@ async def preview_config_restore(
     deployment has no value for.
     """
     response.headers["Cache-Control"] = "no-store"
-    security_changes, not_restored, _summary, _checked = await _plan_or_refuse(
+    security_changes, not_restored, _before, _checked = await _plan_or_refuse(
         payload, op_store, services
     )
     return ConfigRestorePreview(
@@ -2035,7 +2076,7 @@ async def restore_config_backup(
     """
     response.headers["Cache-Control"] = "no-store"
 
-    security_changes, not_restored, _summary, checked_routes = await _plan_or_refuse(
+    security_changes, not_restored, before_nimbus, checked_routes = await _plan_or_refuse(
         payload, op_store, services
     )
     if security_changes:
@@ -2070,7 +2111,22 @@ async def restore_config_backup(
             checked_routes=checked_routes,
         )
 
+        if before_nimbus is not None:
+            # A concurrent start can change the revision without changing the
+            # set of security labels. Never remove a newly started process.
+            async with _stores_in(transaction, op_store, batch_store) as (bound, _):
+                if await nimbus_instances.load_document(bound) != before_nimbus:
+                    raise HTTPException(409, "Nimbus settings changed. Preview the restore again.")
+            await nimbus_catalog.validate_instance_change(
+                transaction, before_nimbus, _restored_nimbus(payload)
+            )
+
     async def apply_in_transaction(transaction: Any) -> None:
+        await nimbus_catalog.validate_restored_bindings(
+            transaction,
+            _restored_nimbus(payload),
+            {(r.model_id, r.route_id): r.base_url for r in payload.provider_route_configs},
+        )
         async with _stores_in(transaction, op_store, batch_store) as (tx_op_store, tx_batch):
             await _apply_operational_and_batch_stores(
                 tx_op_store, tx_batch, payload, admin_id, admin_user_id

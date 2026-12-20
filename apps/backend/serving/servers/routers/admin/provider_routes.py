@@ -40,12 +40,15 @@ from serving.adapters.upstream_limiter import (
     resolve_deployment_type,
 )
 from serving.audit import AuditActor, AuditTarget
+from serving.config import app_config
 from serving.config.app_config import config_value
 from serving.config.batch_routes import (
     default_batch_allowed,
     lab_routes_served,
     route_batch_allowed,
 )
+from serving.config.nimbus_catalog import validate_override, validate_target
+from serving.config.nimbus_instances import load_document as load_nimbus_document
 from serving.config.offload_routes import offload_route_setting_key
 from serving.config.reasoning_effort_presets import find_reasoning_effort_preset
 from serving.config.route_states import ENABLED, RouteState
@@ -60,6 +63,7 @@ from serving.exceptions import AdminConfirmationRequiredError
 from serving.http import UpstreamRedirectRefused, probe_session
 from serving.model_access import baseline_required_role
 from serving.model_effort_capabilities import adapter_effort_domain, model_effort_domain
+from serving.nimbus_manager.contract import managed_id
 from serving.reserved_models import reserved_for
 from serving.schemas_admin import (
     CreateProviderRouteModelRequest,
@@ -3691,6 +3695,13 @@ def _catalog_route_destination(services, model_id: str, route_id: str) -> tuple[
     return None
 
 
+async def _check_managed_target(op_store, instance_id: str, base_url: str) -> None:
+    try:
+        validate_target(instance_id, base_url, await load_nimbus_document(op_store))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
 async def _prepare_route_update(
     services,
     op_store,
@@ -3733,6 +3744,9 @@ async def _prepare_route_update(
             status_code=400,
             detail="Runtime-added provider routes cannot be overridden",
         )
+    instance_id = managed_id(getattr(current_adapter.config, "admission_lease_socket", None))
+    if instance_id:
+        await _check_managed_target(op_store, instance_id, base_url)
     target = _target_for_provider(upstream_provider)
     # The Base URL is checked before the limits and the sort. A restore leaves
     # out a saved edit that fails one of those but keeps its row, which every
@@ -5551,6 +5565,7 @@ async def _route_row(
     if uses_preset_baseline:
         baseline[EFFORT_MAP_FIELD] = dict(preset)
     admission = getattr(adapter.config, "admission", None)
+    socket_path = getattr(adapter.config, "admission_lease_socket", None)
     deployment_type = resolve_deployment_type(
         getattr(adapter.config, "deployment_type", None),
         adapter.config.base_url,
@@ -5572,7 +5587,8 @@ async def _route_row(
         deployment_type=deployment_type,
         self_hosted=is_local_endpoint(adapter.config.base_url, deployment_type=deployment_type),
         admission=admission,
-        admission_lease_socket=getattr(adapter.config, "admission_lease_socket", None),
+        admission_lease_socket=socket_path,
+        nimbus_instance_id=managed_id(socket_path),
         api_key_id=api_key_id,
         api_key=api_key,
         provider_model_id=provider_model_id,
@@ -5637,14 +5653,15 @@ def _rows_by_route_id(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     return {str(row["route_id"]): row for row in rows}
 
 
-async def _restore_provider_route_config_snapshot(
+async def _write_provider_route_config(
     op_store,
     *,
     model_id: str,
     route_id: str,
     snapshot: dict[str, Any] | None,
+    instance_id: str | None = None,
 ) -> None:
-    """Restore the semantic contents of one provider-route override row."""
+    """Serialize a route override (including rollback) with managed catalog edits."""
     if snapshot is None:
         await op_store.delete_provider_route_config(model_id, route_id)
         return
@@ -5659,20 +5676,34 @@ async def _restore_provider_route_config_snapshot(
         if raw_deployment_type == "auto"
         else bool(snapshot.get("deployment_type_inferred", False))
     )
-    await op_store.upsert_provider_route_config(
-        model_id,
-        route_id,
-        str(snapshot["provider"]),
-        snapshot.get("openrouter_sort"),
-        str(snapshot["base_url"]),
-        snapshot.get("api_key_id"),
-        str(snapshot["provider_model_id"]),
-        snapshot.get("quota_limit"),
-        snapshot.get("concurrency_limit"),
-        snapshot.get("updated_by"),
-        deployment_type=restored_deployment_type,
-        deployment_type_inferred=restored_deployment_inferred,
-    )
+
+    async def save(store) -> None:
+        await store.upsert_provider_route_config(
+            model_id,
+            route_id,
+            str(snapshot["provider"]),
+            snapshot.get("openrouter_sort"),
+            str(snapshot["base_url"]),
+            snapshot.get("api_key_id"),
+            str(snapshot["provider_model_id"]),
+            snapshot.get("quota_limit"),
+            snapshot.get("concurrency_limit"),
+            snapshot.get("updated_by"),
+            deployment_type=restored_deployment_type,
+            deployment_type_inferred=restored_deployment_inferred,
+        )
+
+    # Even a worker with no managed routes at boot can be serving a route
+    # that was just bound. Commit the row before publishing to the router.
+    config_store = app_config.attached_store()
+    if config_store is None:
+        if instance_id:
+            raise HTTPException(503, "Nimbus configuration needs a database")
+        await save(op_store)
+        return
+    async with config_store.transaction() as tx, tx.connection() as conn:
+        await validate_override(tx, model_id, route_id, str(snapshot["base_url"]), instance_id)
+        await save(op_store.on_connection(conn))
 
 
 async def _restore_provider_route_candidate_snapshot(
@@ -7211,21 +7242,14 @@ async def update_provider_route(
         }
 
         async def persist_and_install() -> None:
+            await _write_provider_route_config(
+                op_store,
+                model_id=model_id,
+                route_id=route_id,
+                snapshot={**stored_row, "updated_by": admin_id},
+                instance_id=managed_id(update.adapter.config.admission_lease_socket),
+            )
             try:
-                await op_store.upsert_provider_route_config(
-                    model_id,
-                    route_id,
-                    stored_row["provider"],
-                    stored_row["openrouter_sort"],
-                    stored_row["base_url"],
-                    stored_row["api_key_id"],
-                    stored_row["provider_model_id"],
-                    stored_row["quota_limit"],
-                    stored_row["concurrency_limit"],
-                    admin_id,
-                    deployment_type=stored_row["deployment_type"],
-                    deployment_type_inferred=stored_row["deployment_type_inferred"],
-                )
                 if capability_write is not None:
                     await capability_write.persist(op_store, admin_id)
                     capability_write.publish()
@@ -7237,7 +7261,7 @@ async def update_provider_route(
                 if capability_write is not None:
                     await capability_write.undo(op_store)
                 try:
-                    await _restore_provider_route_config_snapshot(
+                    await _write_provider_route_config(
                         op_store,
                         model_id=model_id,
                         route_id=route_id,
@@ -7401,7 +7425,7 @@ async def delete_provider_route_override(
             except BaseException:
                 if override_snapshot is not None:
                     try:
-                        await _restore_provider_route_config_snapshot(
+                        await _write_provider_route_config(
                             op_store,
                             model_id=model_id,
                             route_id=route_id,
@@ -7652,7 +7676,7 @@ async def delete_provider_route_candidate(
                             route_id=route_id,
                             snapshot=candidate_snapshot,
                         )
-                        await _restore_provider_route_config_snapshot(
+                        await _write_provider_route_config(
                             op_store,
                             model_id=model_id,
                             route_id=route_id,

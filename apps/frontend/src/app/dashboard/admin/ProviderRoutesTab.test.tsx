@@ -429,6 +429,52 @@ describe('ProviderRoutesTab', () => {
         (cell) => cell.textContent,
       );
 
+    it.each([
+      ['nimbus', '/custom/gpu/lease.sock', 'Managed instance'],
+      ['fixed', '/opt/nimbus/lease.sock', 'External socket'],
+    ])('preserves a Nimbus lease binding under %s routing', async (strategy, socket, label) => {
+      vi.mocked(listProviderKeys).mockResolvedValue({ provider: 'local', keys: [] });
+      showRoutes([
+        {
+          ...localRoute,
+          strategy,
+          configured_strategy: 'nimbus',
+          deployment_type: 'self_hosted',
+          admission_lease_socket: socket,
+          nimbus_instance_id: label === 'Managed instance' ? 'gpu' : null,
+        },
+        { ...cloudRoute, strategy },
+      ]);
+      const row = within(
+        (await screen.findByText(localRoute.endpoint_id)).closest<HTMLElement>('.grid')!,
+      );
+      fireEvent.click(row.getByRole('button', { name: 'Edit' }));
+      const editor = within(screen.getByRole('dialog'));
+      expect(editor.getByText(socket).parentElement).toHaveTextContent(label);
+      if (label === 'Managed instance') {
+        expect(editor.getByText(/select another instance/)).toBeVisible();
+      }
+      expect(editor.getByRole('link', { name: 'Nimbus' })).toHaveAttribute(
+        'href',
+        '/dashboard/admin/routing/nimbus',
+      );
+      expect(editor.getByRole('link', { name: 'model catalog' })).toHaveAttribute(
+        'href',
+        '/dashboard/admin/routing/models',
+      );
+      expect(editor.getByLabelText('Override provider')).toBeDisabled();
+      expect(editor.getByLabelText('Base URL')).toHaveAttribute('readonly');
+      expect(editor.getByLabelText('Deployment type')).toBeDisabled();
+      expect(editor.getByLabelText('Provider model ID')).toHaveAttribute('readonly');
+      await waitFor(() => expect(editor.getByLabelText('API key')).toBeEnabled());
+      fireEvent.click(editor.getByRole('button', { name: 'Verify' }));
+      expect(verifyProviderRoute).toHaveBeenCalledWith(
+        localRoute.model_id,
+        localRoute.route_id,
+        expect.objectContaining({ base_url: localRoute.base_url }),
+      );
+    });
+
     it('allows switching a catalog Nimbus model live to fixed and back to nimbus', async () => {
       showRoutes([
         { ...localRoute, configured_strategy: 'nimbus' },

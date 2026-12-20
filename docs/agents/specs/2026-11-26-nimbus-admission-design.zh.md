@@ -23,7 +23,7 @@ Nimbus 需要精确的 token 数、引擎的负载快照和 KV 缓存事件，�
 
 ### 3.1 不做
 
-- 网关只引入租约客户端，不托管 Nimbus 服务进程。
+- 网关 worker 只引入租约客户端。可选的独立服务 `nimbus-manager` 负责[托管 Nimbus 进程](../../operator/routing.md#managing-nimbus-in-admin)，也可继续使用外部套接字。
 - 保留 `FixedRouter` 和 RouteWise 各自的选路规则。
 - 不在网关里重算 Nimbus 的决定，也不在网关里维护引擎状态。
 - 不给 Nimbus 加 `/v1/messages`。
@@ -89,7 +89,9 @@ Nimbus 需要精确的 token 数、引擎的负载快照和 KV 缓存事件，�
   - 带标记的路由只声明文本输入，且只能用 `provider_type: on_demand`。只有启用 RouteWise 的云端池才能使用 `quota` 或 `concurrency` 路由。
   - 其余路由必须是云端路由，不能与准入路由共用引擎地址。
 
-网关和 Nimbus 需要在同一台主机上共享套接字。SGLang 可以远程部署。Nimbus 的 `--engine-url` 必须指向同一台引擎，模型、分词器与对话模板也要一致。如果 SGLang 公布的缓存事件地址对 Nimbus 不可达，可用 `--kv-events-endpoint` 指定可达地址。运维侧仍要防止其他服务或地址别名绕过准入向这台引擎发流量。
+网关和 Nimbus 需要在同一台主机上共享套接字。SGLang 可以远程部署。Nimbus 的 `--engine-url` 必须指向同一台引擎，模型、分词器与对话模板也要一致。外部 Nimbus 可用 `--kv-events-endpoint` 覆盖 SGLang 公布的缓存事件地址。托管实例默认使用引擎主机的 `5557` 端口，关闭私网访问时须显式指定公网 TCP 地址。运维侧仍要防止其他服务或地址别名绕过准入向这台引擎发流量。
+
+托管实例沿用原有路由 ID。只要模型目录中仍有路由引用该实例，就不能原地修改引擎地址。切换引擎时，在模型目录中改绑新实例，保存后重启网关。修改策略、SLO 或 Profile 时，管理服务会等待已有请求结束，再重启对应的 Nimbus 进程。
 
 ### 5.5 多个本地引擎
 

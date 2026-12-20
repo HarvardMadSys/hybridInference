@@ -2324,6 +2324,51 @@ async def test_a_setting_changed_during_the_confirmation_is_not_reverted_unconfi
 
 
 @pytest.mark.asyncio
+async def test_a_restore_cannot_remove_an_instance_started_during_confirmation(
+    console_admin, monkeypatch
+):
+    from serving.config.nimbus_instances import SETTING_KEY
+    from serving.servers.routers.admin import nimbus
+    from tests.fixtures.nimbus import NIMBUS_PROFILE_JSON
+
+    client, store, audit, _account = console_admin
+    op_store = client._transport.app.state.services.operational_store
+    bundle = await _exported(client)
+    spec = {"engine_url": "http://127.0.0.1:30000", "base_profile_json": NIMBUS_PROFILE_JSON}
+    doc = {"epoch": "1", "revision": 2, "instances": {"gpu": spec}}
+    current = {"key": SETTING_KEY, "value": json.dumps(doc), "value_type": "json"}
+    op_store.list_settings = AsyncMock(return_value=[current])
+    op_store.get_setting = AsyncMock(return_value=current)
+    op_store.set_setting = AsyncMock()
+    state = {"epoch": "1", "revision": 2, "instances": {"gpu": {"state": "draining"}}}
+    monkeypatch.setattr(nimbus, "manager_state", AsyncMock(return_value=state))
+    preview = "/admin/config/restore/preview"
+    assert (await client.post(preview, headers=AUTH, json=bundle)).status_code == 409
+    state["instances"]["gpu"]["state"] = "stopped"
+    checked = await client.post(preview, headers=AUTH, json=bundle)
+    assert checked.status_code == 200, checked.text
+    bundle.update(
+        confirm_security_changes=checked.json()["security_changes"], password=ADMIN_PASSWORD
+    )
+    real_restore_rows = app_config.restore_rows
+
+    async def concurrent_start(*args, **kwargs):
+        spec["enabled"] = True
+        current["value"] = json.dumps(doc | {"revision": 3})
+        return await real_restore_rows(*args, **kwargs)
+
+    before = dict(store.rows)
+    monkeypatch.setattr(app_config, "restore_rows", concurrent_start)
+    audit.reset_mock()
+    response = await client.post("/admin/config/restore", headers=AUTH, json=bundle)
+    assert response.status_code == 409, response.text
+    assert "Nimbus settings changed" in response.json()["detail"]
+    assert store.rows == before
+    op_store.set_setting.assert_not_awaited()
+    audit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_a_sign_up_switch_changed_during_the_restore_is_not_reverted(config_client) -> None:
     """The other tables are read again on the transaction's connection too."""
     client, store, audit = config_client

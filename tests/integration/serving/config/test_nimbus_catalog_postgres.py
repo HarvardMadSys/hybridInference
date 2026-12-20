@@ -1,0 +1,74 @@
+"""Catalog edits and managed route overrides agree across independent writers."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+from fastapi import HTTPException
+
+from serving.config import nimbus_catalog
+from serving.config.app_config_store import AppConfigStore, ConfigRow
+from serving.config.nimbus_instances import SETTING_KEY
+from serving.nimbus_manager.contract import lease_path
+from tests.fixtures import migrations as mig
+from tests.fixtures.nimbus import NIMBUS_PROFILE_JSON
+
+pytestmark = [pytest.mark.integration, pytest.mark.dbtest]
+
+
+async def test_catalog_and_override_writes_refuse_mismatches_in_both_orders():
+    engine, other = "http://localhost:8001", "http://localhost:8002"
+    spec = {"engine_url": engine, "base_profile_json": NIMBUS_PROFILE_JSON}
+    document = {"instances": {"gpu": spec}, "epoch": "0", "revision": 1}
+    route = {
+        "kind": "sglang",
+        "deployment_type": "self_hosted",
+        "admission": "nimbus",
+        "admission_lease_socket": lease_path("gpu"),
+        "base_url": engine + "/v1",
+    }
+    catalog = json.dumps({"models": [{"id": "one", "route": [route]}]})
+    async with mig.scratch_database() as database:
+        await mig.upgrade(database)
+        async with mig.connected(database) as conn:
+            store = AppConfigStore(conn)
+            await conn.execute(
+                "INSERT INTO site_settings (key, value, value_type) VALUES ($1, $2, 'json')",
+                SETTING_KEY,
+                json.dumps(document),
+            )
+            await conn.execute(
+                "INSERT INTO provider_route_configs "
+                "(model_id, route_id, provider, base_url, provider_model_id, concurrency_limit) "
+                "VALUES ('one', 'one:local-8001', 'sglang', $1, 'one', 42)",
+                other + "/v1",
+            )
+            async with store.transaction() as tx:
+                with pytest.raises(ValueError, match="Reset the conflicting provider override"):
+                    await nimbus_catalog.validate_catalog_write(tx, catalog)
+            await conn.execute(
+                "UPDATE provider_route_configs SET base_url = $1 WHERE model_id = 'one'",
+                engine + "/v1",
+            )
+            async with store.transaction() as tx:
+                await nimbus_catalog.validate_catalog_write(tx, catalog)
+                await tx.write([ConfigRow("MODEL_CATALOG", catalog)])
+            async with store.transaction() as tx:
+                with pytest.raises(HTTPException) as exc:
+                    await nimbus_catalog.validate_override(
+                        tx, "one", "one:local-8001", other + "/v1", None
+                    )
+                assert exc.value.status_code == 409
+                await nimbus_catalog.validate_override(
+                    tx, "one", "one:local-8001", engine + "/v1", "gpu"
+                )
+                moved = {"instances": {"gpu": {"engine_url": other}}}
+                with pytest.raises(HTTPException) as exc:
+                    await nimbus_catalog.validate_instance_change(tx, document, moved)
+                assert exc.value.status_code == 409
+            row = await conn.fetchrow(
+                "SELECT base_url, concurrency_limit FROM provider_route_configs WHERE model_id = 'one'"
+            )
+            assert tuple(row) == (engine + "/v1", 42)
+            assert (await store.fetch_all())["MODEL_CATALOG"].value == catalog

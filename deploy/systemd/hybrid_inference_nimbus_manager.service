@@ -1,0 +1,29 @@
+[Unit]
+Description=HybridInference Nimbus manager
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=hybridinference
+Group=hybridinference
+WorkingDirectory=/srv/hybridInference
+RuntimeDirectory=nimbus
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=restart
+CacheDirectory=hybridinference-nimbus
+CacheDirectoryMode=0700
+Environment=HF_HOME=/var/cache/hybridinference-nimbus
+UMask=0077
+ExecStart=/srv/hybridInference/.venv-nimbus/bin/python -m serving.nimbus_manager --runtime-dir /run/nimbus
+Restart=on-failure
+RestartSec=5s
+# Let the manager stop its children before systemd reaps the group.
+KillMode=mixed
+LimitNOFILE=65536
+NoNewPrivileges=true
+ProtectSystem=strict
+PrivateTmp=true
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

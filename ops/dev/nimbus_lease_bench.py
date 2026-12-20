@@ -31,7 +31,6 @@ from statistics import mean
 
 import aiohttp
 import msgspec
-import psutil
 import zmq
 from aiohttp import web
 
@@ -87,7 +86,7 @@ def serve_nimbus(listener, engine, folder, context, check):
     uvicorn.Server(config).run(sockets=[listener])
 
 
-def serve_providers(engine, cloud, events, lease):
+def provider_app(events, lease):
     info = {
         "stream_interval": 1,
         "page_size": PAGE,
@@ -101,10 +100,13 @@ def serve_providers(engine, cloud, events, lease):
     async def chat(request):
         data = await request.json()
         local = request.path == "/v1/chat/completions"
+        length = len(data["messages"][-1]["content"])
+        if local and not data.get("stream") and data["max_tokens"] == 1:
+            # The server CLI probes tokenizer parity before accepting leases.
+            return web.json_response({"usage": {"prompt_tokens": length}})
         if local:
             assert bool(data.get("rid")) == lease
             assert data["stream_options"] == {"include_usage": True, "continuous_usage_stats": True}
-        length = len(data["messages"][-1]["content"])
         cached = PAGE if local and data["messages"][-1]["content"].endswith("x") else 0
         response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
         await response.prepare(request)
@@ -135,11 +137,19 @@ def serve_providers(engine, cloud, events, lease):
     async def settings(request):
         return web.json_response(info)
 
+    async def loads(request):
+        return web.json_response({"loads": []})
+
     app = web.Application()
+    app.router.add_get("/v1/loads", loads)
     app.router.add_get("/server_info", settings)
     app.router.add_post("/v1/chat/completions", chat)
     app.router.add_post("/cloud", chat)
-    web.run_app(app, sock=[engine, cloud], access_log=None, print=None)
+    return app
+
+
+def serve_providers(engine, cloud, events, lease):
+    web.run_app(provider_app(events, lease), sock=[engine, cloud], access_log=None, print=None)
 
 
 def adapter(url, local, context, lease_socket=None):
@@ -195,6 +205,8 @@ async def request(router, i, args, offload=None):
 
 
 async def measure(args, router, nimbus):
+    import psutil
+
     processes = {"gateway": psutil.Process()}
     if nimbus:
         processes["nimbus"] = psutil.Process(nimbus.pid)

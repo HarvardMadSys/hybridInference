@@ -1134,6 +1134,10 @@ msgstr "Nimbus 准入"
 msgid "With `router: nimbus`, the gateway requests a lease over a Unix socket. If Nimbus grants the lease, the gateway streams directly from SGLang. On a decline, it sends the request to the cloud pool. Chat Completions can also fall back on a local failure before output starts. Messages only switches pools on a decline."
 msgstr "使用 `router: nimbus` 时，网关通过 Unix 套接字申请租约。Nimbus 授予租约后，网关直接从 SGLang 读取响应流。若 Nimbus 拒单，网关将请求交给云端池。Chat Completions 在本地开始输出前发生故障时也可以回退。Messages 仅在准入进程拒单时切换到云端池。"
 
+#: ../operator/routing.md:401
+msgid "The example uses an external socket. To control the process from the console, see [Managing Nimbus in Admin](#managing-nimbus-in-admin)."
+msgstr "下例使用外部套接字。要在控制台启停和管理进程，请参阅[在管理台托管 Nimbus](#managing-nimbus-in-admin)。"
+
 #: ../operator/routing.md:431
 msgid "Run Nimbus 0.3.0 on the gateway host with `--engine sglang`, `--engine-url http://127.0.0.1:30000`, the engine's `--profile` and `--lease-socket /run/nimbus/lease.sock`. Give all gateway workers access to the same socket, including old and new instances during a rolling update. Only one Nimbus process can manage a given engine's queue."
 msgstr "在网关主机上运行 Nimbus 0.3.0，指定 `--engine sglang`、`--engine-url http://127.0.0.1:30000`、引擎对应的 `--profile` 和 `--lease-socket /run/nimbus/lease.sock`。所有网关工作进程都要能访问同一个套接字，包括滚动更新期间的新旧实例。每台引擎的队列只能由一个 Nimbus 进程管理。"
@@ -1272,6 +1276,74 @@ msgstr "该路由不接受的非文本 `response_format`。"
 #: ../operator/routing.md:496
 msgid "JSON `response_format` requests (`json_object`, or `json_schema` with a `name` and `schema`) can use a route with `admission_json_formats: true`, which needs the model's `supports_structured_output`. Enable it only after SGLang can enforce the format and Nimbus reports `json_formats: true` at `/router/state`. See the [Nimbus admission design record](https://github.com/HarvardMadSys/hybridInference/blob/dev/docs/agents/specs/2026-11-26-nimbus-admission-design.zh.md)."
 msgstr "JSON `response_format` 请求（`json_object` 或带 `name` 和 `schema` 的 `json_schema`）可以使用设置了 `admission_json_formats: true` 的路由，这要求模型启用 `supports_structured_output`。请确认 SGLang 能约束输出格式，且 Nimbus 的 `/router/state` 报告 `json_formats: true` 后再启用。详见 [Nimbus 准入设计记录](https://github.com/HarvardMadSys/hybridInference/blob/dev/docs/agents/specs/2026-11-26-nimbus-admission-design.zh.md)。"
+
+#: ../operator/routing.md:512
+msgid "Managing Nimbus in Admin"
+msgstr "在管理台托管 Nimbus"
+
+#: ../operator/routing.md:514
+msgid "The optional `nimbus-manager` service runs one Nimbus process per SGLang engine. Gateway rollouts leave these processes running. External sockets such as `/run/nimbus/lease.sock` work without the manager. **Admin → Routing → Nimbus** lists external sockets from the catalog as read-only."
+msgstr "可选服务 `nimbus-manager` 为每台 SGLang 引擎运行一个 Nimbus 进程。滚动升级网关时，这些进程会继续运行。`/run/nimbus/lease.sock` 等外部套接字无需安装管理服务也能使用。**Admin → Routing → Nimbus** 会以只读方式列出模型目录中的外部套接字。"
+
+#: ../operator/routing.md:519
+msgid "**Before upgrading**, check the socket paths. Under `NIMBUS_RUNTIME_DIR` (default `/run/nimbus`), `<id>/lease.sock` is reserved for managed instances. Move any external socket using that layout and update its catalog entry first."
+msgstr "**升级前**请检查套接字路径。`NIMBUS_RUNTIME_DIR`（默认为 `/run/nimbus`）下的 `<id>/lease.sock` 专供托管实例使用。若已有外部套接字使用这种路径，请先迁移套接字并更新对应的模型目录条目。"
+
+#: ../operator/routing.md:523
+msgid "**Upgrade all gateway workers before enabling managed routes.** The manager and workers must run on one host with the same UID and share the same local runtime directory. Every worker must support the file locks used for draining."
+msgstr "**请先升级所有网关工作进程，再启用托管路由。** 管理服务与工作进程必须在同一台主机上使用相同的 UID，并共享同一个本地运行目录。所有工作进程都要支持排空请求所用的文件锁。"
+
+#: ../operator/routing.md:527
+msgid "Start the manager"
+msgstr "启动管理服务"
+
+#: ../operator/routing.md:529
+msgid "With Docker Compose, recreate existing backend containers during the upgrade to mount `nimbus_run` read-only. For rollouts across Compose projects, set `NIMBUS_RUN_VOLUME` to the same name in both `.env` files. Start a single manager from the repository root."
+msgstr "使用 Docker Compose 时，请在升级时重建现有后端容器，以只读方式挂载 `nimbus_run`。如果滚动升级涉及两个 Compose 项目，请在两份 `.env` 中为 `NIMBUS_RUN_VOLUME` 设置相同的卷名。在仓库根目录运行以下命令，只启动一个管理服务实例。"
+
+#: ../operator/routing.md:539
+msgid "With systemd, run these commands from `/srv/hybridInference`. The supplied unit runs as `hybridinference` and creates `/run/nimbus`."
+msgstr "使用 systemd 时，在 `/srv/hybridInference` 下运行以下命令。随仓库提供的服务单元以 `hybridinference` 用户运行，并创建 `/run/nimbus`。"
+
+#: ../operator/routing.md:550
+msgid "Connect an engine"
+msgstr "接入引擎"
+
+#: ../operator/routing.md:552
+msgid "In **Admin → Routing → Nimbus**, create an instance. Use an HTTP or HTTPS origin reachable from both the gateway and manager, optionally ending in `/v1`. For SGLang on the Docker host, try `http://host.docker.internal:30000`. Managed instances use port `5557` on the engine host for KV events by default. For a different host or port, enter `tcp://host:port`. With `ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS=0`, enter the KV endpoint explicitly. Both addresses must then be public."
+msgstr "在 **Admin → Routing → Nimbus** 中创建实例。填写网关和管理服务均可访问的 HTTP 或 HTTPS 地址，末尾可加 `/v1`。如果 SGLang 运行在 Docker 宿主机上，可使用 `http://host.docker.internal:30000`。托管实例默认从引擎主机的 `5557` 端口接收 KV 事件。若使用其他主机或端口，请填写 `tcp://host:port`。设置了 `ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS=0` 时，必须明确填写 KV 事件地址，且两个地址都必须是公网地址。"
+
+#: ../operator/routing.md:559
+msgid "Supply the calibrated Nimbus profile JSON with a Hugging Face model ID in `name`. For gated tokenizers, store `HF_TOKEN` as a gateway secret setting. Choose a policy and optionally override the profile's SLOs. Drain and stop any external Nimbus for this engine before enabling the managed instance. Wait for **Running**."
+msgstr "提供已校准的 Nimbus 配置文件（JSON），其中 `name` 填写 Hugging Face 模型 ID。分词器若需要授权，请将 `HF_TOKEN` 存为网关的密钥设置。选择策略，按需覆盖配置文件中的 SLO。若已有外部 Nimbus 管理这台引擎，先排空请求并停止外部进程，再启用托管实例。等待状态变为 **Running**。"
+
+#: ../operator/routing.md:564
+msgid "In **Routing → Models**, set the local route's admission to `nimbus` and choose **Managed instance**. The editor fills in the engine's `/v1` URL and lease socket. Save the catalog and restart the backend. Switching only the socket on the same endpoint preserves the route ID and its disabled or removed state."
+msgstr "在 **Routing → Models** 中将本地路由的准入方式设为 `nimbus`，在 **Managed instance** 中选择实例。编辑器会自动填写引擎的 `/v1` 地址和租约套接字。保存模型目录并重启后端。若仅更换同一端点的套接字，路由 ID 及其停用或已删除状态保持不变。"
+
+#: ../operator/routing.md:570
+msgid "**Provider Routes** shows the binding read-only. If a saved override points to a different URL, review the route's edits and use **Reset config** before binding it. This discards all edits in that override."
+msgstr "**Provider Routes** 只读展示绑定关系。如果已保存的覆盖配置指向其他地址，请在绑定前检查路由改动，再点击 **Reset config**。此操作会丢弃该覆盖配置中的所有改动。"
+
+#: ../operator/routing.md:574
+msgid "You can edit an instance's engine URL only when no catalog route refers to it. This also applies to backup restores. To switch engines, create another instance, select it in **Routing → Models**, save the catalog and restart the backend."
+msgstr "仅当模型目录中没有任何路由引用该实例时，才能更改其引擎地址。恢复备份时也遵循此限制。要切换引擎，请新建实例，在 **Routing → Models** 中选用新实例，保存模型目录并重启后端。"
+
+#: ../operator/routing.md:579
+msgid "Stop or restart an instance"
+msgstr "停止或重启实例"
+
+#: ../operator/routing.md:581
+msgid "Stopping, restarting or changing launch settings drains the instance. New requests can use eligible cloud routes. Requests pinned to this engine or without an eligible cloud route get a 503. The offload reason is `nimbus_draining` during a drain and `nimbus_disabled` while stopped."
+msgstr "停止、重启或修改启动参数时，实例会先排空已有请求。新请求可以转到符合条件的云端路由。锁定该引擎或没有可用云端路由的请求会收到 503。排空期间转云的原因为 `nimbus_draining`，停用后为 `nimbus_disabled`。"
+
+#: ../operator/routing.md:586
+msgid "Workers hold a shared lock from before tokenization through the end of each stream. The manager waits for an exclusive lock and an idle Nimbus router, even when the active lease count is already zero. Normal drains have no timeout. **Force Stop** and **Force Restart** can interrupt active requests. Drain instances before stopping the manager service itself."
+msgstr "工作进程在分词前取得共享锁，直至响应流结束才释放。即使当前租约数已为零，管理服务仍会等到能取得独占锁且 Nimbus 路由器空闲时才继续。正常排空没有超时限制。**Force Stop** 和 **Force Restart** 可能中断正在处理的请求。停止管理服务本身前，请先排空各实例。"
+
+#: ../operator/routing.md:592
+msgid "To delete an instance, unlink all its catalog routes, turn off **Enabled** and wait for the manager to report **Stopped**. A backup restore that would remove an instance also requires it to be disabled and confirmed stopped."
+msgstr "删除实例前，请解除模型目录中的所有路由绑定，关闭 **Enabled**，等待管理服务报告 **Stopped**。如果恢复备份会移除实例，也必须先停用该实例并确认它已停止。"
 
 #: ../operator/routing.md:468
 msgid "Reserving upstream keys for a tier"

@@ -30,6 +30,7 @@ from serving.config.routewise_model_settings import model_routewise_setting_keys
 from serving.config.settings import get_settings
 from serving.exceptions import TwoFactorRequiredError
 from serving.model_effort_capabilities import model_effort_domain
+from serving.nimbus_manager.contract import lease_path
 from serving.pricing import PricingSchedule, effective_pricing
 from serving.reserved_models import ENV_RESERVED_MODELS
 from serving.servers.deps import AppServices, verify_admin_access
@@ -494,6 +495,77 @@ async def test_lease_socket_survives_reload_but_cannot_move_to_another_engine(
     assert "Nimbus lease" in response.json()["detail"]
     verify.assert_not_awaited()
     op_store.upsert_provider_route_config.assert_not_awaited()
+
+
+@pytest.mark.parametrize("scenario", ["managed", "external", "commit_failed", "same_target"])
+async def test_provider_override_respects_latest_managed_binding(
+    admin_client, monkeypatch, scenario
+):
+    from serving.config.app_config_store import ConfigRow
+
+    client, op_store, table, _, verify = admin_client
+    model_id = _register_nimbus_model(client, table)
+    adapter = table.routes[model_id].adapters[0][0]
+    if scenario != "external":
+        adapter.config.admission_lease_socket = lease_path("gpu")
+    monkeypatch.setenv("CHUTES_API_KEY", "example-key")
+    doc = {"instances": {"gpu": {"engine_url": "https://engine.example"}}}
+    monkeypatch.setattr(provider_routes, "load_nimbus_document", AsyncMock(return_value=doc))
+    monkeypatch.setattr(provider_routes, "_keys_go_to", AsyncMock(return_value=True))
+    bound = {
+        "kind": "sglang",
+        "route_metadata": {"route_id": "engine"},
+        "deployment_type": "self_hosted",
+        "admission": "nimbus",
+        "base_url": "https://engine.example/v1",
+        "admission_lease_socket": lease_path("gpu"),
+    }
+    if scenario in ("managed", "external"):
+        bound.update(
+            base_url="https://other.example/v1", admission_lease_socket=lease_path("other")
+        )
+    catalog = {"models": [{"id": model_id, "route": [bound]}]}
+    tx = MagicMock()
+    tx.transaction.return_value.__aenter__.return_value = tx
+    tx.fetch_all = AsyncMock(
+        return_value={"MODEL_CATALOG": ConfigRow("MODEL_CATALOG", json.dumps(catalog))}
+    )
+    op_store.on_connection = MagicMock(return_value=op_store)
+    monkeypatch.setattr(provider_routes.app_config, "attached_store", lambda: tx)
+    url = f"/admin/routing/provider-routes/{model_id}"
+    local, remote = (await client.get(url, headers=AUTH)).json()["routes"]
+    assert local["nimbus_instance_id"] == ("gpu" if scenario != "external" else None)
+    assert remote["nimbus_instance_id"] is None
+
+    async def update():
+        return await client.put(
+            f"{url}/engine",
+            json={
+                "provider": "chutes",
+                "provider_model_id": "demo",
+                "base_url": "https://engine.example/v1",
+                "deployment_type": "self_hosted",
+            },
+            headers=AUTH,
+        )
+
+    if scenario == "commit_failed":
+        tx.transaction.return_value.__aexit__.side_effect = RuntimeError("commit failed")
+        with pytest.raises(RuntimeError, match="commit failed"):
+            await update()
+        assert table.routes[model_id].adapters[0][0] is adapter
+        op_store.upsert_provider_route_config.assert_awaited_once()
+        return
+    response = await update()
+    verify.assert_awaited_once()
+    if scenario == "same_target":
+        assert response.status_code == 200, response.text
+        op_store.upsert_provider_route_config.assert_awaited_once()
+    else:
+        assert response.status_code == 409, response.text
+        assert "Managed Nimbus" in response.json()["detail"]
+        op_store.upsert_provider_route_config.assert_not_awaited()
+        assert table.routes[model_id].adapters[0][0] is adapter
 
 
 @pytest.mark.asyncio

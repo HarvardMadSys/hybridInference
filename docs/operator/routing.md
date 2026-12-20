@@ -398,6 +398,9 @@ On a decline, it sends the request to the cloud pool. Chat Completions
 can also fall back on a local failure before output starts. Messages
 only switches pools on a decline.
 
+The example uses an external socket. To control the process from the console,
+see [Managing Nimbus in Admin](#managing-nimbus-in-admin).
+
 ```json
 {
   "models": [
@@ -505,6 +508,90 @@ the model's `supports_structured_output`. Enable it only after SGLang
 can enforce the format and Nimbus reports `json_formats: true` at
 `/router/state`. See the
 [Nimbus admission design record](https://github.com/HarvardMadSys/hybridInference/blob/dev/docs/agents/specs/2026-11-26-nimbus-admission-design.zh.md).
+
+### Managing Nimbus in Admin
+
+The optional `nimbus-manager` service runs one Nimbus process per SGLang engine.
+Gateway rollouts leave these processes running. External sockets such as
+`/run/nimbus/lease.sock` work without the manager. **Admin → Routing → Nimbus**
+lists external sockets from the catalog as read-only.
+
+**Before upgrading**, check the socket paths. Under `NIMBUS_RUNTIME_DIR`
+(default `/run/nimbus`), `<id>/lease.sock` is reserved for managed instances.
+Move any external socket using that layout and update its catalog entry first.
+
+**Upgrade all gateway workers before enabling managed routes.** The manager
+and workers must run on one host with the same UID and share the same local
+runtime directory. Every worker must support the file locks used for draining.
+
+#### Start the manager
+
+With Docker Compose, recreate existing backend containers during the upgrade
+to mount `nimbus_run` read-only. For rollouts across Compose projects, set
+`NIMBUS_RUN_VOLUME` to the same name in both `.env` files. Start a single
+manager from the repository root.
+
+```sh
+docker compose -f deploy/docker/docker-compose.yml --env-file .env \
+  --profile nimbus up -d --build nimbus-manager
+```
+
+With systemd, run these commands from `/srv/hybridInference`. The supplied
+unit runs as `hybridinference` and creates `/run/nimbus`.
+
+```sh
+UV_PROJECT_ENVIRONMENT=/srv/hybridInference/.venv-nimbus \
+  uv sync --locked --no-dev --extra nimbus-manager
+sudo install -m 0644 deploy/systemd/hybrid_inference_nimbus_manager.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now hybrid_inference_nimbus_manager.service
+```
+
+#### Connect an engine
+
+1. In **Admin → Routing → Nimbus**, create an instance. Use an HTTP or HTTPS
+   origin reachable from both the gateway and manager, optionally ending in
+   `/v1`. For SGLang on the Docker host, try `http://host.docker.internal:30000`.
+   Managed instances use port `5557` on the engine host for KV events by default.
+   For a different host or port, enter `tcp://host:port`. With
+   `ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS=0`, enter the KV endpoint explicitly.
+   Both addresses must then be public.
+2. Supply the calibrated Nimbus profile JSON with a Hugging Face model ID in
+   `name`. For gated tokenizers, store `HF_TOKEN` as a gateway secret setting.
+   Choose a policy and optionally override the profile's SLOs. Drain and stop
+   any external Nimbus for this engine before enabling the managed instance.
+   Wait for **Running**.
+3. In **Routing → Models**, set the local route's admission to `nimbus` and
+   choose **Managed instance**. The editor fills in the engine's `/v1` URL and
+   lease socket. Save the catalog and restart the backend. Switching only the
+   socket on the same endpoint preserves the route ID and its disabled or
+   removed state.
+
+**Provider Routes** shows the binding read-only. If a saved override points
+to a different URL, review the route's edits and use **Reset config** before
+binding it. This discards all edits in that override.
+
+You can edit an instance's engine URL only when no catalog route refers to
+it. This also applies to backup restores. To switch engines, create another
+instance, select it in **Routing → Models**, save the catalog and restart
+the backend.
+
+#### Stop or restart an instance
+
+Stopping, restarting or changing launch settings drains the instance. New
+requests can use eligible cloud routes. Requests pinned to this engine or
+without an eligible cloud route get a 503. The offload reason is
+`nimbus_draining` during a drain and `nimbus_disabled` while stopped.
+
+Workers hold a shared lock from before tokenization through the end of each
+stream. The manager waits for an exclusive lock and an idle Nimbus router,
+even when the active lease count is already zero. Normal drains have no
+timeout. **Force Stop** and **Force Restart** can interrupt active requests.
+Drain instances before stopping the manager service itself.
+
+To delete an instance, unlink all its catalog routes, turn off **Enabled**
+and wait for the manager to report **Stopped**. A backup restore that would
+remove an instance also requires it to be disabled and confirmed stopped.
 
 ## Reserving upstream keys for a tier
 

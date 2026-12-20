@@ -4,6 +4,8 @@ export const ROUTING_PATH = '/dashboard/admin/routing';
 export const ROUTING_MODELS_PATH = `${ROUTING_PATH}/models`;
 /** The provider registry, with each provider's routing switch, then its keys and quotas. */
 export const ROUTING_PROVIDERS_PATH = `${ROUTING_PATH}/providers`;
+/** The admission processes that manage SGLang engines. */
+export const ROUTING_NIMBUS_PATH = `${ROUTING_PATH}/nimbus`;
 /** How each model's providers perform: latency, errors, cache hits and throughput. */
 export const ROUTING_PERFORMANCE_PATH = `${ROUTING_PATH}/performance`;
 

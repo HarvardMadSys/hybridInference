@@ -37,6 +37,7 @@ from serving.config.experiments import RETENTION_DAYS_KEY, ExperimentResolver
 from serving.config.lab_machines import LabMachineResolver
 from serving.config.model_concurrency import ModelConcurrencyResolver
 from serving.config.model_visibility import ModelVisibilityResolver
+from serving.config.nimbus_instances import reconcile_manager
 from serving.config.offload_routes import AppliedOffloadPolicies, OffloadRouteResolver
 from serving.config.route_states import RouteStateResolver
 from serving.config.settings import get_settings
@@ -2243,6 +2244,15 @@ async def initialize() -> AppServices:
         services.routing_sync = RoutingSynchronizer(services, db_logger.pool)
         await services.routing_sync.start()
     await _start_experiments(services)
+    if operational_store is not None:
+        await reconcile_manager(operational_store)
+        services.nimbus_refresh_task = _spawn_background_task(
+            _run_periodic_refresh(
+                functools.partial(reconcile_manager, operational_store),
+                interval_seconds=10,
+                failure_message="Nimbus manager refresh failed",
+            )
+        )
     return services
 
 
@@ -2394,6 +2404,10 @@ async def shutdown(services: AppServices) -> None:
         with contextlib.suppress(asyncio.CancelledError):
             await services.routewise_settings_refresh_task
 
+    if services.nimbus_refresh_task is not None:
+        services.nimbus_refresh_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await services.nimbus_refresh_task
     await app_config.stop_refresh()
     # No snapshot arrives any more: stop applying, retire what was replaced
     # and report this process stopped. The state in use stays published for

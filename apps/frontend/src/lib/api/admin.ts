@@ -4232,6 +4232,7 @@ export interface ProviderRoute {
   self_hosted?: boolean;
   admission?: 'nimbus' | null;
   admission_lease_socket?: string | null;
+  nimbus_instance_id?: string | null;
   api_key_id: string | null;
   api_key: ProviderRouteApiKeyRef;
   provider_model_id: string | null;

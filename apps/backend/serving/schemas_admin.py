@@ -2708,6 +2708,28 @@ class PutLabMachineRequest(BaseModel):
         return validate_lab_machine_status_url(value)
 
 
+class SaveNimbusInstanceRequest(BaseModel):
+    """A full replacement guarded by the version the administrator edited."""
+
+    model_config = ConfigDict(extra="forbid")
+    expected_epoch: str
+    expected_revision: StrictInt
+    enabled: StrictBool = False
+    label: str = ""
+    engine_url: str
+    kv_events_endpoint: str | None = None
+    policy: str = "certified_commit"
+    base_profile_json: str
+    slo_override: dict[str, Any] | None = None
+    password: str | None = Field(default=None, exclude=True, repr=False)
+
+
+class CreateNimbusInstanceRequest(SaveNimbusInstanceRequest):
+    """Only creation accepts an instance id in the body."""
+
+    instance_id: str
+
+
 class RouteWeightItem(BaseModel):
     """Current route weight state for one model endpoint."""
 
@@ -2846,6 +2868,7 @@ class ProviderRouteItem(BaseModel):
     self_hosted: bool = False
     admission: Literal["nimbus"] | None = None
     admission_lease_socket: str | None = None
+    nimbus_instance_id: str | None = None
     api_key_id: str | None = None
     api_key: ProviderRouteApiKeyRef
     provider_model_id: str | None = None

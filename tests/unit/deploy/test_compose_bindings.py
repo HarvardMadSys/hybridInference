@@ -119,6 +119,27 @@ def test_example_keeps_its_local_ports_and_accepts_a_host_override(
         assert (port["host_ip"], port["published"], port["target"]) == expected
 
 
+def test_only_the_opt_in_manager_can_write_the_shared_nimbus_runtime(
+    tmp_path: Path, docker_cli: str
+) -> None:
+    default = _render(tmp_path, docker_cli, None)
+    assert "nimbus-manager" not in default["services"]
+    assert default["volumes"]["nimbus_run"]["name"] == f"{default['name']}_nimbus_run"
+
+    config = _render(
+        tmp_path,
+        docker_cli,
+        None,
+        extra=("COMPOSE_PROFILES=nimbus", "NIMBUS_RUN_VOLUME=shared-nimbus"),
+    )
+    assert config["volumes"]["nimbus_run"]["name"] == "shared-nimbus"
+    for name, read_only in (("backend", True), ("nimbus-manager", False)):
+        mounts = config["services"][name]["volumes"]
+        (runtime,) = [mount for mount in mounts if mount["target"] == "/run/nimbus"]
+        assert runtime["source"] == "nimbus_run"
+        assert runtime.get("read_only", False) is read_only
+
+
 @pytest.mark.parametrize("published", [False, True])
 def test_pgadmin_renders_with_its_own_login_and_no_port_unless_published(
     tmp_path: Path, docker_cli: str, published: bool
