@@ -5,78 +5,87 @@
 <h1 align="center">HybridInference</h1>
 
 <p align="center">
-  <b>One gateway for your own GPUs and every model API, routed for cost and latency.</b>
+  <b>Serve LLMs on GPUs you already own, and route overflow across cloud APIs for latency and cost.</b>
 </p>
 
 <p align="center">
+<a href="https://www.hybridinference.org/"><b>Website</b></a> |
 <a href="https://demo.hybridinference.org/"><b>Live Demo</b></a> |
 <a href="https://doc.hybridinference.org/"><b>Documentation</b></a> |
-<a href="https://github.com/HarvardMadSys/RouteWise"><b>RouteWise (EuroSys '27)</b></a> |
 <a href="https://github.com/HarvardMadSys/Nimbus"><b>Nimbus</b></a> |
+<a href="https://github.com/HarvardMadSys/RouteWise"><b>RouteWise (EuroSys '27)</b></a> |
 <a href="https://join.slack.com/t/hybridinference/shared_invite/zt-4a6csrbu8-JgrTHo_CgcK6G0FnejGwfw"><b>Join Slack</b></a>
 </p>
 
-HybridInference is an open-source, self-hosted LLM gateway. It puts your own
-GPUs (vLLM, SGLang, Ollama) and remote providers (DeepSeek, Zhipu, OpenRouter,
-Anthropic, Gemini and more) behind one OpenAI- and Anthropic-compatible API,
-with accounts, quotas and an admin console. It is built by the
-[Harvard MadSys Lab](https://juncheng.seas.harvard.edu/) at Harvard SEAS and
-runs FreeInference, Harvard SEAS's free inference service.
+HybridInference is an open-source, self-hosted LLM gateway that puts your own
+GPUs (vLLM, SGLang, Ollama) and cloud providers (OpenRouter, DeepSeek, Zhipu,
+Anthropic, Gemini, and more) behind one OpenAI- and Anthropic-compatible API.
+Steady traffic stays on hardware you already have while bursts and additional
+models route to cloud APIs—from a single developer workstation to a shared
+multi-tenant service with accounts, quotas, and an admin console. Built by the
+[Harvard MadSys Lab](https://juncheng.seas.harvard.edu/), it powers
+FreeInference at Harvard SEAS.
+
+<p align="center">
+  <img src=".github/images/overview.svg" width="480" alt="Apps send requests to the HybridInference Gateway. Nimbus checks whether your GPUs can meet the latency target locally; if not, RouteWise selects a cloud API provider within your budget." />
+</p>
 
 ## Why HybridInference
 
-- **Cost-aware routing.** [RouteWise](https://github.com/HarvardMadSys/RouteWise),
-  introduced in our EuroSys '27 paper, selects a provider for each request
-  based on price and observed time to first token (TTFT). A single knob
-  controls your spending budget. When a request risks missing its latency
-  target, RouteWise can hedge it with a backup provider.
-
-- **Local GPUs first, cloud on demand.** [Nimbus](https://github.com/HarvardMadSys/Nimbus)
+- **Local GPUs first, cloud on overflow.** [Nimbus](https://github.com/HarvardMadSys/Nimbus)
   uses a calibrated timing model of your inference engine to decide which
-  requests to run locally and when to start them. The gateway can offload
-  requests to the cloud to meet your targets for TTFT and time per output
-  token (TPOT).
+  requests local GPUs can serve within your time-to-first-token (TTFT) and
+  time-per-output-token (TPOT) targets, and when to start them. Requests that
+  would miss their target overflow to the cloud, cutting cloud API spend by up
+  to 90% compared with all-remote serving and P99 TTFT by up to 75× compared
+  with all-local queues in trace replay.
 
-- **Flexible routing.** Route requests across local and cloud providers with
-  weighted traffic splits, health-aware failover, and session affinity.
-  Queue-wait offload sends requests to the cloud only when local servers
-  cannot start them in time.
+- **Cost-budgeted cloud routing.** [RouteWise](https://github.com/HarvardMadSys/RouteWise)
+  (EuroSys '27) picks a provider for each cloud or overflow request from live
+  prices and measured TTFT within a spending budget controlled by a single
+  knob, and can hedge slow requests with a backup provider. Both Nimbus and
+  RouteWise are also available as standalone MIT-licensed Python packages
+  (`llm-nimbus` and `llm-routewise`).
 
-- **OpenAI- and Anthropic-compatible APIs.** Support for OpenAI's Chat
-  Completions, Completions, Responses, and Embeddings APIs, as well as
-  Anthropic's Messages API. Most existing SDKs and tools work unchanged,
-  including Claude Code.
+- **Built-in traffic policies and failover.** When you do not need a calibrated
+  engine profile, route across local and cloud endpoints with weighted traffic
+  splits, circuit-breaking failover, session affinity, and heuristic queue-wait
+  offload when local queues back up.
 
-- **Batch inference on spare GPU capacity.** Run benchmarks and offline
-  workloads through an OpenAI-compatible Batch API. By default, batch jobs
-  run locally and yield to interactive traffic. They can also borrow idle lab
-  GPUs that owners can reclaim at any time, or wait for cluster jobs to
-  launch models on demand.
+- **Elastic local GPUs and batch inference.** Expose one stable model API
+  across dedicated GPU servers, borrowed lab workstations that owners can
+  reclaim at any time, and on-demand Slurm/HPC allocations—distinguishing
+  capacity waits and cold model loads from endpoint failures. An
+  OpenAI-compatible Batch API runs offline workloads on spare local capacity
+  and yields automatically to interactive traffic.
 
-- **Shadow experiments on production traffic.** Experiments replay sampled
-  requests against alternative inference engines, models, routers, or prompts
-  to compare latency, success rates, and cost without affecting user
-  responses or bills. External researchers can propose experiments through
-  the research platform, with administrators retaining control over
-  execution.
+- **Drop-in OpenAI and Anthropic APIs.** Supports OpenAI's Chat Completions,
+  Completions, Responses, Embeddings, and Batch APIs alongside Anthropic's
+  Messages API, so existing SDKs and coding agents such as Claude Code work
+  unchanged.
 
-- **Multi-tenant access and cost management.** Manage user approvals and
-  suspensions, daily quotas, per-user concurrency limits, and model access.
-  Create organizations with single sign-on (SSO) and independent spending
-  limits.
+- **Multi-tenant governance for small operator teams.** Manage user approvals,
+  model access, and organizations with single sign-on (SSO) and independent
+  budgets. Pre-dispatch cost and concurrency reservations keep bursty agent
+  workloads within quota, while provider keys, live routes, and gateway
+  settings live in PostgreSQL through the admin console rather than static YAML
+  files.
 
-- **Public infrastructure observability.** OpenInfra provides a public
-  dashboard with live metrics from your GPU fleet.
-
+- **Shadow experiments and fleet observability.** Replay sampled production
+  requests against candidate engines, models, routers, or prompts to compare
+  latency, success rates, and cost without affecting user responses or
+  bills—including administrator-gated proposals from external researchers—and
+  publish live GPU fleet metrics through a built-in public status dashboard
+  (OpenInfra).
 
 ## See It Running
 
-The live demo runs both consoles with invented data and no sign-up: open the
+The live demo runs with sample data and no sign-up: explore the
 [admin console](https://demo.hybridinference.org/auth/demo/admin) (read-only)
-or a [user's dashboard](https://demo.hybridinference.org/auth/demo/user).
+or the [user dashboard](https://demo.hybridinference.org/auth/demo/user).
 
-HybridInference runs production inference services for AI labs, enterprises
-and universities:
+HybridInference runs public and institutional inference services maintained by
+small operator teams across heterogeneous GPU clusters and cloud providers:
 
 <p>
   <a href="https://freeinference.org/"><img src=".github/images/freeinference.svg" width="232" height="92" alt="FreeInference at Harvard SEAS" /></a>
@@ -84,12 +93,20 @@ and universities:
   <a href="https://freeinference.qq.com/"><img src=".github/images/tencent-freeinference.svg" width="232" height="92" alt="Tencent FreeInference (腾讯公益推理平台)" /></a>
 </p>
 
+- **FreeInference** (Harvard SEAS): free OpenAI- and Anthropic-compatible
+  inference for research, education, and open-source development.
+- **Tencent FreeInference** (腾讯公益推理平台): Tencent SSV's public-interest
+  inference platform for research, education, and nonprofit use.
+
 ## Quickstart
+
+Run the **full Docker stack** to explore the web and admin consoles against a
+simulated provider (no GPU or API key needed), or start the **backend only** to
+route real requests with an OpenRouter key.
 
 ### Full stack in Docker
 
-You need Git, Make, Python 3.11–3.13 and Docker with Compose. A simulated
-provider stands in for real models, so you need no GPU or provider key.
+You need Git, Make, Python 3.11–3.13, and Docker with Compose.
 
 ```bash
 git clone https://github.com/HarvardMadSys/hybridInference.git hybridinference
@@ -107,27 +124,23 @@ one-time setup code from the backend log:
 docker logs hybridinference-example-backend 2>&1 | grep 'setup code'
 ```
 
-Create the administrator. The password needs at least eight characters, with
-an uppercase letter, a lowercase letter and a number. The next step,
-**Configure**, lists the deployment's settings, already filled in for the
-example: press **Save and continue**, or skip it, since you can't come back to
-this page later and every setting is also in **Admin**.
+Create an administrator account and finish the prefilled **Configure** step
+(every setting remains editable later in **Admin**). Then create a key under
+**API Keys** or send a message in **Chat**—the simulated model always replies
+`RUNNABLE_EXAMPLE_OK`. Run `make demo-down DISTRIBUTION=example` to stop while
+keeping the database volume.
 
-Then create an API key under **API Keys**, or open **Chat** and send a message
-with Ctrl+Enter (Cmd+Enter on macOS): the model always replies
-`RUNNABLE_EXAMPLE_OK`. Run `make demo-down DISTRIBUTION=example` to stop; the
-database volume is kept.
-
-A gateway starts with no models and shows **Ask admin to configure** until you
-add providers and routes. The [full tutorial](docs/operator/router-tutorial.md)
-goes on to API calls, request history and a local inference server.
+Outside the example, a fresh gateway starts with no models and shows **Ask
+admin to configure** until you add providers and routes in **Admin**. The
+[full tutorial](docs/operator/router-tutorial.md) continues with API calls,
+request history, and connecting a local inference server.
 
 ### Backend only, against real models
 
-With Python, uv and an OpenRouter key, run this from the repository root. The
-reference catalog serves two models through OpenRouter, and
-`llama-3.1-8b-hybrid`, which prefers a local server at `localhost:11434` and
-falls back to OpenRouter.
+With Python 3.11–3.13, `uv`, and an OpenRouter key, run a stateless gateway
+from the repository root. The example catalog serves two models through
+OpenRouter plus `llama-3.1-8b-hybrid`, which prefers a local server at
+`localhost:11434` and falls back to OpenRouter.
 
 ```bash
 uv sync
@@ -152,21 +165,21 @@ curl localhost:8080/v1/chat/completions \
 
 ## Hybrid Routing
 
-The Quickstart uses `fixed` to split traffic by weight. You can also choose
-a router per model.
+The Quickstart uses the default `fixed` router to split traffic by weight. You
+can choose a router per model:
 
-- **[Start RouteWise](ROUTING.md#start-routewise)** to try cost-aware routing
-  with two simulated providers, then connect your own.
-- **[Enable Nimbus](ROUTING.md#enable-nimbus)** to check whether your GPUs
-  can serve each request in time. For requests sent to the cloud, the gateway
-  uses `fixed` by default or RouteWise if you enable it.
+- **[Enable Nimbus](ROUTING.md#enable-nimbus)** to admit requests onto your
+  GPUs only when they can finish in time, offloading the rest to the cloud
+  through `fixed` or RouteWise.
+- **[Start RouteWise](ROUTING.md#start-routewise)** to try cost-budgeted
+  routing with two simulated providers, then connect your own.
 
 ## Documentation
 
 **[doc.hybridinference.org](https://doc.hybridinference.org/)**, also in
 [Simplified Chinese](https://doc.hybridinference.org/zh_CN/), has guides for
-[users](docs/user/index.md), [operators](docs/operator/index.md) and
-[developers](docs/developer/index.md). Edit its sources in `docs/`, not a copy.
+[users](docs/user/index.md), [operators](docs/operator/index.md), and
+[developers](docs/developer/index.md). Documentation sources live in `docs/`.
 
 | If you want to | Start here |
 |---|---|
@@ -228,17 +241,14 @@ If you use Nimbus in your research, please cite
 
 ## Provider Terms
 
-You connect providers with your own credentials. This project ships none, so
-each provider's terms bind you, not the gateway. Read them before you add a
-route. Many subscription and
-coding-plan tiers are licensed for individual personal use and forbid
-reselling, sharing or otherwise redistributing their capacity. The gateway will
-let you configure such a route, but that doesn't make it permitted. Route a
-personally licensed plan only for your own personal, non-commercial or
-research use.
+This project ships no provider credentials; each provider's terms bind your
+deployment. Review them before adding a route. Many personal subscription and
+coding-plan tiers forbid reselling, sharing, or redistributing capacity—even
+though the gateway can route to them, use personally licensed plans only for
+your own permitted personal, non-commercial, or research workloads.
 
 ## License
 
 This repository is licensed under the [MIT License](LICENSE). It covers the
-source code only and grants no rights to any third-party model, API or
+source code only and grants no rights to any third-party model, API, or
 subscription you route to.
