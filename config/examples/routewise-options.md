@@ -41,7 +41,6 @@ the options; `apps/backend/routing/routewise/config.py` defines them.
 | `routewise_probe_idle_threshold_sec` | `900.0` |
 | `routewise_probe_max_concurrency` | `1` |
 | `decision_metadata_candidate_detail` | `False` |
-| `prefix_cache_cost_adjustment_enabled` | `False` |
 
 Once the catalog is stored in Admin, start a gateway from this checkout with:
 

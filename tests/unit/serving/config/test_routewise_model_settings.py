@@ -239,7 +239,7 @@ async def test_concurrent_restart_waits_for_old_maintenance_task_cleanup():
     release_cleanup = asyncio.Event()
     loop_starts = 0
 
-    async def slow_sweep_loop():
+    async def slow_quota_loop():
         nonlocal loop_starts
         loop_starts += 1
         try:
@@ -249,8 +249,8 @@ async def test_concurrent_restart_waits_for_old_maintenance_task_cleanup():
             await release_cleanup.wait()
 
     router = RouteWiseRouter()
-    router.prefix_cache.enabled = True
-    router._sweep_pending_prefix_cache_loop = slow_sweep_loop
+    router._quota_sources = lambda: {object()}  # type: ignore[method-assign]
+    router._refresh_quota_snapshots_loop = slow_quota_loop  # type: ignore[method-assign]
     await router.start()
 
     stop = asyncio.create_task(router.stop())
@@ -267,8 +267,8 @@ async def test_concurrent_restart_waits_for_old_maintenance_task_cleanup():
 
     assert router._lifecycle_started is True
     assert loop_starts == 2
-    assert router._prefix_cache_sweep_task is not None
-    assert not router._prefix_cache_sweep_task.done()
+    assert router._quota_refresh_task is not None
+    assert not router._quota_refresh_task.done()
     await router.stop()
 
 

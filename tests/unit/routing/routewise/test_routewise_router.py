@@ -1980,7 +1980,6 @@ class TestRouteWiseNoApiBaseline:
 
         conc.stream_chat_completion = _stream
         router = RouteWiseRouter(route_table=fr, config=RouteWiseConfig())
-        router.pending_prefix_cache.touch = MagicMock(wraps=router.pending_prefix_cache.touch)
         pool = _conc_pool(router)
         assert pool.try_acquire() is True  # Unrelated in-flight request.
 
@@ -1994,7 +1993,6 @@ class TestRouteWiseNoApiBaseline:
         assert '"_routing"' in routing
         assert '"content":"hi"' in payload
         assert pool.active == 2
-        router.pending_prefix_cache.touch.assert_called_once_with("req-close-after-payload")
 
         await stream.aclose()
         await asyncio.wait_for(inner_finalized.wait(), timeout=1.0)
@@ -2570,8 +2568,6 @@ class TestRouteWiseDecisionMetadataCandidateDetail:
         for key in (
             "candidate_request_costs_usd",
             "candidate_cost_reasons",
-            "candidate_prefix_cache_discounts_usd",
-            "candidate_prefix_cache_expected_tokens",
             "candidate_quota_used_fraction",
         ):
             assert key not in meta
@@ -2586,6 +2582,17 @@ class TestRouteWiseDecisionMetadataCandidateDetail:
             "lp_status",
         ):
             assert key in meta
+
+    def test_candidate_detail_omits_removed_prefix_cache_fields(self):
+        router, _conc, _quota, _api = _make_router_with_all_tiers()
+        router.config = RouteWiseConfig(decision_metadata_candidate_detail=True)
+
+        meta = router._select_decision("test-model", {"request_id": "req-detail"}).metadata
+
+        assert "candidate_request_costs_usd" in meta
+        assert "candidate_cost_reasons" in meta
+        assert "candidate_prefix_cache_discounts_usd" not in meta
+        assert "candidate_prefix_cache_expected_tokens" not in meta
 
 
 @pytest.mark.unit
@@ -2724,3 +2731,278 @@ class TestWithdrawnPrefillLoadRouting:
         # Only the withdrawn keys are tolerated; a near-miss is still a typo.
         with pytest.raises(ValueError, match="prefill_load_routing_enable"):
             validate_router_config("routewise", {"prefill_load_routing_enable": True})
+
+
+@pytest.mark.unit
+class TestRetiredPrefixCacheCostAdjustment:
+    """Gateway-side RouteWise prefix-cache cost estimation was removed.
+
+    Stored catalogs that still set ``prefix_cache_cost_adjustment_enabled`` must
+    keep booting cleanly, and route-time on-demand pricing stays at cold input
+    cost (``n_cache = 0``) across repeated multi-turn sessions.
+    """
+
+    def test_retired_param_validates_and_warns_once_for_routewise_and_nimbus(
+        self, caplog, monkeypatch
+    ):
+        from routing.strategies import routewise as routewise_strategy, validate_router_config
+
+        monkeypatch.setattr(routewise_strategy, "_warned_retired_params", set())
+        with caplog.at_level(logging.WARNING):
+            validate_router_config("routewise", {"prefix_cache_cost_adjustment_enabled": True})
+            validate_router_config("routewise", {"prefix_cache_cost_adjustment_enabled": False})
+            validate_router_config(
+                "nimbus",
+                {
+                    "cloud_ttft": {"fixed_ms": 200.0, "per_input_token_ms": 0.05},
+                    "routewise": {"prefix_cache_cost_adjustment_enabled": True},
+                },
+            )
+        warnings = [
+            r
+            for r in caplog.records
+            if "prefix_cache_cost_adjustment_enabled" in r.getMessage()
+            and "retired RouteWise router_params" in r.getMessage()
+        ]
+        assert len(warnings) == 1
+        with pytest.raises(ValueError, match="prefix_cache_cost_adjustment_enable"):
+            validate_router_config("routewise", {"prefix_cache_cost_adjustment_enable": True})
+
+    def test_nimbus_build_router_with_retired_param_constructs_cloud_routewise(self):
+        from routing.routers import FixedRouter
+        from routing.strategies import build_router
+        from serving.adapters.base import ModelConfig
+
+        local = MagicMock()
+        local.config = ModelConfig(
+            id="test-model",
+            name="test-model",
+            provider="local",
+            base_url="http://localhost:18000/v1",
+            endpoint_id="test-model:local-18000",
+            admission="nimbus",
+        )
+        cloud = MagicMock()
+        cloud.config = ModelConfig(
+            id="test-model",
+            name="test-model",
+            provider="cloud",
+            base_url="https://cloud.example/v1",
+            endpoint_id="test-model:cloud-api",
+            pricing={"prompt": "0.50", "completion": "1.50"},
+        )
+        fixed = FixedRouter()
+        fixed.register_route("test-model", [(local, 1.0), (cloud, 1.0)])
+        cloud_ttft = {"fixed_ms": 200.0, "per_input_token_ms": 0.05}
+
+        retired_nimbus = build_router(
+            "nimbus",
+            {
+                "cloud_ttft": cloud_ttft,
+                "routewise": {"prefix_cache_cost_adjustment_enabled": True},
+            },
+        )
+        retired_nimbus.attach_route_table(fixed, model_scope={"test-model"})
+        assert isinstance(retired_nimbus.cloud_routewise_router, RouteWiseRouter)
+        assert not hasattr(
+            retired_nimbus.cloud_routewise_router.config,
+            "prefix_cache_cost_adjustment_enabled",
+        )
+
+        # Keep empty mapping vs omitted semantics pinned alongside retired-key cleanup.
+        default_rw_nimbus = build_router("nimbus", {"cloud_ttft": cloud_ttft, "routewise": {}})
+        default_rw_nimbus.attach_route_table(fixed, model_scope={"test-model"})
+        assert isinstance(default_rw_nimbus.cloud_routewise_router, RouteWiseRouter)
+
+        fixed_cloud_nimbus = build_router("nimbus", {"cloud_ttft": cloud_ttft})
+        fixed_cloud_nimbus.attach_route_table(fixed, model_scope={"test-model"})
+        assert fixed_cloud_nimbus.cloud_routewise_router is None
+
+    @pytest.mark.asyncio
+    async def test_multi_turn_session_uses_cold_input_pricing_even_when_retired_flag_set(self):
+        from routing.completion_outcome import CompletionOutcome
+        from routing.protocols import RoutingRequestOptions
+        from routing.strategies import build_router
+        from serving.utils import context as req_ctx
+
+        cheap = _make_adapter(
+            prompt_price="0.30",
+            completion_price="1.00",
+            endpoint_id="test-model:cheap",
+        )
+        cheap.config.pricing["input_cache_reads"] = "0.10"
+        dear = _make_adapter(
+            prompt_price="0.60",
+            completion_price="1.00",
+            endpoint_id="test-model:dear",
+        )
+        dear.config.pricing["input_cache_reads"] = "0.36"
+
+        async def _ok(messages, **params):
+            return {"choices": [{"message": {"content": "ok"}}]}
+
+        cheap.chat_completion = _ok
+        dear.chat_completion = _ok
+
+        table = _FakeRouteTable()
+        table.add("test-model", [(cheap, 0.5), (dear, 0.5)])
+        router = build_router(
+            "routewise",
+            {
+                "budget_alpha": 0.0,
+                "db_bootstrap_enabled": False,
+                "decision_metadata_candidate_detail": True,
+                "random_seed": 7,
+                "prefix_cache_cost_adjustment_enabled": True,
+            },
+        )
+        router.attach_route_table(table)
+        now = time.time()
+        for _ in range(5):
+            router._latency_profiles["test-model:cheap"].record(now, 300.0)
+            router._latency_profiles["test-model:dear"].record(now, 100.0)
+
+        long_prefix = [{"role": "user", "content": "中文测试前缀内容 " * 600}]
+        with req_ctx.push(affinity_key="user-1"):
+            # Turn 1 explicitly runs on the dearer endpoint and records genuine
+            # progress, which under the removed prefix-cache estimator warmed
+            # ``dear`` and discounted its Turn 2 effective cost to $0.
+            first = await router.chat_completion(
+                "test-model",
+                long_prefix,
+                routing_options=RoutingRequestOptions(
+                    preferred_endpoint_id="test-model:dear",
+                    require_target=True,
+                ),
+                session_id="sess-1",
+                request_id="req-1",
+            )
+            assert first["_routing"]["routewise"]["selected_endpoint"] == "test-model:dear"
+            router.record_observation(
+                RoutingObservation(
+                    model_id="test-model",
+                    endpoint_id="test-model:dear",
+                    ttft_ms=100.0,
+                    total_latency_ms=200.0,
+                    token_count=100,
+                    prompt_tokens=3000,
+                    completion_tokens=100,
+                    success=True,
+                    outcome=CompletionOutcome.PROGRESS,
+                    request_id="req-1",
+                )
+            )
+            # Turn 2 lets the LP choose freely: even though dear's cached rate
+            # ($0.36/M) exceeds cheap's cold rate ($0.30/M), the removed estimator
+            # misrouted here; cold pricing must keep selecting cheap.
+            second = await router.chat_completion(
+                "test-model",
+                [*long_prefix, {"role": "user", "content": "追问一句"}],
+                session_id="sess-1",
+                request_id="req-2",
+            )
+
+        meta = second["_routing"]["routewise"]
+        assert meta["selected_endpoint"] == "test-model:cheap"
+        assert meta["candidate_costs_usd"]["test-model:dear"] == pytest.approx(
+            meta["candidate_request_costs_usd"]["test-model:dear"]
+        )
+        assert (
+            meta["candidate_costs_usd"]["test-model:cheap"]
+            < meta["candidate_costs_usd"]["test-model:dear"]
+        )
+        assert meta["candidate_cost_reasons"] == {
+            "test-model:cheap": "cold_api_cost",
+            "test-model:dear": "cold_api_cost",
+        }
+        assert "candidate_prefix_cache_discounts_usd" not in meta
+        assert "candidate_prefix_cache_expected_tokens" not in meta
+
+    @pytest.mark.asyncio
+    async def test_stream_cancellation_and_fallback_work_without_prefix_cache_state(self):
+        import json
+
+        import aiohttp
+
+        primary = _make_adapter(
+            prompt_price="0.20", completion_price="1.00", endpoint_id="test-model:p1"
+        )
+        backup = _make_adapter(
+            prompt_price="0.50", completion_price="1.00", endpoint_id="test-model:p2"
+        )
+
+        primary_calls = 0
+        backup_calls = 0
+
+        async def _fail_stream(messages, **params):
+            nonlocal primary_calls
+            primary_calls += 1
+            raise aiohttp.ClientConnectionError("upstream reset")
+            yield ""  # pragma: no cover
+
+        async def _ok_stream(messages, **params):
+            nonlocal backup_calls
+            backup_calls += 1
+            yield 'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'
+            yield 'data: {"choices":[{"delta":{"content":" there"}}]}\n\n'
+            yield "data: [DONE]\n\n"
+
+        primary.stream_chat_completion = _fail_stream
+        backup.stream_chat_completion = _ok_stream
+
+        table = _FakeRouteTable()
+        table.add("test-model", [(primary, 0.5), (backup, 0.5)])
+        router = RouteWiseRouter(
+            route_table=table,
+            config=RouteWiseConfig(budget_alpha=0.0, random_seed=0, fallback_mode="policy"),
+        )
+        now = time.time()
+        for _ in range(5):
+            router._latency_profiles["test-model:p1"].record(now, 200.0)
+            router._latency_profiles["test-model:p2"].record(now, 200.0)
+
+        # Fallback: primary is tried first, fails, and backup completes the stream.
+        chunks = [
+            chunk
+            async for chunk in router.stream_chat_completion(
+                "test-model", [{"role": "user", "content": "hello"}], session_id="s1"
+            )
+        ]
+        assert (primary_calls, backup_calls) == (1, 1)
+        assert any('"content":"hi"' in chunk for chunk in chunks)
+        assert any('"content":" there"' in chunk for chunk in chunks)
+        routing_frames = [
+            json.loads(chunk.removeprefix("data: "))["_routing"]
+            for chunk in chunks
+            if chunk.startswith("data: {") and '"_routing"' in chunk
+        ]
+        assert routing_frames[-1]["fallback"] is True
+        assert routing_frames[-1]["failed_attempts"][0]["endpoint_id"] == "test-model:p1"
+
+        # Early caller cancellation after an upstream content chunk closes the upstream stream.
+        upstream_started = asyncio.Event()
+        upstream_closed = asyncio.Event()
+
+        async def _slow_stream(messages, **params):
+            upstream_started.set()
+            try:
+                yield 'data: {"choices":[{"delta":{"content":"first-token"}}]}\n\n'
+                await asyncio.Event().wait()
+            finally:
+                upstream_closed.set()
+
+        primary.stream_chat_completion = _slow_stream
+        gen = router.stream_chat_completion(
+            "test-model", [{"role": "user", "content": "cancel me"}], session_id="s1"
+        )
+        lead_chunk = await gen.__anext__()
+        assert '"_routing"' in lead_chunk
+        payload_chunk = await gen.__anext__()
+        assert '"content":"first-token"' in payload_chunk
+        assert upstream_started.is_set()
+        await gen.aclose()
+        await asyncio.wait_for(upstream_closed.wait(), timeout=1.0)
+
+        # Hot route-table refresh remains clean.
+        router.refresh_route_table()
+        assert set(router._latency_profiles) == {"test-model:p1", "test-model:p2"}

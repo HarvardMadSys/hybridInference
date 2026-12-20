@@ -110,7 +110,7 @@ def test_the_one_checkpoint_look_ahead_decides_like_the_full_scan(seed):
         selected_endpoint = decision.metadata["selected_endpoint"]
         for checkpoint in checkpoints:
             now = time.time()
-            candidates, _ = router._build_candidates(
+            candidates = router._build_candidates(
                 "m", prompt_tokens=2000, predicted_output_tokens=512.0, envelope=None, now=now
             )
             kwargs = {
