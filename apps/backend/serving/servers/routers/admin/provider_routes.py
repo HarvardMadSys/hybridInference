@@ -101,6 +101,7 @@ from serving.servers.registry import (
     adapter_asks_for_stream_usage,
     parse_openrouter_kind,
 )
+from serving.servers.routers.admin._common import raw_route_entries as _raw_route_entries
 from serving.servers.routers.admin.reauthentication import (
     ask_then_confirm_administrator,
     confirm_administrator,
@@ -943,16 +944,6 @@ def _detach_model_router_strategy_override(
 
 def _is_canonical_model(model_id: str, route) -> bool:
     return bool(route.adapters) and route.adapters[0][0].config.id == model_id
-
-
-def _raw_route_entries(route) -> list[tuple[object, float, str]]:
-    raw_adapters = getattr(route, "raw_adapters", None)
-    if raw_adapters:
-        return list(raw_adapters)
-    return [
-        (adapter, float(weight), endpoint_id_for_adapter(adapter))
-        for adapter, weight in route.adapters
-    ]
 
 
 def _route_id_for_entry(adapter, endpoint_id: str) -> str:

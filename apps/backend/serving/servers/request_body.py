@@ -212,3 +212,35 @@ def json_body_schema(model: type[BaseModel]) -> dict[str, Any]:
             "content": {"application/json": {"schema": model.model_json_schema()}},
         }
     }
+
+
+async def read_bounded_body(request: Request, max_bytes: int) -> bytes | None:
+    """Read *request*'s raw body up to *max_bytes*, returning ``None`` if exceeded.
+
+    Checks the declared ``Content-Length`` header before streaming and stops as
+    soon as the running total passes *max_bytes*, so an oversized payload is
+    never buffered past the limit.
+
+    Args:
+        request: Incoming FastAPI request.
+        max_bytes: Maximum accepted body size in bytes.
+
+    Returns:
+        The raw body bytes, or ``None`` when the header is invalid or the body
+        exceeds *max_bytes*.
+    """
+    declared = request.headers.get("content-length")
+    if declared is not None:
+        try:
+            if int(declared) > max_bytes:
+                return None
+        except ValueError:
+            return None
+    chunks: list[bytes] = []
+    size = 0
+    async for chunk in request.stream():
+        size += len(chunk)
+        if size > max_bytes:
+            return None
+        chunks.append(chunk)
+    return b"".join(chunks)

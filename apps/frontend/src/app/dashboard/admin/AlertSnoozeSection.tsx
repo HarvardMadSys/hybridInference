@@ -5,6 +5,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useConfirmAction } from '@/components/features/admin/confirm/useConfirmAction';
 import { AlertSnoozeStatus, clearAlertSnooze, getAlertSnooze, snoozeAlerts } from '@/lib/api/admin';
 import { getErrorMessage } from '@/lib/utils/errors';
+import { formatUntil } from '@/lib/utils/formatTime';
 import {
   AdminLoading,
   AdminNotice,
@@ -27,15 +28,6 @@ function formatRemaining(seconds: number): string {
   if (h > 0) return m > 0 ? `${h}h ${m}m` : `${h}h`;
   if (m > 0) return `${m}m`;
   return `${seconds}s`;
-}
-
-function formatUntil(epochSeconds: number): string {
-  return new Date(epochSeconds * 1000).toLocaleString('en-US', {
-    month: 'short',
-    day: 'numeric',
-    hour: 'numeric',
-    minute: '2-digit',
-  });
 }
 
 interface AlertSnoozeSectionProps {

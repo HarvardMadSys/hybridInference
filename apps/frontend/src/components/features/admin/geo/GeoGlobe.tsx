@@ -16,6 +16,8 @@ import {
 } from './GlobeCanvas';
 import {
   deriveGeoMetricModel,
+  formatCompactCount as formatCount,
+  geoMetricUnit as metricUnit,
   hourOriginSummary,
   landPoints,
   openingRotation,
@@ -46,16 +48,6 @@ const RANGE_OPTIONS: { value: GeoRangeDays; label: string }[] = [
   { value: 14, label: '14d' },
   { value: 30, label: '30d' },
 ];
-
-function formatCount(value: number): string {
-  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
-  if (value >= 10_000) return `${(value / 1_000).toFixed(1)}k`;
-  return Math.round(value).toLocaleString('en-US');
-}
-
-function metricUnit(metric: GeoMetric): string {
-  return metric === 'tout' ? 'output tokens' : 'requests';
-}
 
 function hourHeadline(timestamp: string | undefined): string {
   const date = new Date(timestamp ?? '');

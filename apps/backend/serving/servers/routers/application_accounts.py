@@ -32,6 +32,10 @@ from serving.schemas_auth import API_KEY_NAME_MAX_LENGTH
 from serving.servers.auth import log_admin_action
 from serving.servers.deps import get_db_logger, get_operational_store
 from serving.servers.routers import user_routes
+from serving.servers.routers.key_authorization import (
+    NO_STORE_HEADERS as _NO_STORE,
+    oauth_token_error as _error,
+)
 from serving.setup_state import refresh_setup_state
 from serving.utils.application_accounts import (
     account_applications,
@@ -58,20 +62,6 @@ _INVALID_REQUEST = "Send a handle of 32 to 128 URL-safe characters."
 _UNAVAILABLE = "This account may not create API keys."
 _RATE_LIMITED = "Too many failed requests from this address. Try again later."
 _ACCOUNT_LIMIT = "This application made as many accounts this hour as it may. Try again later."
-
-#: A response that carries a key must never be stored on the way.
-_NO_STORE = {"Cache-Control": "no-store", "Pragma": "no-cache"}
-
-
-def _error(
-    status_code: int, error: str, description: str, headers: dict[str, str] | None = None
-) -> HTTPException:
-    """An error in OAuth's token-endpoint shape (RFC 6749 section 5.2)."""
-    return HTTPException(
-        status_code=status_code,
-        detail={"error": error, "error_description": description},
-        headers={**_NO_STORE, **(headers or {})},
-    )
 
 
 class ApplicationAccountRequest(BaseModel):

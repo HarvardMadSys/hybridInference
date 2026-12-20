@@ -13,6 +13,7 @@ from typing import Any
 
 from fastapi import HTTPException
 
+from routing.endpoints import endpoint_id_for_adapter
 from serving.schemas_admin import AdminHistogramBucket
 
 
@@ -270,3 +271,14 @@ def request_source_is_batch(source: str | None) -> bool | None:
     if not predicate:
         return None
     return predicate == REQUEST_SOURCE_FILTERS["batch"]
+
+
+def raw_route_entries(route: Any) -> list[tuple[Any, float, str]]:
+    """Return ``(adapter, weight, endpoint_id)`` tuples for *route* before runtime filters."""
+    raw_adapters = getattr(route, "raw_adapters", None)
+    if raw_adapters:
+        return list(raw_adapters)
+    return [
+        (adapter, float(weight), endpoint_id_for_adapter(adapter))
+        for adapter, weight in route.adapters
+    ]

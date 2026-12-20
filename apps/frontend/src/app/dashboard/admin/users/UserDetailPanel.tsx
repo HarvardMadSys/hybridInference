@@ -12,6 +12,7 @@ import { useSpendAdminSso } from '@/components/features/admin/confirm/adminSsoRe
 import type { ConfirmAction } from '@/components/features/admin/confirm/useConfirmAction';
 import { useMoney } from '@/lib/hooks/useMoney';
 import { moneyAmount, moneyCurrency } from '@/lib/utils/money';
+import { relTime } from '@/lib/utils/formatTime';
 import { hasRole } from '@/components/providers/AuthProvider';
 import { Select } from '@/components/ui/Select';
 import {
@@ -49,18 +50,7 @@ const ROLE_OPTIONS = (['free', 'pro', 'internal', 'admin'] as const).map((role) 
   label: TIER_LABELS[role],
 }));
 
-export function relTime(s: string | null): string {
-  if (!s) return 'Never';
-  const ms = Date.now() - new Date(s).getTime();
-  const m = Math.floor(ms / 60000);
-  if (m < 1) return 'just now';
-  if (m < 60) return `${m}m ago`;
-  const h = Math.floor(m / 60);
-  if (h < 24) return `${h}h ago`;
-  const d = Math.floor(h / 24);
-  if (d < 30) return `${d}d ago`;
-  return new Date(s).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-}
+export { relTime };
 
 function shortDate(s: string | null): string {
   if (!s) return '—';

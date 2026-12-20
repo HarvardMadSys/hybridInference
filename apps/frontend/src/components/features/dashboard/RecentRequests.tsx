@@ -12,19 +12,7 @@ import { useT, type Translate } from '@/components/providers/useT';
 import { useFormatter, type Formatter } from '@/lib/i18n/useFormatter';
 import { fill } from '@/lib/utils/interpolate';
 import { Select } from '@/components/ui/Select';
-
-/** A human label for an internal provider/adapter key. */
-function adapterLabel(provider: string): string {
-  const labels: Record<string, string> = {
-    openai_compat: 'OpenAI-compatible',
-    router: 'Gateway router',
-    anthropic: 'Anthropic',
-    openrouter: 'OpenRouter',
-    gemini: 'Gemini',
-    claude: 'Claude',
-  };
-  return labels[provider] ?? provider;
-}
+import { adapterLabel } from '@/lib/utils/adapterLabel';
 
 const PAGE_SIZE = 20;
 

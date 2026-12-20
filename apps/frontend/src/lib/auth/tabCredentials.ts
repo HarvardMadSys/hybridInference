@@ -19,24 +19,15 @@
  * channel of its own because that one's listeners act on what they hear.
  */
 
+import { createLazyBroadcastChannel } from './broadcastChannel';
+
 const CHANNEL = 'hybridinference:tab-credentials';
 
 // One channel object per document, opened by the first call below and never
 // closed: a document that runs the counter holds it for as long as it lasts.
 // No object hears its own messages, and a document either holds the channel or
 // announces on it, never both.
-let channel: BroadcastChannel | null | undefined;
-
-function documentChannel(): BroadcastChannel | null {
-  if (channel === undefined) {
-    try {
-      channel = typeof BroadcastChannel === 'undefined' ? null : new BroadcastChannel(CHANNEL);
-    } catch {
-      channel = null;
-    }
-  }
-  return channel;
-}
+const documentChannel = createLazyBroadcastChannel(CHANNEL);
 
 /** Hold the channel open for the rest of this document's life. */
 export function holdCredentialChannel(): void {

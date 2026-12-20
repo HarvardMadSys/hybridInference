@@ -31,7 +31,11 @@ from serving.utils.tokens import (
     estimate_text_tokens,
 )
 
-from .base import BaseAdapter, UsageInfo
+from .base import (
+    BaseAdapter,
+    UsageInfo,
+    key_pool_provider_label as _key_pool_provider_label,
+)
 from .dispatch_watch import report_first_token, report_hidden_reasoning, report_withheld_output
 from .engine_admission import admission_headers
 from .key_pool import (
@@ -534,37 +538,6 @@ def _pool_affinity_key() -> str | None:
     if "affinity_key" in ctx:
         return ctx["affinity_key"]
     return ctx.get("auth_key_hash") or "_anon"
-
-
-def _key_pool_provider_label(config: Any) -> str:
-    """Return a stable operator-facing provider label for key-pool errors/logs."""
-    provider = getattr(config, "provider", None)
-    if isinstance(provider, str) and provider.strip():
-        return provider.strip()
-
-    metadata = getattr(config, "route_metadata", None)
-    if isinstance(metadata, dict):
-        for key in ("key_provider", "upstream_provider", "route_provider", "provider"):
-            value = metadata.get(key)
-            if isinstance(value, str) and value.strip():
-                return value.strip()
-
-    base_url = getattr(config, "base_url", None)
-    if isinstance(base_url, str) and base_url.strip():
-        try:
-            host = (urlsplit(base_url).hostname or "").lower()
-        except ValueError:
-            host = ""
-        for known in ("openrouter", "featherless", "chutes", "minimax", "ollama"):
-            if known in host:
-                return known
-        if host:
-            return host
-
-    endpoint_id = getattr(config, "endpoint_id", None)
-    if isinstance(endpoint_id, str) and endpoint_id.strip():
-        return endpoint_id.strip()
-    return "unknown"
 
 
 def unpack_first_choice(

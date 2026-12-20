@@ -1,7 +1,8 @@
 'use client';
 
-import { useEffect, useMemo, useRef } from 'react';
+import { useMemo, useRef } from 'react';
 import type { GeoAnalyticsResponse } from '@/lib/api/admin';
+import { useDialogFocusTrap } from '@/lib/hooks/useDialogFocusTrap';
 import { buildColumnIndex, type GeoMetricModel } from './geoMath';
 
 function windowLabel(data: GeoAnalyticsResponse): string {
@@ -32,44 +33,16 @@ export function DataDetailsDialog({
 }) {
   const closeRef = useRef<HTMLButtonElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
-  const restoreFocusRef = useRef<HTMLElement | null>(null);
 
   // Focus moves in exactly once per open (never re-stolen by parent re-renders)
   // and returns to the trigger when the dialog closes.
-  useEffect(() => {
-    if (!open) return;
-    restoreFocusRef.current =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    closeRef.current?.focus();
-    return () => restoreFocusRef.current?.focus();
-  }, [open]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (event: globalThis.KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        onClose();
-        return;
-      }
-      if (event.key !== 'Tab') return;
-      const container = containerRef.current;
-      if (!container) return;
-      const focusables = container.querySelectorAll<HTMLElement>('a[href], button:not([disabled])');
-      if (focusables.length === 0) return;
-      const first = focusables[0];
-      const last = focusables[focusables.length - 1];
-      const active = document.activeElement;
-      if (event.shiftKey && (active === first || !container.contains(active))) {
-        event.preventDefault();
-        last.focus();
-      } else if (!event.shiftKey && active === last) {
-        event.preventDefault();
-        first.focus();
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose, open]);
+  useDialogFocusTrap({
+    containerRef,
+    open,
+    focusableSelector: 'a[href], button:not([disabled])',
+    getInitialFocus: () => closeRef.current,
+    onEscape: onClose,
+  });
 
   const totals = useMemo(() => {
     const bucketIndex = buildColumnIndex(data.bucket_cols);

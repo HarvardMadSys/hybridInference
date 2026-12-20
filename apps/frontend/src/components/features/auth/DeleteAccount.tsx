@@ -1,10 +1,11 @@
 'use client';
 
-import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
+import { useId, useRef, useState, type FormEvent } from 'react';
 import toast from 'react-hot-toast';
 import { useAuth } from '@/components/providers';
 import type { AuthUser } from '@/components/providers/AuthProvider';
 import { useSiteConfig } from '@/components/providers/SiteConfigProvider';
+import { useDialogFocusTrap } from '@/lib/hooks/useDialogFocusTrap';
 import { getErrorMessage } from '@/lib/utils/errors';
 import { userAccountLabel } from '@/lib/utils/userLabel';
 import { isCompleteCode, OwnerPhoneCode } from './OwnerPhoneCode';
@@ -167,47 +168,13 @@ function DeleteAccountDialog({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // The key handler is installed once; these keep it reading the latest values.
-  const busyRef = useRef(busy);
-  const onCloseRef = useRef(onClose);
-  useEffect(() => {
-    busyRef.current = busy;
-    onCloseRef.current = onClose;
+  useDialogFocusTrap({
+    containerRef,
+    escapeDisabled: busy,
+    focusableSelector: 'button:not([disabled]), input:not([disabled]), iframe',
+    getInitialFocus: () => confirmRef.current,
+    onEscape: onClose,
   });
-
-  useEffect(() => {
-    const restore = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    confirmRef.current?.focus();
-    return () => restore?.focus();
-  }, []);
-
-  useEffect(() => {
-    const onKey = (event: globalThis.KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        if (!busyRef.current) onCloseRef.current();
-        return;
-      }
-      if (event.key !== 'Tab') return;
-      const container = containerRef.current;
-      if (!container) return;
-      const focusables = container.querySelectorAll<HTMLElement>(
-        'button:not([disabled]), input:not([disabled]), iframe',
-      );
-      if (focusables.length === 0) return;
-      const first = focusables[0];
-      const last = focusables[focusables.length - 1];
-      const active = document.activeElement;
-      if (event.shiftKey && (active === first || !container.contains(active))) {
-        event.preventDefault();
-        last.focus();
-      } else if (!event.shiftKey && active === last) {
-        event.preventDefault();
-        first.focus();
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, []);
 
   const matches = confirmationMatches(typed, identifier);
   const proven = reauth
