@@ -54,8 +54,9 @@ Upstream
 
 Router
 : The per-model logic, set with `router`, that picks each request's route.
-  `fixed` (the default) picks by weight and falls back to the others;
-  `routewise` trades latency against cost.
+  `fixed` (the default) picks by weight and falls back to other routes.
+  `routewise` balances latency and cost. `nimbus` checks whether a local
+  engine can serve the request in time and sends overflow to cloud routes.
 
 Weight
 : A route's share of traffic under `fixed`. Weight `0` keeps a route

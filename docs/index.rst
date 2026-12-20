@@ -55,10 +55,14 @@ About the project
 HybridInference is developed by the `Harvard MadSys Lab
 <https://juncheng.seas.harvard.edu/>`_ at the Harvard John A. Paulson School of
 Engineering and Applied Sciences under the `MIT license
-<https://github.com/HarvardMadSys/hybridInference/blob/main/LICENSE>`_. Its
-RouteWise router, the subject of the lab's EuroSys '27 paper, ships separately
-as the MIT-licensed `llm-routewise <https://github.com/HarvardMadSys/RouteWise>`_
-library, with this gateway as its production reference integration.
+<https://github.com/HarvardMadSys/hybridInference/blob/main/LICENSE>`_.
+
+The gateway integrates two MIT-licensed libraries you can also use independently.
+
+- `RouteWise <https://github.com/HarvardMadSys/RouteWise>`_ (EuroSys '27)
+  selects a provider for each request based on price and measured latency.
+- `Nimbus <https://github.com/HarvardMadSys/Nimbus>`_ decides which requests
+  your GPUs can serve within your latency targets and when to start them.
 
 The source and `contributors
 <https://github.com/HarvardMadSys/hybridInference/graphs/contributors>`_ are at

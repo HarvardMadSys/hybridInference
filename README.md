@@ -11,8 +11,8 @@
 <p align="center">
 <a href="https://demo.hybridinference.org/"><b>Live Demo</b></a> |
 <a href="https://doc.hybridinference.org/"><b>Documentation</b></a> |
-<a href="https://arxiv.org/abs/2612.26123"><b>Nimbus</b></a> |
-<a href="#routewise"><b>RouteWise (EuroSys '27)</b></a> |
+<a href="https://github.com/HarvardMadSys/RouteWise"><b>RouteWise (EuroSys '27)</b></a> |
+<a href="https://github.com/HarvardMadSys/Nimbus"><b>Nimbus</b></a> |
 <a href="https://join.slack.com/t/hybridinference/shared_invite/zt-4a6csrbu8-JgrTHo_CgcK6G0FnejGwfw"><b>Join Slack</b></a>
 </p>
 
@@ -26,16 +26,17 @@ service.
 
 ## Why HybridInference
 
-- **Cost-aware routing.** [RouteWise](ROUTING.md#start-routewise), introduced in
-  our EuroSys '27 paper, selects a provider for each request based on price and
-  observed time-to-first-token (TTFT). A single knob controls your spending
-  budget. When a request risks missing its latency target, RouteWise can hedge
-  it with a backup provider.
+- **Cost-aware routing.** [RouteWise](https://github.com/HarvardMadSys/RouteWise),
+  introduced in our [EuroSys '27 paper](#routewise), selects a provider for
+  each request based on price and observed time to first token (TTFT). A
+  single knob controls your spending budget. When a request risks missing its
+  latency target, RouteWise can hedge it with a backup provider.
 
-- **Local GPUs first, cloud on demand.** [Nimbus](https://arxiv.org/abs/2612.26123)
-  runs alongside your inference engine. [Enable Nimbus](ROUTING.md#enable-nimbus)
-  to offload requests to the cloud when its calibrated timing model predicts
-  that local GPUs would miss the latency target.
+- **Local GPUs first, cloud on demand.** [Nimbus](https://github.com/HarvardMadSys/Nimbus)
+  uses a calibrated timing model of your inference engine to decide which
+  requests to run locally and when to start them. The gateway can offload
+  requests to the cloud to meet your targets for TTFT and time per output
+  token (TPOT).
 
 - **Flexible routing.** Route requests across local and cloud
   providers with weighted traffic splits, health-aware failover, and
@@ -163,16 +164,14 @@ curl localhost:8080/v1/chat/completions \
 
 ## Hybrid Routing
 
-The Quickstart uses the default `fixed` router, which splits traffic by the
-weights you choose. [ROUTING.md](ROUTING.md) turns on the two routers that
-decide request by request between your GPUs and the cloud:
+The Quickstart uses `fixed` to split traffic by weight. You can also choose
+a router per model.
 
-- **[Start RouteWise](ROUTING.md#start-routewise)**: a runnable demo in which
-  RouteWise picks between a cheap, slow provider and a fast, expensive one, and
-  how to use it for a real model.
-- **[Enable Nimbus](ROUTING.md#enable-nimbus)**: put an admission process in
-  front of your engine, give the model `router: nimbus`, and send what the
-  engine declines to the cloud.
+- **[Start RouteWise](ROUTING.md#start-routewise)** to try cost-aware routing
+  with two simulated providers, then connect your own.
+- **[Enable Nimbus](ROUTING.md#enable-nimbus)** to check whether your GPUs
+  can serve each request in time. For requests sent to the cloud, the gateway
+  uses `fixed` by default or RouteWise if you enable it.
 
 ## Documentation
 

@@ -171,18 +171,35 @@ msgid ""
 "HybridInference is developed by the `Harvard MadSys Lab "
 "<https://juncheng.seas.harvard.edu/>`_ at the Harvard John A. Paulson "
 "School of Engineering and Applied Sciences under the `MIT license "
-"<https://github.com/HarvardMadSys/hybridInference/blob/main/LICENSE>`_. "
-"Its RouteWise router, the subject of the lab's EuroSys '27 paper, ships "
-"separately as the MIT-licensed `llm-routewise "
-"<https://github.com/HarvardMadSys/RouteWise>`_ library, with this gateway"
-" as its production reference integration."
+"<https://github.com/HarvardMadSys/hybridInference/blob/main/LICENSE>`_."
 msgstr ""
 "HybridInference 由哈佛大学 John A. Paulson 工程与应用科学学院的 `Harvard MadSys Lab "
 "<https://juncheng.seas.harvard.edu/>`_ 开发，以 `MIT 许可证 "
 "<https://github.com/HarvardMadSys/hybridInference/blob/main/LICENSE>`_ "
-"发布。它的 RouteWise router 是该实验室 EuroSys '27 论文的研究内容，作为采用 MIT 许可的 `llm-"
-"routewise <https://github.com/HarvardMadSys/RouteWise>`_ "
-"库单独发布，本网关是它在生产环境中的参考集成。"
+"发布。"
+
+#: ../index.rst:60
+msgid ""
+"The gateway integrates two MIT-licensed libraries you can also use "
+"independently."
+msgstr "网关集成了两个采用 MIT 许可证的开源库，两者都可以独立使用。"
+
+#: ../index.rst:62
+msgid ""
+"`RouteWise <https://github.com/HarvardMadSys/RouteWise>`_ (EuroSys '27) "
+"selects a provider for each request based on price and measured latency."
+msgstr ""
+"`RouteWise <https://github.com/HarvardMadSys/RouteWise>`_ (EuroSys '27) "
+"根据价格和实测延迟，为每个请求选择服务提供商。"
+
+#: ../index.rst:64
+msgid ""
+"`Nimbus <https://github.com/HarvardMadSys/Nimbus>`_ decides which "
+"requests your GPUs can serve within your latency targets and when to "
+"start them."
+msgstr ""
+"`Nimbus <https://github.com/HarvardMadSys/Nimbus>`_ 判断本地 GPU "
+"能在目标延迟内处理哪些请求，并决定何时开始处理。"
 
 #: ../index.rst:63
 msgid ""
