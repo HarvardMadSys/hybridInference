@@ -67,17 +67,36 @@ _PO_ENTRY = re.compile(rf"((?:#[^\n]*\n)*)msgid ((?:{_PO_STRING}\n)+)msgstr ((?:
 # `<div itemprop="articleBody".*?</div>` stops at the first nested close, which
 # on these pages is a few hundred lines in — it silently compared about a
 # twelfth of each page and passed everything.
-_BODY_START = 'itemprop="articleBody"'
-_BODY_END = "<footer"
+_ARTICLE_START_MARKERS = (
+    '<article class="yue',
+    '<article role="main" id="furo-main-content">',
+)
+_ARTICLE_TAG = re.compile(r"<(/?)article(?:\s|>)", re.I)
+_RTD_BODY_START = 'itemprop="articleBody"'
+_RTD_BODY_END = "<footer"
+
+
+def _slice_balanced_article(text: str, start: int) -> str:
+    """Slice from an opening ``<article>`` tag to its matching ``</article>``."""
+    depth = 0
+    for match in _ARTICLE_TAG.finditer(text, start):
+        depth += -1 if match.group(1) else 1
+        if depth == 0:
+            return text[start : match.start()]
+    return text[start:]
 
 
 def _body(text: str) -> str:
     """Return the article body, or the whole document when the theme changes."""
-    start = text.find(_BODY_START)
-    if start < 0:
-        return text
-    end = text.find(_BODY_END, start)
-    return text[start:end] if end > start else text[start:]
+    for start_marker in _ARTICLE_START_MARKERS:
+        start = text.find(start_marker)
+        if start >= 0:
+            return _slice_balanced_article(text, start)
+    start = text.find(_RTD_BODY_START)
+    if start >= 0:
+        end = text.find(_RTD_BODY_END, start)
+        return text[start:end] if end > start else text[start:]
+    return text
 
 
 _TAGS = re.compile(r"<(code|strong|em|a|li|table|h1|h2|h3)[ >]")
