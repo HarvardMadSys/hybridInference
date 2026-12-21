@@ -408,7 +408,6 @@ class TestProviderQuotasRoute:
         op_store.get_setting = AsyncMock(return_value=None)
         services = AppServices(
             router=MagicMock(),
-            db_logger=None,
             operational_store=op_store,
             routing_manager=None,
         )

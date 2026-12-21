@@ -72,7 +72,7 @@ def pg_dsn() -> str:
 
 
 @pytest_asyncio.fixture
-async def db_logger(pg_dsn: str, request: pytest.FixtureRequest) -> AsyncGenerator[Any, None]:
+async def db_pools(pg_dsn: str, request: pytest.FixtureRequest) -> AsyncGenerator[Any, None]:
     """A pool scoped to a private schema holding a fresh ``api_logs``.
 
     Schema-per-test rather than TRUNCATE: CI runs several files against one
@@ -163,9 +163,9 @@ async def _seed(conn: asyncpg.Connection) -> None:
 
 
 @pytest_asyncio.fixture
-async def client(db_logger: Any) -> AsyncGenerator[AsyncClient, None]:
+async def client(db_pools: Any) -> AsyncGenerator[AsyncClient, None]:
     app = FastAPI(title="Admin Client Disconnect Postgres Test")
-    app.state.services = AppServices(router=FixedRouter(), db_logger=db_logger)  # type: ignore[attr-defined]
+    app.state.services = AppServices(router=FixedRouter(), db_pools=db_pools)  # type: ignore[attr-defined]
     app.dependency_overrides[verify_admin_access] = lambda: "admin-1"
     app.include_router(admin.router)
     transport = ASGITransport(app=app)

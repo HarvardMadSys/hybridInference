@@ -666,7 +666,7 @@ async def routed(monkeypatch, proxy):
             operational_store=store,  # type: ignore[arg-type]
             batch_route_resolver=router.batch_route_resolver,
             lab_machine_resolver=resolver,
-            db_logger=MagicMock(),
+            db_pools=MagicMock(),
             log_store=MagicMock(),
         )
         app = FastAPI()

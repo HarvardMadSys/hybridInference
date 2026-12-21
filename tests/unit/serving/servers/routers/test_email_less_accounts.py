@@ -131,7 +131,7 @@ def op_store(users: dict[str, dict[str, Any]]) -> MagicMock:
 
 
 @pytest.fixture
-def db_logger() -> MagicMock:
+def db_pools() -> MagicMock:
     conn = MagicMock()
     conn.fetchrow = AsyncMock(return_value={"email": None})
     acquire_cm = MagicMock()
@@ -144,13 +144,13 @@ def db_logger() -> MagicMock:
 
 
 @pytest.fixture
-async def client(op_store: MagicMock, db_logger: MagicMock, monkeypatch):
+async def client(op_store: MagicMock, db_pools: MagicMock, monkeypatch):
     log_store = MagicMock()
     log_store.get_user_detail_usage = AsyncMock(return_value={})
     app = FastAPI()
     app.state.services = AppServices(
         router=MagicMock(),
-        db_logger=db_logger,
+        db_pools=db_pools,
         operational_store=op_store,
         log_store=log_store,
         routing_manager=None,
@@ -346,7 +346,7 @@ class TestAdminEndpoints:
         assert resp.status_code == 200, resp.text
         assert op_store.approve_user.await_args.kwargs["admin_id"] == "admin"
 
-    async def test_broadcast_test_send_without_an_email(self, client, db_logger, monkeypatch):
+    async def test_broadcast_test_send_without_an_email(self, client, db_pools, monkeypatch):
         sent = MagicMock()
         monkeypatch.setattr("serving.servers.routers.admin.broadcast.deliver_email", sent)
 
@@ -365,7 +365,7 @@ class TestAdminEndpoints:
         assert resp.status_code == 400
         assert "no email address" in resp.json()["detail"]
         sent.assert_not_called()
-        sql, user_id = db_logger.conn.fetchrow.await_args.args
+        sql, user_id = db_pools.conn.fetchrow.await_args.args
         assert "WHERE id = $1" in sql
         assert user_id == ADMIN_ID
 

@@ -129,9 +129,9 @@ async def test_a_used_link_of_an_unverified_account_is_verified_only_on_request(
     auth_app_client, auth_backend, clean_auth_tables, deployment, mailbox
 ):
     """A link marked used whose account is not verified is repaired, but not by a look."""
-    op_store, _, db_logger, _ = auth_backend
+    op_store, _, db_pools, _ = auth_backend
     user_id, token = await _signed_up(auth_app_client, mailbox)
-    async with db_logger.pool.acquire() as conn:
+    async with db_pools.pool.acquire() as conn:
         await conn.execute(
             "UPDATE email_verification_tokens SET used_at = NOW() WHERE token = $1",
             hash_link_token(token),
@@ -152,12 +152,12 @@ async def test_a_used_link_of_an_unverified_account_is_verified_only_on_request(
 async def test_a_dead_link_is_refused_by_the_page_as_by_the_link(
     auth_app_client, auth_backend, clean_auth_tables, deployment, mailbox
 ):
-    _, _, db_logger, _ = auth_backend
+    _, _, db_pools, _ = auth_backend
     _, token = await _signed_up(auth_app_client, mailbox)
     unknown = await auth_app_client.post(
         "/auth/verify-email/preview", json={"token": "not-a-link-anyone-was-sent"}
     )
-    async with db_logger.pool.acquire() as conn:
+    async with db_pools.pool.acquire() as conn:
         await conn.execute(
             "UPDATE email_verification_tokens SET expires_at = $2 WHERE token = $1",
             hash_link_token(token),

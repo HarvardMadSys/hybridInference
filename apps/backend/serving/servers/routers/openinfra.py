@@ -67,7 +67,7 @@ from serving.openinfra.store import (
     history_points,
 )
 from serving.openinfra.wire import IngestError, parse_snapshot
-from serving.servers.deps import get_db_logger
+from serving.servers.deps import get_db_pool
 from serving.servers.request_body import read_bounded_body
 from serving.servers.routers.internal_auth import error, refuse_blocked_source
 from serving.utils import shared_secrets
@@ -168,8 +168,8 @@ def clear_caches() -> None:
     _KNOWN_ENGINES.clear()
 
 
-def _published_pool(db: Any) -> Any:
-    """The database pool behind a public read, or the refusal.
+def _require_published(pool: Any) -> None:
+    """Check that the distribution publishes OpenInfra and its database is ready.
 
     Raises:
         HTTPException: 404 unless the distribution publishes OpenInfra, 503
@@ -177,9 +177,8 @@ def _published_pool(db: Any) -> Any:
     """
     if not config.published():
         raise HTTPException(status_code=404, detail="Not Found")
-    if not db or not db.pool:
+    if pool is None:
         raise HTTPException(status_code=503, detail=_UNAVAILABLE)
-    return db.pool
 
 
 def _render(document: dict[str, Any]) -> bytes:
@@ -201,9 +200,9 @@ async def _read(conn: Any, build: Any) -> bytes:
 
 
 @router.get("/public-openinfra")
-async def get_dashboard(db=Depends(get_db_logger)) -> Response:
+async def get_dashboard(pool=Depends(get_db_pool)) -> Response:
     """The current state of the fleet, its served totals and recent requests."""
-    pool = _published_pool(db)
+    _require_published(pool)
     retired, order = config.retired_engines(), config.engine_order()
 
     async def compute() -> bytes:
@@ -332,13 +331,13 @@ async def get_history(
     grain: str | None = Query(None),
     node: str = Query(""),
     password: str | None = Header(None, alias=PASSWORD_HEADER),
-    db=Depends(get_db_logger),
+    pool=Depends(get_db_pool),
 ) -> Response:
     """Time series for every host, GPU and engine (or one host's) over the last *hours*.
 
     One point per *grain* seconds, or at the window's own spacing without it.
     """
-    pool = _published_pool(db)
+    _require_published(pool)
     if len(node) > MAX_NODE_ID_LENGTH:
         raise HTTPException(status_code=400, detail="node is too long")
     window = history_hours(hours)
@@ -393,14 +392,14 @@ async def _load_known_engines(pool: Any) -> Mapping[str, str]:
 
 
 @router.get("/public-openinfra/requests")
-async def get_requests(engine: str = Query(...), db=Depends(get_db_logger)) -> Response:
+async def get_requests(engine: str = Query(...), pool=Depends(get_db_pool)) -> Response:
     """Every request event kept for one *engine*, newest first: shape and latency, no content.
 
     *engine* is the id the dashboard lists the engine under: its alias, when
     its stored id looks like an address, which is resolved here and never
     accepted in its place.
     """
-    pool = _published_pool(db)
+    _require_published(pool)
     if len(engine) > MAX_NODE_ID_LENGTH:
         raise HTTPException(status_code=400, detail="engine is too long")
     retired = config.retired_engines()
@@ -464,9 +463,9 @@ async def require_ingest_token(
 
 
 @router.post("/internal/openinfra/ingest", dependencies=[Depends(require_ingest_token)])
-async def ingest(request: Request, db=Depends(get_db_logger)) -> dict[str, Any]:
+async def ingest(request: Request, pool=Depends(get_db_pool)) -> dict[str, Any]:
     """Store one host's snapshot; the counts of GPU and engine rows it wrote."""
-    if not db or not db.pool:
+    if pool is None:
         raise error(status.HTTP_503_SERVICE_UNAVAILABLE, "unavailable", _UNAVAILABLE)
     try:
         body = await asyncio.wait_for(
@@ -494,7 +493,7 @@ async def ingest(request: Request, db=Depends(get_db_logger)) -> dict[str, Any]:
     except IngestError as exc:
         raise error(status.HTTP_400_BAD_REQUEST, "invalid_request", str(exc)) from None
     try:
-        async with db.pool.acquire() as conn:
+        async with pool.acquire() as conn:
             await write.apply(conn)
     except Exception:
         logger.warning("openinfra ingest failed", exc_info=True)

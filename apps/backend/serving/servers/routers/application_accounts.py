@@ -30,7 +30,7 @@ from serving.exceptions import (
 from serving.reserved_models import SECRET_HEADER, application_secret_matches
 from serving.schemas_auth import API_KEY_NAME_MAX_LENGTH
 from serving.servers.auth import log_admin_action
-from serving.servers.deps import get_db_logger, get_operational_store
+from serving.servers.deps import get_operational_store
 from serving.servers.routers import user_routes
 from serving.servers.routers.key_authorization import (
     NO_STORE_HEADERS as _NO_STORE,
@@ -81,7 +81,6 @@ async def application_account_key(
     request: Request,
     response: Response,
     store=Depends(get_operational_store),
-    db_logger=Depends(get_db_logger),
 ) -> dict[str, str]:
     """Answer an API key on the account an application's handle stands for.
 
@@ -97,7 +96,6 @@ async def application_account_key(
         request: The incoming request, for the secret and the client address.
         response: The outgoing response, for its cache headers.
         store: Operational store.
-        db_logger: Audit log writer.
 
     Returns:
         ``key``, the full API key.
@@ -202,7 +200,7 @@ async def application_account_key(
         extra={"user_id": user["id"], "key_prefix": issued.key_prefix, "made": made},
     )
     await log_admin_action(
-        db_logger,
+        store,
         action="create_key",
         details={
             "actor": "application_account",

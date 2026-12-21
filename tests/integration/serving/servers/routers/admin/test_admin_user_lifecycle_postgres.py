@@ -34,11 +34,11 @@ ADMIN = {"Authorization": "Bearer test-admin-token-of-at-least-32-chars"}
 async def gateway(auth_backend, monkeypatch):
     """The admin routes and one key-authenticated route over the real stores."""
     monkeypatch.setenv("USER_AUTH_ENABLED", "1")
-    operational_store, log_store, db_logger, _ = auth_backend
+    operational_store, log_store, db_pools, _ = auth_backend
     app = FastAPI()
     app.state.services = AppServices(  # type: ignore[attr-defined]
         router=FixedRouter(),
-        db_logger=db_logger,
+        db_pools=db_pools,
         operational_store=operational_store,
         log_store=log_store,
         routing_manager=None,
@@ -51,7 +51,7 @@ async def gateway(auth_backend, monkeypatch):
         return {"user_id": user_ctx["user_id"]}
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        yield client, operational_store, db_logger.pool
+        yield client, operational_store, db_pools.pool
 
 
 def _key(user: dict[str, Any]) -> dict[str, str]:

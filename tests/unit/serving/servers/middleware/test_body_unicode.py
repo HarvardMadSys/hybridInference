@@ -331,7 +331,6 @@ def client() -> TestClient:
     accounts.record_login_event = AsyncMock()
     app.state.services = AppServices(
         router=FixedRouter(),
-        db_logger=None,
         log_store=None,
         runtime_settings=settings,
         operational_store=accounts,

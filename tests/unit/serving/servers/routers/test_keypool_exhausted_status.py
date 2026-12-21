@@ -89,7 +89,7 @@ def _emptied_route(model: str) -> OpenAICompatAdapter:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True], ids=["plain", "streamed"])
 async def test_chat_completions_with_no_key_configured_answer_503(
-    monkeypatch, mock_db_logger, mock_log_store, stream
+    monkeypatch, mock_db_pools, mock_log_store, stream
 ):
     from serving.config.settings import get_settings
     from serving.servers.deps import AppServices
@@ -104,7 +104,7 @@ async def test_chat_completions_with_no_key_configured_answer_503(
     router.register_route("glm-test", [(adapter, 1.0)])
     app = FastAPI()
     app.state.services = AppServices(
-        router=router, db_logger=mock_db_logger, log_store=mock_log_store
+        router=router, db_pools=mock_db_pools, log_store=mock_log_store
     )
     install_error_handlers(app)
     app.include_router(completions.router)

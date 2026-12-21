@@ -22,7 +22,7 @@ from typing import Any
 from fastapi import APIRouter, Depends
 
 from serving.schemas_admin import PublicSiteUpdate, PublicSiteUpdatesResponse
-from serving.servers.deps import get_db_logger
+from serving.servers.deps import get_db_pool
 from serving.utils.single_flight import SingleFlightCache
 
 logger = logging.getLogger(__name__)
@@ -59,7 +59,7 @@ def _row_to_public(row) -> PublicSiteUpdate:
 
 @router.get("/site-updates", response_model=PublicSiteUpdatesResponse)
 async def get_public_site_updates(
-    db=Depends(get_db_logger),
+    pool=Depends(get_db_pool),
 ) -> PublicSiteUpdatesResponse:
     """Return the active banner and published update feed for the homepage.
 
@@ -67,14 +67,13 @@ async def get_public_site_updates(
     empty payload rather than an error, so a transient DB outage never
     breaks the public landing page.
     """
-    if not db or not db.pool:
+    if pool is None:
         return _EMPTY
 
     # A live but unreachable DB (network partition, overload) raises on
     # acquire()/fetch — catch it so a transient outage degrades to an empty
     # payload rather than 500-ing the public landing page. A failure is not
     # kept: the next caller reads again.
-    pool = db.pool
     try:
         return await _PUBLIC_UPDATES.get(pool, lambda: _read_public_updates(pool))
     except Exception:

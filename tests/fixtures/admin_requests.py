@@ -102,10 +102,10 @@ class _Pool:
 
 def _app(pool: _Pool, **services: Any) -> FastAPI:
     app = FastAPI(title="Admin request source filter test")
-    db_logger = MagicMock(pool=pool.pool)
-    db_logger.log_admin_action = AsyncMock()
+    db_pools = MagicMock(pool=pool.pool)
+    db_pools.log_admin_action = AsyncMock()
     app.state.services = AppServices(  # type: ignore[attr-defined]
-        router=FixedRouter(), db_logger=db_logger, **services
+        router=FixedRouter(), db_pools=db_pools, **services
     )
     app.dependency_overrides[verify_admin_access] = lambda: "admin-1"
     app.dependency_overrides[get_admin_audit_actor] = lambda: ADMIN_ACTOR

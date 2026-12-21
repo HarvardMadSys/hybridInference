@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends
 from pydantic import BeforeValidator
 
 from serving.analytics.geo_demand import floor_hour, get_geo_demand
@@ -22,9 +22,10 @@ from serving.schemas_admin import (
     SparklineBucket,
 )
 from serving.servers.deps import (
-    get_db_logger,
+    get_db_pool,
     verify_admin_access,
 )
+from serving.servers.routers.admin._common import require_db_pool
 from serving.storage import admin_view_results, daily_activity_rollup
 from serving.utils.logging import get_logger
 from serving.utils.single_flight import SingleFlightCache
@@ -66,18 +67,17 @@ _ANALYTICS_CACHE: SingleFlightCache[AdminAnalyticsResponse] = SingleFlightCache(
 async def admin_get_geo_analytics(
     days: GeoDays = 14,
     _admin_id: str = Depends(verify_admin_access),
-    db_logger=Depends(get_db_logger),
+    pool=Depends(get_db_pool),
 ) -> dict:
     """Return hourly aggregate network-origin demand for the admin globe."""
-    if not db_logger or not db_logger.pool:
-        raise HTTPException(500, "Database not configured")
+    pool = require_db_pool(pool)
 
     # Cache only complete hours; including the partial current hour would freeze
     # an early snapshot until the one-hour cache entry expires.
     end = floor_hour(datetime.now(UTC))
     start = end - timedelta(days=days)
 
-    return await get_geo_demand(db_logger.pool, start, end)
+    return await get_geo_demand(pool, start, end)
 
 
 def _as_trend(summary: TrendSummary) -> GrowthTrend:
@@ -95,7 +95,7 @@ def _as_trend(summary: TrendSummary) -> GrowthTrend:
 async def admin_get_growth_analytics(
     days: GrowthDays = 30,
     _admin_id: str = Depends(verify_admin_access),
-    db_logger=Depends(get_db_logger),
+    pool=Depends(get_db_pool),
 ) -> AdminGrowthResponse:
     """Return the daily DAU / token series and its fitted growth slope.
 
@@ -104,14 +104,13 @@ async def admin_get_growth_analytics(
     day the rest of the tab looks at. Completed days are read from the daily
     rollup in :mod:`serving.storage.daily_activity_rollup`; today is counted live.
     """
-    if not db_logger or not db_logger.pool:
-        raise HTTPException(500, "Database not configured")
+    pool = require_db_pool(pool)
 
     # ``end_day`` is today, still filling, and included.
     end_day = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
     start_day = end_day - timedelta(days=days - 1)
 
-    async with db_logger.pool.acquire() as conn:
+    async with pool.acquire() as conn:
         days_rows = await daily_activity_rollup.load_days(conn, start_day.date(), end_day.date())
 
     points = [
@@ -140,17 +139,15 @@ async def admin_get_growth_analytics(
 async def admin_get_analytics(
     period: Literal["hour", "day", "week", "month"] = "day",
     _admin_id: str = Depends(verify_admin_access),
-    db_logger=Depends(get_db_logger),
+    pool=Depends(get_db_pool),
 ) -> AdminAnalyticsResponse:
     """Return analytics summary for the admin analytics tab.
 
     Served from a short shared cache (:data:`_ANALYTICS_TTL_SECONDS`): one
     computation per database, period and erasure generation at a time.
     """
-    if not db_logger or not db_logger.pool:
-        raise HTTPException(500, "Database not configured")
+    pool = require_db_pool(pool)
 
-    pool = db_logger.pool
     try:
         generation = await admin_view_results.generation(pool)
     except Exception as exc:

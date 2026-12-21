@@ -2,33 +2,10 @@
 
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
 from datetime import UTC, datetime
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
-import pytest
-
-from serving.storage.database import DatabaseLogger
-from serving.storage.postgres_log import PostgresLogStore
-
-
-@pytest.fixture
-def pg_conn():
-    conn = MagicMock()
-    conn.fetch = AsyncMock(return_value=[])
-    return conn
-
-
-@pytest.fixture
-def pg_pool(pg_conn):
-    pool = MagicMock()
-
-    @asynccontextmanager
-    async def _acquire():
-        yield pg_conn
-
-    pool.acquire = _acquire
-    return pool
+from tests.fixtures.api_log_capture import _store_with_capture
 
 
 def _activity_row(provider: str, *, model_id: str = "glm-5.2") -> dict:
@@ -53,33 +30,15 @@ def _activity_row(provider: str, *, model_id: str = "glm-5.2") -> dict:
     }
 
 
-@pytest.mark.parametrize(
-    "store_factory",
-    [
-        lambda pool: PostgresLogStore(pool),
-        lambda pool: _database_logger(pool),
-    ],
-)
-async def test_get_model_activity_excludes_synthetic_provider_labels(
-    store_factory,
-    pg_pool,
-    pg_conn,
-):
-    pg_conn.fetch.return_value = [
-        _activity_row("router"),
-        _activity_row(""),
-        _activity_row("zai"),
-    ]
+async def test_get_model_activity_excludes_synthetic_provider_labels():
+    store, conn = _store_with_capture()
+    conn.fetch = AsyncMock(
+        return_value=[_activity_row("router"), _activity_row(""), _activity_row("zai")]
+    )
 
-    store = store_factory(pg_pool)
     result = await store.get_model_activity(window_minutes=15)
 
     assert set(result) == {"glm-5.2::zai"}
-    sql = pg_conn.fetch.call_args[0][0]
+    sql = conn.fetch.await_args.args[0]
     assert "provider NOT IN ('', 'router')" in sql
-
-
-def _database_logger(pool) -> DatabaseLogger:
-    logger = DatabaseLogger({}, store_full_prompts=False)
-    logger.pool = pool
-    return logger
+    assert "(metadata->>'synthetic_probe') IS DISTINCT FROM 'true'" in sql

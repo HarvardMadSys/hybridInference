@@ -1330,10 +1330,9 @@ class PostgresLogStore(LogStore):
         stored results, computed over every row, are dropped
         (:func:`admin_view_results.clear`).  Experiment results naming the
         account as caller or credential owner are deleted too
-        (:func:`experiment_store.purge_user`).  ``email_broadcast_recipients`` is created
-        by ``DatabaseLogger.initialize`` (``database.py``) — when the
-        broadcast subsystem hasn't been provisioned, that DELETE is skipped
-        via a savepoint and the key is omitted from the result.
+        (:func:`experiment_store.purge_user`).  If the
+        ``email_broadcast_recipients`` table is absent, a savepoint lets the
+        purge skip that DELETE and omit the key from the result.
 
         ``api_logs`` names an account two ways, and a purge that missed either
         would leave the deleted id readable in the admin request view.

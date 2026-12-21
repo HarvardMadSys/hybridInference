@@ -164,14 +164,14 @@ async def _login(client: AsyncClient, email: str, password: str) -> tuple[str, s
 @pytest_asyncio.fixture
 async def admin_mode_app(auth_backend):
     """App with auth, internal, and playground routers."""
-    operational_store, log_store, db_logger, _ = auth_backend
+    operational_store, log_store, db_pools, _ = auth_backend
 
     router = FixedRouter()
     router.register_route("playground-model", [(_PlaygroundAdapter(_cfg("playground-model")), 1.0)])
 
     services = AppServices(
         router=router,
-        db_logger=db_logger,
+        db_pools=db_pools,
         operational_store=operational_store,
         log_store=log_store,
         routing_manager=None,

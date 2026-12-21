@@ -30,7 +30,6 @@ from serving.schemas_auth import (
 from serving.servers.auth import log_admin_action
 from serving.servers.deps import (
     get_current_user,
-    get_db_logger,
     get_operational_store,
     user_audit_actor,
 )
@@ -239,7 +238,6 @@ async def phone_signup(
     body: PhoneSignupRequest,
     background_tasks: BackgroundTasks,
     op_store=Depends(get_operational_store),
-    db_logger=Depends(get_db_logger),
 ) -> PhoneSignupResponse:
     """Create a verified phone identity while respecting registration approval policy."""
     _require_enabled(op_store)
@@ -308,7 +306,7 @@ async def phone_signup(
     # Registration is unauthenticated: the requester is anonymous, and the
     # account it created is the target.
     await log_admin_action(
-        db_logger,
+        op_store,
         action="create_user",
         actor=AuditActor.anonymous(client_ip),
         target=AuditTarget.user(user_id),
@@ -467,7 +465,6 @@ async def bind_phone(
     background_tasks: BackgroundTasks,
     current_user=Depends(get_current_user),
     op_store=Depends(get_operational_store),
-    db_logger=Depends(get_db_logger),
 ) -> dict[str, str]:
     """Bind a phone explicitly to the authenticated account without merging users.
 
@@ -500,7 +497,7 @@ async def bind_phone(
     if not await op_store.bind_user_phone(user_id, body.phone):
         raise HTTPException(409, "Phone number cannot be bound to this account.")
     await log_admin_action(
-        db_logger,
+        op_store,
         action="bind_phone",
         details={"phone": body.phone},
         actor=user_audit_actor(request, current_user),
@@ -525,7 +522,6 @@ async def unbind_phone(
     body: PhoneUnbindRequest,
     current_user=Depends(get_current_user),
     op_store=Depends(get_operational_store),
-    db_logger=Depends(get_db_logger),
 ) -> dict[str, str]:
     """Remove the signed-in account's phone, confirmed by its owner.
 
@@ -572,7 +568,7 @@ async def unbind_phone(
         raise HTTPException(409, ONLY_WAY_IN)
     revoked = await op_store.revoke_user_sessions(user_id, except_sid=current_user.get("sid"))
     await log_admin_action(
-        db_logger,
+        op_store,
         action="unbind_phone",
         details={"phone": phone, "sessions_revoked": revoked},
         actor=user_audit_actor(request, current_user),

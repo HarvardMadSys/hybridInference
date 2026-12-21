@@ -840,71 +840,6 @@ async def test_concurrent_fingerprint_init_different_secrets(fence_store):
 
 
 # ---------------------------------------------------------------------------
-# Test 24: DatabaseLogger success-path races hard-delete
-#
-# Issue #1421 explicitly states that normal (success-path) logging is
-# fire-and-forget and can land after the purge. This test exercises
-# DatabaseLogger.log_request (the actual production writer on dev) rather
-# than PostgresLogStore.log_request.
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_database_logger_race_log_write_wins(fence_store):
-    """Log write that wins the race is then purged by hard-delete."""
-    store, pool = fence_store
-
-    # Seed the user as soft-deleted.
-    async with pool.acquire() as conn:
-        await conn.execute(
-            "INSERT INTO users (id, email, password_hash, status) "
-            "VALUES ($1, $1 || '@example.com', 'x', 'deleted') "
-            "ON CONFLICT (id) DO UPDATE SET status = 'deleted'",
-            _OWNER,
-        )
-
-    # Create a DatabaseLogger that shares the pool.
-    from serving.storage.database import DatabaseLogger
-
-    logger = DatabaseLogger({}, fence_secret=_SECRET)
-    logger.pool = pool
-
-    # Log a normal authenticated request for the user BEFORE hard-delete.
-    await logger.log_request(
-        request_id="req-fence-dblogger-win",
-        model_id="m",
-        provider="p",
-        prompt="hello",
-        response={"text": "hi"},
-        usage={"prompt_tokens": 1, "completion_tokens": 1},
-        latency_ms=10,
-        status_code=200,
-        metadata={"user_id": _OWNER},
-    )
-
-    # Verify the row exists.
-    async with pool.acquire() as conn:
-        row = await conn.fetchrow(
-            "SELECT 1 FROM api_logs WHERE request_id = 'req-fence-dblogger-win'"
-        )
-    assert row is not None
-
-    # Hard-delete purges it.
-    await store.hard_delete_user_data(_OWNER)
-
-    # Zero identifying rows should remain.
-    async with pool.acquire() as conn:
-        count = await conn.fetchval(
-            "SELECT COUNT(*) FROM api_logs WHERE request_id = 'req-fence-dblogger-win'"
-        )
-    assert count == 0
-
-    # Cleanup.
-    async with pool.acquire() as conn:
-        await conn.execute("DELETE FROM users WHERE id = $1", _OWNER)
-
-
-# ---------------------------------------------------------------------------
 # Test 25: Dual-identity fence coverage
 #
 # An api_logs row can carry both user_id and credential_owner_id. The
@@ -937,12 +872,7 @@ async def test_dual_identity_fenced(fence_store, metadata):
     assert await store.account_has_erasure_fence(_OWNER) is True
     assert await store.account_has_erasure_fence(_BYSTANDER) is False
 
-    from serving.storage.database import DatabaseLogger
-
-    logger = DatabaseLogger({}, fence_secret=_SECRET)
-    logger.pool = pool
-
-    await logger.log_request(
+    await store.log_request(
         request_id="req-fence-dual",
         model_id="m",
         provider="p",
@@ -963,22 +893,8 @@ async def test_dual_identity_writer_wins_then_purged(fence_store):
     """Both identifiers differ; writer wins first, hard-delete purges the row."""
     store, pool = fence_store
 
-    # Seed both users.
-    async with pool.acquire() as conn:
-        await conn.execute(
-            "INSERT INTO users (id, email, password_hash, status) "
-            "VALUES ($1, $1 || '@example.com', 'x', 'deleted') "
-            "ON CONFLICT (id) DO UPDATE SET status = 'deleted'",
-            _BYSTANDER,
-        )
-
-    from serving.storage.database import DatabaseLogger
-
-    logger = DatabaseLogger({}, fence_secret=_SECRET)
-    logger.pool = pool
-
     # Log a row with user_id=B, credential_owner_id=A BEFORE hard-delete.
-    await logger.log_request(
+    await store.log_request(
         request_id="req-fence-dual-diff-purge",
         model_id="m",
         provider="p",
@@ -999,8 +915,3 @@ async def test_dual_identity_writer_wins_then_purged(fence_store):
 
     # Zero identifying rows for A should remain.
     assert await _count_identifying(pool, _OWNER) == 0
-
-    # Cleanup.
-    async with pool.acquire() as conn:
-        await conn.execute("DELETE FROM erasure_fence")
-        await conn.execute("DELETE FROM users WHERE id = $1", _BYSTANDER)

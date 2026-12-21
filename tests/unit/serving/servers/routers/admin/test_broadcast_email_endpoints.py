@@ -52,7 +52,7 @@ class _TransactionContext:
 
 
 @pytest.fixture
-def mocked_db_logger():
+def mocked_db_pools():
     logger = MagicMock()
     connection = AsyncMock()
     connection.fetch = AsyncMock()
@@ -67,13 +67,13 @@ def mocked_db_logger():
 
 
 @pytest.fixture
-async def admin_client(monkeypatch, mocked_db_logger):
-    logger, connection = mocked_db_logger
+async def admin_client(monkeypatch, mocked_db_pools):
+    logger, connection = mocked_db_pools
     app = FastAPI(title="Broadcast Email Test")
 
     services = AppServices(
         router=MagicMock(),
-        db_logger=logger,
+        db_pools=logger,
         routing_manager=None,
     )
     app.state.services = services  # type: ignore[attr-defined]

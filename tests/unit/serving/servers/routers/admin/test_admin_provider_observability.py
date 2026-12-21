@@ -9,19 +9,15 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
-from serving.servers.deps import AppServices, get_db_logger, verify_admin_access
+from serving.servers.deps import AppServices, get_db_pool, verify_admin_access
 from serving.servers.routers import admin as admin_router
 
 
-def _build_admin_app(db_logger=None) -> FastAPI:
+def _build_admin_app(pool=None) -> FastAPI:
     """Build a minimal FastAPI app with the admin router mounted."""
     app = FastAPI(title="Admin Provider Observability Test")
-    services = AppServices(
-        router=MagicMock(),
-        db_logger=db_logger,
-        routing_manager=None,
-    )
-    app.state.services = services  # type: ignore[attr-defined]
+    app.state.services = AppServices(router=MagicMock())  # type: ignore[attr-defined]
+    app.dependency_overrides[get_db_pool] = lambda: pool
     app.include_router(admin_router.router)
     return app
 
@@ -68,15 +64,9 @@ class _FakePool:
         return _FakeAcquire(self.conn)
 
 
-def _fake_db_logger(pool) -> MagicMock:
-    db_logger = MagicMock()
-    db_logger.pool = pool
-    return db_logger
-
-
 @pytest.mark.asyncio
 async def test_provider_observability_requires_admin_auth():
-    app = _build_admin_app(db_logger=None)
+    app = _build_admin_app()
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.get(
@@ -88,10 +78,8 @@ async def test_provider_observability_requires_admin_auth():
 
 @pytest.mark.asyncio
 async def test_provider_observability_no_db_returns_503():
-    fake_db_logger = _fake_db_logger(pool=None)
-    app = _build_admin_app(db_logger=fake_db_logger)
+    app = _build_admin_app()
     _override_admin(app)
-    app.dependency_overrides[get_db_logger] = lambda: fake_db_logger
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
@@ -122,10 +110,8 @@ async def test_provider_observability_no_db_returns_503():
     ],
 )
 async def test_provider_observability_rejects_a_bad_query(params, detail):
-    fake_db_logger = _fake_db_logger(pool=MagicMock())
-    app = _build_admin_app(db_logger=fake_db_logger)
+    app = _build_admin_app(MagicMock())
     _override_admin(app)
-    app.dependency_overrides[get_db_logger] = lambda: fake_db_logger
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
@@ -180,10 +166,8 @@ async def test_provider_observability_happy_path_from_api_logs():
             ],
         ],
     )
-    fake_db_logger = _fake_db_logger(pool=fake_pool)
-    app = _build_admin_app(db_logger=fake_db_logger)
+    app = _build_admin_app(fake_pool)
     _override_admin(app)
-    app.dependency_overrides[get_db_logger] = lambda: fake_db_logger
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:

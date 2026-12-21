@@ -28,7 +28,7 @@ from fastapi.responses import JSONResponse
 
 from serving.openinfra import config, dashboard
 from serving.openinfra.store import history_points
-from serving.servers.deps import get_db_logger, verify_admin_access
+from serving.servers.deps import get_db_pool, verify_admin_access
 from serving.servers.routers.openinfra import (
     MAX_HISTORY_POINTS,
     MAX_NODE_ID_LENGTH,
@@ -50,7 +50,7 @@ async def export_openinfra(
     days: float = Query(30, ge=1, le=dashboard.MAX_EXPORT_DAYS),
     grain: str | None = Query(None),
     _admin: str = Depends(verify_admin_access),
-    db=Depends(get_db_logger),
+    pool=Depends(get_db_pool),
 ) -> Response:
     """The OpenInfra data of the last *days*, one history point per *grain* seconds."""
     grain_ms = history_grain_ms(grain)
@@ -63,11 +63,11 @@ async def export_openinfra(
                 "ask for fewer days or a coarser grain."
             ),
         )
-    if not db or not db.pool:
+    if pool is None:
         raise HTTPException(status_code=503, detail="OpenInfra is temporarily unavailable.")
     try:
         async with (
-            db.pool.acquire() as conn,
+            pool.acquire() as conn,
             conn.transaction(isolation="repeatable_read", readonly=True),
         ):
             document = await dashboard.build_export(
@@ -101,7 +101,7 @@ async def openinfra_history(
     grain: str | None = Query(None),
     node: str = Query(""),
     _admin: str = Depends(verify_admin_access),
-    db=Depends(get_db_logger),
+    pool=Depends(get_db_pool),
 ) -> Response:
     """The public history, one point per *grain* seconds, for an administrator: no password."""
     if len(node) > MAX_NODE_ID_LENGTH:
@@ -109,9 +109,9 @@ async def openinfra_history(
     window = history_hours(hours)
     grain_ms = history_grain_ms(grain)
     require_servable(window, grain_ms)
-    if not db or not db.pool:
+    if pool is None:
         raise HTTPException(status_code=503, detail="OpenInfra is temporarily unavailable.")
-    body = await history_document(db.pool, window, grain_ms, node)
+    body = await history_document(pool, window, grain_ms, node)
     return Response(
         content=body,
         media_type="application/json",

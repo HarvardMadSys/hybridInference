@@ -13,10 +13,9 @@ from serving.observability.log_handler import AlertingLogHandler
 from serving.observability.rejection_log import log_rejection_from
 from serving.shared_spend.ledger import SharedSpendLedger
 from serving.spend_ledger import SpendLedger
-from serving.storage.database import DatabaseLogger
-from serving.storage.postgres_log import PostgresLogStore
 from serving.storage.responses_store import ResponseStore
 from serving.utils import context as req_ctx
+from tests.fixtures.api_log_capture import _log, _store_with_capture
 
 
 class _Untouchable:
@@ -74,24 +73,16 @@ def test_the_counts_are_bounded(monkeypatch):
     assert isolation.breaches() == {"api_log": 2, "*": 2}
 
 
-async def test_the_request_log_stores_write_no_row_for_a_shadow():
-    row = {
-        "request_id": "shd_1",
-        "model_id": "chat-a",
-        "provider": "p",
-        "prompt": "hi",
-        "response": None,
-        "usage": None,
-        "latency_ms": 1,
-        "status_code": 200,
-    }
+async def test_the_request_log_store_writes_no_row_for_a_shadow():
+    store, conn = _store_with_capture()
     with _in_shadow():
-        await DatabaseLogger({"dsn": "postgresql://unused"}).log_request(**row)
-        await PostgresLogStore(_Untouchable()).log_request(**row)
-    assert isolation.breaches("e1") == {"api_log": 2}
+        await _log(store, request_id="shd_1")
+    assert isolation.breaches("e1") == {"api_log": 1}
+    store.pool.acquire.assert_not_called()
+
     # Outside a shadow the same call goes on to the database.
-    with pytest.raises(RuntimeError, match="not initialized"):
-        await DatabaseLogger({"dsn": "postgresql://unused"}).log_request(**row)
+    await _log(store, request_id="shd_1")
+    conn.execute.assert_awaited_once()
 
 
 def test_the_spend_ledgers_charge_no_one_for_a_shadow(monkeypatch):

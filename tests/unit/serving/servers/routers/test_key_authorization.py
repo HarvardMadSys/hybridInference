@@ -19,7 +19,7 @@ from serving.exceptions import (
     APIKeyLimitReachedError,
     KeyOwnerSuspendedError,
 )
-from serving.servers.deps import get_current_user, get_db_logger, get_operational_store
+from serving.servers.deps import get_current_user, get_operational_store
 from serving.servers.middleware.error import install_error_handlers
 from serving.servers.routers import key_authorization as router_module, user_routes
 from serving.utils import key_authorization, key_exchange_rate_limit
@@ -301,6 +301,7 @@ class FakeStore:
         self.expired_keys: set[str] = set()
         self.suspended_organizations: dict[str, dict[str, Any]] = {}
         self.fresh_reads: list[bool] = []
+        self.audit_rows: list[dict[str, Any]] = []
 
     async def create_api_key_authorization_code(
         self,
@@ -358,15 +359,8 @@ class FakeStore:
         self.keys.append(kwargs)
         return {"id": len(self.keys), "created_at": datetime.now(UTC)}
 
-
-class AuditLog:
-    """Stands in for the audit store: records each action."""
-
-    def __init__(self) -> None:
-        self.rows: list[dict[str, Any]] = []
-
     async def log_admin_action(self, **kwargs: Any) -> None:
-        self.rows.append(kwargs)
+        self.audit_rows.append(kwargs)
 
 
 ACCOUNT = {
@@ -386,11 +380,6 @@ def store() -> FakeStore:
 
 
 @pytest.fixture
-def audit() -> AuditLog:
-    return AuditLog()
-
-
-@pytest.fixture
 def session() -> dict[str, Any]:
     """The signed-in account, as get_current_user resolves it."""
     return {
@@ -403,7 +392,7 @@ def session() -> dict[str, Any]:
 
 
 @pytest.fixture
-def client(monkeypatch, store: FakeStore, audit: AuditLog, session: dict[str, Any]) -> TestClient:
+def client(monkeypatch, store: FakeStore, session: dict[str, Any]) -> TestClient:
     monkeypatch.setenv("API_KEY_SECRET", "unit-test-secret")
     get_settings.cache_clear()
     app = FastAPI()
@@ -411,7 +400,6 @@ def client(monkeypatch, store: FakeStore, audit: AuditLog, session: dict[str, An
     install_error_handlers(app)
     app.dependency_overrides[get_operational_store] = lambda: store
     app.dependency_overrides[get_current_user] = lambda: session
-    app.dependency_overrides[get_db_logger] = lambda: audit
     yield TestClient(app)
     get_settings.cache_clear()
 
@@ -608,7 +596,7 @@ def test_an_account_whose_keys_have_expired_is_refused_before_a_code_exists(clie
 # --- exchange -----------------------------------------------------------------
 
 
-def test_the_exchange_creates_an_ordinary_key_on_the_account(client, store, audit) -> None:
+def test_the_exchange_creates_an_ordinary_key_on_the_account(client, store) -> None:
     code = _issued_code(client)
 
     response = _exchange(client, code)
@@ -637,7 +625,7 @@ def test_the_exchange_creates_an_ordinary_key_on_the_account(client, store, audi
         "callback_host": "app.example.org",
     }
 
-    (row,) = audit.rows
+    (row,) = store.audit_rows
     assert row["action"] == "create_key"
     assert row["details"]["actor"] == "api_key_authorization"
     assert row["details"]["callback_host"] == "app.example.org"

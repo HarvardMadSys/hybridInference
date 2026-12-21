@@ -123,7 +123,7 @@ def _isolate_count_cache():
 def _app(db: _FakeDb, **services: Any) -> FastAPI:
     app = FastAPI(title="Admin Recent Requests Total Test")
     app.state.services = AppServices(  # type: ignore[attr-defined]
-        router=FixedRouter(), db_logger=MagicMock(pool=db.pool), **services
+        router=FixedRouter(), db_pools=MagicMock(pool=db.pool), **services
     )
     app.dependency_overrides[verify_admin_access] = lambda: "admin-1"
     app.dependency_overrides[get_admin_audit_actor] = lambda: ADMIN_ACTOR

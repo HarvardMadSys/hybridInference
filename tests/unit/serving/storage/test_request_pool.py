@@ -17,9 +17,13 @@ from unittest.mock import AsyncMock, MagicMock
 import asyncpg
 import pytest
 
-from serving.storage import database, pools
-from serving.storage.database import DatabaseLogger
-from serving.storage.pools import DatabaseBusyError, history_read_connection, request_connection
+from serving.storage import pools
+from serving.storage.pools import (
+    DatabaseBusyError,
+    DatabasePools,
+    history_read_connection,
+    request_connection,
+)
 from serving.storage.postgres_operational import REQUEST_PATH_READS, PostgresOperationalStore
 from tests.fixtures import postgres
 
@@ -259,7 +263,7 @@ async def test_an_exhausted_request_pool_refuses_quickly(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# DatabaseLogger opens and closes both
+# DatabasePools opens and closes both
 # ---------------------------------------------------------------------------
 
 
@@ -277,10 +281,10 @@ def created(monkeypatch) -> list[dict[str, Any]]:
     return calls
 
 
-async def test_the_logger_opens_a_general_and_a_request_pool(created):
-    logger = DatabaseLogger({"host": "db"})
+async def test_the_gateway_opens_a_general_and_a_request_pool(created):
+    owner = DatabasePools({"host": "db"})
 
-    await logger.initialize()
+    await owner.initialize()
 
     sizes = [(c["min_size"], c["max_size"], c["command_timeout"]) for c in created]
     assert sizes == [
@@ -291,12 +295,12 @@ async def test_the_logger_opens_a_general_and_a_request_pool(created):
             pools.REQUEST_COMMAND_TIMEOUT_SEC,
         ),
     ]
-    assert (logger.pool, logger.request_pool) == (created[0]["pool"], created[1]["pool"])
+    assert (owner.pool, owner.request_pool) == (created[0]["pool"], created[1]["pool"])
 
-    await logger.cleanup()
+    await owner.cleanup()
     created[0]["pool"].close.assert_awaited_once()
     created[1]["pool"].close.assert_awaited_once()
-    assert (logger.pool, logger.request_pool) == (None, None)
+    assert (owner.pool, owner.request_pool) == (None, None)
 
 
 async def test_a_failed_start_leaves_no_pool_open(created, monkeypatch):
@@ -305,22 +309,13 @@ async def test_a_failed_start_leaves_no_pool_open(created, monkeypatch):
     async def refuse(conn, *, secret):
         raise ConnectionError("database went away")
 
-    monkeypatch.setattr(database, "validate_or_init_fingerprint", refuse)
+    monkeypatch.setattr(pools, "validate_or_init_fingerprint", refuse)
     for c in created:
         c["pool"].acquire = MagicMock()
-    logger = DatabaseLogger({"host": "db"}, fence_secret=postgres.FENCE_SECRET)
+    owner = DatabasePools({"host": "db"}, fence_secret=postgres.FENCE_SECRET)
 
     with pytest.raises(ConnectionError):
-        await logger.initialize()
+        await owner.initialize()
 
     assert [c["pool"].close.await_count for c in created] == [1, 1]
-    assert (logger.pool, logger.request_pool) == (None, None)
-
-
-async def test_bootstrap_hands_the_request_pool_to_the_operational_store():
-    import inspect
-
-    from serving.servers import bootstrap
-
-    source = inspect.getsource(bootstrap)
-    assert 'request_pool=getattr(db_logger, "request_pool", None)' in source
+    assert (owner.pool, owner.request_pool) == (None, None)

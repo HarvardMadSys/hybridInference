@@ -26,8 +26,8 @@ if TYPE_CHECKING:
 URL = "/admin/recent-requests/offloads"
 
 
-def _db_logger(rows: list[dict[str, Any]] | None = None) -> tuple[Any, list[tuple[str, tuple]]]:
-    """A db_logger whose connection records every ``fetch`` and returns ``rows``."""
+def _db_pools(rows: list[dict[str, Any]] | None = None) -> tuple[Any, list[tuple[str, tuple]]]:
+    """A db_pools whose connection records every ``fetch`` and returns ``rows``."""
     calls: list[tuple[str, tuple]] = []
 
     async def _fetch(query: str, *args: Any) -> list[dict[str, Any]]:
@@ -74,7 +74,7 @@ def _isolate_cache():
 
 def _app(logger: Any, *, admin_override: bool = True) -> FastAPI:
     app = FastAPI(title="Admin Recent Requests Offloads Test")
-    app.state.services = AppServices(router=FixedRouter(), db_logger=logger)  # type: ignore[attr-defined]
+    app.state.services = AppServices(router=FixedRouter(), db_pools=logger)  # type: ignore[attr-defined]
     if admin_override:
         app.dependency_overrides[verify_admin_access] = lambda: "admin-1"
     app.include_router(admin.router)
@@ -90,7 +90,7 @@ async def _client(app: FastAPI) -> AsyncGenerator[AsyncClient, None]:
 @pytest.fixture
 async def offloads_client(request: pytest.FixtureRequest):
     """A client over a mocked pool; parametrize indirectly with the rows to return."""
-    logger, calls = _db_logger(getattr(request, "param", None))
+    logger, calls = _db_pools(getattr(request, "param", None))
     async for client in _client(_app(logger)):
         yield client, calls
 
@@ -176,7 +176,7 @@ async def test_rows_fold_into_one_group_per_served_route(offloads_client):
 
 async def test_the_cap_keeps_the_busiest_groups_and_the_whole_total(monkeypatch):
     monkeypatch.setattr(admin_metrics, "_OFFLOAD_SUMMARY_MAX_GROUPS", 1)
-    logger, _calls = _db_logger(
+    logger, _calls = _db_pools(
         [
             _row("queue_wait", 2, model="quiet", endpoint="quiet:reserved-api"),
             _row("queue_wait", 9, model="busy", endpoint="busy:reserved-api"),
@@ -216,7 +216,7 @@ async def test_without_a_database_it_is_a_server_error():
 
 
 async def test_it_requires_admin_auth():
-    logger, calls = _db_logger()
+    logger, calls = _db_pools()
 
     async for client in _client(_app(logger, admin_override=False)):
         resp = await client.get(URL)

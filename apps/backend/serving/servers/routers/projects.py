@@ -25,7 +25,6 @@ from serving.schemas_auth import (
 from serving.servers.auth import log_admin_action
 from serving.servers.deps import (
     get_current_user,
-    get_db_logger,
     get_embedding_adapters,
     get_model_visibility_resolver,
     get_operational_store,
@@ -182,7 +181,6 @@ async def create_project(
     router_exec: Any = Depends(get_router),
     embedding_adapters: dict[str, Any] = Depends(get_embedding_adapters),
     model_visibility_resolver=Depends(get_model_visibility_resolver),
-    db_logger=Depends(get_db_logger),
 ) -> ProjectResponse:
     """Create a project owned by the caller."""
     if not op_store:
@@ -237,7 +235,7 @@ async def create_project(
             ) from exc
         raise
     await log_admin_action(
-        db_logger,
+        op_store,
         action="create_project",
         details={"actor": "user", "project_id": project_id, "name": name},
         actor=user_audit_actor(request, current_user),
@@ -268,7 +266,6 @@ async def update_project(
     payload: ProjectUpdateRequest,
     current_user=Depends(get_current_user),
     op_store=Depends(get_operational_store),
-    db_logger=Depends(get_db_logger),
     router_exec: Any = Depends(get_router),
     embedding_adapters: dict[str, Any] = Depends(get_embedding_adapters),
     model_visibility_resolver=Depends(get_model_visibility_resolver),
@@ -328,7 +325,7 @@ async def update_project(
     if not row:
         raise HTTPException(status_code=404, detail="Project not found")
     await log_admin_action(
-        db_logger,
+        op_store,
         action="update_project",
         details={"project_id": project_id, "fields": sorted(changes)},
         actor=user_audit_actor(request, current_user),
@@ -343,7 +340,6 @@ async def archive_project(
     project_id: str,
     current_user=Depends(get_current_user),
     op_store=Depends(get_operational_store),
-    db_logger=Depends(get_db_logger),
 ) -> dict[str, Any]:
     """Archive a project and revoke its keys.
 
@@ -364,7 +360,7 @@ async def archive_project(
     except ValueError as exc:
         raise HTTPException(status_code=409, detail="The project cannot be archived.") from exc
     await log_admin_action(
-        db_logger,
+        op_store,
         action="archive_project",
         details={"project_id": project_id, "keys_revoked": revoked},
         actor=user_audit_actor(request, current_user),

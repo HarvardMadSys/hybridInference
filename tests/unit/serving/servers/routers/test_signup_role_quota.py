@@ -88,11 +88,6 @@ def _make_request() -> MagicMock:
     return req
 
 
-def _make_db_logger() -> AsyncMock:
-    db_logger = AsyncMock()
-    return db_logger
-
-
 # ---------------------------------------------------------------------------
 # create_api_key
 # ---------------------------------------------------------------------------
@@ -109,14 +104,12 @@ async def test_create_api_key_uses_role_specific_quota(role, quota):
     op_store = _make_op_store()
     current_user = _make_current_user(role=role)
     request = _make_request()
-    db_logger = _make_db_logger()
 
     with _patch_auth(), patch.object(user_routes, "get_runtime_settings_instance", return_value=rt):
         await create_api_key(
             request=request,
             current_user=current_user,
             op_store=op_store,
-            db_logger=db_logger,
         )
 
     rt.get_float.assert_awaited_with(f"user_daily_quota_{role}")
@@ -137,7 +130,6 @@ async def test_create_api_key_inherits_the_account_quota_under_the_cap():
             request=_make_request(),
             current_user=current_user,
             op_store=op_store,
-            db_logger=_make_db_logger(),
         )
 
     call_kwargs = op_store.create_key.call_args.kwargs
@@ -160,7 +152,6 @@ async def test_create_api_key_at_the_cap_returns_409():
             request=_make_request(),
             current_user=_make_current_user(role="pro"),
             op_store=op_store,
-            db_logger=_make_db_logger(),
         )
 
     assert exc_info.value.status_code == 409
@@ -182,7 +173,6 @@ async def test_create_api_key_once_the_accounts_key_expiry_has_passed_returns_40
             request=_make_request(),
             current_user=_make_current_user(role="pro"),
             op_store=op_store,
-            db_logger=_make_db_logger(),
         )
 
     assert exc_info.value.status_code == 409
@@ -201,7 +191,6 @@ async def test_create_api_key_propagates_duplicate_on_insert_race():
     op_store.create_key = AsyncMock(side_effect=DuplicateAPIKeyError("dup"))
     current_user = _make_current_user(role="pro")
     request = _make_request()
-    db_logger = _make_db_logger()
 
     with (
         _patch_auth(),
@@ -212,7 +201,6 @@ async def test_create_api_key_propagates_duplicate_on_insert_race():
             request=request,
             current_user=current_user,
             op_store=op_store,
-            db_logger=db_logger,
         )
 
 
@@ -238,7 +226,6 @@ async def test_regenerate_api_key_rotates_without_reseeding_the_role_quota():
             key_prefix="abc123456789",
             current_user=_make_current_user(role="internal"),
             op_store=op_store,
-            db_logger=_make_db_logger(),
         )
 
     op_store.rotate_key.assert_awaited_once()
@@ -261,7 +248,6 @@ async def test_regenerate_api_key_once_the_accounts_key_expiry_has_passed_return
             key_prefix="abc123456789",
             current_user=_make_current_user(role="pro"),
             op_store=op_store,
-            db_logger=_make_db_logger(),
         )
 
     assert exc_info.value.status_code == 409
@@ -284,7 +270,6 @@ async def test_create_api_key_binds_the_named_project():
             payload=APIKeyCreateRequest(name="eval-key", project_id="proj_eval"),
             current_user=_make_current_user(role="pro"),
             op_store=op_store,
-            db_logger=_make_db_logger(),
         )
 
     op_store.get_project.assert_awaited_once_with("user-123", "proj_eval")
@@ -313,7 +298,6 @@ async def test_create_api_key_rejects_another_accounts_project():
             payload=APIKeyCreateRequest(project_id="proj_someone_else"),
             current_user=_make_current_user(role="pro"),
             op_store=op_store,
-            db_logger=_make_db_logger(),
         )
 
     assert exc_info.value.status_code == 404

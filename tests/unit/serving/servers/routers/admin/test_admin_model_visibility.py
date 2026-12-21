@@ -78,7 +78,7 @@ async def admin_client(monkeypatch):
         router=router,
         operational_store=op_store,
         model_visibility_resolver=ModelVisibilityResolver(op_store),
-        db_logger=MagicMock(),
+        db_pools=MagicMock(),
         log_store=MagicMock(),
     )
     app.include_router(admin_router.router)

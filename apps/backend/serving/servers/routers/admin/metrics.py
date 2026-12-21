@@ -41,7 +41,7 @@ from serving.schemas_admin import (
 from serving.servers.auth import log_admin_action
 from serving.servers.deps import (
     get_admin_audit_actor,
-    get_db_logger,
+    get_db_pool,
     get_log_store,
     get_operational_store,
     verify_admin_access,
@@ -53,6 +53,7 @@ from serving.servers.routers.admin._common import (
     _escape_ilike_substring_term,
     _round_or_none,
     request_source_is_batch,
+    require_db_pool,
     resolve_request_outcome_filter,
     resolve_request_source_filter,
 )
@@ -378,7 +379,7 @@ def _perf_distribution_from_row(row: Any, prefix: str) -> AdminRequestPerfDistri
 async def admin_get_request_metrics(
     source: str | None = None,
     _admin_id: str = Depends(verify_admin_access),
-    db_logger=Depends(get_db_logger),
+    pool: asyncpg.Pool | None = Depends(get_db_pool),
 ) -> AdminRequestMetricsResponse:
     """Return request count trends for admin dashboard lookback windows.
 
@@ -410,11 +411,10 @@ async def admin_get_request_metrics(
     # Validated (a 422) before any work, as the list validates it.
     resolve_request_source_filter(source)
     source = source or "all"
-    if not db_logger or not db_logger.pool:
-        raise HTTPException(500, "Database not configured")
+    pool = require_db_pool(pool)
 
     per_window = await request_volume.load_window_buckets(
-        db_logger.pool,
+        pool,
         [
             (window_minutes, bucket_minutes)
             for *_, window_minutes, bucket_minutes in REQUEST_METRIC_WINDOWS
@@ -467,7 +467,7 @@ async def admin_get_request_metrics(
     )
 
 
-async def _load_performance_metrics(db_logger) -> AdminPerformanceMetricsResponse:
+async def _load_performance_metrics(pool: asyncpg.Pool) -> AdminPerformanceMetricsResponse:
     """Return prompt/response length and latency distributions per lookback window.
 
     For each window, computes percentiles (p50/p90/p95/p99), mean/min/max, count,
@@ -482,15 +482,12 @@ async def _load_performance_metrics(db_logger) -> AdminPerformanceMetricsRespons
 
     Only successful requests (status_code 200-399) are included.
     """
-    if not db_logger or not db_logger.pool:
-        raise HTTPException(500, "Database not configured")
-
     token_edges = list(_TOKEN_HISTOGRAM_EDGES)
     latency_edges = list(_LATENCY_HISTOGRAM_EDGES)
     throughput_edges = list(_THROUGHPUT_HISTOGRAM_EDGES)
 
     windows: list[AdminPerformanceMetricsWindow] = []
-    async with db_logger.pool.acquire() as conn:
+    async with pool.acquire() as conn:
         for key, label, window_minutes, _bucket_minutes in REQUEST_METRIC_WINDOWS:
             # The count and the histogram read one snapshot, and one NOW(): read
             # in two, a row committed between them lands in a bucket but not in
@@ -638,13 +635,13 @@ async def _load_performance_metrics(db_logger) -> AdminPerformanceMetricsRespons
 
 
 async def _get_cached_performance_metrics(
-    db_logger,
+    pool: asyncpg.Pool,
     *,
     refresh: bool = False,
 ) -> AdminPerformanceMetricsResponse:
     """Performance metrics from :data:`PERFORMANCE_METRICS`; ``refresh`` starts new ones."""
     served = await PERFORMANCE_METRICS.get(
-        db_logger.pool, lambda: _load_performance_metrics(db_logger), refresh=refresh
+        pool, lambda: _load_performance_metrics(pool), refresh=refresh
     )
     response = served.value or AdminPerformanceMetricsResponse(generated_at=None, windows=[])
     return response.model_copy(
@@ -652,7 +649,7 @@ async def _get_cached_performance_metrics(
     )
 
 
-async def warm_performance_caches(db_logger) -> None:
+async def warm_performance_caches(pool: asyncpg.Pool) -> None:
     """Prepare Routing → Performance's cached views before the first admin asks.
 
     First the admin views' background indexes on api_logs -- the performance
@@ -662,29 +659,27 @@ async def warm_performance_caches(db_logger) -> None:
     starting gateway adds one heavy scan at a time. A failure is logged and
     left to the next start; the views work without the indexes, only slower.
     """
-    pool = db_logger.pool
     try:
         await perf_metrics_index.ensure_index(pool)
     except Exception:
         logger.exception("api_logs background indexes: build failed")
-    await PERFORMANCE_METRICS.warm(pool, lambda: _load_performance_metrics(db_logger))
-    await TTFT_SCATTER.warm(pool, lambda: _load_ttft_scatter(db_logger))
+    await PERFORMANCE_METRICS.warm(pool, lambda: _load_performance_metrics(pool))
+    await TTFT_SCATTER.warm(pool, lambda: _load_ttft_scatter(pool))
 
 
 @router.get("/performance-metrics", response_model=AdminPerformanceMetricsResponse)
 async def admin_get_performance_metrics(
     refresh: bool = False,
     _admin_id: str = Depends(verify_admin_access),
-    db_logger=Depends(get_db_logger),
+    pool: asyncpg.Pool | None = Depends(get_db_pool),
 ) -> AdminPerformanceMetricsResponse:
     """Return performance distributions, at most a few minutes old.
 
     ``generated_at`` says when they were computed; ``refresh`` starts a new
     computation and returns at once, with ``refreshing`` set while it runs.
     """
-    if not db_logger or not db_logger.pool:
-        raise HTTPException(500, "Database not configured")
-    return await _get_cached_performance_metrics(db_logger, refresh=refresh)
+    pool = require_db_pool(pool)
+    return await _get_cached_performance_metrics(pool, refresh=refresh)
 
 
 @router.get("/ttft-scatter", response_model=AdminTtftScatterResponse)
@@ -692,7 +687,7 @@ async def admin_get_ttft_scatter(
     refresh: bool = False,
     provider: str | None = None,
     _admin_id: str = Depends(verify_admin_access),
-    db_logger=Depends(get_db_logger),
+    pool: asyncpg.Pool | None = Depends(get_db_pool),
 ) -> AdminTtftScatterResponse:
     """Return TTFT vs input length scatter data, at most a few minutes old.
 
@@ -704,11 +699,8 @@ async def admin_get_ttft_scatter(
     provider at a time, and every provider's series together run to megabytes;
     the whole scatter is still what is computed and kept.
     """
-    if not db_logger or not db_logger.pool:
-        raise HTTPException(500, "Database not configured")
-    served = await TTFT_SCATTER.get(
-        db_logger.pool, lambda: _load_ttft_scatter(db_logger), refresh=refresh
-    )
+    pool = require_db_pool(pool)
+    served = await TTFT_SCATTER.get(pool, lambda: _load_ttft_scatter(pool), refresh=refresh)
     response = served.value or AdminTtftScatterResponse(generated_at=None, models=[])
     update: dict[str, Any] = {
         "refreshing": served.refreshing,
@@ -719,7 +711,7 @@ async def admin_get_ttft_scatter(
     return response.model_copy(update=update)
 
 
-async def _load_ttft_scatter(db_logger) -> AdminTtftScatterResponse:
+async def _load_ttft_scatter(pool: asyncpg.Pool) -> AdminTtftScatterResponse:
     """Return TTFT vs input length scatter data per (model, provider).
 
     For each (model_id, provider) pair, returns up to the last 1000 successful
@@ -733,7 +725,7 @@ async def _load_ttft_scatter(db_logger) -> AdminTtftScatterResponse:
     true iff `cache_read_tokens > 0`, false iff it is a measured zero, and
     null when the provider did not report cache usage.
     """
-    async with db_logger.pool.acquire() as conn:
+    async with pool.acquire() as conn:
         rows = await conn.fetch(
             """
             WITH ranked AS (
@@ -1062,7 +1054,7 @@ async def admin_list_recent_requests(
     end_time: datetime | None = None,
     refresh: bool = False,
     admin_id: str = Depends(verify_admin_access),
-    db_logger=Depends(get_db_logger),
+    pool: asyncpg.Pool | None = Depends(get_db_pool),
 ) -> AdminRecentRequestsResponse:
     """List recent API requests across all users.
 
@@ -1109,8 +1101,7 @@ async def admin_list_recent_requests(
 
     Requires: Admin authentication (JWT or ADMIN_TOKEN)
     """
-    if not db_logger or not db_logger.pool:
-        raise HTTPException(500, "Database not configured")
+    pool = require_db_pool(pool)
 
     limit = max(1, min(limit, 200))
     offset = max(0, offset)
@@ -1153,7 +1144,7 @@ async def admin_list_recent_requests(
     # is worth avoiding otherwise.
     count_join_sql = "LEFT JOIN users u ON u.id = l.user_id " if needs_user_join else ""
     count_sql = f"SELECT COUNT(*) as total FROM api_logs l {count_join_sql}{where_sql}"
-    count_key: _RecentRequestsCountKey = (id(db_logger.pool), count_sql, tuple(params))
+    count_key: _RecentRequestsCountKey = (id(pool), count_sql, tuple(params))
     cached = (
         None
         if refresh
@@ -1211,7 +1202,7 @@ async def admin_list_recent_requests(
             """
 
     async def _fetch_page() -> list[Any]:
-        async with db_logger.pool.acquire() as conn:
+        async with pool.acquire() as conn:
             if not by_account:
                 return await conn.fetch(page_sql, *params, limit + 1, offset)
             try:
@@ -1232,7 +1223,7 @@ async def admin_list_recent_requests(
         # Side by side, on two connections: the page is never held up by a
         # count beyond the count's own budget.
         rows, total = await asyncio.gather(
-            _fetch_page(), _count_recent_requests(db_logger.pool, count_sql, params)
+            _fetch_page(), _count_recent_requests(pool, count_sql, params)
         )
         _perf_cache_put(_RECENT_REQUESTS_COUNT_CACHE, count_key, (total,))
     has_more = len(rows) > limit
@@ -1300,7 +1291,7 @@ async def admin_list_recent_requests(
 
 
 async def _load_request_perf_breakdown(
-    db_logger,
+    pool: asyncpg.Pool,
     *,
     days: int,
     user_id: str | None,
@@ -1354,7 +1345,7 @@ async def _load_request_perf_breakdown(
     group_limit_idx = len(params) + 1
     params.append(_PERF_BREAKDOWN_MAX_GROUPS + 1)
 
-    async with db_logger.pool.acquire() as conn:
+    async with pool.acquire() as conn:
         rows = await conn.fetch(
             f"""
             WITH base AS (
@@ -1452,7 +1443,7 @@ async def _load_request_perf_breakdown(
 
 
 async def _get_cached_request_perf_breakdown(
-    db_logger,
+    pool: asyncpg.Pool,
     *,
     days: int,
     user_id: str | None,
@@ -1466,7 +1457,7 @@ async def _get_cached_request_perf_breakdown(
 ) -> AdminRequestPerfBreakdownResponse:
     """Load the per-route breakdown, reusing a recent result for these filters."""
     key: _PerfBreakdownKey = (
-        id(db_logger.pool),
+        id(pool),
         days,
         user_id or None,
         session_id or None,
@@ -1490,7 +1481,7 @@ async def _get_cached_request_perf_breakdown(
                 return cached
 
         response = await _load_request_perf_breakdown(
-            db_logger,
+            pool,
             days=days,
             user_id=user_id,
             session_id=session_id,
@@ -1519,7 +1510,7 @@ async def admin_recent_requests_performance(
     batch_id: str | None = None,
     refresh: bool = False,
     _admin_id: str = Depends(verify_admin_access),
-    db_logger=Depends(get_db_logger),
+    pool: asyncpg.Pool | None = Depends(get_db_pool),
 ) -> AdminRequestPerfBreakdownResponse:
     """Return TTFT / decode-throughput percentiles per served (model, endpoint).
 
@@ -1544,12 +1535,11 @@ async def admin_recent_requests_performance(
 
     Requires: Admin authentication (JWT or ADMIN_TOKEN)
     """
-    if not db_logger or not db_logger.pool:
-        raise HTTPException(500, "Database not configured")
+    pool = require_db_pool(pool)
 
     days, hours = _clamp_perf_window(days, hours)
     return await _get_cached_request_perf_breakdown(
-        db_logger,
+        pool,
         days=days,
         hours=hours,
         user_id=user_id,
@@ -1563,7 +1553,7 @@ async def admin_recent_requests_performance(
 
 
 async def _load_request_offloads(
-    db_logger,
+    pool: asyncpg.Pool,
     *,
     days: int,
     user_id: str | None,
@@ -1610,7 +1600,7 @@ async def _load_request_offloads(
     join_sql = "LEFT JOIN users u ON u.id = l.user_id " if needs_user_join else ""
     failed_sql = REQUEST_OUTCOME_FILTERS["errors_excluding_disconnects"]
 
-    async with db_logger.pool.acquire() as conn:
+    async with pool.acquire() as conn:
         rows = await conn.fetch(
             f"""
             WITH base AS (
@@ -1675,7 +1665,7 @@ async def _load_request_offloads(
 
 
 async def _get_cached_request_offloads(
-    db_logger,
+    pool: asyncpg.Pool,
     *,
     days: int,
     user_id: str | None,
@@ -1688,7 +1678,7 @@ async def _get_cached_request_offloads(
 ) -> AdminRequestOffloadsResponse:
     """Load the offload summary, reusing a recent result for these filters."""
     key: _PerfBreakdownKey = (
-        id(db_logger.pool),
+        id(pool),
         days,
         user_id or None,
         session_id or None,
@@ -1711,7 +1701,7 @@ async def _get_cached_request_offloads(
                 return cached
 
         response = await _load_request_offloads(
-            db_logger,
+            pool,
             days=days,
             user_id=user_id,
             session_id=session_id,
@@ -1738,7 +1728,7 @@ async def admin_recent_requests_offloads(
     batch_id: str | None = None,
     refresh: bool = False,
     _admin_id: str = Depends(verify_admin_access),
-    db_logger=Depends(get_db_logger),
+    pool: asyncpg.Pool | None = Depends(get_db_pool),
 ) -> AdminRequestOffloadsResponse:
     """Count the requests each model sent to its offload route, per offload route.
 
@@ -1760,11 +1750,10 @@ async def admin_recent_requests_offloads(
 
     Requires: Admin authentication (JWT or ADMIN_TOKEN)
     """
-    if not db_logger or not db_logger.pool:
-        raise HTTPException(500, "Database not configured")
+    pool = require_db_pool(pool)
 
     return await _get_cached_request_offloads(
-        db_logger,
+        pool,
         days=max(1, min(days, 90)),
         user_id=user_id,
         session_id=session_id,
@@ -1828,7 +1817,7 @@ def _trend_grid(
 
 
 async def _load_request_perf_trend(
-    db_logger,
+    pool: asyncpg.Pool,
     *,
     days: int,
     user_id: str | None,
@@ -1857,9 +1846,6 @@ async def _load_request_perf_trend(
     against the same grouping keys). The UI passes the route it opened, so a
     quiet route the traffic ranking would have dropped is still available.
     """
-    if not db_logger or not db_logger.pool:
-        raise HTTPException(500, "Database not configured")
-
     bucket_minutes = _trend_bucket_minutes(days, hours)
     # One clock for the WHERE bound and the grid, so the grid's first slot is the
     # bucket the window's oldest row floors into.
@@ -1897,7 +1883,7 @@ async def _load_request_perf_trend(
     # the whole picture.
     params.append(_PERF_TREND_MAX_SERIES + 1)
 
-    async with db_logger.pool.acquire() as conn:
+    async with pool.acquire() as conn:
         rows = await conn.fetch(
             f"""
             WITH base AS (
@@ -2006,7 +1992,7 @@ async def _load_request_perf_trend(
 
 
 async def _get_cached_request_perf_trend(
-    db_logger,
+    pool: asyncpg.Pool,
     *,
     days: int,
     user_id: str | None,
@@ -2022,7 +2008,7 @@ async def _get_cached_request_perf_trend(
 ) -> AdminRequestPerfTrendResponse:
     """Load the per-route trend, reusing a recent result for these filters."""
     key: _PerfTrendKey = (
-        id(db_logger.pool),
+        id(pool),
         days,
         user_id or None,
         session_id or None,
@@ -2046,7 +2032,7 @@ async def _get_cached_request_perf_trend(
                 return cached
 
         response = await _load_request_perf_trend(
-            db_logger,
+            pool,
             days=days,
             user_id=user_id,
             session_id=session_id,
@@ -2079,7 +2065,7 @@ async def admin_recent_requests_performance_trend(
     batch_id: str | None = None,
     refresh: bool = False,
     _admin_id: str = Depends(verify_admin_access),
-    db_logger=Depends(get_db_logger),
+    pool: asyncpg.Pool | None = Depends(get_db_pool),
 ) -> AdminRequestPerfTrendResponse:
     """Return TTFT / decode-throughput trends per served (model, endpoint).
 
@@ -2103,12 +2089,11 @@ async def admin_recent_requests_performance_trend(
 
     Requires: Admin authentication (JWT or ADMIN_TOKEN)
     """
-    if not db_logger or not db_logger.pool:
-        raise HTTPException(500, "Database not configured")
+    pool = require_db_pool(pool)
 
     days, hours = _clamp_perf_window(days, hours)
     return await _get_cached_request_perf_trend(
-        db_logger,
+        pool,
         days=days,
         hours=hours,
         user_id=user_id,
@@ -2130,7 +2115,7 @@ async def admin_recent_requests_performance_trend(
 async def admin_get_recent_request_content(
     request_id: str,
     _admin_id: str = Depends(verify_admin_access),
-    db_logger=Depends(get_db_logger),
+    pool: asyncpg.Pool | None = Depends(get_db_pool),
 ) -> AdminRecentRequestContentResponse:
     """Return prompt + response for a single api_logs row.
 
@@ -2140,10 +2125,9 @@ async def admin_get_recent_request_content(
 
     Requires: Admin authentication (JWT or ADMIN_TOKEN)
     """
-    if not db_logger or not db_logger.pool:
-        raise HTTPException(500, "Database not configured")
+    pool = require_db_pool(pool)
 
-    async with db_logger.pool.acquire() as conn:
+    async with pool.acquire() as conn:
         row = await conn.fetchrow(
             "SELECT prompt, response FROM api_logs WHERE request_id = $1 LIMIT 1",
             request_id,

@@ -135,7 +135,7 @@ async def client(monkeypatch, op_store, audit):
     install_exception_handlers(app)
     app.state.services = AppServices(
         router=MagicMock(),
-        db_logger=MagicMock(),
+        db_pools=MagicMock(),
         operational_store=op_store,
         log_store=MagicMock(),
         runtime_settings=RuntimeSettings(op_store),

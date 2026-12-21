@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from serving.storage.database import calculate_cost
+from serving.storage.utils import calculate_cost
 
 
 def test_cost_calculation_does_not_double_bill_included_reasoning() -> None:

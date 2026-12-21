@@ -156,7 +156,7 @@ async def api(monkeypatch, tmp_path):
 
     app = FastAPI()
     app.state.services = AppServices(
-        router=MagicMock(), operational_store=None, db_logger=None, log_store=None
+        router=MagicMock(), operational_store=None, db_pools=None, log_store=None
     )
     install_error_handlers(app)
     app.include_router(admin_router.router)

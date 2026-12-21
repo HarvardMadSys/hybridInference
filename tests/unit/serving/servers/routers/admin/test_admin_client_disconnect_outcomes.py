@@ -56,10 +56,10 @@ _BUCKET = {
 }
 
 
-def _make_db_logger_with_capture(
+def _make_db_pools_with_capture(
     fetch_rows: list[dict[str, Any]] | None = None,
 ) -> tuple[Any, dict[str, list[Any]]]:
-    """Mock db_logger whose conn records every fetch/fetchrow call.
+    """Mock db_pools whose conn records every fetch/fetchrow call.
 
     ``fetch_rows`` is returned from every ``fetch``.
     """
@@ -105,7 +105,7 @@ def _isolate_count_cache():
 
 def _build_app(logger: Any) -> FastAPI:
     app = FastAPI(title="Admin Client Disconnect Test")
-    app.state.services = AppServices(router=FixedRouter(), db_logger=logger)  # type: ignore[attr-defined]
+    app.state.services = AppServices(router=FixedRouter(), db_pools=logger)  # type: ignore[attr-defined]
     app.dependency_overrides[verify_admin_access] = lambda: "admin-1"
     app.dependency_overrides[get_admin_audit_actor] = lambda: ADMIN_ACTOR
     app.include_router(admin.router)
@@ -114,7 +114,7 @@ def _build_app(logger: Any) -> FastAPI:
 
 @pytest.fixture
 async def admin_client_capture() -> AsyncGenerator[tuple[AsyncClient, dict[str, list[Any]]], None]:
-    logger, calls = _make_db_logger_with_capture()
+    logger, calls = _make_db_pools_with_capture()
     transport = ASGITransport(app=_build_app(logger))
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         yield client, calls
@@ -125,10 +125,10 @@ async def admin_client_capture() -> AsyncGenerator[tuple[AsyncClient, dict[str, 
 # ---------------------------------------------------------------------------
 
 
-def _make_metrics_db_logger(
+def _make_metrics_db_pools(
     end_time: datetime, counted_from: datetime
 ) -> tuple[Any, list[tuple[str, tuple[Any, ...]]]]:
-    """Mock db_logger for ``/admin/request-metrics``.
+    """Mock db_pools for ``/admin/request-metrics``.
 
     Every stored hour reads back empty, and every live range counts nothing
     except the one starting at *counted_from*, which counts ``_BUCKET``.
@@ -176,7 +176,7 @@ async def test_request_metrics_counts_disconnects_apart_from_errors():
     end_time = datetime(2026, 10, 18, 12, 37, tzinfo=UTC)
     # The hour card's first 5-minute bar, counted live.
     first_bar = end_time - timedelta(hours=1)
-    logger, calls = _make_metrics_db_logger(end_time, counted_from=first_bar)
+    logger, calls = _make_metrics_db_pools(end_time, counted_from=first_bar)
     transport = ASGITransport(app=_build_app(logger))
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.get("/admin/request-metrics")

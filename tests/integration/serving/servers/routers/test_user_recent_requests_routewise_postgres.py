@@ -277,14 +277,14 @@ async def _gateway(auth_backend: Any, table: FixedRouter, registry: ModelRouterR
     from serving.servers.middleware.exception_handler import install_exception_handlers
     from serving.servers.routers import auth_routes, completions, user_routes
 
-    operational_store, log_store, db_logger, _ = auth_backend
+    operational_store, log_store, db_pools, _ = auth_backend
     completions_logger = CompletionsLogger(log_store=log_store)
     pricing = PricingLookup(router=table)
     app = FastAPI()
     app.state.services = AppServices(
         router=table,
         model_router_registry=registry,
-        db_logger=db_logger,
+        db_pools=db_pools,
         operational_store=operational_store,
         log_store=log_store,
         completions_logger=completions_logger,

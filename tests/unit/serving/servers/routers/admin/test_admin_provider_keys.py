@@ -316,7 +316,7 @@ async def client(monkeypatch, store):
     app = FastAPI(title="Provider Keys Test")
     services = AppServices(
         router=MagicMock(routes={}),
-        db_logger=MagicMock(),
+        db_pools=MagicMock(),
         operational_store=store,
         log_store=MagicMock(),
         routing_manager=None,
