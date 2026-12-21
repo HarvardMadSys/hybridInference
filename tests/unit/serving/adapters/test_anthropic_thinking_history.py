@@ -95,3 +95,16 @@ def test_request_redacted_thinking_sends_no_reasoning():
     assert messages[1]["tool_calls"][0]["id"] == "call_1"
     assert "reasoning_content" not in messages[1]
     assert "reasoning" not in messages[1]
+
+
+def test_request_thinking_blocks_of_one_turn_are_joined():
+    """Interleaved thinking: every block of the turn reaches the upstream, in order."""
+    messages = _translate(
+        {"type": "thinking", "thinking": THOUGHT, "signature": ""},
+        {"type": "text", "text": "Reading it now."},
+        {"type": "thinking", "thinking": "Then report what it says.", "signature": ""},
+        TOOL_USE,
+        then=[TOOL_RESULT],
+    )
+
+    assert _reasoning(messages[1]) == f"{THOUGHT}\n\nThen report what it says."

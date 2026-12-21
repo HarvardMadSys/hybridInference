@@ -123,3 +123,27 @@ async def test_a_lower_per_user_override_caps_count_tokens_too():
     assert refused.value.detail["error"]["limit"] == 1
     await first.aclose()
     assert limiter._slots["u1:count_tokens"].in_use == 0
+
+
+def test_count_tokens_counts_the_thinking_sent_back():
+    """Earlier thinking reaches an OpenAI-backed upstream as reasoning (#2137), so it counts."""
+    thought = "I should read the file before answering, then report what it says. " * 20
+
+    def conversation(*assistant_blocks: dict) -> dict:
+        body = _body()
+        body["messages"] = [
+            {"role": "user", "content": "What is in a.txt?"},
+            {
+                "role": "assistant",
+                "content": [*assistant_blocks, {"type": "text", "text": "Hello."}],
+            },
+            {"role": "user", "content": "Thanks."},
+        ]
+        return body
+
+    without = anthropic_messages._count_request_tokens(conversation())
+    with_thinking = anthropic_messages._count_request_tokens(
+        conversation({"type": "thinking", "thinking": thought, "signature": ""})
+    )
+
+    assert with_thinking - without >= 100
