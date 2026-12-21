@@ -18,6 +18,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from serving.storage.base import AccountKeyDeleteResult
 from serving.storage.cache import CachedOperationalStore
 from serving.storage.cache_backend import InMemoryCache
 
@@ -54,6 +55,7 @@ _ACCOUNT_WRITES: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = [
     ("reject_user", ("u1",), {"admin_id": "admin", "reason": "spam"}),
     ("update_key", ("u1",), {"quota_daily_cost_usd": 1.0}),
     ("revoke_key", ("u1",), {}),
+    ("delete_account_key", ("u1", "pfx"), {"new_key_daily_quota_usd": Decimal("5")}),
     (
         "rotate_key",
         ("u1", "pfx"),
@@ -119,6 +121,7 @@ def inner() -> MagicMock:
         side_effect=lambda h: {**_ROWS[h], "key_status": "active", "key_expired": False}
     )
     store.session_is_live = AsyncMock(return_value=True)
+    store.delete_account_key = AsyncMock(return_value=AccountKeyDeleteResult("revoked", "u1"))
     store.update_key_settings = AsyncMock(return_value=({}, {}))
     store.bind_user_phone = AsyncMock(return_value=True)
     store.bind_user_email = AsyncMock(return_value=True)
@@ -156,6 +159,18 @@ def _lookups(inner: MagicMock) -> int:
         + inner.get_auth_context_lightweight.await_count
         + inner.get_key_owner_for_audit.await_count
     )
+
+
+@pytest.mark.parametrize("status", ["not_found", "invalid_status", "holds_account_limits"])
+async def test_unchanged_key_keeps_the_accounts_cached_identities(cached, inner, status):
+    await _warm(cached)
+    inner.delete_account_key.return_value = AccountKeyDeleteResult(status)
+
+    result = await cached.delete_account_key("u1", "pfx", new_key_daily_quota_usd=Decimal("5"))
+
+    assert result.status == status
+    await _warm(cached)
+    assert _lookups(inner) == 9
 
 
 @pytest.mark.parametrize(("write", "args", "kwargs"), _ACCOUNT_WRITES, ids=lambda v: str(v)[:40])

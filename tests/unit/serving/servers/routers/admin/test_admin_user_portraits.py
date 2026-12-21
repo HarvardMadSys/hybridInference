@@ -83,7 +83,7 @@ async def test_a_run_is_refused_for_a_future_or_too_old_day(admin_app):
 
 @pytest.mark.asyncio
 async def test_a_run_starts_in_the_background_and_is_audited(admin_app, monkeypatch):
-    app, conn, _store = admin_app
+    app, conn, store = admin_app
 
     async def _fetch(sql, *args):
         if "site_settings" in sql:
@@ -107,8 +107,8 @@ async def test_a_run_starts_in_the_background_and_is_audited(admin_app, monkeypa
     for task in list(router_module._RUN_TASKS):
         await task
     assert started == [(date(2026, 12, 2), "admin-1", True)]
-    audited = [c for c in conn.execute.await_args_list if "user_portraits_run" in repr(c)]
-    assert len(audited) == 1
+    store.log_admin_action.assert_awaited_once()
+    assert store.log_admin_action.await_args.kwargs["action"] == "user_portraits_run"
 
 
 @pytest.mark.asyncio
@@ -300,7 +300,7 @@ async def test_an_account_s_month_has_its_numbers_and_no_summary_yet(admin_app):
 
 @pytest.mark.asyncio
 async def test_a_month_summary_needs_the_key_and_a_portrait_with_content(admin_app):
-    app, conn, _store = admin_app
+    app, conn, store = admin_app
     today = datetime.now(UTC).date()
     _month_conn(conn, rows=[_portrait_row(today)])
     resp = await _call(app, "POST", "/admin/user-portraits/users/u-1/month")
@@ -312,14 +312,14 @@ async def test_a_month_summary_needs_the_key_and_a_portrait_with_content(admin_a
     assert resp.status_code == 400
     assert "No portrait with content" in resp.json()["detail"]
     # Nothing was sent, so nothing is audited.
-    assert conn.execute.await_count == 0
+    store.log_admin_action.assert_not_awaited()
 
 
 @pytest.mark.asyncio
 async def test_a_month_summary_is_written_audited_and_returned(admin_app, monkeypatch):
     from serving.servers.routers.admin import usage_insights
 
-    app, conn, _store = admin_app
+    app, conn, store = admin_app
     today = datetime.now(UTC).date()
     written = {
         "period_start": today - timedelta(days=29),
@@ -336,6 +336,7 @@ async def test_a_month_summary_is_written_audited_and_returned(admin_app, monkey
     _month_conn(conn, rows=[_portrait_row(today)], api_key="sk-x", summary=written)
 
     async def _fake(api_key, model, content, **kwargs):
+        store.log_admin_action.assert_awaited_once()
         assert "A student." in content
         return json.dumps(
             {
@@ -355,8 +356,8 @@ async def test_a_month_summary_is_written_audited_and_returned(admin_app, monkey
     assert len(stored) == 1
     assert stored[0].args[1] == "u-1"
     assert stored[0].args[10] == "admin-1"
-    audited = [c for c in conn.execute.await_args_list if "user_portraits_month_summary" in repr(c)]
-    assert len(audited) == 1
+    store.log_admin_action.assert_awaited_once()
+    assert store.log_admin_action.await_args.kwargs["action"] == "user_portraits_month_summary"
 
 
 @pytest.mark.asyncio

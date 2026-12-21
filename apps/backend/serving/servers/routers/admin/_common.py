@@ -19,12 +19,23 @@ from serving.schemas_admin import AdminHistogramBucket
 if TYPE_CHECKING:
     import asyncpg
 
+    from serving.storage.base import OperationalStore
+
 
 def require_db_pool(pool: asyncpg.Pool | None) -> asyncpg.Pool:
     """Enforce the admin analytics routes' existing missing-database response."""
     if pool is None:
         raise HTTPException(500, "Database not configured")
     return pool
+
+
+def require_audited_pool(
+    pool: asyncpg.Pool | None, op_store: OperationalStore | None
+) -> asyncpg.Pool:
+    """Require the audit writer before an analytics route accesses the data."""
+    if op_store is None:
+        raise HTTPException(500, "Database not configured")
+    return require_db_pool(pool)
 
 
 def _to_json_safe(value: Any) -> Any:

@@ -31,7 +31,7 @@ if TYPE_CHECKING:
 
     from serving.audit import AuditActor, AuditTarget
 
-    from .base import BrowserSignIn, PromotionTrigger, SignupConsent
+    from .base import AccountKeyDeleteResult, BrowserSignIn, PromotionTrigger, SignupConsent
 
 
 # ---------------------------------------------------------------------------
@@ -548,6 +548,18 @@ class CachedOperationalStore(OperationalStore):
         """Delegate then invalidate auth caches."""
         await self._store.revoke_key(user_id, hard_delete=hard_delete)
         await self.invalidate_user_auth_caches(user_id)
+
+    async def delete_account_key(
+        self, account_id: str, key_prefix: str, *, new_key_daily_quota_usd: Decimal
+    ) -> AccountKeyDeleteResult:
+        """Evict the owner's cached identities as soon as the key change commits."""
+        result = await self._store.delete_account_key(
+            account_id, key_prefix, new_key_daily_quota_usd=new_key_daily_quota_usd
+        )
+        if result.key_owner is not None:
+            # Revoked keys are still cached for audit attribution until removed.
+            await self.invalidate_user_auth_caches(result.key_owner)
+        return result
 
     async def rotate_key(
         self,

@@ -1,9 +1,7 @@
 """The SQL that writes and reads the ``admin_audit_log`` table.
 
-Both the store and the legacy raw-pool path in
-``serving.servers.auth.log_admin_action`` insert into it, so they share this
-module rather than each carrying a copy that can drift. The table comes from
-the schema migrations.
+The operational store and writes that audit inside a transaction share
+the same insert and attribution columns. Migrations create the table.
 
 The attribution columns (``actor_type``, ``actor_id``, ``source_ip``,
 ``target_type``, ``target_id``; see :mod:`serving.audit`) were added after the

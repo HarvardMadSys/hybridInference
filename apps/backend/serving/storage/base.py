@@ -106,6 +106,13 @@ cookie hash ``changed`` since the sign-in read it.
 """
 
 
+class AccountKeyDeleteResult(NamedTuple):
+    """The outcome for one account key. Only a changed key names its owner."""
+
+    status: Literal["revoked", "deleted", "not_found", "holds_account_limits", "invalid_status"]
+    key_owner: str | None = None
+
+
 class CostIncrement(NamedTuple):
     """One addition to the cost counters (``user_daily_cost``, ``api_key_daily_cost``).
 
@@ -1285,6 +1292,15 @@ class OperationalStore(ABC):
 
         Raises:
             ValueError: *changes* is empty or names another column.
+        """
+
+    @abstractmethod
+    async def delete_account_key(
+        self, account_id: str, key_prefix: str, *, new_key_daily_quota_usd: Decimal
+    ) -> AccountKeyDeleteResult:
+        """Revoke an active key or remove a revoked one under the account's key lock.
+
+        Keep the last key if it carries stricter limits than a new key would inherit.
         """
 
     @abstractmethod

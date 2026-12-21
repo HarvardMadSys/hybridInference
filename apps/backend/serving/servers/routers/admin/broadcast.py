@@ -25,7 +25,7 @@ from serving.servers.deps import (
     get_admin_audit_actor,
     get_admin_user_id,
     get_db_pool,
-    get_db_pools,
+    get_operational_store,
     verify_admin_access,
 )
 from serving.utils.email import deliver_email, render_broadcast_template
@@ -176,10 +176,11 @@ async def create_broadcast(
     req: CreateBroadcastRequest,
     admin: str = Depends(verify_admin_access),
     actor: AuditActor = Depends(get_admin_audit_actor),
-    db=Depends(get_db_pools),
+    pool=Depends(get_db_pool),
+    op_store=Depends(get_operational_store),
 ):
     """Create a broadcast, snapshot its recipients, and schedule (or fire immediately)."""
-    if not db or not db.pool:
+    if pool is None or op_store is None:
         raise HTTPException(status_code=503, detail="Database unavailable")
 
     rendered = _render_or_422(req)
@@ -192,7 +193,7 @@ async def create_broadcast(
     # text) as UTF-8 in the JSONB column rather than \uXXXX escapes.
     template_vars_json = _json.dumps(req.template_vars, ensure_ascii=False)
 
-    async with db.pool.acquire() as conn, conn.transaction():
+    async with pool.acquire() as conn, conn.transaction():
         await conn.execute(
             """
                 INSERT INTO email_broadcasts
@@ -242,7 +243,7 @@ async def create_broadcast(
     try:
         schedule_broadcast(broadcast_id, req.scheduled_at)
     except Exception as exc:
-        async with db.pool.acquire() as conn:
+        async with pool.acquire() as conn:
             await conn.execute(
                 "UPDATE email_broadcasts SET status = 'failed' WHERE id = $1",
                 broadcast_id,
@@ -253,7 +254,7 @@ async def create_broadcast(
         ) from exc
 
     await log_admin_action(
-        db,
+        op_store,
         action="broadcast_email_create",
         details={"broadcast_id": broadcast_id, "subject": rendered["subject"]},
         actor=actor,
@@ -390,13 +391,14 @@ async def get_broadcast_detail(
 async def cancel_broadcast(
     broadcast_id: str,
     actor: AuditActor = Depends(get_admin_audit_actor),
-    db=Depends(get_db_pools),
+    pool=Depends(get_db_pool),
+    op_store=Depends(get_operational_store),
 ):
     """Cancel a scheduled broadcast. Returns 409 if not in 'scheduled' status."""
-    if not db or not db.pool:
+    if pool is None or op_store is None:
         raise HTTPException(status_code=503, detail="Database unavailable")
 
-    async with db.pool.acquire() as conn:
+    async with pool.acquire() as conn:
         row = await conn.fetchrow("SELECT status FROM email_broadcasts WHERE id = $1", broadcast_id)
         if not row:
             raise HTTPException(status_code=404, detail="Broadcast not found")
@@ -411,7 +413,7 @@ async def cancel_broadcast(
 
     cancel_broadcast_job(broadcast_id)
     await log_admin_action(
-        db,
+        op_store,
         action="broadcast_email_cancel",
         details={"broadcast_id": broadcast_id},
         actor=actor,
