@@ -188,7 +188,11 @@ the penalties, `logprobs` with `top_logprobs` or vLLM's `logprob_token_ids`,
 `reasoning_effort` and `thinking` are forwarded only when `supported_params`
 lists them, except that a route with a
 [map](#mapping-reasoning-effort-levels-on-a-route) always forwards
-`reasoning_effort`. `supported_params` covers all of a model's routes (a route
+`reasoning_effort`. Unlike the others, `logprob_token_ids` is never dropped. A
+Chat Completions request that carries it gets a 400 unless the model lists it
+and every route that may serve the request is OpenAI-compatible, because a reply
+without the ids still carries logprobs that the client would take for the ones
+it asked for. `supported_params` covers all of a model's routes (a route
 can narrow only its own `input_modalities`), so list only what every route
 honors, and test it, for example that `logprobs` come back. Server settings
 clients can't send, such as a chat-template switch, go in `extra_body`.
