@@ -1,0 +1,35 @@
+{# Language switcher in Shibuya's top navigation bar.
+   Renders only when DOCS_LANGUAGES names two or more languages (see conf.py);
+   uses relative paths so switching works identically at the domain root, in
+   local static previews, and on preview deployments. Inline SVG keeps the
+   page free of external Iconify CDN requests. #}
+{%- if doc_languages -%}
+{%- set _current = language|replace('-', '_')|lower -%}
+{%- set _is_root = _current == doc_root_language|lower -%}
+{%- set _site_root = '../' * (pagename.count('/') + (0 if _is_root else 1)) -%}
+<div class="nav-languages" role="navigation" aria-label="Language">
+  <button type="button" aria-label="{{ _('Translations') }}">
+    <span class="md:hidden">{{ _("Translations") }}</span>
+    <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="m5 8 6 6" />
+      <path d="m4 14 6-6 2-3" />
+      <path d="M2 5h12" />
+      <path d="M7 2h1" />
+      <path d="m22 22-5-10-5 10" />
+      <path d="M14 18h6" />
+    </svg>
+  </button>
+  <div class="nav-languages-choices">
+    <ul>
+      {%- for lang in doc_languages -%}
+      {%- if lang.code|lower == _current -%}
+      <li><span class="current" aria-current="true">{{ lang.label }}</span></li>
+      {%- else -%}
+      {%- set _prefix = '' if lang.code|lower == doc_root_language|lower else lang.code ~ '/' -%}
+      <li><a href="{{ _site_root }}{{ _prefix }}{{ pagename }}.html" hreflang="{{ lang.code }}">{{ lang.label }}</a></li>
+      {%- endif -%}
+      {%- endfor -%}
+    </ul>
+  </div>
+</div>
+{%- endif -%}

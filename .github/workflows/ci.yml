@@ -467,7 +467,7 @@ jobs:
       - name: Install dependencies
         # --only-group: this job runs sphinx-build and nothing else, so it
         # needs the `dev` group (which carries sphinx, myst-parser and
-        # sphinx-rtd-theme) but not the project or its runtime dependencies,
+        # shibuya) but not the project or its runtime dependencies,
         # which this job never imports.
         run: |
           set -euo pipefail
@@ -497,7 +497,7 @@ jobs:
         # silently leaving the site stale. The checker covers what `-W` cannot
         # see: a translation reverts to English silently, so a stale or missing
         # catalog builds perfectly clean. Sphinx, myst-parser and
-        # sphinx-rtd-theme come from the `dev` dependency group, so the
+        # shibuya come from the `dev` dependency group, so the
         # versions track uv.lock.
         #
         # --no-sync: plain `uv run` would re-sync the environment and pull the

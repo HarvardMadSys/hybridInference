@@ -71,6 +71,7 @@ The source and `contributors
 on the `issue tracker <https://github.com/HarvardMadSys/hybridInference/issues>`_.
 
 .. toctree::
+   :hidden:
    :maxdepth: 2
    :caption: User Guide
 
@@ -82,6 +83,7 @@ on the `issue tracker <https://github.com/HarvardMadSys/hybridInference/issues>`
    user/organizations
 
 .. toctree::
+   :hidden:
    :maxdepth: 2
    :caption: Operator Guide: Getting Started
 
@@ -91,6 +93,7 @@ on the `issue tracker <https://github.com/HarvardMadSys/hybridInference/issues>`
    operator/configuration
 
 .. toctree::
+   :hidden:
    :maxdepth: 2
    :caption: Operator Guide: Models and Routing
 
@@ -101,6 +104,7 @@ on the `issue tracker <https://github.com/HarvardMadSys/hybridInference/issues>`
    operator/experiments
 
 .. toctree::
+   :hidden:
    :maxdepth: 2
    :caption: Operator Guide: Accounts and Access
 
@@ -111,6 +115,7 @@ on the `issue tracker <https://github.com/HarvardMadSys/hybridInference/issues>`
    operator/trusted-proxies-and-client-ips
 
 .. toctree::
+   :hidden:
    :maxdepth: 2
    :caption: Operator Guide: Running a Gateway
 
@@ -124,6 +129,7 @@ on the `issue tracker <https://github.com/HarvardMadSys/hybridInference/issues>`
    operator/rag-chat
 
 .. toctree::
+   :hidden:
    :maxdepth: 2
    :caption: Operator Guide: Understanding Your Users
 
@@ -135,6 +141,7 @@ on the `issue tracker <https://github.com/HarvardMadSys/hybridInference/issues>`
    operator/duplicate-accounts
 
 .. toctree::
+   :hidden:
    :maxdepth: 2
    :caption: Developer Guide
 
@@ -150,6 +157,7 @@ on the `issue tracker <https://github.com/HarvardMadSys/hybridInference/issues>`
    developer/translations
 
 .. toctree::
+   :hidden:
    :maxdepth: 1
    :caption: Reference
 
